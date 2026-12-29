@@ -1,19 +1,12 @@
 //! Live prerequisite authority, using the store's existing root revision owner.
-mod acceptance;
-
 use super::*;
 use serde::Deserialize;
-pub use acceptance::AcceptanceObservation;
-pub use acceptance::AcceptanceReadiness;
-pub use acceptance::AcceptanceSubscription;
-pub use acceptance::AcceptanceTarget;
 
 /// One root-state registration per subscription, released with the waiter.
 /// Register before observing authority, including for cross-process commits.
 struct ReadinessWake {
     store: LocalAgentTaskStore,
     waiter: DurableWakeWaiter,
-    shutdown: watch::Receiver<bool>,
     observes_live_source: bool,
 }
 
@@ -22,7 +15,6 @@ impl ReadinessWake {
         Self {
             store: store.clone(),
             waiter: store.durable_wake_poller.register(root, true),
-            shutdown: store.durable_wake_poller.shutdown.subscribe(),
             observes_live_source: false,
         }
     }
@@ -30,9 +22,6 @@ impl ReadinessWake {
     async fn begin_observation(&mut self) -> StoreResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
         // Acknowledge BEFORE opening the snapshot: never swallow a later commit.
         self.waiter.wake_rx.borrow_and_update();
-        if *self.shutdown.borrow() {
-            return Err(sqlx::Error::PoolClosed.into());
-        }
         self.observes_live_source = false;
         Ok(self.store.pool.begin().await?)
     }
@@ -42,7 +31,6 @@ impl ReadinessWake {
             changed = self.waiter.wake_rx.changed() => {
                 changed.map_err(|_| StoreError::from(sqlx::Error::PoolClosed))
             }
-            _ = self.shutdown.changed() => Err(sqlx::Error::PoolClosed.into()),
             // Filesystem-only drift and restoration do not commit a task revision.
             _ = tokio::time::sleep(EXTERNAL_WAKE_RECHECK_INTERVAL), if self.observes_live_source => Ok(()),
         }

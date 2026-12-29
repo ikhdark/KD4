@@ -1,3 +1,5 @@
+//! Owns command capture, recovery selectors and eligibility for quiet presentation.
+
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use codex_tools::ToolOutputOutcome;
 use serde_json::Value as JsonValue;
@@ -47,26 +49,23 @@ impl ExecCommandToolOutput {
     fn quiet_success_candidate(&self) -> bool {
         self.quiet_on_success
             && self.collected_command_passed() == Some(true)
-            && self.process_output.as_ref().is_some_and(|snapshot| {
-                snapshot.output_closed
-            })
+            && self.process_output.as_ref().is_some_and(|snapshot| snapshot.output_closed)
     }
 
     pub(super) fn quiet_success_applied(&self) -> bool {
         self.quiet_success_candidate()
-            && self
-                .raw_output_artifact
-                .as_ref()
-                .is_some_and(|artifact| {
-                    artifact.capture_finalized_complete()
-                        && (artifact.is_plain_command_log()
-                            || self.process_output.as_ref().is_some_and(|snapshot| {
-                                snapshot.streams_are_exact
-                                    && snapshot.aggregated_output_is_exact
-                                    && artifact.retained_bytes()
-                                        == Some(snapshot.aggregated_output.len() as u64)
-                            }))
-                })
+            && self.raw_output_artifact.as_ref().is_some_and(|artifact| {
+                // The command log owns the whole process. A separately saved
+                // poll is not a substitute for its closed, exact snapshot.
+                artifact.capture_finalized_complete()
+                    && !artifact.retention_limit_hit()
+                    && (artifact.is_plain_command_log()
+                        || self.process_output.as_ref().is_some_and(|snapshot| {
+                            snapshot.streams_are_exact
+                                && snapshot.aggregated_output_is_exact
+                                && artifact.retained_bytes() == Some(snapshot.aggregated_output.len() as u64)
+                        }))
+            })
     }
 
     pub(super) fn missing_output_selectors(
@@ -264,7 +263,7 @@ impl ExecCommandToolOutput {
         if self.process_id.is_some() {
             self.raw_output_artifact.get_or_insert_with(|| RawOutputArtifact::pending(codex_home, thread_id));
         }
-        if (self.quiet_success_candidate() || failed_terminal)
+        if (failed_terminal || self.quiet_success_candidate())
             && self
                 .raw_output_artifact
                 .as_ref()

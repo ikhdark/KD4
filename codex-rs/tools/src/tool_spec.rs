@@ -188,18 +188,6 @@ impl ToolSpec {
         }
     }
 
-    /// Returns every callable identity declared by this model-visible spec.
-    ///
-    /// Namespace containers declare one callable identity per nested tool. A
-    /// registered runtime is expected to expose exactly one of these names,
-    /// while merged specs may expose more than one.
-    pub fn callable_tool_names(&self) -> Vec<ToolName> {
-        match self {
-            ToolSpec::Namespace(namespace) => namespace.callable_tool_names().collect(),
-            _ => vec![ToolName::plain(self.name())],
-        }
-    }
-
     /// Returns the callable identity when this spec declares exactly one.
     pub fn sole_callable_tool_name(&self) -> Option<ToolName> {
         match self {

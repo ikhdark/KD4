@@ -1,5 +1,6 @@
 use codex_tools::JsonSchema;
 use codex_tools::LoadableToolSpec;
+use codex_tools::TOOL_SEARCH_DEFAULT_LIMIT;
 use codex_tools::TOOL_SEARCH_TOOL_NAME;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSpec;
@@ -11,12 +12,12 @@ use super::MAX_TOOL_SEARCH_LIMIT;
 const TOOL_SEARCH_QUERY_DESCRIPTION: &str =
     "Short capability terms or exact tool names. +term requires positive callable evidence unless it is a known source-only label. Source-only labels constrain matches but never count toward callable evidence. source:<canonical namespace> (also +source:) restricts membership to that namespace (scope tokens appear in the source catalog; shared namespaces may contain several connectors). At most one scope; omit it for broad discovery. Name-only batches return available exact tools and report unknown snake_case names; wholly unknown name lookups fail. Mixed capability queries retain identifiers as task terms, not fuzzy callable aliases. Must not exceed 4,096 UTF-8 bytes.";
 
-fn tool_search_limit_description(default_limit: impl std::fmt::Display) -> String {
+fn tool_search_limit_description() -> String {
     format!(
         "Maximum number of relevant tools to return and activate. \
         Weak matches return names only, without activation; refine the query or resolve an exact name. \
         Must be an integer from 1 through {MAX_TOOL_SEARCH_LIMIT}. \
-        Defaults to {default_limit}, except an entire query uniquely identifying one callable defaults to that callable only. \
+        Defaults to {TOOL_SEARCH_DEFAULT_LIMIT}, except an entire query uniquely identifying one callable defaults to that callable only. \
         An explicit limit preserves broader requests."
     )
 }
@@ -40,7 +41,7 @@ fn tool_search_description() -> String {
     )
 }
 
-pub(crate) fn create_tool_search_tool(default_limit: usize) -> ToolSpec {
+pub(crate) fn create_tool_search_tool() -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "query".to_string(),
@@ -51,7 +52,7 @@ pub(crate) fn create_tool_search_tool(default_limit: usize) -> ToolSpec {
             JsonSchema {
                 minimum: Some(serde_json::Number::from(1_u64)),
                 maximum: Some(serde_json::Number::from(MAX_TOOL_SEARCH_LIMIT)),
-                ..JsonSchema::integer(Some(tool_search_limit_description(default_limit)))
+                ..JsonSchema::integer(Some(tool_search_limit_description()))
             },
         ),
     ]);

@@ -44,7 +44,6 @@ impl CaptureStatus {
     }
 }
 
-#[cfg(windows)]
 fn pin_finished_command_log(path: &Path) -> Result<File, crate::ReadToolOutputError> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
@@ -59,16 +58,6 @@ fn pin_finished_command_log(path: &Path) -> Result<File, crate::ReadToolOutputEr
             ReadToolOutputError::Io(error.to_string())
         }
     })
-}
-
-#[cfg(not(windows))]
-fn pin_finished_command_log(path: &Path) -> Result<File, crate::ReadToolOutputError> {
-    let (file, _) = crate::open_regular_artifact(path)?;
-    file.try_lock_shared().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => crate::ReadToolOutputError::StillWriting,
-        std::fs::TryLockError::Error(error) => crate::ReadToolOutputError::Io(error.to_string()),
-    })?;
-    Ok(file)
 }
 
 /// Return None when there is no command log at `path`.

@@ -53,47 +53,37 @@ static JSON_STRINGIFY: BootstrapScript =
 static AGGREGATES: BootstrapScript =
     BootstrapScript::new(include_str!("promise_aggregates.js"), "promise aggregate provenance");
 
-static GRAPH: BootstrapScript = BootstrapScript::new(
+static COMMAND_FACTS: BootstrapScript = BootstrapScript::new(
     concat!(
         "((classifyCommandExit, statuses) => {\n",
-        "const {BatchStatus, EnvironmentCrashPrefix, ExecutionState, ExecShutdownStatus, GroupWaitMode, SelectionStatus} = statuses;\n",
-        include_str!("../selection.js"), "\n",
+        "const {EnvironmentCrashPrefix, ExecutionState, ExecShutdownStatus} = statuses;\n",
         include_str!("command_facts.js"), "\n",
-        include_str!("graph/dependency_graph.js"), "\n",
-        include_str!("graph/decision_frontier.js"), "\n",
         "return { closedCommand, commandNeedsDecision, shutdownConfirmed, expectedNonzeroExit };\n})",
     ),
-    "dependency graph helper",
+    "command facts",
 );
 
 // The domain folders below share one closure. Keep the include order and
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, sessionFact, undoubledRegex, resolveNativeTool, commandFacts, statuses, emitAnswer) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, canAdmitCallback, expiredSearchKeys, snapshotBytes, sessionFact, undoubledRegex, resolveNativeTool, commandFacts, statuses, emitAnswer, scratchDir) => {\n",
         "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
         "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
-        "const {CommandReturnMarginMs: returnMarginMs, DependencyCoverage, ExecObservationReason, ValidationReceiptStatus, VerificationChecks} = statuses;\n",
+        "const {ExecObservationReason, VerificationChecks} = statuses;\n",
         include_str!("../selection.js"), "\n",
-        include_str!("orchestration/discovery.js"), "\n",
         include_str!("orchestration/search/search_pagination.js"), "\n",
-        include_str!("orchestration/sources/batch_workflows.js"), "\n",
-        include_str!("orchestration/files/guarded_line.js"), "\n",
         include_str!("orchestration/output/output_recovery.js"), "\n",
         include_str!("orchestration/sources/source_lines.js"), "\n",
         include_str!("orchestration/output/output_selection.js"), "\n",
         include_str!("orchestration/output/recovery_directory.js"), "\n",
-        include_str!("orchestration/sources/structured_reads.js"), "\n",
         include_str!("orchestration/sources/revision_changes.js"), "\n",
         include_str!("orchestration/sources/file_reads.js"), "\n",
         include_str!("orchestration/files/range_order.js"), "\n",
         include_str!("orchestration/sources/source_batch.js"), "\n",
-        include_str!("orchestration/sources/source_compose.js"), "\n",
         include_str!("orchestration/sources/line_pattern.js"), "\n",
         include_str!("orchestration/sources/source_focus.js"), "\n",
         include_str!("orchestration/sources/source_view.js"), "\n",
-        include_str!("orchestration/sources/source_window_display.js"), "\n",
-        include_str!("orchestration/sources/range_pins.js"), "\n",
         include_str!("orchestration/search/search_files.js"), "\n",
         include_str!("orchestration/search/search_literals.js"), "\n",
         include_str!("orchestration/search/match_excerpts.js"), "\n",
@@ -101,10 +91,9 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/commands/command_collection.js"), "\n",
         include_str!("orchestration/commands/command_packets.js"), "\n",
         include_str!("orchestration/orchestration.js"), "\n",
-        include_str!("orchestration/sources/source_retrieval.js"), "\n",
-        include_str!("orchestration/sources/rust_diagnostics.js"), "\n",
+        include_str!("orchestration/sources/structured_query.js"), "\n",
+        include_str!("orchestration/sources/context_reads.js"), "\n",
         include_str!("../../../../verification/src/runtime/workload.js"), "\n",
-        include_str!("orchestration/prototypes.js"), "\n",
         include_str!("orchestration/files/nearest_lines.js"), "\n",
         include_str!("orchestration/files/mixed_edits.js"), "\n",
         include_str!("orchestration/files/patch_plans.js"), "\n",
@@ -117,15 +106,8 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/files/patch_review.js"), "\n",
         include_str!("orchestration/files/review_pagination.js"), "\n",
         include_str!("orchestration/files/verified_files.js"), "\n",
-        include_str!("orchestration/files/compensated_replace.js"), "\n",
-        include_str!("orchestration/files/json_files.js"), "\n",
         include_str!("orchestration/files/file_workflows.js"), "\n",
-        include_str!("orchestration/context_evidence.js"), "\n",
-        include_str!("orchestration/commands/command_workflows.js"), "\n",
         include_str!("orchestration/commands/kept_server.js"), "\n",
-        include_str!("orchestration/engineering_diff.js"), "\n",
-        include_str!("orchestration/diagnostic_inputs.js"), "\n",
-        include_str!("orchestration/evidence_values.js"), "\n",
         "})",
     ),
     "orchestration helpers",
@@ -138,7 +120,7 @@ pub(in crate::runtime) struct PreparedHelpers<'s> {
     pub(super) text_encoding: v8::Local<'s, v8::Script>,
     pub(super) json_stringify: v8::Local<'s, v8::Script>,
     pub(super) aggregates: v8::Local<'s, v8::Script>,
-    pub(super) graph: v8::Local<'s, v8::Script>,
+    pub(super) command_facts: v8::Local<'s, v8::Script>,
     pub(super) orchestration: v8::Local<'s, v8::Script>,
 }
 
@@ -151,7 +133,7 @@ pub(in crate::runtime) fn prepare_helpers<'s>(
         text_encoding: TEXT_ENCODING.prepare(scope)?,
         json_stringify: JSON_STRINGIFY.prepare(scope)?,
         aggregates: AGGREGATES.prepare(scope)?,
-        graph: GRAPH.prepare(scope)?,
+        command_facts: COMMAND_FACTS.prepare(scope)?,
         orchestration: ORCHESTRATION.prepare(scope)?,
     })
 }

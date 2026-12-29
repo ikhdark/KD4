@@ -86,11 +86,7 @@
     },
     "CollabAgentTool": {
       "enum": [
-        "spawnAgent",
-        "sendInput",
-        "resumeAgent",
-        "wait",
-        "closeAgent"
+        "wait"
       ],
       "type": "string"
     },
@@ -236,7 +232,7 @@
           ]
         },
         "incarnation": {
-          "description": "Identity of the process owner that observed these facts; absent in legacy records.",
+          "description": "Identity of the process owner that observed these facts; absent when nobody owned the process.",
           "type": [
             "string",
             "null"
@@ -260,13 +256,6 @@
           "description": "Existing retained-output locator, when available at delivery time.",
           "type": [
             "string",
-            "null"
-          ]
-        },
-        "sandbox_denied": {
-          "description": "Explicit post-launch denial from the executor, not inferred from exit or text.",
-          "type": [
-            "boolean",
             "null"
           ]
         },
@@ -302,10 +291,8 @@
     },
     "CommandExecutionSource": {
       "enum": [
-        "agent",
         "userShell",
-        "unifiedExecStartup",
-        "unifiedExecInteraction"
+        "unifiedExecStartup"
       ],
       "type": "string"
     },
@@ -448,7 +435,7 @@
           "$ref": "#/definitions/PatchChangeKind"
         },
         "path": {
-          "description": "Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.",
+          "description": "Display spelling. Prefer `pathUri` for non-Unicode native paths.",
           "type": "string"
         },
         "pathUri": {
@@ -642,7 +629,7 @@
       "properties": {
         "_meta": true,
         "content": {
-          "description": "Thread items may be reconstructed from older rollout records whose MCP result content was stored as arbitrary JSON. Preserve those records; the direct tool-call response has a separate live content-block contract.",
+          "description": "Arbitrary JSON, as the server returned and the rollout recorded it. The direct tool-call response has a separate content-block contract.",
           "items": true,
           "type": "array"
         },
@@ -668,7 +655,7 @@
       "type": "string"
     },
     "MessagePhase": {
-      "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models.",
+      "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and judge by position in the turn.",
       "oneOf": [
         {
           "description": "Mid-turn assistant text (for example preamble/progress narration).\n\nAdditional tool calls or assistant output may follow before turn completion.",
@@ -750,7 +737,7 @@
               "description": "Lossless destination identity when `move_path` does not round-trip."
             },
             "move_path": {
-              "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
+              "description": "Display spelling of the rename destination, or null for an in-place update.",
               "type": [
                 "string",
                 "null"
@@ -775,11 +762,6 @@
     "PathUri": {
       "type": "string"
     },
-    "ReasoningEffort": {
-      "description": "A non-empty reasoning effort value advertised by the model.",
-      "minLength": 1,
-      "type": "string"
-    },
     "SubAgentActivityKind": {
       "enum": [
         "started",
@@ -789,7 +771,7 @@
       "type": "string"
     },
     "SurfacedToolResult": {
-      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
+      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged to readers of the last message. `value` is never rendered into synthetic assistant prose by the host.",
       "properties": {
         "adapter": {
           "type": "string"
@@ -857,7 +839,7 @@
               "type": "string"
             },
             "isTurnStart": {
-              "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+              "description": "True for a receipted turn start, false for a steer, absent for input without a receipt.",
               "type": [
                 "boolean",
                 "null"
@@ -1099,12 +1081,7 @@
               ]
             },
             "source": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/CommandExecutionSource"
-                }
-              ],
-              "default": "agent"
+              "$ref": "#/definitions/CommandExecutionSource"
             },
             "status": {
               "$ref": "#/definitions/CommandExecutionStatus"
@@ -1134,6 +1111,7 @@
             "commandActions",
             "cwd",
             "id",
+            "source",
             "status",
             "type"
           ],
@@ -1348,33 +1326,15 @@
               "description": "Unique identifier for this collab tool call.",
               "type": "string"
             },
-            "model": {
-              "description": "Model requested for the spawned agent, when applicable.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "prompt": {
-              "description": "Prompt text sent as part of the collab tool call, when available.",
+              "description": "Always null: waiting sends no text. Clients require the key.",
               "type": [
                 "string",
                 "null"
               ]
-            },
-            "reasoningEffort": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/ReasoningEffort"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Reasoning effort requested for the spawned agent, when applicable."
             },
             "receiverThreadIds": {
-              "description": "Thread ID of the receiving agent, when applicable. In case of spawn operation, this corresponds to the newly spawned agent.",
+              "description": "Thread IDs of the agents whose results the call received.",
               "items": {
                 "type": "string"
               },
@@ -1525,33 +1485,6 @@
         },
         {
           "properties": {
-            "durationMs": {
-              "format": "uint64",
-              "maximum": 18446744073709551615,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "id": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "sleep"
-              ],
-              "title": "SleepThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "durationMs",
-            "id",
-            "type"
-          ],
-          "title": "SleepThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
             "error": true,
             "id": {
               "type": "string"
@@ -1621,54 +1554,6 @@
             "type"
           ],
           "title": "ImageGenerationThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "enteredReviewMode"
-              ],
-              "title": "EnteredReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "EnteredReviewModeThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "exitedReviewMode"
-              ],
-              "title": "ExitedReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "ExitedReviewModeThreadItem",
           "type": "object"
         },
         {

@@ -10,16 +10,12 @@ use std::sync::Arc;
 pub enum AuthError {
     #[error("request auth build error: {0}")]
     Build(String),
-    #[error("transient auth error: {0}")]
-    Transient(String),
 }
 
 impl From<AuthError> for TransportError {
     fn from(error: AuthError) -> Self {
-        match error {
-            AuthError::Build(message) => TransportError::Build(message),
-            AuthError::Transient(message) => TransportError::PreDispatch(message),
-        }
+        let AuthError::Build(message) = error;
+        TransportError::Build(message)
     }
 }
 

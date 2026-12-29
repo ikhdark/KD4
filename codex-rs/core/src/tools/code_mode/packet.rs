@@ -13,6 +13,7 @@ use super::delivery::DeliveryObservation;
 use super::delivery::RetainedDeliveryAnswer;
 use super::delivery_recovery::DeliveryArtifactCoverage;
 use super::receipt_status::no_effects;
+use super::runtime_response::silent_failures::ReturnedFailure;
 
 #[derive(Default)]
 pub(super) struct CodeModePacketAdmission {
@@ -101,6 +102,7 @@ pub(super) struct CodeModePacketMetrics {
     /// (wrapper deadline or cell end) and it saw only an error.
     pub(super) unobserved_settlements: Vec<FunctionCallOutputContentItem>,
     pub(super) omitted_unobserved_settlement_count: usize,
+    pub(super) returned_failures: Vec<ReturnedFailure>,
     pub(super) omitted_nested_result_count: usize,
     pub(super) first_required_terminal: Option<CodeModeNestedTerminal>,
     /// `read_tool_output` recoveries completed in this cell since its last
@@ -133,7 +135,6 @@ pub(super) struct PendingNestedCall {
     pub(super) identity: JsonValue,
     pub(super) dispatch: Arc<crate::tools::context::ToolDispatchState>,
     pub(super) last_observation: Option<JsonValue>,
-    pub(super) native_read_without_hooks: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,6 +149,8 @@ pub(super) struct CodeModeNestedResultEvidence {
     pub(super) failed: bool,
     #[serde(skip)]
     pub(super) patch_advisory: Option<String>,
+    #[serde(skip)]
+    pub(super) returned_failure: Option<ReturnedFailure>,
     #[serde(skip)]
     pub(super) command_state: Option<JsonValue>,
     #[serde(skip)]
@@ -186,6 +189,7 @@ pub(super) struct CodeModePacketReceipt {
     pub(super) nested_call_transitions: Vec<JsonValue>,
     pub(super) unobserved_settlements: Vec<FunctionCallOutputContentItem>,
     pub(super) omitted_unobserved_settlement_count: usize,
+    pub(super) returned_failures: Vec<ReturnedFailure>,
     /// Nested calls this cell has admitted so far; zero proves none ever started.
     pub(super) nested_calls_admitted: usize,
     pub(super) settled_calls: SettledCalls,

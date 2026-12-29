@@ -8,14 +8,12 @@ if (!args.length) {
   console.error("usage: run-python.js <script> [args...]");
   process.exit(2);
 }
-const windows = process.platform === "win32";
 const candidates = [];
 if (process.env.PYTHON) candidates.push([process.env.PYTHON]);
 if (process.env.VIRTUAL_ENV) {
-  candidates.push([join(process.env.VIRTUAL_ENV, windows ? "Scripts" : "bin", windows ? "python.exe" : "python")]);
+  candidates.push([join(process.env.VIRTUAL_ENV, "Scripts", "python.exe")]);
 }
-if (windows) candidates.push(["py", "-3"]);
-candidates.push(["python3"], ["python"]);
+candidates.push(["py", "-3"], ["python3"], ["python"]);
 const seen = new Set();
 for (const [program, ...prefix] of candidates) {
   const key = JSON.stringify([program, ...prefix]);

@@ -13,8 +13,6 @@ use sha2::{Digest, Sha256};
 use super::{RawOutputArtifact, ToolOutputArtifactId};
 
 pub use super::command_log_read::read_command_log;
-pub use super::command_log_read::read_command_log_cancellable;
-pub use super::command_log_read::read_command_log_with_limits;
 pub use super::command_log_read::read_command_log_with_origin;
 use abandoned::AbandonedRawOutput;
 use abandoned::AbandonedRawOutputJob;
@@ -55,15 +53,13 @@ impl RawOutputArtifactTask {
     /// does not claim that the file already exists or that capture succeeded.
     pub fn spawn_pending_with_id(
         state: Arc<Mutex<RawOutputArtifact>>,
-        ready: CancellationToken,
         id: ToolOutputArtifactId,
     ) -> Option<Self> {
         let target = state.try_lock().ok().map(|state| state.clone());
         if !matches!(target, Some(RawOutputArtifact::Pending { .. })) {
-            ready.cancel();
             return None;
         }
-        Self::spawn_with_target_and_id(Some(state), ready, target, Some(id))
+        Self::spawn_with_target_and_id(Some(state), CancellationToken::new(), target, Some(id))
     }
 
     pub fn spawn_with_target(
@@ -241,15 +237,10 @@ impl RawOutputArtifactTask {
         let file = OpenOptions::new().create_new(true).read(true).write(true).open(&self.path)?;
         // Retained receipts only read this plain log. Do not keep write access
         // alive after EOF: it would prevent recovery's immutable read pin.
-        // On Unix the writer holds an exclusive advisory lock until terminal
-        // publication. A status probe tries an exclusive independent lease;
-        // the retained read handle must not keep the write lease alive.
-        #[cfg(unix)]
-        file.try_lock()?;
-        let read_handle = match command_log_read_handle(&file, &self.path) {
+        let read_handle = match command_log_read_handle(&file) {
             Ok(handle) => handle,
             Err(error) => {
-                if let Err(cleanup_error) = discard_unpublished_command_log(&file, &self.path) {
+                if let Err(cleanup_error) = discard_unpublished_command_log(&file) {
                     tracing::warn!(%cleanup_error, "could not discard unpublished command log");
                 }
                 return Err(error);

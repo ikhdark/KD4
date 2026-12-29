@@ -37,7 +37,6 @@ _generation_inputs: ContextVar[dict[Path, bytes] | None] = ContextVar(
 _COMPATIBILITY = Path(__file__).with_name("compatibility")
 _EXPERIMENTAL_NOTIFICATIONS = _COMPATIBILITY / "experimental_notifications.json"
 _EXPERIMENTAL_OUTPUT_FIELDS = _COMPATIBILITY / "experimental_output_fields.json"
-_EXPERIMENTAL_REQUEST_VARIANTS = _COMPATIBILITY / "experimental_request_variants.json"
 
 
 def _read_generation_json(path: Path) -> Any:
@@ -873,7 +872,6 @@ def _preserve_inline_scalar_titles(schema: dict[str, Any]) -> None:
 def _preserve_schema_assertion_field_types(definitions: dict[str, Any]) -> None:
     """Keep SDK types for properties whose wire schemas add assertion-only conjuncts."""
     fields_by_type = {
-        "CapabilityRootLocation": ("path",),
         "ConfigWriteResponse": ("filePath",),
         "HookCompletedRunSummary": ("sourcePath",),
         "HookMetadata": ("sourcePath",),
@@ -966,14 +964,6 @@ def _retain_experimental_output_fields(definitions: dict[str, Any]) -> None:
             properties.setdefault(key, shape)
 
 
-def _retain_compatible_request_variants(definitions: dict[str, Any]) -> None:
-    """Keep negotiated requests available without widening the stable server export."""
-    for name, variants in _read_generation_json(_EXPERIMENTAL_REQUEST_VARIANTS).items():
-        current = definitions[name]["oneOf"]
-        existing = {_string_literal(variant["properties"]["type"]) for variant in current}
-        current.extend(v for v in variants if _string_literal(v["properties"]["type"]) not in existing)
-
-
 def _retain_legacy_directory_response(definitions: dict[str, Any]) -> None:
     """Accept both current pages and successful full listings from older runtimes."""
     response = definitions["FsReadDirectoryResponse"]
@@ -993,7 +983,6 @@ def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     schema = _read_generation_json(schema_bundle_path(schema_dir))
     definitions = schema["definitions"]
     _retain_experimental_output_fields(definitions)
-    _retain_compatible_request_variants(definitions)
     _retain_legacy_directory_response(definitions)
     _preserve_patterned_url_strings(definitions)
     _retain_experimental_notifications(definitions["ServerNotification"], definitions)
@@ -2236,7 +2225,6 @@ def generate_types_from_schema_dir(schema_dir: Path) -> None:
             schema_dir / "ServerNotification.json",
             _EXPERIMENTAL_NOTIFICATIONS,
             _EXPERIMENTAL_OUTPUT_FIELDS,
-            _EXPERIMENTAL_REQUEST_VARIANTS,
         )
         inputs = {path: path.read_bytes() for path in input_paths}
         staged_sdk = Path(td)

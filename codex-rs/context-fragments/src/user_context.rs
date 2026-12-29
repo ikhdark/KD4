@@ -14,14 +14,10 @@ pub const INSTRUCTIONS: Markers = ("# AGENTS.md instructions", "</INSTRUCTIONS>"
 pub const ENVIRONMENT: Markers = (ENVIRONMENT_CONTEXT_OPEN_TAG, ENVIRONMENT_CONTEXT_CLOSE_TAG);
 pub const ENVIRONMENT_TIME: Markers = ("<environment_time>", "</environment_time>");
 pub const SUBAGENTS: Markers = ("<subagents_context>", "</subagents_context>");
-pub const RECOMMENDED_PLUGINS: Markers = ("<recommended_plugins>", "</recommended_plugins>");
 pub const SHELL_COMMAND: Markers = ("<user_shell_command>", "</user_shell_command>");
 pub const TURN_ABORTED: Markers = ("<turn_aborted>", "</turn_aborted>");
-pub const SUBAGENT_NOTIFICATION: Markers = ("<subagent_notification>", "</subagent_notification>");
 pub const TASK_CAPSULE: Markers = ("<task_capsule_v1>", "</task_capsule_v1>");
-pub const TASK_STATE: Markers = ("<codex_task_state>", "</codex_task_state>");
 pub const INTERNAL_CONTEXT: Markers = ("<codex_internal_context", "</codex_internal_context>");
-const LEGACY_GOAL: Markers = ("<goal_context>", "</goal_context>");
 
 // Only these fragments are eligible for startup-context handling during compaction.
 const STARTUP: &[Markers] = &[
@@ -29,14 +25,11 @@ const STARTUP: &[Markers] = &[
     ENVIRONMENT,
     ENVIRONMENT_TIME,
     SUBAGENTS,
-    RECOMMENDED_PLUGINS,
 ];
 const RUNTIME: &[Markers] = &[
     SHELL_COMMAND,
     TURN_ABORTED,
-    SUBAGENT_NOTIFICATION,
     TASK_CAPSULE,
-    TASK_STATE,
 ];
 
 pub fn is_startup_contextual_user_fragment(part: &ContentItem) -> bool {
@@ -69,10 +62,6 @@ pub fn is_contextual_user_message_content(message: &[ContentItem]) -> bool {
 
 pub fn is_internal_context(text: &str) -> bool {
     let text = text.trim();
-    let (open, close) = LEGACY_GOAL;
-    if let Some(body) = text.strip_prefix(open).and_then(|body| body.strip_suffix(close)) {
-        return !body.contains(open) && !body.contains(close);
-    }
     let (open, close) = INTERNAL_CONTEXT;
     let Some((source, body)) = text
         .strip_prefix(open)

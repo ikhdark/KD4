@@ -51,7 +51,7 @@ pub(super) async fn drain_backlog(
     let first_hydration = open.before_delivery(hydrate_assignments(coordinator, &first_assignment_ids), cursor).await?
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
-                "wait_agent could not hydrate its first durable event page: {error}"
+                "agent_team/wait could not hydrate its first durable event page: {error}"
             ))
         })?;
     let mut drain = WakeEventDrain::new(scan.scan_cursor, first_page.clone(), first_hydration)
@@ -85,7 +85,7 @@ pub(super) async fn drain_backlog(
                     target: WAIT_TRACE_TARGET,
                     %error,
                     cursor = %next_cursor,
-                    "wait_agent backlog drain failed open after a durable page read error"
+                    "agent_team/wait backlog drain failed open after a durable page read error"
                 );
                 fail_open = true;
                 break;
@@ -113,7 +113,7 @@ pub(super) async fn drain_backlog(
                     target: WAIT_TRACE_TARGET,
                     %error,
                     cursor = %next_cursor,
-                    "wait_agent backlog drain failed open after assignment hydration failed"
+                    "agent_team/wait backlog drain failed open after assignment hydration failed"
                 );
                 fail_open = true;
                 break;
@@ -135,7 +135,7 @@ pub(super) async fn drain_backlog(
                     target: WAIT_TRACE_TARGET,
                     reason = message,
                     cursor = %next_cursor,
-                    "wait_agent backlog drain could not prove a safe continuation"
+                    "agent_team/wait backlog drain could not prove a safe continuation"
                 );
                 fail_open = true;
                 break;
@@ -158,7 +158,7 @@ pub(super) async fn drain_backlog(
                         tracing::debug!(
                             target: WAIT_TRACE_TARGET,
                             reason = message,
-                            "wait_agent backlog drain failed open at its final task revision fence"
+                            "agent_team/wait backlog drain failed open at its final task revision fence"
                         );
                         fail_open = true;
                     }
@@ -167,7 +167,7 @@ pub(super) async fn drain_backlog(
                     tracing::debug!(
                         target: WAIT_TRACE_TARGET,
                         %error,
-                        "wait_agent backlog drain failed open at its final task hydration fence"
+                        "agent_team/wait backlog drain failed open at its final task hydration fence"
                     );
                     fail_open = true;
                 }
@@ -179,7 +179,7 @@ pub(super) async fn drain_backlog(
         let hydration = open.before_delivery(hydrate_assignments(coordinator, &first_assignment_ids), cursor).await?
             .map_err(|error| {
                 FunctionCallError::RespondToModel(format!(
-                    "wait_agent could not fail open to its first durable event page: {error}"
+                    "agent_team/wait could not fail open to its first durable event page: {error}"
                 ))
             })?;
         drain = WakeEventDrain::new(scan.scan_cursor, first_page, hydration)

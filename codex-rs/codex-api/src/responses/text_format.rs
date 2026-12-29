@@ -123,26 +123,15 @@ fn sort_schema_string_set(value: &mut Value, schema_types: bool) {
     }
 }
 
-pub fn create_text_param_for_request(
-    verbosity: Option<VerbosityConfig>,
-    output_schema: &Option<Value>,
-    output_schema_strict: bool,
-) -> Option<TextControls> {
-    if verbosity.is_none() && output_schema.is_none() {
-        return None;
-    }
-
-    Some(TextControls {
-        verbosity: verbosity.map(std::convert::Into::into),
-        format: output_schema.as_ref().map(|schema| {
-            let mut schema = schema.clone();
-            canonicalize_output_schema(&mut schema);
-            TextFormat {
-                r#type: TextFormatType::JsonSchema,
-                strict: output_schema_strict,
-                schema: Arc::new(schema),
-                name: "codex_output_schema".to_string(),
-            }
+pub fn output_schema_text(mut schema: Value) -> TextControls {
+    canonicalize_output_schema(&mut schema);
+    TextControls {
+        verbosity: None,
+        format: Some(TextFormat {
+            r#type: TextFormatType::JsonSchema,
+            strict: true,
+            schema: Arc::new(schema),
+            name: "codex_output_schema".to_string(),
         }),
-    })
+    }
 }

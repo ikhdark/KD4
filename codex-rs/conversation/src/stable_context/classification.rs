@@ -9,8 +9,6 @@ use super::PERMISSIONS_REMOVED;
 use super::REPOSITORY_CLOSE_TAG;
 use super::REPOSITORY_OPEN_TAG;
 use super::ROOT_COORDINATOR_PREFIX;
-use super::ROOT_ORCHESTRATION_CLOSE_TAG;
-use super::ROOT_ORCHESTRATION_OPEN_TAG;
 use super::StableContextKind;
 use super::StableContextSlot;
 use super::SUBAGENTS_REMOVED;
@@ -26,31 +24,18 @@ use crate::context::ContextualUserFragment;
 use crate::context::ModelSwitchInstructions;
 use crate::context::PermissionsInstructions;
 use crate::context::PersonalitySpecInstructions;
-use crate::context::UserInstructions;
 use crate::context::desktop_instructions;
 use crate::context::world_state::EnvironmentTimeState;
 use crate::stable_context::turn_contribution;
 use crate::stable_context::turn_contribution::parse_turn_contribution;
-pub(super) use crate::stable_context::replayed::retired_developer_notice;
-pub(super) use crate::stable_context::replayed::retired_instructions;
-pub(super) use crate::stable_context::replayed::retired_plugin_hint;
-pub(super) use crate::stable_context::replayed::retired_selection;
-
-/// Frozen: opens the AGENTS.md observation that saved sessions carry beside the unchanged-body notice.
-const SAVED_OBSERVATION_OPEN: &str = "\n\n<AGENTS_MD_OBSERVATION>\n";
-/// Frozen: closes `SAVED_OBSERVATION_OPEN`.
-const SAVED_OBSERVATION_CLOSE: &str = "\n</AGENTS_MD_OBSERVATION>";
 
 const USER_WRAPPERS: &[(Markers, StableContextSlot)] = &[
     (user_context::ENVIRONMENT, StableContextSlot::Environment),
     (user_context::SUBAGENTS, StableContextSlot::Subagents),
-    (user_context::TASK_STATE, StableContextSlot::TaskState),
-    (user_context::RECOMMENDED_PLUGINS, StableContextSlot::RecommendedPlugins),
 ];
 
 fn developer_wrappers() -> impl Iterator<Item = (Markers, StableContextSlot)> {
     [
-        ((ROOT_ORCHESTRATION_OPEN_TAG, ROOT_ORCHESTRATION_CLOSE_TAG), StableContextSlot::RootCoordinator),
         ((APPS_INSTRUCTIONS_OPEN_TAG, APPS_INSTRUCTIONS_CLOSE_TAG), StableContextSlot::Apps),
         ((PLUGINS_INSTRUCTIONS_OPEN_TAG, PLUGINS_INSTRUCTIONS_CLOSE_TAG), StableContextSlot::Plugins),
         (PermissionsInstructions::type_markers(), StableContextSlot::Permissions),
@@ -130,14 +115,13 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
     }
     if role == "user"
         && marked(text, REPOSITORY_OPEN_TAG, REPOSITORY_CLOSE_TAG)
-        && !text.contains(UserInstructions::LEGACY_OBSERVATION_BODY)
     {
         return Some(StableTextClassification::inline(
             StableContextSlot::Repository,
         ));
     }
     if role == "user" {
-        // Time uses the stricter single-fragment grammar, unlike the legacy envelopes.
+        // Time uses a stricter single-fragment grammar than the envelopes below.
         if EnvironmentTimeState::matches_text(text) {
             return Some(StableTextClassification::inline(StableContextSlot::EnvironmentTime));
         }
@@ -182,39 +166,6 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
     developer_wrappers().find_map(|((open, close), slot)| {
         marked(text, open, close).then_some(StableTextClassification::inline(slot))
     })
-}
-
-// A legacy freshness notice has the repository envelope, but neither replaces
-// the instruction body nor makes other repository fragments ambiguous.
-pub(super) fn is_legacy_repository_observation(role: &str, text: &str) -> bool {
-    if role != "user" {
-        return false;
-    }
-    let Some(envelope) = text
-        .trim()
-        .strip_prefix(REPOSITORY_OPEN_TAG)
-        .and_then(|text| text.strip_suffix(UserInstructions::LEGACY_OBSERVATION_BODY))
-        .and_then(|text| text.strip_suffix("\n\n"))
-    else {
-        return false;
-    };
-    let heading = if let Some((heading, observation)) =
-        envelope.split_once(SAVED_OBSERVATION_OPEN)
-    {
-        let Some(observation) = observation.strip_suffix(SAVED_OBSERVATION_CLOSE) else {
-            return false;
-        };
-        if observation.contains(['<', '>']) {
-            return false;
-        }
-        heading
-    } else {
-        envelope
-    };
-    heading.is_empty()
-        || heading.strip_prefix(" for ").is_some_and(|directory| {
-            !directory.is_empty() && !directory.contains(['<', '>'])
-        })
 }
 
 pub(super) fn known_open_marker_kind(text: &str) -> Option<StableContextKind> {

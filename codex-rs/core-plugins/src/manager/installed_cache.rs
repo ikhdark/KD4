@@ -203,7 +203,7 @@ impl PluginsManager {
 
     /// Arms the startup seed for the account that plugin startup observes, unless
     /// an observation is already cached or a seed is armed.
-    pub fn arm_remote_installed_plugins_seed(
+    pub(super) fn arm_remote_installed_plugins_seed(
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
@@ -307,16 +307,12 @@ impl PluginsManager {
 
     pub fn build_remote_installed_plugin_marketplaces_from_cache(
         &self,
-        visible_marketplaces: &[&str],
     ) -> Option<Vec<crate::remote::RemoteMarketplace>> {
         let plugins = self.remote_installed_plugins_at_observation(None, None)?;
-        Some(crate::remote::group_remote_installed_plugins_by_marketplaces(
-            &plugins,
-            visible_marketplaces,
-        ))
+        Some(crate::remote::group_remote_installed_plugins_by_marketplaces(&plugins))
     }
 
-    pub(super) fn remote_installed_plugins_at_observation(
+    fn remote_installed_plugins_at_observation(
         &self,
         generation: Option<u64>,
         ticket: Option<u64>,
@@ -339,8 +335,7 @@ impl PluginsManager {
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
-        visible_marketplaces: &[&str],
-        on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+        on_effective_plugins_changed: Arc<dyn Fn() + Send + Sync + 'static>,
     ) -> Result<crate::remote::RemoteMarketplaceListOutcome, RemotePluginCatalogError> {
         let generation = self
             .remote_installed_plugins_cache_generation
@@ -370,7 +365,6 @@ impl PluginsManager {
             return Ok(crate::remote::RemoteMarketplaceListOutcome {
                 marketplaces: crate::remote::group_remote_installed_plugins_by_marketplaces(
                     &plugins,
-                    visible_marketplaces,
                 ),
                 failures,
                 ..Default::default()
@@ -379,7 +373,7 @@ impl PluginsManager {
         let seed = crate::remote::remote_installed_plugins_seed_entries(&plugins);
         let changed = self.write_remote_installed_plugins_cache_if_generation(plugins, generation, ticket)
             .ok_or_else(superseded)?;
-        if changed && let Some(on_effective_plugins_changed) = on_effective_plugins_changed {
+        if changed {
             on_effective_plugins_changed();
         }
         self.persist_remote_installed_plugins_seed(&config.chatgpt_base_url, auth, ticket, seed);
@@ -388,9 +382,7 @@ impl PluginsManager {
         let observed = self.remote_installed_plugins_at_observation(Some(generation), Some(ticket))
             .ok_or_else(superseded)?;
         Ok(crate::remote::RemoteMarketplaceListOutcome {
-            marketplaces: crate::remote::group_remote_installed_plugins_by_marketplaces(
-                &observed, visible_marketplaces,
-            ),
+            marketplaces: crate::remote::group_remote_installed_plugins_by_marketplaces(&observed),
             ..Default::default()
         })
     }
@@ -457,9 +449,9 @@ impl PluginsManager {
             // is empty for both). A first fetch that matches records the
             // observation without invalidating loaded plugins or notifying an
             // effective change. Readers that distinguish an absent cache from an
-            // empty one (remote marketplace listing, remote discoverable
-            // suggestions, and the app-server installed-marketplace read that
-            // fetches when the cache is absent) read this cache live on each request.
+            // empty one (remote marketplace listing and the app-server
+            // installed-marketplace read that fetches when the cache is absent)
+            // read this cache live on each request.
             None if seed.as_ref().map_or(plugins.is_empty(), |seed| {
                 seed[..] == crate::remote::remote_installed_plugins_seed_entries(&plugins)[..]
             }) =>

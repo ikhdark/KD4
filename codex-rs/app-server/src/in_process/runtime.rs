@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::CONTROL_REQUEST_CAPACITY;
+use super::IN_PROCESS_CHANNEL_CAPACITY;
 use super::IN_PROCESS_CONNECTION_ID;
 use super::InProcessClientHandle;
 use super::InProcessClientMessage;
@@ -28,6 +29,7 @@ use codex_app_server_handlers::MessageProcessorArgs;
 use codex_app_server_transport::ControlReserveSender;
 use codex_core::resolve_installation_id;
 use codex_login::AuthManager;
+use codex_protocol::protocol::SessionSource;
 use tokio::sync::mpsc;
 use tokio::task::JoinError;
 use tokio::task::JoinHandle;
@@ -55,7 +57,6 @@ pub(super) struct EmbeddedRuntime {
     pub(super) outgoing_message_sender: Arc<OutgoingMessageSender>,
     pub(super) delivery_failure: CancellationToken,
     pub(super) pending: PendingRequests,
-    pub(super) channel_capacity: usize,
     pub(super) tasks: RuntimeTasks,
 }
 
@@ -93,23 +94,19 @@ impl EmbeddedRuntime {
 pub(super) async fn start_uninitialized(
     args: InProcessStartArgs,
 ) -> IoResult<InProcessClientHandle> {
-    let channel_capacity = args.channel_capacity.max(1);
-    let reserved_capacity = channel_capacity.checked_add(CONTROL_REQUEST_CAPACITY)
-        .filter(|&capacity| capacity <= tokio::sync::Semaphore::MAX_PERMITS)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput,
-            "channel_capacity plus control reserve exceeds Tokio's permit limit"))?;
     let installation_id = resolve_installation_id(&args.config.codex_home).await?;
     // Shutdown can run before the spawned message processor is ready.
     let _ = codex_protocol::timing::observations::prepare_runtime_async_lane();
     let (client_tx, client_rx) = ControlReserveSender::<InProcessClientMessage>::channel(
-        reserved_capacity,
+        IN_PROCESS_CHANNEL_CAPACITY + CONTROL_REQUEST_CAPACITY,
     );
-    let (event_tx, event_rx) = mpsc::channel::<QueuedEvent>(channel_capacity);
+    let (event_tx, event_rx) = mpsc::channel::<QueuedEvent>(IN_PROCESS_CHANNEL_CAPACITY);
 
     let runtime_handle = tokio::spawn(async move {
-        let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(channel_capacity);
+        let (outgoing_tx, outgoing_rx) =
+            mpsc::channel::<OutgoingEnvelope>(IN_PROCESS_CHANNEL_CAPACITY);
         let (notification_tx, notification_rx) =
-            mpsc::channel::<OutgoingEnvelope>(channel_capacity);
+            mpsc::channel::<OutgoingEnvelope>(IN_PROCESS_CHANNEL_CAPACITY);
         let auth_manager = AuthManager::shared_from_config(args.config.as_ref()).await;
         let analytics_events_client =
             analytics_events_client_from_config(Arc::clone(&auth_manager), args.config.as_ref());
@@ -118,7 +115,8 @@ pub(super) async fn start_uninitialized(
                 .with_notification_sender(notification_tx),
         );
 
-        let (writer_tx, writer_rx) = mpsc::channel::<QueuedOutgoingMessage>(channel_capacity);
+        let (writer_tx, writer_rx) =
+            mpsc::channel::<QueuedOutgoingMessage>(IN_PROCESS_CHANNEL_CAPACITY);
         let outbound = NegotiatedOutput::new();
         let delivery_failure = CancellationToken::new();
         outgoing_message_sender
@@ -146,8 +144,6 @@ pub(super) async fn start_uninitialized(
             args.loader_overrides,
             args.strict_config,
             args.cloud_config_bundle,
-            args.arg0_paths.clone(),
-            args.thread_config_loader,
         );
         let requirements_shutdown = delivery_failure.child_token();
         let _requirements_lifetime = requirements_shutdown.clone().drop_guard();
@@ -157,12 +153,11 @@ pub(super) async fn start_uninitialized(
                 .recheck_requirements_after_identity_completion(
                     Arc::clone(&auth_manager),
                     args.config.chatgpt_base_url.clone(),
-                    args.config.http_client_factory(),
                     requirements_shutdown,
                 ),
         );
         let (processor_tx, mut processor_rx) = ControlReserveSender::<ProcessorCommand>::channel(
-            reserved_capacity,
+            IN_PROCESS_CHANNEL_CAPACITY + CONTROL_REQUEST_CAPACITY,
         );
         let processor_shutdown = CancellationToken::new();
         let stop_processor = processor_shutdown.clone();
@@ -172,19 +167,18 @@ pub(super) async fn start_uninitialized(
             let processor_args = MessageProcessorArgs {
                 outgoing: Arc::clone(&processor_outgoing),
                 analytics_events_client,
-                arg0_paths: args.arg0_paths,
                 config: args.config,
                 config_manager,
                 environment_manager: args.environment_manager,
-                log_db: args.log_db,
+                log_db: None,
                 state_db: args.state_db,
-                config_warnings: args.config_warnings,
-                session_source: args.session_source,
+                // The thread reports what loading the configuration found.
+                config_warnings: Vec::new(),
+                session_source: SessionSource::Exec,
                 auth_manager,
                 installation_id,
                 rpc_transport: AppServerRpcTransport::InProcess,
                 remote_control_handle: None,
-                plugin_startup_tasks: crate::PluginStartupTasks::Start,
             };
             run_processor(processor_args, &mut processor_rx, &stop_processor, &outbound).await
         });
@@ -199,7 +193,6 @@ pub(super) async fn start_uninitialized(
             outgoing_message_sender,
             delivery_failure,
             pending: PendingRequests::default(),
-            channel_capacity,
             tasks: RuntimeTasks {
                 notification: notification_handle,
                 notification_result: None,

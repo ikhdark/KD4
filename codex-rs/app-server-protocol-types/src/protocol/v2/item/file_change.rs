@@ -12,7 +12,7 @@ use ts_rs::TS;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FileUpdateChange {
-    /// Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.
+    /// Display spelling. Prefer `pathUri` for non-Unicode native paths.
     pub path: String,
     /// Lossless identity when native path text cannot be represented in JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,7 +30,7 @@ pub enum PatchChangeKind {
     Add,
     Delete,
     Update {
-        /// Legacy display spelling of the rename destination, or null for an in-place update.
+        /// Display spelling of the rename destination, or null for an in-place update.
         move_path: Option<PathBuf>,
         /// Lossless destination identity when `move_path` does not round-trip.
         #[serde(default, rename = "movePathUri", skip_serializing_if = "Option::is_none")]

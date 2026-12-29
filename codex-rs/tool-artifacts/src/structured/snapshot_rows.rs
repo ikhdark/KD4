@@ -1,29 +1,25 @@
-//! Lazy JSON trees and record checkpoints scoped to one immutable snapshot.
+//! Lazy JSON trees scoped to one immutable snapshot.
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::mem::size_of;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Format, Rows, SELECTION_CANCELLED, check_document_size, delimited_reader, delimited_row,
-    json_rows, row_read_failed, skip_jsonl_rows,
+    Format, Rows, SELECTION_CANCELLED, check_document_size, json_rows, skip_jsonl_rows,
 };
 
-/// Pure checkpoints owned by one immutable observation, never by a path or a
-/// caller-provided offset. The on-wire continuation still carries start_row.
+/// Owned by one immutable observation, never by a path or a caller-provided
+/// offset. The on-wire continuation still carries start_row.
 #[derive(Default)]
 pub(crate) struct SnapshotRows {
     json: OnceLock<Result<Value, String>>,
-    delimited: [Mutex<BTreeMap<usize, csv::Position>>; 2],
 }
 
 const MAX_CACHED_JSON_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_JSON_TREE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_RECORD_CHECKPOINTS: usize = 1024;
 
 /// Reserve for the lazy tree at snapshot admission, not after readers already
 /// share the snapshot. The same bound below controls whether a parse is kept.
@@ -113,74 +109,30 @@ pub(super) fn snapshot_rows<'a>(
     }
     if format == Format::Jsonl {
         // Snapshots without a dense line index can still be read. Check
-        // cancellation between source rows while locating a legacy cursor.
+        // cancellation between source rows while locating the start row.
         let mut reader = StructuredDocumentReader { input: Cursor::new(bytes), cancellation };
         skip_jsonl_rows(&mut reader, start_row - 1, cancellation)?;
         return Ok(Rows::Jsonl(reader));
     }
     check_document_size(bytes)?;
-    if format == Format::Json {
-        let reservation = snapshot_json_retention_reservation(bytes.len());
-        let cache = cache.filter(|_| reservation != 0);
-        let ready = if let Some(ready) = cache.and_then(|cache| cache.json.get()) {
-            Cow::Borrowed(ready.as_ref().map_err(Clone::clone)?)
-        } else {
-            let parsed = parse_snapshot_json(bytes, cancellation);
-            let retain = cache.is_some() && fits_json_retention(&parsed, reservation, cancellation);
-            // Never publish a cancellation-dependent failure in immutable state.
-            if cancelled(cancellation) {
-                return Err(SELECTION_CANCELLED.into());
-            }
-            if let Some(cache) = cache.filter(|_| retain) {
-                Cow::Borrowed(cache.json.get_or_init(|| parsed).as_ref().map_err(Clone::clone)?)
-            } else {
-                Cow::Owned(parsed?)
-            }
-        };
-        return json_rows(ready, pointer, start_row - 1);
-    }
-    let (mut csv, headers) = delimited_reader(
-        StructuredDocumentReader { input: Cursor::new(bytes), cancellation },
-        format,
-    )?;
-    let checkpoints = cache.map(|cache| &cache.delimited[usize::from(format == Format::Tsv)]);
-    let mut row = 1;
-    if let Some((nearest, position)) = checkpoints.and_then(|entries| {
-        entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .range(..=start_row).next_back().map(|(&row, position)| (row, position.clone()))
-    }) {
-        csv.seek(position).map_err(row_read_failed)?;
-        row = nearest;
-    }
-    let mut record = csv::StringRecord::new();
-    while row < start_row {
+    let reservation = snapshot_json_retention_reservation(bytes.len());
+    let cache = cache.filter(|_| reservation != 0);
+    let ready = if let Some(ready) = cache.and_then(|cache| cache.json.get()) {
+        Cow::Borrowed(ready.as_ref().map_err(Clone::clone)?)
+    } else {
+        let parsed = parse_snapshot_json(bytes, cancellation);
+        let retain = cache.is_some() && fits_json_retention(&parsed, reservation, cancellation);
+        // Never publish a cancellation-dependent failure in immutable state.
         if cancelled(cancellation) {
             return Err(SELECTION_CANCELLED.into());
         }
-        if matches!(csv.read_record(&mut record), Ok(false)) {
-            return Ok(Rows::Document(Box::new(std::iter::empty())));
+        if let Some(cache) = cache.filter(|_| retain) {
+            Cow::Borrowed(cache.json.get_or_init(|| parsed).as_ref().map_err(Clone::clone)?)
+        } else {
+            Cow::Owned(parsed?)
         }
-        row += 1;
-    }
-    Ok(Rows::Document(Box::new(std::iter::from_fn(move || {
-        // An unselective filter may scan millions of records. Keep a bounded
-        // seek distance without locking the cache for every examined row.
-        if let Some(entries) = checkpoints
-            && (row == start_row || row % 128 == 0)
-        {
-            let mut entries = entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if entries.len() == MAX_RECORD_CHECKPOINTS && !entries.contains_key(&row) {
-                entries.pop_first();
-            }
-            entries.insert(row, csv.position().clone());
-        }
-        row = row.saturating_add(1);
-        match csv.read_record(&mut record) {
-            Ok(false) => None,
-            Err(error) => Some(Err(error.to_string())),
-            Ok(true) => Some(Ok(Cow::Owned(delimited_row(&headers, &record)))),
-        }
-    }))))
+    };
+    json_rows(ready, pointer, start_row - 1)
 }
 
 pub(super) fn parse_snapshot_json(
@@ -228,11 +180,5 @@ impl BufRead for StructuredDocumentReader<'_> {
 
     fn consume(&mut self, count: usize) {
         self.input.consume(count);
-    }
-}
-
-impl std::io::Seek for StructuredDocumentReader<'_> {
-    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
-        self.input.seek(position)
     }
 }

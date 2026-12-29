@@ -185,7 +185,6 @@ impl ClaudeHooksEngine {
             plugin_hook_sources,
             plugin_hook_load_warnings,
             bypass_hook_trust,
-            discovery::DiscoveryMode::Runtime,
         );
         Self {
             handlers: discovered.handlers.into(),

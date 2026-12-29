@@ -32,7 +32,7 @@ def _dependency_hint(package: str) -> str:
     return (
         "Activate the repo-selected environment first, then install it with "
         f"`uv pip install {package}`. If this repo uses a local virtualenv, start with "
-        "`source .venv/bin/activate`; otherwise use this repo's configured shared fallback "
+        "`.venv\\Scripts\\Activate.ps1`; otherwise use this repo's configured shared fallback "
         "environment."
     )
 
@@ -340,10 +340,8 @@ def _remove_chroma_key(args: argparse.Namespace) -> None:
             os.fsync(output.fileno())
         if args.force:
             os.replace(staged, target)
-        elif os.name == "nt":
-            os.rename(staged, target)
         else:
-            os.link(staged, target)
+            os.rename(staged, target)
     except FileExistsError:
         _die(f"Output already exists: {out} (use --force to overwrite)")
     finally:

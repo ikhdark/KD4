@@ -54,7 +54,6 @@ impl TurnTimingState {
         let mut state = self.state();
         if state.completed_snapshot.is_some() { return; }
         let start_ns = codex_protocol::timing::process_monotonic_ns_at(started)
-            .filter(|_| self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id()))
             .and_then(|at| at.checked_sub(state.started_sample?.time.monotonic_ns));
         let end_ms = state.started_sample.and_then(|start| self.clock.sample().time.monotonic_ns
             .checked_sub(start.time.monotonic_ns)).map(u128_to_u64_ms);
@@ -69,7 +68,7 @@ impl TurnTimingState {
         capture.context_retirements.insert(event.to_owned(), Arc::new(json!({
             "event_id":event, "after_request_id":preceding,
             "start_ms":start_ns.map(u128_to_u64_ms), "end_ms":end_ms,
-            "clock_id":self.clock.domain_id(), "facts":facts,
+            "clock_id":codex_protocol::timing::process_clock_domain_id(), "facts":facts,
         })));
     }
 

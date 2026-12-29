@@ -43,11 +43,11 @@ pub(super) async fn report_pass(
     timer: Option<codex_otel::Timer>,
     stats: BackfillStats,
     report: BackfillPassReport,
-    payload_gaps: usize,
+    unreadable: usize,
 ) {
     info!(target: super::super::LOG_TARGET,
-        "state db backfill scanned={}, extracted={}, unchanged={}, upserted={}, failed={}, payload_gaps={}",
-        stats.scanned, report.extracted, report.unchanged, stats.upserted, stats.failed, payload_gaps
+        "state db backfill scanned={}, extracted={}, unchanged={}, upserted={}, failed={}, unreadable={}",
+        stats.scanned, report.extracted, report.unchanged, stats.upserted, stats.failed, unreadable
     );
     if metric_client.is_some() || timer.is_some() {
         // SDK instrument creation and measurement may take shared SDK locks or

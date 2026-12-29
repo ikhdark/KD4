@@ -12,7 +12,6 @@ use std::sync::atomic::Ordering;
 
 use crate::auth::AuthDotJson;
 use crate::auth::PreparedAuthCommit;
-use crate::outbound_proxy::AuthRouteConfig;
 use crate::success_page::LoginSuccessPage;
 use crate::token_data::TokenData;
 use crate::token_data::jwt_auth_claims;
@@ -33,11 +32,9 @@ pub struct ServerOptions {
     pub issuer: String,
     pub port: u16,
     pub open_browser: bool,
-    pub force_state: Option<String>,
     pub forced_chatgpt_workspace_id: Option<Vec<String>>,
     pub codex_streamlined_login: bool,
     pub login_success_page: LoginSuccessPage,
-    pub auth_route_config: AuthRouteConfig,
 }
 
 impl ServerOptions {
@@ -46,7 +43,6 @@ impl ServerOptions {
         codex_home: PathBuf,
         client_id: String,
         forced_chatgpt_workspace_id: Option<Vec<String>>,
-        auth_route_config: AuthRouteConfig,
     ) -> Self {
         Self {
             codex_home,
@@ -54,11 +50,9 @@ impl ServerOptions {
             issuer: DEFAULT_ISSUER.to_string(),
             port: DEFAULT_PORT,
             open_browser: true,
-            force_state: None,
             forced_chatgpt_workspace_id,
             codex_streamlined_login: false,
             login_success_page: LoginSuccessPage::default(),
-            auth_route_config,
         }
     }
 }

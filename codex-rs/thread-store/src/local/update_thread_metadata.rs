@@ -61,7 +61,7 @@ pub(super) async fn update_thread_metadata_applied(
     .await?;
     if updated.is_some() {
         // The commit is complete. Live callers discard the summary, so do not reread the
-        // rollout or legacy name index solely to construct it while holding their mutex.
+        // rollout solely to construct it while holding their mutex.
         return Ok(true);
     }
 
@@ -205,14 +205,17 @@ async fn update_thread_metadata_owned(
                 format!("thread {thread_id} has multiple rollout copies")
             })?;
         }
-        resolve_rollout_path(
+        let resolved = resolve_rollout_path(
             store,
             thread_id,
             params.include_archived,
             /*require_materialized*/ false,
         )
-        .await?
-        .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?
+        .await?;
+        match resolved {
+            Some(resolved) => resolved,
+            None => return Err(read_thread::absent_thread(store, thread_id).await),
+        }
     };
 
     // Establish only a missing baseline. Never reload older rollout facts

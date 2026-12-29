@@ -15,7 +15,7 @@ pub(super) struct OwnerNames<'s> {
     // Borrow names along the current traversal path. PowerShell blocks need
     // no parent rewalk or inference about runtime command visibility.
     shell_owners: Vec<(u32, powershell::Declaration<'s>)>,
-    test_contexts: HashMap<usize, (bool, bool)>,
+    test_contexts: HashMap<usize, bool>,
 }
 
 /// The item to name, before its owners are known.
@@ -36,12 +36,11 @@ pub(super) struct ItemIdentity {
     /// An owner header used for the qualified name has errors.
     pub(super) owner_syntax_error: bool,
     pub(super) in_test_context: bool,
-    pub(super) in_test_cfg: bool,
 }
 
 impl<'s> OwnerNames<'s> {
-    pub(super) fn remember_test_context(&mut self, node: tree_sitter::Node<'_>, context: bool, cfg: bool) {
-        self.test_contexts.insert(node.id(), (context, cfg));
+    pub(super) fn remember_test_context(&mut self, node: tree_sitter::Node<'_>, context: bool) {
+        self.test_contexts.insert(node.id(), context);
     }
 
     /// Return None when the deadline or the outline budget ends the walk.
@@ -57,7 +56,6 @@ impl<'s> OwnerNames<'s> {
         let javascript = language.is_javascript();
         let NamedItem { node, depth, kind, name, enclosure_only, declaration } = item;
         let mut in_test_context = false;
-        let mut in_test_cfg = false;
         let mut syntax_error = false;
         let mut qualifiers = Vec::new();
         let mut trait_alias = None;
@@ -80,10 +78,7 @@ impl<'s> OwnerNames<'s> {
             if Instant::now() >= deadline {
                 return None;
             }
-            if let Some(&(parent_test_context, parent_test_cfg)) = self.test_contexts.get(&parent.id()) {
-                in_test_context |= parent_test_context;
-                in_test_cfg |= parent_test_cfg;
-            }
+            in_test_context |= self.test_contexts.get(&parent.id()).is_some_and(|context| *context);
             if matches!(
                 parent.kind(),
                 "impl_item"
@@ -198,8 +193,7 @@ impl<'s> OwnerNames<'s> {
             alias.push(name.to_owned());
             alias.join("::")
         });
-        // Keep outline names compatible while giving impl blocks a
-        // selectable identity distinct from the type definition.
+        // Give impl blocks a selectable identity distinct from the type definition.
         qualifiers.push(if kind == "impl" {
             match node.child_by_field_name("trait") {
                 Some(trait_name) => {
@@ -230,7 +224,6 @@ impl<'s> OwnerNames<'s> {
             trait_method_alias,
             owner_syntax_error: syntax_error,
             in_test_context,
-            in_test_cfg,
         })
     }
 }

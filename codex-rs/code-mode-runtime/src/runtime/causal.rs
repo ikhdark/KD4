@@ -7,7 +7,6 @@
 mod aggregates;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use super::RuntimeState;
 pub(super) use aggregates::aggregate;
@@ -16,9 +15,6 @@ const LIMIT: usize = 8192;
 const AGGREGATE_DEPTH: usize = 16;
 const WALK_STEPS: usize = LIMIT;
 const MAX_PREDECESSORS: usize = 128;
-const MAX_GRAPH_NESTING: usize = 32;
-
-type Frontier = Arc<[String]>;
 
 #[derive(Clone, Copy)]
 enum AggregateKind {
@@ -68,33 +64,7 @@ struct Promise {
     parent: Option<usize>,
     tool: Option<String>,
     helper: Option<String>,
-    graph: Option<String>,
     aggregate: Option<Aggregate>,
-}
-
-struct Graph {
-    nodes: Vec<GraphNode>,
-    entry: Option<Frontier>,
-    parent: Option<GraphContext>,
-    completed: Option<Frontier>,
-}
-
-struct GraphNode {
-    deps: Vec<u8>,
-    calls: Option<Vec<String>>,
-    finished: bool,
-    frontier: Option<Frontier>,
-}
-
-#[derive(Clone)]
-struct GraphContext {
-    graph: String,
-    index: u8,
-}
-
-fn graph_context(context: &str) -> Option<(&str, u8)> {
-    let (graph, index, _) = super::observation_callbacks::graph_tag(context)?;
-    Some((graph, index.parse().ok()?))
 }
 
 #[derive(Default)]
@@ -105,11 +75,8 @@ pub(super) struct Capture {
     stack: Vec<Reaction>,
     received: u64,
     dropped: bool,
-    graphs: BTreeMap<String, Graph>,
-    graph_nodes: usize,
     helpers: BTreeMap<String, Option<Vec<String>>>,
     helper_calls: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    helper_graphs: BTreeMap<String, GraphContext>,
     waking: Option<String>,
 }
 
@@ -121,9 +88,6 @@ impl Capture {
         if self.dropped { return; }
         if self.helpers.len() >= 1024 { self.dropped = true; return; }
         let predecessors = self.context_predecessors(context);
-        if let Some(parent) = self.enclosing_graph(context) {
-            self.helper_graphs.insert(id.clone(), parent);
-        }
         self.helpers.insert(id, predecessors);
     }
 
@@ -157,130 +121,12 @@ impl Capture {
         (result.len() <= MAX_PREDECESSORS).then(|| result.into_iter().collect())
     }
 
-    fn enclosing_graph(&self, context: Option<&str>) -> Option<GraphContext> {
-        let context = context?;
-        if context.starts_with("helper-") {
-            let (group, _) = context.rsplit_once('/')?;
-            return self.helper_graphs.get(group).cloned();
-        }
-        let (graph, index) = graph_context(context)?;
-        self.graphs.get(graph)?.nodes.get(usize::from(index))?;
-        Some(GraphContext { graph: graph.to_owned(), index })
-    }
-
     fn context_predecessors(&self, context: Option<&str>) -> Option<Vec<String>> {
         if self.dropped { return None; }
-        if let Some(context) = context {
-            if context.starts_with("helper-") {
-                return self.helper_predecessors(context);
-            }
-            if let Some((id, index)) = graph_context(context) {
-                let graph = self.graphs.get(id)?;
-                let node = graph.nodes.get(usize::from(index))?;
-                // On subsequent calls only the promise reaction may prove
-                // which earlier result, if any, was consumed.
-                if !node.finished && node.calls.as_ref()?.is_empty() {
-                    return Self::graph_inputs(graph, node).map(|frontier| frontier.to_vec());
-                }
-            }
+        match context {
+            Some(context) if context.starts_with("helper-") => self.helper_predecessors(context),
+            _ => self.predecessors(),
         }
-        self.predecessors()
-    }
-
-    pub(super) fn graph(&mut self, id: &str, deps: Vec<Vec<u8>>, context: Option<&str>) {
-        if self.dropped { return; }
-        if self.graph_nodes + deps.len() > LIMIT {
-            self.dropped = true;
-            return;
-        }
-        self.graph_nodes += deps.len();
-        let entry = self.context_predecessors(context).map(Frontier::from);
-        let parent = self.enclosing_graph(context);
-        self.graphs.insert(id.to_owned(), Graph {
-            nodes: deps.into_iter().map(|deps| GraphNode {
-                deps, calls: Some(Vec::new()), finished: false, frontier: None,
-            }).collect(),
-            entry,
-            parent,
-            completed: None,
-        });
-    }
-
-    fn merge_frontiers<'a>(
-        frontiers: impl IntoIterator<Item = Option<&'a Frontier>>,
-    ) -> Option<Frontier> {
-        let mut tools = BTreeSet::new();
-        for frontier in frontiers {
-            tools.extend(frontier?.iter());
-            if tools.len() > MAX_PREDECESSORS { return None; }
-        }
-        Some(tools.into_iter().cloned().collect::<Vec<_>>().into())
-    }
-
-    fn graph_inputs(graph: &Graph, node: &GraphNode) -> Option<Frontier> {
-        match node.deps.as_slice() {
-            [] => graph.entry.clone(),
-            [dep] => graph.nodes.get(usize::from(*dep))?.frontier.clone(),
-            deps => Self::merge_frontiers(deps.iter().map(|&dep| {
-                graph.nodes.get(usize::from(dep))?.frontier.as_ref()
-            })),
-        }
-    }
-
-    pub(super) fn graph_finished(&mut self, id: &str, index: u8) {
-        if self.dropped { return; }
-        let Some(graph) = self.graphs.get_mut(id) else { return; };
-        let i = usize::from(index);
-        let Some(node) = graph.nodes.get(i) else { return; };
-        let inputs = node.calls.as_ref().filter(|calls| calls.is_empty())
-            .and_then(|_| Self::graph_inputs(graph, node));
-        let node = &mut graph.nodes[i];
-        if node.finished { return; }
-        node.finished = true;
-        node.frontier = match node.calls.take() {
-            Some(calls) if calls.is_empty() => inputs,
-            Some(calls) => Some(calls.into()),
-            None => None,
-        };
-    }
-
-    pub(super) fn graph_finished_all(&mut self, id: &str) {
-        if self.dropped { return; }
-        let Some(graph) = self.graphs.get_mut(id) else { return; };
-        // Skipped nodes never entered. Summarize the completed leaves rather
-        // than making all prior nodes (including ancestors) direct predecessors.
-        let mut consumed = [false; 256];
-        for node in graph.nodes.iter().filter(|node| node.finished) {
-            for &dep in &node.deps {
-                consumed[usize::from(dep)] = true;
-            }
-        }
-        let mut leaves = graph.nodes.iter().zip(consumed)
-            .filter(|(node, consumed)| node.finished && !*consumed)
-            .map(|(node, _)| node.frontier.as_ref());
-        graph.completed = leaves.next().and_then(|first| {
-            Self::merge_frontiers(std::iter::once(first).chain(leaves))
-        });
-    }
-
-    fn graph_call(&mut self, mut context: GraphContext, id: &str) {
-        for _ in 0..MAX_GRAPH_NESTING {
-            let Some(graph) = self.graphs.get_mut(&context.graph) else { return; };
-            let Some(node) = graph.nodes.get_mut(usize::from(context.index)) else { return; };
-            if node.finished { return; }
-            if let Some(calls) = &mut node.calls {
-                if calls.len() == MAX_PREDECESSORS {
-                    node.calls = None;
-                } else {
-                    calls.push(id.to_owned());
-                }
-            }
-            // An executing nested graph is part of its still-running ancestor
-            // node, just as an owned file helper is part of its enclosing node.
-            let Some(parent) = &graph.parent else { return; };
-            context = parent.clone();
-        }
-        self.dropped = true;
     }
 
     pub(super) fn result_received(&mut self) { self.received = self.received.saturating_add(1); }
@@ -307,10 +153,6 @@ impl Capture {
             let Some(row) = self.promises.get(id) else { break None; };
             if let Some(tool) = &row.tool { break Some(vec![tool.clone()]); }
             if let Some(helper) = &row.helper { break self.helper_join(helper); }
-            if let Some(graph) = &row.graph {
-                break self.graphs.get(graph).and_then(|graph| graph.completed.as_deref())
-                    .map(<[String]>::to_vec);
-            }
             if let Some(aggregate) = &row.aggregate {
                 break self.aggregate_join(aggregate, depth, walk);
             }
@@ -460,9 +302,6 @@ pub(super) fn tool(
             state.causal.helper_calls.entry(group.to_owned()).or_default()
                 .insert(branch.to_owned(), vec![id.to_owned()]);
         }
-        if let Some(context) = state.causal.enclosing_graph(context.as_deref()) {
-            state.causal.graph_call(context, id);
-        }
     }
     if let Some(row) = index.and_then(|index| state.causal.promises.get_mut(index)) {
         // The returned native promise identifies exactly this operation. Its
@@ -482,16 +321,6 @@ pub(super) fn bind_helper(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_,
     if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
         if let Some(row) = index.and_then(|index| state.causal.promises.get_mut(index)) {
             row.helper = Some(group);
-            row.parent = None;
-        } else { state.causal.dropped = true; }
-    }
-}
-
-pub(super) fn bind_graph(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>, graph: String) {
-    let index = v8::Local::<v8::Promise>::try_from(value).ok().and_then(|promise| identity(scope, promise));
-    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-        if let Some(row) = index.and_then(|index| state.causal.promises.get_mut(index)) {
-            row.graph = Some(graph);
             row.parent = None;
         } else { state.causal.dropped = true; }
     }

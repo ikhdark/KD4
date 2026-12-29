@@ -9,6 +9,9 @@ use serde_json::Map;
 const COMPACT_ROOTS: &str =
     "routine launch fields omitted; the result object keeps the full receipt";
 
+/// Digests and resource use serve scripts, which read them from the result. No print carries them.
+pub const SCRIPT_ONLY_COMMAND_FACTS: [&str; 2] = ["stream_digests", "process_resources"];
+
 // A projection may use the declared state without certifying process exit.
 // Checks requiring corroboration must still inspect process_exited separately.
 pub(super) fn exited_without_handle(raw: &Value) -> bool {
@@ -32,6 +35,9 @@ pub(super) fn project_command(
 ) {
     // Chunk IDs identify transport frames, not resumable commands or artifacts.
     projected.shift_remove("chunk_id");
+    for key in SCRIPT_ONLY_COMMAND_FACTS {
+        projected.shift_remove(key);
+    }
     for key in [
         "raw_output_artifact_error",
         "raw_output_artifact_retention_limit_reason",
@@ -47,8 +53,12 @@ pub(super) fn project_command(
     // Omit only facts implied by an explicit, matching control field.
     // Contradictions and unknown lifecycle states must remain diagnosable.
     let exited = object.get("execution_state").and_then(Value::as_str) == Some(ExecutionState::Exited.as_str());
-    if exited && object.get("process_exited") == Some(&Value::Bool(true)) {
-        projected.shift_remove("process_exited");
+    if exited {
+        for key in ["process_exited", "output_drained"] {
+            if object.get(key) == Some(&Value::Bool(true)) {
+                projected.shift_remove(key);
+            }
+        }
     }
     if object.get("output_complete") == Some(&Value::Bool(true))
         && object.get("output_reduced") == Some(&Value::Bool(false))
@@ -79,8 +89,8 @@ pub(super) fn project_command(
     }
     // These are exact script inputs, not a second copy to spend the cell's
     // display budget on. Scripts can explicitly emit selected stream data.
-    // Compatibility booleans remain script-visible. Presentation names the
-    // scope rather than conflating this poll with the cumulative transcript.
+    // A script reads these booleans under their own names. Presentation names
+    // the scope, so that this poll is not taken for the cumulative transcript.
     if let Some(reduced) = object.get("output_reduced").and_then(Value::as_bool) {
         projected.insert(
             "current_chunk_display_complete".into(),
@@ -149,14 +159,13 @@ pub(super) fn compact_command_recovery(raw: &Value, object: &mut serde_json::Map
     compact_command_log_aliases(raw, object);
 }
 
-/// Keep each instrumented root's created executable and prepared shell startup.
-/// Unobserved, dropped or unresolved launches, unresolved search roots and
-/// observed descendants keep the complete receipt; the script value is unchanged.
+/// Keep each root's created executable and prepared shell startup. Unobserved,
+/// dropped or unresolved launches, unresolved search roots and native job
+/// evidence keep the complete receipt; the script value is unchanged.
 pub fn routine_launch_receipt(receipt: &Value) -> Option<Value> {
     let receipt = receipt.as_object()?;
     if !receipt.get("unobserved_launch_environment")?.is_null()
         || receipt.get("dropped_details")?.as_u64()? != 0
-        || !receipt.get("descendant_starts").is_none_or(Value::is_null)
     {
         return None;
     }
@@ -173,11 +182,10 @@ pub fn routine_launch_receipt(receipt: &Value) -> Option<Value> {
         }
         let executable = root.get("resolved_executable")?.as_str()?;
         let environment = root.get("environment")?.as_object()?;
-        if !root.pointer("/executable_identity/underlying_program")?.is_null()
-            || environment
-                .get("search_roots")
-                .and_then(Value::as_array)
-                .is_some_and(|roots| roots.iter().any(|root| !root["error"].is_null()))
+        if environment
+            .get("search_roots")
+            .and_then(Value::as_array)
+            .is_some_and(|roots| roots.iter().any(|root| !root["error"].is_null()))
         {
             return None;
         }

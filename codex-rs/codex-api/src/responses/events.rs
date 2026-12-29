@@ -98,8 +98,6 @@ pub(crate) struct SafetyBufferingTreatment {
 
 pub struct ResponseStream {
     pub rx_event: ResponseEventReceiver<ApiError>,
-    /// Server-assigned `x-request-id` response header, when present.
-    pub upstream_request_id: Option<String>,
 }
 
 impl Stream for ResponseStream {

@@ -18,7 +18,7 @@ pub use text_format::OpenAiVerbosity;
 pub use text_format::TextControls;
 pub use text_format::TextFormat;
 pub use text_format::TextFormatType;
-pub use text_format::create_text_param_for_request;
+pub use text_format::output_schema_text;
 pub(crate) use events::SafetyBufferingTreatment;
 
 pub const WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY: &str = "ws_request_header_traceparent";
@@ -27,8 +27,6 @@ pub const WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY: &str = "ws_request_h
 #[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningContext {
-    Auto,
-    CurrentTurn,
     AllTurns,
 }
 

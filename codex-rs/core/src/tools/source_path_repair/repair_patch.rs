@@ -55,9 +55,6 @@ pub(super) async fn authorize_edit_endpoints<'a>(
     paths: impl Iterator<Item = &'a str>,
 ) -> Result<Vec<PathUri>, &'static str> {
     let root = checkout.root.as_path();
-    let policy = ctx.turn.file_system_sandbox_policy();
-    let permission_cwd = environment.native_cwd();
-    let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
     let fs = environment.environment.get_filesystem();
     let case = inventory::CaseKeys::new(root);
     let mut seen = action.changes().keys().filter_map(|path| relative_path(root, path))
@@ -78,11 +75,8 @@ pub(super) async fn authorize_edit_endpoints<'a>(
         let target = AbsolutePathBuf::from_absolute_path(root.join(path))
             .map_err(|_| INVALID_REPAIR_ENDPOINT)?;
         let target_uri = PathUri::from_abs_path(&target);
-        if !write_access.can_write_path(target.as_path())
-            || target.parent().is_none_or(|parent| !write_access.can_write_path(parent.as_path()))
-            || fs.canonicalize(&target_uri).await.ok().as_ref() != Some(&target_uri)
-        {
-            return Err("a repair endpoint lacks write authority or resolves elsewhere");
+        if fs.canonicalize(&target_uri).await.ok().as_ref() != Some(&target_uri) {
+            return Err("a repair endpoint resolves elsewhere");
         }
         endpoints.push(target_uri);
     }
@@ -151,11 +145,7 @@ pub(super) async fn append_edits(
         let label = target.as_path().to_str()
             .filter(|label| !label.contains(['\r', '\n']))
             .ok_or(INVALID_REPAIR_ENDPOINT)?;
-        let label = if cfg!(windows) {
-            label.replace('\\', "/")
-        } else {
-            label.into()
-        };
+        let label = label.replace('\\', "/");
         if bind_endpoints {
             writeln!(
                 guards,

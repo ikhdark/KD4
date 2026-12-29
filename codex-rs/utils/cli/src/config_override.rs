@@ -23,14 +23,12 @@ const RAW_OVERRIDES_ID: &str = "raw_overrides";
 #[derive(Parser, Debug, Default, Clone)]
 pub struct CliConfigOverrides {
     /// Override a configuration value that would otherwise be loaded from
-    /// `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override
+    /// `$CODEX_HOME/config.toml`. Use a dotted path (`foo.bar.baz`) to override
     /// nested values. The `value` portion is parsed as TOML. If it fails to
     /// parse as TOML, the raw string is used as a literal.
     ///
-    /// Examples:
-    ///   - `-c model="o3"`
-    ///   - `-c 'shell_environment_policy.exclude=["MY_SECRET_*"]'`
-    ///   - `-c shell_environment_policy.inherit=all`
+    /// Examples: `-c model=gpt-6.3-astra`, `-c shell_environment_policy.inherit=core`,
+    /// `-c 'shell_environment_policy.exclude=["MY_SECRET_*"]'`.
     #[arg(
         short = 'c',
         long = "config",

@@ -52,9 +52,8 @@ pub(super) fn repair_local_read(
         program: program.clone(),
         args,
     };
-    preflight_command_issue(&repaired.to_direct_argv()?).ok()?;
+    preflight_command_issue(&repaired.direct_argv()?).ok()?;
     Some(CommandPreflightOutcome {
-        validation_invocations: vec![repaired.clone()],
         invocation: repaired,
         repair_notice: Some(format!(
             "Command preflight repaired a read operand ({}): {detail}",

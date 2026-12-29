@@ -28,12 +28,9 @@ pub(super) use rows::row_read_failed;
 use rows::ROW_READ_FAILURE;
 use rows::Rows;
 use rows::check_document_size;
-use rows::delimited_reader;
-use rows::delimited_row;
 use rows::json_rows;
 use rows::rows;
 use rows::skip_jsonl_rows;
-pub(crate) use rows::unique_column_names;
 
 pub(crate) const MAX_ROWS: usize = 1_000;
 const MAX_FIELDS_OR_FILTERS: usize = 64;
@@ -44,8 +41,6 @@ const SELECTION_CANCELLED: &str = "structured selection cancelled";
 pub enum Format {
     Json,
     Jsonl,
-    Csv,
-    Tsv,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -5,15 +5,14 @@ use codex_file_system::WalkStopReason;
 use serde_json::json;
 
 use super::MAX_ENTRIES;
-use super::PathStyle;
 use crate::FunctionCallError;
 
 /// Rendering URI paths into native names and adding tool guidance can change
-/// the size. Bound the actual canonical tool JSON, including legacy peers.
+/// the size. Bound the actual canonical tool JSON.
 pub(super) fn bounded_listing_json(
     value: &mut serde_json::Value,
     options: &WalkOptions,
-    compact_paths_available: bool,
+    compact_paths: Option<serde_json::Value>,
 ) -> Result<String, FunctionCallError> {
     let limit = codex_exec_server::MAX_WALK_RESPONSE_BYTES;
     let serialized = value.to_string();
@@ -48,12 +47,12 @@ pub(super) fn bounded_listing_json(
         "reason": WalkStopReason::ResponseBytes.as_str(),
         "effectiveLimit": limit,
         "partiallyExamined": true,
-        "recovery": response_bytes_recovery(!options.summary_only || compact_paths_available),
+        "recovery": response_bytes_recovery(!options.summary_only || compact_paths.is_some()),
     });
     // Shortening displayed paths can help here, but cannot shrink the RPC
     // walk outcome. Never suggest this option for the underlying walk cap.
-    if compact_paths_available {
-        rendered_stop["recovery_arguments"] = json!({"path_style": PathStyle::RootRelative});
+    if let Some(arguments) = compact_paths {
+        rendered_stop["recovery_arguments"] = arguments;
     }
     value["unexplored"] = json!([rendered_stop]);
 
@@ -128,26 +127,23 @@ pub(super) enum WalkRecovery {
 }
 
 pub(super) fn walk_recovery(
-    reason: Option<WalkStopReason>,
+    reason: WalkStopReason,
     limit: usize,
     addressable_subtree: bool,
     options: &WalkOptions,
 ) -> WalkRecovery {
     match reason {
-        Some(WalkStopReason::FrontierLimit) => WalkRecovery::PartitionScope,
-        Some(WalkStopReason::GitignoreUnavailable) => WalkRecovery::RetryAfterResolvingGitignoreError,
+        WalkStopReason::FrontierLimit => WalkRecovery::PartitionScope,
+        WalkStopReason::GitignoreUnavailable => WalkRecovery::RetryAfterResolvingGitignoreError,
         _ if addressable_subtree => WalkRecovery::StartAtSubtree,
-        Some(WalkStopReason::EntryLimit) if limit == options.max_entries && limit < MAX_ENTRIES => {
+        WalkStopReason::EntryLimit if limit == options.max_entries && limit < MAX_ENTRIES => {
             WalkRecovery::RetryWithHigherMaxEntries
         }
-        Some(WalkStopReason::ResponseBytes) => response_bytes_recovery(!options.summary_only),
-        Some(
-            WalkStopReason::ExaminationLimit
-            | WalkStopReason::EntryLimit
-            | WalkStopReason::DepthLimit
-            | WalkStopReason::DirectoryLimit,
-        )
-        | None => WalkRecovery::UseAlternateEnumerator,
+        WalkStopReason::ResponseBytes => response_bytes_recovery(!options.summary_only),
+        WalkStopReason::ExaminationLimit
+        | WalkStopReason::EntryLimit
+        | WalkStopReason::DepthLimit
+        | WalkStopReason::DirectoryLimit => WalkRecovery::UseAlternateEnumerator,
     }
 }
 

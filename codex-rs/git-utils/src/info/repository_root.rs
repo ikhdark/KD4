@@ -29,9 +29,6 @@ pub fn get_git_repo_root(base_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Return the repository root for `cwd` using the provided filesystem.
-///
-/// This mirrors [`get_git_repo_root`] for local paths, but works when `cwd`
-/// only exists inside a selected remote environment.
 pub async fn get_git_repo_root_with_fs(
     fs: &dyn ExecutorFileSystem,
     cwd: &AbsolutePathBuf,

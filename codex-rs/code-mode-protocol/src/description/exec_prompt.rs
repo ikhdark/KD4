@@ -16,8 +16,7 @@ macro_rules! script_running {
     };
 }
 
-/// When a deliver cell may print nothing. The plan tool repeats it in its description.
-#[macro_export]
+/// When a deliver cell may print nothing.
 macro_rules! empty_delivery_retry {
     () => {
         concat!(
@@ -27,7 +26,6 @@ macro_rules! empty_delivery_retry {
     };
 }
 
-mod batches;
 mod cell;
 mod edits;
 mod output;
@@ -36,12 +34,11 @@ mod prototypes;
 mod sources;
 mod tools;
 
-pub(super) use output::{RECOVER_OUTPUT, SAVE_SELECTED_TEXT};
+pub(super) use output::RECOVER_OUTPUT;
 pub(super) use processes::FINISH_STDIN;
-pub use prototypes::VERIFY_FEATURE_GUIDANCE;
 pub use prototypes::evidence_helper_guidance;
 
-/// The compatibility locator indexes executable helpers and native contracts.
+/// Locator of the index of executable helpers and native contracts.
 pub const EXEC_REFERENCE_LOCATOR: &str = exec_reference_locator!();
 
 pub const SCRIPT_RUNNING: &str = script_running!();
@@ -49,16 +46,13 @@ pub const SCRIPT_RUNNING: &str = script_running!();
 type WorkflowContract = fn() -> serde_json::Value;
 
 /// The sections of the reference. The exec description lists the same names.
-const WORKFLOWS: [(&str, WorkflowContract); 12] = [
+const WORKFLOWS: [(&str, WorkflowContract); 9] = [
     ("retained_output", output::retained_output),
     ("source_evidence", sources::source_evidence),
     ("file_workflows", edits::file_workflows),
     ("processes", processes::processes),
     ("declared_workflows", cell::declared_workflows),
     ("projections", output::projections),
-    ("engineering", output::engineering),
-    ("source_operations", batches::source_operations),
-    ("batch_workflows", batches::batch_workflows),
     ("cell_state", cell::cell_state),
     ("prototypes", prototypes::prototypes),
     ("tool_discovery", tools::tool_discovery),
@@ -100,15 +94,7 @@ pub struct ExecCapabilities {
     pub patch: bool,
 }
 
-// The original command-only argument predates patch-aware descriptions.
-impl From<bool> for ExecCapabilities {
-    fn from(commands: bool) -> Self {
-        Self { commands, patch: true }
-    }
-}
-
-pub fn build_exec_tool_description(capabilities: impl Into<ExecCapabilities>) -> String {
-    let ExecCapabilities { commands, patch } = capabilities.into();
+pub fn build_exec_tool_description(ExecCapabilities { commands, patch }: ExecCapabilities) -> String {
     let (example, lifecycle) = processes::guidance(commands);
     // Preserve the prompt prefix and separators across source-only section moves.
     let mut description = [

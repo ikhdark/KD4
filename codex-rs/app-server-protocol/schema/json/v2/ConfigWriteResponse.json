@@ -23,7 +23,7 @@
     "ConfigLayerSource": {
       "oneOf": [
         {
-          "description": "Managed config layer from a file (usually `managed_config.toml`).",
+          "description": "Machine-wide config layer. User and project config override it.",
           "properties": {
             "file": {
               "allOf": [
@@ -147,7 +147,7 @@
           "type": "object"
         },
         {
-          "description": "`managed_config.toml` was designed to be a config that was loaded as the last layer on top of everything else. This scheme did not quite work out as intended, but we keep this variant as a \"best effort\" while we phase out `managed_config.toml` in favor of `requirements.toml`.",
+          "description": "Config layer from `managed_config.toml`. It overrides every other layer.",
           "properties": {
             "file": {
               "$ref": "#/definitions/AbsolutePathBuf"
@@ -207,20 +207,13 @@
         },
         {
           "not": {
-            "anyOf": [
-              {
-                "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-              },
-              {
-                "not": {
-                  "pattern": "^\\\\\\\\\\?\\\\"
-                },
-                "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-              }
-            ],
+            "not": {
+              "pattern": "^\\\\\\\\\\?\\\\"
+            },
+            "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
             "type": "string"
           },
-          "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+          "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
         }
       ]
     },

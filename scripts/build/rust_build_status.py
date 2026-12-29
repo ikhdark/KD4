@@ -69,12 +69,10 @@ from scripts.build.cargo_resources import (  # noqa: E402
     host_logical_processor_count,
     run_build,
 )
-from scripts.build.cargo_check_inputs import CheckInputTracker  # noqa: E402
 from scripts.common.atomic_json import write_bytes_atomic, write_json_atomic  # noqa: E402
 from scripts.common.file_digest import sha256_file as _file_sha256  # noqa: E402
 from scripts.common.generated_output_lock import repository_lock  # noqa: E402
 
-from scripts.common.tool_versions import cargo_lane_patterns  # noqa: E402
 from scripts.build.rust_tool_env import cargo_package_specs, local_rust_env  # noqa: E402
 
 from scripts.build.rust_build_status_support import (  # noqa: E402
@@ -103,7 +101,6 @@ from scripts.build.rust_build_status_support import (  # noqa: E402
     target_disk_report,
     target_disk_report_lines,
     target_non_lane_size_bytes,
-    target_optimize_report,
     warn_bytes_from_gib,
 )
 
@@ -125,17 +122,15 @@ __all__ = [
     "target_disk_report",
     "target_disk_report_lines",
     "target_non_lane_size_bytes",
-    "target_optimize_report",
     "warn_bytes_from_gib",
 ]
 
 
-_CARGO_LANE_PATTERNS = cargo_lane_patterns()
-LANE_RE = re.compile(str(_CARGO_LANE_PATTERNS["lane_path_pattern"]), re.IGNORECASE)
-SCRIPT_LANE_RE = re.compile(str(_CARGO_LANE_PATTERNS["script_lane_pattern"]))
-JUST_LANE_RE = re.compile(str(_CARGO_LANE_PATTERNS["just_lane_pattern"]))
-JUST_FIXED_LANE_RE = re.compile(str(_CARGO_LANE_PATTERNS["just_fixed_lane_pattern"]))
-JUST_FIXED_LANE_NAMES = dict(_CARGO_LANE_PATTERNS["just_fixed_lane_names"])
+# Lane names as they appear in target paths, launcher options and just recipes.
+LANE_RE = re.compile(r"targets?[\\/]+lanes[\\/]+([A-Za-z0-9_.-]+)", re.IGNORECASE)
+_NAMED_LANE = r"""["']?(?!(?i:auto)["']?(?=\s|$))([A-Za-z0-9_.-]+)["']?(?=\s|$)"""
+SCRIPT_LANE_RE = re.compile(r"(?:^|\s)(?:(?i:-Lane)(?:\s+|:\s*)|--lane(?:\s+|=))" + _NAMED_LANE)
+JUST_LANE_RE = re.compile(r"\b(?:cargo-lane|check-lane|clippy-lane)\s+" + _NAMED_LANE)
 RUST_PROCESS_NAMES = (
     "cargo",
     "cargo-clippy",
@@ -169,18 +164,10 @@ WINDOWS_PROCESS_SCAN_TIMEOUT_SECONDS = 10
 LANE_LAST_USED_STAMP = ".lane-last-used"
 CARGO_LANES_ROOT_MARKER = ".codex-cargo-lanes-root"
 CARGO_LANES_ROOT_MARKER_CONTENT = "codex-kd cargo lanes root v1"
-PROTECTED_TARGET_DIR_NAMES = frozenset(
-    {
-        "debug",
-        "dev-small",
-        "doc",
-        "lanes",
-        "nextest",
-        "package",
-        "release",
-    }
-)
-PROTECTED_TARGET_DIR_PREFIXES = ("ci-test", "publish-")
+# Output directories of the profiles in codex-rs/Cargo.toml.
+CARGO_PROFILE_DIR_NAMES = ("debug", "release", "rebuild", "pgo")
+PROTECTED_TARGET_DIR_NAMES = frozenset({*CARGO_PROFILE_DIR_NAMES, "doc", "lanes", "package"})
+PROTECTED_TARGET_DIR_PREFIXES = ("publish-",)
 RUST_MIN_STACK_BYTES = "8388608"
 LANE_COORDINATION_GRACE_SECONDS = 1.0
 LANE_COORDINATION_RETRY_FLOOR_SECONDS = 0.05
@@ -248,7 +235,7 @@ def _short_cargo_lanes_root(repo_root: Path) -> Path:
 def cargo_lanes_roots(repo_root: Path = REPO_ROOT, *, validate: bool = False) -> tuple[Path, ...]:
     """Include the owned automatic fallback; explicit roots still select one pool."""
     primary = validate_cargo_lanes_root(repo_root) if validate else cargo_lanes_root(repo_root)
-    if os.name != "nt" or os.environ.get("CODEX_CARGO_LANES_ROOT", "").strip():
+    if os.environ.get("CODEX_CARGO_LANES_ROOT", "").strip():
         return (primary,)
     try:
         fallback = _checked_cargo_lanes_path(_short_cargo_lanes_root(repo_root))
@@ -527,12 +514,6 @@ class BuildStatusSnapshot:
 
 
 def active_rust_processes() -> list[RustProcess]:
-    if os.name != "nt":
-        raise RustProcessScanError("Rust process discovery requires Windows")
-    return active_rust_processes_windows()
-
-
-def active_rust_processes_windows() -> list[RustProcess]:
     shell = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
     command = (
         "$selfPid = $PID; "
@@ -589,8 +570,6 @@ def _lane_name_from_command_line(command_line: str) -> str | None:
         return match.group(1)
     if match := JUST_LANE_RE.search(command_line):
         return match.group(1)
-    if match := JUST_FIXED_LANE_RE.search(command_line):
-        return JUST_FIXED_LANE_NAMES[match.group(1)]
     return None
 
 
@@ -602,11 +581,6 @@ def _process_path_key(path: str | Path) -> str:
 
 
 def _process_command_tokens(command_line: str) -> list[str]:
-    if os.name != "nt":
-        try:
-            return [token.strip('"') for token in shlex.split(command_line, posix=False)]
-        except ValueError:
-            return []
     if not command_line.strip():
         return []
     # CIM reports a native Windows command line. In particular, shlex splits
@@ -643,8 +617,7 @@ def _classify_rust_process(process: RustProcess) -> RustProcessClassification:
                 break
     is_rust = executable in RUST_PROCESS_NAMES or script is not None or (
         executable == "just"
-        and (JUST_LANE_RE.search(process.command_line) is not None
-             or JUST_FIXED_LANE_RE.search(process.command_line) is not None)
+        and JUST_LANE_RE.search(process.command_line) is not None
     )
     if executable in {*RUST_WRAPPER_PROCESS_NAMES, "sh", "bash", "zsh", "cmd"}:
         candidates = tokens
@@ -698,7 +671,7 @@ def cargo_lock_is_busy(
 
 def _is_v8_gn_source_link(path: Path) -> bool:
     """Recognize the cross-volume V8 build artifact without following its link."""
-    if os.name != "nt" or path.name != "gn_root" or not path.is_symlink():
+    if path.name != "gn_root" or not path.is_symlink():
         return False
     target = path.readlink()
     parts = target.parts
@@ -864,14 +837,6 @@ class LaneCoordinationTimeout(TimeoutError):
 
 
 def _process_is_running(pid: int) -> bool | None:
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except (OSError, OverflowError):  # OverflowError: pid beyond signed pid_t
-            return None
-        return True
     import ctypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1223,7 +1188,7 @@ def cargo_lane_root_for_build(
 ) -> Path:
     """Select a private short default, or reject an explicit overlong root before Cargo."""
     root = _checked_cargo_lanes_path(lane_root or cargo_lanes_root(repo_root))
-    if os.name != "nt" or not cargo_needs_native_output_preflight(command):
+    if not cargo_needs_native_output_preflight(command):
         return root
     settings = (build_context or {}).get("environment", {})
     env = {**os.environ, **settings} if isinstance(settings, dict) else os.environ
@@ -2110,7 +2075,6 @@ def _cargo_build_dir_config(target_dir: Path, *, shell: str | None = None) -> st
 
 def _cargo_watch_exec_with_target_dir(
     command: str, target_dir: Path, *, working_dir: Path | None = None, shell: str,
-    pin_build_dir: bool = True,
 ) -> str:
     words = _cargo_watch_words(command, shell=shell)
     argv = [word[0] for word in words]
@@ -2140,10 +2104,8 @@ def _cargo_watch_exec_with_target_dir(
             continue
         i += 1
     options = [] if has_target else ["--target-dir", str(target_dir)]
-    if pin_build_dir:
-        options += ["--config", _cargo_build_dir_config(target_dir, shell=shell)]
-    if options:
-        edits.append((i, i, options))
+    options += ["--config", _cargo_build_dir_config(target_dir, shell=shell)]
+    edits.append((i, i, options))
     return _cargo_watch_arg_edits(command, words, edits, shell=shell)
 
 
@@ -2209,7 +2171,6 @@ CARGO_NON_BUILD_COMMANDS = frozenset({
 
 def _cargo_command_with_target_dir(
     command: Sequence[str], target_dir: Path, *, working_dir: Path | None = None,
-    pin_build_dir: bool = True,
 ) -> list[str]:
     result = list(command)
     cargo_index = _cargo_program_index(result)
@@ -2217,7 +2178,7 @@ def _cargo_command_with_target_dir(
         return result
     if cargo_index:
         return result[:cargo_index] + _cargo_command_with_target_dir(
-            result[cargo_index:], target_dir, working_dir=working_dir, pin_build_dir=pin_build_dir,
+            result[cargo_index:], target_dir, working_dir=working_dir,
         )
     subcommand_index = _cargo_subcommand_index(result)
     if subcommand_index is None:
@@ -2248,7 +2209,6 @@ def _cargo_command_with_target_dir(
         for exec_index, prefix, exec_command in execs:
             result[exec_index] = prefix + _cargo_watch_exec_with_target_dir(
                 exec_command, target_dir, working_dir=watch_dir, shell=shell,
-                pin_build_dir=pin_build_dir,
             )
         return result
     elif subcommand in CARGO_NON_BUILD_COMMANDS:
@@ -2264,12 +2224,11 @@ def _cargo_command_with_target_dir(
         result, start_index=index + 1, target_dir=target_dir, working_dir=working_dir,
     ):
         result[index + 1:index + 1] = ["--target-dir", target_arg]
-    if pin_build_dir:
-        # Native --config scopes this to the top-level Cargo invocation. An
-        # exported pin would make nested Cargo wait on its parent's lock.
-        # Place it last: Cargo merges --config values in argument order.
-        separator = result.index("--") if "--" in result else len(result)
-        result[separator:separator] = ["--config", _cargo_build_dir_config(target_dir)]
+    # Native --config scopes this to the top-level Cargo invocation. An
+    # exported pin would make nested Cargo wait on its parent's lock.
+    # Place it last: Cargo merges --config values in argument order.
+    separator = result.index("--") if "--" in result else len(result)
+    result[separator:separator] = ["--config", _cargo_build_dir_config(target_dir)]
     return result
 
 
@@ -2732,35 +2691,6 @@ def source_mirrors_root(env: Mapping[str, str] = os.environ) -> Path:
     return ((Path(base) if base else Path.home() / ".cache") / "codex-kd" / "lane-sources").absolute()
 
 
-def _internal_source_link(root: Path, path: Path) -> Path:
-    """Materialize only a direct file symlink to a root-owned regular file."""
-    observation = os.lstat(path)
-    if not stat.S_ISLNK(observation.st_mode):
-        raise ValueError(f"source reparse point is not a file symlink: {path}")
-    link = Path(os.readlink(path))
-    if link.is_absolute() or link.drive:
-        raise ValueError(f"source link must be relative: {path}")
-    root = root.absolute()
-    target = Path(os.path.abspath(path.parent / link))
-    try:
-        parts = target.relative_to(root).parts
-    except ValueError as error:
-        raise ValueError(f"source link escapes its root: {path}") from error
-    current = root
-    for part in ("", *parts):
-        current = current / part
-        state = os.lstat(current)
-        if _observation_is_indirect(state):
-            raise ValueError(f"source link target has an indirect ancestor: {current}")
-    if not stat.S_ISREG(state.st_mode):
-        raise ValueError(f"source link target is not a regular file: {path}")
-    current_observation = os.lstat(path)
-    stable_fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
-    if any(getattr(current_observation, field) != getattr(observation, field) for field in stable_fields):
-        raise ValueError(f"source link changed during admission: {path}")
-    return target
-
-
 def _cargo_dependency_paths(document: Mapping[str, object]) -> Iterator[str]:
     def tables(value: object) -> Iterator[Mapping[str, object]]:
         if not isinstance(value, dict):
@@ -2891,7 +2821,7 @@ def _cargo_source_layout(
 
 
 def source_tree_files(
-    root: Path, *, materialize_internal_file_links: bool = False,
+    root: Path, *,
     _layout: tuple[dict[Path, dict], Path | None, list[str]] | None = None,
 ) -> dict[str, Path]:
     """Inventory source files and the selected Cargo manifest/dependency trees."""
@@ -2901,18 +2831,13 @@ def source_tree_files(
     scanned: set[str] = set()
     documents, _, _ = _layout if _layout is not None else _cargo_source_layout(root, None)
 
-    def add_file(logical: Path, physical: Path) -> None:
-        files[logical.relative_to(root).as_posix()] = physical
-
     def add_root_file(path: Path) -> None:
         observation = _lane_path_observation(path)
         if observation is not None:
             if _observation_is_indirect(observation):
-                if not materialize_internal_file_links:
-                    raise ValueError(f"source tree contains a link or junction: {path}")
-                add_file(path, _internal_source_link(root, path))
-            elif stat.S_ISREG(observation.st_mode):
-                add_file(path, path)
+                raise ValueError(f"source tree contains a link or junction: {path}")
+            if stat.S_ISREG(observation.st_mode):
+                files[path.relative_to(root).as_posix()] = path
 
     for name in (*SOURCE_TREE_FILES, *SOURCE_WORKSPACE_FILES):
         add_root_file(root / name)
@@ -2925,9 +2850,8 @@ def source_tree_files(
         if not stat.S_ISDIR(observed.st_mode):
             break
     else:
-        # Cargo's configuration include and codex-core's compile-time pin input.
-        for name in ("cargo-config.toml", "build-vendored-cargo.ps1"):
-            add_root_file(scripts_build / name)
+        # Included by codex-rs/.cargo/config.toml.
+        add_root_file(scripts_build / "cargo-config.toml")
     for name in SOURCE_TREE_DIRS:
         path = root / name
         observation = _lane_path_observation(path)
@@ -2968,11 +2892,7 @@ def source_tree_files(
                 relative = prefix + entry.name
                 observation = entry.stat(follow_symlinks=False)
                 if _observation_is_indirect(observation):
-                    path = Path(entry.path)
-                    if materialize_internal_file_links:
-                        add_file(path, _internal_source_link(root, path))
-                        continue
-                    raise ValueError(f"source tree contains a link or junction: {path}")
+                    raise ValueError(f"source tree contains a link or junction: {Path(entry.path)}")
                 if stat.S_ISDIR(observation.st_mode):
                     if not (
                         entry.name in SOURCE_TREE_SKIP_DIRS
@@ -2987,28 +2907,21 @@ def source_tree_files(
 
 
 class _SourceManifest:
-    """Order-independent digest of captured bytes and effective POSIX modes."""
+    """Order-independent digest of captured bytes."""
 
     def __init__(self) -> None:
         self.entries: dict[str, str] = {}
-        self.modes: dict[str, int] = {}
         self.bytes = 0
         self.gaps: list[str] = []
         self.workspace: Path | None = None
         self._sha256: str | None = None
 
-    def add(self, relative: str, data: bytes, mode: int = 0) -> None:
-        self._sha256 = None
-        self.entries[relative] = hashlib.sha256(data).hexdigest()
-        if os.name != "nt":
-            self.modes[relative] = stat.S_IMODE(mode) & 0o777
-        self.bytes += len(data)
+    def add(self, relative: str, data: bytes) -> None:
+        self.add_digest(relative, hashlib.sha256(data).hexdigest(), len(data))
 
-    def add_digest(self, relative: str, digest: str, size: int, mode: int = 0) -> None:
+    def add_digest(self, relative: str, digest: str, size: int) -> None:
         self._sha256 = None
         self.entries[relative] = digest
-        if os.name != "nt":
-            self.modes[relative] = stat.S_IMODE(mode) & 0o777
         self.bytes += size
 
     def summary(self) -> dict[str, object]:
@@ -3016,8 +2929,6 @@ class _SourceManifest:
             digest = hashlib.sha256()
             for relative in sorted(self.entries):
                 digest.update(f"{relative}\0{self.entries[relative]}\n".encode("utf-8"))
-                if relative in self.modes:
-                    digest.update(f"mode:{self.modes[relative]:o}\n".encode("ascii"))
             self._sha256 = digest.hexdigest()
         return {"sha256": self._sha256, "files": len(self.entries), "bytes": self.bytes}
 
@@ -3046,26 +2957,19 @@ def _read_source_bytes(path: Path) -> bytes | None:
             time.sleep(0.02 * (attempt + 1))
 
 
-def _source_file_mode(path: Path) -> int:
-    try:
-        return path.stat().st_mode if os.name != "nt" else 0
-    except FileNotFoundError:
-        return 0
-
-
 def _hashed_source_files(
     files: Mapping[str, Path], relocation_check: Callable[[str, bytes | None], str | None] | None,
-) -> Iterator[tuple[str, str | None, int, int, str | None]]:
+) -> Iterator[tuple[str, str | None, int, str | None]]:
     """Hash and check the same captured bytes, in inventory order."""
-    def observe(batch: Sequence[tuple[str, Path]]) -> list[tuple[str, str | None, int, int, str | None]]:
+    def observe(batch: Sequence[tuple[str, Path]]) -> list[tuple[str, str | None, int, str | None]]:
         rows = []
         for relative, path in batch:
             data = _read_source_bytes(path)
             gap = relocation_check(relative, data) if relocation_check is not None else None
             if data is not None:
-                rows.append((relative, hashlib.sha256(data).hexdigest(), len(data), _source_file_mode(path), gap))
+                rows.append((relative, hashlib.sha256(data).hexdigest(), len(data), gap))
             elif gap is not None:
-                rows.append((relative, None, 0, 0, gap))
+                rows.append((relative, None, 0, gap))
         return rows
 
     yield from _map_source_batches(observe, list(files.items()))
@@ -3129,7 +3033,7 @@ def _root_package_relocation_checks(
 
 
 def _source_manifest(
-    root: Path, *, materialize_internal_file_links: bool = False, selected_manifest: object = None,
+    root: Path, *, selected_manifest: object = None,
     qualify: bool = False, for_relocation: bool = False,
     _layout: tuple[dict[Path, dict], Path | None, list[str]] | None = None,
 ) -> _SourceManifest:
@@ -3142,9 +3046,7 @@ def _source_manifest(
     selected_rust_roots = {
         path.parent / name for path in documents for name in ("src", "examples", "tests", "benches")
     } if qualify and not manifest.gaps else set()
-    files = source_tree_files(
-        root, materialize_internal_file_links=materialize_internal_file_links, _layout=layout,
-    )
+    files = source_tree_files(root, _layout=layout)
     relocation_check = None
     relocation_gap = None
     if for_relocation:
@@ -3154,9 +3056,9 @@ def _source_manifest(
         if relocation_gap is not None:
             manifest.gaps.append(relocation_gap)
     if not selected_rust_roots:
-        for relative, digest, size, mode, gap in _hashed_source_files(files, relocation_check):
+        for relative, digest, size, gap in _hashed_source_files(files, relocation_check):
             if digest is not None:
-                manifest.add_digest(relative, digest, size, mode)
+                manifest.add_digest(relative, digest, size)
             if gap is not None and relocation_gap is None:
                 relocation_gap = gap
                 manifest.gaps.append(gap)
@@ -3164,7 +3066,7 @@ def _source_manifest(
     relocation_gap_index = len(manifest.gaps)
     for relative, path in files.items():
         data = path.read_bytes()
-        manifest.add(relative, data, path.stat().st_mode if os.name != "nt" else 0)
+        manifest.add(relative, data)
         if relocation_check is not None and relocation_gap is None:
             relocation_gap = relocation_check(relative, data)
             if relocation_gap is not None:
@@ -3223,12 +3125,6 @@ def _source_qualification_gaps(
     return gaps
 
 
-def _manifest_sha256(entries: Mapping[str, str]) -> str:
-    manifest = _SourceManifest()
-    manifest.entries = dict(entries)
-    return str(manifest.summary()["sha256"])
-
-
 def _posix_parents(relative: str) -> Iterator[str]:
     while "/" in relative:
         relative = relative.rsplit("/", 1)[0]
@@ -3237,7 +3133,7 @@ def _posix_parents(relative: str) -> Iterator[str]:
 
 def sync_source_mirror(
     source_root: Path, mirror_root: Path, *, not_before_ns: int = 0,
-    materialize_internal_file_links: bool = False, selected_manifest: object = None,
+    selected_manifest: object = None,
 ) -> dict[str, object]:
     """Make the mirror's compiled inputs equal the source's by content and mode.
 
@@ -3248,8 +3144,7 @@ def sync_source_mirror(
     started = time.perf_counter()
     source_root = Path(os.path.abspath(source_root))
     mirror_root = Path(os.path.abspath(mirror_root))
-    source = source_tree_files(source_root, materialize_internal_file_links=materialize_internal_file_links,
-                               _layout=_cargo_source_layout(source_root, selected_manifest))
+    source = source_tree_files(source_root, _layout=_cargo_source_layout(source_root, selected_manifest))
     mirror_root.mkdir(parents=True, exist_ok=True)
     if is_indirect_directory(mirror_root):
         raise ValueError(f"source mirror is a link or junction: {mirror_root}")
@@ -3275,7 +3170,7 @@ def sync_source_mirror(
     manifest = _SourceManifest()
     floor_ns = not_before_ns + 1_000_000_000 if not_before_ns else 0
 
-    def place(batch: Sequence[str]) -> list[tuple[str, str | None, int, int, bool]]:
+    def place(batch: Sequence[str]) -> list[tuple[str, str | None, int, bool]]:
         rows = []
         for relative in batch:
             target = mirror_root / relative
@@ -3283,9 +3178,8 @@ def sync_source_mirror(
             # Compare the actual bytes before keeping the old mirror mtime.
             data = _read_source_bytes(source[relative])
             if data is None:
-                rows.append((relative, None, 0, 0, False))
+                rows.append((relative, None, 0, False))
                 continue
-            mode = stat.S_IMODE(_source_file_mode(source[relative])) & 0o777
             digest = hashlib.sha256(data).hexdigest()
             current = _lane_path_observation(target)
             if current is not None:
@@ -3295,9 +3189,8 @@ def sync_source_mirror(
                     target.rmdir()  # Do not remove skipped or unknown contents.
                 elif not stat.S_ISREG(current.st_mode):
                     raise ValueError(f"source mirror destination is not a regular file: {target}")
-                elif (current.st_size == len(data) and target.read_bytes() == data
-                      and (os.name == "nt" or stat.S_IMODE(current.st_mode) == mode)):
-                    rows.append((relative, digest, len(data), mode, False))
+                elif current.st_size == len(data) and target.read_bytes() == data:
+                    rows.append((relative, digest, len(data), False))
                     continue
             target.parent.mkdir(parents=True, exist_ok=True)
             fd, spelling = tempfile.mkstemp(prefix=".lane-mirror-", dir=target.parent)
@@ -3305,25 +3198,23 @@ def sync_source_mirror(
             try:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
-                if os.name != "nt":
-                    temporary.chmod(mode)
                 os.replace(temporary, target)
             finally:
                 temporary.unlink(missing_ok=True)
             if time.time_ns() < floor_ns:
                 os.utime(target, ns=(floor_ns, floor_ns))
-            rows.append((relative, digest, len(data), mode, True))
+            rows.append((relative, digest, len(data), True))
         return rows
 
     written = 0
-    for relative, digest, size, mode, wrote in _map_source_batches(place, sorted(source)):
+    for relative, digest, size, wrote in _map_source_batches(place, sorted(source)):
         if digest is None:
             # Gone since the inventory: the mirror must not keep an older copy.
             if (mirror_root / relative).is_file():
                 (mirror_root / relative).unlink()
                 removed += 1
             continue
-        manifest.add_digest(relative, digest, size, mode)
+        manifest.add_digest(relative, digest, size)
         written += wrote
     return {
         "root": str(mirror_root),
@@ -3651,25 +3542,10 @@ def _follow_cargo_messages(
 
 
 
-def _build_unit_dir(path: Path, crate: str) -> Path | None:
-    """Unit directory of a library output in Cargo's newer build-dir layout, else None.
-
-    That layout (default in Cargo 1.100; 1.99.1 lanes use deps/ and .fingerprint/)
-    writes build/<package>/<hash>/out/lib<crate>-<hash>.rlib, with the unit's
-    compiler fingerprint in build/<package>/<hash>/fingerprint.
-    """
-    unit = path.parent.parent
-    if path.parent.name == "out" and unit.parent.parent.name == "build" and path.stem == f"lib{crate}-{unit.name}":
-        return unit
-    return None
-
-
 def _cargo_executables(
     messages: Path, freshness: dict[str, object] | None = None,
-    *, link_crates: Sequence[str] = (), link_artifacts: list[dict[str, object]] | None = None,
-    observe_units: bool = False,
+    *, record_units: bool = False,
     failure: dict[str, object] | None = None,
-    check_inputs: CheckInputTracker | None = None,
     input_evidence: dict[str, object] | None = None,
     retain_artifacts: bool = True,
 ) -> list[Path]:
@@ -3680,8 +3556,6 @@ def _cargo_executables(
         for message, _ in _cargo_message_records(stream):
             if not isinstance(message, dict):
                 continue
-            if check_inputs is not None:
-                check_inputs.observe(message)
             if message.get("reason") == "build-finished":
                 if input_evidence is not None:
                     input_evidence["finished"] = message.get("success") is True
@@ -3719,45 +3593,11 @@ def _cargo_executables(
                         "fresh": message.get("fresh"),
                         "cause": "not reported by Cargo compiler-artifact messages",
                     }
-                    if observe_units:
+                    if record_units:
                         artifact.update(features=message.get("features"),
                                         manifestPath=message.get("manifest_path"),
                                         filenames=message.get("filenames"))
                     freshness.setdefault("artifacts", []).append(artifact)
-                crate = (message.get("target") or {}).get("name")
-                if link_artifacts is not None and crate in link_crates:
-                    for name in message.get("filenames", []):
-                        path = Path(name)
-                        if path.suffix != ".rlib" or any(row["cargoPath"] == str(path) for row in link_artifacts):
-                            continue
-                        # Selected library targets may expose only an unhashed
-                        # hardlink. Bind its exact file identity, never a newest glob.
-                        if path.parent.name != "deps" and _build_unit_dir(path, crate) is None:
-                            matches = [candidate for candidate in (path.parent / "deps").glob(
-                                f"lib{crate}-*.rlib") if path.samefile(candidate)]
-                            if not matches:  # newer layout: no deps/, per-unit out/ directories
-                                matches = [candidate for candidate in (path.parent / "build").glob(
-                                    f"*/*/out/lib{crate}-*.rlib") if path.samefile(candidate)]
-                            if len(matches) != 1:
-                                raise ValueError(f"no unique fingerprinted identity for {path}")
-                            path = matches[0]
-                        if any(row["cargoPath"] == str(path) for row in link_artifacts):
-                            continue
-                        unit = _build_unit_dir(path, crate)
-                        if unit is not None:
-                            fingerprints = [fingerprint for fingerprint in [unit / "fingerprint" / f"lib-{crate}.json"]
-                                            if fingerprint.is_file()]
-                        else:
-                            suffix = path.stem.rsplit("-", 1)[1]
-                            fingerprints = list((path.parent.parent / ".fingerprint").glob(
-                                f"*-{suffix}/lib-{crate}.json"))
-                        if len(fingerprints) != 1:
-                            raise ValueError(f"no unique compiler fingerprint for {path}")
-                        fingerprint = fingerprints[0]
-                        link_artifacts.append({"crate": crate, "cargoPath": str(path),
-                            "profile": message.get("profile"),
-                            "fingerprint": json.loads(fingerprint.read_text(encoding="utf-8")),
-                            "cargoFingerprint": fingerprint.with_suffix("").read_text(encoding="utf-8").strip()})
                 if message.get("executable"):
                     path = Path(message["executable"])
                     executables.setdefault(source_root_identity(path), path)
@@ -3786,10 +3626,7 @@ def _freeze_bundle_publication(bundle_dir: Path, executables: Sequence[Path]):
                 "bytes": destination.stat().st_size,
                 "cargoPath": str(source),
             })
-            mode = stat.S_IREAD
-            if os.name != "nt":
-                mode |= source.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            os.chmod(destination, mode)
+            os.chmod(destination, stat.S_IREAD)
         yield staging, frozen
         # The receipt and all of the verified payload become visible together.
         # On Windows rename does not replace a concurrently created destination.
@@ -3901,7 +3738,7 @@ def _prune_bundle_store(root: Path, *, max_age_days: float) -> None:
                     if receipt_path is None:
                         continue
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    names = {row["name"] for row in [*receipt["binaries"], *receipt.get("linkArtifacts", [])]}
+                    names = {row["name"] for row in receipt["binaries"]}
                     if (receipt.get("managedBundleOwner") != owner or receipt.get("version") != BUNDLE_RECEIPT_VERSION
                             or not names or BUNDLE_RECEIPT_NAME in names or not children.keys() <= names):
                         continue
@@ -3945,11 +3782,8 @@ def _index_published_bundle(bundle_dir: Path, receipt: Mapping[str, object]) -> 
         print(f"warning: could not index frozen bundle: {error}", file=sys.stderr)
 
 
-def _report_bundle_receipt(bundle_dir: Path, *, emit_json: bool = False) -> None:
-    receipt_path = bundle_dir / BUNDLE_RECEIPT_NAME
-    print(f"Build receipt: {receipt_path}", file=sys.stderr)
-    if emit_json:
-        sys.stdout.write(receipt_path.read_text(encoding="utf-8"))
+def _report_bundle_receipt(bundle_dir: Path) -> None:
+    print(f"Build receipt: {bundle_dir / BUNDLE_RECEIPT_NAME}", file=sys.stderr)
 
 
 def _reuse_bundle(
@@ -3958,12 +3792,11 @@ def _reuse_bundle(
     """Hand out a verified bundle; copy it when the caller named a new directory."""
     if destination is None:
         return source, list(receipt["binaries"])
-    entries = [*receipt["binaries"], *receipt.get("linkArtifacts", [])]
+    entries = receipt["binaries"]
     with _freeze_bundle_publication(destination, [source / entry["name"] for entry in entries]) as (
-        staging, all_copies,
+        staging, copies,
     ):
-        copies = all_copies[:len(receipt["binaries"])]
-        if [(entry["name"], entry["sha256"]) for entry in all_copies] != [
+        if [(entry["name"], entry["sha256"]) for entry in copies] != [
             (entry["name"], entry["sha256"]) for entry in entries
         ]:
             raise RuntimeError(f"copied bundle hashes differ from {source}")
@@ -3981,14 +3814,12 @@ def _reuse_bundle(
 def _physical_memory_gib() -> int | None:
     """Installed RAM, whole GiB so firmware reservations cannot split one host."""
     try:
-        if os.name == "nt":
-            import ctypes
+        import ctypes
 
-            kilobytes = ctypes.c_ulonglong()
-            if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kilobytes)):
-                return None
-            return round(kilobytes.value / 2**20)
-        return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30)
+        kilobytes = ctypes.c_ulonglong()
+        if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kilobytes)):
+            return None
+        return round(kilobytes.value / 2**20)
     except (AttributeError, OSError, ValueError):
         return None
 
@@ -4304,7 +4135,7 @@ def _cache_evidence_summary(
                            "omittedCount": len(gaps) - len(preview)}
                 if preview != gaps:
                     if evidence_path is None:
-                        # Find-bundle misses and untimed builds have no timing
+                        # Untimed builds have no timing
                         # receipt. Persist full distinct decisions once, not one
                         # additional copy per repeated identical miss.
                         data = (json.dumps(evidence, sort_keys=True, indent=2) + "\n").encode("utf-8")
@@ -4388,7 +4219,7 @@ def _verified_receipt(
         if not verify_artifacts:
             return receipt
         names = set()
-        for entry in [*receipt["binaries"], *receipt.get("linkArtifacts", [])]:
+        for entry in receipt["binaries"]:
             gate = "binary_manifest"
             name = entry["name"]
             if (not isinstance(name, str) or Path(name).name != name
@@ -4408,13 +4239,6 @@ def _verified_receipt(
                 _reuse_decision(decisions, gate, "mismatch", candidate=binary,
                                 expected=entry["sha256"], observed=actual_hash)
                 return None
-        if os.name != "nt":
-            for entry in receipt["binaries"]:
-                binary = bundle / entry["name"]
-                if not os.access(binary, os.X_OK):
-                    _reuse_decision(decisions, "binary_executable", "mismatch", candidate=binary,
-                                    expected="executable frozen binary", observed="not executable")
-                    return None
         _reuse_decision(decisions, "verified_bundle", "match", candidate=bundle, expected=key, observed=actual_key)
         return receipt
     except OSError as error:
@@ -4425,11 +4249,10 @@ def _verified_receipt(
 
 
 def _indexed_bundle_candidates(
-    key: str, decisions: list[dict[str, object]] | None, *, collect_indexed: bool = False,
-) -> tuple[dict[str, Path], set[str]]:
+    key: str, decisions: list[dict[str, object]] | None,
+) -> dict[str, Path]:
     path = bundle_index_path()
     candidates: dict[str, Path] = {}
-    indexed: set[str] = set()
     skipped: dict[tuple[str, str], tuple[int, object, object]] = {}
 
     def omit(gate, status, candidate, observed):
@@ -4447,13 +4270,9 @@ def _indexed_bundle_candidates(
                     entry = json.loads(line)
                     bundle = Path(entry["bundle"])
                     actual_key = entry.get("key")
-                    if collect_indexed or actual_key == key:
-                        identity = source_root_identity(bundle)
-                        if collect_indexed:
-                            indexed.add(identity)
-                        if actual_key == key:
-                            candidates[identity] = bundle
-                    if actual_key != key:
+                    if actual_key == key:
+                        candidates[source_root_identity(bundle)] = bundle
+                    else:
                         omit("indexed_reuse_key", "missing_evidence" if actual_key is None else "mismatch",
                              bundle, actual_key)
                 except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -4467,15 +4286,13 @@ def _indexed_bundle_candidates(
     for (gate, status), (count, candidate, observed) in skipped.items():
         _reuse_decision(decisions, gate, status, candidate=candidate, expected=key, observed=observed)
         decisions[-1]["count"] = count
-    return candidates, indexed
+    return candidates
 
 
 def _newest_indexed_bundle(
     key: str, decisions: list[dict[str, object]] | None = None,
-    *, candidates: Mapping[str, Path] | None = None,
 ) -> tuple[Path, Mapping[str, object]] | None:
-    if candidates is None:
-        candidates, _ = _indexed_bundle_candidates(key, decisions)
+    candidates = _indexed_bundle_candidates(key, decisions)
     if not candidates:
         return None
     store = bundle_store_root()
@@ -4529,114 +4346,6 @@ def _bundle_miss_status(decisions: Sequence[Mapping[str, object]], start: int = 
     return "miss"
 
 
-def _cargo_tail(command: object) -> list[str] | None:
-    """The Cargo invocation inside a recorded (possibly wrapped) argv list."""
-    if not isinstance(command, list) or not all(isinstance(token, str) for token in command):
-        return None
-    for index, token in enumerate(command):
-        if Path(token).stem.lower() == "cargo" and index + 1 < len(command):
-            return command[index:]
-    return None
-
-
-def _legacy_entries(provenance: Mapping[str, object]) -> dict[str, str] | None:
-    """Per-file SHA-256 map from pre-receipt provenance (inline or manifest file)."""
-    manifest: object = provenance.get("source_snapshot")
-    if not isinstance(manifest, dict):
-        manifest = provenance.get("source_manifest")
-    if isinstance(manifest, str) and manifest.lower().endswith(".json"):
-        try:
-            manifest = json.loads(Path(manifest).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-    if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
-        manifest = {
-            item.get("path"): item.get("sha256")
-            for item in manifest["files"]
-            if isinstance(item, dict)
-        }
-    if not isinstance(manifest, dict) or not manifest:
-        return None
-    if not all(
-        isinstance(path, str) and isinstance(digest, str) and len(digest) == 64
-        for path, digest in manifest.items()
-    ):
-        return None
-    return dict(manifest)
-
-
-def find_legacy_bundles(
-    *, repo_root: Path, command: Sequence[str], search_roots: Sequence[Path]
-) -> list[tuple[Path, Path, str]]:
-    """Pre-receipt bundles whose recorded source files, Cargo command and binary
-    hashes match. Build settings and Cargo's actual source consumption were not
-    receipt-bound, so callers must treat these as candidates, not exact hits.
-    Returns (bundle directory, provenance file, caveat), newest first.
-    """
-    entries = _source_manifest(repo_root).entries
-    wanted_sha = _manifest_sha256(entries)
-    env = os.environ.copy()
-    env.update(local_rust_env(env, which=shutil.which))
-    rustc = (_rustc_identity(env, Path.cwd()) or "").splitlines()[:1]
-    found: list[tuple[float, Path, Path, str]] = []
-    for search_root in search_roots:
-        for directory, names, files in os.walk(search_root):
-            names[:] = [
-                name for name in names
-                if name not in SOURCE_TREE_SKIP_DIRS and name not in SOURCE_TREE_DIRS
-                and name != "target"
-                and not os.path.isfile(os.path.join(directory, name, "CACHEDIR.TAG"))
-            ]
-            for name in files:
-                if not name.lower().endswith(".json") or "provenance" not in name.lower():
-                    continue
-                path = Path(directory) / name
-                try:
-                    provenance = json.loads(path.read_text(encoding="utf-8"))
-                    binaries = provenance["binaries"]
-                    items = list(binaries.values()) if isinstance(binaries, dict) else binaries
-                    paths = [Path(item["path"]) for item in items]
-                    if (
-                        not paths
-                        or provenance.get("exit_code", 0) != 0
-                        or _cargo_tail(provenance.get("command")) != list(command)
-                        or (legacy := _legacy_entries(provenance)) is None
-                        or _manifest_sha256(legacy) != wanted_sha
-                    ):
-                        continue
-                    toolchain = provenance.get("toolchain")
-                    recorded = (
-                        str(toolchain.get("rustc", "")).splitlines()[:1]
-                        if isinstance(toolchain, dict)
-                        else []
-                    )
-                    if recorded and rustc and recorded != rustc:
-                        continue
-                    if any(_file_sha256(binary) != item["sha256"] for binary, item in zip(paths, items)):
-                        continue
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    continue
-                bundle = paths[0].parent
-                if any(binary.parent != bundle for binary in paths):
-                    continue
-                qualified = "-ws-" in json.dumps(provenance)
-                caveat = (
-                    "legacy bundle: recorded source files, command and binary hashes match; "
-                    "build settings are not receipt-bound"
-                    + ("" if recorded else " and rustc is unrecorded")
-                    + (
-                        "; built in a source-qualified lane"
-                        if qualified
-                        else "; no source-qualified lane recorded, so Cargo may have reused "
-                        "another snapshot's artifacts (BC1)"
-                    )
-                )
-                found.append(((qualified, path.stat().st_mtime), bundle, path, caveat))
-    # Source-qualified lane builds first: older shared-lane builds carry BC1 risk.
-    found.sort(key=lambda item: item[0], reverse=True)
-    return [(bundle, path, caveat) for _, bundle, path, caveat in found]
-
-
 def _captures_selected_manifest(root: Path, selected: object, source: _SourceManifest) -> bool:
     manifest = (root / selected).resolve() if isinstance(selected, str) else None
     root = root.resolve()
@@ -4655,10 +4364,10 @@ def _require_captured_manifest(
 
 
 def _default_cargo_build_alias(
-    cwd: Path, env: Mapping[str, str], command: Sequence[str], *, name: str = "b",
+    cwd: Path, env: Mapping[str, str], command: Sequence[str],
 ) -> bool:
-    """Only use built-in short alias behavior when config cannot redirect it."""
-    if env.get(f"CARGO_ALIAS_{name.upper()}") or any(
+    """Only use the built-in `b` alias when config cannot redirect it."""
+    if env.get("CARGO_ALIAS_B") or any(
         arg == "--config" or arg.startswith("--config=") for arg in command
     ):
         return False
@@ -4670,7 +4379,7 @@ def _default_cargo_build_alias(
             except (OSError, ValueError, UnicodeError):
                 return False
             alias = config.get("alias", {})
-            if "include" in config or not isinstance(alias, dict) or name in alias:
+            if "include" in config or not isinstance(alias, dict) or "b" in alias:
                 return False
     return True
 
@@ -4747,7 +4456,6 @@ def _frozen_source_drift(
     changed = sorted(
         key for key in initial.entries.keys() | current.entries.keys()
         if initial.entries.get(key) != current.entries.get(key)
-        or initial.modes.get(key) != current.modes.get(key)
     )
     # A first Cargo build can create the selected workspace lockfile.
     # Accept that known output only if all pre-existing inputs still match.
@@ -4913,107 +4621,6 @@ def _rebuild_for_changed_inputs(run: Callable[..., int]) -> Callable[..., int]:
     return wrapper
 
 
-def find_reusable_bundle(
-    *, repo_root: Path, command: Sequence[str], search_roots: Sequence[Path] = (),
-    decisions: list[dict[str, object]] | None = None,
-) -> tuple[Path | None, int]:
-    """Newest frozen bundle built from identical compiled inputs and settings.
-
-    Matches the command, source manifest, recorded build settings and resolved
-    rustc; every listed binary must still exist with its recorded SHA-256.
-    Candidates come from the bundle index; search roots add unindexed receipts.
-    """
-    index = _cargo_launch_subcommand(command)
-    if index is None or command[index] not in {"build", "b"}:
-        _reuse_decision(decisions, "command_selection", "ineligible",
-                        observed="frozen-binary reuse requires Cargo build")
-        return None, 0
-    if not search_roots:
-        index_path = bundle_index_path()
-        try:
-            has_index = index_path.stat().st_size > 0
-        except FileNotFoundError:
-            has_index = False
-        except OSError as error:
-            _reuse_decision(decisions, "bundle_index", "unavailable", candidate=index_path, observed=str(error))
-            return None, 0
-        if not has_index:
-            _reuse_decision(decisions, "bundle_index", "missing_evidence",
-                            candidate=index_path, observed="empty or missing index")
-            return None, 0
-    env = os.environ.copy()
-    env.update(local_rust_env(env, which=shutil.which))
-    env.setdefault("RUST_MIN_STACK", RUST_MIN_STACK_BYTES)
-    context = cargo_build_context(repo_root, command, env)
-    working_dir = repo_root / context["workingDirectory"]
-    gaps = _frozen_source_gaps(working_dir, env, command)
-    if not gaps:
-        layout = _cargo_source_layout(Path(os.path.abspath(repo_root)), context.get("selectedManifest"))
-        gaps = _source_qualification_gaps(layout)
-    if not gaps:
-        source = _source_manifest(repo_root, qualify=True, _layout=layout)
-        _require_captured_manifest(repo_root, context, source)
-        gaps = source.gaps
-    if gaps:
-        _reuse_decision(decisions, "compiled_source_closure", "missing_evidence",
-                        candidate=repo_root, observed=gaps)
-        return None, 0
-    rustc = _rustc_identity(env, repo_root / context["workingDirectory"], command)
-    if rustc is None:
-        _reuse_decision(decisions, "compiler_identity", "missing_evidence", candidate=repo_root)
-        return None, 0
-    wanted = _reuse_key({
-        "command": list(command),
-        "sourceManifest": source.summary(),
-        "buildContext": context,
-        "rustc": rustc,
-        "buildEnvironmentSha256": _frozen_environment_digest(env),
-        "sourceClosureVersion": SOURCE_CLOSURE_VERSION,
-    })
-    candidates, indexed = _indexed_bundle_candidates(wanted, decisions, collect_indexed=True)
-    scanned = len(indexed)
-    for search_root in search_roots:
-        for directory, names, files in os.walk(search_root):
-            names[:] = [
-                name for name in names
-                if name not in SOURCE_TREE_SKIP_DIRS and name not in SOURCE_TREE_DIRS
-                and name != "target" and not name.startswith((".bundle-stage-", ".bundle-retired-"))
-                and not os.path.isfile(os.path.join(directory, name, "CACHEDIR.TAG"))
-            ]
-            bundle = Path(directory)
-            if bundle.name.startswith((".bundle-stage-", ".bundle-retired-")):
-                names.clear()
-                continue
-            if BUNDLE_RECEIPT_NAME not in files or source_root_identity(bundle) in indexed:
-                continue
-            scanned += 1
-            try:
-                receipt = json.loads((bundle / BUNDLE_RECEIPT_NAME).read_text(encoding="utf-8"))
-                if not _bundle_has_reuse_evidence(receipt):
-                    continue
-                key = _reuse_key(receipt)
-                if key == wanted:
-                    candidates[source_root_identity(bundle)] = bundle
-                index_bundle(bundle, key)
-            except (OSError, ValueError, TypeError, AttributeError):
-                continue
-            indexed.add(source_root_identity(bundle))
-    newest = _newest_indexed_bundle(wanted, decisions, candidates=candidates)
-    if newest is not None and _source_manifest(
-        repo_root, selected_manifest=context.get("selectedManifest"),
-    ).summary() != source.summary():
-        _reuse_decision(decisions, "source_generation", "mismatch", candidate=repo_root)
-        return None, scanned
-    if newest is not None and (
-        cargo_build_context(repo_root, command, env) != context
-        or _rustc_identity(env, working_dir, command) != rustc
-    ):
-        _reuse_decision(decisions, "build_context", "mismatch", candidate=repo_root,
-                        observed="Cargo configuration or compiler changed during reuse lookup")
-        return None, scanned
-    return (newest[0] if newest is not None else None), scanned
-
-
 @_rebuild_for_changed_inputs
 def run_in_cargo_lane(
     *,
@@ -5028,10 +4635,7 @@ def run_in_cargo_lane(
     max_active_lanes: int | None = None,
     source_mirror: str = "auto",
     freeze_bundle_dir: Path | None = None,
-    record_link_crates: Sequence[str] = (),
-    observe_units: bool = False,
     rebuild: bool = False,
-    materialize_internal_file_links: bool = False,
     source_rebuilds: Sequence[Mapping[str, object]] = (),
     task_started: float | None = None,
 ) -> int:
@@ -5047,20 +4651,6 @@ def run_in_cargo_lane(
         raise ValueError("run-lane requires a command after --")
     if source_mirror not in SOURCE_MIRROR_MODES:
         raise ValueError(f"unknown source mirror mode {source_mirror!r}")
-    if materialize_internal_file_links and source_mirror != "always":
-        raise ValueError("internal file links require --source-mirror always")
-    if observe_units:
-        cargo_index = _cargo_launch_subcommand(command)
-        if timing_path is None or cargo_index is None or command[cargo_index] not in {"build", "check", "b", "c"}:
-            raise ValueError("--observe-units requires --timing-json and a Cargo build or check")
-        # Freshness is a property of this Cargo invocation, not a cached bundle.
-        _cargo_command_with_message_format(command, "--observe-units")
-        rebuild = True
-    if record_link_crates:
-        if freeze_bundle_dir is None or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in record_link_crates):
-            raise ValueError("--record-link-crate needs crate names and an explicit --freeze-bundle")
-        # Existing binary-only receipts cannot prove a requested link-input capture.
-        rebuild = True
     if freeze_bundle_dir is not None:
         _cargo_command_with_message_format(command)
         freeze_bundle_dir = freeze_bundle_dir.absolute()
@@ -5117,8 +4707,6 @@ def run_in_cargo_lane(
         child_env.setdefault("RUST_MIN_STACK", RUST_MIN_STACK_BYTES)
         cache_reuse["compilerCache"]["configuredWrapper"] = child_env.get("RUSTC_WRAPPER")
         build_context = cargo_build_context(repo_root, command, child_env)
-        if materialize_internal_file_links:
-            build_context["sourceMaterialization"] = "verified_relative_internal_file_links"
         mirrors_root = source_mirrors_root()
         skipped = _source_mirror_skip_reason(
             source_mirror, command=command, repo_root=repo_root, external=external,
@@ -5185,7 +4773,7 @@ def run_in_cargo_lane(
                 gaps = _source_qualification_gaps(layout)
             if freeze or not gaps or snapshot_unqualified:
                 source = _source_manifest(
-                    repo_root, materialize_internal_file_links=materialize_internal_file_links,
+                    repo_root,
                     selected_manifest=selected_manifest, qualify=not gaps, for_relocation=skipped is None, _layout=layout,
                 )
                 _require_captured_manifest(repo_root, build_context, source)
@@ -5203,8 +4791,6 @@ def run_in_cargo_lane(
                 if relocated is not None:
                     child_env = relocated
                     build_context = cargo_build_context(repo_root, command, child_env)
-                    if materialize_internal_file_links:
-                        build_context["sourceMaterialization"] = "verified_relative_internal_file_links"
                     build_context["mirrorIdentity"] = source_root_identity(mirrors_root)
             if skipped is not None:
                 if source_mirror == "always":
@@ -5306,8 +4892,6 @@ def run_in_cargo_lane(
 
         def require_current_reuse_context() -> None:
             current_context = cargo_build_context(repo_root, command, child_env)
-            if materialize_internal_file_links:
-                current_context["sourceMaterialization"] = "verified_relative_internal_file_links"
             if (current_context != build_context
                     or _rustc_identity(child_env, working_dir, command) != rustc):
                 reason = "Cargo configuration or compiler changed during reuse lookup"
@@ -5356,7 +4940,7 @@ def run_in_cargo_lane(
                 max_active_lanes = max_active_lanes or max_active_lanes_per_base(
                     default=IN_PLACE_MAX_ACTIVE_LANES_PER_BASE)
         admission = None
-        if os.name == "nt" and _inherited_lease(child_env) is None:
+        if _inherited_lease(child_env) is None:
             record["resources"] = {"schemaVersion": 1, "command": list(command), "status": "pending"}
             # Budget from the process's starting directory: the budget parser
             # applies Cargo's -C itself. A prospective mirror may not exist
@@ -5433,7 +5017,6 @@ def run_in_cargo_lane(
                     mirror = sync_source_mirror(
                         repo_root, build_root,
                         not_before_ns=not_before_ns if isinstance(not_before_ns, int) else 0,
-                        materialize_internal_file_links=materialize_internal_file_links,
                         selected_manifest=selected_manifest,
                     )
                     mirror_entries = mirror.pop("entries")
@@ -5441,8 +5024,7 @@ def run_in_cargo_lane(
                     if sealed and snapshot.summary() != initial_capture.summary():
                         raise RuntimeError("sealed source changed during mirror synchronization; Cargo was not started")
                     observed = _source_manifest(
-                        repo_root, materialize_internal_file_links=materialize_internal_file_links,
-                        selected_manifest=selected_manifest, for_relocation=True,
+                        repo_root, selected_manifest=selected_manifest, for_relocation=True,
                     )
                     if snapshot.summary() == observed.summary():
                         break
@@ -5504,39 +5086,13 @@ def run_in_cargo_lane(
             timing_diagnostics = (timing_path is not None and _lane_compile_kind(command) is not None
                                   and not any(arg == "--message-format" or arg.startswith("--message-format=")
                                               for arg in cargo_options))
-            if freeze or observe_units or timing_diagnostics:
-                capture_option = "--observe-units" if observe_units else "--freeze-bundle" if freeze else "--timing-json"
+            if freeze or timing_diagnostics:
+                capture_option = "--freeze-bundle" if freeze else "--timing-json"
                 child_command = _cargo_command_with_message_format(
                     child_command, capture_option, structured_diagnostics=timing_path is not None,
                 )
                 messages_path = target_dir / f".cargo-messages-{uuid.uuid4().hex}.jsonl"
-            check_inputs = None
-            if messages_path is not None and observe_units and (
-                subcommand == "check" or (
-                    subcommand == "c" and _default_cargo_build_alias(working_dir, child_env, command, name="c")
-                )
-            ):
-                record["checkInputs"] = {
-                    "status": "unavailable", "reason": "check_input_capture_not_completed",
-                    "restartFilteringEligible": False,
-                }
-                check_inputs = CheckInputTracker(
-                    Path.cwd() if child_cwd is None else Path(child_cwd),
-                    target_dir, build_context, messages_path.stem, child_command,
-                    repo_root=build_root, env=child_env, relocated=child_cwd is not None,
-                )
-                for name in ("scripts/build/cargo_check_inputs.py", "scripts/build/cargo_check_events.py"):
-                    timing_evidence["runnerSources"][name] = _file_sha256(REPO_ROOT / name)
-            elif observe_units:
-                record["checkInputs"] = {
-                    "status": "unavailable" if subcommand == "c" else "not_applicable",
-                    "reason": ("Cargo's c alias could not be authenticated as check" if subcommand == "c"
-                               else "check-input evidence applies only to Cargo check"),
-                    "restartFilteringEligible": False,
-                }
             try:
-                if check_inputs is not None:
-                    check_inputs.start_controls()
                 with (
                     messages_path.open("x", encoding="utf-8")
                     if messages_path is not None
@@ -5560,7 +5116,7 @@ def run_in_cargo_lane(
                     try:
                         code = run_build(
                             child_command, env=child_env, cwd=child_cwd,
-                            prepare_sccache=True, check=False,
+                            check=False,
                             stdout=messages if messages_path is not None else sys.stdout,
                             stderr=sys.stderr,
                             cold=cold_build, resource_record=record["resources"],
@@ -5590,33 +5146,25 @@ def run_in_cargo_lane(
                             timing_evidence["resourcePolicySource"] = policy_source
                             if policy_source is not None:
                                 timing_evidence["runnerSources"][policy_source["path"]] = policy_source["sha256"]
-                link_artifacts: list[dict[str, object]] = []
-                artifact_evidence = {} if freeze or observe_units else None
+                artifact_evidence = {} if freeze else None
                 failure = None
                 if code != 0 and messages_path is not None:
                     failure = record["failureAttribution"] = {
                         "kind": "cargo_failed_without_compiler_diagnostic",
                         "requestedPackages": build_context.get("packages") or [],
                     }
-                if code == 0 and (freeze or observe_units) and message_issues.get("oversized"):
+                if code == 0 and freeze and message_issues.get("oversized"):
                     raise ValueError("Cargo output included an oversized record; artifact evidence is incomplete")
-                if check_inputs is not None:
-                    check_inputs.finish_controls()
                 executables = (
                     _cargo_executables(messages_path, cache_reuse["cargoFreshness"],
-                        link_crates=record_link_crates if code == 0 else (),
-                        link_artifacts=link_artifacts, observe_units=timing_path is not None,
-                        failure=failure, check_inputs=check_inputs, input_evidence=artifact_evidence,
+                        record_units=timing_path is not None,
+                        failure=failure, input_evidence=artifact_evidence,
                         retain_artifacts=timing_path is not None)
                     if messages_path is not None else []
                 )
-                if check_inputs is not None:
-                    record["checkInputs"] = check_inputs.summary(code)
-                if (code == 0 and (freeze_bundle_dir is not None or observe_units or (freeze and executables))
+                if (code == 0 and (freeze_bundle_dir is not None or (freeze and executables))
                         and (artifact_evidence is None or not artifact_evidence["finished"])):
                     raise ValueError("Cargo did not report a successful terminal build event; evidence was not captured")
-                if code == 0 and set(record_link_crates) != {row["crate"] for row in link_artifacts}:
-                    raise ValueError("requested link crates missing from actual Cargo artifacts")
                 if code == 0:
                     if _lane_compile_kind(command) is not None:
                         _observe_lane_duration(
@@ -5705,18 +5253,9 @@ def run_in_cargo_lane(
                         _prune_bundle_store(store, max_age_days=max(1.0, max_age))
                         bundle_dir = store / f"{manifest['sha256'][:16]}-{uuid.uuid4().hex[:8]}"
                     if bundle_dir is not None:
-                        if not executables and not link_artifacts:
-                            raise ValueError(
-                                "--freeze-bundle requires a Cargo executable or a captured link artifact; "
-                                "build a binary or use --record-link-crate to capture a library"
-                            )
-                        capture_started = time.perf_counter()
-                        with _freeze_bundle_publication(bundle_dir, [*executables,
-                            *(Path(row["cargoPath"]) for row in link_artifacts)]) as (staging, frozen):
-                            binaries = frozen[:len(executables)]
-                            links = [{**row, **identity} for row, identity in
-                                     zip(link_artifacts, frozen[len(executables):])]
-                            record["linkArtifactCaptureMs"] = (time.perf_counter() - capture_started) * 1000
+                        if not executables:
+                            raise ValueError("--freeze-bundle requires a Cargo executable; build a binary")
+                        with _freeze_bundle_publication(bundle_dir, executables) as (staging, binaries):
                             receipt = {
                                 "version": BUNDLE_RECEIPT_VERSION,
                                 "createdUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -5736,8 +5275,6 @@ def run_in_cargo_lane(
                                 "binaries": binaries,
                                 **({"managedBundleOwner": _managed_bundle_owner(staging)}
                                    if freeze_bundle_dir is None else {}),
-                                **({"linkArtifacts": links, "sourceFiles": mirror_entries if skipped is None else source.entries}
-                                   if record_link_crates else {}),
                             }
                             _write_receipt(staging, receipt)
                         _index_published_bundle(bundle_dir, receipt)
@@ -5756,9 +5293,6 @@ def run_in_cargo_lane(
                 raise
             finally:
                 with _cargo_finalization(record) as phase:
-                    with phase("close input controls"):
-                        if check_inputs is not None:
-                            check_inputs.close()
                     if state_path is not None:
                         # Later rewrites must postdate this build's compilations.
                         # Entries let the next snapshot pick its nearest slot.
@@ -5854,8 +5388,6 @@ def run_in_cargo_lane(
                                 selected = cargo_build_context(repo_root, command, child_env).get("selectedManifest")
                             after = _source_manifest(
                                 root,
-                                materialize_internal_file_links=(
-                                    materialize_internal_file_links and snapshot_root is None),
                                 selected_manifest=selected, for_relocation=source is None,
                             )
                             timing_evidence["postBuildSelectedManifestCovered"] = selection_covered(after, root, selected)
@@ -5911,7 +5443,7 @@ def is_stray_cargo_target_dir(path: Path) -> bool:
         return True
     return any(
         is_cargo_artifact_dir(path / profile)
-        for profile in ("debug", "release", "dev-small")
+        for profile in CARGO_PROFILE_DIR_NAMES
     )
 
 
@@ -6372,58 +5904,6 @@ def prune_stale_lanes(
     return removed
 
 
-def prune_stale_lanes_plan(
-    *,
-    repo_root: Path = REPO_ROOT,
-    processes: Sequence[RustProcess] | None = None,
-    snapshot: BuildStatusSnapshot | None = None,
-    keep_warm_per_base: int = DEFAULT_PRUNE_KEEP_WARM_PER_BASE,
-    max_age_days: float | None = DEFAULT_PRUNE_MAX_AGE_DAYS,
-    max_lane_bytes: int | None = None,
-    max_total_lane_bytes: int | None = None,
-    max_total_target_bytes: int | None = None,
-    now_timestamp: float | None = None,
-    lane_mtime: Callable[[Path], float] | None = None,
-    lane_size: Callable[[Path], tuple[int, int]] | None = None,
-    size_workers: int = DEFAULT_LANE_SIZE_WORKERS,
-) -> dict[str, object]:
-    lane_roots = cargo_lanes_roots(repo_root, validate=True)
-    snapshot = snapshot or BuildStatusSnapshot.collect(
-        repo_root=repo_root,
-        processes=processes,
-        lane_mtime=lane_mtime,
-    )
-    lanes = prunable_lane_dirs(
-        repo_root=repo_root,
-        processes=snapshot.processes,
-        snapshot=snapshot,
-        keep_warm_per_base=keep_warm_per_base,
-        max_age_days=max_age_days,
-        max_lane_bytes=max_lane_bytes,
-        max_total_lane_bytes=max_total_lane_bytes,
-        max_total_target_bytes=max_total_target_bytes,
-        now_timestamp=now_timestamp,
-        lane_mtime=lane_mtime,
-        lane_size=lane_size,
-        size_workers=size_workers,
-    )
-    strays = prune_stray_cargo_target_dirs(repo_root=repo_root, dry_run=True)
-    deferred, excluded = _deferred_trash_selection(lane_roots)
-    return {
-        "type": "codexKdCargoLanePrunePlan",
-        "repoRoot": str(repo_root),
-        "keepWarmPerBase": keep_warm_per_base,
-        "maxAgeDays": max_age_days,
-        "maxLaneBytes": max_lane_bytes,
-        "maxTotalLaneBytes": max_total_lane_bytes,
-        "maxTotalTargetBytes": max_total_target_bytes,
-        "lanes": [str(path) for path in lanes],
-        "deferredTrash": [str(path) for path in deferred],
-        "excludedDeferredTrash": excluded,
-        "strayTargetDirs": [str(path) for path in strays],
-    }
-
-
 def remove_tree_allow_readonly(path: Path) -> None:
     def handle_remove_error(
         function: Callable[[str], None],
@@ -6544,13 +6024,11 @@ def prune_stale_lanes_report(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect local Rust build health.")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    rewrite_parser = subparsers.add_parser("rewrite-lane-command")
-    rewrite_parser.add_argument("--target-only", action="store_true")
     subparsers.add_parser("lanes", help="Show active/stale Cargo target lanes.")
     disk_parser = subparsers.add_parser(
         "disk", help="Show codex-rs/target disk usage and warnings."
     )
-    disk_parser.add_argument("--warn-gib", type=positive_float, default=250.0)
+    disk_parser.add_argument("--warn-gib", type=positive_float, default=DEFAULT_TARGET_WARN_BYTES / BYTES_PER_GIB)
     maintain_parser = subparsers.add_parser(
         "maintain-lanes", help="Run scheduled managed lane pruning without a disk report."
     )
@@ -6560,16 +6038,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     add_prune_arguments(prune_parser)
     prune_parser.add_argument("--skip-disk-report", action="store_true")
-    prune_parser.add_argument(
-        "--json-plan",
-        action="store_true",
-        help="Show lane and deferred-trash deletion candidates and retained trash as JSON without deleting anything.",
-    )
-    optimize_parser = subparsers.add_parser(
-        "optimize", help="Prune inactive lanes while retaining warm build directories."
-    )
-    add_prune_arguments(optimize_parser)
-    optimize_parser.add_argument("--include-prune-disk-report", action="store_true")
     run_lane_parser = subparsers.add_parser(
         "run-lane",
         help="Reserve a Cargo target lane for the lifetime of a child command.",
@@ -6581,10 +6049,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     run_lane_parser.add_argument("--lane", required=True)
     run_lane_parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
-    run_lane_parser.add_argument(
-        "--materialize-internal-file-links", action="store_true",
-        help="With --source-mirror always, materialize verified relative internal file symlinks; never directories, junctions or external targets.",
-    )
     run_lane_parser.add_argument("--lanes-root", type=Path)
     run_lane_parser.add_argument(
         "--warm-wait-seconds",
@@ -6637,19 +6101,10 @@ def main(argv: list[str] | None = None) -> int:
     run_lane_parser.add_argument(
         "--freeze-bundle",
         type=Path,
-        help="New directory: copy built (or reused) executables and requested link artifacts "
+        help="New directory: copy built (or reused) executables "
         f"there (read-only) with {BUNDLE_RECEIPT_NAME} before the lane is released. "
-        "At least one artifact is required. Eligible sealed-snapshot Cargo builds without this option "
+        "At least one executable is required. Eligible sealed-snapshot Cargo builds without this option "
         "freeze executables into the local bundle store.",
-    )
-    run_lane_parser.add_argument(
-        "--observe-units", action="store_true",
-        help="With --timing-json, run fresh Cargo and collect detailed unit evidence. "
-        "Direct cargo check also records diagnostic-only control and dep-info observations.",
-    )
-    run_lane_parser.add_argument(
-        "--record-link-crate", action="append", default=[],
-        help="With --freeze-bundle, retain exact Cargo rlibs/fingerprints and source hashes for a named crate; repeatable. No binary-only reuse.",
     )
     run_lane_parser.add_argument(
         "--rebuild",
@@ -6657,40 +6112,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Build even when an exact frozen bundle already exists.",
     )
     run_lane_parser.add_argument("command_args", nargs=argparse.REMAINDER)
-    find_parser = subparsers.add_parser(
-        "find-bundle",
-        help="Print a frozen bundle built from identical compiled inputs and settings.",
-        description="Run from the source's codex-rs with the exact run-lane command. "
-        "Candidates come from the local bundle index (written by every freeze). "
-        "Exit 0 prints the newest matching bundle directory (or its existing JSON "
-        "receipt with --receipt); exit 1 means build it; "
-        "exit 3 (--include-legacy only) prints a pre-receipt bundle candidate.",
-    )
-    find_output = find_parser.add_mutually_exclusive_group()
-    find_output.add_argument(
-        "--receipt",
-        action="store_true",
-        help=f"Print the existing {BUNDLE_RECEIPT_NAME} JSON instead of the bundle "
-        "directory; never build or synthesize a receipt for legacy bundles.",
-    )
-    find_output.add_argument(
-        "--include-legacy",
-        action="store_true",
-        help="On a miss, also match pre-receipt *provenance*.json files below the "
-        "search roots by recorded per-file source hashes, command and binary hashes.",
-    )
-    find_parser.add_argument("--repo-root", type=Path, required=True)
-    find_parser.add_argument(
-        "--search-root",
-        type=Path,
-        action="append",
-        default=[],
-        help="Also scan (and index) receipts below this directory; repeatable.",
-    )
-    find_parser.add_argument("command_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    if os.name != "nt":
-        parser.error("KD4 Rust build management requires Windows")
     keep_warm_per_base = getattr(args, "keep_warm_per_base", None)
     max_age_days = getattr(args, "max_age_days", None)
     if getattr(args, "all", False):
@@ -6698,57 +6120,15 @@ def main(argv: list[str] | None = None) -> int:
         max_age_days = None
 
     try:
-        if args.command == "rewrite-lane-command":
-            request = json.load(sys.stdin)
-            if (not isinstance(request, dict) or not isinstance(request.get("command"), list)
-                    or not all(isinstance(value, str) for value in request["command"])
-                    or not all(isinstance(request.get(key), str) for key in ("targetDir", "workingDir"))):
-                raise ValueError("rewrite-lane-command requires command, targetDir, and workingDir")
-            command = _cargo_command_with_target_dir(
-                request["command"], Path(request["targetDir"]), working_dir=Path(request["workingDir"]),
-                pin_build_dir=not args.target_only,
-            )
-            print(json.dumps({"command": command}))
-        elif args.command == "lanes":
+        if args.command == "lanes":
             print(lane_report())
         elif args.command == "disk":
             print(target_disk_report(warn_bytes=warn_bytes_from_gib(args.warn_gib)))
         elif args.command == "maintain-lanes":
             maintain_cargo_lanes(REPO_ROOT, args.lanes_root)
         elif args.command == "prune":
-            if args.json_plan:
-                print(
-                    json.dumps(
-                        prune_stale_lanes_plan(
-                            keep_warm_per_base=keep_warm_per_base,
-                            max_age_days=max_age_days,
-                            max_lane_bytes=max_lane_bytes_from_args(args),
-                            max_total_lane_bytes=max_total_lane_bytes_from_args(args),
-                            max_total_target_bytes=max_total_target_bytes_from_args(
-                                args
-                            ),
-                            size_workers=args.size_workers,
-                        ),
-                        separators=(",", ":"),
-                    )
-                )
-            else:
-                print(
-                    prune_stale_lanes_report(
-                        dry_run=args.dry_run,
-                        warn_bytes=warn_bytes_from_gib(args.warn_gib),
-                        keep_warm_per_base=keep_warm_per_base,
-                        max_age_days=max_age_days,
-                        max_lane_bytes=max_lane_bytes_from_args(args),
-                        max_total_lane_bytes=max_total_lane_bytes_from_args(args),
-                        max_total_target_bytes=max_total_target_bytes_from_args(args),
-                        include_disk_report=not args.skip_disk_report,
-                        size_workers=args.size_workers,
-                    )
-                )
-        elif args.command == "optimize":
             print(
-                target_optimize_report(
+                prune_stale_lanes_report(
                     dry_run=args.dry_run,
                     warn_bytes=warn_bytes_from_gib(args.warn_gib),
                     keep_warm_per_base=keep_warm_per_base,
@@ -6756,7 +6136,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_lane_bytes=max_lane_bytes_from_args(args),
                     max_total_lane_bytes=max_total_lane_bytes_from_args(args),
                     max_total_target_bytes=max_total_target_bytes_from_args(args),
-                    include_prune_disk_report=args.include_prune_disk_report,
+                    include_disk_report=not args.skip_disk_report,
                     size_workers=args.size_workers,
                 )
             )
@@ -6776,52 +6156,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_active_lanes=args.max_active_lanes,
                 source_mirror=args.source_mirror,
                 freeze_bundle_dir=args.freeze_bundle,
-                record_link_crates=args.record_link_crate,
-                observe_units=args.observe_units,
                 rebuild=args.rebuild,
-                materialize_internal_file_links=args.materialize_internal_file_links,
             )
-        elif args.command == "find-bundle":
-            command_args = list(args.command_args)
-            if command_args[:1] == ["--"]:
-                command_args = command_args[1:]
-            if not command_args:
-                raise ValueError("find-bundle requires the build command after --")
-            reuse_decisions: list[dict[str, object]] = []
-            bundle, scanned = find_reusable_bundle(
-                repo_root=args.repo_root.absolute(),
-                command=command_args,
-                search_roots=args.search_root,
-                decisions=reuse_decisions,
-            )
-            print("Frozen-binary reuse: " + json.dumps(_cache_evidence_summary({
-                "status": "hit" if bundle is not None else _bundle_miss_status(reuse_decisions),
-                "decisions": reuse_decisions,
-                "cargoFreshness": "not_run", "compilerCache": "not_run",
-            })), file=sys.stderr)
-            if bundle is None and args.include_legacy:
-                legacy = find_legacy_bundles(
-                    repo_root=args.repo_root.absolute(),
-                    command=command_args,
-                    search_roots=args.search_root,
-                )
-                if legacy:
-                    bundle, provenance, caveat = legacy[0]
-                    print(f"{caveat} ({provenance})", file=sys.stderr)
-                    print(bundle)
-                    return 3
-            if bundle is None:
-                lookup_status = _bundle_miss_status(reuse_decisions)
-                if lookup_status == "ineligible":
-                    print("build command is ineligible for authenticated frozen-bundle reuse", file=sys.stderr)
-                elif lookup_status == "unavailable":
-                    print(f"frozen-bundle lookup incomplete ({scanned} receipts scanned)", file=sys.stderr)
-                else:
-                    print(f"no matching bundle ({scanned} receipts scanned)", file=sys.stderr)
-                return 1
-            _report_bundle_receipt(bundle, emit_json=args.receipt)
-            if not args.receipt:
-                print(bundle)
         else:
             parser.error(f"unknown command {args.command}")
     except KeyboardInterrupt as exc:

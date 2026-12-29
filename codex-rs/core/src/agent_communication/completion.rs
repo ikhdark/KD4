@@ -1,4 +1,6 @@
 use codex_agent_task_store::AgentTaskBinding;
+use codex_agent_task_store::AttemptId;
+use codex_conversation::context::FINAL_ANSWER_HEADER;
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
@@ -12,17 +14,20 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::agent::attempt_result::AgentAttemptResult;
+use crate::agent::attempt_result::HOST_MANIFESTS_OMITTED;
 use crate::agent::attempt_result::stored_attempt_arguments;
 use crate::agent::control::completion::{COMPLETE_ATTEMPT, PARTIAL_ATTEMPT};
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
-use crate::session::turn_execution::WaitOwnerAdapter;
 use crate::tool_history::CHILD_REPORT_ORIGIN_PREFIX;
 
-const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
+/// Holds a full inline attempt with its locators and a separate report. Each finished worker has
+/// its own message, so this is not a bound on several that arrive together.
+const COMPLETION_MESSAGE_MAX_TOKENS: usize = 7_000;
 pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
 /// Starts the receipt line of a completion message. Compaction recognizes both labels.
 pub(crate) const TYPED_RECEIPT_LABEL: &str = "Receipt: agent_task(";
+const PRODUCER_ATTEMPT_LABEL: &str = "Producer attempt: ";
 pub(crate) const RESULT_RECOVERY_LABEL: &str = "\nFull result recovery: ";
 const SEE_RECEIPT: &str = "See sealed receipt.";
 const INDEPENDENT_TERMINAL_EVENT: &str =
@@ -51,13 +56,24 @@ const REPORT_MISSING: &str =
 const REPORT_OMITTED: &str =
     "Authored report omitted. Retrieve the full result before accepting or integrating it.";
 
-/// Frozen spelling from before receipt locators were pinned to an attempt. Pending deliveries
-/// deduplicate against mailbox entries of that time, so it must not follow `TYPED_RECEIPT_LABEL`.
-fn historical_receipt_identity(binding: &AgentTaskBinding) -> String {
-    format!(
-        "Receipt: get_agent_task({{\"assignment_id\":\"{}\"}})\nProducer attempt: {}",
-        binding.assignment_id, binding.attempt_id,
-    )
+/// How much of an attempt's sealed result a completion message carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarriedAttempt {
+    Complete,
+    Partial,
+}
+
+/// Reads only what the host wrote. A worker's report can quote any label.
+pub(crate) fn carried_attempt(message: &str, attempt: AttemptId) -> Option<CarriedAttempt> {
+    let producer = format!("{PRODUCER_ATTEMPT_LABEL}{attempt}");
+    let mut lines = message.strip_prefix(FINAL_ANSWER_HEADER)?.lines()
+        .take_while(|line| !InterAgentCompletionMessage::is_worker_output_notice(line));
+    lines.find(|line| *line == producer)?;
+    Some(if lines.any(|line| line == COMPLETE_ATTEMPT) {
+        CarriedAttempt::Complete
+    } else {
+        CarriedAttempt::Partial
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,7 +106,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     }
     let receipt = binding.map(|binding| {
         format!(
-            "{TYPED_RECEIPT_LABEL}{})\nProducer attempt: {}",
+            "{TYPED_RECEIPT_LABEL}{})\n{PRODUCER_ATTEMPT_LABEL}{}",
             stored_attempt_arguments(binding.assignment_id, binding.attempt_id), binding.attempt_id,
         )
     });
@@ -146,12 +162,10 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
             surfaced_result,
         } => !last_agent_message.as_deref().is_some_and(|message| {
             surfaced_result.canonical_message.as_deref() == Some(message)
-                && (surfaced_result.value.as_object().is_some_and(|value| {
+                && surfaced_result.value.as_object().is_some_and(|value| {
                     value.len() == 1
                         && value.get("message").and_then(serde_json::Value::as_str) == Some(message)
-                }) || (surfaced_result.adapter == WaitOwnerAdapter::ArtifactHandoff.as_str()
-                    && serde_json::to_string(&surfaced_result.value)
-                        .is_ok_and(|value| value == message)))
+                })
         }),
         _ => false,
     };
@@ -184,8 +198,13 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         // Independent prose, typed surfaces and protected diagnostics stay intact.
         let generated = !surface_omitted && (snapshot.projected_from.is_some() || snapshot.is_generated_report(status));
         let report = if generated { REPORT_IN_RECEIPT } else { report };
+        let omitted = if snapshot.host_manifests_omitted {
+            format!("{HOST_MANIFESTS_OMITTED}\n")
+        } else {
+            String::new()
+        };
         let candidate = format!(
-            "{recovery}\n{COMPLETE_ATTEMPT}\n{attempt}\n{report}"
+            "{recovery}\n{omitted}{COMPLETE_ATTEMPT}\n{attempt}\n{report}"
         );
         let (message, coverage) = if generated {
             let brief = match status {
@@ -245,12 +264,12 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         canonical.exact_bytes, canonical.sha256.clone(),
     ).await.map_err(|error| format!("Full child report tracking failed: {error}"))?;
     let mut communication =
-        InterAgentCommunication::new(sender, task_name, Vec::new(), message, false);
+        InterAgentCommunication::new(sender, task_name, message, false);
     if let AgentStatus::Errored(error) = status {
         let mut digest = Sha256::new();
         // Hash the full error, not its bounded display. Length framing avoids
         // ambiguous concatenations; the receipt distinguishes explicit retries.
-        let receipt_identity = binding.map(historical_receipt_identity);
+        let receipt_identity = binding.map(|binding| binding.attempt_id.to_string());
         for part in [
             sender_thread_id.to_string().as_str(),
             communication.author.as_str(),

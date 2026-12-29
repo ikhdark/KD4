@@ -2,7 +2,6 @@ pub(crate) mod attempt_result;
 pub(crate) mod control;
 pub(crate) mod receipt_text;
 mod registry;
-pub(crate) mod resource_locks;
 pub(crate) mod status;
 pub(crate) mod task_capabilities;
 pub(crate) mod task_coordinator;

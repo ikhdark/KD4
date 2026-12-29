@@ -1,6 +1,5 @@
 //! Owns what the embedded client has agreed to receive.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -27,9 +26,7 @@ impl NegotiatedOutput {
         Self {
             initialized: Arc::new(AtomicBool::new(false)),
             experimental_api_enabled: Arc::new(AtomicBool::new(false)),
-            opted_out_notification_methods: Arc::new(OutboundNotificationOptOuts::new(
-                HashSet::new(),
-            )),
+            opted_out_notification_methods: Arc::default(),
         }
     }
 

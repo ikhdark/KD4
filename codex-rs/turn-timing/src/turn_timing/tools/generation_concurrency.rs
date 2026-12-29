@@ -4,7 +4,7 @@ use crate::turn_timing::TurnTimingState;
 
 impl TurnTimingState {
     /// Records a direct tool call emitted by the model. Nested code-mode calls
-    /// remain in the legacy aggregate but do not inflate this source-side
+    /// remain in the total but do not inflate this source-side
     /// serialization diagnostic.
     pub fn record_model_emitted_tool_call(&self) {
         let mut state = self.state();

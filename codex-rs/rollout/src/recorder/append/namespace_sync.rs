@@ -1,9 +1,6 @@
 //! Owns making a new rollout's directory entries durable.
 
-#[cfg(unix)]
-use std::fs::File;
-#[cfg(unix)]
-use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 // A file sync alone does not persist its name or freshly created date directories.
@@ -14,24 +11,16 @@ pub(in crate::recorder) fn sync_rollout_namespace(path: &Path) -> std::io::Resul
         .skip(1)
         .filter(|path| !path.as_os_str().is_empty())
     {
-        #[cfg(unix)]
-        let result = std::fs::File::open(directory).and_then(|file| file.sync_all());
-        #[cfg(windows)]
-        let result = {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Windows directory flushing is best effort, matching artifact publication.
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(0x0200_0000)
-                .open(directory)
-                .and_then(|file| file.sync_all())
-        };
-        #[cfg(not(any(unix, windows)))]
-        let result: std::io::Result<()> = Ok(());
+        // Windows directory flushing is best effort, matching artifact publication.
+        let result = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .open(directory)
+            .and_then(|file| file.sync_all());
         // The walk reaches ancestors this writer never created. An unreadable
-        // one (for example an execute-only `/home`) or a filesystem without
-        // directory sync cannot be fixed by retrying, so it must not fail every
-        // later durable barrier. A missing directory still fails.
+        // one or a filesystem without directory sync cannot be fixed by
+        // retrying, so it must not fail every later durable barrier. A missing
+        // directory still fails.
         if let Err(error) = result
             && !matches!(
                 error.kind(),

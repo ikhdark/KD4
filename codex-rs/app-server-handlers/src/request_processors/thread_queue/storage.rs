@@ -1,5 +1,3 @@
-use super::GUARDED_QUEUE_VERSION;
-use super::LEGACY_QUEUE_VERSION;
 use super::MAX_QUEUE_BYTES;
 use super::PendingStart;
 use super::PendingSteer;
@@ -27,32 +25,6 @@ use codex_state::THREAD_NOT_FOUND;
 use codex_thread_store::THREAD_INDEX_BUILDING;
 
 const QUEUE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-
-pub(super) fn decode_stored_queue(payload: &str) -> serde_json::Result<Queue> {
-    use codex_protocol::user_input::decode_stored_input;
-    use codex_protocol::user_input::discard_retired_selections;
-    use serde_json::Value;
-
-    decode_stored_input(payload, |queue| {
-        let mut changed = false;
-        if let Some(submissions) = queue.get_mut("submissions").and_then(Value::as_array_mut) {
-            for submission in submissions {
-                changed |= discard_retired_selections(submission.get_mut("input"));
-            }
-        }
-        if let Some(inputs) = queue.get_mut("executionInputs").and_then(Value::as_object_mut) {
-            for input in inputs.values_mut() {
-                changed |= discard_retired_selections(Some(input));
-            }
-        }
-        if let Some(accepted) = queue.get_mut("accepted").and_then(Value::as_array_mut) {
-            for receipt in accepted {
-                changed |= discard_retired_selections(receipt.pointer_mut("/submission/input"));
-            }
-        }
-        changed
-    })
-}
 
 pub(super) struct QueueLock {
     // Release the cross-process guard before admitting another local poller.
@@ -264,14 +236,14 @@ impl ThreadQueueRequestProcessor {
                     return Ok(snapshot.queue);
                 }
             }
-            decode_stored_queue(&payload)
+            serde_json::from_str(&payload)
         })
         .await?
         .map_err(queue_error)
     }
 
     fn validate_queue_version(queue: &Queue) -> Result<(), JSONRPCErrorError> {
-        if !matches!(queue.version, LEGACY_QUEUE_VERSION | QUEUE_VERSION | GUARDED_QUEUE_VERSION) {
+        if queue.version != QUEUE_VERSION {
             return Err(internal_error("unsupported persisted thread queue version"));
         }
         Ok(())
@@ -305,7 +277,7 @@ impl ThreadQueueRequestProcessor {
             {
                 return Ok(Arc::clone(queue));
             }
-            let mut queue = decode_stored_queue(&payload).map_err(queue_error)?;
+            let mut queue: Queue = serde_json::from_str(&payload).map_err(queue_error)?;
             Self::validate_queue_version(&queue)?;
             // No cache entry for an active transfer or an out-of-budget row.
             // Store only what Queue::page uses, never the sealed execution data.
@@ -400,18 +372,6 @@ impl ThreadQueueRequestProcessor {
                 .checked_add(1)
                 .ok_or_else(|| internal_error("queue revision overflow"))?;
         }
-        // A v2 writer would silently discard context or transfer identity.
-        // Keep ordinary queues interoperable once those fields are gone.
-        queue.version = if queue.submissions.iter().any(|item| item.additional_context.is_some())
-            || queue.pending_steer.as_ref().is_some_and(|steer| {
-                steer.expected_revision.is_some() || steer.fingerprint.is_some() || steer.receipt_scope.is_empty()
-            })
-            || queue.accepted.iter().any(|receipt| receipt.0.steered_revision.is_some())
-        {
-            GUARDED_QUEUE_VERSION
-        } else {
-            QUEUE_VERSION
-        };
         // Move only the codec off-worker, not the durable write or its lock.
         // A codec cancelled by its caller has no storage side effects.
         let mut owned_queue = std::mem::take(queue);
@@ -533,8 +493,8 @@ pub(super) struct QueueListMemo {
 }
 
 // One budgeted committed write, shared by local admissions and paging. A matching
-// revision is insufficient: an older process can write changed bytes at the
-// same revision (notably for no-op replacement receipts).
+// revision is insufficient: a no-op replacement adds its receipt at the same
+// revision, and another process can write it.
 pub(super) struct QueueWriteSnapshot {
     pub(super) id: ThreadId,
     payload: String,

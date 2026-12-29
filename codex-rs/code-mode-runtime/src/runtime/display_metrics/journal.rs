@@ -42,12 +42,9 @@ impl DisplayJournal {
             if !metadata.is_dir() || metadata.file_type().is_symlink() {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
             }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if metadata.file_attributes() & 0x400 != 0 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-                }
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
             }
         }
         let file = File::options()

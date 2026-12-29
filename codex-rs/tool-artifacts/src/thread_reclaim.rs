@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-#[cfg(windows)]
 use super::immutable_snapshot_cache;
 use super::artifact_residency_file;
 use super::lock_retention_registry;
@@ -329,7 +328,6 @@ async fn reclaim_unresumable_thread_artifact_batch(
                     continue;
                 }
                 let target = retire_root.join(uuid::Uuid::new_v4().to_string());
-                #[cfg(windows)]
                 let _cache_mutation = immutable_snapshot_cache::shared().mutating(&source);
                 match std::fs::rename(&source, &target) {
                     Ok(()) => {

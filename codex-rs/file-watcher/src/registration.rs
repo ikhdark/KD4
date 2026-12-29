@@ -21,7 +21,6 @@ use super::WatchPath;
 use super::WatchState;
 use super::check_registration_active;
 use super::paths::actual_watch_path;
-use super::paths::path_namespaces_overlap;
 use super::request_reconciliation;
 use crate::backend::OBSERVER_TERMINATED;
 
@@ -41,11 +40,6 @@ struct SubscriberWatchRegistration {
     matched: WatchPath,
     /// Whether registration started from a missing path fallback.
     fallback: bool,
-}
-
-struct RegisteredPaths {
-    newly_covered: Vec<PathBuf>,
-    matched: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Handle used to register watched paths for one logical consumer.
@@ -111,22 +105,20 @@ impl FileWatcherSubscriber {
                 fallback,
             });
         }
-        let registered = self
+        let matched_paths = self
             .file_watcher
             .register_paths(self.id, &watched_paths, abandoned)?;
 
         Ok(WatchRegistration {
             file_watcher: Arc::downgrade(&self.file_watcher),
             subscriber_id: self.id,
-            newly_covered_paths: registered.newly_covered,
-            matched_paths: registered.matched,
+            matched_paths,
             watched_paths: watched_paths
                 .iter()
                 .map(|watch| watch.key.clone())
                 .collect(),
         })
     }
-
 }
 
 impl Drop for FileWatcherSubscriber {
@@ -140,7 +132,6 @@ pub struct WatchRegistration {
     file_watcher: std::sync::Weak<FileWatcher>,
     subscriber_id: SubscriberId,
     watched_paths: Vec<SubscriberWatchKey>,
-    newly_covered_paths: Vec<PathBuf>,
     matched_paths: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -152,24 +143,6 @@ impl WatchRegistration {
             .iter()
             .find(|(path, _)| path == requested)
             .map(|(_, matched)| matched.as_path())
-    }
-
-    /// Requested roots that had no continuously registered content owner before
-    /// this lease. Consumers must reconcile snapshots made before acquisition.
-    pub fn newly_covered_paths(&self) -> &[PathBuf] {
-        &self.newly_covered_paths
-    }
-}
-
-impl Default for WatchRegistration {
-    fn default() -> Self {
-        Self {
-            file_watcher: std::sync::Weak::new(),
-            subscriber_id: 0,
-            watched_paths: Vec::new(),
-            newly_covered_paths: Vec::new(),
-            matched_paths: Vec::new(),
-        }
     }
 }
 
@@ -187,7 +160,7 @@ impl FileWatcher {
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],
         abandoned: Option<&AtomicBool>,
-    ) -> notify::Result<RegisteredPaths> {
+    ) -> notify::Result<Vec<(PathBuf, PathBuf)>> {
         check_registration_active(abandoned)?;
         let mut state = self
             .state
@@ -208,46 +181,20 @@ impl FileWatcher {
         subscriber_id: SubscriberId,
         watched_paths: &[SubscriberWatchRegistration],
         abandoned: Option<&AtomicBool>,
-    ) -> notify::Result<RegisteredPaths> {
+    ) -> notify::Result<Vec<(PathBuf, PathBuf)>> {
         if state.terminal {
             return Err(notify::Error::generic(OBSERVER_TERMINATED));
         }
-        let mut inner_guard = self.inner.as_ref().map(|inner| {
-            inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         check_registration_active(abandoned)?;
-        if inner_guard.as_ref().is_some_and(|guard| !guard.observer_live()) {
+        if !inner.observer_live() {
             state.terminate();
             return Err(notify::Error::generic(OBSERVER_TERMINATED));
         }
-        let mut newly_covered_paths = Vec::new();
-        for registration in watched_paths {
-            check_registration_active(abandoned)?;
-            if registration.key.namespace_guard {
-                continue;
-            }
-            let needs_refresh = inner_guard.as_ref().is_some_and(|guard| {
-                guard.coverage_needs_refresh([registration.actual.path.as_path()])
-            }) || state.pending_requests.iter().any(|(_, key)| {
-                path_namespaces_overlap(&key.requested.path, &registration.key.requested.path)
-            });
-            let has_owner = !needs_refresh && state.subscribers.values().any(|subscriber| {
-                subscriber.watched_paths.iter().any(|(key, watch)| {
-                    !key.namespace_guard
-                        && (key.requested.path == registration.key.requested.path
-                            || (key.requested.recursive
-                                && registration.key.requested.path.starts_with(&key.requested.path)))
-                        && (watch.matched == registration.matched
-                            || (watch.matched.recursive
-                                && registration.matched.path.starts_with(&watch.matched.path)))
-                })
-            });
-            if !has_owner {
-                newly_covered_paths.push(registration.key.reported_path.clone());
-            }
-        }
+        let mut inner_guard = Some(inner);
         let subscriber = state
             .subscribers
             .get(&subscriber_id)
@@ -279,9 +226,6 @@ impl FileWatcher {
                 change_path_count(state, &mut staged_counts, &registration.actual)
                     .increment(registration.actual.recursive, watch.count);
                 moved_keys.push(registration.key.clone());
-                if !registration.key.namespace_guard {
-                    newly_covered_paths.push(registration.key.reported_path.clone());
-                }
             }
             change_path_count(state, &mut staged_counts, &registration.actual)
                 .increment(registration.actual.recursive, 1);
@@ -298,7 +242,7 @@ impl FileWatcher {
             state
                 .pending_requests
                 .extend(moved_keys.into_iter().map(|key| (subscriber_id, key)));
-            request_reconciliation(self.reconcile_tx.as_ref());
+            request_reconciliation(Some(&self.reconcile_tx));
             return Err(err);
         }
 
@@ -343,7 +287,6 @@ impl FileWatcher {
             state,
             subscriber_id,
             watched_paths,
-            &mut newly_covered_paths,
             &mut inner_guard,
             abandoned,
         ) {
@@ -357,8 +300,6 @@ impl FileWatcher {
             return Err(err);
         }
 
-        newly_covered_paths.sort_unstable();
-        newly_covered_paths.dedup();
         // Reconciliation can change which target the native watcher follows.
         // Snapshot installed matches under the same lock, not the setup guesses.
         let watches = &state.subscribers[&subscriber_id].watched_paths;
@@ -372,10 +313,7 @@ impl FileWatcher {
                 )
             })
             .collect();
-        Ok(RegisteredPaths {
-            newly_covered: newly_covered_paths,
-            matched,
-        })
+        Ok(matched)
     }
 
     fn reconcile_registered_paths_locked<'a>(
@@ -383,7 +321,6 @@ impl FileWatcher {
         state: &mut WatchState,
         subscriber_id: SubscriberId,
         registrations: &[SubscriberWatchRegistration],
-        newly_covered_paths: &mut Vec<PathBuf>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
         abandoned: Option<&AtomicBool>,
     ) -> notify::Result<()> {
@@ -412,7 +349,7 @@ impl FileWatcher {
                     if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
                         subscriber.tx.mark_rescan_required();
                     }
-                    request_reconciliation(self.reconcile_tx.as_ref());
+                    request_reconciliation(Some(&self.reconcile_tx));
                     return Err(notify::Error::generic(
                         "failed to reconcile the requested watch namespace",
                     ));
@@ -442,7 +379,7 @@ impl FileWatcher {
                 if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
                     subscriber.tx.mark_rescan_required();
                 }
-                request_reconciliation(self.reconcile_tx.as_ref());
+                request_reconciliation(Some(&self.reconcile_tx));
                 return Err(err);
             }
             commit_path_counts(state, staged_counts);
@@ -460,7 +397,6 @@ impl FileWatcher {
                     if changed && !key.namespace_guard {
                         // Existing owners and the acquiring consumer must
                         // reconcile snapshots of the pre-coverage namespace.
-                        newly_covered_paths.push(key.reported_path.clone());
                         subscriber.tx.mark_rescan_required();
                     }
                 }
@@ -480,8 +416,7 @@ impl FileWatcher {
         modes: &HashMap<PathBuf, Option<RecursiveMode>>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
     ) -> notify::Result<()> {
-        let Err(err) = Self::reconfigure_watches_inner(self.inner.as_ref(), modes, inner_guard)
-        else {
+        let Err(err) = Self::reconfigure_watches_inner(&self.inner, modes, inner_guard) else {
             return Ok(());
         };
         let Some(guard) = inner_guard.as_ref() else {
@@ -507,7 +442,7 @@ impl FileWatcher {
         }
         let mut expanded = modes.clone();
         expanded.extend(retained);
-        Self::reconfigure_watches_inner(self.inner.as_ref(), &expanded, inner_guard)?;
+        Self::reconfigure_watches_inner(&self.inner, &expanded, inner_guard)?;
         warn!(
             target: TRACE_TARGET,
             "failed to retire previous filesystem coverage while registering: {err}"
@@ -517,7 +452,7 @@ impl FileWatcher {
                 Self::mark_subscribers_rescan_for_path(state, path);
             }
         }
-        request_reconciliation(self.reconcile_tx.as_ref());
+        request_reconciliation(Some(&self.reconcile_tx));
         Ok(())
     }
 
@@ -597,7 +532,7 @@ impl FileWatcher {
     ) {
         let modes = changed_watch_modes(&retired);
         commit_path_counts(state, retired);
-        if let Err(err) = Self::reconfigure_watches_inner(self.inner.as_ref(), &modes, inner_guard) {
+        if let Err(err) = Self::reconfigure_watches_inner(&self.inner, &modes, inner_guard) {
             warn!(
                 target: TRACE_TARGET,
                 "failed to reconfigure filesystem coverage while unregistering: {err}"
@@ -609,7 +544,7 @@ impl FileWatcher {
                     Self::degrade_watch_and_rescan(state, &path, inner_guard);
                 }
             }
-            request_reconciliation(self.reconcile_tx.as_ref());
+            request_reconciliation(Some(&self.reconcile_tx));
         }
     }
 }

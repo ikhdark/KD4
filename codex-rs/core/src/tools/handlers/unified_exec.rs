@@ -14,6 +14,7 @@ mod write_stdin;
 pub use exec_command::ExecCommandHandler;
 pub(crate) use exec_command::ExecCommandHandlerOptions;
 pub use write_stdin::WriteStdinHandler;
+pub(crate) use write_stdin::is_build_wait_acknowledgement;
 
 use failure_output::nested_failure_return_bound;
 pub(crate) use arguments::ExecCommandArgs;

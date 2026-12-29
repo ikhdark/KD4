@@ -16,8 +16,6 @@ CORE_BUILD_PACKAGES = ("codex-core",)
 
 # CreateProcess accepts at most one process priority class. Keep an explicit caller choice.
 def batch_creation_flags(flags: int = 0) -> int:
-    if os.name != "nt":
-        return flags
     classes = (
         subprocess.IDLE_PRIORITY_CLASS | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         | subprocess.NORMAL_PRIORITY_CLASS | subprocess.ABOVE_NORMAL_PRIORITY_CLASS
@@ -28,8 +26,6 @@ def batch_creation_flags(flags: int = 0) -> int:
 
 def lower_batch_process_priority() -> None:
     """Set priority in the real Python entrypoint, after any venv redirector."""
-    if os.name != "nt":
-        return
     import ctypes
     from ctypes import wintypes
 
@@ -46,7 +42,7 @@ def compiler_creation_flags(
     command: Sequence[str], cargo_subcommand_index: Callable[[Sequence[str]], int | None], flags: int = 0,
 ) -> int:
     """Apply background priority only to finite compilation, not cargo run/watch."""
-    if os.name != "nt" or not command:
+    if not command:
         return flags
     tool = 0
     if Path(command[0]).stem.casefold() == "rustup" and len(command) > 1 and command[1] == "run":

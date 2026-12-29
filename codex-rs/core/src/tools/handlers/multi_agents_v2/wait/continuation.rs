@@ -40,13 +40,12 @@ pub(super) fn continuation_receipt(
             .to_string(),
         );
         result.deterministic_continuation_receipts.push(
-            TurnTimingDeterministicContinuationReceipt {
-                class: DeterministicContinuationClass::AgentEventWait,
-                wire_identity: String::new(),
+            TurnTimingDeterministicContinuationReceipt::new(
+                DeterministicContinuationClass::AgentEventWait,
                 resource_identity_hash,
                 state_revision,
-                host_action: DeterministicContinuationHostAction::AwaitStateChange,
-                action_bounds_hash: sha256_text(
+                DeterministicContinuationHostAction::AwaitStateChange,
+                sha256_text(
                     &json!({
                         "cursor": &result.cursor,
                         "internally_drained_event_pages": drained_event_pages,
@@ -56,8 +55,8 @@ pub(super) fn continuation_receipt(
                     })
                     .to_string(),
                 ),
-                suppressed_continuation_count: drained_event_pages,
-            },
+                drained_event_pages,
+            ),
         );
     }
 }

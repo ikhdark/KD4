@@ -21,7 +21,6 @@ use crate::default_client::create_default_auth_client;
 use crate::oauth_login::DEFAULT_ISSUER;
 use crate::oauth_login::REVOKE_ENDPOINT_PATH;
 use crate::oauth_login::TOKEN_ENDPOINT_PATH;
-use crate::outbound_proxy::AuthRouteConfig;
 
 pub const REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR: &str = "CODEX_REVOKE_TOKEN_URL_OVERRIDE";
 const REVOKE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,7 +50,6 @@ struct RevokeTokenRequest<'a> {
 
 pub(super) async fn revoke_auth_tokens(
     auth_dot_json: Option<&AuthDotJson>,
-    auth_route_config: &AuthRouteConfig,
 ) -> Result<(), std::io::Error> {
     let Some((token, kind)) = auth_dot_json.and_then(revocable_token) else {
         return Ok(());
@@ -72,7 +70,7 @@ pub(super) async fn revoke_auth_tokens(
         RevokeTokenKind::Access => None,
     };
     let client = deadline
-        .run(create_default_auth_client(&endpoint, auth_route_config))
+        .run(create_default_auth_client(&endpoint))
         .await??;
     revoke_oauth_token(&client, &endpoint, token, kind, &deadline, client_id).await
 }

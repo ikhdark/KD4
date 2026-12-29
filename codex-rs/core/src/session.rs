@@ -33,10 +33,7 @@ use codex_analytics::AnalyticsEventsClient;
 use codex_context_fragments::ModelContextBudget;
 use codex_exec_server::Environment;
 use codex_exec_server::EnvironmentManager;
-use codex_extension_api::PromptSlot;
-use codex_features::FEATURES;
 use codex_features::Feature;
-use codex_features::unstable_features_warning_event;
 use codex_hooks::Hooks;
 use codex_login::AuthManager;
 use codex_mcp::McpConnectionManager;
@@ -48,7 +45,6 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::approvals::ElicitationRequestEvent;
-use codex_protocol::approvals::NetworkPolicyAmendment;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
@@ -59,12 +55,9 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelPreset;
-use codex_protocol::permissions::FileSystemSandboxPolicy;
-use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::ContextFragmentDigest;
 use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::RolloutItem;
@@ -73,10 +66,8 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnContextItem;
-use codex_protocol::protocol::TurnContextNetworkItem;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_protocol::protocol::WorldStateItem;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -114,7 +105,6 @@ use crate::config::ConstraintResult;
 use crate::config::PermissionProfileState;
 use crate::context_manager::ContextManager;
 use codex_config::CONFIG_TOML_FILE;
-use codex_config::ConfigLayerSource;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_protocol::error::CodexErr;
@@ -144,7 +134,6 @@ mod tool_history_evidence;
 mod input_artifacts;
 mod user_input;
 mod user_interaction;
-mod config_lock;
 pub(crate) mod context_window;
 mod handlers;
 mod init_error;
@@ -195,8 +184,6 @@ pub(crate) use self::submission_admission::QueuedSubmission;
 use self::submission_admission::is_submission_control;
 pub use self::user_input::SteerInputError;
 pub(crate) use self::user_input::THREAD_SHUTTING_DOWN;
-use self::config_lock::export_config_lock_if_configured;
-use self::config_lock::validate_config_lock_if_configured;
 use self::handlers::submission_loop;
 pub(crate) use self::input_queue::InFlightTurnInput;
 pub(crate) use self::input_queue::InputQueue;
@@ -246,12 +233,8 @@ pub(crate) fn active_turn_has_other_id(active: &crate::state::ActiveTurn, turn_i
         .is_some_and(|active_id| active_id != turn_id)
 }
 
-/// Notes from the previous real user turn.
-///
-/// Conceptually this is the same role that `previous_model` used to fill, but
-/// it can carry other prior-turn settings that matter when constructing
-/// sensible state-change diffs or full-context reinjection, such as model
-/// switches or compaction compatibility.
+/// Settings of the previous real user turn that decide between a state-change
+/// diff and full-context reinjection: model switches and compaction compatibility.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreviousTurnSettings {
     pub(crate) model: String,
@@ -281,7 +264,6 @@ use codex_otel::THREAD_STARTED_METRIC;
 use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -307,36 +289,6 @@ pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
 
 impl Session {
-
-    /// Builds the `x-codex-beta-features` header value for this session.
-    ///
-    /// `ModelClient` is session-scoped and intentionally does not depend on the full `Config`, so
-    /// we precompute the comma-separated list of enabled experimental feature keys at session
-    /// creation time and thread it into the client.
-    fn build_model_client_beta_features_header(config: &Config) -> Option<String> {
-        let beta_features_header = FEATURES
-            .iter()
-            .filter_map(|spec| {
-                let advertise_in_model_client_header =
-                    spec.stage.experimental_menu_description().is_some();
-                if advertise_in_model_client_header && config.features.enabled(spec.id) {
-                    Some(spec.key)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-
-        if beta_features_header.is_empty() {
-            None
-        } else {
-            Some(beta_features_header)
-        }
-    }
-
-
-
     pub(crate) async fn codex_home(&self) -> AbsolutePathBuf {
         let state = self.state.lock().await;
         state.session_configuration.codex_home().clone()
@@ -414,10 +366,6 @@ impl Session {
         state.take_session_startup_transport()
     }
 
-    pub fn enabled(&self, feature: Feature) -> bool {
-        self.features.enabled(feature)
-    }
-
     pub(crate) async fn clone_history(&self) -> ContextManager {
         self.state.lock().await.clone_history()
     }
@@ -473,11 +421,4 @@ impl Session {
         let mut state = self.state.lock().await;
         state.take_pending_session_start_source()
     }
-}
-
-// Explicit opt-in is needed even when a log database enables INFO globally.
-pub(crate) fn plugin_refresh_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("CODEX_PLUGIN_REFRESH_TRACE")
-        .is_some_and(|value| value == "1"))
 }

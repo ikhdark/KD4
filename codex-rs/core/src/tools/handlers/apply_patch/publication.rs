@@ -1,31 +1,31 @@
 //! Owns which file contents a patch may publish.
 
-use codex_apply_patch::ApplyPatchAction;
-use codex_exec_server::ExecutorFileSystem;
+use std::pin::Pin;
+
+use codex_apply_patch::PublishedFile;
+use codex_command_analysis::test_creation::SourceChange;
+use codex_command_analysis::test_creation::test_creation_refusal;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_utils_path_uri::PathUri;
 
 use crate::FunctionCallError;
-use super::pinned_upstream::preserves_pinned_upstream;
 
-pub(crate) fn publication_refusal(
-    source: &PathUri, before: Option<&str>, destination: &PathUri, after: &str,
-) -> Option<&'static str> {
-    use codex_shell_command::validation::{source_authors_test, source_declares_test, ValidationPolicyClassification};
-    let authored = match before {
-        None => source_declares_test(destination.as_str(), after),
-        Some(before) => source_authors_test(source.as_str(), before, destination.as_str(), after),
-    };
-    authored.then_some(ValidationPolicyClassification::TEST_CREATION_REFUSAL)
+pub(crate) fn publication_refusal<'a>(
+    workspace: &'a PathUri, files: Vec<PublishedFile<'a>>,
+) -> Pin<Box<dyn Future<Output = Option<&'static str>> + Send + 'a>> {
+    Box::pin(async move {
+        let changes = files
+            .into_iter()
+            .map(|file| SourceChange { path: file.path.clone(), before: file.before, after: file.after })
+            .collect::<Vec<_>>();
+        test_creation_refusal(workspace, &changes).await
+    })
 }
 
-pub(in crate::tools::handlers) async fn refuse_test_creation(
-    action: &ApplyPatchAction,
-    fs: &dyn ExecutorFileSystem,
-) -> Result<(), FunctionCallError> {
-    if let Err(reason) = action.check_publications(publication_refusal)
-        && !preserves_pinned_upstream(action, fs).await
-    {
-        return Err(FunctionCallError::RespondToModel(reason.into()));
-    }
-    Ok(())
+/// The patch was refused before anything was written.
+pub(super) fn refused_publication(reason: &'static str) -> FunctionCallError {
+    FunctionCallError::structured(ToolFailure::handler_refusal(
+        ToolFailureCode::PermissionDenied, reason, "patch_publication",
+    ))
 }

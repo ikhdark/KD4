@@ -92,7 +92,6 @@ impl SessionTelemetry {
         recovery_mode: Option<&str>,
         recovery_phase: Option<&str>,
         endpoint: &str,
-        connection_reused: bool,
         request_id: Option<&str>,
         cf_ray: Option<&str>,
         auth_error: Option<&str>,
@@ -116,7 +115,6 @@ impl SessionTelemetry {
                 auth.recovery_mode = recovery_mode,
                 auth.recovery_phase = recovery_phase,
                 auth.env_refresh_token_url_override_present = self.metadata.auth_env.refresh_token_url_override_present,
-                auth.connection_reused = connection_reused,
                 auth.request_id = request_id,
                 auth.cf_ray = cf_ray,
             },
@@ -143,7 +141,6 @@ impl SessionTelemetry {
         self.record_count_and_duration(
             WEBSOCKET_REQUEST_COUNT_METRIC,
             WEBSOCKET_REQUEST_DURATION_METRIC,
-            /*inc*/ 1,
             duration,
             &[("success", success_str)],
         );
@@ -229,7 +226,6 @@ impl SessionTelemetry {
             self.record_count_and_duration(
                 WEBSOCKET_EVENT_COUNT_METRIC,
                 WEBSOCKET_EVENT_DURATION_METRIC,
-                /*inc*/ 1,
                 duration,
                 tags,
             );

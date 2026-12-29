@@ -26,7 +26,6 @@ pub(super) fn absolutize_from(path: &Path, base_path: &Path) -> PathBuf {
 fn normalize_path(path: &Path) -> PathBuf {
     // Verbatim components (including dots and trailing spaces) have different
     // filesystem semantics. Safe prefixes were already simplified by dunce.
-    #[cfg(windows)]
     if matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
     {
         return path.to_path_buf();
@@ -34,12 +33,9 @@ fn normalize_path(path: &Path) -> PathBuf {
     // Keep the declared slash convention of slash-leading UNC paths. Building
     // them with PathBuf::push otherwise changes only the tail to backslashes,
     // which loses the serialized spelling of opaque Windows path URIs.
-    #[cfg(windows)]
     let slash_unc = path.as_os_str().as_encoded_bytes().starts_with(b"/")
         && matches!(path.components().next(),
             Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::UNC(_, _)));
-    #[cfg(not(windows))]
-    let slash_unc = false;
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -93,7 +89,6 @@ pub(super) fn path_with_base(path: &Path, base_path: &Path) -> PathBuf {
     path
 }
 
-#[cfg(windows)]
 fn drive_letter(path: &Path) -> Option<u8> {
     use std::path::Prefix;
     let Component::Prefix(prefix) = path.components().next()? else {
@@ -103,11 +98,6 @@ fn drive_letter(path: &Path) -> Option<u8> {
         Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
         _ => None,
     }
-}
-
-#[cfg(not(windows))]
-fn drive_letter(_path: &Path) -> Option<u8> {
-    None
 }
 
 pub(super) fn drive_relative_without_base(path: &Path, base: &Path) -> bool {

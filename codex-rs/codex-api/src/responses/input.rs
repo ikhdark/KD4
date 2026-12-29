@@ -178,28 +178,6 @@ impl ResponsesInput {
         }
     }
 
-    /// Inspect an item in sent order without materializing the envelope and history.
-    pub fn get_item(&self, index: usize) -> Option<&ResponseItem> {
-        let hoisted = self.hoisted.len();
-        if index < self.hoist_at {
-            self.prefix.get(index)
-        } else if index < self.hoist_at + hoisted {
-            Some(self.history_item(self.hoisted[index - self.hoist_at]))
-        } else if index < self.prefix.len() + hoisted {
-            self.prefix.get(index - hoisted)
-        } else {
-            // The rank-th history item that was not hoisted.
-            let mut history_index = index - self.prefix.len() - hoisted;
-            for &hoisted_index in self.hoisted.iter() {
-                if hoisted_index > history_index {
-                    break;
-                }
-                history_index += 1;
-            }
-            (history_index < self.shared.len()).then(|| self.history_item(history_index))
-        }
-    }
-
     fn clear_hoist(&mut self) {
         self.hoisted = Arc::from([]);
         self.hoist_at = 0;

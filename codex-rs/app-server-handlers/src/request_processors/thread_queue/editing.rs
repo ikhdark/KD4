@@ -214,7 +214,7 @@ impl ThreadQueueRequestProcessor {
         }
         Ok(ThreadQueueReplaceResponse {
             queued_submission,
-            pending_submissions_superseded: Some(u8::from(changed)),
+            pending_submissions_superseded: u8::from(changed),
         })
     }
 
@@ -421,7 +421,7 @@ impl ThreadQueueRequestProcessor {
         let (deleted, revision) = self
             .mutate_locked(id, admission, None, wake_next, |queue| {
                 require_queue_revision(queue, params.expected_revision)?;
-                // Only an unguarded legacy steer needs idempotent cleanup.
+                // Only an unguarded steer needs idempotent cleanup.
                 // A guarded delete must actually remove the input before an
                 // editor or transfer can take ownership of it.
                 if params.expected_revision.is_none()

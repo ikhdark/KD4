@@ -8,13 +8,7 @@ pub(in crate::tools::handlers) fn communication_from_tool_message(
     recipient: AgentPath,
     message: String,
 ) -> InterAgentCommunication {
-    InterAgentCommunication::new_encrypted(
-        author,
-        recipient,
-        Vec::new(),
-        message,
-        /*trigger_turn*/ true,
-    )
+    InterAgentCommunication::new_encrypted(author, recipient, message)
 }
 
 pub(in crate::tools::handlers) fn communication_from_plaintext_message(
@@ -25,7 +19,6 @@ pub(in crate::tools::handlers) fn communication_from_plaintext_message(
     InterAgentCommunication::new(
         author,
         recipient,
-        Vec::new(),
         message,
         /*trigger_turn*/ true,
     )

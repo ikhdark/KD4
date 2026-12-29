@@ -27,7 +27,7 @@ fn outcome(event: Event<'_>) -> Outcome {
     let status = row["outcome"].as_str();
     let failure = label(&row["failure"]);
     match status {
-        _ if matches!(failure, Some("interrupted" | "declined" | "shutdown")) => {
+        _ if matches!(failure, Some("declined" | "shutdown")) => {
             Outcome::Interrupted
         }
         Some("cancelled" | "interrupted" | "declined") => Outcome::Interrupted,
@@ -42,11 +42,6 @@ fn outcome(event: Event<'_>) -> Outcome {
         Some("failed" | "failure" | "error" | "partial_paths") => Outcome::Failed,
         Some("success" | "completed") => Outcome::Success,
         _ if row["exit_code"] == 0 => Outcome::Success,
-        // A matched Claude terminal requires an explicit is_error boolean.
-        // Success there need not carry an operating-system exit code.
-        None if row["emitted_line"].is_u64() && row.get("failure") == Some(&Value::Null) => {
-            Outcome::Success
-        }
         _ => Outcome::Unknown,
     }
 }

@@ -96,7 +96,7 @@ fn compare_plugin_tree(
             let file_size = metadata.len();
             if file_size != installed_metadata.len()
                 || file_size > budget.bytes
-                || !copied_file_permissions_match(&metadata, &installed_metadata)
+                || metadata.permissions().readonly() != installed_metadata.permissions().readonly()
             {
                 return Ok(false);
             }
@@ -131,18 +131,6 @@ fn compare_plugin_tree(
         }
     }
     Ok(remaining.is_empty())
-}
-
-fn copied_file_permissions_match(source: &fs::Metadata, installed: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (source.permissions().mode() & 0o7777) == (installed.permissions().mode() & 0o7777)
-    }
-    #[cfg(not(unix))]
-    {
-        source.permissions().readonly() == installed.permissions().readonly()
-    }
 }
 
 fn plugin_files_match(source: &Path, installed: &Path, size: u64) -> io::Result<bool> {

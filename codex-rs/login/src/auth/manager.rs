@@ -7,7 +7,6 @@ mod recovery;
 mod retirement;
 mod rotation;
 
-use codex_config::ManagedAuthPolicy;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::auth::RefreshTokenFailedError;
 use std::fmt::Debug;
@@ -24,7 +23,6 @@ use tracing::instrument;
 pub use crate::auth::storage::AuthDotJson;
 pub use crate::auth::storage::AuthFileSizeError;
 pub use crate::auth::storage::OAuthContext;
-use crate::outbound_proxy::AuthRouteConfig;
 pub use credentials::CodexAuth;
 pub(crate) use credentials::PreparedAuthCommit;
 pub use credentials::load_auth_dot_json;
@@ -33,7 +31,6 @@ pub use policy::AuthManagerConfig;
 pub use policy::enforce_login_restrictions;
 pub use recovery::UnauthorizedRecovery;
 pub use recovery::UnauthorizedRecoveryStepResult;
-pub use retirement::logout;
 pub use retirement::logout_with_revoke;
 use rotation::AuthScopedRefreshFailure;
 use rotation::ManagedRefreshOutcome;
@@ -119,7 +116,7 @@ pub struct AuthManager {
 #[derive(Debug)]
 struct ChatgptLoginRestrictions {
     workspaces: Option<Vec<String>>,
-    managed: ManagedAuthPolicy,
+    allowed: bool,
 }
 
 struct AuthManagerState {
@@ -127,12 +124,10 @@ struct AuthManagerState {
     inner: RwLock<CachedAuth>,
     auth_change_tx: watch::Sender<u64>,
     login_restrictions: RwLock<ChatgptLoginRestrictions>,
-    chatgpt_base_url: Option<String>,
     openai_base_url: Option<String>,
     refresh_lock: Arc<Semaphore>,
     managed_refresh_outcome: Mutex<Option<ManagedRefreshOutcome>>,
     pending_rotation: Mutex<Option<Arc<PendingRotation>>>,
-    auth_route_config: AuthRouteConfig,
 }
 
 impl Debug for AuthManager {
@@ -141,9 +136,7 @@ impl Debug for AuthManager {
             .field("codex_home", &self.state.codex_home)
             .field("inner", &self.state.inner)
             .field("login_restrictions", &self.state.login_restrictions)
-            .field("chatgpt_base_url", &self.state.chatgpt_base_url)
             .field("openai_base_url", &self.state.openai_base_url)
-            .field("auth_route_config", &self.state.auth_route_config)
             .finish_non_exhaustive()
     }
 }
@@ -152,23 +145,6 @@ impl AuthManager {
     /// Create a new manager loading the initial auth from `CODEX_HOME/auth.json`.
     /// Errors are recorded, and `auth()` returns `None` so callers can treat it
     /// as an unauthenticated state.
-    pub async fn new(
-        codex_home: PathBuf,
-        forced_chatgpt_workspace_id: Option<Vec<String>>,
-        chatgpt_base_url: Option<String>,
-        auth_route_config: AuthRouteConfig,
-    ) -> Self {
-        Self::new_from_auth_config(AuthConfig {
-            codex_home,
-            chatgpt_base_url,
-            openai_base_url: None,
-            forced_chatgpt_workspace_id,
-            managed_auth_policy: ManagedAuthPolicy::default(),
-            auth_route_config,
-        })
-        .await
-    }
-
     async fn new_from_auth_config(auth_config: AuthConfig) -> Self {
         let (managed_auth, load_error) = match auth_config.load_auth().await {
             Ok(auth) => (auth, None),
@@ -185,11 +161,9 @@ impl AuthManager {
         };
         let AuthConfig {
             codex_home,
-            chatgpt_base_url,
             openai_base_url,
             forced_chatgpt_workspace_id,
-            managed_auth_policy,
-            auth_route_config,
+            allow_chatgpt_login,
         } = auth_config;
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
         Self {
@@ -208,14 +182,12 @@ impl AuthManager {
                 auth_change_tx,
                 login_restrictions: RwLock::new(ChatgptLoginRestrictions {
                     workspaces: forced_chatgpt_workspace_id,
-                    managed: managed_auth_policy,
+                    allowed: allow_chatgpt_login,
                 }),
-                chatgpt_base_url,
                 openai_base_url,
                 refresh_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
                 managed_refresh_outcome: Mutex::new(None),
                 pending_rotation: Mutex::new(None),
-                auth_route_config,
             }),
         }
     }
@@ -410,17 +382,6 @@ impl AuthManager {
         self.set_cached_auth_locked(cached, auth)
     }
 
-    fn set_cached_auth(&self, new_auth: Option<CodexAuth>) -> bool {
-        let result = self.state.inner
-            .write()
-            .ok()
-            .map(|mut cached| self.publish_auth_locked(&mut cached, new_auth).0);
-        if let Some(changed) = result {
-            Self::trace_auth_publication(changed);
-        }
-        result.unwrap_or(false)
-    }
-
     fn trace_auth_publication(changed: bool) {
         tracing::info!("Reloaded auth, changed: {changed}");
     }
@@ -488,24 +449,6 @@ impl AuthManager {
             self.state.auth_change_tx.send_modify(|revision| *revision += 1);
         }
         (changed, auth_changed_for_refresh)
-    }
-
-    /// Convenience constructor returning an `Arc` wrapper.
-    pub async fn shared(
-        codex_home: PathBuf,
-        forced_chatgpt_workspace_id: Option<Vec<String>>,
-        chatgpt_base_url: Option<String>,
-        auth_route_config: AuthRouteConfig,
-    ) -> Arc<Self> {
-        Arc::new(
-            Self::new(
-                codex_home,
-                forced_chatgpt_workspace_id,
-                chatgpt_base_url,
-                auth_route_config,
-            )
-            .await,
-        )
     }
 
     /// Convenience constructor returning an `Arc` wrapper from resolved config.

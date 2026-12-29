@@ -1,7 +1,6 @@
 //! Completed-tool history load/write admission, checkpoint commits and journal durability.
 
 mod journal_tail;
-mod legacy_directories;
 mod load;
 mod quarantine;
 mod repair;
@@ -44,11 +43,16 @@ struct ToolHistoryLedgerRef<'a> {
 }
 
 #[derive(Serialize)]
-struct ToolHistoryJournalChecksumRef<'a, M: ?Sized> {
+struct ToolHistoryJournalChecksumRef<'a> {
     version: u8,
     writer_id: &'a str,
     sequence: u64,
-    mutation: &'a M,
+    mutation: &'a ToolHistoryMutation,
+}
+
+/// The end of a journal record: its last field and the closing brace.
+fn journal_checksum_field(checksum: &str) -> String {
+    format!(",\"checksum_sha256\":\"{checksum}\"}}")
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -149,7 +153,7 @@ pub async fn persist_tool_history_state_with_writer(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Production callers hold the per-thread I/O permit: this snapshot
-        // supersedes every record currently in the journal, including old writers.
+        // supersedes every record currently in the journal, whoever wrote it.
         let ledger_stamp = journal_stamp(&path).ok();
         let current_journal_stamp = journal_stamp(&journal_path).ok();
         let trusted_boundary = current_journal_stamp
@@ -214,7 +218,7 @@ fn commit_tool_history_checkpoint(
     temp.as_file_mut()
         .sync_all()
         .map_err(|err| format!("failed to sync tool-history ledger: {err}"))?;
-    codex_file_system::persist_synced_file(temp, path, directory)
+    codex_file_system::persist_synced_file(temp, path)
         .map_err(|err| format!("failed to commit tool-history ledger: {err}"))?;
     // Commit first: a crash before retiring the source replays only records
     // beyond this checkpoint's sequence boundary, never loses its prefix.
@@ -232,7 +236,7 @@ fn commit_tool_history_checkpoint(
             ));
         }
     }
-    sync_tool_history_ledger_directory(directory)
+    Ok(())
 }
 
 fn tool_history_storage_is_definitely_absent(ledger_path: &Path, journal_path: &Path) -> bool {
@@ -277,9 +281,8 @@ fn prepare_tool_history_mutations(
         // envelope bytes without serializing the potentially large mutation twice.
         let checksum = sha256(&bytes[offset..]);
         bytes.truncate(bytes.len() - 1);
-        bytes.extend_from_slice(b",\"checksum_sha256\":\"");
-        bytes.extend_from_slice(checksum.as_bytes());
-        bytes.extend_from_slice(b"\"}\n");
+        bytes.extend_from_slice(journal_checksum_field(&checksum).as_bytes());
+        bytes.push(b'\n');
         records.push(PreparedJournalRecord { sequence: *sequence, offset, checksum });
     }
     Ok((bytes, records))
@@ -423,18 +426,4 @@ fn journal_path(codex_home: &std::path::Path, thread_id: &str) -> std::path::Pat
     codex_home
         .join("tool-history")
         .join(format!("{thread_id}.journal.jsonl"))
-}
-
-fn sync_tool_history_ledger_directory(directory: &std::path::Path) -> Result<(), String> {
-    sync_tool_history_ledger_directory_impl(directory)
-}
-
-fn sync_tool_history_ledger_directory_impl(directory: &std::path::Path) -> Result<(), String> {
-    #[cfg(unix)]
-    std::fs::File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| format!("failed to sync tool-history directory: {error}"))?;
-    #[cfg(not(unix))]
-    let _ = directory; // Windows checkpoint publication and quarantine use write-through.
-    Ok(())
 }

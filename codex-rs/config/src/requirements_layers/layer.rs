@@ -84,16 +84,6 @@ impl ComposableRequirementsLayer {
             .and_then(|_| hostname_resolver());
         requirements.apply_remote_sandbox_config(hostname.as_deref());
         materialize_remote_sandbox_config(&mut regular_toml, &requirements)?;
-        // Each source is already validated; merge only its canonical network
-        // spelling so aliases compose with the same per-key precedence.
-        if let Some(network) = requirements.network.as_ref()
-            && let Some(table) = regular_toml.as_table_mut()
-        {
-            table.insert(
-                "experimental_network".to_string(),
-                toml_value_from_serializable(network)?,
-            );
-        }
         strip_special_fields(&mut regular_toml);
         Ok(Self {
             source,
@@ -101,9 +91,6 @@ impl ComposableRequirementsLayer {
             domain_fields: DomainMergedRequirementsFields {
                 rules: requirements.rules,
                 hooks: requirements.hooks,
-                deny_read: requirements.permissions
-                    .and_then(|permissions| permissions.filesystem)
-                    .and_then(|filesystem| filesystem.deny_read),
             },
         })
     }
@@ -113,7 +100,6 @@ impl ComposableRequirementsLayer {
 pub(super) struct DomainMergedRequirementsFields {
     pub(super) rules: Option<RequirementsExecPolicyToml>,
     pub(super) hooks: Option<ManagedHooksRequirementsToml>,
-    pub(super) deny_read: Option<Vec<crate::FilesystemDenyReadPattern>>,
 }
 
 fn parse_layer_toml(
@@ -174,29 +160,8 @@ fn toml_value_from_serializable<T: serde::Serialize>(
 fn strip_special_fields(layer_toml: &mut TomlValue) {
     remove_top_level_field(layer_toml, "rules");
     remove_top_level_field(layer_toml, "hooks");
-    remove_nested_field_and_prune_empty(layer_toml, &["permissions", "filesystem", "deny_read"]);
 }
 
 fn remove_top_level_field(value: &mut TomlValue, key: &str) -> Option<TomlValue> {
     value.as_table_mut()?.remove(key)
-}
-
-fn remove_nested_field_and_prune_empty(value: &mut TomlValue, path: &[&str]) -> Option<TomlValue> {
-    let (key, remaining) = path.split_first()?;
-    let table = value.as_table_mut()?;
-    if remaining.is_empty() {
-        return table.remove(*key);
-    }
-
-    let removed = table
-        .get_mut(*key)
-        .and_then(|child| remove_nested_field_and_prune_empty(child, remaining));
-    if table
-        .get(*key)
-        .and_then(TomlValue::as_table)
-        .is_some_and(toml::map::Map::is_empty)
-    {
-        table.remove(*key);
-    }
-    removed
 }

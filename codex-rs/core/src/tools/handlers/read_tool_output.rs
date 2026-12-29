@@ -44,7 +44,6 @@ use delivery::snapshot_envelope;
 use ownership::audit_evidence_handle;
 use ownership::missing_artifact_error;
 pub(crate) use ownership::route_audit_to_readable_owner;
-pub(super) use ownership::thread_confined_artifact_error;
 
 const COMMAND_LOG_DISAPPEARED: &str =
     "Command log disappeared while fitting recovery; no mixed page was delivered.";
@@ -66,7 +65,6 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
 use codex_tool_artifacts::recovery::recovery_call_succeeded;
 pub(crate) use arguments::argument_hint;
-pub(super) use arguments::max_bytes_out_of_range;
 pub(super) use crate::tools::handlers::refusals::settled_recovery_failure;
 use arguments::ReadToolOutputArgs;
 use arguments::parse_read_tool_output_args;
@@ -526,6 +524,6 @@ fn allow_cell_recovery(invocation: &ToolInvocation, args: &ReadToolOutputArgs, o
     {
         let tokens = codex_utils_output_truncation::model_token_count(&output.value().to_string());
         invocation.session.services.code_mode_service
-            .raise_output_budget(&invocation.step_context.turn, cell_id, tokens);
+            .raise_output_budget(cell_id, tokens);
     }
 }

@@ -88,7 +88,6 @@ impl CloudBundleSnapshot {
     fn layers(
         &self,
         base_dir: &AbsolutePathBuf,
-        strict_config: bool,
     ) -> Result<CloudConfigBundleLayers, CloudConfigLayerError> {
         let fragments = self.fragments.get_or_init(|| {
             let config = &self.bundle.config_toml;
@@ -112,7 +111,7 @@ impl CloudBundleSnapshot {
             fragments.requirements.each_ref().map(|bucket| bucket.iter().cloned()),
             base_dir,
             |bucket, tier| cloud_config_layers_from_inputs_for_tier(
-                bucket.iter().cloned(), base_dir, tier, strict_config,
+                bucket.iter().cloned(), base_dir, tier, /*strict_config*/ true,
             ),
         )
     }
@@ -263,14 +262,13 @@ impl CloudConfigBundleLoader {
     pub(crate) async fn load_layers(
         &self,
         base_dir: &std::path::Path,
-        strict_config: bool,
     ) -> std::io::Result<Option<CloudConfigBundleLayers>> {
         self.get_snapshot()
             .await
             .map_err(std::io::Error::other)?
             .map(|snapshot| {
                 let base_dir = AbsolutePathBuf::from_absolute_path(base_dir)?;
-                snapshot.layers(&base_dir, strict_config).map_err(std::io::Error::from)
+                snapshot.layers(&base_dir).map_err(std::io::Error::from)
             })
             .transpose()
     }

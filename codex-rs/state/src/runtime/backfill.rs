@@ -25,6 +25,7 @@ pub(super) struct BackfillWorker {
     coverage_changed: tokio::sync::watch::Sender<u64>,
     coverage_poll: tokio::sync::Semaphore,
     unchecked_until: std::sync::Mutex<Option<(u64, tokio::time::Instant)>>,
+    unreadable_rollouts: tokio::sync::watch::Sender<Vec<crate::UnreadableRollout>>,
 }
 
 impl Default for BackfillWorker {
@@ -35,6 +36,7 @@ impl Default for BackfillWorker {
             coverage_changed: tokio::sync::watch::channel(0).0,
             coverage_poll: tokio::sync::Semaphore::new(1),
             unchecked_until: Default::default(),
+            unreadable_rollouts: tokio::sync::watch::channel(Vec::new()).0,
         }
     }
 }
@@ -62,7 +64,7 @@ impl BackfillWorker {
 
 impl StateRuntime {
     /// Reuse the leased backfill owner for continuing reconciliation, including
-    /// files written by supported older writers and repaired damaged rollouts.
+    /// repaired damaged rollouts.
     pub async fn request_backfill_refresh(&self, minimum_age_seconds: i64) -> anyhow::Result<()> {
         sqlx::query("UPDATE backfill_state SET status = 'pending', last_watermark = NULL, updated_at = ? WHERE id = 1 AND status = 'complete' AND (last_success_at IS NULL OR updated_at <= ?)")
             .bind(Utc::now().timestamp())
@@ -196,28 +198,13 @@ RETURNING last_watermark
         Ok(())
     }
 
-    /// A metadata gap can hide lineage even after an earlier complete pass.
-    /// Only the current lease owner may withdraw that coverage certificate.
-    pub async fn invalidate_backfill_coverage(&self, claim: &crate::BackfillClaim) -> anyhow::Result<()> {
-        self.withdraw_backfill_coverage(claim, /*reset_watermark*/ false).await
-    }
-
     /// Failed discovery leaves the previously ordered prefix unproven.
+    /// Only the current lease owner may withdraw that coverage certificate.
     pub async fn invalidate_backfill_discovery(&self, claim: &crate::BackfillClaim) -> anyhow::Result<()> {
-        self.withdraw_backfill_coverage(claim, /*reset_watermark*/ true).await
-    }
-
-    async fn withdraw_backfill_coverage(
-        &self,
-        claim: &crate::BackfillClaim,
-        reset_watermark: bool,
-    ) -> anyhow::Result<()> {
         let result = sqlx::query(
-            "UPDATE backfill_state SET last_success_at = NULL,
-                last_watermark = CASE WHEN ? THEN NULL ELSE last_watermark END
+            "UPDATE backfill_state SET last_success_at = NULL, last_watermark = NULL
              WHERE id = 1 AND status = 'running' AND claim_token = ?",
         )
-        .bind(reset_watermark)
         .bind(&claim.token)
         .execute(self.pool.as_ref()).await?;
         anyhow::ensure!(result.rows_affected() == 1, CLAIM_LOST);

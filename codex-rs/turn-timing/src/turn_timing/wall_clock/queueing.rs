@@ -78,7 +78,7 @@ pub(in crate::turn_timing::wall_clock) fn queueing_attribution(ops: &Operations<
             None => row.positioned = false,
         }
     };
-    // Keep the legacy row key for consumers but distinguish its enclosing
+    // Keep the recorded row key but distinguish its enclosing
     // timer from actual workspace resource suspensions recorded above.
     const ADMISSION_ENVELOPE: &str = "tool:parallel_gate";
     for call in &timing.tool_calls {

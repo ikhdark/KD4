@@ -79,7 +79,6 @@ fn preflight_rollout_file(
     Ok(())
 }
 
-#[cfg(windows)]
 fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -96,15 +95,6 @@ fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
         .map_err(|err| ThreadStoreError::Internal {
             message: format!("rollout file `{}` cannot be deleted: {err}", path.display()),
         })
-}
-
-#[cfg(not(windows))]
-fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
-    // Unix unlink permission belongs to the containing directory. The actual
-    // staged rename remains the permission check; here verify ordinary identity.
-    codex_rollout::open_regular_rollout_identity_file(path)
-        .map(drop)
-        .map_err(delete_recovery_error)
 }
 
 pub(super) fn checked_rollout_path(

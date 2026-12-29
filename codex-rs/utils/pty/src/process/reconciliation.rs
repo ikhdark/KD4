@@ -101,7 +101,6 @@ pub(crate) fn retain_blocking_process_reconciliation(
     let status = Arc::new(AtomicU8::new(READY));
     let operation = Arc::new(StdMutex::new(operation));
     retain_process_reconciliation(
-        thread_name,
         move || {
             match status.load(Ordering::Acquire) {
                 SETTLED => return Ok(()),
@@ -133,7 +132,6 @@ pub(crate) fn retain_blocking_process_reconciliation(
 }
 
 pub(crate) fn retain_process_reconciliation(
-    _thread_name: &str,
     operation: impl FnMut() -> io::Result<()> + Send + 'static,
     on_spawn_failure: impl FnOnce(io::Error),
 ) {
@@ -188,7 +186,6 @@ pub(super) fn reconcile_kill(result: io::Result<()>, reported_failure: &mut bool
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn require_tree_empty(result: io::Result<bool>) -> io::Result<()> {
     if result? {
         Ok(())
@@ -201,7 +198,6 @@ pub(crate) fn retain_terminator(killer: Box<dyn ChildTerminator>) {
     let mut killer = Some(killer);
     let mut reported_failure = false;
     retain_process_reconciliation(
-        "codex-tree-cleanup",
         move || {
             match killer.as_mut().and_then(|killer| killer.try_kill()) {
                 Some(result) => reconcile_kill(result, &mut reported_failure),

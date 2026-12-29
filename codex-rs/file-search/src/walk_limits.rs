@@ -3,32 +3,14 @@
 use std::fmt;
 use std::path::Path;
 
-use serde::Serialize;
-
-const FILE_SEARCH_MAX_WALK_DEPTH: usize = 64;
-const FILE_SEARCH_MAX_WALK_DIRECTORIES: usize = 10_000;
-const FILE_SEARCH_MAX_WALK_ENTRIES: usize = 50_000;
+pub(super) const FILE_SEARCH_MAX_WALK_DEPTH: usize = 64;
+pub(super) const FILE_SEARCH_MAX_WALK_DIRECTORIES: usize = 10_000;
+pub(super) const FILE_SEARCH_MAX_WALK_ENTRIES: usize = 50_000;
 // Leave room for filtered entries without reducing the existing admission limit.
-const FILE_SEARCH_MAX_RAW_WALK_ENTRIES: usize = 2 * FILE_SEARCH_MAX_WALK_ENTRIES;
+pub(super) const FILE_SEARCH_MAX_RAW_WALK_ENTRIES: usize = 2 * FILE_SEARCH_MAX_WALK_ENTRIES;
 const DIAGNOSTIC_TEXT_LIMIT: usize = 512;
 
-#[derive(Clone, Copy)]
-pub(super) struct FileSearchWalkLimits {
-    pub(super) max_depth: usize,
-    pub(super) max_directories: usize,
-    pub(super) max_entries: usize,
-    pub(super) max_raw_entries: usize,
-}
-
-pub(super) const FILE_SEARCH_WALK_LIMITS: FileSearchWalkLimits = FileSearchWalkLimits {
-    max_depth: FILE_SEARCH_MAX_WALK_DEPTH,
-    max_directories: FILE_SEARCH_MAX_WALK_DIRECTORIES,
-    max_entries: FILE_SEARCH_MAX_WALK_ENTRIES,
-    max_raw_entries: FILE_SEARCH_MAX_RAW_WALK_ENTRIES,
-};
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSearchIncompletenessReason {
     WalkLimit,
     TraversalError,
@@ -37,8 +19,7 @@ pub enum FileSearchIncompletenessReason {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSearchWalkLimit {
     Depth,
     Directories,
@@ -47,14 +28,12 @@ pub enum FileSearchWalkLimit {
 }
 
 /// A count and one bounded representative diagnostic per reason or specific walk limit.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSearchIncompletenessDetail {
     pub reason: FileSearchIncompletenessReason,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub walk_limit: Option<FileSearchWalkLimit>,
     pub occurrences: usize,
     /// A display path, which may be lossy or truncated and is not intended for reopening.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub message: String,
 }

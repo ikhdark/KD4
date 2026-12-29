@@ -18,7 +18,6 @@ use tokio::sync::Mutex;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::BoundSearch;
 
-pub(crate) use end_publication::END_APPEND_UNCONFIRMED;
 pub(crate) use end_publication::EndAppendObservation;
 pub(crate) use end_publication::EndPublication;
 pub(crate) use end_publication::EndPublicationReceipt;
@@ -100,9 +99,36 @@ struct CommandProcessState {
     pending_by_execution_id: HashMap<CommandExecutionId, PendingCommandCompletion>,
     completion_receipts: HashMap<CommandExecutionId, CommandCompletionReceipt>,
     completion_receipt_order: VecDeque<CommandExecutionId>,
-    terminal_streams: HashMap<CommandExecutionId, Arc<[String; 2]>>,
+    terminal_streams: HashMap<CommandExecutionId, Arc<RetainedStreams>>,
     terminal_stream_order: VecDeque<CommandExecutionId>,
     terminal_stream_bytes: usize,
+}
+
+/// The exact text of a finished command, for a reader that comes after its owner.
+pub(crate) struct RetainedStreams {
+    pipes: [String; 2],
+    /// Only two nonempty pipes need their own record of the arrival order.
+    interleaved: Option<String>,
+}
+
+impl RetainedStreams {
+    pub(crate) fn new(pipes: [String; 2], transcript: impl FnOnce() -> Option<String>) -> Self {
+        let interleaved = if pipes.iter().all(|pipe| !pipe.is_empty()) { transcript() } else { None };
+        Self { pipes, interleaved }
+    }
+
+    fn bytes(&self) -> usize {
+        self.pipes.iter().chain(&self.interleaved).map(String::len).sum()
+    }
+
+    /// The combined display text, if its order is known.
+    fn transcript(&self) -> Option<String> {
+        match &self.pipes {
+            [stdout, stderr] if stderr.is_empty() => Some(stdout.replace("\r\n", "\n")),
+            [stdout, stderr] if stdout.is_empty() => Some(stderr.replace("\r\n", "\n")),
+            _ => self.interleaved.clone(),
+        }
+    }
 }
 
 struct CommandObservationMut<'a> {
@@ -175,8 +201,8 @@ impl CommandProcessState {
         })
     }
 
-    fn retain_exact_streams(&mut self, execution_id: CommandExecutionId, streams: [String; 2]) {
-        let bytes = streams[0].len() + streams[1].len();
+    fn retain_exact_streams(&mut self, execution_id: CommandExecutionId, streams: RetainedStreams) {
+        let bytes = streams.bytes();
         if self.terminal_streams.contains_key(&execution_id) || bytes > MAX_RETAINED_STREAM_BYTES {
             return;
         }
@@ -193,7 +219,7 @@ impl CommandProcessState {
 
     fn remove_exact_streams(&mut self, execution_id: CommandExecutionId) {
         if let Some(streams) = self.terminal_streams.remove(&execution_id) {
-            self.terminal_stream_bytes -= streams[0].len() + streams[1].len();
+            self.terminal_stream_bytes -= streams.bytes();
         }
     }
 }
@@ -236,7 +262,7 @@ impl CommandExecutionLedger {
         command: CommandOutcome,
         shutdown: crate::unified_exec::ShutdownReceipt,
         metadata: &codex_protocol::items::CommandExecutionOutputMetadata,
-        exact_streams: Option<[String; 2]>,
+        exact_streams: Option<RetainedStreams>,
     ) {
         let mut facts = CommandTerminalFacts {
             command,

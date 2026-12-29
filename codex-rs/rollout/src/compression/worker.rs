@@ -52,16 +52,11 @@ pub(super) fn spawn(
     codex_home: PathBuf,
     stopped: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    handle.spawn(run_periodically_until(
-        codex_home,
-        RUN_MARKER_STALE_AFTER,
-        stopped,
-    ))
+    handle.spawn(run_periodically_until(codex_home, stopped))
 }
 
 async fn run_periodically_until(
     codex_home: PathBuf,
-    interval: Duration,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
@@ -79,7 +74,7 @@ async fn run_periodically_until(
         }
         tokio::select! {
             _ = stopped.changed() => break,
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(RUN_MARKER_STALE_AFTER) => {}
         }
     }
 }
@@ -258,7 +253,6 @@ async fn compress_rollouts_in_root(
             if !window.is_open() {
                 break 'walk;
             }
-            #[cfg(windows)]
             if path
                 .extension()
                 .is_some_and(|extension| extension == "lock")

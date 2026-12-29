@@ -23,16 +23,12 @@ use super::is_exec_tool_name;
 use crate::tools::code_mode::cell_lease::CellDispatchLease;
 use super::runtime_response::emit_failed_code_mode_cell_item;
 use super::runtime_response::handle_runtime_response;
-use super::service::CANCELLED_BEFORE_CELL_START;
+use super::service::cancelled_before_cell_start;
 use crate::tools::code_mode::wait_evidence::attach_drained_wait_evidence;
 use crate::tools::code_mode::decision_wait::hold_until_state_change;
 use crate::tools::code_mode::cell_termination::terminate_interrupted_cell;
 use nested_catalog::NestedCatalogRender;
 use nested_catalog::TimeoutCatalog;
-
-fn cancelled_before_cell_start() -> FunctionCallError {
-    FunctionCallError::RespondToModel(CANCELLED_BEFORE_CELL_START.into())
-}
 
 pub struct CodeModeExecuteHandler {
     read_only_assignment: bool,
@@ -57,8 +53,8 @@ impl CodeModeExecuteHandler {
         // generation reuses the model's wire call ID.
         let parent_execution = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing()
             .map(|timing| timing.execution_id().clone());
-        let args =
-            codex_code_mode::parse_exec_source(&code).map_err(FunctionCallError::RespondToModel)?;
+        let args = codex_code_mode::parse_exec_source(&code)
+            .map_err(|message| crate::tools::handlers::argument_refusal(message, "exec_source"))?;
         // Reserve the normal pre-dispatch proof for a possible checked answer.
         // A source occurrence is never permission to deliver any text.
         let checked_candidate = args.allow_checked_answer && args.code.contains("final_answer");
@@ -80,10 +76,7 @@ impl CodeModeExecuteHandler {
         let enabled_tools = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => return Err(cancelled_before_cell_start()),
-            tools = self.catalog_with_timeouts(
-                &step_context,
-                session.services.unified_exec_manager.max_write_stdin_yield_time_ms(),
-            ) => tools,
+            tools = self.catalog_with_timeouts(&step_context) => tools,
         };
         let exec = ExecContext { session, turn };
         let started_at = std::time::Instant::now();
@@ -94,6 +87,9 @@ impl CodeModeExecuteHandler {
             .execute_for_step(
                 codex_code_mode::ExecuteRequest {
                     state_path: None,
+                    worker_scratch: exec.turn.extension_data
+                        .get::<crate::agent::task_coordinator::WorkerScratch>()
+                        .map(|scratch| scratch.0.clone()),
                     tool_call_id: call_id.clone(),
                     enabled_tools,
                     source: args.code.to_owned(),
@@ -104,13 +100,12 @@ impl CodeModeExecuteHandler {
                     max_output_tokens,
                     default_tool_timeout_ms: Some(codex_code_mode::DEFAULT_TOOL_TIMEOUT_MS),
                 },
-                if self.read_only_assignment { Some(false) } else { args.persist },
+                args.persist && !self.read_only_assignment,
                 &step_context,
                 &exec.session,
                 &cancellation_token,
             )
-            .await
-            .map_err(FunctionCallError::RespondToModel)?;
+            .await?;
         let cell_id = started_cell.cell_id.clone();
         if let Some(execution) = parent_execution {
             exec.turn.turn_timing_state.record_nested_cell_parent(cell_id.as_str(), execution);
@@ -134,7 +129,7 @@ impl CodeModeExecuteHandler {
                 &cell_id,
                 Some(max_output_tokens
                     .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-                    .min(exec.packet_output_limit())),
+                    .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)),
                 max_output_tokens.is_some(),
             );
         // Establish cleanup ownership before opening dispatch.
@@ -168,8 +163,8 @@ impl CodeModeExecuteHandler {
         // transfer that lease to a later wait.
         let (turn_state, activity_rx, pending_activity) = exec.subscribe_cell_activity().await;
         if reserve_delivery {
-            // A first nested checked_status_v1 must see the delivery intent
-            // before it checks plan closure, even if subscription had to wait.
+            // Record the delivery intent before the first nested call, even if
+            // subscription had to wait.
             if pending_activity.is_none() {
                 code_mode_service.record_delivery_intent(
                     &cell_id, &exec.turn, activity_rx.clone(), tracker, checked_candidate,

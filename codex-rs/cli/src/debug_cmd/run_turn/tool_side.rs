@@ -17,7 +17,13 @@ use serde_json::Value;
 /// The Code Mode cell itself. Its nested calls are checked one by one.
 const CELL_TOOLS: [&str; 2] = ["exec", "wait"];
 /// An absolute Windows path, or a relative one that starts by leaving its folder.
-const PATH_PATTERN: &str = r#"(?:\\\\\?\\)?[A-Za-z]:[\\/][^\s"'`<>|*?]*|\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|*?]*|(?:\.\.[\\/])+[^\s"'`<>|*?]*"#;
+// Recognize local URLs before the final letter of their scheme can match a drive.
+// Capture the drive path within a file URL: it must pass the same workspace check.
+const PATH_PATTERN: &str = concat!(
+    r#"(?i:\bhttps?://(?:127\.0\.0\.1|localhost|\[::1\]))(?::[0-9]+)?(?:/|$|:?[\"'\x60])"#,
+    r#"|(?i:\bfile:///)([A-Za-z]:/[^\s"'\x60<>|*?%]*)(?:[\s"'\x60<>|*?]|$)"#,
+    r#"|((?:\\\\\?\\)?[A-Za-z]:[\\/][^\s"'\x60<>|*?]*|\\\\[A-Za-z0-9._-]+\\[^\s"'\x60<>|*?]*|(?:\.\.[\\/])+[^\s"'\x60<>|*?]*)"#,
+);
 
 /// A patch names its files in lines that start like this. Its other lines are file content.
 const PATCH_FILE_LINES: [&str; 4] =
@@ -97,7 +103,9 @@ impl ToolSide {
                 .filter_map(|line| PATCH_FILE_LINES.iter().find_map(|start| line.strip_prefix(start)))
                 .collect()
         } else {
-            self.path_pattern.find_iter(text).map(|found| found.as_str()).collect()
+            self.path_pattern.captures_iter(text)
+                .filter_map(|found| found.get(1).or_else(|| found.get(2)).map(|path| path.as_str()))
+                .collect()
         }
     }
 }

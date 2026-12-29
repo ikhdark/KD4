@@ -4,7 +4,6 @@ use std::env;
 use std::error::Error;
 use std::time::Duration;
 
-use codex_http_client::HttpClientFactory;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
 use codex_websocket_client::connect_http_transport;
 use http::Uri;
@@ -55,16 +54,14 @@ pub(crate) fn build_grpc_channel(
         .or_else(|| read_timeout(OTEL_EXPORTER_OTLP_TIMEOUT))
         .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
     let tls_config = grpc_tls_config(&uri, tls)?;
-    let factory = HttpClientFactory::new();
     let channel = Endpoint::from(uri)
         .tls_config(tls_config)?
         .timeout(timeout)
         .connect_timeout(timeout)
         .connect_with_connector_lazy(service_fn(move |uri| {
-            let factory = factory.clone();
             async move {
                 let deadline = Instant::now().checked_add(timeout);
-                connect_http_transport(factory, uri, deadline)
+                connect_http_transport(uri, deadline)
                     .await
                     .map(TokioIo::new)
             }

@@ -13,6 +13,7 @@ pub use crate::command_safety::PowershellDirectArgvCandidate;
 use crate::command_safety::PowershellInvocation;
 use crate::command_safety::PowershellResolutionState;
 use crate::command_safety::parse_powershell_invocation;
+use crate::command_safety::powershell_script_commands;
 use crate::command_safety::try_parse_powershell_ast_analysis;
 
 use crate::command_safety::try_parse_powershell_ast_analysis_with_resolution;
@@ -175,6 +176,14 @@ pub fn parse_powershell_command_into_plain_commands(
 ) -> Option<Vec<Vec<String>>> {
     let extracted = extract_powershell_command_details(command)?;
     try_parse_powershell_ast_commands(extracted.shell, extracted.script)
+}
+
+/// What the script of a PowerShell launch starts, as far as its text tells: a profile can change
+/// what a word means, and a word that PowerShell would compute stands in its source form. This can
+/// hold a command back, but it never allows one.
+pub fn recognized_powershell_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
+    let extracted = extract_powershell_command_details(command)?;
+    powershell_script_commands(extracted.shell, extracted.script).map(|script| script.commands)
 }
 
 /// Inspect one literal native command, including canonical decimal integers.

@@ -8,7 +8,6 @@
 mod allocation;
 mod image_omissions;
 mod receipts;
-mod task_state;
 mod unread_tail;
 
 use allocation::append_bounded_agent_messages;
@@ -22,8 +21,6 @@ pub(crate) use receipts::new_omission_receipt_ids;
 pub(super) use receipts::COMPACT_TEXT_RECEIPT_MAX_TOKENS;
 pub(super) use receipts::omission_receipt_envelope_tokens;
 
-use std::sync::Arc;
-
 use codex_prompts::COMPACT_TASK_STATE_MAX_TOKENS;
 use crate::context::is_startup_contextual_user_fragment;
 use crate::stable_context::is_trusted_stable_context_item;
@@ -35,20 +32,17 @@ use codex_protocol::models::ResponseItem;
 use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
-pub(crate) use task_state::has_authoritative_task_state_context;
-pub(crate) use task_state::insert_compaction_initial_context;
 pub(super) use image_omissions::compaction_image_omission_marker;
 pub(super) use image_omissions::inherited_image_omission_count;
 pub(super) use unread_tail::defer_unread_compaction_items;
 pub(super) use unread_tail::source_observations;
 use image_omissions::image_omission_count;
-use task_state::COMPACTION_PLAN_OPEN;
-use task_state::retain_latest_task_state_fragment;
 use unread_tail::ambiguous_compaction_calls;
 use unread_tail::compaction_tail_dependencies;
 use unread_tail::compaction_tail_start;
 use unread_tail::is_interruption_boundary;
 
+const COMPACTION_PLAN_OPEN: &str = "<codex_internal_context source=\"compaction_plan\">";
 const MAX_RETAINED_USER_IMAGES: usize = 8;
 const MAX_RETAINED_USER_IMAGE_BYTES: usize =
     MAX_PROMPT_IMAGE_SOURCE_BYTES / 3 * 4 + 4096;
@@ -78,9 +72,9 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 16_000;
 const COMPACT_AGENT_MESSAGE_MAX_TOKENS: usize = 8_000;
 
 pub(crate) fn strip_compaction_startup_envelopes(
-    items: impl Into<Arc<[ResponseItem]>>,
+    items: &[ResponseItem],
 ) -> Vec<ResponseItem> {
-    filter_compaction_startup_envelopes(project_compaction_context(items.into()))
+    filter_compaction_startup_envelopes(project_compaction_context(items))
 }
 
 fn filter_compaction_startup_envelopes(
@@ -206,7 +200,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
     let latest_invalidation = items.iter()
         .rposition(crate::session::is_unified_exec_resume_invalidation);
     let mut retained = strip_compaction_startup_envelopes(
-        crate::context_manager::current_turn_advice_items(items)
+        &crate::context_manager::current_turn_advice_items(items)
             .filter(|(index, item)| {
                 Some(*index) == latest_invalidation
                     || !crate::session::is_unified_exec_resume_invalidation(item)
@@ -230,31 +224,35 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
             .map(|(_, item)| item.clone())
             .collect::<Vec<_>>(),
     );
-    let mut seen_task_state = false;
-    retained.reverse();
     retained.retain_mut(|item| {
         let trusted = is_trusted_stable_context_item(item);
-        if let ResponseItem::Message { role, content, .. } = item {
-            content.reverse();
+        if let ResponseItem::Message { content, .. } = item {
             content.retain(|part| {
-                (role != "user"
-                    || !trusted
-                    || retain_latest_task_state_fragment(part, &mut seen_task_state))
-                    && !(trusted
-                        && matches!(part, ContentItem::InputText { text }
+                !(trusted
+                    && matches!(part, ContentItem::InputText { text }
                 if text.starts_with(COMPACTION_PLAN_OPEN)
                     // Stripped startup envelopes include the AGENTS.md body these diffs apply to.
                     || crate::context::world_state::AgentsMdState::is_update_text(text)
                     || crate::context::world_state::NestedAgentsMdState::is_delivery_text(text)
                     || is_artifact_pin_text(text)))
             });
-            content.reverse();
             return !content.is_empty();
         }
         true
     });
-    retained.reverse();
     retained
+}
+
+pub(crate) fn insert_compaction_initial_context(
+    mut compacted_history: Vec<ResponseItem>,
+    mut initial_context: Vec<ResponseItem>,
+) -> Vec<ResponseItem> {
+    // A new owner snapshot supersedes earlier inventories, including an empty
+    // snapshot. Never retain a stale running observation beside the new one.
+    compacted_history
+        .retain(|item| !crate::unified_exec::process_inventory::is_process_inventory(item));
+    initial_context.extend(compacted_history);
+    initial_context
 }
 
 /// Earlier pin sidecars are superseded: each compaction rebuilds one current pin set from
@@ -289,14 +287,8 @@ pub(super) fn build_task_input_checkpoint_with_details(
         .collect::<Vec<_>>();
     let messages = collect_user_messages(unresolved);
     let mut indexed_items = Vec::new();
-    let (retained_images, omitted_images) = append_bounded_user_messages(
-        &mut indexed_items,
-        &messages,
-        COMPACT_USER_MESSAGE_MAX_TOKENS,
-        MAX_RETAINED_USER_IMAGES,
-        MAX_RETAINED_USER_IMAGE_BYTES,
-    );
-    append_bounded_agent_messages(&mut indexed_items, unresolved, COMPACT_AGENT_MESSAGE_MAX_TOKENS);
+    let (retained_images, omitted_images) = append_bounded_user_messages(&mut indexed_items, &messages);
+    append_bounded_agent_messages(&mut indexed_items, unresolved);
 
     let retained_tokens_by_index = indexed_items
         .iter()
@@ -416,7 +408,7 @@ pub(super) fn build_task_input_checkpoint_with_details(
     let pairs = crate::tool_occurrence::pairs(unresolved);
     let ambiguous_calls = ambiguous_compaction_calls(unresolved, &pairs, 0);
     for (source_index, item) in unresolved.iter().enumerate() {
-        let Some((_, call, _)) = crate::tool_occurrence::history_identity(item) else {
+        let Some((_, call, _)) = crate::tool_occurrence::identity(item) else {
             continue;
         };
         // Preserve orphan results too; only calls need a corresponding output.

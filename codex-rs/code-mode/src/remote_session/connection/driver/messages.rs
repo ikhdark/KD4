@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
+use codex_code_mode_protocol::CellStartError;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::RuntimeResponse;
@@ -45,7 +46,7 @@ pub(in crate::remote_session::connection) enum DriverCommand {
         before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
         on_possible_execution: Box<dyn FnOnce() + Send>,
         caller_cancellation: CancellationToken,
-        response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,
+        response_tx: oneshot::Sender<Result<DeliveredExecute, CellStartError>>,
     },
     Wait {
         session: RemoteSession,
@@ -181,7 +182,7 @@ pub(super) enum PendingRequest {
         catalog_registration: Option<u64>,
         // Retained across dropped observers; drop only on proven pre-start Err.
         on_possible_execution: Box<dyn FnOnce() + Send>,
-        response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,
+        response_tx: oneshot::Sender<Result<DeliveredExecute, CellStartError>>,
         initial_response_tx: oneshot::Sender<Result<RuntimeResponse, String>>,
         initial_response_rx: oneshot::Receiver<Result<RuntimeResponse, String>>,
         cancellation: CancellableRequest,
@@ -230,7 +231,7 @@ impl PendingRequest {
             Self::Execute { response_tx, on_possible_execution, .. } => {
                 // Transport loss is not proof that an accepted request never ran.
                 on_possible_execution();
-                let _ = response_tx.send(Err(reason));
+                let _ = response_tx.send(Err(CellStartError::Unconfirmed(reason)));
             }
             Self::Wait { response_tx, .. } | Self::Terminate { response_tx, .. } => {
                 let _ = response_tx.send(Err(reason));

@@ -1,8 +1,5 @@
 //! Owns the update_plan arguments: their shape plus the checks that need no mutation.
 
-use std::collections::BTreeMap;
-
-use codex_agent_task_store::VerifiedPlanWorkerProof;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use serde::Deserialize;
@@ -12,20 +9,19 @@ use sha2::Sha256;
 
 use super::PlanSamplingRevision;
 use super::inventory::InventoryUpdate;
-use super::scope::PinnedRequirementArg;
-use super::scope::PlanInputReference;
 use super::scope::PlanScopeInputs;
+use super::withdrawal::WithdrawnWork;
 use crate::plan_store::PlanState;
 use crate::plan_store::same_steps;
 
 const INVENTORY_SEPARATE_FROM_RESOLVE: &str =
     "inventory reconciliation is separate from checklist resolve; no changes were made";
 const RESOLVE_ONLY_FIELDS: &str =
-    "resolve-only cannot edit the explanation or use expected_step_revisions; no changes were made";
+    "resolve-only cannot edit the explanation; no changes were made";
 const DIFFERENT_STEP_IDS: &str =
     "step_id and id name different steps in one set entry; send one of them; no changes were made";
 const ONE_PLAN_FORM: &str =
-    "provide exactly one of plan, set, a nonempty pin or inventory, or use resolve with the current expected_revision; no changes were made";
+    "provide exactly one of plan, set or inventory, or without them withdrawn, or resolve with the current expected_revision; no changes were made";
 
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "SubmittedStatusUpdate")]
@@ -57,7 +53,7 @@ impl TryFrom<SubmittedStatusUpdate> for PlanStatusUpdate {
     }
 }
 
-/// One checklist action, or explicit resolution against the current stored checklist.
+/// One checklist action, a withdrawal, or explicit resolution against the current stored checklist.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanToolArgs {
@@ -69,37 +65,14 @@ pub struct PlanToolArgs {
     pub(super) closure_scope: Option<(String, u64, u64)>,
     pub plan: Option<Vec<PlanStepArg>>,
     pub set: Option<Vec<PlanStatusUpdate>>,
-    #[serde(default)]
-    pub pin: Vec<PinnedRequirementArg>,
     pub inventory: Option<InventoryUpdate>,
-    #[serde(skip)]
-    pub validated_receipts: BTreeMap<String, Result<Vec<String>, String>>,
-    #[serde(skip)]
-    pub verified_worker_proofs: Vec<VerifiedPlanWorkerProof>,
-    pub(super) expected_step_revisions: Option<BTreeMap<String, u64>>,
-    #[serde(default)]
-    pub superseded: Vec<SupersededStep>,
-    #[serde(default)]
-    pub scope_change_instructions: BTreeMap<String, String>,
-    #[serde(default)]
-    pub scope_change_refs: BTreeMap<String, PlanInputReference>,
-    pub(super) scope_reduction_approval: Option<PlanInputReference>,
-    pub(super) scope_change_reviewed_revision: Option<String>,
+    pub withdrawn: Option<WithdrawnWork>,
     #[serde(default)]
     pub(super) resolve: Vec<String>,
     #[serde(skip)]
     pub scope_inputs: Option<PlanScopeInputs>,
     #[serde(skip)]
     pub anchor_work_input: bool,
-    #[serde(skip)]
-    pub checked_delivery: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SupersededStep {
-    pub(super) step_id: String,
-    pub(super) reason: String,
 }
 
 /// A submitted checklist step. `continues` names step IDs from the previous
@@ -121,7 +94,6 @@ impl PlanToolArgs {
     pub(in crate::plan_store) fn primary_action_count(&self) -> usize {
         usize::from(self.plan.is_some())
             + usize::from(self.set.is_some())
-            + usize::from(!self.pin.is_empty())
             + usize::from(self.inventory.is_some())
     }
 
@@ -131,8 +103,9 @@ impl PlanToolArgs {
                 Err(INVENTORY_SEPARATE_FROM_RESOLVE.into())
             }
             1 => Ok(()),
+            0 if self.withdrawn.is_some() => Ok(()),
             0 if !self.resolve.is_empty() => {
-                if self.explanation.is_some() || self.expected_step_revisions.is_some() {
+                if self.explanation.is_some() {
                     return Err(RESOLVE_ONLY_FIELDS.into());
                 }
                 Ok(())
@@ -145,11 +118,9 @@ impl PlanToolArgs {
         self.closure_scope = Some((turn_id.to_owned(), intent_epoch, mutation_revision));
     }
 
-    pub(super) fn requests_scope_change(&self) -> bool {
-        !self.superseded.is_empty()
-            || !self.scope_change_instructions.is_empty()
-            || !self.scope_change_refs.is_empty()
-            || self.scope_reduction_approval.is_some()
+    /// The words that this call attributes to the user.
+    pub fn quoted_words(&self) -> Option<&str> {
+        self.withdrawn.as_ref().map(|work| work.user_words.as_str())
     }
 
     /// Only exact, identity-addressed completion is eligible. Explanation is
@@ -158,10 +129,7 @@ impl PlanToolArgs {
         let expected_revision = self.expected_revision.as_ref()?;
         let scope = self.closure_scope.as_ref()?;
         let plan = current.plan.as_ref()?;
-        if self.expected_step_revisions.is_some()
-            || self.scope_change_reviewed_revision.is_some()
-            || self.requests_scope_change()
-        {
+        if self.withdrawn.is_some() {
             return None;
         }
         match (&self.plan, &self.inventory) {
@@ -183,7 +151,7 @@ impl PlanToolArgs {
         }
         let binding = serde_json::to_vec(&(
             expected_revision, scope, &self.plan, &self.resolve, &self.inventory,
-            &self.validated_receipts, &self.explanation,
+            &self.explanation,
         )).ok()?;
         Some(Sha256::digest(binding).into())
     }
@@ -192,10 +160,7 @@ impl PlanToolArgs {
         let previous = current.plan.as_ref();
         ((self.plan.is_some() || self.inventory.is_some()) && previous.is_none())
             || self.anchors_new_work(current)
-            || !self.pin.is_empty()
-            || !self.superseded.is_empty()
-            || (self.requests_scope_change()
-                && self.plan.as_ref().is_some_and(|plan| replaces_steps(previous, plan)))
+            || self.withdrawn.is_some()
     }
 
     pub(in crate::plan_store) fn anchors_new_work(&self, current: &PlanState) -> bool {
@@ -212,7 +177,6 @@ impl PlanToolArgs {
                                     new.continues.iter().any(|id| *id != own_id)
                                 })
                         })
-                        || !self.superseded.is_empty()
                 }))
     }
 }

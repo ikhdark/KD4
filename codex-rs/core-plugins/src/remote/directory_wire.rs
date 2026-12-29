@@ -7,7 +7,6 @@ use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_app_server_protocol_types::PluginInstallPolicySource;
 use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Value as JsonValue;
 
 use super::RemoteAppTemplateUnavailableReason;
@@ -38,7 +37,7 @@ impl RemotePluginPagination {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginReleaseInterfaceResponse {
     pub(super) short_description: Option<String>,
     pub(super) long_description: Option<String>,
@@ -59,7 +58,7 @@ pub(super) struct RemotePluginReleaseInterfaceResponse {
     pub(super) screenshot_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginReleaseResponse {
     #[serde(default)]
     pub(super) version: Option<String>,
@@ -76,16 +75,16 @@ pub(super) struct RemotePluginReleaseResponse {
     #[serde(default)]
     pub(super) keywords: Vec<String>,
     pub(super) interface: RemotePluginReleaseInterfaceResponse,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub(super) mcp_servers: Vec<RemotePluginMcpServerResponse>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginMcpServerResponse {
     pub(super) key: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemoteAppTemplateResponse {
     pub(super) template_id: String,
     pub(super) name: String,
@@ -105,7 +104,7 @@ pub(super) struct RemoteAppTemplateResponse {
     pub(super) reason: Option<RemoteAppTemplateUnavailableReason>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub(super) enum RemotePluginInstallPolicySource {
     #[serde(rename = "WORKSPACE_SETTING")]
     WorkspaceSetting,
@@ -127,7 +126,7 @@ impl RemotePluginInstallPolicySource {
 
 /// Plugin-service `status` values: `ENABLED` or `DISABLED_BY_ADMIN`. Mapped once to the
 /// app-server `PluginAvailability`, which publishes `AVAILABLE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 pub(super) enum RemotePluginStatus {
     #[serde(rename = "ENABLED")]
     #[default]
@@ -145,7 +144,7 @@ impl RemotePluginStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginDirectoryItem {
     pub(super) id: String,
     pub(super) name: String,
@@ -170,7 +169,7 @@ pub(super) struct RemotePluginDirectoryItem {
     pub(super) release: RemotePluginReleaseResponse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginDirectorySharePrincipal {
     pub(super) principal_type: RemotePluginSharePrincipalType,
     pub(super) principal_id: String,

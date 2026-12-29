@@ -22,11 +22,14 @@ use crate::DISABLED_HOOKS_PATH;
 pub(super) async fn run_git_command_with_timeout(args: &[&str], cwd: &Path) -> Option<std::process::Output> {
     // These callers only inspect repository metadata. Worktree workflows probe
     // once and pass their override directly to the lower-level runner.
-    run_git_command_with_timeout_from(
+    let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+    run_git_command_with_options(
         crate::git_executable_async().await,
-        args,
+        &args,
         cwd,
         crate::FsmonitorOverride::Disabled,
+        crate::operations::DEFAULT_GIT_OUTPUT_LIMIT,
+        GitInspectionOptions::default(),
     )
     .await
 }
@@ -43,12 +46,14 @@ impl crate::FsmonitorProbeRunner for LocalFsmonitorProbeRunner<'_> {
         // Keep the raw configuration query intact while containing any helper
         // processes started by the selected Git executable or wrapper.
         let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-        let output = run_git_command_attempt(
+        let output = run_git_command_attempt_with_options(
             self.git,
             &args,
             self.cwd,
             crate::FsmonitorOverride::Disabled,
             crate::operations::DEFAULT_GIT_OUTPUT_LIMIT,
+            GitInspectionOptions::default(),
+            &mut GitOutputReservation::new(None),
         )
         .await?;
         output.status.success().then_some(output.stdout)
@@ -58,33 +63,6 @@ impl crate::FsmonitorProbeRunner for LocalFsmonitorProbeRunner<'_> {
 pub(super) async fn detect_local_fsmonitor_override(git: &Path, cwd: &Path) -> crate::FsmonitorOverride {
     let mut runner = LocalFsmonitorProbeRunner { git, cwd };
     crate::detect_fsmonitor_override(&mut runner).await
-}
-
-async fn run_git_command_with_timeout_from(
-    git: &Path,
-    args: &[&str],
-    cwd: &Path,
-    fsmonitor: crate::FsmonitorOverride,
-) -> Option<std::process::Output> {
-    let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-    run_git_command_with_timeout_os_from(git, &args, cwd, fsmonitor).await
-}
-
-async fn run_git_command_with_timeout_os_from(
-    git: &Path,
-    args: &[OsString],
-    cwd: &Path,
-    fsmonitor: crate::FsmonitorOverride,
-) -> Option<std::process::Output> {
-    run_git_command_with_options(
-        git,
-        args,
-        cwd,
-        fsmonitor,
-        crate::operations::DEFAULT_GIT_OUTPUT_LIMIT,
-        GitInspectionOptions::default(),
-    )
-    .await
 }
 
 #[derive(Clone, Copy, Default)]
@@ -258,26 +236,6 @@ pub(crate) fn is_dubious_ownership_stderr(status_success: bool, stderr: &[u8]) -
     }
     let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     stderr.contains("detected dubious ownership") && stderr.contains("safe.directory")
-}
-
-async fn run_git_command_attempt(
-    git: &Path,
-    args: &[OsString],
-    cwd: &Path,
-    fsmonitor: crate::FsmonitorOverride,
-    stdout_limit: usize,
-) -> Option<std::process::Output> {
-    let mut reservation = GitOutputReservation::new(None);
-    run_git_command_attempt_with_options(
-        git,
-        args,
-        cwd,
-        fsmonitor,
-        stdout_limit,
-        GitInspectionOptions::default(),
-        &mut reservation,
-    )
-    .await
 }
 
 async fn run_git_command_attempt_with_options(

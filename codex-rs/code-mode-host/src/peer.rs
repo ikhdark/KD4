@@ -1,3 +1,5 @@
+//! Owns the pending calls from the host to its client.
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -58,10 +60,6 @@ pub(super) struct OutgoingFrame {
 }
 
 pub(super) struct HostPeer {
-    pub(super) causal_inputs: bool,
-    pub(super) nested_parent_join: bool,
-    pub(super) nested_parent_gap: bool,
-    pub(super) output_attribution: bool,
     outgoing_tx: mpsc::Sender<OutgoingFrame>,
     outgoing_bytes: Arc<Semaphore>,
     failure_bytes: Arc<Semaphore>,
@@ -147,18 +145,8 @@ enum CellMessage {
 }
 
 impl HostPeer {
-    pub(super) fn new(
-        outgoing_tx: mpsc::Sender<OutgoingFrame>,
-        causal_inputs: bool,
-        nested_parent_join: bool,
-        nested_parent_gap: bool,
-        output_attribution: bool,
-    ) -> Self {
+    pub(super) fn new(outgoing_tx: mpsc::Sender<OutgoingFrame>) -> Self {
         Self {
-            causal_inputs,
-            nested_parent_join,
-            nested_parent_gap,
-            output_attribution,
             outgoing_tx,
             outgoing_bytes: Arc::new(Semaphore::new(OUTGOING_DATA_BYTES)),
             failure_bytes: Arc::new(Semaphore::new(OUTGOING_FAILURE_BYTES)),
@@ -201,11 +189,8 @@ impl HostPeer {
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| "code-mode delegate request ID space exhausted".to_string())?,
         );
-        let cell_id = match &request {
-            DelegateRequest::InvokeTool { invocation } => invocation.cell_id.clone().into(),
-            DelegateRequest::Notify { cell_id, .. } => cell_id.clone().into(),
-        };
-        let cell_key = (session_id, cell_id);
+        let DelegateRequest::InvokeTool { invocation } = &request;
+        let cell_key = (session_id, invocation.cell_id.clone().into());
         let (response_tx, response_rx) = oneshot::channel();
         self.pending
             .lock()

@@ -61,16 +61,15 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
           // The incomplete union cannot establish the requested coverage.
           // Retain it on drift or a failed split; don't combine snapshots.
           const revision = liveFileRevision(source);
-          if ((!revision && !source.source_sha256) || !source.canonical_uri || !source.environment_id) {
+          if ((!revision && !source.source_sha256) || !source.canonical_uri) {
             reasons.push("source_unavailable");
           } else {
             const split = await read({ path: entry.path, selectors,
               ...(revision && { if_file_revision: revision }) });
-            if (!split.canonical_uri || !split.environment_id ||
+            if (!split.canonical_uri ||
                 (revision ? !liveFileRevision(split) : !split.source_sha256)) {
               reasons.push("source_unavailable");
             } else if (source.canonical_uri !== split.canonical_uri ||
-                source.environment_id !== split.environment_id ||
                 (revision ? revision !== split.file_revision || source.file_bytes !== split.file_bytes :
                   source.source_sha256 !== split.source_sha256 || source.canonical_sha256 !== split.canonical_sha256)) {
               reasons.push("source_changed");

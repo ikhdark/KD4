@@ -109,7 +109,6 @@ pub(super) async fn admit_assignment(
             "agent_control/spawn: repository root discovery failed: {error}"
         ))
     })?;
-    let relevant_handles = args.assignment.relevant_handles.clone();
     let draft = args.assignment.into_draft(root_session_id, assignment_kind);
     if cancellation_token.is_cancelled() {
         return Err(spawn_cancelled());
@@ -163,7 +162,6 @@ pub(super) async fn admit_assignment(
         &repo_root,
         &assignment,
         &attempt,
-        relevant_handles,
     )
     .await
     {

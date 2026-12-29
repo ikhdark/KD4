@@ -10,9 +10,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::ThreadId;
-use crate::capabilities::SelectedCapabilityRoot;
 use crate::dynamic_tools::DynamicToolSpec;
-use crate::default_instructions::BaseInstructions;
 use super::SessionMeta;
 use super::source::SessionSource;
 use super::source::ThreadSource;
@@ -39,9 +37,6 @@ pub struct DiagnosticOrigin {
     /// Present only when the producer knows the physical model attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_attempt_id: Option<String>,
-    /// Root startup attempt of a reconnect; not a model transport attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_mcp_startup_attempt_id: Option<String>,
 }
 
 impl DiagnosticOrigin {
@@ -54,7 +49,6 @@ impl DiagnosticOrigin {
             turn_id: None,
             sampling_request_id: None,
             physical_attempt_id: None,
-            parent_mcp_startup_attempt_id: None,
         }
     }
 }
@@ -116,28 +110,12 @@ impl InitialHistory {
         }
     }
 
-
-    pub fn get_base_instructions(&self) -> Option<BaseInstructions> {
-        // Keep first-present semantics when historical metadata omits this field.
-        self.get_rollout_items().iter().find_map(|item| match item {
-            RolloutItem::SessionMeta(meta_line) => meta_line.meta.base_instructions.clone(),
-            _ => None,
-        })
-    }
-
     pub fn get_dynamic_tools(&self) -> Option<Vec<DynamicToolSpec>> {
         self.get_rollout_items().iter().find_map(|item| match item {
             RolloutItem::SessionMeta(meta_line) => meta_line.meta.dynamic_tools.clone(),
             _ => None,
         })
     }
-
-    pub fn get_selected_capability_roots(&self) -> Vec<SelectedCapabilityRoot> {
-        self.get_session_meta()
-            .map(|meta| meta.selected_capability_roots.clone())
-            .unwrap_or_default()
-    }
-
 
     pub fn get_resumed_session_sources(&self) -> Option<(SessionSource, Option<ThreadSource>)> {
         let meta = self.get_resumed_session_meta()?;

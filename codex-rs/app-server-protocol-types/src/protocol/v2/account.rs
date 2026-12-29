@@ -1,11 +1,9 @@
 //! Account identity and workspace routing.
 
-mod credits_nudge;
 mod login;
 mod rate_limits;
 mod reset_credits;
 mod token_usage;
-mod workspace_messages;
 
 use crate::protocol::common::AuthMode;
 use codex_protocol::account::PlanType;
@@ -14,10 +12,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
-pub use credits_nudge::AddCreditsNudgeCreditType;
-pub use credits_nudge::AddCreditsNudgeEmailStatus;
-pub use credits_nudge::SendAddCreditsNudgeEmailParams;
-pub use credits_nudge::SendAddCreditsNudgeEmailResponse;
 pub use login::AccountLoginCompletedNotification;
 pub use login::CancelLoginAccountParams;
 pub use login::CancelLoginAccountResponse;
@@ -43,9 +37,6 @@ pub use reset_credits::RateLimitResetType;
 pub use token_usage::AccountTokenUsageDailyBucket;
 pub use token_usage::AccountTokenUsageSummary;
 pub use token_usage::GetAccountTokenUsageResponse;
-pub use workspace_messages::GetWorkspaceMessagesResponse;
-pub use workspace_messages::WorkspaceMessage;
-pub use workspace_messages::WorkspaceMessageType;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]

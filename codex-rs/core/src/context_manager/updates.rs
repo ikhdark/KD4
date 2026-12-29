@@ -9,7 +9,6 @@ use codex_execpolicy::Policy;
 use codex_protocol::config_types::Personality;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::TurnContextItem;
 
 const FRIENDLY_STYLE: &str =
@@ -20,14 +19,11 @@ const PRAGMATIC_STYLE: &str =
 pub(crate) fn render_permissions(
     next: &TurnContext,
     exec_policy: &Policy,
-    cwd: &std::path::Path,
 ) -> String {
-    PermissionsInstructions::from_permission_profile(
-        &next.permission_profile,
+    PermissionsInstructions::from_approval_policy(
         next.approval_policy.value(),
         ApprovalPromptContext::from_model_info(&next.model_info),
         exec_policy,
-        cwd,
     )
     .render()
 }
@@ -42,21 +38,11 @@ fn build_permissions_update_item(
     }
 
     let prev = previous?;
-    let settings_unchanged = prev.permission_profile.as_ref() == Some(&next.permission_profile)
-        && prev.approval_policy == next.approval_policy.value()
-        && prev.model == next.model_info.slug;
-    if settings_unchanged && prev.cwd == *next.cwd() {
+    // The text names the approval policy and depends on the model, not on the profile.
+    if prev.approval_policy == next.approval_policy.value() && prev.model == next.model_info.slug {
         return None;
     }
-
-    let instructions = render_permissions(next, exec_policy, next.cwd().as_path());
-    // Relative deny globs and root exclusions can change with cwd even when the
-    // stored profile does not. Avoid reinjecting cwd-independent instructions.
-    if settings_unchanged && instructions == render_permissions(next, exec_policy, prev.cwd.as_path())
-    {
-        return None;
-    }
-    Some(instructions)
+    Some(render_permissions(next, exec_policy))
 }
 
 pub(crate) fn build_personality_update_item(
@@ -70,8 +56,8 @@ pub(crate) fn build_personality_update_item(
     let previous = previous?;
 
     let personality = next.personality?;
-    let previous_personality = previous.personality.flatten();
-    if Some(personality) == previous_personality && previous.model == next.model_info.slug {
+    let previous_personality = previous.personality;
+    if Some(personality) == previous_personality {
         return None;
     }
 
@@ -81,36 +67,16 @@ pub(crate) fn build_personality_update_item(
             .map(|_| PersonalitySpecInstructions::reset().render());
     }
 
-    render_personality(next, personality)
+    render_personality(personality)
 }
 
-pub(crate) fn render_personality(next: &TurnContext, personality: Personality) -> Option<String> {
-    personality_message_for(&next.model_info, personality)
-        .map(|message| PersonalitySpecInstructions::new(message).render())
-}
-
-pub(crate) fn personality_message_for(
-    model_info: &ModelInfo,
-    personality: Personality,
-) -> Option<String> {
-    let catalog_message = model_info
-        .model_messages
-        .as_ref()
-        .and_then(|spec| spec.get_personality_message(Some(personality)))
-        .filter(|message| !message.is_empty());
-    catalog_message.or_else(|| generic_personality_message(personality).map(str::to_string))
-}
-
-fn generic_personality_message(personality: Personality) -> Option<&'static str> {
-    match personality {
-        Personality::None => None,
-        Personality::Friendly => Some(
-            FRIENDLY_STYLE,
-        ),
-        Personality::Pragmatic => Some(
-            PRAGMATIC_STYLE,
-        ),
-    }
+pub(crate) fn render_personality(personality: Personality) -> Option<String> {
+    let style = match personality {
+        Personality::None => return None,
+        Personality::Friendly => FRIENDLY_STYLE,
+        Personality::Pragmatic => PRAGMATIC_STYLE,
+    };
+    Some(PersonalitySpecInstructions::new(style).render())
 }
 
 pub(crate) fn build_model_switch_update_item(

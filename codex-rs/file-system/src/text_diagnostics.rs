@@ -1,8 +1,7 @@
 //! Constant-space decoding and newline accounting over original file bytes.
-use serde::Deserialize;
 use serde::Serialize;
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TextDiagnostics {
     pub encoding: String,
     pub encoding_detection: EncodingDetection,
@@ -17,7 +16,7 @@ pub struct TextDiagnostics {
     pub line_count: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncodingDetection {
     Bom,
@@ -25,16 +24,8 @@ pub enum EncodingDetection {
     Unknown,
 }
 
-impl EncodingDetection {
-    pub const ALL: [Self; 3] = [
-        Self::Bom,
-        Self::InferredUtf8,
-        Self::Unknown,
-    ];
-}
-
 /// The first strict decoding failure; coordinates include the original BOM.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DecodingError {
     pub encoding: String,
     pub byte_offset: u64,
@@ -42,7 +33,7 @@ pub struct DecodingError {
     pub kind: DecodingErrorKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecodingErrorKind {
     InvalidUtf8Sequence,
@@ -53,25 +44,14 @@ pub enum DecodingErrorKind {
     IncompleteUtf32CodeUnit,
 }
 
-impl DecodingErrorKind {
-    pub const ALL: [Self; 6] = [
-        Self::InvalidUtf8Sequence,
-        Self::IncompleteUtf8Sequence,
-        Self::UnpairedUtf16Surrogate,
-        Self::IncompleteUtf16CodeUnit,
-        Self::InvalidUtf32Scalar,
-        Self::IncompleteUtf32CodeUnit,
-    ];
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct LineEndings {
     pub lf: u64,
     pub crlf: u64,
     pub cr: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FinalNewline {
     #[default]
@@ -79,15 +59,6 @@ pub enum FinalNewline {
     Lf,
     Crlf,
     Cr,
-}
-
-impl FinalNewline {
-    pub const ALL: [Self; 4] = [
-        Self::Lf,
-        Self::Crlf,
-        Self::Cr,
-        Self::None,
-    ];
 }
 
 #[derive(Clone, Copy, Default)]
@@ -101,14 +72,6 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    pub const ALL_NAMES: [&'static str; 5] = [
-        Self::Utf8.name(),
-        Self::Utf16Le.name(),
-        Self::Utf16Be.name(),
-        Self::Utf32Le.name(),
-        Self::Utf32Be.name(),
-    ];
-
     /// Inspect up to four leading bytes. A zero length means no BOM; UTF-8
     /// is then only the default to validate, not a claim about the input.
     pub fn detect_bom(bytes: &[u8]) -> (Self, u8) {

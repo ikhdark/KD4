@@ -61,7 +61,7 @@ impl AccountRequestProcessor {
             let explicit_default = snapshot.limit_id.as_deref() == Some("codex");
             let limit_id = snapshot.limit_id.clone().unwrap_or_else(|| "codex".to_string());
             snapshot.limit_id = Some(limit_id.clone());
-            // The first explicit default supersedes a legacy alias, but an
+            // The first explicit default replaces a bucket sent without an ID, but an
             // additional metered feature can share its ID and must not replace it.
             if explicit_default && !explicit_default_seen {
                 explicit_default_seen = true;

@@ -1,9 +1,9 @@
 //! Owns keeping a contributor's earlier context while the contributor is unavailable.
 
-use codex_extension_api::PromptSlot;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ContextFragmentDigest;
 
+use super::PromptSlot;
 use super::RenderedFragment;
 use super::digest_context_fragments;
 use crate::context_manager::ContextManager;
@@ -42,11 +42,10 @@ pub(super) fn retained_contributions(
                 let ResponseItem::Message { role, content, .. } = item else {
                     return None;
                 };
-                let slot = match role.as_str() {
-                    "developer" => PromptSlot::SeparateDeveloper,
-                    "user" => PromptSlot::ContextualUser,
-                    _ => return None,
-                };
+                if role != "developer" {
+                    return None;
+                }
+                let slot = PromptSlot::SeparateDeveloper;
                 content.iter().find_map(|part| match part {
                     codex_protocol::models::ContentItem::InputText { text }
                         if text.starts_with(&marker)

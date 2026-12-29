@@ -20,7 +20,7 @@ use crate::tools::command_output_artifact::ARTIFACT_TAIL_MAX_LINES;
 const SELECTOR_JSON_POINTER_DESCRIPTION: &str =
     "RFC 6901 pointer; the empty string selects the root.";
 const SELECTOR_FORMAT_DESCRIPTION: &str =
-    "Input format. JSON selects an array or one object; JSONL uses physical lines (blank lines are malformed); CSV/TSV require unique nonempty headers and return strings. JSON/CSV/TSV are limited to 16 MiB; JSONL streams with an 8 MiB per-line limit.";
+    "Input format. JSON selects an array or one object; JSONL uses physical lines (blank lines are malformed). JSON is limited to 16 MiB; JSONL streams with an 8 MiB per-line limit.";
 const SELECTOR_FIELDS_DESCRIPTION: &str =
     "RFC 6901 pointers to project; omitted/empty returns whole rows. Projected objects use pointer strings as keys and omit missing fields (explicit null is preserved).";
 const SELECTOR_FILTER_POINTER_DESCRIPTION: &str =
@@ -30,14 +30,14 @@ const SELECTOR_FILTER_VALUE_DESCRIPTION: &str =
 const SELECTOR_FILTERS_DESCRIPTION: &str =
     "All predicates must match; applied before projection, after row-range selection.";
 const SELECTOR_START_ROW_DESCRIPTION: &str =
-    "One-based input row before filtering; default 1. CSV/TSV exclude the header and count parsed records (quoted newlines stay in one record).";
+    "One-based input row before filtering; default 1.";
 const SELECTOR_END_ROW_DESCRIPTION: &str = "Inclusive input row; omitted reads to EOF.";
 const SELECTOR_MAX_ROWS_DESCRIPTION: &str =
     "Maximum returned rows plus reported malformed rows; default 100. Response budgets may shorten a page. complete means this page was delivered; follow continuation until value.rows_exhausted. Counts describe only scanned rows in this page, not the whole source.";
 const SELECTOR_MALFORMED_ROWS_DESCRIPTION: &str =
-    "Default error rejects the current selection with its row number; skip counts malformed rows; report also returns row/error entries. Applies to selected input rows, before filters. Invalid documents/headers and I/O failures always reject; successful sibling selectors survive.";
+    "Default error rejects the current selection with its row number; skip counts malformed rows; report also returns row/error entries. Applies to selected input rows, before filters. Invalid documents and I/O failures always reject; successful sibling selectors survive.";
 const SELECTOR_STRUCTURED_POINTER_DESCRIPTION: &str =
-    "JSON-only RFC 6901 pointer selecting the input array/object; default root. Must be omitted/empty for JSONL/CSV/TSV.";
+    "JSON-only RFC 6901 pointer selecting the input array/object; default root. Must be omitted/empty for JSONL.";
 const SELECTOR_EXACT_MATCH_COUNT_DESCRIPTION: &str =
     "Literal search counts all remaining matches by default. Set false for a bounded page; total_matches and remaining_match_count are lower bounds when match_count_complete is false. Regex always uses bounded counting.";
 const SELECTOR_CASE_INSENSITIVE_DESCRIPTION: &str =
@@ -235,7 +235,7 @@ pub(super) fn selector_schema(section_help: String) -> JsonSchema {
     variants.push(selector_variant(
         "structured",
         BTreeMap::from([
-            ("format".into(), JsonSchema::string_enum(enum_values([Format::Json, Format::Jsonl, Format::Csv, Format::Tsv]), Some(SELECTOR_FORMAT_DESCRIPTION.into()))),
+            ("format".into(), JsonSchema::string_enum(enum_values([Format::Json, Format::Jsonl]), Some(SELECTOR_FORMAT_DESCRIPTION.into()))),
             ("fields".into(), bounded_array(JsonSchema::string(None), 0, 64, SELECTOR_FIELDS_DESCRIPTION.into())),
             ("filters".into(), bounded_array(JsonSchema::object(BTreeMap::from([
                 ("pointer".into(), JsonSchema::string(Some(SELECTOR_FILTER_POINTER_DESCRIPTION.into()))),

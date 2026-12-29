@@ -14,24 +14,28 @@ use serde::Serialize;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
 
 const NO_SEALED_RECEIPT: &str =
-    "The worker has not sealed a receipt. This verdict does not attest to a receipt sealed later.";
+    "The worker has not sealed a receipt. A waiver does not attest to the one sealed later.";
+const CORRECTION_OPEN: &str = concat!(
+    "The review asks for changes. agent_control/amend creates the one correction attempt; ",
+    "then followup_task with its new attempt_id starts the worker on it. ",
+    "If you finish the work yourself instead, verify it yourself; if its plan row is still open, settle it with that evidence.",
+);
 const ROOT_OWNS_REMAINDER: &str = concat!(
-    "The worker did not complete this attempt, and passed gates do not change that. ",
-    "Finish or reassign the open work, then settle its plan row with your own evidence.",
+    "This attempt does not count as completed, and passed gates do not change that. ",
+    "Finish or reassign the open work. If its plan row is still open, settle it with your own evidence.",
 );
 const GATES_WITHOUT_VERDICT: &str = "The listed gates have no verdict on this attempt.";
 const EVIDENCE_CHANGED: &str =
     "A criterion or prerequisite of the sealed receipt no longer holds. Read the task before relying on it.";
-const NOT_ATTESTED: &str = concat!(
-    "The verdicts do not attest to the sealed receipt: they were given before it was sealed, ",
-    "waived, or rest on historical evidence.",
-);
+const NOT_ATTESTED: &str =
+    "The gates do not attest to the sealed receipt, because at least one was waived.";
 
 /// What is still open on the attempt, most limiting first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Remaining {
     SealedReceipt,
+    Correction,
     RootDisposition,
     GateVerdicts,
     CurrentEvidence,
@@ -43,6 +47,7 @@ impl Remaining {
     fn of(task: &AgentTask, open_gates: &[GateKind], acceptance: Acceptance) -> Self {
         match task.current_attempt.state {
             AttemptState::Active => Self::SealedReceipt,
+            _ if task.is_correctable() => Self::Correction,
             AttemptState::NeedsMain | AttemptState::Violated | AttemptState::Abandoned => Self::RootDisposition,
             AttemptState::Completed => match task.delegation_coverage.map(|coverage| coverage.settlement) {
                 _ if !open_gates.is_empty() => Self::GateVerdicts,
@@ -56,6 +61,7 @@ impl Remaining {
     fn explanation(self) -> Option<&'static str> {
         match self {
             Self::SealedReceipt => Some(NO_SEALED_RECEIPT),
+            Self::Correction => Some(CORRECTION_OPEN),
             Self::RootDisposition => Some(ROOT_OWNS_REMAINDER),
             Self::GateVerdicts => Some(GATES_WITHOUT_VERDICT),
             Self::CurrentEvidence => Some(EVIDENCE_CHANGED),
@@ -82,13 +88,13 @@ pub(super) struct AttemptStanding {
 
 impl AttemptStanding {
     pub(super) fn of(task: &AgentTask) -> Self {
-        // A review or verification that nobody gave has no row at all.
+        // A gate without any verdict has no row at all.
         let gates_without_verdict = GateKind::ALL
             .iter()
             .copied()
-            .filter(|kind| match task.gates.iter().find(|gate| gate.kind == *kind) {
-                Some(gate) => gate.status == GateStatus::Pending,
-                None => GateKind::ATTEMPT_SCOPED.contains(kind),
+            .filter(|kind| {
+                task.gates.iter().find(|gate| gate.kind == *kind)
+                    .is_none_or(|gate| gate.status == GateStatus::Pending)
             })
             .collect::<Vec<_>>();
         let acceptance = task

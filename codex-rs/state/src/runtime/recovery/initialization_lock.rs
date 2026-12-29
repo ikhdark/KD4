@@ -9,8 +9,7 @@ use super::file_name;
 const INITIALIZATION_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Initializers and quarantine operations use per-database locks in the SQLite
-/// home. Hold the former cache-scoped lock as well when available, so existing
-/// launchers with the same cache keep coordinating during upgrades.
+/// home.
 pub(in crate::runtime) async fn lock_runtime_initialization(
     home: &Path,
     database: Option<&Path>,
@@ -18,14 +17,6 @@ pub(in crate::runtime) async fn lock_runtime_initialization(
     // No database can be opened until the home is a directory. In particular,
     // normal startup never moves a file obstructing the home.
     tokio::fs::create_dir_all(home).await?;
-    lock_initializers(home, database, true).await
-}
-
-pub(super) async fn lock_initializers(
-    home: &Path,
-    database: Option<&Path>,
-    shared_home: bool,
-) -> std::io::Result<Vec<std::fs::File>> {
     let database = database.map(file_name).transpose()?.map(ToOwned::to_owned);
     let home = home.to_path_buf();
     let paths = tokio::task::spawn_blocking(move || {
@@ -43,17 +34,9 @@ pub(super) async fn lock_initializers(
         for name in &mut names {
             name.push(".initialize.lock");
         }
-        let mut paths = Vec::new();
-        if let Some(legacy) = initialization_lock_directory(&home) {
-            std::fs::create_dir_all(&legacy)?;
-            paths.extend(names.iter().map(|name| legacy.join(name)));
-        }
-        if shared_home {
-            let shared = home.join(".sqlite-initialization-v1");
-            std::fs::create_dir_all(&shared)?;
-            paths.extend(names.iter().map(|name| shared.join(name)));
-        }
-        Ok::<_, std::io::Error>(paths)
+        let directory = home.join(".sqlite-initialization-v1");
+        std::fs::create_dir_all(&directory)?;
+        Ok::<_, std::io::Error>(names.iter().map(|name| directory.join(name)).collect::<Vec<_>>())
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -105,11 +88,4 @@ fn initialization_home_identity(home: &Path) -> std::io::Result<PathBuf> {
             Err(err) => return Err(err),
         }
     }
-}
-
-fn initialization_lock_directory(home: &Path) -> Option<PathBuf> {
-    use sha2::Digest;
-    let key = sha2::Sha256::digest(home.as_os_str().as_encoded_bytes()).iter()
-        .map(|byte| format!("{byte:02x}")).collect::<String>();
-    dirs::cache_dir().map(|cache| cache.join("codex").join("sqlite-initialization-v1").join(key))
 }

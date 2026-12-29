@@ -8,7 +8,6 @@ use crate::telemetry::run_with_request_telemetry_non_idempotent;
 use codex_http_client::EncodedJsonBody;
 use codex_http_client::HttpTransport;
 use codex_http_client::Request;
-use codex_http_client::RequestBody;
 use codex_http_client::RequestTelemetry;
 use codex_http_client::Response;
 use codex_http_client::TransportError;
@@ -35,7 +34,6 @@ fn dispatch_outcome_is_unknown(error: &TransportError) -> bool {
         TransportError::Timeout | TransportError::Network(_) => true,
         TransportError::Connection(error) => !error.initial_request_not_sent(),
         TransportError::Http { .. }
-        | TransportError::RetryLimit
         | TransportError::ConnectionTimeout
         | TransportError::PreDispatch(_)
         | TransportError::Build(_)
@@ -61,10 +59,6 @@ fn require_complete_response(response: Response) -> Result<Response, ApiError> {
         )),
         _ => Ok(response),
     }
-}
-
-async fn prepare_request(request: Request) -> Result<Request, TransportError> {
-    request.into_prepared_async().await.map_err(TransportError::Build)
 }
 
 pub(crate) struct EndpointSession<T: HttpTransport> {
@@ -94,43 +88,23 @@ impl<T: HttpTransport> EndpointSession<T> {
 
     fn make_request(
         &self,
-        method: &Method,
-        path: &str,
-        extra_headers: &HeaderMap,
-    ) -> Request {
-        let mut req = self.provider.build_request(method.clone(), path);
-        req.headers.extend(extra_headers.clone());
-        req
-    }
-
-    pub(crate) async fn execute_non_idempotent(
-        &self,
         method: Method,
         path: &str,
         extra_headers: HeaderMap,
-        body: EncodedJsonBody,
-        max_response_bytes: usize,
-    ) -> Result<Response, ApiError> {
-        self.execute_non_idempotent_with_deadline(
-            method,
-            path,
-            extra_headers,
-            body,
-            max_response_bytes,
-            None,
-        )
-        .await
+    ) -> Request {
+        let mut req = self.provider.build_request(method, path);
+        req.headers.extend(extra_headers);
+        req
     }
 
     #[instrument(
         name = "endpoint_session.execute_non_idempotent",
         level = "info",
         skip_all,
-        fields(http.method = %method, api.path = path)
+        fields(http.method = "POST", api.path = path)
     )]
     pub(crate) async fn execute_non_idempotent_with_deadline(
         &self,
-        method: Method,
         path: &str,
         extra_headers: HeaderMap,
         body: EncodedJsonBody,
@@ -139,17 +113,15 @@ impl<T: HttpTransport> EndpointSession<T> {
     ) -> Result<Response, ApiError> {
         let may_have_dispatched = Arc::new(AtomicBool::new(false));
         let execute = async {
-            let mut request = self.make_request(&method, path, &extra_headers);
-            request.body = Some(RequestBody::EncodedJson(body));
+            let mut request = self.make_request(Method::POST, path, extra_headers);
+            request.set_json_body(body);
             request.max_response_bytes = Some(max_response_bytes);
-            let request = prepare_request(request).await?;
             let make_request = || request.clone();
 
             run_with_request_telemetry_non_idempotent(
-                self.provider.retry.to_policy(),
                 self.request_telemetry.clone(),
                 make_request,
-                |req, _attempt| {
+                |req| {
                     let auth = self.auth.clone();
                     let transport = &self.transport;
                     let may_have_dispatched = Arc::clone(&may_have_dispatched);
@@ -215,11 +187,10 @@ impl<T: HttpTransport> EndpointSession<T> {
         name = "endpoint_session.execute_with",
         level = "info",
         skip_all,
-        fields(http.method = %method, api.path = path)
+        fields(http.method = "GET", api.path = path)
     )]
     pub(crate) async fn execute_with<C>(
         &self,
-        method: Method,
         path: &str,
         extra_headers: HeaderMap,
         deadline: Instant,
@@ -228,13 +199,11 @@ impl<T: HttpTransport> EndpointSession<T> {
     where
         C: FnOnce(&mut Request),
     {
-        let mut request = self.make_request(&method, path, &extra_headers);
+        let mut request = self.make_request(Method::GET, path, extra_headers);
         configure(&mut request);
-        let request = prepare_request(request).await?;
         let make_request = || request.clone();
 
         let response = run_with_request_telemetry(
-            self.provider.retry.to_policy(),
             self.request_telemetry.clone(),
             make_request,
             |req| {

@@ -1,12 +1,10 @@
 //! Owns the startup handshake with the embedded server: what exec asks for and
-//! which startup warnings it passes on.
+//! which of its warnings it prints.
 
 use codex_app_server_protocol_types::ClientInfo;
-use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::InitializeCapabilities;
 use codex_app_server_protocol_types::InitializeParams;
 use codex_app_server_protocol_types::ServerRuntimeWarning;
-use codex_core::config::Config;
 use serde_json::Value;
 
 /// Desktop publish/restart prompt (`publishLocalCodex`) from the app-server's
@@ -49,20 +47,6 @@ pub(super) fn initialize_params(json_mode: bool, json_progress: bool) -> Initial
             stdio_reattach: false,
         }),
     }
-}
-
-/// The warnings found while loading the configuration, for the server to publish.
-pub(super) fn config_warnings(config: &Config) -> Vec<ConfigWarningNotification> {
-    config
-        .startup_warnings
-        .iter()
-        .map(|warning| ConfigWarningNotification {
-            summary: warning.clone(),
-            details: None,
-            path: None,
-            range: None,
-        })
-        .collect()
 }
 
 pub(super) fn print_runtime_warnings(initialize_response: Option<&Value>) {

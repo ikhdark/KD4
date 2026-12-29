@@ -2,7 +2,7 @@
 
 use serde_json::Value as JsonValue;
 
-use crate::description::exec_prompt::{RECOVER_OUTPUT, SAVE_SELECTED_TEXT};
+use crate::description::exec_prompt::RECOVER_OUTPUT;
 use crate::description::tool_definition::ToolDefinition;
 
 const SELECTION_RECEIPT_GUIDANCE: &str =
@@ -71,8 +71,7 @@ pub(super) fn add_focused_contracts<'a>(
     // not an independent list of operations or the order of the union branches.
     if matches!(
         definition.tool_name.name.as_str(),
-        "inspect_files" | "inspect_git" | "inspect_environment" | "inspect_artifacts"
-            | "manage_process" | "mcp_resources"
+        "inspect_files" | "inspect_git" | "manage_process" | "mcp_resources"
     ) && let Some(schema) = &definition.input_schema
         && let Some(operations) = schema
             .pointer("/properties/operation/enum")
@@ -120,38 +119,25 @@ pub(super) fn add_focused_contracts<'a>(
                 *needs_output_root |= referenced;
                 let suffix = if receipt_hint.is_empty() { row_hint } else { receipt_hint };
                 sections.push(("selection_receipt", format!(
-                    "{SELECTION_RECEIPT_GUIDANCE}\n{RECOVER_OUTPUT}\n{SAVE_SELECTED_TEXT}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
+                    "{SELECTION_RECEIPT_GUIDANCE}\n{RECOVER_OUTPUT}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
                 )));
             }
         }
         "update_plan" => {
-            let Some(actions) = definition.input_schema.as_ref()
-                .and_then(|schema| schema.get("oneOf"))
-                .and_then(JsonValue::as_array)
+            let Some(properties) = definition.input_schema.as_ref()
+                .and_then(|schema| schema.get("properties"))
             else {
                 return;
             };
-            for action in actions {
-                let Some(properties) = action.get("properties") else { continue };
-                if properties.get("report_blocked").is_some() {
-                    let suffix = focused_root_notice(action, "input_schema", needs_input_root);
-                    sections.push(("report_blocked", format!("{action}{suffix}")));
-                    continue;
-                }
-                for (label, keys) in [
-                    ("inventory", &["inventory", "expected_revision"][..]),
-                    ("measurements", &["measurements"][..]),
-                    ("scope_change", &[
-                        "superseded", "scope_reduction_approval", "scope_change_refs",
-                        "scope_change_instructions", "scope_change_reviewed_revision", "expected_revision",
-                    ][..]),
-                ] {
-                    if let Some(fields) = selected_properties(properties, keys) {
-                        let suffix = focused_root_notice(&fields, "input_schema", needs_input_root);
-                        sections.push((label, format!(
-                            "{CHECKLIST_FIELDS_GUIDANCE}\n{fields}{suffix}"
-                        )));
-                    }
+            for (label, keys) in [
+                ("inventory", &["inventory", "expected_revision"][..]),
+                ("withdrawal", &["withdrawn", "expected_revision"][..]),
+            ] {
+                if let Some(fields) = selected_properties(properties, keys) {
+                    let suffix = focused_root_notice(&fields, "input_schema", needs_input_root);
+                    sections.push((label, format!(
+                        "{CHECKLIST_FIELDS_GUIDANCE}\n{fields}{suffix}"
+                    )));
                 }
             }
         }

@@ -16,7 +16,7 @@ pub(super) fn constrain_submission(name: &str, object: &mut Map<String, Value>) 
             HarmlessValues::Null => json!({"type": "null"}),
             HarmlessValues::NullOrFalse => json!({"enum": [false, null]}),
             HarmlessValues::NullOrEmptyArray => json!({"type": ["null", "array"], "maxItems": 0}),
-            HarmlessValues::LegacyPermission { value, .. } => json!({"enum": [value(), null]}),
+            HarmlessValues::SandboxWord { value, .. } => json!({"enum": [value(), null]}),
             HarmlessValues::DefaultCollaborationMode => json!({
                 "type": ["null", "object"], "required": ["mode", "settings"],
                 "properties": {

@@ -13,13 +13,7 @@ use super::super::unique_match;
 /// printed alongside it. Neither a bounded summary nor a reference upgrades
 /// a worker's declaration to accepted proof.
 pub(in crate::output_projection) fn compact_submitted_receipt(tool: &ToolName, raw: &Value) -> Option<Value> {
-    let name = tool.name.as_str();
-    let submit_tool = match tool.namespace.as_deref() {
-        Some(namespace) => !namespace.starts_with("mcp__") && name == "submit_agent_receipt",
-        None => name == "submit_agent_receipt"
-            || (!name.starts_with("mcp__") && name.ends_with("__submit_agent_receipt")),
-    };
-    if !submit_tool {
+    if !super::is_agent_operation(tool, "submit_agent_receipt") {
         return None;
     }
     let receipt = raw.get("receipt")?.as_object()?;
@@ -62,12 +56,7 @@ pub(in crate::output_projection) fn compact_submitted_receipt(tool: &ToolName, r
         let by_id = unique_indices(results.iter().enumerate().filter_map(|(index, result)| {
             result["criterion_id"].as_str().map(|id| (index, id))
         }));
-        compact_completion_proof_references(
-            &mut display, results, &by_id, "criterion_source_inspection_references", "source_inspection",
-        );
-        compact_completion_proof_references(
-            &mut display, results, &by_id, "criterion_execution_references", "execution",
-        );
+        compact_completion_proof_references(&mut display, results, &by_id);
     }
     let display = Value::Object(display);
     let mut projected = raw.clone();
@@ -136,15 +125,16 @@ fn compact_completion_proof_references(
     display: &mut serde_json::Map<String, Value>,
     results: &[Value],
     by_id: &HashMap<&str, Option<usize>>,
-    array: &str,
-    ref_key: &str,
 ) {
-    let Some(references) = display.get_mut(array).and_then(Value::as_array_mut) else {
+    const PROOF: &str = "source_inspection";
+    let Some(references) = display.get_mut("criterion_source_inspection_references")
+        .and_then(Value::as_array_mut)
+    else {
         return;
     };
     for reference in references.iter_mut().filter_map(Value::as_object_mut) {
         let (Some(id), Some(proof @ Value::Object(_))) =
-            (reference.get("criterion_id").and_then(Value::as_str), reference.get(ref_key))
+            (reference.get("criterion_id").and_then(Value::as_str), reference.get(PROOF))
         else {
             continue;
         };
@@ -161,7 +151,7 @@ fn compact_completion_proof_references(
             && !reference.contains_key("evidence_ref_from_criterion_result")
             && proof.to_string().len() > 64
         {
-            reference.shift_remove(ref_key);
+            reference.shift_remove(PROOF);
             reference.insert("evidence_ref_from_criterion_result".into(), Value::from(index));
         }
     }

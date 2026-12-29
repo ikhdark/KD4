@@ -32,9 +32,7 @@ pub(super) fn replay_history<'a>(
     // The proof can precede the checkpoint that carries the output.
     let successful = SuccessfulOutputs::scan(rollout_items);
     let replay_checkpoint = |items: &[ResponseItem]| {
-        items.iter().map(|item| {
-            successful.mark(crate::stable_context::replayed_system_item(item)).into_owned()
-        }).collect()
+        items.iter().map(|item| successful.mark(item).into_owned()).collect()
     };
     if let Some(checkpoint) = &replay.base_replacement_history {
         history.replace(replay_checkpoint(checkpoint.history));
@@ -98,7 +96,7 @@ pub(super) fn replay_history<'a>(
                 // message or a second tool result.
                 if !crate::plan_store::PlanHistoryReplay::is_record(response_item)
                 {
-                    let item = successful.mark(crate::stable_context::replayed_system_item(response_item));
+                    let item = successful.mark(response_item);
                     history.record_items(std::iter::once(item), truncation_policy);
                 }
             }

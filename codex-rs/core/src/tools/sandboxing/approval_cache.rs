@@ -47,13 +47,6 @@ pub(crate) struct ApprovalResolution {
 }
 
 impl ApprovalResolution {
-    pub(crate) fn preapproved() -> Self {
-        Self {
-            decision: ReviewDecision::Approved,
-            source: codex_otel::ToolDecisionSource::Config,
-        }
-    }
-
     fn response(decision: ReviewDecision) -> Self {
         // Abort can be synthesized by a lost approval receiver; it does not
         // demonstrate a decision by the user.

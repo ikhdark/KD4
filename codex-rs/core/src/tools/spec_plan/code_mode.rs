@@ -26,6 +26,10 @@ const NATIVE_LINE_HISTORY: &str = concat!(
     "Use repository-relative paths and one-based inclusive working-tree lines. ",
     "Check history_complete and individual rows for gaps.",
 );
+const NATIVE_GIT_DIFF: &str = concat!(
+    "- For tracked changes use `inspect_git` operation `diff` with `comparison`: `unstaged`, `staged` or `revisions` (base and head). ",
+    "Optional paths are repository-relative. Check files_truncated and patch_truncated on the result, not on file records.",
+);
 const COMMAND_LINE_HISTORY: &str = concat!(
     "- For line history, use `git log -L <start>,<end>:<path>`. ",
     "Use line numbers at the starting commit, not local edits; repeat -L for additional ranges.",
@@ -33,7 +37,7 @@ const COMMAND_LINE_HISTORY: &str = concat!(
 const PATCH_TOOL_UNAVAILABLE: &str = "Native apply_patch is unavailable in this session.";
 const LIST_FILES_BRIEF: &str = r#"- List a folder: `await tools.inspect_files({operation:"list", arguments:{path:"src", max_entries:20}})`."#;
 const LIST_FILES: &str =
-    r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns and other options, resolve_tool("inspect_files") gives the full contract."#;
+    r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include and exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For other options, resolve_tool("inspect_files") gives the full contract."#;
 const LAZY_TOOLS_HEADING: &str =
     "Other built-in nested tools (lazy contracts; resolve_tool(name) and call in the same cell):";
 const WORKER_CAPABILITIES: &str =
@@ -42,8 +46,10 @@ const WORKER_CAPABILITIES: &str =
 const LAZY_MANAGE_PROCESS: &str =
     "manage_process (interact with one owned process or wait for a group)";
 const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
-const WORKER_PLAN: &str = r#"update_plan (assignment checklist; read resolve_tool("update_plan").description and its arguments before use)"#;
-const LAZY_UPDATE_PLAN: &str = r#"update_plan (checklist and pinned requirements; read resolve_tool("update_plan").description and its sections arguments and closing_steps_in_code_mode before the first call)"#;
+const LAZY_UPDATE_PLAN: &str = concat!(
+    "update_plan (checklist: create it with {plan:[{step,status},...]}, change it with set_plan_status or advance_plan_step; ",
+    r#"before replacing it or for anything else read resolve_tool("update_plan").description)"#,
+);
 
 const SEARCH_FILES: &str = concat!(
     r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, result?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
@@ -54,7 +60,7 @@ const SEARCH_FILES: &str = concat!(
     "Excerpts use match_context (1–1000 characters per side, default 80); check match_excerpts.omitted. ",
     "Never script this with a pattern like `/.{0,N}(?:a|b)/`, which retries every width at every character and can take a minute on a bundle; in a script match the terms alone and slice around `match.index`. ",
     "Check complete before treating a miss as absence. ",
-    "Paging and legacy options (do not mix result with flags): `search_files` and `search_files_paging` under /workflows/source_evidence in ",
+    "Paging and output flags (do not mix result with flags): `search_files` and `search_files_paging` under /workflows/source_evidence in ",
 );
 const SEARCH_FILES_UNAVAILABLE: &str =
     "Native file search is unavailable. Use read_file search selectors for known files.";
@@ -73,6 +79,7 @@ fn build_code_mode_executors(
     let mut has_nested_list_files = false;
     let mut has_nested_file_search = false;
     let mut has_line_history = false;
+    let mut has_git_diff = false;
     let mut lazy_builtin_tool_names = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
@@ -86,7 +93,7 @@ fn build_code_mode_executors(
             ToolExposure::Deferred | ToolExposure::Direct => {}
         }
 
-        let mut spec = executor.spec().clone();
+        let spec = executor.spec().clone();
         if let Some(schema) = executor.effective_input_schema() {
             canonical_input_schemas.insert(executor.tool_name().clone(), schema.clone());
         }
@@ -112,21 +119,9 @@ fn build_code_mode_executors(
             has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
         }
         if native_name == Some("inspect_git") {
-            has_line_history |= executor.runtime().operation_routes().get("blame")
-                == Some(&ToolName::plain("git_blame"));
-        }
-        if matches!(eager, Some(EagerBuiltin::ReadFile))
-            && let ToolSpec::Function(tool) = &mut spec
-            && let Some(properties) = &mut tool.parameters.properties
-        {
-            properties.remove("force_fresh");
-            if let Some(properties) = canonical_input_schemas
-                .get_mut(executor.tool_name())
-                .and_then(|schema| schema.get_mut("properties"))
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                properties.remove("force_fresh");
-            }
+            let routes = executor.runtime().operation_routes();
+            has_line_history |= routes.get("blame") == Some(&ToolName::plain("git_blame"));
+            has_git_diff |= routes.get("diff") == Some(&ToolName::plain("git_diff"));
         }
 
         if exposure == ToolExposure::Deferred {
@@ -174,6 +169,9 @@ fn build_code_mode_executors(
     } else if has_native_exec_command {
         eager_nested_tool_descriptions.push(COMMAND_LINE_HISTORY.to_owned());
     }
+    if has_git_diff {
+        eager_nested_tool_descriptions.push(NATIVE_GIT_DIFF.to_owned());
+    }
     if !has_native_apply_patch {
         eager_nested_tool_descriptions.push(PATCH_TOOL_UNAVAILABLE.to_string());
     }
@@ -202,7 +200,6 @@ fn build_code_mode_executors(
                 .map(|name| match name.as_str() {
                     "manage_process" => LAZY_MANAGE_PROCESS,
                     "tool_search" => LAZY_TOOL_SEARCH,
-                    "update_plan" if turn_context.session_source.is_non_root_agent() => WORKER_PLAN,
                     "update_plan" => LAZY_UPDATE_PLAN,
                     name => name,
                 })

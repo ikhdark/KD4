@@ -9,10 +9,12 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
 use tokio_util::sync::CancellationToken;
 
+use crate::bounded_path_list::bounded_path_list;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::tools::context::SharedTurnDiffTracker;
+use crate::session::candidate::Candidate;
 use crate::session::candidate::DeliveryScope;
 use crate::session::step_context::StepContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
@@ -23,8 +25,6 @@ pub(super) use stop_hook::completion_stop_hook_event;
 pub(super) use stop_hook::run_completion_stop_hook;
 use changed_tests::ExistingTestChanges;
 use changed_tests::changed_existing_tests;
-use changed_tests::changed_tests_advisory;
-use changed_tests::incomplete_test_evidence_advisory;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -33,75 +33,12 @@ use codex_protocol::protocol::SurfacedToolResult;
 use super::held_delivery::BlockedNativeDelivery;
 use super::loop_state::TurnLoopState;
 
-const UNCERTAIN_EDIT_ATTRIBUTION: &str =
-    "Do not attribute uncertain edits to this turn or treat this as proof that these files were unchanged.";
-const PATH_INVENTORY_SERIALIZES: &str = "path inventory is JSON serializable";
-const HOOK_MAY_HAVE_CHANGED_WORKSPACE: &str =
-    "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.";
-const CHECK_WITHOUT_RESULT: &str =
-    "A check started in this turn had no result when the answer was sent.";
+const HOOK_CHANGED_FILES: &str =
+    "A Stop hook changed files after this answer was written, so no earlier run covers them:";
 const WORK_CHANGED_AFTER_ANSWER: &str =
-    "The work changed after this answer was written. The answer and earlier checks may not cover its current state.";
-const COMPILATION_INPUTS_CHANGED: &str =
-    "Named compilation inputs changed since admission. The result does not verify the current revision.";
-const COMPILATION_RECHECK_INCOMPLETE: &str = "Compilation input recheck was incomplete.";
-const TEST_FILES_CHANGED: &str =
-    "Files matching test naming conventions were modified or deleted; review possible changes to expectations or execution policy. Test changes were not confirmed:";
-
-/// Attribution uncertainty applies to all content, not just existing tests.
-fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
-    let paths = paths.iter().fold(std::collections::BTreeMap::new(), |mut unique, path| {
-        let key = if cfg!(windows) {
-            path.replace('\\', "/").to_ascii_lowercase()
-        } else {
-            path.clone()
-        };
-        unique.entry(key).or_insert_with(|| path.clone());
-        unique
-    }).into_values().collect::<Vec<_>>();
-    (!paths.is_empty()).then(|| format!(
-        "File-content before/after attribution is uncertain: {}. {UNCERTAIN_EDIT_ATTRIBUTION}",
-        serde_json::to_string(&paths).unwrap_or_else(|error| panic!("{PATH_INVENTORY_SERIALIZES}: {error:?}"))
-    ))
-}
-
-/// Coalesce only repeated notifications for the same exact input pins.
-/// The assessment itself remains complete for replay, resume and handoff.
-#[derive(Default)]
-struct InputPinWarning(std::sync::Mutex<Option<String>>);
-
-fn completion_verification_warning(
-    sess: &Session,
-    execution: &TurnExecutionControl,
-    assessment: &codex_protocol::protocol::TurnCompletionAssessment,
-) -> Option<String> {
-    // Final prose is not an evidence owner. Never classify quoted text,
-    // table formatting or a short user message as proof of fulfillment.
-    let plan = execution.unresolved_plan().filter(|plan| {
-        assessment.failed_checks.is_empty()
-            && assessment.validation_uncertainty.is_none()
-            && assessment.verification_gaps.len() == plan.obligations.unresolved.len()
-            && plan.obligations.unresolved.iter().all(|id| plan.is_input_pin(id))
-    });
-    let previous = sess.services.session_extension_data.get_or_init(InputPinWarning::default);
-    let mut revision = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(plan) = plan {
-        if revision.as_ref() == Some(&plan.revision) {
-            return None;
-        }
-        *revision = Some(plan.revision.clone());
-        let ids = &plan.obligations.unresolved;
-        let first = ids.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-        let more = if ids.len() > 3 { ", …" } else { "" };
-        return Some(format!(
-            "Unresolved user inputs ({}): {first}{more}. Plan revision {}. This turn is not a verified completion of that scope.",
-            ids.len(), plan.revision,
-        ));
-    }
-    *revision = None;
-    drop(revision);
-    assessment.verification_warning()
-}
+    "The work changed after this answer was written. The answer and earlier runs may not cover its current state.";
+const RESULT_MISSES_EDITS: &str =
+    "Files changed after a build, check or test run had started, so its result does not cover them.";
 
 async fn assess_completion_state(
     sess: &Session,
@@ -115,36 +52,22 @@ async fn assess_completion_state(
     native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
 ) -> (codex_protocol::protocol::TurnCompletionAssessment, Option<crate::session::candidate::RuntimeGap>) {
-    let (changed_existing, uncertain_contents) = {
-        let tracker = tracker.lock().await;
-        (
-            tracker.changed_existing_contents(),
-            tracker.uncertain_content_paths(),
-        )
-    };
+    let changed_existing = tracker.lock().await.changed_existing_contents();
     // One scan budget includes queueing and the conventional fallback.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     let analysis_cancellation = cancellation.clone();
-    let unavailable = changed_existing
-        .iter()
-        .map(|(path, ..)| (path.clone(), "analysis_worker_unavailable"))
-        .collect();
-    let mut changed_tests = tokio::task::spawn_blocking(move || {
+    let paths = changed_existing.iter().map(|(path, ..)| path.clone()).collect();
+    let changed_tests = tokio::task::spawn_blocking(move || {
         changed_existing_tests(changed_existing, &analysis_cancellation, deadline)
     })
     .await
-    .unwrap_or_else(|_| ExistingTestChanges {
-        incomplete: unavailable,
-        ..Default::default()
-    });
-    changed_tests.incomplete.sort();
-    changed_tests.incomplete.dedup();
+    .unwrap_or_else(|_| ExistingTestChanges::not_compared(paths));
     let hook_may_have_changed_state = hook.mutation_receipt.is_some();
-    let hook_gap = hook_may_have_changed_state.then(|| {
-        // Matching proof inputs cannot establish the absence of other effects.
-        HOOK_MAY_HAVE_CHANGED_WORKSPACE.to_string()
-    });
-    let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
+    let hook_gap = (!hook.changed_files.is_empty())
+        .then(|| format!("{HOOK_CHANGED_FILES} {}.", bounded_path_list(&hook.changed_files)));
+    let mut assessment = execution
+        .completion_assessment(&turn_context.config.cwd, mutation_revision, hook_gap)
+        .await;
     assessment.advisories.extend(hook.failure.clone());
     if let Some(ledger) = turn_context.extension_data.get::<codex_verification::ledger::Ledger>() {
         if let Some(gap) = ledger.completion_gap(|call_id| {
@@ -159,39 +82,28 @@ async fn assess_completion_state(
             assessment.advisories.push(format!("The latest result was not verified: {features}."));
         }
     }
-    if execution.has_pending_validation_for_stop() {
-        assessment.verification_gaps.push(
-            CHECK_WITHOUT_RESULT.into(),
-        );
-    }
-    assessment.advisories.extend(crate::tools::reruns::completion_notes(sess, turn_context, tracker).await);
+    assessment.advisories.extend(crate::tools::reruns::completion_note(sess, turn_context).await);
     let mut runtime_gap = None;
     let mut stale_delivery = false;
-    if !turn_context.session_source.is_non_root_agent()
-        && (execution.plan_snapshot().is_some() || delivery.is_some()
-            || crate::session::candidate::requires_runtime(turn_context))
-    {
-        let (current, coverage) = crate::session::candidate::current(sess, turn_context, tracker).await;
+    // The root agent answers for what its workers changed.
+    if !turn_context.session_source.is_non_root_agent() {
+        let Candidate { scope: current, gap, failed_last } =
+            crate::session::candidate::current(sess, turn_context, tracker).await;
+        assessment.advisories.extend(failed_last);
         if let Some(scope) = delivery {
             stale_delivery = if hook_may_have_changed_state {
                 !scope.unchanged_after_hook(sess, turn_context).await
             } else {
-                coverage.holds_answer(turn_context) || !scope.matches(&current)
+                gap.as_ref().is_some_and(|gap| gap.holds_answer(turn_context)) || !scope.matches(&current)
             };
         }
-        runtime_gap = coverage.runtime_gap;
-        if let Some(gap) = &runtime_gap {
+        if let Some(gap) = &gap {
             crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
                 &mut assessment.task_disposition, "required runtime evidence",
             );
             assessment.verification_gaps.push(gap.record());
         }
-        if let Some(gap) = coverage.endpoint_gap {
-            crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
-                &mut assessment.task_disposition, "incomplete endpoint coverage",
-            );
-            assessment.verification_gaps.push(gap.into());
-        }
+        runtime_gap = gap;
     }
     // A hook's own effects are already named above.
     if stale_delivery || (work_moved && !hook_may_have_changed_state) {
@@ -202,34 +114,14 @@ async fn assess_completion_state(
     }
     // A native final can bypass the next sampling pass and its input notice.
     if let Some(environment) = native_delivery_environment {
-        let drift = crate::tools::handlers::workspace::compilation::reconcile(
+        let missed = crate::tools::handlers::workspace::edits_during_run::missed_edits(
             sess, turn_context, Some(environment),
         ).await;
-        if !drift.changes.is_empty() {
-            assessment.advisories.push(
-                COMPILATION_INPUTS_CHANGED.into(),
-            );
-        }
-        if drift.incomplete {
-            assessment.advisories.push(COMPILATION_RECHECK_INCOMPLETE.into());
+        if !missed.is_empty() {
+            assessment.advisories.push(RESULT_MISSES_EDITS.into());
         }
     }
-    if let Some(advisory) = changed_tests_advisory(&changed_tests.changed) {
-        assessment.advisories.push(advisory);
-    }
-    if !changed_tests.possible.is_empty() {
-        assessment.advisories.push(format!(
-            "{TEST_FILES_CHANGED} {}.",
-            serde_json::to_string(&changed_tests.possible)
-                .unwrap_or_else(|error| panic!("{PATH_INVENTORY_SERIALIZES}: {error:?}"))
-        ));
-    }
-    if let Some(advisory) = incomplete_test_evidence_advisory(&changed_tests.incomplete) {
-        assessment.advisories.push(advisory);
-    }
-    if let Some(advisory) = uncertain_content_advisory(&uncertain_contents) {
-        assessment.advisories.push(advisory);
-    }
+    assessment.advisories.extend(changed_tests.advisories());
     (assessment, runtime_gap)
 }
 
@@ -238,10 +130,9 @@ async fn assess_completion_state(
 pub(super) async fn report_completion(
     sess: &Session,
     turn_context: &TurnContext,
-    execution: &TurnExecutionControl,
     assessment: &codex_protocol::protocol::TurnCompletionAssessment,
 ) {
-    if let Some(message) = completion_verification_warning(sess, execution, assessment) {
+    if let Some(message) = assessment.verification_warning() {
         // A truthful limitation is allowed, but must not silently look like
         // verified task completion. Do not auto-loop on a genuine blocker.
         warn_unverified_completion(sess, turn_context, message).await;
@@ -274,7 +165,7 @@ pub(super) async fn run_completion_checks(
     used_carried_delivery: bool,
     prior_delivery: &Option<BlockedNativeDelivery>,
     delivery_scope: &Option<DeliveryScope>,
-    turn_execution: &mut TurnExecutionControl,
+    turn_execution: &TurnExecutionControl,
     turn_diff_tracker: &SharedTurnDiffTracker,
     settled_state: &SamplingRequestSettledState,
     cancellation_token: &CancellationToken,
@@ -299,18 +190,6 @@ pub(super) async fn run_completion_checks(
     ).await?;
     let completion_mutation_revision =
         turn_diff_tracker.lock().await.current_mutation_revision();
-    if completion_stop_report.mutation_receipt.is_some()
-        && !completion_stop_report.should_block
-        && !completion_stop_report.should_stop
-        && turn_execution.plan_snapshot().is_some_and(|plan| {
-            !plan.validation_receipts.is_empty()
-        })
-    {
-        let plan = sess.services.plan_store.execution_snapshot().await;
-        turn_execution.refresh_plan_for_settlement(
-            sess, turn_context, plan, true,
-        ).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
-    }
     // An approved Stop command always records one unknown
     // mutation, even when it only reports a verdict. Its
     // receipt may preserve this candidate, never validation

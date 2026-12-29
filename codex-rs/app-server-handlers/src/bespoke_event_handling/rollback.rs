@@ -21,7 +21,6 @@ use crate::thread_state::ThreadState;
 use crate::thread_status::ThreadWatchManager;
 
 pub(in crate::bespoke_event_handling) async fn handle_thread_rollback_failed(
-    _conversation_id: ThreadId,
     message: String,
     thread_state: &Arc<Mutex<ThreadState>>,
     outgoing: &ThreadScopedOutgoingMessageSender,

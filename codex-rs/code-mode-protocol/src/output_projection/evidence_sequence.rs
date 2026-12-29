@@ -4,12 +4,11 @@ use std::ops::RangeInclusive;
 
 use serde_json::Value;
 
-// Code Mode's encoder and decoder read these limits from the host.
-pub const EVIDENCE_SEQUENCE_VALUES: RangeInclusive<usize> = 4..=8192;
-pub const EVIDENCE_SEQUENCE_COLUMNS: RangeInclusive<usize> = 2..=32;
-pub const EVIDENCE_SEQUENCE_MAX_ROWS: usize = 512;
+const EVIDENCE_SEQUENCE_VALUES: RangeInclusive<usize> = 4..=8192;
+const EVIDENCE_SEQUENCE_COLUMNS: RangeInclusive<usize> = 2..=32;
+const EVIDENCE_SEQUENCE_MAX_ROWS: usize = 512;
 
-/// The two display encodings used by Code Mode's packEvidenceSequence.
+/// Packs consecutive IDs as ranges and uniform rows as a table.
 /// Callers choose whether to send this projection and account for its framing.
 pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
     if !EVIDENCE_SEQUENCE_VALUES.contains(&values.len()) {

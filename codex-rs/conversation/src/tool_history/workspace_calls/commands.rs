@@ -6,6 +6,11 @@ mod powershell_operands;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use codex_command_analysis::launch::repository_runners;
+use codex_shell_command::launch::CommandClass;
+use codex_shell_command::launch::argv_contents;
+use codex_shell_command::launch::tool_class;
+
 use super::SourceDependencyV1;
 use super::workspace_path;
 pub(super) use pipeline_stage::PlainCommandDependencies;
@@ -25,25 +30,13 @@ pub(super) fn dependencies_for_command(
         *source_scope_complete = false;
         return cargo_argv_dependencies(&command[1..], cwd);
     }
-    if matches!(program.as_str(), "python" | "python3" | "py" | "just") {
-        let runners = crate::validation::repository_runners(cwd);
-        if let Some(scope) = runner_source_dependencies(command, cwd, &runners) {
-            *source_scope_complete = false;
-            return scope;
-        }
+    if matches!(program.as_str(), "python" | "python3" | "py" | "just")
+        && let Some(scope) = managed_build_dependencies(command, cwd)
+    {
+        *source_scope_complete = false;
+        return scope;
     }
-    let lower = command
-        .iter()
-        .map(|value| value.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    let is_test = matches!(program.as_str(), "pytest" | "nextest")
-        || (matches!(program.as_str(), "python" | "python3" | "py")
-            && lower
-                .windows(2)
-                .any(|args| args == ["-m", "pytest"] || args == ["-m", "unittest"]))
-        || (matches!(program.as_str(), "npm" | "pnpm" | "yarn")
-            && lower.iter().skip(1).any(|arg| arg == "test"));
-    if is_test {
+    if tool_class(&command[0], &command[1..]) == Some(CommandClass::Tests) {
         *source_scope_complete = false;
         // A runner launched in a subdirectory still loads sibling packages and
         // root configuration; scope its result to the enclosing repository.
@@ -68,7 +61,7 @@ pub(super) fn dependencies_for_command(
     // execute readers). Keep attribution, but do not certify this heuristic.
     *source_scope_complete = false;
 
-    let files_mode = lower.iter().any(|arg| arg == "--files");
+    let files_mode = command.iter().any(|arg| arg.eq_ignore_ascii_case("--files"));
     let mut skipped_pattern = files_mode || matches!(program.as_str(), "fd" | "find");
     let mut option_value = false;
     let mut scopes = Vec::new();
@@ -106,51 +99,25 @@ fn cargo_argv_dependencies(args: &[String], cwd: &Path) -> BTreeSet<SourceDepend
     files.chain(directories).collect()
 }
 
-fn runner_source_dependencies(
-    command: &[String],
-    cwd: &Path,
-    runners: &[codex_shell_command::validation::RepositoryRunner],
-) -> Option<BTreeSet<SourceDependencyV1>> {
-    let (program, args) = command.split_first()?;
-    let runner = runners
-        .iter()
-        .find(|runner| runner.matches(program, args))?;
-    if let Some(separator) = &runner.passthrough_after {
-        let child = &args[args.iter().position(|arg| arg == separator)? + 1..];
-        return Some(
-            if child
-                .first()
-                .is_some_and(|program| command_basename(program) == "cargo")
-            {
-                cargo_argv_dependencies(&child[1..], cwd)
-            } else {
-                BTreeSet::new()
-            },
-        );
+/// What a command of the repository's managed Rust build reads, the files of that build included.
+/// Empty where that is unknown, and `None` for any other command.
+fn managed_build_dependencies(command: &[String], cwd: &Path) -> Option<BTreeSet<SourceDependencyV1>> {
+    let contents = argv_contents(command, &|| repository_runners(cwd));
+    let [found] = contents.commands.as_slice() else { return None };
+    if !found.place.managed {
+        return None;
     }
-    if runner.is_rust_build_status()
-        && command_basename(program) == "just"
-        && args.first().is_some_and(|arg| arg == "check-lane")
-    {
-        let (root, _) = runner.path_context.as_ref()?;
-        let package = args.get(1)?;
-        if package.starts_with('-') {
-            return None;
-        }
-        let mut cargo_args = vec!["check".to_string(), "-p".to_string(), package.clone()];
-        cargo_args.extend_from_slice(&args[2..]);
-        let mut paths = cargo_argv_dependencies(&cargo_args, &root.join("codex-rs"));
-        if !paths.is_empty() {
-            paths.insert(SourceDependencyV1::new(&root.join("justfile"), false));
-            paths.insert(SourceDependencyV1::new(
-                &root.join(".codex/test-runners.json"),
-                false,
-            ));
-            paths.insert(SourceDependencyV1::new(&root.join("scripts/build"), true));
-        }
-        return Some(paths);
+    let (program, args) = found.argv.split_first()?;
+    let mut scope = BTreeSet::new();
+    if command_basename(program) == "cargo" {
+        scope = cargo_argv_dependencies(args, &found.place.directory(cwd));
     }
-    None
+    if !scope.is_empty() && let Some(root) = codex_git_utils::get_git_repo_root(cwd) {
+        scope.insert(SourceDependencyV1::new(&root.join("justfile"), false));
+        scope.insert(SourceDependencyV1::new(&root.join(".codex/test-runners.json"), false));
+        scope.insert(SourceDependencyV1::new(&root.join("scripts/build"), true));
+    }
+    Some(scope)
 }
 
 fn dependencies_for_grep(

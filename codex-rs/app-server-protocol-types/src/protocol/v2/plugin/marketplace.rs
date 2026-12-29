@@ -10,7 +10,7 @@ use ts_rs::TS;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct MarketplaceAddParams {
-    #[schemars(schema_with = "codex_protocol::validation::nonblank_text_schema")]
+    #[schemars(schema_with = "codex_protocol::nonblank_text::nonblank_text_schema")]
     pub source: String,
     #[ts(optional = nullable)]
     pub ref_name: Option<String>,

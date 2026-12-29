@@ -1,6 +1,7 @@
 //! The atomic state machine of one dispatch.
 
 use codex_code_mode::CancellationCause;
+use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::sync::OnceLock;
@@ -17,6 +18,7 @@ pub(crate) struct ToolDispatchState {
     retains_nested_deadline_attempt: AtomicBool,
     pre_tool_hook_may_run: AtomicBool,
     post_tool_hook_may_run: AtomicBool,
+    access: OnceLock<CommandWorkspaceAccess>,
     started_attempt: OnceLock<crate::tools::operation_history::OperationAttempt>,
     settlement: OnceLock<ToolDispatchSettlement>,
 }
@@ -125,6 +127,7 @@ impl ToolDispatchState {
             retains_nested_deadline_attempt: AtomicBool::new(false),
             pre_tool_hook_may_run: AtomicBool::new(false),
             post_tool_hook_may_run: AtomicBool::new(false),
+            access: OnceLock::new(),
             started_attempt: OnceLock::new(),
             settlement: OnceLock::new(),
         }
@@ -229,6 +232,21 @@ impl ToolDispatchState {
         self.pre_tool_hook_may_run() || self.post_tool_hook_may_run.load(Ordering::Acquire)
     }
 
+    /// What the input that really runs can change. The first statement stands: before its dispatch
+    /// only a read that no hook can rewrite has one.
+    pub(in crate::tools) fn record_access(&self, access: CommandWorkspaceAccess) {
+        let _ = self.access.set(access);
+    }
+
+    pub(in crate::tools) fn access(&self) -> CommandWorkspaceAccess {
+        self.access.get().copied().unwrap_or(CommandWorkspaceAccess::Unproven)
+    }
+
+    /// A reader changed nothing, however it ended. A hook of the call may have.
+    pub(in crate::tools) fn changes_nothing(&self) -> bool {
+        self.access() == CommandWorkspaceAccess::ReadOnly && !self.tool_hook_may_run()
+    }
+
     pub(crate) fn retain_nested_deadline_attempt(&self) {
         self.retains_nested_deadline_attempt.store(true, Ordering::Release);
     }
@@ -237,7 +255,10 @@ impl ToolDispatchState {
         &self,
         attempt: &crate::tools::operation_history::OperationAttempt,
     ) -> bool {
-        if self.retains_nested_deadline_attempt.load(Ordering::Acquire) {
+        // A reader that was cut off left nothing that would have to be accounted for.
+        if self.retains_nested_deadline_attempt.load(Ordering::Acquire)
+            && self.access() != CommandWorkspaceAccess::ReadOnly
+        {
             // An abort that wins before the phase transition must not use this
             // prepared identity as evidence that the handler was entered.
             let _ = self.started_attempt.set(attempt.clone());

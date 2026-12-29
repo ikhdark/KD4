@@ -8,15 +8,12 @@ use super::remote_plugin_share_discoverability_to_info;
 use super::remote_plugin_summary_to_info;
 use codex_app_server_protocol_types::PluginShareTargetRole;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
-use codex_core_plugins::remote::share_path_mapping_failed;
 use crate::error_code::invalid_request;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::CodexAuth;
 use crate::request_processors::Config;
 use crate::request_processors::HashMap;
 use crate::request_processors::JSONRPCErrorError;
-use crate::request_processors::PluginShareCheckoutParams;
-use crate::request_processors::PluginShareCheckoutResponse;
 use crate::request_processors::PluginShareDeleteParams;
 use crate::request_processors::PluginShareDeleteResponse;
 use crate::request_processors::PluginShareDiscoverability;
@@ -162,18 +159,9 @@ impl PluginRequestProcessor {
 
     pub(crate) async fn plugin_share_list(
         &self,
-        params: PluginShareListParams,
+        _params: PluginShareListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.plugin_share_list_response(params)
-            .await
-            .map(|response| Some(response.into()))
-    }
-
-    pub(crate) async fn plugin_share_checkout(
-        &self,
-        params: PluginShareCheckoutParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.plugin_share_checkout_response(params)
+        self.plugin_share_list_response()
             .await
             .map(|response| Some(response.into()))
     }
@@ -277,7 +265,6 @@ impl PluginRequestProcessor {
 
     async fn plugin_share_list_response(
         &self,
-        _params: PluginShareListParams,
     ) -> Result<PluginShareListResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
         let remote_plugin_service_config = plugin_service_config(&config);
@@ -307,35 +294,6 @@ impl PluginRequestProcessor {
         )
         .await?;
         Ok(PluginShareListResponse { data })
-    }
-
-    async fn plugin_share_checkout_response(
-        &self,
-        params: PluginShareCheckoutParams,
-    ) -> Result<PluginShareCheckoutResponse, JSONRPCErrorError> {
-        let (config, auth) = self.load_plugin_share_config_and_auth().await?;
-        let PluginShareCheckoutParams { remote_plugin_id } = params;
-        validate_share_plugin_id(&remote_plugin_id)?;
-
-        let remote_plugin_service_config = plugin_service_config(&config);
-        let result = codex_core_plugins::remote::checkout_remote_plugin_share(
-            &remote_plugin_service_config,
-            auth.as_ref(),
-            config.codex_home.as_path(),
-            &remote_plugin_id,
-        )
-        .await
-        .map_err(|err| remote_plugin_catalog_error_to_jsonrpc(err, "checkout plugin share"))?;
-        self.clear_plugin_related_caches();
-        Ok(PluginShareCheckoutResponse {
-            remote_plugin_id: result.remote_plugin_id,
-            plugin_id: result.plugin_id,
-            plugin_name: result.plugin_name,
-            plugin_path: result.plugin_path,
-            marketplace_name: result.marketplace_name,
-            marketplace_path: result.marketplace_path,
-            remote_version: result.remote_version,
-        })
     }
 
     async fn plugin_share_delete_response(
@@ -378,7 +336,7 @@ pub(super) async fn load_shared_plugin_ids_by_local_path(
     .await
     .map_err(|err| internal_error(format!("plugin share mapping worker failed: {err}")))?
     .map_err(|err| {
-        internal_error(share_path_mapping_failed(&err))
+        internal_error(format!("failed to load plugin share local path mapping: {err}"))
     })
 }
 

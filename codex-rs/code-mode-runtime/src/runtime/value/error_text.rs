@@ -80,9 +80,6 @@ pub(in crate::runtime) fn value_to_error_text(
     let mut text = string
         .map(|string| diagnostic_string(&mut tc, string))
         .unwrap_or_else(|| "[unprintable exception]".to_string());
-    if let Some(projected) = codex_code_mode_protocol::model_visible_error_text(&text) {
-        text = projected;
-    }
     if text.lines().next().is_some_and(|line| {
         line.starts_with("TypeError: ") && line.ends_with(".index is not a function")
     }) {
@@ -109,13 +106,10 @@ pub(in crate::runtime) fn value_to_error_text(
     // Uncaught helper failures must carry their settled receipts through the
     // existing canonical cell-output artifact, not just the small nested-call
     // fallback. Do not run this on successful results or emit extra tool calls.
-    // A run_graph capability preflight carries its missing names instead.
     if let Some(object) = object {
         for (field, header) in [
             ("results", RESULTS_HEADER),
             ("evidence", EVIDENCE_HEADER),
-            ("missing_capabilities", "\nHelper missing_capabilities:\n"),
-            ("omitted_capabilities", "\nHelper omitted_capabilities:\n"),
         ] {
             let Some(key) = v8::String::new(&tc, field) else {
                 continue;
@@ -130,7 +124,7 @@ pub(in crate::runtime) fn value_to_error_text(
             };
             let remaining = MAX_HELPER_EVIDENCE_BYTES.saturating_sub(text.len() + field.len() + 32);
             let mut serialized = if field == "results" {
-                // Graph receipts are canonical evidence, not a tool-display
+                // Settled receipts are canonical evidence, not a tool-display
                 // projection. One JSON node per line allows selective recovery
                 // through the existing cell-output artifact without replay.
                 super::super::output_projection::bounded_graph_json_codec(&mut tc, attached, remaining)

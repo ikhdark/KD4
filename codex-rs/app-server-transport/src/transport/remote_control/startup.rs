@@ -17,7 +17,6 @@ use super::protocol::normalize_remote_control_url;
 use codex_app_server_protocol_types::RemoteControlConnectionStatus;
 use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
 use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_login::auth::PolicyIdentity;
@@ -40,8 +39,8 @@ use tracing::warn;
 pub const REMOTE_CONTROL_WITHOUT_STATE_DB: &str =
     "remote control disabled because sqlite state db is unavailable";
 
-fn remote_control_http_clients(factory: HttpClientFactory) -> RouteAwareClientPool {
-    create_client_pool_without_request_logging(factory, ClientRouteClass::Api)
+fn remote_control_http_clients() -> RouteAwareClientPool {
+    create_client_pool_without_request_logging(ClientRouteClass::Api)
 }
 
 struct RemoteControlWorkerExit {
@@ -75,7 +74,7 @@ pub async fn start_remote_control(
     app_server_client_name_rx: Option<oneshot::Receiver<String>>,
     startup_mode: RemoteControlStartupMode,
 ) -> io::Result<(JoinHandle<()>, RemoteControlHandle)> {
-    let http_clients = remote_control_http_clients(config.http_client_factory.clone());
+    let http_clients = remote_control_http_clients();
     let policy = config.policy;
     let policy_epoch = (policy != RemoteControlPolicy::Unresolved)
         .then(|| auth_manager.policy_auth_snapshot().ok().map(|(epoch, _)| epoch))
@@ -127,7 +126,6 @@ pub async fn start_remote_control(
     let websocket_desired_state_tx = desired_state_tx.clone();
     let websocket_desired_state_persistence_lock = desired_state_persistence_lock.clone();
     let current_enrollment = Arc::new(RemoteControlEnrollmentState::new(
-        None,
         shared_policy.subscribe(),
         auth_manager.clone(),
         shutdown_token.clone(),

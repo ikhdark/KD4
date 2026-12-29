@@ -58,8 +58,7 @@ fn persisted_settings_override_mask(
     // must not override settings already selected by the current invocation.
     let has_override = |key| raw_override_contains(request_overrides, cli_overrides, key);
     let permission_override = typesafe_overrides.default_permissions.is_some()
-        || has_override("default_permissions")
-        || has_override("permissions");
+        || has_override("default_permissions");
     PersistedThreadSettingsOverrideMask {
         model: typesafe_overrides.model.is_some() || has_override("model"),
         service_tier: typesafe_overrides.service_tier.is_some() || has_override("service_tier"),
@@ -72,8 +71,6 @@ fn persisted_settings_override_mask(
         cwd: typesafe_overrides.cwd.is_some() || has_override("cwd"),
         workspace_roots: typesafe_overrides.workspace_roots.is_some()
             || has_override("workspace_roots"),
-        profile_workspace_roots: permission_override,
-        windows_sandbox_level: has_override("windows.sandbox") || has_override("windows"),
         reasoning_effort: has_override("model_reasoning_effort"),
         reasoning_summary: has_override("model_reasoning_summary"),
         personality: typesafe_overrides.personality.is_some() || has_override("personality"),
@@ -106,15 +103,9 @@ fn persisted_permission_profile_for_config(
         return None;
     }
     let permission_profile = settings.permission_profile.clone()?;
-    Some(match settings.active_permission_profile.clone().flatten() {
-        Some(active_permission_profile) => {
-            PermissionProfileSnapshot::active_with_profile_workspace_roots(
-                permission_profile,
-                active_permission_profile,
-                settings.profile_workspace_roots.clone().unwrap_or_default(),
-            )
-        }
-        None => PermissionProfileSnapshot::legacy(permission_profile),
+    Some(PermissionProfileSnapshot {
+        permission_profile,
+        active_permission_profile: settings.active_permission_profile.clone().flatten(),
     })
 }
 

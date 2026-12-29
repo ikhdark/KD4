@@ -1,5 +1,6 @@
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolPayload;
 use codex_mcp::McpConnectionManager;
 use codex_tools::builtin_specs::create_list_mcp_resources_tool;
 use crate::tools::registry::CoreToolRuntime;
@@ -172,6 +173,10 @@ async fn list_resources(
 }
 
 impl CoreToolRuntime for ListMcpResourcesHandler {
+    fn only_observes(&self, _payload: &ToolPayload) -> bool {
+        true
+    }
+
     fn waits_for_runtime_cancellation(&self) -> bool {
         true
     }

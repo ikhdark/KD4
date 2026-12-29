@@ -1,6 +1,5 @@
 use crate::LogQuery;
 use crate::LogRow;
-use crate::runtime::StateRuntime;
 use sqlx::ConnectOptions;
 use sqlx::QueryBuilder;
 use sqlx::Row;
@@ -10,18 +9,6 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::collections::BTreeSet;
 use std::path::Path;
-
-impl StateRuntime {
-    /// Query logs with optional filters.
-    pub async fn query_logs(&self, query: &LogQuery) -> anyhow::Result<Vec<LogRow>> {
-        query_logs(&self.logs_pool, query, None).await
-    }
-
-    /// Return the max log id matching optional filters.
-    pub async fn max_log_id(&self, query: &LogQuery) -> anyhow::Result<i64> {
-        max_log_id(&self.logs_pool, query).await
-    }
-}
 
 /// Read-only access to an existing logs database, without initializing other stores.
 pub struct LogReader {
@@ -41,17 +28,13 @@ impl LogReader {
         Ok(Self { pool })
     }
 
-    pub async fn query_logs(&self, query: &LogQuery) -> anyhow::Result<Vec<LogRow>> {
-        query_logs(&self.pool, query, None).await
-    }
-
     /// Query a fixed ID interval without changing the caller's filters.
     pub async fn query_logs_through(
         &self,
         query: &LogQuery,
         through_id: i64,
     ) -> anyhow::Result<Vec<LogRow>> {
-        query_logs(&self.pool, query, Some(through_id)).await
+        query_logs(&self.pool, query, through_id).await
     }
 
     pub async fn max_log_id(&self, query: &LogQuery) -> anyhow::Result<i64> {
@@ -62,15 +45,13 @@ impl LogReader {
 async fn query_logs(
     pool: &SqlitePool,
     query: &LogQuery,
-    through_id: Option<i64>,
+    through_id: i64,
 ) -> anyhow::Result<Vec<LogRow>> {
     let mut builder = QueryBuilder::<Sqlite>::new(
-        "SELECT id, ts, ts_nanos, level, target, feedback_log_body AS message, thread_id, process_uuid, file, line FROM logs WHERE 1 = 1",
+        "SELECT id, ts, ts_nanos, level, target, feedback_log_body AS message, thread_id, file, line FROM logs WHERE 1 = 1",
     );
     push_log_filters(&mut builder, query);
-    if let Some(through_id) = through_id {
-        builder.push(" AND id <= ").push_bind(through_id);
-    }
+    builder.push(" AND id <= ").push_bind(through_id);
     if query.descending {
         builder.push(" ORDER BY id DESC");
     } else {

@@ -21,7 +21,6 @@ impl Capture {
     ) -> bool {
         self.enabled = true;
         self.actual_attempts = self.actual_attempts.saturating_add(1);
-        self.transfer_next_annotation(request, elapsed_ns);
         if self.attempts.len() >= LIMIT {
             self.dropped_attempts = self.dropped_attempts.saturating_add(1);
             return false;

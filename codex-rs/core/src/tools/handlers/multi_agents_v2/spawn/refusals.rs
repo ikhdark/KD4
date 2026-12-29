@@ -24,10 +24,10 @@ const RECONCILE_CAPSULE_CLEANUP: &str = concat!(
 );
 const RECONCILE_LAUNCH: &str = concat!(
     "Do not replay this spawn. If the original worker still owns the work, continue through that worker. ",
-    "Request fresh admission only after confirming the original launch no longer owns the work and an authorized replacement is still needed.",
+    "Spawn again only after confirming the original launch no longer owns the work and an authorized replacement is still needed.",
 );
 const RECOVER_CAPSULE_LIMIT: &str = concat!(
-    "If the capsule exceeded its context limit, shorten objective, acceptance_criteria text or stop_condition without changing their requirements; omit only unnecessary risk_hints or relevant_handles. ",
+    "If the capsule exceeded its context limit, shorten objective, acceptance_criteria text or stop_condition without changing their requirements. ",
     "If manifest capture exceeded a limit, use exact paths or narrower recursive scopes only for fresh, independently complete, authorized assignments. ",
     "The root retains the full original contract across all workstreams, including required work, criteria, stop condition, dependencies, write restrictions and evidence. ",
     "Keep any work, evidence or required delegation without a permitted path open and report the blocker.",

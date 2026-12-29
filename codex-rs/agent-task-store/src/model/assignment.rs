@@ -4,7 +4,6 @@ mod admission_overlap;
 
 use chrono::DateTime;
 use chrono::Utc;
-use codex_protocol::validation::NativeValidation;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -12,13 +11,15 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::evidence::is_inspection_requirement;
-use super::evidence::required_command_argv;
 use crate::AssignmentId;
+use crate::Attempt;
 use crate::AttemptId;
+use crate::DeclaredScope;
+use crate::GateStatus;
 use crate::RepoScope;
 use crate::StoreError;
 use crate::StoreResult;
-use crate::normalize_repo_scopes;
+use crate::scope::normalize_declared_scopes;
 use crate::scope::repository_identity;
 pub use admission_overlap::AdmissionOverlapSummary;
 pub use admission_overlap::AdmittedAssignment;
@@ -52,58 +53,38 @@ impl AssignmentKind {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct AcceptanceCriterion {
     pub id: String,
     pub text: String,
     pub evidence_policy: CriterionEvidencePolicy,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CriterionEvidenceRequirement {
-    ReportOnly,
-    SourceInspection,
-    ValidationExecution,
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EvidenceFreshness {
-    Historical,
+pub enum CriterionEvidenceRequirement {
     #[default]
-    Current,
+    ReportOnly,
+    SourceInspection,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CriterionEvidencePolicy {
     pub kind: CriterionEvidenceRequirement,
     /// Exact immutable assignment requirement, not an agent-authored coverage label.
-    #[serde(default)]
     pub required_evidence: Option<String>,
-    #[serde(default)]
-    pub freshness: EvidenceFreshness,
 }
 
 const REPORT_ONLY_BINDS_NOTHING: &str = "report_only cannot bind a required_evidence entry";
-const EVIDENCE_POLICY_NEEDS_BINDING: &str = "evidence policies require an exact required_evidence binding";
+const EVIDENCE_POLICY_NEEDS_BINDING: &str = "source_inspection requires an exact required_evidence binding";
 const SOURCE_INSPECTION_REQUIREMENT_FORM: &str =
     "source_inspection requires inspect:<normalized repository-relative file>";
-const VALIDATION_EXECUTION_NEEDS_ARGV: &str = "validation_execution requires exact command argv";
 const CRITERION_POLICY_NEEDS_ASSIGNMENT_ENTRY: &str =
     "criterion policy must bind an assignment required_evidence entry";
 
 impl AcceptanceCriterion {
     fn validate_evidence_policy(&self) -> StoreResult<()> {
         let policy = &self.evidence_policy;
-        let requirement = || {
-            policy.required_evidence.as_deref()
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| StoreError::InvalidAssignment(
-                    EVIDENCE_POLICY_NEEDS_BINDING.into(),
-                ))
-        };
+
         match policy.kind {
             CriterionEvidenceRequirement::ReportOnly => {
                 if policy.required_evidence.is_some() {
@@ -113,40 +94,17 @@ impl AcceptanceCriterion {
                 }
             }
             CriterionEvidenceRequirement::SourceInspection => {
-                if !is_inspection_requirement(requirement()?) {
+                let requirement = policy.required_evidence.as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| StoreError::InvalidAssignment(
+                        EVIDENCE_POLICY_NEEDS_BINDING.into(),
+                    ))?;
+                if !is_inspection_requirement(requirement) {
                     return Err(StoreError::InvalidAssignment(
                         SOURCE_INSPECTION_REQUIREMENT_FORM.into(),
                     ));
                 }
             }
-            CriterionEvidenceRequirement::ValidationExecution => {
-                let requirement = requirement()?;
-                let argv = required_command_argv(requirement)
-                    .filter(|_| !requirement.starts_with(super::evidence::INSPECTION_PREFIX))
-                    .ok_or_else(|| StoreError::InvalidAssignment(
-                        VALIDATION_EXECUTION_NEEDS_ARGV.into(),
-                    ))?;
-                if policy.freshness != EvidenceFreshness::Current
-                    || !requirement.starts_with('[')
-                    || NativeValidation::parse(&argv).is_none()
-                {
-                    return Err(StoreError::InvalidAssignment(
-                        codex_protocol::validation::NATIVE_VALIDATION_HELP.into(),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    // Called after the evidence shape and exact assignment binding were validated.
-    fn require_fresh_evidence(&self) -> StoreResult<()> {
-        let policy = &self.evidence_policy;
-        if policy.kind == CriterionEvidenceRequirement::ValidationExecution
-            && let Some(argv) = policy.required_evidence.as_deref().and_then(required_command_argv)
-            && let Some(command) = NativeValidation::parse(&argv)
-        {
-            command.require_fresh_evidence().map_err(|reason| StoreError::InvalidAssignment(reason.into()))?;
         }
         Ok(())
     }
@@ -165,7 +123,7 @@ impl AcceptanceCriterion {
 }
 
 /// The native evidence an assignment requires is what its criteria bind, in order and once each.
-pub fn required_evidence_of(criteria: &[AcceptanceCriterion]) -> Vec<String> {
+fn required_evidence_of(criteria: &[AcceptanceCriterion]) -> Vec<String> {
     let mut seen = HashSet::new();
     criteria.iter()
         .filter_map(|criterion| criterion.evidence_policy.required_evidence.as_deref())
@@ -174,67 +132,27 @@ pub fn required_evidence_of(criteria: &[AcceptanceCriterion]) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct AssignmentDraft {
     pub root_session_id: String,
     pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
-    #[serde(default)]
-    pub read_scope: Vec<RepoScope>,
-    #[serde(default)]
-    pub write_scope: Vec<RepoScope>,
+    pub read_scope: Vec<DeclaredScope>,
+    pub write_scope: Vec<DeclaredScope>,
+    /// Empty when the objective and its criteria already say when to stop.
     pub stop_condition: String,
-    #[serde(default)]
     pub dependencies: Vec<AssignmentId>,
-    #[serde(default)]
-    pub risk_hints: Vec<String>,
-    #[serde(default)]
-    pub required_evidence: Vec<String>,
-    #[serde(default)]
-    pub prohibited_changes: Vec<crate::WriteProhibition>,
-    #[serde(default)]
-    pub contract_claims: Vec<String>,
-}
-
-// Admission counts acquisitions, not criterion IDs or argv spellings.
-#[derive(Eq, Hash, PartialEq)]
-enum EvidenceTarget<'a> {
-    Inspection(&'a str),
-    Execution(Vec<String>),
-}
-
-impl<'a> EvidenceTarget<'a> {
-    fn parse(required: &'a str) -> Option<Self> {
-        if required.starts_with(super::evidence::INSPECTION_PREFIX) {
-            Some(Self::Inspection(required))
-        } else {
-            required_command_argv(required).map(Self::Execution)
-        }
-    }
-}
-
-impl CriterionEvidencePolicy {
-    /// Match recorded observations, never relax the exact contract binding.
-    pub fn matches_summary(&self, summary: &str) -> bool {
-        self.required_evidence.as_deref().is_some_and(|required| {
-            required == summary || (self.kind == CriterionEvidenceRequirement::ValidationExecution
-                && EvidenceTarget::parse(required).is_some_and(|target| {
-                    EvidenceTarget::parse(summary).as_ref() == Some(&target)
-                }))
-        })
-    }
+    pub prohibited_changes: Vec<crate::WriteProhibition<DeclaredScope>>,
 }
 
 const ACCEPTANCE_CRITERION_REQUIRED: &str = "at least one acceptance criterion is required";
 
 impl AssignmentDraft {
-    pub fn normalize(mut self, repo_root: &Path) -> StoreResult<Assignment> {
+    pub fn normalize(self, repo_root: &Path) -> StoreResult<Assignment> {
         validate_nonempty("root_session_id", &self.root_session_id)?;
         validate_nonempty("objective", &self.objective)?;
-        validate_nonempty("stop_condition", &self.stop_condition)?;
         if self.capability_profile != self.assignment_kind.capability_profile() {
             return Err(StoreError::InvalidAssignment(format!(
                 "assignment_kind {:?} requires capability profile {:?}",
@@ -266,48 +184,8 @@ impl AssignmentDraft {
                 )));
             }
         }
-        let mut contract_claims = HashSet::new();
-        for contract in &self.contract_claims {
-            validate_nonempty("contract claim", contract)?;
-            if !contract_claims.insert(contract.as_str()) {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "duplicate contract claim {contract}"
-                )));
-            }
-        }
-
-        let read_scope = normalize_repo_scopes(repo_root, &self.read_scope)?;
-        let write_scope = normalize_repo_scopes(repo_root, &self.write_scope)?;
-        // Bind only an unambiguous file. An explicit policy still goes through
-        // normal admission, including rejection of malformed evidence.
-        if self.assignment_kind == AssignmentKind::ScopedWrite
-            && !self.acceptance_criteria.iter().any(|criterion| {
-                criterion.evidence_policy.kind == CriterionEvidenceRequirement::SourceInspection
-            })
-            && let [file] = write_scope.as_slice()
-            && !file.recursive
-        {
-            const INSPECT_CURRENT: &str = "Inspect the full current file after editing:";
-            let mut id = String::from("inspect");
-            let mut suffix = 0;
-            while criterion_ids.contains(id.as_str()) {
-                suffix += 1;
-                id = format!("inspect-{suffix}");
-            }
-            let requirement = format!("{}{}", super::evidence::INSPECTION_PREFIX, file.path);
-            if !self.required_evidence.contains(&requirement) {
-                self.required_evidence.push(requirement.clone());
-            }
-            self.acceptance_criteria.push(AcceptanceCriterion {
-                id,
-                text: format!("{INSPECT_CURRENT} {}", file.path),
-                evidence_policy: CriterionEvidencePolicy {
-                    kind: CriterionEvidenceRequirement::SourceInspection,
-                    freshness: EvidenceFreshness::Current,
-                    required_evidence: Some(requirement),
-                },
-            });
-        }
+        let read_scope = normalize_declared_scopes(repo_root, &self.read_scope)?;
+        let write_scope = crate::write_contract::normalize_write_scope(repo_root, &self.write_scope)?;
         let assignment = Assignment {
             assignment_id: AssignmentId::new(),
             root_session_id: self.root_session_id,
@@ -315,17 +193,14 @@ impl AssignmentDraft {
             assignment_kind: self.assignment_kind,
             capability_profile: self.capability_profile,
             objective: self.objective,
+            required_evidence: required_evidence_of(&self.acceptance_criteria),
             acceptance_criteria: self.acceptance_criteria,
             read_scope,
             write_scope,
             stop_condition: self.stop_condition,
             dependencies: self.dependencies,
-            risk_hints: self.risk_hints,
-            required_evidence: self.required_evidence,
-            prohibited_changes: crate::normalize_write_prohibitions(repo_root, &self.prohibited_changes)?,
-            contract_claims: self.contract_claims,
+            prohibited_changes: crate::write_contract::normalize_write_prohibitions(repo_root, &self.prohibited_changes)?,
             workspace_id: String::new(),
-            start_epoch: 0,
             integration_plan: IntegrationPlan::SingleWriter,
             // Set by selective admission, which is the only place overlap is computed.
             benign_read_overlap_count: 0,
@@ -339,16 +214,13 @@ impl AssignmentDraft {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub assignment_id: AssignmentId,
     pub root_session_id: String,
     /// Stable hash of the Git repository lineage (or canonical root outside Git). The private
     /// absolute worktree root is stored separately and never included in task-facing JSON.
-    #[serde(default)]
     pub repository_id: String,
     /// Stable identity of the selected checkout.
-    #[serde(default)]
     pub workspace_id: String,
     pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
@@ -358,23 +230,15 @@ pub struct Assignment {
     pub write_scope: Vec<RepoScope>,
     pub stop_condition: String,
     pub dependencies: Vec<AssignmentId>,
-    pub risk_hints: Vec<String>,
     pub required_evidence: Vec<String>,
     pub prohibited_changes: Vec<crate::WriteProhibition>,
-    #[serde(default)]
-    pub contract_claims: Vec<String>,
-    #[serde(default)]
-    pub start_epoch: u64,
     /// Durable integration ownership selected by admission and enforced by the spawn bootstrap.
-    #[serde(default)]
     pub integration_plan: IntegrationPlan,
     /// Count of concurrently active assignments whose read scope overlapped this one at
     /// admission. Benign for correctness, but it is the direct signal of duplicated
     /// repository discovery across agents, so it is retained for terminal usage metrics.
-    #[serde(default)]
     pub benign_read_overlap_count: u32,
     /// Immutable canonical `TaskCapsuleV1` JSON attached before the child is launched.
-    #[serde(default)]
     pub task_capsule: Option<String>,
     pub created_at: DateTime<Utc>,
 }
@@ -382,47 +246,27 @@ pub struct Assignment {
 const READ_ONLY_NEEDS_READ_SCOPE: &str = "read-only assignments require a non-empty read_scope";
 const SCOPED_WRITE_NEEDS_WRITE_SCOPE: &str = "scoped writes require a non-empty write_scope";
 
-fn required_evidence_unbound(missing: impl std::fmt::Debug) -> String {
-    format!("required_evidence entry {missing:?} must bind an exact native criterion")
-}
-
-fn contract_needs_too_many_acquisitions(needed: usize) -> String {
-    format!("contract needs {needed} distinct native acquisitions; at most {} calls fit in an attempt", crate::MAX_VALIDATION_CALLS_PER_TASK)
+fn contract_needs_too_many_inspections(needed: usize) -> String {
+    format!("contract needs {needed} distinct source inspections; at most {} fit in an attempt", crate::MAX_VALIDATION_CALLS_PER_TASK)
 }
 
 impl Assignment {
     pub(crate) fn require_evidence_bindings(&self, criteria: &[AcceptanceCriterion]) -> StoreResult<()> {
-        let mut bound = HashSet::new();
-        for criterion in criteria {
-            criterion.validate_evidence_binding(&self.required_evidence)?;
-            if let Some(required) = criterion.evidence_policy.required_evidence.as_deref() {
-                bound.insert(required);
-            }
-        }
-        if let Some(missing) = self.required_evidence.iter().find(|item| !bound.contains(item.as_str())) {
-            return Err(StoreError::InvalidAssignment(required_evidence_unbound(missing)));
-        }
-        Ok(())
+        criteria.iter().try_for_each(|criterion| criterion.validate_evidence_binding(&self.required_evidence))
     }
 
-    // Only new drafts and corrections are admitted here. Do not reinterpret
-    // stored read-only contracts or prevent a historical attempt from sealing.
+    // Checked when a draft or a correction is admitted, never on a stored
+    // contract: an admitted attempt can always seal.
     fn require_admissible_contract(&self, amendment: Option<&AttemptAmendment>) -> StoreResult<()> {
         crate::require_write_contract(self, amendment)?;
         let criteria = self.effective_criteria(amendment);
         if self.capability_profile != CapabilityProfile::ScopedSourceWrite {
             self.require_evidence_bindings(&criteria)?;
         }
-        for criterion in criteria.iter().filter(|criterion| {
-            amendment.is_none() || !self.acceptance_criteria.contains(criterion)
-        }) {
-            criterion.require_fresh_evidence()?;
-        }
         // Every effective criterion is bound to the immutable requirements.
-        let targets = self.required_evidence.iter()
-            .filter_map(|item| EvidenceTarget::parse(item)).collect::<HashSet<_>>();
-        if targets.len() > crate::MAX_VALIDATION_CALLS_PER_TASK {
-            return Err(StoreError::InvalidAssignment(contract_needs_too_many_acquisitions(targets.len())));
+        let needed = self.required_evidence.iter().collect::<HashSet<_>>().len();
+        if needed > crate::MAX_VALIDATION_CALLS_PER_TASK {
+            return Err(StoreError::InvalidAssignment(contract_needs_too_many_inspections(needed)));
         }
         Ok(())
     }
@@ -445,37 +289,11 @@ impl Assignment {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RelevantHandle {
-    File { path: String },
-    Symbol { path: String, symbol: String },
-}
-
-impl RelevantHandle {
-    pub fn path(&self) -> &str {
-        match self {
-            Self::File { path } | Self::Symbol { path, .. } => path,
-        }
-    }
-}
-
+/// An input file the host found in the admitted scopes, with whether it existed then.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TaskCapsuleHandle {
-    File {
-        path: String,
-        existed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        content_hash: Option<String>,
-    },
-    Symbol {
-        path: String,
-        symbol: String,
-        existed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        content_hash: Option<String>,
-    },
+pub struct TaskCapsuleHandle {
+    pub path: String,
+    pub existed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -493,19 +311,11 @@ pub struct TaskCapsuleV1 {
     pub stop_condition: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<AssignmentId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub risk_hints: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub contract_claims: Vec<String>,
-    #[serde(default)]
     pub integration_plan: IntegrationPlan,
     pub relevant_handles: Vec<TaskCapsuleHandle>,
-    pub workspace_epoch: u64,
     pub workspace_manifest_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_manifest: Option<crate::SourceManifest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_manifest_error: Option<String>,
     pub prohibited_changes: Vec<crate::WriteProhibition>,
     pub required_evidence: Vec<String>,
 }
@@ -551,16 +361,23 @@ impl Assignment {
         // Amendments may supply only additions. Keep the original order and
         // evidence policy before appending any new criteria.
         let mut criteria = self.acceptance_criteria.clone();
-        criteria.extend(correction.iter().filter(|candidate| {
-            !self.acceptance_criteria.iter().any(|original| original.id == candidate.id)
-        }).cloned());
+        criteria.extend(self.added_criteria(correction).cloned());
         Cow::Owned(criteria)
+    }
+
+    fn added_criteria<'a>(
+        &'a self,
+        correction: &'a [AcceptanceCriterion],
+    ) -> impl Iterator<Item = &'a AcceptanceCriterion> {
+        correction.iter().filter(|candidate| {
+            !self.acceptance_criteria.iter().any(|original| original.id == candidate.id)
+        })
     }
 
     fn effective_task_text(original: &str, correction: Option<&str>) -> String {
         match correction {
             None => original.to_owned(),
-            Some(value) if value == original => original.to_owned(),
+            Some(value) if value == original || original.is_empty() => value.to_owned(),
             Some(value) => corrected_task_text(original, value),
         }
     }
@@ -579,6 +396,41 @@ impl Assignment {
             ),
         }
     }
+}
+
+const AMENDMENT_NEEDS_SEALED_ATTEMPT: &str = "the original attempt must be sealed before amendment";
+const CORRECTION_NEEDS_CHANGES_REQUESTED: &str =
+    "a correction attempt requires a changes_requested review gate";
+
+impl Assignment {
+    /// The one rule for the single correction: a sealed first write attempt whose review asks for changes.
+    pub(crate) fn require_correctable(&self, current: &Attempt, review: Option<GateStatus>) -> StoreResult<()> {
+        if self.assignment_kind != AssignmentKind::ScopedWrite {
+            return Err(StoreError::CorrectionNeedsWriteScope(self.assignment_id));
+        }
+        if current.ordinal != 0 {
+            return Err(StoreError::AmendmentLimitReached(self.assignment_id));
+        }
+        if !current.state.is_terminal() {
+            return Err(StoreError::InvalidAssignment(AMENDMENT_NEEDS_SEALED_ATTEMPT.into()));
+        }
+        if review != Some(GateStatus::ChangesRequested) {
+            return Err(StoreError::InvalidAssignment(CORRECTION_NEEDS_CHANGES_REQUESTED.into()));
+        }
+        Ok(())
+    }
+}
+
+/// What an amendment adds to the contract that the worker already holds.
+#[derive(Debug, Serialize)]
+pub struct ContractAdditions<'a> {
+    pub reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_objective: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_requirements: Vec<&'a AcceptanceCriterion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additional_stop_condition: Option<&'a str>,
 }
 
 fn correction_changes_original_criterion(id: &str) -> String {
@@ -632,6 +484,17 @@ impl AttemptAmendment {
         assignment.require_admissible_contract(Some(self))
     }
 
+    pub fn additions<'a>(&'a self, assignment: &'a Assignment) -> ContractAdditions<'a> {
+        let added = |value: &'a Option<String>, original: &str| value.as_deref().filter(|value| *value != original);
+        ContractAdditions {
+            reason: &self.reason,
+            additional_objective: added(&self.objective, &assignment.objective),
+            additional_requirements: assignment
+                .added_criteria(self.acceptance_criteria.as_deref().unwrap_or_default())
+                .collect(),
+            additional_stop_condition: added(&self.stop_condition, &assignment.stop_condition),
+        }
+    }
 }
 
 pub(crate) fn validate_nonempty(field: &str, value: &str) -> StoreResult<()> {

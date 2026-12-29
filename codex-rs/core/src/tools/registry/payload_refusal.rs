@@ -92,11 +92,10 @@ pub(super) fn explain_handler_rejection(
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
     validate_arguments: bool,
 ) -> FunctionCallError {
-    // Direct native calls retain their decoder's accepted
-    // compatibility surface. Explain only an established
-    // no-effects argument rejection, before logging it. A
-    // handler's own refusal of accepted arguments keeps its
-    // reason: the schema omits accepted compatibility fields.
+    // The decoder of a direct native call decides what it accepts,
+    // which can be more than the schema shows. Explain only an
+    // established no-effects argument rejection, before logging it.
+    // A handler's own refusal of accepted arguments keeps its reason.
     if !validate_arguments
         && matches!(&error, FunctionCallError::Structured(failure)
             if failure.code == codex_protocol::tool_failure::ToolFailureCode::InvalidInput

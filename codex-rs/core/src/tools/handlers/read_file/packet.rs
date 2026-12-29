@@ -42,7 +42,7 @@ pub(super) fn build_packet(
     inspection_proof_error: Option<String>,
 ) -> Result<ReadPacket, FunctionCallError> {
     let SourceRead { origin, budget, canonical, total_lines, rendered_from } = source;
-    let ReadOrigin { from_fixture, resolved_path, environment_id, canonical_uri, git_source, decoded_source, module_resolution } = origin;
+    let ReadOrigin { resolved_path, owner, canonical_uri, git_source, decoded_source, module_resolution } = origin;
     let ReadBudget { script_consumer, explicit_selection, default_preview, .. } = *budget;
     let Selected { mut result, mut continuation, page_selectors, selector_errors, selector_bindings } = selected;
     let RetainedSnapshot { artifact_id, error: snapshot_error, .. } = &retained;
@@ -68,7 +68,7 @@ pub(super) fn build_packet(
     if let Some(activity) = workspace_activity {
         output["workspace_activity"] = activity;
     }
-    output["environment_id"] = json!(environment_id);
+    output["environment_id"] = json!(owner.id());
     output["canonical_uri"] = json!(canonical_uri);
     if let Some(route) = module_resolution {
         output["requested_path"] = json!(args.path);
@@ -84,11 +84,9 @@ pub(super) fn build_packet(
         output["snapshot_original_utf8"] = json!(true);
         // Review reads use the native published path, not the caller's
         // relative spelling. Bind the navigation alias to this same
-        // snapshot under the selected working directory.
-        if !from_fixture
-            && std::path::Path::new(&args.path).is_absolute()
+        // snapshot under the working directory.
+        if std::path::Path::new(&args.path).is_absolute()
             && let Some(primary) = invocation.step_context.environments.primary()
-            && primary.environment_id == *environment_id
             && let Ok(relative) = std::path::Path::new(resolved_path)
                 .strip_prefix(primary.native_cwd().as_path())
             && relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))

@@ -11,7 +11,6 @@ use crate::{
 };
 use crate::retention::index::tool_output_root_for_directory;
 use crate::retention::locks::retention_shared_lock_held;
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 pub(super) use crate::protection_marker::active_tool_history_protection_path;
 pub(super) use crate::protection_marker::artifact_is_protected_blocking;
@@ -74,15 +73,12 @@ pub(super) fn logical_artifact_family_exists(path: &Path) -> std::io::Result<boo
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    #[cfg(windows)]
-    {
-        let mut occupied = false;
-        match visit_windows_artifact_family(directory, stem, |_, _| { occupied = true; Ok(()) }) {
-            Ok(true) => return Ok(occupied),
-            Ok(false) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        }
+    let mut occupied = false;
+    match visit_windows_artifact_family(directory, stem, |_, _| { occupied = true; Ok(()) }) {
+        Ok(true) => return Ok(occupied),
+        Ok(false) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     }
     let prefix = format!("{stem}.");
     let entries = match std::fs::read_dir(directory) {
@@ -167,7 +163,6 @@ impl EvictionFamilyInventory {
     }
 }
 
-#[cfg(windows)]
 fn visit_windows_artifact_family(
     directory: &Path,
     stem: &str,
@@ -184,8 +179,8 @@ fn visit_windows_artifact_family(
     };
 
     if ToolOutputArtifactId::parse_canonical(stem).is_none() {
-        // Keep the exact legacy observation for noncanonical names; never
-        // reinterpret their literal filesystem characters as wildcards.
+        // The caller observes a noncanonical name itself. Never reinterpret
+        // its literal filesystem characters as wildcards.
         return Ok(false);
     }
     let prefix = format!("{stem}.");
@@ -255,7 +250,6 @@ fn logical_artifact_family_members(path: &Path) -> std::io::Result<Vec<(PathBuf,
             members.push((directory.join(name), member != FamilyMember::Status));
         }
     };
-    #[cfg(windows)]
     if visit_windows_artifact_family(directory, stem, |name, _| { observe(name); Ok(()) })? {
         return Ok(members);
     }
@@ -266,7 +260,6 @@ fn logical_artifact_family_members(path: &Path) -> std::io::Result<Vec<(PathBuf,
 }
 
 pub(super) fn remove_logical_artifact_files(path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
     let _cache_mutation = immutable_snapshot_cache::shared().mutating(path);
     let members = logical_artifact_family_members(path)?;
     remove_listed_logical_artifact_files(path, &members)
@@ -280,7 +273,6 @@ pub(super) fn remove_listed_logical_artifact_files(
         if !*should_remove {
             continue;
         }
-        #[cfg(windows)]
         let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(member);
         match std::fs::remove_file(member) {
             Ok(()) => {}
@@ -335,7 +327,6 @@ pub(super) fn logical_artifact_disk_bytes(path: &Path) -> std::io::Result<u64> {
         })?;
         Ok(())
     };
-    #[cfg(windows)]
     if visit_windows_artifact_family(directory, stem, |name, len| {
         if counted(name) { charge(len)?; }
         Ok(())

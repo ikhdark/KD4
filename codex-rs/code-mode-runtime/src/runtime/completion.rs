@@ -17,7 +17,6 @@ use super::MAX_SESSION_STORED_VALUE_BYTES;
 use super::RuntimeEvent;
 use super::RuntimeState;
 use super::StoredValue;
-use super::module_loader::exit_requested;
 use super::receipt_status::BatchStatus;
 use super::value;
 use super::value::value_to_error_text;
@@ -56,21 +55,15 @@ pub(super) extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     }
 }
 
-/// At a microtask checkpoint, unhandled rejections fail the cell. Completion
-/// waits for accepted notifications, but not timers. Remaining tool calls are
-/// reported as unawaited work and cancelled by the host before terminal delivery.
+/// At a microtask checkpoint, unhandled rejections fail the cell. Remaining tool
+/// calls are reported as unawaited work and cancelled by the host before terminal
+/// delivery.
 /// A true result means the terminal event has been sent; stop pumping the isolate.
 pub(super) fn finish_if_settled(
     scope: &mut v8::PinScope<'_, '_>,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     pending_promise: Option<&v8::Global<v8::Promise>>,
 ) -> bool {
-    // Uncatchable exit can leave a top-level promise pending. This isolate
-    // belongs to this cell, so never await or pump it again after exit.
-    if exit_requested(scope) {
-        send_scope_result(scope, event_tx, None);
-        return true;
-    }
     let unhandled = scope.get_slot::<RuntimeState>().and_then(|state| {
         state
             .unhandled_rejections
@@ -99,16 +92,12 @@ pub(super) fn finish_if_settled(
         let promise = v8::Local::new(scope, pending_promise);
         match promise.state() {
             v8::PromiseState::Pending => {
-                // Called only after a microtask checkpoint. Without a host
-                // callback or timer there is no producer that can wake JS.
-                if scope.get_slot::<RuntimeState>().is_some_and(|state| {
-                    !state.pending_tool_calls.is_empty()
-                        || !state.pending_notifications.is_empty()
-                        || !state.pending_timeouts.is_empty()
-                }) {
+                // Called only after a microtask checkpoint. Without a tool
+                // call there is no producer that can wake JS.
+                if scope.get_slot::<RuntimeState>().is_some_and(|state| !state.pending_tool_calls.is_empty()) {
                     return false;
                 }
-                Some("unresolved top-level promise: no pending tools, timers, or notifications can resolve it".to_string())
+                Some("unresolved top-level promise: no pending tool call can resolve it".to_string())
             }
             v8::PromiseState::Fulfilled => None,
             v8::PromiseState::Rejected => {
@@ -119,16 +108,6 @@ pub(super) fn finish_if_settled(
     } else {
         None
     };
-    // Accepted notifications retain the existing drain contract. Tool calls are
-    // cancelled by the owner at completion; make abandonment an explicit failure.
-    let error_text = error_text.or_else(|| unawaited_tool_error(scope));
-    if error_text.is_none()
-        && scope
-            .get_slot::<RuntimeState>()
-            .is_some_and(|state| !state.exit_requested && !state.pending_notifications.is_empty())
-    {
-        return false;
-    }
     send_scope_result(scope, event_tx, error_text);
     true
 }
@@ -176,7 +155,7 @@ fn diagnostic_prefix(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-// Drop the oversized backing buffer before notification drain.
+// Drop the oversized backing buffer.
 fn clip_runtime_error(text: &str) -> String {
     let mut bounded = String::with_capacity(MAX_ERROR_TEXT_BYTES);
     bounded.push_str(diagnostic_prefix(text, MAX_ERROR_TEXT_BYTES - ERROR_TRUNCATION_SUFFIX.len()));
@@ -190,13 +169,8 @@ pub(super) fn send_result(
     mut stored_value_writes: HashMap<String, StoredValue>,
     error_text: Option<String>,
 ) {
-    // Timer exit bypasses finish_if_settled. Every terminal path must reject
-    // abandoned tools, including exit(), without replacing an earlier error.
-    // Exception rendering may itself call exit(); do not turn that exit into
-    // a formatting failure. Outstanding tools still retain their error below.
-    let error_text = error_text.filter(|_| {
-        !scope.get_slot::<RuntimeState>().is_some_and(|state| state.exit_requested)
-    });
+    // Tool calls are cancelled by the owner at completion. Every terminal path
+    // reports abandoned ones as a failure, without replacing an earlier error.
     let error_text = error_text.or_else(|| unawaited_tool_error(scope));
     // Catching an admission error and completing successfully can compact and
     // commit retained evidence. A failed quota-exceeding cell is transactional:
@@ -237,7 +211,6 @@ pub(super) fn send_result(
         && !error.contains(value::HELPER_MARKER)
         && let Some(state) = scope.get_slot::<RuntimeState>()
         && state.next_tool_call_id == 1
-        && state.next_notification_id == 1
         && !state.storage_limit_rejected
         && stored_value_writes.len() < super::MAX_STORED_WRITES
         && let Some(source) = &state.edit_source

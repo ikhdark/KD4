@@ -14,12 +14,9 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
 codex-app-server-protocol-types = { workspace = true }
 codex-protocol = { workspace = true }
-codex-utils-pty = { workspace = true }
 schemars = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

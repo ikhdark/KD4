@@ -155,15 +155,13 @@ pub(super) fn summary<'a>(events: impl Iterator<Item = Event<'a>>) -> Value {
     Timeline::new(events).summary()
 }
 
-// Do not present a Claude API-to-last-block bound or a logical KD4 fallback as
-// a measured physical transport duration. Keep dispatch-only attempts visible.
+// Do not present a logical envelope as a measured physical transport duration. Keep dispatch-only attempts visible.
 fn request_evidence(requests: &[Event<'_>]) -> Value {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for &event in requests {
         let basis = match event.row["basis"].as_str() {
             Some("physical_transport") => "transport",
             Some("single_attempt_logical_envelope") => "logical_envelope",
-            Some("api_request_to_last_assistant_block") => "assistant_response_bound",
             Some("journal_dispatch") => "dispatch_only",
             _ => "unclassified",
         };

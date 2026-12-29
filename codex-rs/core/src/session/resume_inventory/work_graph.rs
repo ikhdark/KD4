@@ -58,25 +58,20 @@ impl WorkGraph {
     pub(super) async fn project(
         mut self,
         session: &Session,
-        turn: &super::super::turn_context::TurnContext,
     ) -> (Value, Value) {
         let mut gaps = Vec::new();
         for index in 0..self.patches.len() {
             let current = &self.patches[index];
-            let environment = &current["environment"];
-            if environment.is_null() {
+            if current["environment"].is_null() {
                 continue;
             }
-            // A local approval owner is process-scoped. Compare recorded bytes
+            // An approval owner is process-scoped. Compare recorded bytes
             // across restarts of this thread without transferring ownership.
-            // Other environments still require the exact original registration.
-            let local = environment["environmentId"] == codex_exec_server::LOCAL_ENVIRONMENT_ID;
             let previous = (0..index).rev().find(|&i| {
                 let prior = &self.patches[i];
                 prior["thread_id"] == current["thread_id"]
                     && prior["path"] == current["path"]
-                    && (prior["environment"] == *environment
-                        || (local && prior["environment"]["environmentId"] == environment["environmentId"]))
+                    && !prior["environment"].is_null()
             });
             if let Some(previous) = previous {
                 let matches = self.patches[previous]["after_sha256"] == current["before_sha256"];
@@ -97,36 +92,17 @@ impl WorkGraph {
             "endpoints": self.patches, "preimage_gaps": gaps, "plan": null,
             "scope": RECORDED_EFFECTS_MEANING
         });
-        if let Some(mut plan) = session.services.plan_store.execution_snapshot().await {
-            super::super::turn_execution::observe_plan_validation(session, turn, &mut plan).await;
+        if let Some(plan) = session.services.plan_store.execution_snapshot().await {
             let open = &plan.obligations.unresolved;
-            let validations = plan.validation_receipts.iter().take(64).map(|receipt| {
-                let id = &receipt.obligation_id;
-                json!({
-                    "obligation_id": id, "artifact_id": receipt.artifact_id(),
-                    "worker_proof": receipt.worker_target(),
-                    "evidence_scope": match (receipt.artifact_id(),receipt.worker_target()) {
-                        (Some(_), None)=>Some(codex_verification::assurance::EvidenceScope::CheckOnly),
-                        (None, Some(_))=>Some(codex_verification::assurance::EvidenceScope::SourceAcquisition),
-                        _=>None,
-                    },
-                    "stale": plan.stale_validation_ids.contains(id),
-                    "reason": plan.stale_validation_reasons.get(id),
-                })
-            }).collect::<Vec<_>>();
             graph["plan"] = json!({
-                "revision": plan.revision, "validation_count": plan.validation_receipts.len(),
-                "validations": validations,
+                "revision": plan.revision,
                 "open": open.iter().take(64).map(|id| json!({
                     "id": id, "input": plan.original_input_sources.get(id),
-                    "changed_dependency": plan.changed_validation_dependencies.contains(id),
                 })).collect::<Vec<_>>(),
             });
             summary["plan"] = json!({
                 "revision": plan.revision, "unresolved": open.len(),
                 "open_ids": open.iter().take(8).collect::<Vec<_>>(),
-                "stale": plan.stale_validation_ids.len(),
-                "changed_dependencies": plan.changed_validation_dependencies.iter().take(8).collect::<Vec<_>>(),
             });
         }
         (graph, summary)

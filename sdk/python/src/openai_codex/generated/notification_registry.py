@@ -14,7 +14,6 @@ from .v2_all import AgentMessageDeltaNotification
 from .v2_all import CommandExecOutputDeltaNotification
 from .v2_all import CommandExecutionOutputDeltaNotification
 from .v2_all import ConfigWarningNotification
-from .v2_all import DeprecationNoticeNotification
 from .v2_all import ErrorNotification
 from .v2_all import FileChangePatchUpdatedNotification
 from .v2_all import FsChangedNotification
@@ -27,7 +26,6 @@ from .v2_all import ItemStartedNotification
 from .v2_all import McpServerStartupCompletedNotification
 from .v2_all import McpServerStatusUpdatedNotification
 from .v2_all import McpToolCallProgressNotification
-from .v2_all import ModelReroutedNotification
 from .v2_all import ModelSafetyBufferingUpdatedNotification
 from .v2_all import ModelVerificationNotification
 from .v2_all import ProcessExitUnconfirmedNotification
@@ -67,7 +65,6 @@ GeneratedNotificationPayload: TypeAlias = (
     | CommandExecOutputDeltaNotification
     | CommandExecutionOutputDeltaNotification
     | ConfigWarningNotification
-    | DeprecationNoticeNotification
     | ErrorNotification
     | FileChangePatchUpdatedNotification
     | FsChangedNotification
@@ -80,7 +77,6 @@ GeneratedNotificationPayload: TypeAlias = (
     | McpServerStartupCompletedNotification
     | McpServerStatusUpdatedNotification
     | McpToolCallProgressNotification
-    | ModelReroutedNotification
     | ModelSafetyBufferingUpdatedNotification
     | ModelVerificationNotification
     | ProcessExitUnconfirmedNotification
@@ -119,7 +115,6 @@ NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "account/updated": AccountUpdatedNotification,
     "command/exec/outputDelta": CommandExecOutputDeltaNotification,
     "configWarning": ConfigWarningNotification,
-    "deprecationNotice": DeprecationNoticeNotification,
     "error": ErrorNotification,
     "fs/changed": FsChangedNotification,
     "fuzzyFileSearch/sessionCompleted": FuzzyFileSearchSessionCompletedNotification,
@@ -138,7 +133,6 @@ NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "item/started": ItemStartedNotification,
     "mcpServer/startup/completed": McpServerStartupCompletedNotification,
     "mcpServer/startupStatus/updated": McpServerStatusUpdatedNotification,
-    "model/rerouted": ModelReroutedNotification,
     "model/safetyBuffering/updated": ModelSafetyBufferingUpdatedNotification,
     "model/verification": ModelVerificationNotification,
     "process/exitUnconfirmed": ProcessExitUnconfirmedNotification,
@@ -177,7 +171,6 @@ DIRECT_TURN_ID_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
     ItemCompletedNotification,
     ItemStartedNotification,
     McpToolCallProgressNotification,
-    ModelReroutedNotification,
     ModelSafetyBufferingUpdatedNotification,
     ModelVerificationNotification,
     ReasoningSummaryPartAddedNotification,

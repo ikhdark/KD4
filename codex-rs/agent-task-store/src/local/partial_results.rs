@@ -42,6 +42,19 @@ pub struct PartialResultSource {
     pub sha256: String,
 }
 
+impl PartialResultSource {
+    /// Why `sha256` is not a full SHA-256, if it is not.
+    pub fn hash_problem(&self) -> Option<String> {
+        if !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Some("contains characters that are not hex digits".to_owned())
+        } else if self.sha256.len() != 64 {
+            Some(format!("has {} hex digits; a SHA-256 has 64", self.sha256.len()))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartialResultDraft {
@@ -50,21 +63,6 @@ pub struct PartialResultDraft {
     pub evidence: String,
     pub sources: Vec<PartialResultSource>,
     pub limitations: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<WorkerFinding>,
-}
-
-/// Original report data is immutable; grouping never replaces an occurrence.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerFinding {
-    pub id: String,
-    pub defect: String,
-    pub trigger: String,
-    pub remedy: String,
-    pub locations: Vec<String>,
-    pub occurrence_count: u64,
-    pub evidence: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -86,44 +84,49 @@ pub struct AgentPartialResult {
     pub created_at: chrono::DateTime<Utc>,
 }
 
-const FINDING_FIELDS_REQUIRED: &str =
-    "findings require unique original IDs, explicit defect/trigger/remedy, locations, positive occurrence counts and distinct retained evidence";
+const SUMMARY_AND_EVIDENCE_REQUIRED: &str = "partial result requires nonempty summary and evidence";
+const LIMITATION_BLANK: &str = "partial result limitations must not be blank; an empty list is allowed";
 
-fn partial_result_requirements(min_sources: usize) -> String {
+fn source_count_refusal(count: usize, min_sources: usize) -> String {
+    format!("partial result cites {count} sources; expected {min_sources} to {MAX_PARTIAL_RESULT_SOURCES}")
+}
+
+fn result_too_large(bytes: usize) -> String {
     format!(
-        "partial result requires nonempty summary/evidence, {min_sources}-{MAX_PARTIAL_RESULT_SOURCES} source identities with SHA-256 hashes, explicit limitations (empty allowed), and at most {} KiB of JSON",
+        "partial result is {bytes} bytes of JSON; the limit is {} KiB",
         MAX_PARTIAL_RESULT_BYTES / 1024,
     )
 }
 
+/// What is wrong with a cited source, if anything.
+fn source_refusal(index: usize, source: &PartialResultSource) -> Option<String> {
+    let problem = if source.identity.trim().is_empty() {
+        "identity is blank".to_owned()
+    } else {
+        format!("sha256 {}", source.hash_problem()?)
+    };
+    Some(format!("partial result sources[{index}] ({:.200}): {problem}", source.identity))
+}
+
 impl PartialResultDraft {
     fn validate(&self, source_required: bool) -> StoreResult<()> {
-        let mut ids = HashSet::new();
-        for finding in &self.findings {
-            if [&finding.id, &finding.defect, &finding.trigger, &finding.remedy]
-                .iter().any(|value| value.trim().is_empty())
-                || !ids.insert(&finding.id) || finding.occurrence_count == 0
-                || finding.locations.is_empty() || finding.evidence.is_empty()
-                || finding.locations.iter().chain(&finding.evidence).any(|value| value.trim().is_empty())
-            {
-                return Err(StoreError::InvalidAssignment(FINDING_FIELDS_REQUIRED.into()));
-            }
-        }
-        if self.summary.trim().is_empty()
-            || self.evidence.trim().is_empty()
-            || (source_required && self.sources.is_empty())
-            || self.sources.len() > MAX_PARTIAL_RESULT_SOURCES
-            || self.limitations.iter().any(|value| value.trim().is_empty())
-            || self.sources.iter().any(|source| {
-                source.identity.trim().is_empty()
-                    || source.sha256.len() != 64
-                    || !source.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-            || serde_json::to_vec(self)?.len() > MAX_PARTIAL_RESULT_BYTES
+        let min_sources = usize::from(source_required);
+        let refusal = if self.summary.trim().is_empty() || self.evidence.trim().is_empty() {
+            Some(SUMMARY_AND_EVIDENCE_REQUIRED.to_owned())
+        } else if !(min_sources..=MAX_PARTIAL_RESULT_SOURCES).contains(&self.sources.len()) {
+            Some(source_count_refusal(self.sources.len(), min_sources))
+        } else if self.limitations.iter().any(|value| value.trim().is_empty()) {
+            Some(LIMITATION_BLANK.to_owned())
+        } else if let Some(refusal) = self.sources.iter().enumerate()
+            .find_map(|(index, source)| source_refusal(index, source))
         {
-            return Err(StoreError::InvalidAssignment(
-                partial_result_requirements(usize::from(source_required)),
-            ));
+            Some(refusal)
+        } else {
+            let bytes = serde_json::to_vec(self)?.len();
+            (bytes > MAX_PARTIAL_RESULT_BYTES).then(|| result_too_large(bytes))
+        };
+        if let Some(refusal) = refusal {
+            return Err(StoreError::InvalidAssignment(refusal));
         }
         Ok(())
     }
@@ -234,7 +237,6 @@ impl LocalAgentTaskStore {
         let observation = append_observation_tx(
             &mut transaction, &assignment, attempt_id, ObservationKind::PartialResult,
             provisional_partial_result_notice(version, assignment.assignment_id, attempt_id),
-            None,
         ).await?;
         sqlx::query(
             "INSERT INTO partial_result_wake_publications (attempt_id, version, wake_event_id)

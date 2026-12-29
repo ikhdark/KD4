@@ -110,13 +110,12 @@ const SELECTOR_NEEDS_SNAPSHOT: &str =
 
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &RangeReadOptions<'_>,
-    environment_id: &str,
 ) -> Result<Value, String> {
     let first = reader.read(0, FILE_RANGE_MAX_BYTES).await?;
     let size = reader.size.ok_or("missing live file size")?;
     let index = Index::scan(reader, selectors, size, first).await?;
     let revision = reader.revision.as_deref().ok_or("missing live file revision")?;
-    let mut output = super::live_output(reader.path, environment_id, revision, size);
+    let mut output = super::live_output(reader.path, revision, size);
     if index.refusal.is_some() && size != 0 {
         output["binary_recovery"] = super::binary_recovery(reader.path, 0, size, Some(revision));
     }

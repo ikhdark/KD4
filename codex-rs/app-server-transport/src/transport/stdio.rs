@@ -81,7 +81,6 @@ pub async fn start_stdio_connection(
     initialize_client_name_tx: oneshot::Sender<String>,
     shutdown_token: CancellationToken,
 ) -> IoResult<(JoinHandle<IoResult<()>>, oneshot::Receiver<ConnectionId>)> {
-    #[cfg(windows)]
     if let Err(error) = codex_utils_build_info::windows_process::initialize_stdio_peer() {
         tracing::debug!(%error, "Windows stdio peer identity is unavailable");
     }

@@ -37,7 +37,6 @@ pub(crate) fn event_may_affect_watch(
     event_path == actual || event_path.parent() == Some(actual)
 }
 
-#[cfg(windows)]
 pub(super) fn windows_child_names_match(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Globalization::CSTR_EQUAL;

@@ -2,7 +2,7 @@
   // descriptors without invoking user code, retaining every node and control
   // field. Storage's existing byte admission rejects an oversized snapshot
   // before changing a key; display overflow uses canonical cell-output custody.
-  // Only uncaught-graph recovery supplies an omission counter. Ordinary
+  // Only recovery of an uncaught error's results supplies an omission counter. Ordinary
   // canonical transport/storage remains strict and never silently drops data.
   let cloneWork;
   const accessorOmitted = '[accessor omitted]';
@@ -31,15 +31,15 @@
       }
       const isError = isNativeError(value);
       // Diagnostic causes can be circular or arbitrarily deep. Preserve the
-      // graph's complete node/value map while keeping those diagnostics bounded.
+      // complete result map while keeping those diagnostics bounded.
       // Canonical transport/storage never accepts this lossy fallback.
       if (display && depth > 0 && isError && !descriptor(value, 'results')) {
         const projected = errorProjection(value);
         completed.set(value, projected);
         return projected;
       }
-      // Nested graph errors share this clone's active/depth guards. Restarting
-      // canonicalError here allowed mutually nested graphs to recurse forever.
+      // Nested errors share this clone's active/depth guards: a second
+      // canonicalError here would let mutually nested errors recurse forever.
       const proto = prototype(value);
       if (!isError && proto !== null && proto !== objectPrototype && proto !== arrayPrototype)
         return unsupported('Canonical error evidence must contain plain data');
@@ -75,7 +75,7 @@
     }
     return clone(error);
   }
-  // Uncaught graphs need failure isolation, not the global body-stripping
+  // Uncaught results need failure isolation, not the global body-stripping
   // diagnostic preview. Encode each native node/value independently. Only an
   // unsupported field receives an explicit marker; exact siblings stay exact.
   function graphEvidence(value, maxBytes, encode) {
@@ -182,7 +182,7 @@
       return '{' + rows.join(',') + '}';
     } catch (error) {
       // If even a truthful marker cannot be admitted, let the caller use
-      // bounded control recovery. Don't silently claim a partial graph.
+      // bounded control recovery. Don't silently claim a partial map.
       if (error === budgetExceeded) return null;
       throw error;
     }
@@ -241,28 +241,42 @@
       }
       observations.push({same_as: 'terminal'});
       const display = {...item, observations};
+      // Hide only the unchanged collector aliases of a native quiet receipt.
+      // The script retains the original streams and can print them explicitly.
+      const receipt = get(command.terminal);
+      if (receipt?.projected?.quiet_success === true && !receipt.root &&
+          same(command.terminal, receipt.original) && display.streams_complete === true &&
+          display.stdout === receipt.original.stdout && display.stderr === receipt.original.stderr) {
+        delete display.stdout;
+        delete display.stderr;
+        return display;
+      }
       // A polled command can also deliver all exact stdout at settlement.
       // Alias only when the literal terminal display is that entire stream;
       // split stdout, stderr, hidden fields and lossy displays keep their independent data.
-      const terminalOutput = descriptor(command.terminal, 'output');
+      const transcript = descriptor(command.terminal, 'retained_output_complete')?.value === true
+        ? 'retained_output' : 'output';
+      const alias = 'terminal.' + transcript;
+      const terminalOutput = descriptor(command.terminal, transcript);
+      const terminalDisplay = get(command.terminal)?.projected?.[transcript];
       if (display.streams_complete === true &&
           typeof display.stdout === 'string' && display.stdout.length >= 64 &&
           display.stderr === '' &&
           terminalOutput?.enumerable && terminalOutput.value === display.stdout &&
-          get(command.terminal)?.projected?.output === display.stdout) {
-        display.stdout = {same_as: 'terminal.output'};
+          terminalDisplay === display.stdout) {
+        display.stdout = {same_as: alias};
       } else if (display.streams_complete === true && terminalOutput?.enumerable &&
           typeof terminalOutput.value === 'string' &&
-          get(command.terminal)?.projected?.output === terminalOutput.value) {
+          terminalDisplay === terminalOutput.value) {
         // Same rule for a failure that wrote only stderr, and for pipes that
         // differ from the terminal text solely by Windows line endings.
         const name = display.stderr === '' ? 'stdout' : display.stdout === '' ? 'stderr' : undefined;
         const stream = name && display[name];
         if (typeof stream === 'string' && stream.length >= 64) {
-          if (stream === terminalOutput.value) display[name] = {same_as: 'terminal.output'};
+          if (stream === terminalOutput.value) display[name] = {same_as: alias};
           else if (stringReplaceAll(stream, '\r\n', '\n') === terminalOutput.value &&
               stringReplaceAll(terminalOutput.value, '\n', '\r\n') === stream)
-            display[name] = {same_as: 'terminal.output', line_endings: 'crlf'};
+            display[name] = {same_as: alias, line_endings: 'crlf'};
         }
       }
       return display;
@@ -277,14 +291,16 @@
     const code = nativeFailure ? descriptor(failure, 'code')?.value : undefined;
     const message = nativeFailure ? descriptor(failure, 'message')?.value : undefined;
     const details = nativeFailure ? descriptor(failure, 'details')?.value : undefined;
-    // Project only the bounded message of a caught error with the native
-    // duplicate-reason rule. Keep the original failure and recovery fields.
+    const plainDetails = details && typeof details === 'object' && !isProxy(details);
+    // The shared display rules decide what a printed failure repeats. Give them
+    // only the bounded message, never the whole failure.
+    const shownFailure = part =>
+      projectTool(stringify({tool_failure: part}), null, 'exec_command')?.tool_failure;
     const errorEvidenceUnavailable = '[error evidence unavailable]';
     const syntaxMessage = code === ToolFailureCode.InvalidSyntax && typeof message === 'string' &&
-      message.length <= remaining && details && typeof details === 'object' &&
-      !isProxy(details) && descriptor(details, 'handler_refusal')?.value === 'powershell_syntax'
-      ? projectTool(stringify({tool_failure: {code, message, details: {handler_refusal: 'powershell_syntax'}}}),
-          null, 'exec_command')?.tool_failure?.message
+      message.length <= remaining && plainDetails &&
+      descriptor(details, 'handler_refusal')?.value === 'powershell_syntax'
+      ? shownFailure({code, message, details: {handler_refusal: 'powershell_syntax'}})?.message
       : undefined;
     function bounded(value, depth = 0, settledNodes = false) {
       if (remaining <= 0 || depth >= 8) return "[error details truncated]";
@@ -315,7 +331,7 @@
           'status', 'artifact_id', 'session_id', 'recovery', 'continuation',
           'complete', 'execution_state', 'exit_code', 'process_exited', 'session_capabilities',
           'name', 'message', 'reason', 'step_id', 'terminal', 'value', 'initial', 'observations',
-          'blocked_by', 'missing_capabilities', 'omitted_capabilities'];
+          'blocked_by'];
         names.sort((a, b) => (a === 'tool_failure' ? -1 : Number(!controls.includes(a))) -
           (b === 'tool_failure' ? -1 : Number(!controls.includes(b))));
       }
@@ -334,9 +350,8 @@
           if (key === 'message' && field && 'value' in field &&
               repeatsToolFailure(value, field.value)) continue;
           if (field) {
-            // A caught graph Error goes through toJSON before the replacer.
-            // Partition its existing budget instead of letting an early body
-            // hide later settled statuses and live handles.
+            // Partition the budget of settled results instead of letting an
+            // early body hide later statuses and live handles.
             const available = remaining;
             if (settledNodes) remaining = Math.floor(remaining / (selectedNames.length - index));
             const allowance = remaining;
@@ -349,11 +364,15 @@
         } catch { fields[key] = errorEvidenceUnavailable; }
       }
       if (names.length > 64) result.details_omitted = true;
+      // A complete list prints as a list; its length is stated only beside a cut or sparse one.
+      if (array && !result.details_omitted && names.length === result.original_length &&
+          names.every((name, index) => name === `${index}` && descriptor(fields, name)))
+        return names.map(name => fields[name]);
       return result;
     }
     return bounded(error);
   }
-  // Helper envelopes must remain actionable at the full legal graph capacity.
+  // Helper envelopes must remain actionable at their full legal size.
   // Do not let a diagnostic property/string budget become persisted evidence.
   // Ordinary errors still use bounded display; all originals remain untouched.
   Object.defineProperty(NativeError.prototype, 'toJSON', {

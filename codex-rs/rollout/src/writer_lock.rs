@@ -1,13 +1,9 @@
 //! Stable logical writer ownership, independent of active/archive file paths.
 //!
-//! Writable-version boundary: every executable mutating a shared storage home
-//! must participate in this lifetime lease and representation ownership. Older
-//! executables without those owners may still read/export legacy history, but
-//! must be fully stopped before an upgraded executable writes the same home.
-//! A new marker, an idle-turn scan, or a momentarily free physical lock cannot
-//! prevent an unmodified old process from publishing later. Such mixed-version
-//! mutation is unsupported. Home-authoritative payload collection requires an
-//! explicit cutover to upgraded writers; otherwise final objects are retained.
+//! Every executable that changes a shared storage home must take part in this
+//! lifetime lease and in representation ownership. One that does not may read
+//! the home, but must be stopped before another writes it: no marker, idle-turn
+//! scan or momentarily free physical lock can prevent it from publishing later.
 use std::fs::File;
 use std::io;
 use std::path::Path;

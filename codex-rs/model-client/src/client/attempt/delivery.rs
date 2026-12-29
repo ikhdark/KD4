@@ -10,10 +10,7 @@ use crate::client_common::ResponseEvent;
 use super::{ModelAttemptClock, ModelTokenReceipts, ProviderObservations, RequestServiceTierStatus, TokenReceiptBasis};
 use codex_api::ReasoningInputStatus;
 
-const MODEL_STREAM_GAP_BOUNDS_US: [u64; 13] = [
-    0, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000,
-    250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000,
-];
+const INTER_CHUNK_STALL_US: u64 = 1_000_000;
 
 /// Nonempty output-text deltas only, timed at the mapper rather than at UI publication.
 #[derive(serde::Serialize)]
@@ -34,8 +31,6 @@ pub(super) struct ModelStreamDelivery {
     request_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_reasoning_effort: Option<ReasoningEffortConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    request_dialect: Option<&'static str>,
     /// Selection at the transport entry, before projecting it onto the request body.
     /// Null means no selection; omission means the selection was not recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,16 +38,14 @@ pub(super) struct ModelStreamDelivery {
     /// Bounded label from the final payload at send entry, not the selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_service_tier: Option<String>,
-    /// Absent means send entry was not observed (or the producer predates this receipt).
+    /// Absent means send entry was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     request_service_tier_status: Option<RequestServiceTierStatus>,
-    /// Routing came from the WebSocket handshake; absence means no hint was sent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    routing_hint_carrier: Option<&'static str>,
+    /// Sent with the WebSocket handshake; absence means no hint was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     routing_hint: Option<String>,
     /// Null means the projected request carried no comparison; omission means the
-    /// projection was not recorded (including captures from older producers).
+    /// projection was not recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_comparison_response_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,18 +69,13 @@ pub(super) struct ModelStreamDelivery {
     first_output_chunk_us: Option<u64>,
     last_output_chunk_us: Option<u64>,
     output_chunk_count: u64,
-    payload_measurement_version: u32,
     output_chunk_utf8_bytes: u64,
     first_output_chunk_utf8_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text_deltas: Option<ModelTextDeltaDelivery>,
-    gap_histogram_version: u32,
-    gap_histogram_upper_bounds_us: [u64; 13],
-    gap_histogram_counts: [u64; 14],
     max_inter_chunk_gap_us: Option<u64>,
     inter_chunk_stall_count: u64,
     inter_chunk_stall_us: u64,
-    stall_threshold_us: u64,
     complete: bool,
     pub(super) downstream_backpressured: bool,
     saturated: bool,
@@ -181,10 +169,6 @@ impl ModelStreamDeliveryObserver {
             summary: ModelStreamDelivery {
                 version: 1,
                 clock_id: codex_protocol::timing::process_clock_domain_id(),
-                stall_threshold_us: 1_000_000,
-                payload_measurement_version: 1,
-                gap_histogram_version: 1,
-                gap_histogram_upper_bounds_us: MODEL_STREAM_GAP_BOUNDS_US,
                 ..Default::default()
             },
             awaiting_stream: false,
@@ -224,12 +208,9 @@ impl ModelStreamDeliveryObserver {
         }
         if let Some(previous) = summary.last_output_chunk_us {
             let gap = now_us.saturating_sub(previous);
-            let bucket = MODEL_STREAM_GAP_BOUNDS_US.partition_point(|bound| gap > *bound);
-            summary.gap_histogram_counts[bucket] = summary.gap_histogram_counts[bucket].saturating_add(1);
-            summary.saturated |= summary.gap_histogram_counts[bucket] == u64::MAX;
             summary.max_inter_chunk_gap_us =
                 Some(summary.max_inter_chunk_gap_us.unwrap_or(0).max(gap));
-            if gap >= summary.stall_threshold_us {
+            if gap >= INTER_CHUNK_STALL_US {
                 summary.inter_chunk_stall_count = summary.inter_chunk_stall_count.saturating_add(1);
                 summary.inter_chunk_stall_us = summary.inter_chunk_stall_us.saturating_add(gap);
             }
@@ -273,7 +254,6 @@ impl ModelStreamDeliveryObserver {
         self.summary.provider_observations = offsets.provider_observations.clone();
         self.summary.response_silence = offsets.response_silence.clone();
         self.summary.request_model = offsets.request_model.clone();
-        self.summary.request_dialect = offsets.request_dialect;
         self.summary.selected_service_tier = offsets.selected_service_tier.clone();
         if offsets.dispatch_ready_us.is_some() {
             self.summary.request_reasoning_effort = offsets.request_reasoning_effort.clone();
@@ -281,7 +261,6 @@ impl ModelStreamDeliveryObserver {
             self.summary.request_service_tier_status = offsets.request_service_tier_status;
         }
         self.summary.prompt_cache_comparison_response_id = offsets.prompt_cache_comparison_response_id.clone();
-        self.summary.routing_hint_carrier = offsets.routing_hint_carrier;
         self.summary.routing_hint = offsets.routing_hint.clone();
         self.summary.token_receipts = offsets.token_receipts.clone().map(|mut receipts| {
             receipts.complete &= complete;

@@ -9,12 +9,11 @@ use http::StatusCode;
 use serde_json;
 use std::io;
 use thiserror::Error;
-use tokio::task::JoinError;
 
 mod response;
 
 pub use response::{
-    ConnectionFailedError, IncompleteResponse, ResponseStreamFailed, RetryLimitReachedError,
+    ConnectionFailedError, IncompleteResponse, ResponseStreamFailed,
     UnexpectedResponseError, UsageLimitReachedError, WebsocketRecoveryReason,
 };
 
@@ -105,10 +104,6 @@ pub enum CodexErr {
     Timeout,
     #[error("request timed out")]
     RequestTimeout,
-    /// Returned by run_command_stream when the child could not be spawned (its stdout/stderr pipes
-    /// could not be captured). Analogous to the previous `CodexError::Spawn` variant.
-    #[error("spawn failed: child stdout/stderr not captured")]
-    Spawn,
     /// Returned by run_command_stream when the user pressed Ctrl-C (SIGINT). Session uses this to
     /// surface a polite FunctionCallOutput back to the model instead of crashing the CLI.
     #[error("interrupted (Ctrl-C)")]
@@ -132,7 +127,12 @@ pub enum CodexErr {
     #[error("{0}")]
     UsageLimitReached(UsageLimitReachedError),
     #[error("Selected model is at capacity. Please try a different model.")]
-    ServerOverloaded { retry_after: Option<RetryAfter> },
+    ServerOverloaded {
+        retry_after: Option<RetryAfter>,
+        /// The provider refused the request without any output or usage, so
+        /// repeating it cannot repeat work.
+        refused_before_output: bool,
+    },
     #[error("{message}")]
     CyberPolicy { message: String },
     #[error("{0}")]
@@ -147,9 +147,6 @@ pub enum CodexErr {
     UsageNotIncluded,
     #[error("We're currently experiencing high demand, which may cause temporary errors.")]
     InternalServerError { retry_after: Option<RetryAfter> },
-    /// Retry limit exceeded.
-    #[error("{0}")]
-    RetryLimit(RetryLimitReachedError),
     /// Agent loop died unexpectedly
     #[error("internal error; agent loop died unexpectedly")]
     InternalAgentDied,
@@ -171,8 +168,6 @@ pub enum CodexErr {
     Io(#[from] io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    TokioJoin(#[from] JoinError),
     #[error("{0}")]
     EnvVar(EnvVarError),
 }
@@ -215,6 +210,15 @@ impl CodexErr {
         }
     }
 
+    /// The provider had no capacity and did no work, so the request may be sent again.
+    pub fn is_overload_refusal(&self) -> bool {
+        match self {
+            Self::TerminalResponse { source, .. } => source.is_overload_refusal(),
+            Self::ServerOverloaded { refused_before_output, .. } => *refused_before_output,
+            _ => false,
+        }
+    }
+
     pub fn retry_after(&self) -> Option<RetryAfter> {
         match self {
             Self::TerminalResponse { source, .. } => source.retry_after(),
@@ -222,12 +226,12 @@ impl CodexErr {
             | Self::WebsocketRejected { retry_after: advice, .. }
             | Self::ServerOverloaded {
                 retry_after: advice,
+                ..
             }
             | Self::InternalServerError {
                 retry_after: advice,
             } => *advice,
             Self::UnexpectedStatus(error) | Self::RegionRestricted(error) => error.retry_after,
-            Self::RetryLimit(error) => error.retry_after,
             _ => None,
         }
     }
@@ -249,10 +253,9 @@ impl CodexErr {
         let slot = match &mut self {
             Self::Stream(_, slot)
             | Self::WebsocketRejected { retry_after: slot, .. }
-            | Self::ServerOverloaded { retry_after: slot }
+            | Self::ServerOverloaded { retry_after: slot, .. }
             | Self::InternalServerError { retry_after: slot } => slot,
             Self::UnexpectedStatus(error) | Self::RegionRestricted(error) => &mut error.retry_after,
-            Self::RetryLimit(error) => &mut error.retry_after,
             _ => return self,
         };
         *slot = advice.or(*slot);
@@ -281,17 +284,14 @@ impl CodexErr {
             | CodexErr::ProviderFailure { .. }
             | CodexErr::RefreshTokenFailed(_)
             | CodexErr::UnsupportedOperation(_)
-            | CodexErr::RetryLimit(_)
             | CodexErr::ContextWindowExceeded
             | CodexErr::ThreadNotFound(_)
             | CodexErr::GitCompatibilityPending { .. }
             | CodexErr::ResumeParentNotLoaded(_)
             | CodexErr::AgentLimitReached { .. }
-            | CodexErr::Spawn
             | CodexErr::SessionConfiguredNotFirstEvent
             | CodexErr::UsageLimitReached(_)
-            | CodexErr::CyberPolicy { .. }
-            | CodexErr::TokioJoin(_) => false,
+            | CodexErr::CyberPolicy { .. } => false,
             CodexErr::UnexpectedStatus(error) => {
                 let status = error.status;
                 // An unsupported protocol or endpoint is not a transient outage.
@@ -318,13 +318,6 @@ impl CodexErr {
         }
     }
 
-    /// Minimal shim so that existing `e.downcast_ref::<CodexErr>()` checks continue to compile
-    /// after replacing `anyhow::Error` in the return signature. This mirrors the behavior of
-    /// `anyhow::Error::downcast_ref` but works directly on our concrete enum.
-    pub fn downcast_ref<T: std::any::Any>(&self) -> Option<&T> {
-        (self as &dyn std::any::Any).downcast_ref::<T>()
-    }
-
     /// Translate core error to client-facing protocol error.
     pub fn to_codex_protocol_error(&self) -> CodexErrorInfo {
         match self {
@@ -336,9 +329,6 @@ impl CodexErr {
             | CodexErr::UsageNotIncluded => CodexErrorInfo::UsageLimitExceeded,
             CodexErr::ServerOverloaded { .. } => CodexErrorInfo::ServerOverloaded,
             CodexErr::CyberPolicy { .. } => CodexErrorInfo::CyberPolicy,
-            CodexErr::RetryLimit(_) => CodexErrorInfo::ResponseTooManyFailedAttempts {
-                http_status_code: self.http_status_code_value(),
-            },
             // Throttling is retryable, so it reaches a client only after the
             // turn owner spent its retry budget on it.
             CodexErr::UnexpectedStatus(error) if error.status == StatusCode::TOO_MANY_REQUESTS => {
@@ -386,10 +376,8 @@ impl CodexErr {
         let http_status_code = match self {
             // The API bridge reserves this variant for a provider HTTP 500.
             CodexErr::InternalServerError { .. } => Some(StatusCode::INTERNAL_SERVER_ERROR),
-            CodexErr::RetryLimit(err) => Some(err.status),
             CodexErr::UnexpectedStatus(err) | CodexErr::RegionRestricted(err) => Some(err.status),
             CodexErr::ConnectionFailed(err) => err.status,
-            CodexErr::ResponseStreamFailed(err) => err.status,
             _ => None,
         };
         http_status_code.as_ref().map(StatusCode::as_u16)

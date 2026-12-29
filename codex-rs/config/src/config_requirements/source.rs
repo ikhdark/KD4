@@ -30,7 +30,7 @@ pub enum RequirementSource {
     SystemRequirementsToml {
         file: AbsolutePathBuf,
     },
-    LegacyManagedConfigTomlFromFile {
+    ManagedConfigToml {
         file: AbsolutePathBuf,
     },
 }
@@ -98,7 +98,7 @@ impl fmt::Display for RequirementSource {
             RequirementSource::SystemRequirementsToml { file } => {
                 write!(f, "{}", file.as_path().display())
             }
-            RequirementSource::LegacyManagedConfigTomlFromFile { file } => {
+            RequirementSource::ManagedConfigToml { file } => {
                 write!(f, "{}", file.as_path().display())
             }
         }

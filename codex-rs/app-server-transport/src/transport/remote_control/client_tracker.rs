@@ -115,7 +115,7 @@ pub(super) struct PendingClientOpen {
     client: ClientState,
     writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
     status_rx: watch::Receiver<PongStatus>,
-    is_legacy: bool,
+    names_no_stream: bool,
     seq_id: Option<u64>,
     admitted_initialize: Option<AdmittedInitialize>,
     message: JSONRPCMessage,
@@ -188,10 +188,10 @@ impl ClientActivity {
 pub(crate) struct ClientTracker {
     pub(super) activity: Arc<ClientActivity>,
     clients: HashMap<(ClientId, StreamId), ClientState>,
-    legacy_stream_ids: HashMap<ClientId, StreamId>,
-    // The (client, stream) pair is still the replay key. A legacy unknown
+    assigned_stream_ids: HashMap<ClientId, StreamId>,
+    // The (client, stream) pair is still the replay key. An unknown
     // heartbeat must not allocate another sequence identity for the same client.
-    unknown_legacy_stream_id: StreamId,
+    unknown_client_stream_id: StreamId,
     join_set: JoinSet<(ClientId, StreamId, ConnectionId)>,
     // A physical socket can end after joining a writer but before committing
     // earlier ingress on its route. Retain that retirement with the clients.
@@ -220,8 +220,8 @@ impl ClientTracker {
         Self {
             activity: Arc::default(),
             clients: HashMap::new(),
-            legacy_stream_ids: HashMap::new(),
-            unknown_legacy_stream_id: StreamId::new_random(),
+            assigned_stream_ids: HashMap::new(),
+            unknown_client_stream_id: StreamId::new_random(),
             join_set: JoinSet::new(),
             stopped_writers: HashSet::new(),
             cleanup: JoinSet::new(),
@@ -313,8 +313,8 @@ impl ClientTracker {
     pub(super) fn retire_clients(&mut self) {
         let clients = std::mem::take(&mut self.clients);
         self.stopped_writers.clear();
-        self.legacy_stream_ids.clear();
-        self.unknown_legacy_stream_id = StreamId::new_random();
+        self.assigned_stream_ids.clear();
+        self.unknown_client_stream_id = StreamId::new_random();
         for (key, client) in clients {
             observe_retirement(client.connection_id, RetirementReason::TransportRetired);
             client.disconnect_token.cancel();
@@ -323,7 +323,7 @@ impl ClientTracker {
         self.replay_retired_tx.send_replace(());
     }
 
-    // A streamless legacy operation may alias the assigned ID. Explicit
+    // An operation without a stream ID may alias the assigned ID. Explicit
     // streams of the same client otherwise do not wait for one another.
     pub(super) fn can_start_initialize(&self) -> bool {
         // If closes remain backpressured, existing routes can still retire,
@@ -354,15 +354,15 @@ impl ClientTracker {
         client_id: &ClientId,
         stream_id: Option<&StreamId>,
     ) -> bool {
-        let Some(stream_id) = stream_id.or_else(|| self.legacy_stream_id(client_id)) else {
+        let Some(stream_id) = stream_id.or_else(|| self.assigned_stream_id(client_id)) else {
             return false;
         };
         self.clients
             .contains_key(&(client_id.clone(), stream_id.clone()))
     }
 
-    pub(super) fn legacy_stream_id(&self, client_id: &ClientId) -> Option<&StreamId> {
-        self.legacy_stream_ids.get(client_id)
+    pub(super) fn assigned_stream_id(&self, client_id: &ClientId) -> Option<&StreamId> {
+        self.assigned_stream_ids.get(client_id)
     }
 
     async fn drain_join_set(&mut self) {
@@ -383,25 +383,25 @@ impl ClientTracker {
             seq_id,
             cursor: _,
         } = client_envelope;
-        let is_legacy_stream_id = stream_id.is_none();
+        let names_no_stream = stream_id.is_none();
         let is_initialize = event.stream_change() == Some(ClientStreamChange::Initialize);
-        let unknown_legacy_ping = is_legacy_stream_id
+        let unknown_client_ping = names_no_stream
             && matches!(&event, ClientEvent::Ping)
-            && self.legacy_stream_id(&client_id).is_none();
+            && self.assigned_stream_id(&client_id).is_none();
         let stream_id = match stream_id {
             Some(stream_id) => stream_id,
             None if is_initialize => {
                 // TODO(ruslan): delete this fallback once all clients are updated to send stream_id.
-                self.legacy_stream_id(&client_id)
+                self.assigned_stream_id(&client_id)
                     .cloned()
                     .unwrap_or_else(StreamId::new_random)
             }
             None => self
-                .legacy_stream_id(&client_id)
+                .assigned_stream_id(&client_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    if unknown_legacy_ping {
-                        self.unknown_legacy_stream_id.clone()
+                    if unknown_client_ping {
+                        self.unknown_client_stream_id.clone()
                     } else {
                         StreamId(String::new())
                     }
@@ -534,7 +534,7 @@ impl ClientTracker {
                     },
                     writer_rx,
                     status_rx,
-                    is_legacy: is_legacy_stream_id,
+                    names_no_stream,
                     seq_id,
                     admitted_initialize,
                     message,
@@ -543,7 +543,7 @@ impl ClientTracker {
             }
             ClientEvent::ClientMessageChunk { .. } | ClientEvent::Ack { .. } => Ok(IngressEffect::Ready),
             ClientEvent::Ping => {
-                if !unknown_legacy_ping && let Some(client) = self.clients.get_mut(&client_key) {
+                if !unknown_client_ping && let Some(client) = self.clients.get_mut(&client_key) {
                     client.last_activity_at = Instant::now();
                     let _ = client.status_tx.send(PongStatus::Active);
                     return Ok(IngressEffect::Ready);
@@ -571,7 +571,7 @@ impl ClientTracker {
             mut client,
             writer_rx,
             status_rx,
-            is_legacy,
+            names_no_stream,
             seq_id,
             admitted_initialize,
             message,
@@ -593,8 +593,8 @@ impl ClientTracker {
         ));
         client.last_activity_at = Instant::now();
         self.clients.insert(key.clone(), client);
-        if is_legacy {
-            self.legacy_stream_ids.insert(client_id, stream_id);
+        if names_no_stream {
+            self.assigned_stream_ids.insert(client_id, stream_id);
         }
         info!(?connection_id, "remote control client opened");
         if let Err(err) = self.forward_message(&writer, connection_id, message, message_bytes) {
@@ -606,7 +606,7 @@ impl ClientTracker {
         {
             client.admitted_initializes.push(admitted_initialize);
         }
-        self.record_inbound_message_delivery(&key, if is_legacy { None } else { seq_id });
+        self.record_inbound_message_delivery(&key, if names_no_stream { None } else { seq_id });
         Ok(())
     }
 
@@ -650,11 +650,11 @@ impl ClientTracker {
         self.stopped_writers.remove(client_key);
         let client = self.clients.remove(client_key)?;
         if self
-            .legacy_stream_ids
+            .assigned_stream_ids
             .get(&client_key.0)
             .is_some_and(|stream_id| stream_id == &client_key.1)
         {
-            self.legacy_stream_ids.remove(&client_key.0);
+            self.assigned_stream_ids.remove(&client_key.0);
         }
         Some(client)
     }

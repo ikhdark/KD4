@@ -9,35 +9,17 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsage;
-use serde::Deserialize;
-use serde::Serialize;
 
 use super::ClearableField;
-use super::optional_option;
 
 /// Patch for thread Git metadata.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitInfoPatch {
     /// Replacement commit SHA, clear request, or no-op.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub sha: ClearableField<String>,
     /// Replacement branch name, clear request, or no-op.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub branch: ClearableField<String>,
     /// Replacement origin URL, clear request, or no-op.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub origin_url: ClearableField<String>,
 }
 
@@ -60,8 +42,7 @@ impl GitInfoPatch {
 }
 
 /// Source of a present field in a thread Git metadata patch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThreadGitInfoOrigin {
     /// Explicit caller request, including intentional field clears.
     #[default]
@@ -73,8 +54,7 @@ pub enum ThreadGitInfoOrigin {
 }
 
 /// Origins are tracked separately because a coalesced patch can mix live and historical facts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadGitInfoOrigins {
     /// Source of the commit SHA patch, if present.
     pub sha: ThreadGitInfoOrigin,
@@ -93,10 +73,6 @@ impl ThreadGitInfoOrigins {
             origin_url: origin,
         }
     }
-
-    fn is_explicit(value: &impl PartialEq<Self>) -> bool {
-        *value == Self::default()
-    }
 }
 
 /// Patch for thread metadata.
@@ -104,14 +80,9 @@ impl ThreadGitInfoOrigins {
 /// `None` leaves a field unchanged; fields whose value may itself be cleared
 /// use an inner `Option`, where `Some(None)` clears the field. Git fields
 /// additionally carry their update authority in [`Self::git_info_origin`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct ThreadMetadataPatch {
     /// Replacement user-facing thread name.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub name: ClearableField<String>,
     /// Known local rollout path for stores that expose one.
     pub rollout_path: Option<PathBuf>,
@@ -124,11 +95,6 @@ pub struct ThreadMetadataPatch {
     /// Latest observed model.
     pub model: Option<String>,
     /// Latest observed reasoning effort.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub reasoning_effort: ClearableField<ReasoningEffort>,
     /// Creation timestamp when known.
     pub created_at: Option<DateTime<Utc>>,
@@ -139,32 +105,12 @@ pub struct ThreadMetadataPatch {
     /// Session source.
     pub source: Option<SessionSource>,
     /// Optional analytics source classification.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub thread_source: ClearableField<ThreadSource>,
     /// Optional agent nickname.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub agent_nickname: ClearableField<String>,
     /// Optional agent role.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub agent_role: ClearableField<String>,
     /// Optional canonical agent path.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub agent_path: ClearableField<String>,
     /// Working directory.
     pub cwd: Option<PathBuf>,
@@ -180,15 +126,9 @@ pub struct ThreadMetadataPatch {
     pub first_user_message: Option<String>,
     /// Git metadata patch.
     pub git_info: Option<GitInfoPatch>,
-    /// Origins of the present Git fields. Older callers default to explicit requests.
-    #[serde(default, skip_serializing_if = "ThreadGitInfoOrigins::is_explicit")]
+    /// Origins of the present Git fields. The default is an explicit request.
     pub git_info_origin: ThreadGitInfoOrigins,
     /// Initial project assignment supplied with thread creation.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_option"
-    )]
     pub project_id: ClearableField<String>,
 }
 
@@ -352,7 +292,7 @@ impl ThreadMetadataPatch {
 }
 
 /// Parameters for patching mutable thread metadata.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct UpdateThreadMetadataParams {
     /// Thread id to update.
     pub thread_id: ThreadId,

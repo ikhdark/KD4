@@ -1,4 +1,4 @@
-//! Owns the deprecated gitDiffToRemote payloads.
+//! Owns the gitDiffToRemote payloads.
 
 use std::path::PathBuf;
 

@@ -1,57 +1,53 @@
-//! Containment for recognizable raw Cargo launches, not an OS sandbox or a
-//! claim about Cargo freshness. Managed Python/Just children are not tool calls.
+//! Keeps recognizable raw Cargo launches out of managed build directories. It is no OS
+//! sandbox and no claim about Cargo freshness. Managed Python/Just children are not tool calls.
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::command_syntax::direct_shell_syntax;
 use crate::command_syntax::program_name;
-use codex_shell_command::validation::is_execution_wrapper;
+use codex_shell_command::launch::is_execution_wrapper;
 
 mod alias_expansion;
 mod cargo_command;
+mod cargo_inputs;
 mod configuration;
 mod package_graph;
 mod package_scope;
-mod rejection;
+mod reach;
+mod refusal;
 mod shell_launch;
-mod source_selection;
 mod target_options;
 mod visible_build;
 mod wrapped_launch;
 
 use alias_expansion::AliasExpansion;
+pub(crate) use alias_expansion::cargo_alias;
 use alias_expansion::expand_alias;
 use configuration::CargoDirectories;
 use configuration::ConfigReadBudget;
 use configuration::ConfigWalk;
 use configuration::artifact_directories;
 use configuration::cargo_home;
-use configuration::config_directories;
+use configuration::discovered_config;
 use configuration::managed_target;
-use configuration::read_discovered_config;
 pub use package_scope::cargo_package_scope;
-pub use source_selection::CargoCompilationSources;
-pub use source_selection::compilation_sources;
-pub use cargo_command::cargo_operation;
+pub(crate) use cargo_inputs::cargo_inputs;
+pub use cargo_command::is_cargo_build;
+pub use cargo_command::is_cargo_program;
 pub(crate) use cargo_command::requests_source_changes;
 use cargo_command::cargo_builtin;
 use cargo_command::cargo_subcommand;
-use cargo_command::is_cargo_program;
 use cargo_command::raw_build;
-use rejection::lane_entrypoint;
-use rejection::rejected;
+use refusal::Occupied;
 use shell_launch::check_shell_launch;
 use target_options::read_target_options;
 use visible_build::visibly_builds;
 use wrapped_launch::check_wrapped_launch;
 
-const SHELL_LAUNCH_UNRESOLVED: &str =
-    "Cannot resolve Cargo's target through a process-launching shell builtin; use standalone argv.";
-const READ_PERMISSION_REQUIRED: &str =
-    "Cargo target admission requires unrestricted host filesystem read permissions; no configuration was read and no command was started.";
-const RESERVE_THROUGH_ENTRYPOINT: &str =
-    "Use that workspace's documented managed build/test entrypoint to reserve it before launching Cargo.";
+const STARTED_INDIRECTLY: &str =
+    "A command that starts other commands hides the directory Cargo would build into.";
+const TOO_MANY_WRAPPERS: &str = "Cargo is started through too many other commands.";
 
 #[derive(Debug)]
 pub enum CargoAdmissionError {
@@ -59,11 +55,11 @@ pub enum CargoAdmissionError {
     Worker(String),
 }
 
+/// The host reads Cargo's configuration for this, which needs a command that may read everything.
 pub async fn check_managed_cargo_admission(
     command: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    allow_native_filesystem_reads: bool,
 ) -> Result<(), CargoAdmissionError> {
     // Decode identity before taking the non-Cargo path: shell quoting and
     // EncodedCommand can hide even a literal Cargo program from a raw scan.
@@ -81,12 +77,14 @@ pub async fn check_managed_cargo_admission(
     }
     let (command, cwd, env) = (command.to_vec(), cwd.to_path_buf(), env.clone());
     crate::run_blocking_command_analysis(move || {
-        let launch = Launch { cwd: &cwd, env: &env, depth: 0, allow_native_filesystem_reads, aliases: None };
+        let launch = Launch { cwd: &cwd, env: &env, depth: 0, aliases: None };
         check(&command, launch, &mut AdmissionConfig::default())
     })
         .await
-        .map_err(|error| CargoAdmissionError::Worker(rejected(&format!("Target admission worker failed: {error}"))))?
-        .map_err(CargoAdmissionError::Refused)
+        .map_err(|error| CargoAdmissionError::Worker(format!(
+            "Cargo was not started because the check of its build directory failed: {error}"
+        )))?
+        .map_err(|occupied| CargoAdmissionError::Refused(occupied.refusal))
 }
 
 #[derive(Default)]
@@ -101,7 +99,6 @@ struct Launch<'a> {
     cwd: &'a Path,
     env: &'a HashMap<String, String>,
     depth: usize,
-    allow_native_filesystem_reads: bool,
     aliases: Option<&'a AliasExpansion<'a>>,
 }
 
@@ -113,12 +110,41 @@ impl Launch<'_> {
     }
 }
 
-fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -> Result<(), String> {
-    let Launch { cwd, env, depth, allow_native_filesystem_reads, aliases } = launch;
+/// What keeps a launch from passing as it stands.
+enum Obstacle {
+    Occupied(Occupied),
+    /// What hides the directory it would build into.
+    Unresolved(String),
+}
+
+impl From<Occupied> for Obstacle {
+    fn from(occupied: Occupied) -> Self {
+        Self::Occupied(occupied)
+    }
+}
+
+impl From<String> for Obstacle {
+    fn from(detail: String) -> Self {
+        Self::Unresolved(detail)
+    }
+}
+
+/// Cargo runs freely in ordinary projects. A launch that hides its build directory is
+/// refused only where a managed one is in its reach.
+fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -> Result<(), Occupied> {
+    match resolve(command, launch, config) {
+        Ok(()) => Ok(()),
+        Err(Obstacle::Occupied(occupied)) => Err(occupied),
+        Err(Obstacle::Unresolved(detail)) => reach::named(command, launch)
+            .or_else(|| reach::by_default(launch.cwd, launch.env))
+            .map_or(Ok(()), |managed| Err(Occupied::possible(&detail, managed, launch.cwd))),
+    }
+}
+
+fn resolve(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -> Result<(), Obstacle> {
+    let Launch { cwd, env, depth, aliases } = launch;
     if depth > 8 {
-        return Err(rejected(
-            "Too many indirect command wrappers to resolve the target.",
-        ));
+        return Err(TOO_MANY_WRAPPERS.to_owned().into());
     }
     let Some((program, args)) = command.split_first() else {
         return Ok(());
@@ -128,9 +154,7 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
         "start-process" | "invoke-expression" | "iex" | "start"
     ) && visibly_builds(&args.join(" "))
     {
-        return Err(rejected(
-            SHELL_LAUNCH_UNRESOLVED,
-        ));
+        return Err(STARTED_INDIRECTLY.to_owned().into());
     }
     if let Some(shell) = direct_shell_syntax(command) {
         return check_shell_launch(command, args, shell, launch, config);
@@ -140,11 +164,11 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
         return check_wrapped_launch(&binary, args, launch, config);
     }
     if program_name(program).eq_ignore_ascii_case("call") {
-        return check(
+        return Ok(check(
             args.strip_prefix(&["--".to_string()]).unwrap_or(args),
             launch.inner(),
             config,
-        );
+        )?);
     }
     if !is_cargo_program(program) {
         return Ok(());
@@ -161,12 +185,6 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
     if cargo_builtin(subcommand) && !raw_build(command) {
         return Ok(());
     }
-    // Configuration, aliases, workspace membership and target identity below
-    // use native reads. Refuse rather than skipping mandatory lane admission
-    // or treating a sandboxed command as a grant for host-side inspection.
-    if !allow_native_filesystem_reads {
-        return Err(rejected(READ_PERMISSION_REQUIRED));
-    }
     let options = read_target_options(args, subcommand_index, subcommand, cwd, aliases.is_some())?;
     let cwd = &options.cwd;
     // Even an explicit final-artifact directory does not override build-dir.
@@ -177,21 +195,14 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
     let install_root = options.install_path.map(|path| cwd.join(path));
     let config_root = if subcommand == "install" {
         install_root.as_ref().or(home.as_ref())
-            .ok_or_else(|| rejected("Cannot determine Cargo home for install configuration."))?
+            .ok_or_else(|| "Cannot determine Cargo home for install configuration.".to_owned())?
     } else {
         cwd
     };
     let (configured, walk) = match config.discovered.entry((config_root.clone(), home.clone())) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let mut configured = CargoDirectories::default();
-            let mut walk = ConfigWalk::default();
-            for dir in config_directories(config_root, home.as_deref()) {
-                if let Some(layer) = read_discovered_config(&dir, &mut config.budget, &mut walk)? {
-                    configured.merge(layer);
-                }
-            }
-            entry.insert((configured, walk))
+            entry.insert(discovered_config(config_root, home.as_deref(), &mut config.budget)?)
         }
     };
     // Cargo expands file/environment aliases before applying CLI --config.
@@ -199,17 +210,7 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
     if !cargo_builtin(subcommand) {
         let active = AliasExpansion { command, parent: aliases };
         if let Some(expanded) = expand_alias(&active, args, subcommand_index, subcommand, env, configured)? {
-            return check(&expanded, Launch { cwd, aliases: Some(&active), ..launch.inner() }, config);
-        }
-    }
-    // The argv policy saw the user's alias, not this resolved Cargo leaf.
-    // Recover prohibitions only: expansion is not execution or receipt proof.
-    if aliases.is_some() {
-        let (policy, _) = codex_shell_command::validation::analyze_validation_policy_argv_with_runners(
-            program, args, &[],
-        );
-        if let Some(reason) = policy.full_dot_five_refusal() {
-            return Err(rejected(reason));
+            return Ok(check(&expanded, Launch { cwd, aliases: Some(&active), ..launch.inner() }, config)?);
         }
     }
     if !raw_build(command) {
@@ -228,12 +229,7 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
         .chain((build != target).then_some(("build", &build)))
     {
         if let Some(managed) = managed_target(path)? {
-            return Err(rejected(&format!(
-                "Effective {kind} directory: {}. It belongs to managed Cargo directory {}. {RESERVE_THROUGH_ENTRYPOINT}{}",
-                path.display(),
-                managed.display(),
-                lane_entrypoint(cwd),
-            )));
+            return Err(Occupied::certain(kind, path, managed, cwd).into());
         }
     }
     Ok(())

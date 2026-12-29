@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use codex_http_client::HttpClientFactory;
 use codex_models_manager::manager::SharedModelsManager;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -54,7 +53,6 @@ impl Drop for ModelsRefreshWorker {
 
 pub(crate) fn spawn(
     models_manager: &SharedModelsManager,
-    http_client_factory: HttpClientFactory,
 ) -> ModelsRefreshWorker {
     let model_catalog_activity = models_manager.model_catalog_activity();
     let mut activity_rx = model_catalog_activity.subscribe();
@@ -94,7 +92,7 @@ pub(crate) fn spawn(
             let Some(models_manager) = models_manager.upgrade() else {
                 break;
             };
-            let refresh = models_manager.refresh_models_for_background(http_client_factory.clone());
+            let refresh = models_manager.refresh_models_for_background();
             tokio::select! {
                 _ = worker_shutdown.cancelled() => break,
                 result = refresh => {

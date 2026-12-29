@@ -2,19 +2,18 @@
 
 use super::*;
 use crate::agent::control::completion::CompletionReason;
-use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
-use codex_agent_task_store::WakeEventId;
+use codex_tools::builtin_specs::WAIT_MAINTENANCE_INTERVAL_MS;
+use codex_tools::builtin_specs::validate_wait_timeout_ms;
+use codex_tools::builtin_specs::wait_agent_tool;
 use codex_tools::ToolSpec;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-mod acceptance;
 mod activity;
 mod arguments;
 mod authority;
-mod automatic;
 mod backlog;
 mod consumer;
 mod continuation;
@@ -34,6 +33,7 @@ mod receipt_batch;
 mod receivers;
 mod report;
 mod result;
+mod result_mail;
 mod selected_targets;
 mod stalled;
 mod wake_pages;
@@ -56,13 +56,12 @@ const WAIT_TRACE_TARGET: &str = module_path!();
 
 #[derive(Default)]
 pub(crate) struct Handler {
-    options: WaitAgentTimeoutOptions,
     worker: bool,
 }
 
 impl Handler {
-    pub(crate) fn new(options: WaitAgentTimeoutOptions, worker: bool) -> Self {
-        Self { options, worker }
+    pub(crate) fn new(worker: bool) -> Self {
+        Self { worker }
     }
 }
 
@@ -72,7 +71,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn spec(&self) -> ToolSpec {
-        self.options.tool_spec(self.worker)
+        wait_agent_tool(self.worker)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -105,16 +104,8 @@ impl Handler {
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
         args.validate()?;
-        let min_timeout_ms = turn.config.multi_agent_v2.min_wait_timeout_ms;
-        let max_timeout_ms = turn.config.multi_agent_v2.max_wait_timeout_ms;
-        let default_timeout_ms = turn.config.multi_agent_v2.default_wait_timeout_ms;
-        let explicit_timeout_ms = WaitAgentTimeoutOptions {
-            min_timeout_ms,
-            max_timeout_ms,
-            default_timeout_ms,
-        }.validate_timeout_ms(args.timeout_ms)?;
-        let maintenance_interval =
-            Duration::from_millis(u64::try_from(default_timeout_ms.max(0)).unwrap_or(u64::MAX));
+        let explicit_timeout_ms = validate_wait_timeout_ms(args.timeout_ms)?;
+        let maintenance_interval = Duration::from_millis(WAIT_MAINTENANCE_INTERVAL_MS);
 
         let wait_started = Instant::now();
         let deadline = earliest_deadline(
@@ -122,9 +113,7 @@ impl Handler {
                 .map(|timeout_ms| wait_started + Duration::from_millis(timeout_ms as u64)),
             crate::unified_exec::nested_poll_bound(source.nested_deadline()),
         );
-        let parsed_cursor = args.cursor.as_deref().map(WakeEventId::parse).transpose();
-        let initial_cursor = parsed_cursor.as_ref().ok().copied().flatten();
-        let unopened = |reason| unopened_wait_result(&turn, &args, initial_cursor, wait_started, reason);
+        let unopened = |reason| unopened_wait_result(&turn, &args, wait_started, reason);
         let interrupted = || {
             if deadline.is_some() && (cancellation_token.is_cancelled() || deadline_elapsed(deadline)) {
                 let reason = if cancellation_token.is_cancelled() {
@@ -177,8 +166,6 @@ impl Handler {
                 receiver: activity_rx,
             },
             previous_delivery: None,
-            folded_admission_events: 0,
-            folded_completion_events: 0,
             nudged_assignment_ids: Vec::new(),
         };
         if let Some(result) = interrupted() {
@@ -201,9 +188,6 @@ impl Handler {
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: Vec::new(),
                     receiver_agents: Vec::new(),
-                    prompt: None,
-                    model: None,
-                    reasoning_effort: None,
                     agents_states: Default::default(),
                 },
             )
@@ -214,15 +198,9 @@ impl Handler {
             if let Some(result) = interrupted() {
                 return result;
             }
-            let parsed_cursor = parsed_cursor.map_err(|error| {
-                FunctionCallError::RespondToModel(format!(
-                    "wait_agent cursor is invalid or no longer retained: {error}"
-                ))
-            })?;
             run_selected_mode(
                 &mut open,
                 &args,
-                parsed_cursor,
                 &call_id,
                 maintenance_interval,
                 explicit_timeout_ms.is_some(),
@@ -256,9 +234,6 @@ impl Handler {
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: receivers.thread_ids,
                     receiver_agents: receivers.agents,
-                    prompt: None,
-                    model: None,
-                    reasoning_effort: None,
                     agents_states: receivers.states,
                 },
             )
@@ -272,6 +247,10 @@ impl CoreToolRuntime for Handler {
     fn delegates_workspace_admission(&self) -> bool {
         // AgentControl and the task store own event waiting and cursor commits.
         // A checkout lease here blocks the control calls that can end the wait.
+        true
+    }
+
+    fn only_observes(&self, _payload: &ToolPayload) -> bool {
         true
     }
 

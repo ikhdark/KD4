@@ -1,5 +1,4 @@
 //! Shared project-discovery reuse telemetry for instruction and Git lookup.
-use codex_otel::MetricsClient;
 
 const PROJECT_DISCOVERY_REUSE_METRIC: &str = "codex.project_discovery_reuse";
 
@@ -21,8 +20,8 @@ pub(crate) enum DiscoveryOutcome {
 }
 
 impl DiscoveryConsumer {
-    pub(crate) fn record(self, metrics: Option<&MetricsClient>, outcome: DiscoveryOutcome) {
-        let Some(metrics) = metrics else { return };
+    pub(crate) fn record(self, outcome: DiscoveryOutcome) {
+        let Some(metrics) = codex_otel::global() else { return };
         let consumer = match self {
             Self::AgentsMd => "agents_md",
             Self::Git => "git",

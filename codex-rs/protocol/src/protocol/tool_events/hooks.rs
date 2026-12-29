@@ -4,10 +4,9 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use strum_macros::EnumIter;
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, EnumIter)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEventName {
     PreToolUse,
@@ -24,11 +23,6 @@ pub enum HookEventName {
 }
 
 impl HookEventName {
-    /// Every supported event, in declaration order.
-    pub fn all() -> impl Iterator<Item = Self> {
-        <Self as strum::IntoEnumIterator>::iter()
-    }
-
     /// Stable display and telemetry label for this hook event.
     pub const fn as_pascal_case_label(self) -> &'static str {
         match self {
@@ -80,7 +74,8 @@ pub enum HookSource {
     Plugin,
     CloudRequirements,
     CloudManagedConfig,
-    LegacyManagedConfigFile,
+    #[serde(rename = "legacy_managed_config_file")]
+    ManagedConfigFile,
     #[default]
     Unknown,
 }
@@ -96,7 +91,7 @@ impl HookSource {
             Self::Plugin => "plugin",
             Self::CloudRequirements => "cloud_requirements",
             Self::CloudManagedConfig => "cloud_managed_config",
-            Self::LegacyManagedConfigFile => "legacy_managed_config_file",
+            Self::ManagedConfigFile => "legacy_managed_config_file",
             Self::Unknown => "unknown",
         }
     }

@@ -33,7 +33,6 @@ pub(in crate::local) fn stored_thread_from_index(metadata: ThreadMetadata) -> St
         project_id: metadata.project_id,
         thread_id: metadata.id,
         session_id: metadata.session_id,
-        extra_config: None,
         rollout_path: Some(rollout_path),
         forked_from_id: metadata.forked_from_id,
         parent_thread_id: metadata
@@ -70,7 +69,7 @@ pub(in crate::local) fn stored_thread_from_index(metadata: ThreadMetadata) -> St
 }
 
 pub(in crate::local) fn permission_profile_from_metadata_value(value: &str) -> PermissionProfile {
-    serde_json::from_str(value).unwrap_or_else(|_| PermissionProfile::read_only())
+    serde_json::from_str(value).unwrap_or(PermissionProfile::Unsupported)
 }
 
 pub(in crate::local) fn permission_profile_to_metadata_value(

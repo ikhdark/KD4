@@ -159,7 +159,6 @@ fn insert_system_proxy_cache_entry(
     now: Instant,
 ) {
     let ttl = match &resolved {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
         SystemProxyDecision::Direct | SystemProxyDecision::Proxy { .. } => {
             SYSTEM_PROXY_SUCCESS_CACHE_TTL
         }

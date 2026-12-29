@@ -21,13 +21,12 @@ pub(in crate::local) async fn insert_receipt_tx(
 pub(in crate::local) async fn seal_active_receipt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     receipt: &AgentReceipt,
-    state: AttemptState,
 ) -> StoreResult<()> {
     insert_receipt_tx(transaction, receipt).await?;
     let updated = sqlx::query(
         "UPDATE attempts SET state = ?, sealed_at = ? WHERE attempt_id = ? AND state = ?",
     )
-    .bind(encode(&state)?)
+    .bind(encode(&receipt.status.attempt_state())?)
     .bind(encode(&receipt.sealed_at)?)
     .bind(receipt.attempt_id.to_string())
     .bind(encode(&AttemptState::Active)?)
@@ -83,7 +82,7 @@ pub(in crate::local) async fn load_receipt_tx(
                     "gate verdict does not match its relational seal".into(),
                 ));
             }
-            state_matches |= gate.status.is_sealed() && gates::requires_main(&gate);
+            state_matches |= gate.status.is_rejected();
         }
     }
     if row.get::<String, _>("attempt_id") != attempt.attempt_id.to_string()

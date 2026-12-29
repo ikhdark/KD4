@@ -1,25 +1,19 @@
 //! Owns the operations of the local filesystem behind `ExecutorFileSystem`.
 
-use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_file_system::ReadDirectoryPage;
 use codex_file_system::ReadDirectoryPageOptions;
-use codex_file_system::RegularFileRead;
 use codex_file_system::WalkDirectoryEntry;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use std::path::PathBuf;
 use tokio::io;
 use tokio_util::io::ReaderStream;
-use tokio_util::sync::CancellationToken;
 
 use super::LocalFileSystem;
 use super::LocalPatchParentsLease;
-use super::MAX_READ_FILE_BYTES;
 use super::check_file_system_cancelled;
-use super::directory_entry;
 use super::directory_page;
 use super::file_metadata;
-use super::file_too_large_error;
 use super::metadata_following_links;
 use super::mutations;
 use super::read_directory_sync;
@@ -33,17 +27,16 @@ use super::walk::read_directory_for_walk;
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
 use crate::ExecutorFileSystem;
-use crate::ExecutorFileSystemFuture;
-use crate::FILE_READ_CHUNK_SIZE;
+use codex_file_system::ExecutorFileSystemFuture;
+use codex_file_system::FILE_READ_CHUNK_SIZE;
 use crate::FileMetadata;
-use crate::FileSystemReadStream;
-use crate::FileSystemResult;
+use codex_file_system::FileSystemReadStream;
+use codex_file_system::FileSystemResult;
 use crate::PatchParentsLease;
-use crate::ReadDirectoryEntry;
-use crate::ReadDirectoryOutcome;
+use codex_file_system::ReadDirectoryOutcome;
 use crate::RemoveOptions;
 use crate::WalkOptions;
-use crate::WalkOutcome;
+use codex_file_system::WalkOutcome;
 use crate::regular_file;
 
 const SOURCE_CHANGED: &str = "opened source changed during acquisition";
@@ -119,43 +112,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         })
     }
 
-    fn discovery_identity(&self) -> Option<FileSystemDiscoveryIdentity> {
-        Some(self.discovery_identity.clone())
-    }
-
-    fn read_regular_file<'a>(
-        &'a self,
-        path: &'a PathUri,
-    ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
-        Box::pin(async move {
-            let path = path.to_abs_path()?;
-            let opened = run_cancellable_file_system_task(move |cancel| {
-                let (metadata, _) = metadata_following_links(path.as_path())?;
-                if !metadata.is_file() {
-                    return Ok(None);
-                }
-                check_file_system_cancelled(&cancel)?;
-                Ok(Some(regular_file::open_sync(path.as_path())))
-            })
-            .await?;
-            let Some(opened) = opened else {
-                return Ok(RegularFileRead::NotRegular);
-            };
-            let result = match opened {
-                Ok((file, metadata)) => {
-                    read_file_payload_capped(
-                        tokio::fs::File::from_std(file),
-                        metadata.len(),
-                        MAX_READ_FILE_BYTES,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-            Ok(RegularFileRead::Selected(result))
-        })
-    }
-
     fn read_directory_page<'a>(
         &'a self,
         path: &'a PathUri,
@@ -192,12 +148,11 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn checksum_file<'a>(
         &'a self,
         path: &'a PathUri,
-        include_text_diagnostics: bool,
     ) -> ExecutorFileSystemFuture<'a, Option<codex_file_system::FileDigest>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
             run_cancellable_file_system_task(move |cancel| {
-                checksum_file_sync(path.as_path(), include_text_diagnostics, &cancel)
+                checksum_file_sync(path.as_path(), &cancel)
             })
             .await
         })
@@ -209,42 +164,13 @@ impl ExecutorFileSystem for LocalFileSystem {
         options: WalkOptions,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
         Box::pin(async move {
-            // A no-follow walk pins its root chain once and holds it until the
+            // A walk pins its root chain once and holds it until the
             // walk ends; each directory read then re-checks that chain through
             // the held handles and pins only its own components below the root.
             // If the root cannot be pinned, every read keeps the full per-read
             // chain, so the first enumeration reports the same refusal as before.
-            let _pinned_root = if options.follow_directory_symlinks {
-                None
-            } else {
-                pin_walk_root(path).await
-            };
+            let _pinned_root = pin_walk_root(path).await;
             self.walk_via_directory_reads(path, options).await
-        })
-    }
-
-    /// Every request in one blocking task, in order (guarded metadata probes,
-    /// stored-name lookup and canonicalization); parent canonicalization is
-    /// shared across candidates.
-    fn lookup_batch<'a>(
-        &'a self,
-        requests: &'a [codex_file_system::FileSystemLookup],
-    ) -> ExecutorFileSystemFuture<'a, Vec<codex_file_system::FileSystemLookupResult>> {
-        Box::pin(lookup_batch_direct(requests))
-    }
-
-    /// The ordered probe sequence in one blocking task instead of one guarded
-    /// task per PATH x PATHEXT candidate.
-    fn first_regular_file<'a>(
-        &'a self,
-        candidates: &'a [PathUri],
-    ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
-        Box::pin(async move {
-            let candidates = candidates.to_vec();
-            run_cancellable_file_system_task(move |cancel| {
-                codex_file_system::with_guard_memo(|| first_regular_file_sync(&candidates, &cancel))
-            })
-            .await
         })
     }
 
@@ -260,15 +186,13 @@ impl ExecutorFileSystem for LocalFileSystem {
             // Like ordinary writes, this owned worker must finish after caller
             // cancellation so publication/recovery can be reconciled truthfully.
             tokio::task::spawn_blocking(move || {
-                // Only ordinary writes follow final links. A patch must
-                // already expect an existing file and bind its opened target;
-                // creates, ledger writes and rollback never follow a new link.
-                use codex_file_system::FileMutationRetention;
-                let follow = match &retention {
-                    FileMutationRetention::None | FileMutationRetention::RetainReplaced => true,
-                    FileMutationRetention::PatchPublish { .. } => expected.is_some(),
-                    _ => false,
-                };
+                // Only a patch that already expects an existing file and binds
+                // its opened target follows a final link; creates and rollback
+                // never follow a new link.
+                let follow = matches!(
+                    retention,
+                    codex_file_system::FileMutationRetention::PatchPublish { .. }
+                ) && expected.is_some();
                 let target = if replacement.is_some() && follow {
                     codex_file_system::resolve_symlink_write_paths(path.as_path())?.write_path
                 } else {
@@ -284,10 +208,6 @@ impl ExecutorFileSystem for LocalFileSystem {
             .await
             .map_err(io::Error::other)?
         })
-    }
-
-    fn uses_host_native_paths(&self) -> bool {
-        true
     }
 
     fn directory_case_sensitive<'a>(
@@ -334,7 +254,7 @@ impl ExecutorFileSystem for LocalFileSystem {
         Box::pin(async move {
             let path = path.to_abs_path()?;
             let (file, metadata) = regular_file::open_with_metadata(path.as_path()).await?;
-            read_file_payload_capped(file, metadata.len(), MAX_READ_FILE_BYTES).await
+            read_file_payload_capped(file, metadata.len()).await
         })
     }
 
@@ -417,22 +337,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         })
     }
 
-    fn read_file_metadata_stream<'a>(
-        &'a self,
-        path: &'a PathUri,
-    ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
-        Box::pin(async move {
-            let file = self.open_file_for_read(path).await?;
-            if file.metadata().await?.len() > MAX_READ_FILE_BYTES {
-                return Err(file_too_large_error(MAX_READ_FILE_BYTES));
-            }
-            Ok(
-                FileSystemReadStream::new(ReaderStream::with_capacity(file, FILE_READ_CHUNK_SIZE))
-                    .with_limit(MAX_READ_FILE_BYTES),
-            )
-        })
-    }
-
     fn write_file<'a>(
         &'a self,
         path: &'a PathUri,
@@ -465,20 +369,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         })
     }
 
-    fn read_directory<'a>(
-        &'a self,
-        path: &'a PathUri,
-    ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>> {
-        Box::pin(async move {
-            let path = path.to_abs_path()?;
-            run_cancellable_file_system_task(move |cancel| {
-                read_directory_sync(path.as_path(), None, &cancel, true, directory_entry)
-            })
-            .await
-            .map(|outcome| outcome.entries)
-        })
-    }
-
     fn read_directory_bounded<'a>(
         &'a self,
         path: &'a PathUri,
@@ -493,25 +383,10 @@ impl ExecutorFileSystem for LocalFileSystem {
             }
             let path = path.to_abs_path()?;
             run_cancellable_file_system_task(move |cancel| {
-                read_directory_sync(
-                    path.as_path(),
-                    Some(max_entries),
-                    &cancel,
-                    true,
-                    directory_entry,
-                )
+                read_directory_sync(path.as_path(), max_entries, &cancel)
             })
             .await
         })
-    }
-
-    fn read_directory_bounded_for_walk<'a>(
-        &'a self,
-        path: &'a PathUri,
-        max_entries: usize,
-        include_metadata: bool,
-    ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        read_directory_for_walk(path, max_entries, include_metadata, false)
     }
 
     fn read_directory_bounded_no_follow_for_walk<'a>(
@@ -520,7 +395,7 @@ impl ExecutorFileSystem for LocalFileSystem {
         max_entries: usize,
         include_metadata: bool,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        read_directory_for_walk(path, max_entries, include_metadata, true)
+        read_directory_for_walk(path, max_entries, include_metadata)
     }
 
     fn remove<'a>(
@@ -539,65 +414,4 @@ impl ExecutorFileSystem for LocalFileSystem {
     ) -> ExecutorFileSystemFuture<'a, ()> {
         Box::pin(mutations::copy(source_path, destination_path, options))
     }
-}
-
-async fn lookup_batch_direct(
-    requests: &[codex_file_system::FileSystemLookup],
-) -> FileSystemResult<Vec<codex_file_system::FileSystemLookupResult>> {
-    use codex_file_system::FileSystemLookup;
-    use codex_file_system::FileSystemLookupResult;
-    // Reject the batch before taking ownership for the blocking task.
-    codex_file_system::validate_lookup_batch(requests)?;
-    let requests = requests.to_vec();
-    run_cancellable_file_system_task(move |cancel| {
-        codex_file_system::with_guard_memo(|| {
-            let mut results = Vec::with_capacity(requests.len());
-            for request in &requests {
-                check_file_system_cancelled(&cancel)?;
-                let result = match request {
-                    FileSystemLookup::Canonicalize { path } => canonicalize_sync(path).map(Some),
-                    FileSystemLookup::FirstRegularFile { candidates } => {
-                        first_regular_file_sync(candidates, &cancel)
-                    }
-                };
-                results.push(FileSystemLookupResult::from_result(result));
-            }
-            Ok(results)
-        })
-    })
-    .await
-}
-
-/// [`LocalFileSystem::canonicalize`] without its blocking-pool hop.
-fn canonicalize_sync(path: &PathUri) -> io::Result<PathUri> {
-    let path = path.to_abs_path()?;
-    let canonical = AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(path.as_path())?)?;
-    Ok(PathUri::from_abs_path(&canonical))
-}
-
-/// The first candidate that is a regular file, following links, in order;
-/// missing candidates are skipped and any other probe error stops the search.
-/// Same probes as [`LocalFileSystem::get_metadata`] per candidate, then the
-/// stored file-name case for a non-link match.
-fn first_regular_file_sync(
-    candidates: &[PathUri],
-    cancel: &CancellationToken,
-) -> io::Result<Option<PathUri>> {
-    for candidate in candidates {
-        check_file_system_cancelled(cancel)?;
-        let probe = candidate.to_abs_path().and_then(|path| {
-            let (metadata, is_symlink) = metadata_following_links(path.as_path())?;
-            Ok(file_metadata(&metadata, is_symlink))
-        });
-        let Some(metadata) = codex_file_system::regular_file_candidate(candidate, probe)? else {
-            continue;
-        };
-        let path = if metadata.is_symlink {
-            candidate.clone()
-        } else {
-            codex_file_system::stored_file_spelling(candidate, canonicalize_sync(candidate))
-        };
-        return Ok(Some(path));
-    }
-    Ok(None)
 }

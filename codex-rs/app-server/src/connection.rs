@@ -21,7 +21,6 @@ use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
 use codex_app_server_protocol_types::ServerNotification;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
@@ -156,10 +155,9 @@ pub(super) fn prepare_connection(
     transport_shutdown: CancellationToken,
 ) -> (ConnectionState, OutboundControlEvent) {
     let mut connection = ConnectionState::new(
-        origin,
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
-        Arc::new(transport::OutboundNotificationOptOuts::new(HashSet::new())),
+        Arc::new(transport::OutboundNotificationOptOuts::default()),
     );
     connection.disconnect = disconnect_sender
         .clone()

@@ -1,33 +1,44 @@
 //! What still needs a run, how the model is asked for it once, and what stays on record.
 
+use super::project::Project;
 use super::route;
 use super::route::ROUTES;
 use crate::session::Session;
 use crate::session::TurnContext;
 use crate::tool_history::CONTEXT_ORIGIN_PREFIX;
-use codex_code_mode::VERIFY_FEATURE_GUIDANCE;
 use codex_tools::CanonicalToolResult;
 use codex_verification::adapter::FileChanges;
+use codex_verification::runs::Miss;
+use codex_verification::runs::NotRun;
 use serde_json::Value;
 use serde_json::json;
-use std::path::Path;
 use std::path::PathBuf;
 
-const UNKNOWN: &str =
-    "Runtime verification incomplete: changed executable endpoints could not be established. Recover an authoritative edit inventory for the affected scope before claiming coverage.";
-const PRIMARY_ENVIRONMENT_MISSING: &str =
-    "Runtime verification incomplete: this turn has no primary execution environment. A supported local primary environment is required to recheck the final source inputs.";
-const PRIMARY_ENVIRONMENT_NONLOCAL: &str =
-    "Runtime verification incomplete: this turn's primary execution environment is not local. This verifier requires a local primary environment to recheck the final source inputs.";
+const MISSING_BASELINE: &str =
+    "This work was resumed without a complete record of the files already changed, so nobody can tell whether all of them have run.";
+const CANDIDATE_CHANGED: &str =
+    "a new message or another change arrived while the finished work was being checked. Check the final state again.";
+const UNKNOWN_CHANGES: &str =
+    "Some changed files could not be identified or read. Inspect the changes and any worker receipts before claiming that they work.";
 
+/// The first words name the notice in recorded sessions.
+const ANSWER_DEFERRED: &str = "Final answer deferred: ";
+const NO_RUN: &str = "no run of these changed files was seen after their last relevant edit.";
+const ONLY_FAILED: &str = "every run of these changed files after their last relevant edit failed.";
 const RUN_REQUIRED: &str = concat!(
-    "KD4 harness changes need a run of a program that contains them, on the final source and within the validation policy. No run has covered the listed files yet. ",
-    "Reads, compilation, syntax checks and unrelated runs do not count. ",
-    "Analyze recorded execution directly or with KDR; use KDB only for authorized binary benchmarks. ",
-    "This is asked once. If no authorized route covers a file, say in the answer what stays unverified and why; the answer is then delivered with this gap on record.",
+    "Run the changed behavior on a real case and look at its result, with the project's own program or with a small throwaway script in a scratch folder that uses the changed code. ",
+    "Compiling, building, type checks, linters and tests do not count, and neither does a command that only loads these files or leaves them unused. ",
+    "This holds a finished answer once. If the user excluded runs, or nothing you may do reaches a file, say in the answer what stays unverified and why.",
 );
+const WANTED_FAILURE: &str = "If one of these failures is the result that you wanted to see, say so in the answer.";
+/// The first words of the record, for a client that shows it.
+const NOT_RUN: &str = "No run of the changed code was seen after its last relevant edit";
+const RUNS_FAILED: &str = "Every run of the changed code after its last relevant edit failed";
+const NEWEST_RUN_FAILED: &str = "The newest run of the changed code failed, which can be intended:";
+const NOT_PROVEN_BY_CHECKS: &str = "Compiling, checking or testing it does not show that it works.";
 
-const INVENTORY_SOURCE: &str = "unverified_harness_files";
+const DIRECT_ROUTE: &str = "If permitted, start the file by its plain path or use a consumer that visibly exercises it.";
+const INVENTORY_SOURCE: &str = "files_without_a_run";
 const INVENTORY_POINTER: &str = "/files";
 const INLINE_FILES: usize = 12;
 const NAMED_FILES: usize = 3;
@@ -35,22 +46,21 @@ const PAGE_FILES: usize = 100;
 
 #[derive(Debug)]
 pub(crate) enum RuntimeGap {
-    MissingBaseline,
-    CandidateChanged,
-    UnknownEndpoints,
-    MissingPrimaryEnvironment,
-    NonLocalEnvironment,
     Uncovered(Uncovered),
+    CandidateChanged,
+    MissingBaseline,
+    UnknownEndpoints,
 }
 
-/// Changed files of this checkout that no current run covers.
+/// Changed files that no current run covers.
 #[derive(Debug)]
 pub(crate) struct Uncovered {
-    pub(super) root: PathBuf,
-    pub(super) open: FileChanges,
-    /// The model was already asked for a run of all of them as they are now. This may
-    /// have been an earlier turn of the same unfinished plan.
-    pub(super) asked_before: bool,
+    root: PathBuf,
+    is_harness: bool,
+    files: Vec<NotRun>,
+    /// False when the model was already asked for a run of all of them as they are now, also in an
+    /// earlier turn of the same work, or when this turn has nothing to do with them.
+    may_ask: bool,
 }
 
 /// Present once this turn asked the model for a run. The next answer is delivered
@@ -71,9 +81,9 @@ impl RuntimeGap {
     /// can act on is worth another request, and only once.
     pub(crate) fn holds_answer(&self, turn: &TurnContext) -> bool {
         match self {
-            Self::Uncovered(files) => !files.asked_before && turn.extension_data.get::<Asked>().is_none(),
+            Self::Uncovered(files) => files.may_ask && turn.extension_data.get::<Asked>().is_none(),
             Self::CandidateChanged => turn.extension_data.get::<AskedToRecheck>().is_none(),
-            _ => false,
+            Self::MissingBaseline | Self::UnknownEndpoints => false,
         }
     }
 
@@ -82,20 +92,34 @@ impl RuntimeGap {
         match self {
             Self::Uncovered(files) => {
                 turn.extension_data.insert(Asked);
-                super::work(turn).record_request(&files.open).await;
+                super::work(turn).record_request(files.paths()).await;
             }
             _ => { turn.extension_data.insert(AskedToRecheck); }
         }
-        self.request(session).await
+        format!("{ANSWER_DEFERRED}{}", self.request(session).await)
     }
 
-    pub(super) async fn request(&self, session: &Session) -> String {
+    /// What is missing, for a receipt that does not hold anything back.
+    pub(crate) async fn notice(&self, session: &Session, turn: &TurnContext) -> String {
+        if self.holds_answer(turn) { self.request(session).await } else { self.record() }
+    }
+
+    async fn request(&self, session: &Session) -> String {
         match self {
             Self::Uncovered(files) => {
-                let installed = route::installed(files.open.clone()).await;
-                let installed = installed.map(|installed| format!(" {installed}")).unwrap_or_default();
-                let files = files.inventory(session).await;
-                format!("{RUN_REQUIRED} {ROUTES}{installed} {VERIFY_FEATURE_GUIDANCE}\n{files}")
+                let state = if files.only_failed() { ONLY_FAILED } else { NO_RUN };
+                let nearest = files.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
+                let mut request = format!("{state}{nearest} {RUN_REQUIRED}");
+                if files.files.iter().all(|file| matches!(file.nearest, Some((_, Miss::Failed(_))))) {
+                    request = format!("{request} {WANTED_FAILURE}");
+                }
+                if files.is_harness {
+                    request = format!("{request} {ROUTES}");
+                    if let Some(installed) = route::installed(files.changes()).await {
+                        request = format!("{request} {installed}");
+                    }
+                }
+                format!("{request}\n{}", files.inventory(session).await)
             }
             _ => self.record(),
         }
@@ -104,49 +128,90 @@ impl RuntimeGap {
     /// What the finished turn keeps, for the user and for later turns.
     pub(crate) fn record(&self) -> String {
         match self {
-            Self::MissingBaseline => super::MISSING_BASELINE.into(),
-            Self::CandidateChanged => super::CANDIDATE_CHANGED.into(),
-            Self::UnknownEndpoints => UNKNOWN.into(),
-            Self::MissingPrimaryEnvironment => PRIMARY_ENVIRONMENT_MISSING.into(),
-            Self::NonLocalEnvironment => PRIMARY_ENVIRONMENT_NONLOCAL.into(),
+            Self::MissingBaseline => MISSING_BASELINE.into(),
+            Self::CandidateChanged => CANDIDATE_CHANGED.into(),
+            Self::UnknownEndpoints => UNKNOWN_CHANGES.into(),
             Self::Uncovered(files) => files.record(),
         }
     }
 }
 
+/// Why the newest command that runs one of the files does not count.
+fn miss(command: &str, reason: Miss) -> String {
+    match reason {
+        Miss::Outdated => format!("`{command}` ran the code from before the last edit."),
+        Miss::Failed(code) => format!("`{command}` failed with exit code {code}."),
+        Miss::Refused => format!("`{command}` received an error response instead of a successful result."),
+        Miss::ServerExit(code) => format!("The client returned a result, but `{command}` exited with code {code}."),
+        Miss::Crashed => format!("`{command}` crashed."),
+        Miss::NotBuilt => format!("`{command}` ran nothing, because its build failed."),
+        Miss::Unused => format!("`{command}` was started, but nothing used it and it gave no result."),
+        Miss::NoBrowser => format!("`{command}` only handed them out. The code of a page has to run in a browser."),
+        Miss::Unseen => format!("It is not visible that `{command}` used them. {DIRECT_ROUTE}"),
+    }
+}
+
+/// For the user, about a failure that need not be a mistake.
+pub(super) fn failure_note(command: &str, reason: Miss) -> String {
+    let detail = miss(command, reason);
+    if matches!(reason, Miss::ServerExit(_)) { detail } else { format!("{NEWEST_RUN_FAILED} {detail}") }
+}
+
 impl Uncovered {
-    fn names(&self) -> (Vec<String>, Vec<String>) {
-        let name = |path: &PathBuf| {
-            let path = path.strip_prefix(&self.root).unwrap_or(path);
-            path.to_string_lossy().replace('\\', "/")
-        };
-        (
-            self.open.changed.iter().map(name).collect(),
-            self.open.removed.iter().map(name).collect(),
-        )
+    pub(super) fn new(project: &Project, files: Vec<NotRun>, may_ask: bool) -> Self {
+        Self { root: project.root().to_path_buf(), is_harness: project.is_harness(), files, may_ask }
     }
 
-    fn record(&self) -> String {
-        let (mut files, removed) = self.names();
-        files.extend(removed);
-        let count = files.len();
+    fn paths(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|file| file.edit.path.clone()).collect()
+    }
+
+    fn changes(&self) -> FileChanges {
+        let named = |deleted: bool| {
+            let files = self.files.iter().filter(move |file| file.edit.deleted == deleted);
+            files.map(|file| file.edit.path.clone()).collect()
+        };
+        FileChanges { changed: named(false), removed: named(true) }
+    }
+
+    fn names(&self, deleted: bool) -> Vec<String> {
+        let files = self.files.iter().filter(|file| file.edit.deleted == deleted);
+        files
+            .map(|file| {
+                let path = file.edit.path.strip_prefix(&self.root).unwrap_or(&file.edit.path);
+                path.to_string_lossy().replace('\\', "/")
+            })
+            .collect()
+    }
+
+    fn only_failed(&self) -> bool {
+        self.files.iter().all(|file| matches!(file.nearest, Some((_, Miss::Failed(_) | Miss::Crashed | Miss::Refused | Miss::NotBuilt))))
+    }
+
+    fn nearest(&self) -> Option<String> {
+        self.files.iter().find_map(|file| file.nearest.as_ref()).map(|(command, reason)| miss(command, *reason))
+    }
+
+    /// The files and the nearest run in one short text.
+    pub(crate) fn record(&self) -> String {
+        let files = [self.names(false), self.names(true)].concat();
         let named = files.iter().take(NAMED_FILES).map(String::as_str).collect::<Vec<_>>().join(", ");
-        let more = match count.saturating_sub(NAMED_FILES) {
+        let more = match files.len().saturating_sub(NAMED_FILES) {
             0 => String::new(),
             more => format!(" and {more} more"),
         };
-        format!(
-            "Runtime verification incomplete: no run covered these changed KD4 files on the final source ({count}): {named}{more}."
-        )
+        let nearest = self.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
+        let state = if self.only_failed() { RUNS_FAILED } else { NOT_RUN };
+        format!("{state}: {named}{more}.{nearest} {NOT_PROVEN_BY_CHECKS}")
     }
 
     /// The files by name. A longer list is kept whole and can be read in pages.
     pub(crate) async fn inventory(&self, session: &Session) -> Value {
-        let (changed, removed) = self.names();
+        let (changed, removed) = (self.names(false), self.names(true));
         let shown = changed.len().min(INLINE_FILES);
         let shown_removed = removed.len().min(INLINE_FILES - shown);
         let mut view = json!({
-            "repository_root": Path::new(&self.root).to_string_lossy(),
+            "folder": self.root.to_string_lossy(),
             "changed": changed[..shown],
             "removed": removed[..shown_removed],
         });

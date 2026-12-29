@@ -23,7 +23,6 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::client_common::Prompt;
-use crate::client_common::SelectedInputRepresentation;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::{
     CacheComparisonCompletion, CurrentClientSetup, ModelClient, RESPONSES_ENDPOINT,
@@ -226,16 +225,6 @@ impl CurrentClientSetup {
 }
 
 impl ModelClient {
-    fn named_exec_cache_key(&self, metadata: &CodexResponsesMetadata) -> Option<String> {
-        if let Some(group) = self.state.exec_cache_group
-            && let Ok(installation) = Uuid::parse_str(&metadata.installation_id)
-            && !matches!(metadata.request_kind, Some(crate::responses_metadata::CodexResponsesRequestKind::Auxiliary))
-        {
-            return Some(Uuid::new_v5(&installation, group.as_bytes()).to_string());
-        }
-        None
-    }
-
     fn build_reasoning(
         model_info: &ModelInfo,
         request_effort: Option<ReasoningEffortConfig>,
@@ -273,12 +262,7 @@ impl ModelClient {
         prompt: &Prompt,
         verbosity: Option<VerbosityConfig>,
     ) -> serde_json::Result<RequestSchemaCacheKey> {
-        let artifact_digest = prompt.tools.digest();
-        let tool_identity = prompt
-            .digests
-            .tools
-            .filter(|digest| *digest == artifact_digest)
-            .unwrap_or(artifact_digest);
+        let tool_identity = prompt.tools.digest();
         // Cache the representation the provider actually receives. Using
         // Value equality here would also merge differently ordered properties.
         let schema_identity = prompt.request_output_schema_identity()?;
@@ -336,7 +320,6 @@ impl ModelClient {
         summary: ReasoningSummaryConfig,
         service_tier: Option<String>,
         responses_metadata: &CodexResponsesMetadata,
-        selection: SelectedInputRepresentation,
     ) -> Result<ResponsesApiRequest> {
         if self.state.scripted_model.is_none() {
             self.state.provider.validate_model_catalog_identity(
@@ -349,7 +332,7 @@ impl ModelClient {
         model_info.validate_explicit_flex(service_tier.as_deref())
             .map_err(CodexErr::InvalidRequest)?;
         // The sparse wire projection below owns both downsize and Lite stripping.
-        let (source, formatted) = prompt.formatted_request_projection(selection);
+        let (source, formatted) = prompt.formatted_request_projection();
         // Saved updates remain durable, but must not reach an unsupported model/provider.
         // Continuation compaction requests can reuse the same effort updates
         // as their source turn.
@@ -400,7 +383,6 @@ impl ModelClient {
         };
         let RequestSchemaCacheValue { tools, text } =
             self.request_schema_components(prompt, verbosity)?;
-        let named_cache_key = self.named_exec_cache_key(responses_metadata);
         let (prefix, prefix_digest, reused) = self
             .state
             .responses_lite_prefix
@@ -424,8 +406,7 @@ impl ModelClient {
             Vec::new()
         };
         let prompt_cache_key = Some(
-            named_cache_key
-                .or_else(|| setup.shared_prompt_cache_key(&model_info.slug, responses_metadata, prefix_digest))
+            setup.shared_prompt_cache_key(&model_info.slug, responses_metadata, prefix_digest)
                 .unwrap_or_else(|| responses_metadata.prompt_cache_routing_id()),
         );
         let service_tier = model_info.service_tier_for_request(service_tier);

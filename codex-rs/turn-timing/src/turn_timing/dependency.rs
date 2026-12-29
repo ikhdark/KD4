@@ -8,9 +8,8 @@ use codex_protocol::timing::{TurnTimingDependencyGraph, TurnTimingDependencyNode
 use serde_json::Value;
 
 use super::CausalAgentKind;
-use super::labels::{DependencyRelation, ParentJoinBasis};
+use super::labels::DependencyRelation;
 
-mod annotations;
 mod inputs;
 mod projection;
 mod tool_lanes;
@@ -18,7 +17,6 @@ mod tool_lanes;
 use inputs::nested_key;
 pub(super) use inputs::{Attempt, Inputs, handler_lifecycle_is_partial, handler_spans};
 use projection::{RetainedNodes, check_connectivity, insert_handoffs, project_lanes};
-use annotations::repeat_annotations;
 use tool_lanes::tool_lanes;
 
 const MAX_NODES: usize = 8192;
@@ -254,8 +252,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         let (Some(suspended), Some(resumed)) =
             (row["suspendedAtNs"].as_u64(), row["resumedAtNs"].as_u64())
         else { continue; };
-        if row["basis"].as_str().and_then(ParentJoinBasis::from_wire).is_none()
-            || row["parentExecutionId"].as_str() != Some(parent.execution_id.0.as_str())
+        if row["parentExecutionId"].as_str() != Some(parent.execution_id.0.as_str())
             || outer.owner_end || inner.owner_end
             || !(outer.start <= suspended && suspended < resumed)
         {
@@ -265,9 +262,9 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         let child_released_at = inputs.nested_row(child)
             .and_then(|row| row["releasedAtNs"].as_u64())
             .filter(|at| *at / NS_PER_MS * NS_PER_MS == inner.end);
-        // Legacy millisecond stamps are lower edges of buckets. A legacy
-        // relay before the exact resume, or a legacy child release at/before
-        // resume in the same bucket, does not establish order on its own.
+        // Millisecond stamps are lower edges of buckets. Such a relay before
+        // the exact resume, or such a child release at/before resume in the
+        // same bucket, does not establish order on its own.
         if relay_at.is_none() && outer.end < resumed
             && resumed - outer.end < NS_PER_MS
             || child_released_at.is_none() && inner.end <= resumed
@@ -407,11 +404,8 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         // Traversal may only draw conclusions from the untruncated graph.
         check_connectivity(&retained.nodes, &mut reasons);
     }
-    let mut nodes = retained.nodes;
+    let nodes = retained.nodes;
 
-    // Whole-envelope repeat annotations cannot silently become first-fragment
-    // attributions. Keep them in measurementEvidence; apply only unsplit lanes.
-    repeat_annotations(timing, lanes, retry_attempts, &mut nodes);
     Some(TurnTimingDependencyGraph {
         schema_version: 2, complete: reasons.is_empty(), includes_descendants: false,
         clock_domain_id: timeline.clock_domain_id.clone(), started_at_ns: timeline.started_at_ns,

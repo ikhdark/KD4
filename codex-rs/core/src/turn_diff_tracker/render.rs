@@ -132,21 +132,15 @@ impl TurnDiffTracker {
         self.patch_modes.get(path).map(String::as_str)
     }
 
-
     pub(super) fn display_path(&self, path: &TrackedPath) -> String {
-        let display = self.relative_workspace_path(path).unwrap_or_else(|| {
+        self.relative_workspace_path(path).unwrap_or_else(|| {
             self.native_patch_paths
                 .get(path)
                 .and_then(Option::as_ref)
                 .map_or(path.path.as_path(), |native| native.as_path())
                 .to_string_lossy()
                 .into_owned()
-        });
-        if self.display_roots_by_environment.len() > 1 && !path.environment_id.is_empty() {
-            format!("{}/{display}", path.environment_id)
-        } else {
-            display
-        }
+        })
     }
 
     /// Review display only; never a replay target. None when no exact absolute
@@ -158,27 +152,22 @@ impl TurnDiffTracker {
             None => return None,
         };
         let text = native.to_str()?;
-        Some(if cfg!(windows) { text.replace('\\', "/") } else { text.to_string() })
+        Some(text.replace('\\', "/"))
     }
 
     pub(super) fn relative_workspace_path(&self, path: &TrackedPath) -> Option<String> {
         let relative = if let Some(native) = self.native_patch_paths.get(path)
-            && let Some(cwd) = self.native_patch_cwds.get(&path.environment_id)
+            && let Some(cwd) = &self.native_patch_cwd
         {
             native.as_ref()?.as_path().strip_prefix(cwd.as_path()).ok()?
         } else {
-            match self.display_roots_by_environment.get(&path.environment_id) {
+            match &self.display_root {
                 Some(root) => path.path.strip_prefix(root).ok()?,
                 None if path.path.is_relative() => &path.path,
                 None => return None,
             }
         };
-        let text = relative.to_str()?;
-        let relative = if cfg!(windows) {
-            text.replace('\\', "/")
-        } else {
-            text.to_string()
-        };
+        let relative = relative.to_str()?.replace('\\', "/");
         // Never save an absolute or parent-traversing machine replay target.
         if relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
             return None;

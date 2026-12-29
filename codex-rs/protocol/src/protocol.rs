@@ -15,7 +15,6 @@ use ts_rs::TS;
 
 use crate::approvals::ElicitationRequestEvent;
 use crate::plan_tool::UpdatePlanArgs;
-use crate::request_permissions::RequestPermissionsEvent;
 
 mod agent_status;
 mod context_markers;
@@ -37,7 +36,7 @@ pub use rollout::{
     ReasoningGenerationItem, RolloutItem, RolloutLine, SamplingBoundaryItem,
     SamplingTimingCheckpoint, SessionDiagnosticsItem, ToolManifestDeltaEntry,
     ToolManifestDeltaRemoval, ToolManifestItem, TruncationPolicy, TurnContextItem,
-    TurnContextNetworkItem, TurnContextProvenance, ValidationAttempt, WorldStateItem,
+    TurnContextProvenance, WorldStateItem,
 };
 pub use session::{
     DiagnosticOrigin, DiagnosticOrigins, GitInfo, GitSha, InitialHistory, ResumedHistory,
@@ -45,26 +44,26 @@ pub use session::{
     SessionSource, SessionTokenMeasurement, SubAgentSource, ThreadSource,
 };
 pub use submission::{
-    AdditionalContextEntry, AdditionalContextKind, AgentProgressSnapshot, AskForApproval,
+    AdditionalContextEntry, AdditionalContextKind, AskForApproval,
     GranularApprovalConfig, InterAgentCommunication, Op, SortDirection,
     Submission, ThreadRelationFilter, ThreadSettingsAppliedEvent, ThreadSettingsOverrides,
     ThreadSettingsSnapshot, ThreadSortKey, W3cTraceContext,
 };
 pub use tool_events::{
-    Chunk, ExecCommandOutputDeltaEvent, ExecCommandSource, ExecCommandStatus, ExecOutputStream,
+    ExecCommandOutputDeltaEvent, ExecCommandSource, ExecCommandStatus, ExecOutputStream,
     FileChange, HookCompletedEvent, HookEventName, HookExecutionMode, HookHandlerType,
     HookOutputEntry, HookOutputEntryKind, HookRunStatus, HookRunSummary, HookScope, HookSource,
     HookStartedEvent, HookTrustStatus, McpInvocation, McpStartupCompleteEvent, McpStartupFailure,
     McpStartupStatus, McpStartupUpdateEvent, McpToolCallProgressEvent, PatchApplyStatus,
-    PatchApplyUpdatedEvent, ReviewCodeLocation, ReviewDecision, ReviewFinding, ReviewLineRange,
-    ReviewOutputEvent, ReviewTarget, TerminalInteractionEvent, TurnDiffEvent,
+    PatchApplyUpdatedEvent, ReviewDecision,
+    TerminalInteractionEvent, TurnDiffEvent,
     new_mcp_startup_attempt_id,
 };
 pub use turn::{
-    AcceptedFinalMessage, AcceptedFinalMessageOrigin, HarnessPhase, SurfacedToolResult,
+    AcceptedFinalMessage, AcceptedFinalMessageOrigin, HarnessPhase, NOT_VERIFIED_COMPLETION, SurfacedToolResult,
     TurnAbortReason, TurnAbortedEvent, TurnCompleteEvent, TurnCompletionAssessment,
-    TurnExecutionStopCause, TurnFinalAnswer, TurnFinalRenderAck, TurnFinalTail,
-    TurnPhaseChangedEvent, TurnRequiredEvidenceFrontier, TurnStartedEvent, TurnTaskDisposition,
+    TurnExecutionStopCause, TurnFinalAnswer, TurnFinalTail,
+    TurnPhaseChangedEvent, TurnStartedEvent, TurnTaskDisposition,
     TurnValidationUncertainty,
 };
 pub use usage::{
@@ -96,13 +95,10 @@ pub use item_events::ItemStartedEvent;
 pub use item_events::RawResponseItemEvent;
 pub use item_events::ReasoningContentDeltaEvent;
 pub use item_events::ReasoningRawContentDeltaEvent;
-pub use model_notices::ModelRerouteEvent;
-pub use model_notices::ModelRerouteReason;
 pub use model_notices::ModelVerification;
 pub use model_notices::ModelVerificationEvent;
 pub use model_notices::SafetyBufferingEvent;
 pub use model_notices::TurnModerationMetadataEvent;
-pub use notices::DeprecationNoticeEvent;
 pub use notices::WarningEvent;
 pub use product::Product;
 
@@ -127,21 +123,6 @@ pub use crate::approvals::ApplyPatchApprovalRequestEvent;
 pub use crate::approvals::ElicitationAction;
 pub use crate::approvals::ExecApprovalRequestEvent;
 pub use crate::approvals::ExecPolicyAmendment;
-pub use crate::approvals::NetworkApprovalContext;
-pub use crate::approvals::NetworkApprovalProtocol;
-pub use crate::approvals::NetworkPolicyAmendment;
-pub use crate::approvals::NetworkPolicyRuleAction;
-pub use crate::permissions::FileSystemAccessMode;
-pub use crate::permissions::FileSystemPath;
-pub use crate::permissions::FileSystemSandboxEntry;
-pub use crate::permissions::FileSystemSandboxKind;
-pub use crate::permissions::FileSystemSandboxPolicy;
-pub use crate::permissions::FileSystemSpecialPath;
-pub use crate::permissions::NetworkSandboxPolicy;
-pub use crate::permissions::legacy::NetworkAccess;
-pub use crate::permissions::legacy::SandboxPolicy;
-pub use crate::permissions::legacy::WritableRoot;
-pub use crate::request_permissions::RequestPermissionsArgs;
 pub use crate::request_user_input::RequestUserInputEvent;
 pub use crate::timing::profile::DeterministicContinuationClass;
 pub use crate::timing::profile::DeterministicContinuationHostAction;
@@ -208,9 +189,6 @@ pub enum EventMsg {
     /// indicates the turn continued but the user should still be notified.
     Warning(WarningEvent),
 
-    /// Model routing changed from the requested model to a different model.
-    ModelReroute(ModelRerouteEvent),
-
     /// Backend recommends additional account verification for this turn.
     ModelVerification(ModelVerificationEvent),
 
@@ -238,10 +216,6 @@ pub enum EventMsg {
     #[serde(rename = "task_complete")]
     TurnComplete(TurnCompleteEvent),
 
-    /// Closes imported historical context without asserting source completion.
-    /// Completion timestamps, errors, and native execution timings are absent.
-    ImportedTurnClosed(TurnCompleteEvent),
-
     /// Usage update for the current session, including totals and last turn.
     /// Optional means unknown — UIs should not display when `None`.
     TokenCount(TokenCountEvent),
@@ -268,17 +242,11 @@ pub enum EventMsg {
 
     ExecApprovalRequest(ExecApprovalRequestEvent),
 
-    RequestPermissions(RequestPermissionsEvent),
-
     RequestUserInput(RequestUserInputEvent),
 
     ElicitationRequest(ElicitationRequestEvent),
 
     ApplyPatchApprovalRequest(ApplyPatchApprovalRequestEvent),
-
-    /// Notification advising the user that something they are using has been
-    /// deprecated and should be phased out.
-    DeprecationNotice(DeprecationNoticeEvent),
 
     /// Notification that a model stream experienced an error or disconnect
     /// and the system is handling it (e.g., retrying with backoff).

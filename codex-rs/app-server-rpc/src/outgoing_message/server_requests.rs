@@ -17,7 +17,6 @@ use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_protocol::ThreadId;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -63,11 +62,7 @@ impl PendingCallbackRegistry {
         self.remove_entry(id).map(|(_, entry)| entry)
     }
 
-    fn remove_connection(
-        &mut self,
-        connection_id: ConnectionId,
-        publication_stopped: bool,
-    ) -> Vec<PendingCallbackEntry> {
+    fn remove_connection(&mut self, connection_id: ConnectionId) -> Vec<PendingCallbackEntry> {
         let mut orphaned = Vec::new();
         if let Some(ids) = self.requests_by_connection.remove(&connection_id) {
             for id in ids {
@@ -75,9 +70,7 @@ impl PendingCallbackRegistry {
                 entry.delivered_connection_ids.remove(&connection_id);
                 entry.publication_fences.remove(&connection_id);
                 entry.connection_ids.remove(&connection_id);
-                // Once publication is frozen, even a picker can no longer reattach.
                 if entry.connection_ids.is_empty()
-                    && (entry.artifact_picker_deadline.is_none() || publication_stopped)
                     && let Some(entry) = self.remove(&id)
                 {
                     orphaned.push(entry);
@@ -129,22 +122,12 @@ struct PendingCallbackEntry {
     callback: oneshot::Sender<ClientRequestResult>,
     thread_id: Option<ThreadId>,
     request: Arc<ServerRequest>,
-    /// Present only for a host-owned picker; its original turn owns expiry.
-    artifact_picker_deadline: Option<tokio::time::Instant>,
     /// Selected recipients plus replay targets, used for publication and retirement.
     connection_ids: HashSet<ConnectionId>,
     /// Successful initial or replay publication; only these peers may settle the callback.
     delivered_connection_ids: HashSet<ConnectionId>,
     // On split lanes the resolution must follow the latest replay to this route.
     publication_fences: HashMap<ConnectionId, Arc<StdMutex<Option<super::RoutePublicationFence>>>>,
-}
-
-impl PendingCallbackEntry {
-    fn artifact_picker_expired(&self) -> bool {
-        self.artifact_picker_deadline
-            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-    }
-
 }
 
 pub(super) struct PendingCallbackRegistration {
@@ -176,20 +159,6 @@ impl ThreadScopedOutgoingMessageSender {
     /// Claim an unanswered request without racing an admitted client reply.
     pub fn cancel_request_sync(&self, id: &RequestId) -> bool {
         self.outgoing.cancel_request_sync(id)
-    }
-
-    pub fn track_effective_permissions_approval_response(
-        &self,
-        request_id: RequestId,
-        response: RequestPermissionsResponse,
-    ) {
-        self.outgoing
-            .analytics_events_client
-            .track_effective_permissions_approval_response(
-                now_unix_timestamp_ms(),
-                request_id,
-                response,
-            );
     }
 
     pub async fn abort_pending_server_requests(&self) {
@@ -228,12 +197,10 @@ impl OutgoingMessageSender {
                 .lock()
                 .await
                 .remove_connection(connection_id);
-            let mut request_id_to_callback = self
-                .request_id_to_callback
+            self.request_id_to_callback
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let publication_stopped = self.request_publication_stopped.is_cancelled();
-            request_id_to_callback.remove_connection(connection_id, publication_stopped)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_connection(connection_id)
         };
         for entry in orphaned_entries {
             let request_id = entry.request.id().clone();
@@ -363,9 +330,7 @@ impl OutgoingMessageSender {
         let Some(entry) = request_id_to_callback.get(id) else {
             return TakeCallbackResult::Missing;
         };
-        if !entry.delivered_connection_ids.contains(&connection_id)
-            || entry.artifact_picker_expired()
-        {
+        if !entry.delivered_connection_ids.contains(&connection_id) {
             return TakeCallbackResult::Unauthorized;
         }
         match request_id_to_callback.remove_entry(id) {

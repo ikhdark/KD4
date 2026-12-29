@@ -2,8 +2,6 @@
 
 use std::io;
 
-use http::StatusCode;
-
 use crate::BuildRouteAwareHttpClientError;
 
 /// Error returned when selecting a route or constructing its pooled HTTP client.
@@ -67,18 +65,6 @@ impl RouteAwareRequestError {
         }
     }
 
-    pub fn status(&self) -> Option<StatusCode> {
-        match self {
-            Self::Request(error) => error.status(),
-            Self::Route(_)
-            | Self::Build(_)
-            | Self::UnsupportedRedirectScheme(_)
-            | Self::RedirectRefused
-            | Self::TooManyRedirects
-            | Self::Timeout => None,
-        }
-    }
-
     pub fn is_builder(&self) -> bool {
         matches!(self, Self::Build(_)) || matches!(self, Self::Request(error) if error.is_builder())
     }
@@ -89,14 +75,6 @@ impl RouteAwareRequestError {
 
     pub fn is_connect(&self) -> bool {
         matches!(self, Self::Request(error) if error.is_connect())
-    }
-
-    pub fn is_body(&self) -> bool {
-        matches!(self, Self::Request(error) if error.is_body())
-    }
-
-    pub fn is_request(&self) -> bool {
-        matches!(self, Self::Request(error) if error.is_request())
     }
 
     /// Removes a request URL from the underlying transport error before it is logged or returned.

@@ -33,32 +33,8 @@ pub(super) enum ShutdownAction {
     Finish,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ShutdownSignal {
-    Forceable,
-}
-
-pub(super) async fn shutdown_signal() -> IoResult<ShutdownSignal> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = terminate.recv() => {},
-        }
-        Ok(ShutdownSignal::Forceable)
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .map(|_| ShutdownSignal::Forceable)
-}
-
-pub(super) async fn startup_shutdown_signal(
-    signal: impl std::future::Future<Output = IoResult<()>>,
-) {
-    if let Err(error) = signal.await {
+pub(super) async fn startup_shutdown_signal() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::warn!(target: APP_SERVER_LOG_TARGET, %error, "startup shutdown signal listener failed; continuing admission without it");
         std::future::pending::<()>().await;
     }
@@ -75,14 +51,11 @@ impl ShutdownState {
 
     pub(super) fn on_signal(
         &mut self,
-        signal: ShutdownSignal,
         connection_count: usize,
         running_turn_count: usize,
     ) {
         if self.requested {
-            if matches!(signal, ShutdownSignal::Forceable) {
-                self.forced = true;
-            }
+            self.forced = true;
             return;
         }
 
@@ -142,7 +115,7 @@ impl ShutdownState {
     pub(super) async fn finish_cleanup(
         &mut self,
         cleanup: impl std::future::Future<Output = ()>,
-        signal: impl std::future::Future<Output = IoResult<ShutdownSignal>>,
+        signal: impl std::future::Future<Output = IoResult<()>>,
     ) {
         if self.forced {
             return;
@@ -156,7 +129,7 @@ impl ShutdownState {
             biased;
             result = &mut signal, if !self.signal_listener_failed => {
                 match result {
-                    Ok(ShutdownSignal::Forceable) => {
+                    Ok(()) => {
                         self.forced = true;
                         warn!(target: APP_SERVER_LOG_TARGET, "shutdown signal during cleanup; forcing restart");
                     }

@@ -9,18 +9,15 @@ use codex_config::config_toml::DEFAULT_HIDE_AGENT_REASONING;
 use codex_config::config_toml::DEFAULT_SHOW_RAW_AGENT_REASONING;
 use codex_config::validate_openai_base_url;
 use codex_exec_server::ExecutorFileSystem;
-use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use codex_features::Feature;
-use codex_features::MIN_EMPTY_YIELD_TIME_MS;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::WebSearchConfig;
 use codex_protocol::models::ActivePermissionProfile;
-use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::PathUri;
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -32,41 +29,31 @@ use super::PermissionProfileSnapshot;
 use super::PermissionProfileState;
 use super::Permissions;
 use super::dedupe_absolute_paths;
-use super::is_builtin_permission_profile_name;
 use super::mcp::constrain_mcp_servers;
 use super::multi_agent_v2::resolve_multi_agent_v2_config;
 use super::otel;
-use super::permission_profile_catalog::permission_profile_catalog_from_permissions;
-use super::permissions::compile_permission_profile_selection;
-use super::permissions::validate_user_permission_profile_names;
 use super::resolve_sqlite_home_env;
-use super::resolve_tool_suggest_config;
+use crate::config::permission_admission::refuse_defined_profiles;
 use crate::config::permission_selection::DefaultPermissions;
-use crate::config::permission_selection::merge_managed_permission_profiles;
 use crate::config::permission_selection::resolve_default_permissions;
 use crate::config::active_project::locate_active_project;
 use crate::config::approval_policy::decide_approval_policy;
-use crate::config_lock::ConfigLockFlags;
 
-fn apply_requirement_constrained_value<T>(
-    field_name: &'static str,
-    configured_value: T,
-    constrained_value: &mut ConstrainedWithSource<T>,
+fn apply_required_approval_policy(
+    configured_value: AskForApproval,
+    constrained_value: &mut ConstrainedWithSource<AskForApproval>,
     startup_warnings: &mut Vec<String>,
-) -> std::io::Result<bool>
-where
-    T: Clone + std::fmt::Debug + Send + Sync,
-{
+) -> std::io::Result<()> {
     if let Err(err) = constrained_value.set(configured_value) {
-        let fallback_value = constrained_value.get().clone();
+        let fallback_value = constrained_value.value();
         tracing::warn!(target: "codex_core::config",
             error = %err,
             ?fallback_value,
             requirement_source = ?constrained_value.source,
-            "configured value is disallowed by requirements; falling back to required value for {field_name}"
+            "configured value is disallowed by requirements; falling back to required value for approval_policy"
         );
         let message = format!(
-            "Configured value for `{field_name}` is disallowed by requirements; falling back to required value {fallback_value:?}. Details: {err}"
+            "Configured value for `approval_policy` is disallowed by requirements; falling back to required value {fallback_value:?}. Details: {err}"
         );
         startup_warnings.push(message);
 
@@ -74,20 +61,20 @@ where
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
-                    "configured value for `{field_name}` is disallowed by requirements ({err}); fallback to a requirement-compliant value also failed ({fallback_err})"
+                    "configured value for `approval_policy` is disallowed by requirements ({err}); fallback to a requirement-compliant value also failed ({fallback_err})"
                 ),
             )
         })?;
-        return Ok(true);
     }
 
-    Ok(false)
+    Ok(())
 }
 
 /// Pure checks shared by config loading and pre-commit validation.
 pub fn validate_runtime_settings(
     cfg: &ConfigToml,
 ) -> std::io::Result<(super::MultiAgentV2Config, Option<String>)> {
+    refuse_defined_profiles(cfg.permissions.as_ref())?;
     let multi_agent_v2 = resolve_multi_agent_v2_config(cfg);
     let openai_base_url = cfg.openai_base_url.as_deref()
         .map(validate_openai_base_url)
@@ -123,8 +110,6 @@ impl Config {
         // Config.
         let ConfigRequirements {
             approval_policy: mut constrained_approval_policy,
-            permission_profile: constrained_permission_profile,
-            windows_sandbox_mode: _,
             allow_managed_hooks_only: _,
             allow_appshots: _,
             allow_remote_control: _,
@@ -137,13 +122,10 @@ impl Config {
             marketplaces: _,
             exec_policy: _,
             enforce_residency,
-            network: _,
-            filesystem: _,
         } = config_layer_stack.requirements().clone();
 
         let mut startup_warnings = config_layer_stack
             .startup_warnings()
-            .unwrap_or_default()
             .to_vec();
 
         let session_config_overrides = Arc::new(overrides.clone());
@@ -155,7 +137,6 @@ impl Config {
             headless_approval_policy,
             default_permissions: default_permissions_override,
             service_tier: service_tier_override,
-            codex_self_exe,
             base_instructions,
             developer_instructions,
             personality,
@@ -173,7 +154,6 @@ impl Config {
             );
         }
 
-        let tool_suggest = resolve_tool_suggest_config(&cfg, &config_layer_stack);
         let features = ManagedFeatures::from_config_toml(&cfg, feature_requirements)?;
         let (resolved_cwd, requested_additional_writable_roots, active_project) =
             locate_active_project(
@@ -186,8 +166,7 @@ impl Config {
             )
             .await?;
         let requirements_toml = config_layer_stack.requirements_toml();
-        let profiles = merge_managed_permission_profiles(cfg.permissions.as_ref(), requirements_toml)?;
-        validate_user_permission_profile_names(profiles.as_ref())?;
+        let (multi_agent_v2, openai_base_url) = validate_runtime_settings(&cfg)?;
         let mut workspace_roots = workspace_roots_override.unwrap_or_else(|| {
             let mut workspace_roots = vec![resolved_cwd.clone()];
             workspace_roots.extend(requested_additional_writable_roots);
@@ -200,88 +179,35 @@ impl Config {
                 "a persisted permission profile conflicts with an explicit default_permissions override",
             ));
         }
-        let (selection, validated_profile_id, explicit_permissions_trust_project) =
+        let (selection, explicit_permissions_trust_project) =
             if let Some(snapshot) = persisted_permission_profile.as_ref() {
-                // A persisted policy is not a new grant of project trust and its
-                // name may no longer resolve to the same definition on disk.
-                (snapshot.clone(), None, false)
+                // A persisted policy is not a new grant of project trust.
+                (snapshot.clone(), false)
             } else {
-                let DefaultPermissions { profile_id, selected } = resolve_default_permissions(
-                    profiles.as_ref(),
-                    default_permissions_override.as_deref(),
-                    cfg.default_permissions.as_deref(),
-                    requirements_toml,
-                    &mut startup_warnings,
-                )?;
-                let warnings_start = startup_warnings.len();
-                let compiled = compile_permission_profile_selection(
-                        profiles.as_ref(),
-                        profile_id,
-                        resolved_cwd.as_path(),
+                let DefaultPermissions { profile_id, permission_profile, selected } =
+                    resolve_default_permissions(
+                        default_permissions_override.as_deref(),
+                        cfg.default_permissions.as_deref(),
+                        requirements_toml,
                         &mut startup_warnings,
-                    );
-                for message in &startup_warnings[warnings_start..] {
-                    tracing::warn!(target: "codex_core::config::permissions", "{message}");
-                }
-                let (permission_profile, mut profile_workspace_roots) = compiled?;
-                dedupe_absolute_paths(&mut profile_workspace_roots);
-                if codex_sandboxing::is_retrieval_profile(profile_id) {
-                    if workspace_roots.as_slice() != std::slice::from_ref(&resolved_cwd)
-                        || profile_workspace_roots.as_slice() != std::slice::from_ref(&resolved_cwd)
-                    {
-                        return Err(std::io::Error::new(
-                            ErrorKind::PermissionDenied, "retrieval requires exactly the fixture workspace",
-                        ));
-                    }
-                    codex_sandboxing::bind_retrieval_fixture(
-                        profile_id, &permission_profile, resolved_cwd.as_path(), codex_home.as_path(),
                     )?;
-                }
                 let trusts_project = selected
                     && default_permissions_override
                         .as_deref()
                         .or(cfg.default_permissions.as_deref())
-                        .is_none_or(|requested| requested == profile_id)
-                    && match &permission_profile {
-                        PermissionProfile::Disabled => true,
-                        PermissionProfile::Managed { .. } => permission_profile
-                            .clone()
-                            .materialize_project_roots_with_workspace_roots(&workspace_roots)
-                            .file_system_sandbox_policy()
-                            .can_write_path_with_cwd(resolved_cwd.as_path(), resolved_cwd.as_path()),
-                        PermissionProfile::External { .. } => false,
-                    };
-                let active = ActivePermissionProfile {
-                    id: profile_id.to_string(),
-                    extends: profiles
-                        .as_ref()
-                        .and_then(|profiles| profiles.entries.get(profile_id))
-                        .and_then(|profile| profile.extends.clone()),
-                };
+                        .is_none_or(|requested| requested == profile_id);
                 (
-                    PermissionProfileSnapshot::active_with_profile_workspace_roots(
+                    PermissionProfileSnapshot {
                         permission_profile,
-                        active,
-                        profile_workspace_roots,
-                    ),
-                    Some(profile_id),
+                        active_permission_profile: Some(ActivePermissionProfile::new(profile_id)),
+                    },
                     trusts_project,
                 )
             };
         let permission_profile_state = PermissionProfileState::from_config_selection(
-            constrained_permission_profile.value,
             selection,
             requirements_toml.allowed_permission_profiles.clone(),
         )?;
-        let custom_permission_profiles = permission_profile_catalog_from_permissions(
-            &config_layer_stack,
-            profiles.as_ref(),
-            resolved_cwd.as_path(),
-            validated_profile_id.map(|id| (id, permission_profile_state.permission_profile())),
-        )?
-        .into_iter()
-        .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
-        .collect();
         let approval_policy = decide_approval_policy(
             &cfg,
             &constrained_approval_policy,
@@ -290,32 +216,11 @@ impl Config {
             &active_project,
         );
         let web_search_config = resolve_web_search_config(&cfg);
-        let (multi_agent_v2, openai_base_url) = validate_runtime_settings(&cfg)?;
 
-        let base_instructions = match base_instructions {
-            Some(instructions) => Some(instructions),
-            None => Self::try_read_non_empty_file(
-                fs,
-                cfg.model_instructions_file.as_ref(),
-                "model instructions file",
-            )
-            .await?
-            .or_else(|| cfg.instructions.clone()),
-        };
+        let base_instructions = base_instructions.or(cfg.instructions);
 
         let shell_environment_policy = cfg.shell_environment_policy.into();
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(DEFAULT_ALLOW_LOGIN_SHELL);
-
-        let agent_interrupt_message_enabled = cfg
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.interrupt_message)
-            .unwrap_or(true);
-        let background_terminal_max_timeout = cfg
-            .background_terminal_max_timeout
-            .unwrap_or(DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
-            .max(MIN_EMPTY_YIELD_TIME_MS);
-
         let forced_chatgpt_workspace_id = cfg
             .forced_chatgpt_workspace_id
             .clone()
@@ -330,7 +235,6 @@ impl Config {
             .filter(|values| !values.is_empty());
 
         let model = model.or(cfg.model);
-        let notices = cfg.notice.unwrap_or_default();
         let service_tier = match service_tier_override {
             Some(Some(service_tier)) => Some(service_tier),
             Some(None) => Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()),
@@ -354,30 +258,13 @@ impl Config {
                     .then_some(Personality::Pragmatic)
             });
 
-        let log_dir = cfg
-            .log_dir
-            .as_ref()
-            .map(AbsolutePathBuf::to_path_buf)
-            .unwrap_or_else(|| codex_home.join("log").to_path_buf());
         let sqlite_home = cfg
             .sqlite_home
             .as_ref()
             .map(AbsolutePathBuf::to_path_buf)
             .or_else(|| resolve_sqlite_home_env(&resolved_cwd))
             .unwrap_or_else(|| codex_home.to_path_buf());
-        if let Some(fixture) = codex_sandboxing::retrieval_fixture()
-            && (fixture.root() != resolved_cwd.as_path()
-                || workspace_roots.as_slice() != std::slice::from_ref(&resolved_cwd)
-                || sqlite_home != codex_home.as_path().join("sqlite")
-                || fixture.root().parent() != codex_home.as_path().parent()
-                || codex_home.as_path().file_name() != Some("home".as_ref()))
-        {
-            return Err(std::io::Error::new(
-                ErrorKind::PermissionDenied, "retrieval workspace or private home changed",
-            ));
-        }
-        apply_requirement_constrained_value(
-            "approval_policy",
+        apply_required_approval_policy(
             approval_policy,
             &mut constrained_approval_policy,
             &mut startup_warnings,
@@ -385,11 +272,6 @@ impl Config {
         let mcp_servers = constrain_mcp_servers(cfg.mcp_servers.clone(), mcp_servers.as_ref())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
 
-        let config_lock_settings = cfg
-            .debug
-            .as_ref()
-            .and_then(|debug| debug.config_lockfile.as_ref());
-        let config_lock_flags = ConfigLockFlags::resolve(config_lock_settings);
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let config = Self {
             model,
@@ -398,17 +280,15 @@ impl Config {
                 .model_auto_compact_token_limit_scope
                 .unwrap_or(AutoCompactTokenLimitScope::BodyAfterPrefix),
             cwd: resolved_cwd,
-            workspace_roots: workspace_roots.clone(),
+            workspace_roots,
             startup_warnings,
             permissions: Permissions {
                 approval_policy: constrained_approval_policy.value,
                 permission_profile_state,
-                workspace_roots,
                 allow_login_shell,
                 shell_environment_policy,
             },
             explicit_permissions_trust_project,
-            custom_permission_profiles,
             enforce_residency: enforce_residency.value,
             base_instructions,
             personality,
@@ -418,41 +298,14 @@ impl Config {
 
             mcp_servers,
             project_doc_max_bytes: cfg.project_doc_max_bytes.unwrap_or(AGENTS_MD_MAX_BYTES),
-            project_doc_fallback_filenames: cfg
-                .project_doc_fallback_filenames
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|name| {
-                    let trimmed = name.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    }
-                })
-                .collect(),
-            tool_output_token_limit: cfg.tool_output_token_limit,
-            validation_mode: cfg.validation_mode.unwrap_or_default(),
             completed_tool_history_projection: true,
             pressure_reasoning_retirement: true,
-            agent_interrupt_message_enabled,
             codex_home,
             sqlite_home,
-            log_dir,
-            config_lock_export_dir: config_lock_settings
-                .and_then(|config_lock| config_lock.export_dir.clone()),
-            config_lock_allow_codex_version_mismatch: config_lock_flags
-                .allow_codex_version_mismatch,
-            config_lock_save_fields_resolved_from_model_catalog: config_lock_flags
-                .save_fields_resolved_from_model_catalog,
-            config_lock_toml: None,
-            config_lock_user_config_file: None,
             config_layer_stack: Arc::new(config_layer_stack),
             session_config_overrides,
             persisted_permission_profile,
-            extra_config: None,
             bypass_hook_trust,
-            codex_self_exe,
 
             hide_agent_reasoning: cfg
                 .hide_agent_reasoning
@@ -469,58 +322,16 @@ impl Config {
                     .unwrap_or(DEFAULT_CHATGPT_BASE_URL),
             ),
             openai_base_url,
-            experimental_thread_config_endpoint: cfg.experimental_thread_config_endpoint,
             forced_chatgpt_workspace_id,
             web_search_config,
-            background_terminal_max_timeout,
             multi_agent_v2,
             features,
-            suppress_unstable_features_warning: cfg
-                .suppress_unstable_features_warning
-                .unwrap_or(false),
             active_project,
-            notices,
             analytics_enabled: cfg.analytics.as_ref().and_then(|a| a.enabled),
-            tool_suggest,
-            tui_terminal_title: cfg.tui.as_ref().and_then(|t| t.terminal_title.clone()),
             otel,
         };
         Ok(config)
         })
         .await
-    }
-
-    /// If `path` is `Some`, attempts to read the file at the given path and
-    /// returns its contents as a trimmed `String`. If the file is empty, or
-    /// is `Some` but cannot be read, returns an `Err`.
-    async fn try_read_non_empty_file(
-        fs: &dyn ExecutorFileSystem,
-        path: Option<&AbsolutePathBuf>,
-        context: &str,
-    ) -> std::io::Result<Option<String>> {
-        let Some(path) = path else {
-            return Ok(None);
-        };
-
-        let path_uri = PathUri::from_abs_path(path);
-        let contents = fs
-            .read_file_text(&path_uri)
-            .await
-            .map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("failed to read {context} {}: {e}", path.display()),
-                )
-            })?;
-
-        let s = contents.trim().to_string();
-        if s.is_empty() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{context} is empty: {}", path.display()),
-            ))
-        } else {
-            Ok(Some(s))
-        }
     }
 }

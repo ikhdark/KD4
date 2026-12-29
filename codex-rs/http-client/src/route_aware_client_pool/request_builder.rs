@@ -4,8 +4,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures::TryStream;
 use http::HeaderMap;
 use http::HeaderName;
 use http::HeaderValue;
@@ -190,30 +188,12 @@ impl RouteAwareRequestBuilder {
         self
     }
 
-    /// Sets a streaming request body without exposing the underlying HTTP implementation.
-    pub fn body_stream<S>(mut self, stream: S) -> Self
-    where
-        S: TryStream + Send + 'static,
-        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        Bytes: From<S::Ok>,
-    {
-        if let Ok(request) = &mut self.request {
-            *request.body_mut() = Some(reqwest::Body::wrap_stream(stream));
-        }
-        self
-    }
-
     pub async fn send(self) -> Result<reqwest::Response, RouteAwareRequestError> {
-        let result = self.send_tracking_initial_connect(None, &mut false).await;
-        if result.is_ok() {
-            crate::transport::record_headers_received();
-        }
-        result
+        self.send_tracking_initial_connect(&mut false).await
     }
 
     pub(crate) async fn send_tracking_initial_connect(
         self,
-        header_deadline: Option<Instant>,
         initial_request_not_sent: &mut bool,
     ) -> Result<reqwest::Response, RouteAwareRequestError> {
         self.pool
@@ -221,7 +201,6 @@ impl RouteAwareRequestBuilder {
                 self.request?,
                 self.redirect_filter,
                 self.deadline,
-                header_deadline,
                 initial_request_not_sent,
             )
             .await

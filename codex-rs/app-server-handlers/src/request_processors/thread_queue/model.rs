@@ -1,5 +1,4 @@
 use super::queue_error;
-use super::queue_response_submission;
 use super::validate_queue_submission_content;
 use super::validate_queue_text_spans;
 use codex_app_server_protocol_types::QueuedSubmission;
@@ -59,7 +58,7 @@ impl Queue {
         let mut bytes = payload.len();
         // Once a receipt is evicted, its embedded revision must fence a replay.
         // Preserve the operation being committed and all receipts at the current
-        // revision (possible for no-ops). Evict earlier receipts before legacy
+        // revision (possible for no-ops). Evict earlier receipts before
         // rollback/acceptance evidence.
         let mut evicted_replacements = 0;
         for receipt in &self.replacement_receipts {
@@ -132,7 +131,7 @@ impl Queue {
             )?;
             match encoded {
                 Some(encoded) => Ok(encoded),
-                // Remain compatible if the serializer's layout changes.
+                // The serializer's layout is not the one expected here.
                 None => serde_json::to_string(self).map_err(queue_error),
             }
         }
@@ -285,12 +284,12 @@ impl Queue {
         // A replaceable submission has no client message ID. Reconstruct the
         // original reply without copying prompt bytes into the durable receipt.
         Ok(Some((
-            queue_response_submission(QueuedSubmission {
+            QueuedSubmission {
                 id: params.queued_submission_id.clone(),
                 client_user_message_id: None,
                 input: params.input.clone(),
                 additional_context: None,
-            }),
+            },
             receipt.disposition.pending_submissions_superseded != 0,
         )))
     }
@@ -397,7 +396,7 @@ impl Queue {
         params: ThreadQueueAddParams,
     ) -> Result<(QueuedSubmission, bool), JSONRPCErrorError> {
         if let Some(existing) = self.existing_submission(&params)? {
-            return Ok((queue_response_submission(existing), false));
+            return Ok((existing, false));
         }
         validate_queue_text_spans(&params.input)?;
         validate_queue_submission_content(&params.input)?;
@@ -414,7 +413,6 @@ impl Queue {
         self.task_observations.insert(
             submission.id.clone(),
             QueueTaskObservation {
-                version: 1,
                 accepted_at_unix_ms: crate::request_processors::turn_processor::task_wall_time_ms(),
                 execution_started_at_unix_ms: None,
             },
@@ -448,21 +446,9 @@ impl Queue {
     }
 
     pub(super) fn execution_input(&self, item: &QueuedSubmission) -> Result<Vec<V2UserInput>, JSONRPCErrorError> {
-        let mut execution_input = match self.execution_inputs.get(&item.id) {
-            Some(input) => (**input).clone(),
-            None if item
-                .input
-                .iter()
-                .any(|input| matches!(input, V2UserInput::LocalImage { .. })) =>
-            {
-                return Err(invalid_request(
-                    "queued local image predates immutable snapshots; update the submission before starting it",
-                ));
-            }
-            None => item.input.clone(),
-        };
+        let execution_input = self.execution_inputs.get(&item.id)
+            .map_or_else(|| item.input.clone(), |input| (**input).clone());
         super::validate_queue_submission_content(&execution_input)?;
-        super::retain_valid_text_spans(&mut execution_input);
         Ok(execution_input)
     }
 
@@ -494,7 +480,7 @@ impl Queue {
         Ok(ThreadQueueListResponse {
             data: self.submissions[offset..end]
                 .iter()
-                .map(|submission| queue_response_submission((**submission).clone()))
+                .map(|submission| (**submission).clone())
                 .collect(),
             next_cursor: (end < self.submissions.len()).then(|| format!("{}:{end}", self.revision)),
             snapshot: Some(codex_app_server_protocol_types::ThreadQueueSnapshot {
@@ -531,11 +517,7 @@ impl Queue {
     }
 }
 
-pub(super) const LEGACY_QUEUE_VERSION: u32 = 1;
-
 pub(super) const QUEUE_VERSION: u32 = 2;
-
-pub(super) const GUARDED_QUEUE_VERSION: u32 = 3;
 
 pub(super) const MAX_QUEUE_ENTRIES: usize = 100;
 
@@ -552,7 +534,7 @@ pub(super) const MAX_REPLACEMENT_RECEIPTS: usize = 100;
 
 // A queue mutation only replaces or moves a prompt (including its sealed
 // execution input). Share those immutable values across revisions and reuse
-// only JSON produced by our own serializer, never fragments from an old writer.
+// only JSON that this process serialized, never fragments of a loaded row.
 #[derive(Clone)]
 pub(super) struct QueueContent<T>(Arc<QueueContentInner<T>>);
 
@@ -607,27 +589,21 @@ pub(super) struct Queue {
     pub(super) pending_start: Option<PendingStart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pending_steer: Option<PendingSteer>,
-    #[serde(default)]
     pub(super) accepted: Vec<AcceptedSubmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) rolled_back: Vec<RolledBackSubmission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) replacement_receipts: Vec<ReplacementReceipt>,
     /// Immutable execution inputs; submissions retain original UI/idempotency input.
-    #[serde(default)]
     pub(super) execution_inputs: HashMap<String, QueueContent<Vec<V2UserInput>>>,
     /// Internal observations, not a change to the public queue/turn clock.
-    /// Old persisted entries deliberately have unknown acceptance times.
-    #[serde(default)]
     pub(super) task_observations: HashMap<String, QueueTaskObservation>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct QueueTaskObservation {
-    version: u32,
     pub(super) accepted_at_unix_ms: u64,
-    #[serde(default)]
     pub(super) execution_started_at_unix_ms: Option<u64>,
 }
 
@@ -643,8 +619,8 @@ pub(super) struct PendingStart {
 pub(super) struct PendingSteer {
     pub(super) submission_id: String,
     pub(super) client_user_message_id: String,
-    // The persisted lookup key was historically the target turn ID.
-    // Unkeyed transfers instead get their turn ID from the core receipt.
+    // The turn ID the receipt is stored under. An unkeyed transfer has its own
+    // scope here and gets its turn ID from the core receipt.
     #[serde(rename = "turnId")]
     pub(super) receipt_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,12 +637,11 @@ pub(super) struct AcceptedSubmissionIdentity {
     pub(super) queued_submission_id: String,
     pub(super) client_user_message_id: Option<String>,
     input_sha256: Option<String>,
-    // PathBuf equality ignores some spelling differences. Preserve the old
-    // equality and reply spelling without retaining any prompt or image bytes.
+    // PathBuf equality ignores some spelling differences. Keep that equality and
+    // the spelling for replies without retaining any prompt or image bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     original_paths: Vec<(usize, PathBuf)>,
     pub(super) turn_id: String,
-    #[serde(default)]
     pub(super) steered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) steered_revision: Option<u64>,
@@ -674,20 +649,7 @@ pub(super) struct AcceptedSubmissionIdentity {
     pub(super) steer_metadata_sha256: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PersistedAcceptedSubmission {
-    Compact(AcceptedSubmissionIdentity),
-    #[serde(rename_all = "camelCase")]
-    Legacy {
-        submission: QueuedSubmission,
-        turn_id: String,
-        #[serde(default)]
-        steered: bool,
-    },
-}
-
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(super) struct AcceptedSubmission(pub(super) AcceptedSubmissionIdentity);
 
@@ -724,20 +686,6 @@ impl AcceptedSubmission {
     }
 }
 
-impl<'de> Deserialize<'de> for AcceptedSubmission {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match PersistedAcceptedSubmission::deserialize(deserializer)? {
-            PersistedAcceptedSubmission::Compact(identity) => Ok(Self(identity)),
-            PersistedAcceptedSubmission::Legacy {
-                submission,
-                turn_id,
-                steered,
-            } => Self::from_submission(&submission, turn_id, steered)
-                .map_err(serde::de::Error::custom),
-        }
-    }
-}
-
 pub(super) fn queue_input_sha256(
     input: &[V2UserInput],
     context: Option<&IndexMap<String, super::super::AdditionalContextEntry>>,
@@ -761,7 +709,7 @@ pub(super) fn queue_input_sha256(
         let sorted = context.iter().collect::<std::collections::BTreeMap<_, _>>();
         serde_json::to_writer(&mut writer, &(input, sorted))?;
     } else {
-        // Preserve pre-context accepted and replacement receipt identities.
+        // Input without context keeps the identity of the input alone.
         serde_json::to_writer(&mut writer, input)?;
     }
     Ok(hex::encode(writer.0.finalize()))
@@ -794,7 +742,7 @@ pub(super) struct ReplacementReceipt {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReplacementDisposition {
     queued_submission_id: String,
-    // Since version 1 this value has measured only superseded queue input.
+    // Measures only superseded queue input.
     pending_submissions_superseded: u8,
 }
 
@@ -802,7 +750,7 @@ impl ReplacementDisposition {
     pub(super) fn response(&self) -> ThreadQueueReplaceReceipt {
         ThreadQueueReplaceReceipt {
             queued_submission_id: self.queued_submission_id.clone(),
-            pending_submissions_superseded: Some(self.pending_submissions_superseded),
+            pending_submissions_superseded: self.pending_submissions_superseded,
         }
     }
 }

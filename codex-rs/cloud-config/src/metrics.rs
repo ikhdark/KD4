@@ -130,7 +130,6 @@ pub(crate) fn emit_fetch_final_metric(
             ("trigger", STARTUP_TRIGGER.to_string()),
             ("outcome", outcome.to_string()),
             ("reason", reason.to_string()),
-            // Preserve the legacy budget ordinal; recovery can replay it.
             ("attempt_count", progress.attempt.to_string()),
             ("request_count", progress.request_count.to_string()),
             ("phase", progress.phase.tag().to_string()),

@@ -198,7 +198,6 @@ pub(crate) fn cache_directory_connectors(
     memory::write_cached_directory_connectors_in_memory(
         cache_context.cache_key.clone(),
         Arc::clone(&connectors),
-        CONNECTORS_CACHE_TTL,
     );
     schedule_directory_write(cache_context, connectors);
 }

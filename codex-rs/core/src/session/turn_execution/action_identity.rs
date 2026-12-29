@@ -8,8 +8,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use codex_command_analysis::command_shape::CommandInvocation;
-use crate::validation::ValidationClassification;
-use crate::validation::classify_validation;
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,9 +68,6 @@ pub(super) fn deterministic_action_identity(
     if action.kind != ActionKind::Function {
         return None;
     }
-    if action.value.get("force_fresh").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
     let arguments = action.identity_payload.as_deref()?;
     let action_class = serde_json::to_string(tool_name).ok()?;
     Some(format!("{action_class}\n{arguments}"))
@@ -95,11 +90,6 @@ pub(super) fn structured_action_identity_from_canonical(
             identity,
             class: StructuredActionClass::InvalidArguments,
         });
-    }
-    // Fresh execution must bypass both replay lookup and storage, including
-    // consecutive calls that all explicitly request force_fresh.
-    if canonical.value.get("force_fresh").and_then(Value::as_bool) == Some(true) {
-        return None;
     }
     let class = source_invocation_class_from_canonical(tool_name, payload, canonical);
     let normalized_read = if tool_name_matches(tool_name, "read_file") {
@@ -167,22 +157,11 @@ fn command_invocation(tool_name: &ToolName, arguments: &Value) -> Option<Command
         &tool_name.name,
         script_field,
         arguments.get(script_field).and_then(Value::as_str),
-        arguments.get("kind").and_then(Value::as_str),
         arguments.get("program").and_then(Value::as_str),
         args.as_deref(),
         arguments.get("script_body").and_then(Value::as_str),
     )
     .ok()
-}
-
-pub(super) fn validation_status_from_arguments(tool_name: &ToolName, arguments: &Value) -> bool {
-    let Some(invocation) = command_invocation(tool_name, arguments) else {
-        return false;
-    };
-    matches!(
-        classify_validation(&invocation),
-        ValidationClassification::Validation { leaves, .. } if !leaves.is_empty()
-    )
 }
 
 pub(super) fn is_wait_tool(tool_name: &ToolName) -> bool {
@@ -333,6 +312,12 @@ pub(super) enum StructuredActionClass {
     PreciseSource,
     InvalidArguments,
     Other,
+}
+
+impl StructuredActionClass {
+    pub(super) fn reads_source(self) -> bool {
+        matches!(self, Self::BroadSource | Self::PreciseSource)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

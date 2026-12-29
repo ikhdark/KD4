@@ -14,20 +14,9 @@ pub enum TurnSteerResult {
 pub enum TurnSteerRejectionReason {
     NoActiveTurn,
     ExpectedTurnMismatch,
-    NonSteerableReview,
     NonSteerableCompact,
     EmptyInput,
     InputTooLarge,
-}
-
-#[derive(Clone)]
-pub struct CodexTurnSteerEvent {
-    pub expected_turn_id: Option<String>,
-    pub accepted_turn_id: Option<String>,
-    pub num_input_images: usize,
-    pub result: TurnSteerResult,
-    pub rejection_reason: Option<TurnSteerRejectionReason>,
-    pub created_at: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +29,6 @@ pub enum AnalyticsJsonRpcError {
 pub enum TurnSteerRequestError {
     NoActiveTurn,
     ExpectedTurnMismatch,
-    NonSteerableReview,
     NonSteerableCompact,
 }
 
@@ -55,7 +43,6 @@ impl From<TurnSteerRequestError> for TurnSteerRejectionReason {
         match error {
             TurnSteerRequestError::NoActiveTurn => Self::NoActiveTurn,
             TurnSteerRequestError::ExpectedTurnMismatch => Self::ExpectedTurnMismatch,
-            TurnSteerRequestError::NonSteerableReview => Self::NonSteerableReview,
             TurnSteerRequestError::NonSteerableCompact => Self::NonSteerableCompact,
         }
     }

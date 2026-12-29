@@ -40,7 +40,7 @@ pub(super) async fn commit_accepted_context_baseline(
                 Ok(true) => *context_baseline_committed = true,
                 Ok(false) => {
                     sess.mark_context_baseline_unknown().await;
-                    client_session.invalidate_provider_history_inheritance(
+                    client_session.invalidate_incremental_history(
                         "prepared context did not match the provider-accepted attempt",
                     );
                     return Err(CodexErr::Fatal(
@@ -50,7 +50,7 @@ pub(super) async fn commit_accepted_context_baseline(
                 }
                 Err(err) => {
                     sess.mark_context_baseline_unknown().await;
-                    client_session.invalidate_provider_history_inheritance(
+                    client_session.invalidate_incremental_history(
                         "authoritative context persistence failed after provider acceptance",
                     );
                     return Err(CodexErr::Fatal(format!(

@@ -28,28 +28,6 @@ where
         }
     }
 
-    /// Returns a clone of the cached value for `key`, or computes and inserts it.
-    /// Computation runs without the cache lock, so unrelated lookups and reentrant
-    /// access can proceed. Concurrent misses may compute more than once; an entry
-    /// inserted during computation wins if the cache can be reacquired.
-    pub fn get_or_insert_with(&self, key: K, value: impl FnOnce() -> V) -> V
-    where
-        V: Clone,
-    {
-        if let Some(v) = self.get(&key) {
-            return v;
-        }
-        let v = value();
-        if let Some(mut guard) = self.try_lock() {
-            if let Some(v) = guard.get(&key) {
-                return v.clone();
-            }
-            // Insert and return a clone to keep ownership in the cache.
-            guard.put(key, v.clone());
-        }
-        v
-    }
-
     /// Returns a clone of the cached value corresponding to `key`, if present.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
@@ -68,35 +46,8 @@ where
         guard.put(key, value)
     }
 
-    /// Removes the entry for `key` if it exists and the lock is available.
-    /// Returns `None` on contention or when the key is absent.
-    pub fn remove<Q>(&self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let mut guard = self.try_lock()?;
-        guard.pop(key)
-    }
-
-    /// Clears all entries if the lock is available; otherwise does nothing.
-    /// Use [`Self::with_mut`] if the caller needs to observe completion.
-    pub fn clear(&self) {
-        if let Some(mut guard) = self.try_lock() {
-            guard.clear();
-        }
-    }
-
-    /// Executes `callback` on the stored cache, or returns `None` without calling
-    /// it if the lock is already held. Reentrant cache calls also bypass the
-    /// cache until the callback returns.
-    pub fn with_mut<R>(&self, callback: impl FnOnce(&mut LruCache<K, V>) -> R) -> Option<R> {
-        let mut guard = self.try_lock()?;
-        Some(callback(&mut guard))
-    }
-
-    /// Like [`Self::with_mut`], but a contended lock is retried for a short,
-    /// bounded number of thread yields before giving up. For callers whose
+    /// Runs `callback` with the locked cache. A contended lock is retried for a
+    /// short, bounded number of thread yields before giving up. For callers whose
     /// fallback costs far more than waiting out a holder that only reads or
     /// inserts an entry. Returns `None` if the lock stayed contended.
     pub fn with_mut_after_contention<R>(

@@ -5,9 +5,9 @@ import type { McpServerStartupFailure } from "./McpServerStartupFailure";
 
 export type McpServerStartupCompletedNotification = { threadId: string | null,
 /**
- * Matches the initial statuses for this attempt; absent on older servers.
+ * Matches the initial statuses for this attempt.
  */
-startupAttemptId?: string,
+startupAttemptId: string,
 /**
  * Explicit queued refresh that initiated this startup, when applicable.
  */

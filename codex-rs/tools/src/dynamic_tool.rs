@@ -3,6 +3,7 @@ use crate::parse_tool_input_schema;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
+use codex_protocol::dynamic_tools::RESERVED_RESPONSES_NAMESPACES;
 use codex_protocol::schema_validation::check_input_schema;
 use serde::de::Error as _;
 use std::collections::HashSet;
@@ -20,23 +21,6 @@ fn validate_dynamic_tools_with_seen(
     const DYNAMIC_TOOL_NAMESPACE_MAX_LEN: usize = 64;
     const DYNAMIC_TOOL_NAMESPACE_DESCRIPTION_MAX_LEN: usize = 1024;
     const DYNAMIC_TOOL_IDENTIFIER_PATTERN: &str = "^[a-zA-Z0-9_-]+$";
-    const RESERVED_RESPONSES_NAMESPACES: &[&str] = &[
-        "api_tool",
-        "browser",
-        "computer",
-        "collaboration",
-        "container",
-        "file_search",
-        "functions",
-        "image_gen",
-        "multi_tool_use",
-        "python",
-        "python_user_visible",
-        "submodel_delegator",
-        "terminal",
-        "tool_search",
-        "web",
-    ];
 
     fn escape_identifier_for_error(value: &str) -> String {
         let mut excerpt: String = value.chars().take(64).flat_map(char::escape_default).collect();

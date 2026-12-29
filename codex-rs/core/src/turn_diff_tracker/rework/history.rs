@@ -41,7 +41,6 @@ impl TurnDiffTracker {
     /// Each changed endpoint counts once, including moves and known deletions.
     pub(in crate::turn_diff_tracker) fn record_edit_history(
         &mut self,
-        environment: &str,
         delta: &AppliedPatchDelta,
         call_id: Option<&str>,
     ) {
@@ -55,7 +54,7 @@ impl TurnDiffTracker {
                     continue;
                 }
                 let uri = delta.endpoint_uri(endpoint.path).map(|uri| uri.to_path_buf());
-                let path = TrackedPath::new(environment, uri.as_deref().unwrap_or(endpoint.path));
+                let path = TrackedPath::new(uri.as_deref().unwrap_or(endpoint.path));
                 let previous = history.last_this_turn.insert(path.clone(), self.next_owned_operation);
                 let mut files = history.files();
                 let file = files.entry(path).or_default();

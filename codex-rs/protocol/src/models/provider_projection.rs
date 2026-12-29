@@ -123,7 +123,7 @@ impl ResponseItem {
     }
 }
 
-/// Provider-only projection. Keep legacy text-only reasoning out of model
+/// Provider-only projection. Keep text-only reasoning out of model
 /// requests while retaining the accepted items for local history and replay.
 pub struct ProviderItem<'a>(pub &'a ResponseItem);
 

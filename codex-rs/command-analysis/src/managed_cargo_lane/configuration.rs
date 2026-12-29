@@ -8,7 +8,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::rejected;
 use super::target_options::TargetOptions;
 
 const BUILD_DIR_TEMPLATE_UNRESOLVED: &str =
@@ -18,13 +17,7 @@ const MEMBERSHIP_UNPROVEN: &str =
 
 pub(super) fn env_value<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     env.iter()
-        .find(|(name, _)| {
-            if cfg!(windows) {
-                name.eq_ignore_ascii_case(key)
-            } else {
-                name.as_str() == key
-            }
-        })
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
         .map(|(_, value)| value.as_str())
 }
 
@@ -80,15 +73,13 @@ impl ConfigDirectory {
             .replace("{workspace-root}", &workspace.to_string_lossy());
         if value.contains("{cargo-cache-home}") {
             let home =
-                home.ok_or_else(|| rejected("Cannot resolve Cargo home in build.build-dir."))?;
+                home.ok_or_else(|| "Cannot resolve Cargo home in build.build-dir.".to_owned())?;
             value = value.replace("{cargo-cache-home}", &home.to_string_lossy());
         }
         // Do not invent Cargo's workspace-path hash or miss a junction at the
         // real expanded path. A literal override can resolve this uncertainty.
         if value.contains(['{', '}']) {
-            return Err(rejected(
-                BUILD_DIR_TEMPLATE_UNRESOLVED,
-            ));
+            return Err(BUILD_DIR_TEMPLATE_UNRESOLVED.to_owned());
         }
         Ok(self.base.join(value))
     }
@@ -159,7 +150,7 @@ pub(super) fn cargo_home(cwd: &Path, env: &HashMap<String, String>) -> Option<Pa
         .filter(|path| !path.is_empty())
         .map(|path| cwd.join(path))
         .or_else(|| {
-            env_value(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            env_value(env, "USERPROFILE")
                 .map(|home| Path::new(home).join(".cargo"))
         })
 }
@@ -192,8 +183,8 @@ pub(super) const CONFIG_MAX_BYTES: usize = 1024 * 1024;
 const CONFIG_READ_LIMIT: &str = "Cargo configuration exceeds the bounded admission read.";
 
 // A document can be applied repeatedly (e.g. includes or Cargo home layering).
-// Preserve the old per-resolution work bounds even on cache hits, independently
-// of the admission-wide budget on physical reads.
+// Bound the work of one resolution even on cache hits, independently of the
+// admission-wide budget on physical reads.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConfigWalk {
     files: usize,
@@ -203,7 +194,7 @@ pub(super) struct ConfigWalk {
 impl ConfigWalk {
     fn check_limit(self) -> Result<(), String> {
         if self.files >= CONFIG_MAX_FILES || self.bytes >= CONFIG_MAX_BYTES {
-            return Err(rejected(CONFIG_READ_LIMIT));
+            return Err(CONFIG_READ_LIMIT.to_owned());
         }
         Ok(())
     }
@@ -213,7 +204,7 @@ impl ConfigWalk {
         self.files += 1;
         self.bytes += bytes;
         if self.bytes > CONFIG_MAX_BYTES {
-            return Err(rejected(CONFIG_READ_LIMIT));
+            return Err(CONFIG_READ_LIMIT.to_owned());
         }
         Ok(())
     }
@@ -237,12 +228,28 @@ impl ConfigReadBudget {
         let bytes = inputs.bytes.saturating_add(path.as_os_str().len());
         if inputs.paths.len() >= 16_384 || bytes > 16 * 1024 * 1024 {
             inputs.exhausted = true;
-            return Err(rejected("Cargo configuration input inventory exceeds its bound."));
+            return Err("Cargo configuration input inventory exceeds its bound.".to_owned());
         }
         inputs.bytes = bytes;
         inputs.paths.insert(path.to_path_buf());
         Ok(())
     }
+}
+
+/// Configuration layers in Cargo precedence order, including the legacy filename and includes.
+pub(super) fn discovered_config(
+    root: &Path,
+    home: Option<&Path>,
+    budget: &mut ConfigReadBudget,
+) -> Result<(CargoDirectories, ConfigWalk), String> {
+    let mut configured = CargoDirectories::default();
+    let mut walk = ConfigWalk::default();
+    for dir in config_directories(root, home) {
+        if let Some(layer) = read_discovered_config(&dir, budget, &mut walk)? {
+            configured.merge(layer);
+        }
+    }
+    Ok((configured, walk))
 }
 
 pub(super) fn read_discovered_config(
@@ -270,7 +277,7 @@ pub(super) fn read_discovered_config(
 fn config_path(directory: &Path, value: &str) -> Result<PathBuf, String> {
     codex_utils_absolute_path::AbsolutePathBuf::try_resolve_literal_path_against_base(value, directory)
         .map(|path| path.to_path_buf())
-        .map_err(|_| rejected("Cannot resolve Cargo configuration path."))
+        .map_err(|_| "Cannot resolve Cargo configuration path.".to_owned())
 }
 
 pub(super) fn read_config_override(
@@ -282,7 +289,7 @@ pub(super) fn read_config_override(
     // Cargo checks for a file first, even when its name contains '='.
     if value.contains('=') && !cwd.join(value).exists() {
         let value = toml::from_str::<toml::Value>(value)
-            .map_err(|_| rejected("Cannot parse Cargo --config override."))?;
+            .map_err(|_| "Cannot parse Cargo --config override.".to_owned())?;
         config_values(&value, cwd, cwd, budget, walk, &mut Vec::new())
     } else {
         read_config(&config_path(cwd, value)?, budget, walk, &mut Vec::new())
@@ -293,7 +300,7 @@ pub(super) fn config_exists(path: &Path) -> Result<bool, String> {
     match std::fs::metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(rejected("Cannot inspect Cargo configuration.")),
+        Err(_) => Err("Cannot inspect Cargo configuration.".to_owned()),
     }
 }
 
@@ -317,26 +324,26 @@ pub(super) fn read_toml_with_limits(
     const MAX_FILE_BYTES: usize = 1024 * 1024;
     const READ_ERROR: &str = "Cannot read Cargo configuration.";
     if budget.files >= max_files || budget.bytes >= max_bytes {
-        return Err(rejected(CONFIG_READ_LIMIT));
+        return Err(CONFIG_READ_LIMIT.to_owned());
     }
     budget.files += 1;
-    let file = std::fs::File::open(path).map_err(|_| rejected(READ_ERROR))?;
+    let file = std::fs::File::open(path).map_err(|_| READ_ERROR.to_owned())?;
     let mut text = String::new();
     let allowance = (max_bytes - budget.bytes).min(MAX_FILE_BYTES) + 1;
     let mut limited = file.take(allowance as u64);
     let read = limited.read_to_string(&mut text);
     budget.bytes += allowance - limited.limit() as usize;
-    read.map_err(|_| rejected(READ_ERROR))?;
+    read.map_err(|_| READ_ERROR.to_owned())?;
     if budget.bytes > max_bytes || text.len() > MAX_FILE_BYTES {
-        return Err(rejected(CONFIG_READ_LIMIT));
+        return Err(CONFIG_READ_LIMIT.to_owned());
     }
     // Value::from_str parses a single TOML value, not a Cargo document. Even
     // ordinary [env], [package], and [workspace] tables require from_str.
     toml::from_str(&text).map_err(|_| {
-        rejected(&format!(
+        format!(
             "Cannot parse Cargo configuration {} to resolve its directories.",
             path.display()
-        ))
+        )
     })
 }
 
@@ -348,11 +355,9 @@ fn read_config(
 ) -> Result<CargoDirectories, String> {
     budget.note_config(path)?;
     let identity = dunce::canonicalize(path)
-        .map_err(|_| rejected("Cannot read an included Cargo configuration."))?;
+        .map_err(|_| "Cannot read an included Cargo configuration.".to_owned())?;
     if active.len() >= 16 || active.contains(&identity) {
-        return Err(rejected(
-            "Cargo configuration include cycle or depth limit.",
-        ));
+        return Err("Cargo configuration include cycle or depth limit.".to_owned());
     }
     active.push(identity.clone());
     let result = (|| {
@@ -367,7 +372,7 @@ fn read_config(
         };
         let directory = path
             .parent()
-            .ok_or_else(|| rejected("Cargo config has no parent directory."))?;
+            .ok_or_else(|| "Cargo config has no parent directory.".to_owned())?;
         // Includes resolve beside their including file, but directory values
         // use their own file's parent-of-parent. Confirmed by metadata probes.
         config_values(
@@ -395,7 +400,7 @@ fn config_values(
     if let Some(include) = config.get("include") {
         let includes = include
             .as_array()
-            .ok_or_else(|| rejected("Cargo include must be an array."))?;
+            .ok_or_else(|| "Cargo include must be an array.".to_owned())?;
         for item in includes {
             let (path, optional) = if let Some(path) = item.as_str() {
                 (path, false)
@@ -403,13 +408,13 @@ fn config_values(
                 let path = item
                     .get("path")
                     .and_then(toml::Value::as_str)
-                    .ok_or_else(|| rejected("Cargo include is missing its path."))?;
+                    .ok_or_else(|| "Cargo include is missing its path.".to_owned())?;
                 let optional = item
                     .get("optional")
                     .map(|value| {
                         value
                             .as_bool()
-                            .ok_or_else(|| rejected("Cargo include.optional must be boolean."))
+                            .ok_or_else(|| "Cargo include.optional must be boolean.".to_owned())
                     })
                     .transpose()?
                     .unwrap_or(false);
@@ -442,7 +447,7 @@ fn config_values(
         if let Some(value) = config.get("build").and_then(|build| build.get(key)) {
             let value = value
                 .as_str()
-                .ok_or_else(|| rejected(&format!("Cargo build.{key} is not a string.")))?;
+                .ok_or_else(|| format!("Cargo build.{key} is not a string."))?;
             *destination = Some(ConfigDirectory::new(value, base));
         }
     }
@@ -502,12 +507,12 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
     let package = package.borrow();
     let directory = manifest
         .parent()
-        .ok_or_else(|| rejected("Cargo manifest has no parent directory."))?;
+        .ok_or_else(|| "Cargo manifest has no parent directory.".to_owned())?;
     if let Some(path) = package.get("package").and_then(|p| p.get("workspace")) {
         return path
             .as_str()
             .map(|path| directory.join(path))
-            .ok_or_else(|| rejected("Cargo package.workspace is not a path."));
+            .ok_or_else(|| "Cargo package.workspace is not a path.".to_owned());
     }
     if package.get("workspace").is_some() {
         return Ok(directory.to_path_buf());
@@ -521,10 +526,10 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
             let directory = resolved(directory)?;
             let relative = directory
                 .strip_prefix(&parent)
-                .map_err(|_| rejected("Cannot prove Cargo workspace membership."))?;
+                .map_err(|_| "Cannot prove Cargo workspace membership.".to_owned())?;
             let paths = |key| {
                 workspace_paths(workspace, key)
-                    .ok_or_else(|| rejected("Cargo workspace membership is not a path array."))
+                    .ok_or_else(|| "Cargo workspace membership is not a path array.".to_owned())
             };
             let members = paths("members")?;
             if workspace_excluded(&parent, &directory.join("Cargo.toml"), &members, &paths("exclude")?) {
@@ -538,7 +543,7 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
                     continue;
                 }
                 let pattern = glob::Pattern::new(member)
-                    .map_err(|_| rejected("Cannot parse Cargo workspace member pattern."))?;
+                    .map_err(|_| "Cannot parse Cargo workspace member pattern.".to_owned())?;
                 if pattern.matches_path_with(
                     relative,
                     glob::MatchOptions {
@@ -552,7 +557,7 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
             // Cargo can infer members through path dependencies. Without the
             // dependency graph, an unmatched nested package is not proof that
             // the ancestor owns its default target directory.
-            return Err(rejected(MEMBERSHIP_UNPROVEN));
+            return Err(MEMBERSHIP_UNPROVEN.to_owned());
         }
     }
     Ok(directory.to_path_buf())
@@ -564,7 +569,7 @@ pub(super) fn resolved(path: &Path) -> Result<PathBuf, String> {
         path.to_path_buf()
     } else {
         std::env::current_dir()
-            .map_err(|_| rejected("Cannot resolve the current directory."))?
+            .map_err(|_| "Cannot resolve the current directory.".to_owned())?
             .join(path)
     };
     // Canonicalize the ORIGINAL existing prefix, before removing any '..'.
@@ -573,15 +578,13 @@ pub(super) fn resolved(path: &Path) -> Result<PathBuf, String> {
         if let Ok(mut base) = dunce::canonicalize(ancestor) {
             let suffix = absolute
                 .strip_prefix(ancestor)
-                .map_err(|_| rejected("Cannot resolve the Cargo directory suffix."))?;
+                .map_err(|_| "Cannot resolve the Cargo directory suffix.".to_owned())?;
             for component in suffix.components() {
                 match component {
                     // Resolving through an absent component would require
                     // creating it first. Do not guess away a later symlink.
                     Component::ParentDir => {
-                        return Err(rejected(
-                            "Cannot prove ownership through an absent parent traversal.",
-                        ));
+                        return Err("Cannot prove ownership through an absent parent traversal.".to_owned());
                     }
                     Component::CurDir => {}
                     other => base.push(other.as_os_str()),
@@ -593,13 +596,13 @@ pub(super) fn resolved(path: &Path) -> Result<PathBuf, String> {
         if let Err(error) = std::fs::symlink_metadata(ancestor)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(rejected(OWNERSHIP_ERROR));
+            return Err(OWNERSHIP_ERROR.to_owned());
         }
         if std::fs::symlink_metadata(ancestor).is_ok() {
-            return Err(rejected("Cannot canonicalize an existing Cargo directory."));
+            return Err("Cannot canonicalize an existing Cargo directory.".to_owned());
         }
     }
-    Err(rejected(OWNERSHIP_ERROR))
+    Err(OWNERSHIP_ERROR.to_owned())
 }
 
 pub(super) fn managed_target(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -611,19 +614,6 @@ pub(super) fn managed_target(path: &Path) -> Result<Option<PathBuf>, String> {
         // the owning runner may validate or repair its marker.
         if config_exists(&root.join(".codex-cargo-lanes-root"))? {
             return Ok(Some(root.to_path_buf()));
-        }
-        // Preserve the pre-marker core lane reservation in older checkouts.
-        if root.join("codex-rs/.config/kd4-rust-tests.toml").is_file() {
-            let lane = resolved(&root.join("codex-rs/target/lanes/core-tests"))?;
-            let protected = if cfg!(windows) {
-                Path::new(&path.to_string_lossy().to_ascii_lowercase())
-                    .starts_with(lane.to_string_lossy().to_ascii_lowercase())
-            } else {
-                path.starts_with(&lane)
-            };
-            if protected {
-                return Ok(Some(lane));
-            }
         }
     }
     Ok(None)

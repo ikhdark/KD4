@@ -66,7 +66,6 @@ pub(crate) fn cloud_config_layers_from_shared_fragments_for_tier(
     fragments: &[CloudConfigFragment],
     base_dir: &AbsolutePathBuf,
     tier: CloudConfigTier,
-    strict_config: bool,
 ) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError> {
     cloud_config_layers_from_inputs_for_tier(
         fragments.iter().map(|fragment| {
@@ -74,7 +73,7 @@ pub(crate) fn cloud_config_layers_from_shared_fragments_for_tier(
         }),
         base_dir,
         tier,
-        strict_config,
+        /*strict_config*/ false,
     )
 }
 
@@ -127,7 +126,6 @@ pub(crate) fn cloud_config_layers_from_inputs_for_tier<R: AsRef<str> + Into<Arc<
             source,
             resolved,
             raw_toml,
-            base_dir.clone(),
         ));
     }
 

@@ -28,7 +28,7 @@ use super::result::record_delivered_wait;
 
 const NEEDS_MAIN_MESSAGE: &str = concat!(
     "Owned agent work is blocked on main intervention, not accepted. ",
-    "In typed_deltas, use receipt.result_recovery on each state=needs_main row to read that exact attempt. ",
+    "Use the agent message of each worker with a state=needs_main row in typed_deltas; read that exact attempt with receipt.result_recovery only if you have no such message. ",
     "If projected, recover /typed_deltas from the retained result. ",
     "Resolve or report the blocker; do not wait again on the unchanged state.",
 );
@@ -47,7 +47,7 @@ pub(super) async fn report_progress(
     let owner_assignments = current_owner_assignments(open, consumer, progress, cursor).await?;
     let owner_states = authoritative_wait_states(&owner_assignments).ok_or_else(|| {
         FunctionCallError::RespondToModel(
-            "wait_agent could not bind its authoritative wait to exact task revisions"
+            "agent_team/wait could not bind its authoritative wait to exact task revisions"
                 .to_string(),
         )
     })?;
@@ -109,7 +109,6 @@ pub(super) async fn report_progress(
     {
         result.message = SETTLED_OWNER_MESSAGE.to_string();
     }
-    result.append_fold_notes(open.folded_admission_events, open.folded_completion_events);
     result.authoritative_wait_signal = unresolved_descendants.is_empty().then(|| authoritative_wait_signal(
         consumer.root_session_id.as_deref(),
         &consumer.agent_path,

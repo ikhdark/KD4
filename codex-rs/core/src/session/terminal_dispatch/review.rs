@@ -24,8 +24,8 @@ fn cache(timing: &TurnTiming) -> Value {
             keys.insert(key);
             keyed += 1;
         }
-        // token_usage is a compatibility copy of one attempt, not an
-        // additional receipt. Never impute cache misses for absent receipts.
+        // token_usage repeats one attempt, it is not an additional receipt.
+        // Never impute cache misses for absent receipts.
         for id in &request.physical_attempt_ids {
             if !attempts.insert(id) {
                 continue;
@@ -221,7 +221,6 @@ pub(super) fn snapshot(timing: &TurnTiming, outcome: &str, turn: &str) -> Value 
             "logicalGenerations":counters.logical_generation_count, "retries":counters.model_retry_count,
             "toolContinuations":counters.generations_by_reason.tool_continuation,
             "observationalNonprogress":timing.observational_nonprogress_latency.logical_generations,
-            "necessityComplete":timing.recovery_telemetry.as_ref().and_then(|v| v.get("necessity_complete")),
         },
         "implementation":{
             "patchCalls":patches.len(), "firstPatchGeneration":first,

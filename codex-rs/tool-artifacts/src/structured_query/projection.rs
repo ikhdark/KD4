@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use sha2::Digest;
-use sha2::Sha256;
 
 use super::Fields;
 use super::Result;
@@ -20,7 +18,6 @@ pub(super) enum Expression {
     Derived {
         op: Scalar,
         pointer: String,
-        other: Option<String>,
         n: Option<usize>,
     },
 }
@@ -29,12 +26,7 @@ pub(super) enum Expression {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Scalar {
     ByteLen,
-    CharLen,
-    LineCount,
-    Sha256,
     Prefix,
-    NumSub,
-    Coalesce,
 }
 
 pub(super) fn finite_number(value: &Value) -> Option<f64> {
@@ -43,32 +35,14 @@ pub(super) fn finite_number(value: &Value) -> Option<f64> {
 
 fn project(expr: &Expression, row: &Value) -> Value {
     let get = |p: &str| row.pointer(p).unwrap_or(&Value::Null);
-    let (op, pointer, other, n) = match expr {
+    let (op, pointer, n) = match expr {
         Expression::Pointer(pointer) => return get(pointer).clone(),
-        Expression::Derived { op, pointer, other, n } => (op, pointer, other, n),
+        Expression::Derived { op, pointer, n } => (op, pointer, n),
     };
-    let v = get(pointer);
-    let s = v.as_str();
-    let b = other.as_deref().map(get);
+    let s = get(pointer).as_str();
     match op {
         Scalar::ByteLen => json!(s.map(str::len)),
-        Scalar::CharLen => json!(s.map(|s| s.chars().count())),
-        Scalar::LineCount => json!(s.map(|s| s.lines().count())),
-        Scalar::Sha256 => json!(s.map(|s| hex::encode(Sha256::digest(s)))),
         Scalar::Prefix => json!(s.map(|s| s.chars().take(n.unwrap_or(160)).collect::<String>())),
-        Scalar::NumSub => json!(
-            finite_number(v)
-                .zip(b.and_then(finite_number))
-                .map(|(a, b)| a - b)
-                .filter(|x| x.is_finite())
-        ),
-        Scalar::Coalesce => {
-            if v.is_null() {
-                b.cloned().unwrap_or_default()
-            } else {
-                v.clone()
-            }
-        }
     }
 }
 

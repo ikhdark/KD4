@@ -42,10 +42,11 @@ pub(crate) enum CacheWriteOutcome {
     IoFailure,
 }
 
+pub(crate) const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
 /// Manages loading and saving of models cache to disk.
 pub(crate) struct ModelsCacheManager {
     cache_path: PathBuf,
-    cache_ttl: Duration,
     cache_identity: ModelsCacheIdentity,
     io_permit: Semaphore,
     read_permit: Arc<Semaphore>,
@@ -91,22 +92,16 @@ impl fmt::Debug for ModelsCacheManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelsCacheManager")
             .field("cache_path", &self.cache_path)
-            .field("cache_ttl", &self.cache_ttl)
             .field("cache_identity", &"<redacted resolver>")
             .finish()
     }
 }
 
 impl ModelsCacheManager {
-    /// Create a new cache manager with the given path and TTL.
-    pub(crate) fn new(
-        cache_path: PathBuf,
-        cache_ttl: Duration,
-        cache_identity: ModelsCacheIdentity,
-    ) -> Self {
+    /// Create a new cache manager with the given path.
+    pub(crate) fn new(cache_path: PathBuf, cache_identity: ModelsCacheIdentity) -> Self {
         Self {
             cache_path,
-            cache_ttl,
             cache_identity,
             io_permit: Semaphore::new(/*permits*/ 1),
             read_permit: Arc::new(Semaphore::new(/*permits*/ 1)),
@@ -115,10 +110,6 @@ impl ModelsCacheManager {
 
     pub(crate) fn current_identity(&self) -> String {
         (self.cache_identity)()
-    }
-
-    pub(crate) fn ttl(&self) -> Duration {
-        self.cache_ttl
     }
 
     pub(crate) fn identity_is_current(&self, expected_identity: &str) -> bool {
@@ -162,10 +153,9 @@ impl ModelsCacheManager {
         }
         let version = expected_version.to_owned();
         let identity = expected_identity.to_owned();
-        let ttl = self.cache_ttl;
         let snapshot = self
             .read_and_inspect(move |path, contents| {
-                evaluate_snapshot(path, contents.as_deref(), &version, &identity, ttl)
+                evaluate_snapshot(path, contents.as_deref(), &version, &identity)
             })
             .await?;
         Ok(self
@@ -331,7 +321,7 @@ impl ModelsCacheManager {
         // Model responses revalidate the ETag on every request. Rewriting the whole
         // cache for each would cost a durable write per response without extending
         // its useful life, so renew only once more than half the TTL has elapsed.
-        if header.age().is_some_and(|age| age < self.cache_ttl / 2) {
+        if header.age().is_some_and(|age| age < MODEL_CACHE_TTL / 2) {
             return Ok(None);
         }
         let DiskRevision::Entry(fields) = &expected_basis.disk_revision else {
@@ -398,7 +388,6 @@ fn evaluate_snapshot(
     contents: Option<&[u8]>,
     expected_version: &str,
     expected_identity: &str,
-    ttl: Duration,
 ) -> ModelsCacheSnapshot {
     let entry = contents
         .and_then(|contents| select_cache_entry(contents, expected_version, expected_identity));
@@ -412,7 +401,7 @@ fn evaluate_snapshot(
             })?;
             let catalog = decode_catalog(&entry.fields)?;
             write_basis.catalog_validated = true;
-            let fresh_until = remaining_freshness(age, ttl)
+            let fresh_until = remaining_freshness(age)
                 .and_then(|remaining| observed_at.checked_add(remaining));
             info!(
                 cache_path = %path.display(),
@@ -446,11 +435,9 @@ pub(crate) struct ModelsCache {
     pub(crate) models: Vec<ModelInfo>,
 }
 
-fn remaining_freshness(age: Duration, ttl: Duration) -> Option<Duration> {
-    if ttl.is_zero() {
-        return None;
-    }
-    ttl.checked_sub(age)
+fn remaining_freshness(age: Duration) -> Option<Duration> {
+    MODEL_CACHE_TTL
+        .checked_sub(age)
         .filter(|remaining| !remaining.is_zero())
 }
 

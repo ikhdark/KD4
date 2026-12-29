@@ -43,9 +43,7 @@ fn all_thread_source_kinds() -> Vec<ThreadSourceKind> {
         ThreadSourceKind::AppServer,
         ThreadSourceKind::Custom,
         ThreadSourceKind::SubAgent,
-        ThreadSourceKind::SubAgentCompact,
         ThreadSourceKind::SubAgentThreadSpawn,
-        ThreadSourceKind::SubAgentOther,
         ThreadSourceKind::Unknown,
     ]
 }
@@ -161,7 +159,7 @@ pub(super) async fn resolve_resume_thread_id(
             anyhow::bail!("thread index coverage is incomplete or unavailable");
         }
         let titled_threads = state_db
-            .find_threads_by_exact_title(session_id, &[], /*archived_only*/ false)
+            .find_threads_by_exact_title(session_id)
             .await?;
         for thread in titled_threads {
             // A first-message fallback is not a thread name.

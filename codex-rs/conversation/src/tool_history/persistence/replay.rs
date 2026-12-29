@@ -8,28 +8,19 @@ use std::io::Seek;
 use std::path::Path;
 
 use serde::Deserialize;
-use serde::Serialize;
-use serde_json::value::RawValue;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::digest_writer::DigestWriter;
 use crate::tool_history::ToolHistoryMutation;
 use crate::tool_history::ToolHistoryState;
 
 use super::JOURNAL_VERSION;
 use super::LEDGER_VERSION;
-use super::ToolHistoryJournalChecksumRef;
 use super::ToolHistoryLoadOutcome;
 
-fn supported_history_version(version: u64, current: u8) -> bool {
-    (1..=u64::from(current)).contains(&version)
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct ToolHistoryLedgerFile {
     version: u8,
-    #[serde(default)]
     journal_sequences: BTreeMap<String, u64>,
     state: ToolHistoryState,
 }
@@ -41,12 +32,6 @@ struct ToolHistoryJournalRecord {
     sequence: u64,
     mutation: ToolHistoryMutation,
     checksum_sha256: String,
-}
-
-#[derive(Deserialize)]
-struct ToolHistoryJournalMutationRef<'a> {
-    #[serde(borrow)]
-    mutation: &'a RawValue,
 }
 
 #[derive(Debug)]
@@ -71,7 +56,6 @@ impl ToolHistoryVersion for ToolHistoryJournalRecord {
 #[derive(Deserialize)]
 struct CheckpointSequences {
     version: u64,
-    #[serde(default)]
     journal_sequences: BTreeMap<String, u64>,
 }
 
@@ -90,16 +74,15 @@ impl ToolHistoryVersion for ToolHistoryVersionHeader {
 
 fn decode_tool_history_version<T: serde::de::DeserializeOwned + ToolHistoryVersion>(
     bytes: &[u8],
-    supported: u8,
 ) -> Result<T, ToolHistoryJournalLoadError> {
     match serde_json::from_slice::<T>(bytes) {
-        Ok(value) if supported_history_version(value.history_version(), supported) => Ok(value),
+        Ok(value) if value.history_version() == u64::from(JOURNAL_VERSION) => Ok(value),
         Ok(value) => Err(ToolHistoryJournalLoadError::UnsupportedVersion(value.history_version())),
         Err(error) => {
             // Future schemas and versions outside u8 still need the explicit
             // unsupported outcome. Only failed typed decodes traverse twice.
             if let Ok(header) = serde_json::from_slice::<ToolHistoryVersionHeader>(bytes)
-                && !supported_history_version(header.version, supported)
+                && header.version != u64::from(JOURNAL_VERSION)
             {
                 return Err(ToolHistoryJournalLoadError::UnsupportedVersion(header.version));
             }
@@ -301,7 +284,7 @@ fn read_tool_history_checkpoint<T: serde::de::DeserializeOwned + ToolHistoryVers
 
     let decoded = serde_json::from_reader::<_, T>(&mut reader);
     if let Ok(value) = &decoded
-        && !supported_history_version(value.history_version(), LEDGER_VERSION)
+        && value.history_version() != u64::from(LEDGER_VERSION)
     {
         return Err(ToolHistoryJournalLoadError::UnsupportedVersion(
             value.history_version(),
@@ -315,7 +298,7 @@ fn read_tool_history_checkpoint<T: serde::de::DeserializeOwned + ToolHistoryVers
     }
     if let Some(digest) = recovery_digest {
         // A failed decode may have read only a prefix. Hash all original
-        // bytes, including the suffix, before any compatibility reread.
+        // bytes, including the suffix, before the version header is read again.
         *digest = finish_tool_history_source(&mut reader).map_err(io_error)?;
     }
 
@@ -328,7 +311,7 @@ fn read_tool_history_checkpoint<T: serde::de::DeserializeOwned + ToolHistoryVers
             let mut file = reader.into_inner().file;
             file.rewind().map_err(io_error)?;
             match serde_json::from_reader::<_, ToolHistoryVersionHeader>(BufReader::new(file)) {
-                Ok(header) if !supported_history_version(header.version, LEDGER_VERSION) => {
+                Ok(header) if header.version != u64::from(LEDGER_VERSION) => {
                     Err(ToolHistoryJournalLoadError::UnsupportedVersion(header.version))
                 }
                 Err(error) if error.is_io() => {
@@ -391,17 +374,9 @@ fn replay_tool_history_journal_records(
             continue;
         }
         let record =
-            decode_tool_history_version::<ToolHistoryJournalRecord>(line, JOURNAL_VERSION)?;
-        let checksum = tool_history_journal_checksum(
-            record.version,
-            record.writer_id.as_str(),
-            record.sequence,
-            &record.mutation,
-        )
-        .map_err(ToolHistoryJournalLoadError::Corrupt)?;
-        if checksum != record.checksum_sha256
-            && !(record.version == 1 && matches_legacy_scope_checksum(line, &record))
-        {
+            decode_tool_history_version::<ToolHistoryJournalRecord>(line)?;
+        let checksum = journal_record_checksum(line, &record.checksum_sha256);
+        if checksum.as_ref() != Some(&record.checksum_sha256) {
             return Err(ToolHistoryJournalLoadError::Corrupt(format!(
                 "journal checksum mismatch for writer {} sequence {}",
                 record.writer_id, record.sequence
@@ -432,57 +407,19 @@ fn replay_tool_history_journal_records(
             }
             *checkpoint = record.sequence;
         }
-        on_record(&record.writer_id, record.sequence, &checksum);
+        on_record(&record.writer_id, record.sequence, &record.checksum_sha256);
     }
     Ok(())
 }
 
-fn matches_legacy_scope_checksum(line: &[u8], record: &ToolHistoryJournalRecord) -> bool {
-    // Older v1 workspace evidence recorded success but had no scope version.
-    // Check what the writer hashed without widening compatibility to records
-    // that lack an outcome or to other, unrecognized mutation shapes.
-    if !matches!(record.mutation, ToolHistoryMutation::RegisterWorkspaceEvidence { .. }) {
-        return false;
-    }
-    let Ok(original) = serde_json::from_slice::<ToolHistoryJournalMutationRef<'_>>(line) else {
-        return false;
-    };
-    #[derive(Deserialize)]
-    struct ObservationFields {
-        successful: Option<bool>,
-        source_scope_version: Option<u8>,
-    }
-    #[derive(Deserialize)]
-    struct WorkspaceMutation {
-        observation: ObservationFields,
-    }
-    let Ok(legacy) = serde_json::from_str::<WorkspaceMutation>(original.mutation.get()) else {
-        return false;
-    };
-    legacy.observation.successful.is_some()
-        && legacy.observation.source_scope_version.is_none()
-        && tool_history_journal_checksum(record.version, &record.writer_id, record.sequence, original.mutation)
-            .is_ok_and(|checksum| checksum == record.checksum_sha256)
-}
-
-fn tool_history_journal_checksum(
-    version: u8,
-    writer_id: &str,
-    sequence: u64,
-    mutation: &(impl Serialize + ?Sized),
-) -> Result<String, String> {
+/// The checksum of the stored bytes without their final checksum field, or
+/// `None` when the record does not end with that field.
+fn journal_record_checksum(line: &[u8], stored: &str) -> Option<String> {
+    let envelope = line.strip_suffix(super::journal_checksum_field(stored).as_bytes())?;
     let mut hasher = Sha256::new();
-    serde_json::to_writer(
-        DigestWriter(&mut hasher),
-        &ToolHistoryJournalChecksumRef {
-            version,
-            writer_id,
-            sequence,
-            mutation,
-        },
-    )
-    .map_err(|error| format!("failed to serialize tool-history journal checksum: {error}"))?;
-    Ok(hex::encode(hasher.finalize()))
+    hasher.update(envelope);
+    hasher.update(b"}");
+    Some(hex::encode(hasher.finalize()))
 }
 
 // Full replacement must be able to repair a supported checkpoint with a

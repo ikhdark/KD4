@@ -47,7 +47,7 @@ def _cargo_dependency_rule(data: bytes) -> tuple[str, list[str]]:
             if following in (" ", "\t", "#", ":", "\\"):
                 token.append(following)
                 index += 1
-            elif os.name == "nt" and following:
+            elif following:
                 # Cargo writes native Windows separators alongside escaped
                 # spaces and paths using forward slashes.
                 token.append(char)
@@ -60,8 +60,7 @@ def _cargo_dependency_rule(data: bytes) -> tuple[str, list[str]]:
             continue
         if char == ":":
             if (
-                os.name == "nt"
-                and len(token) == 1
+                len(token) == 1
                 and token[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
                 and following in ("/", "\\")
             ):
@@ -90,8 +89,7 @@ def _absolute_path(word: str) -> Path:
     if (
         not path.is_absolute()
         or ".." in path.parts
-        or (os.name != "nt" and "\\" in word)
-        or (os.name == "nt" and any(":" in part for part in path.parts[1:]))
+        or any(":" in part for part in path.parts[1:])
     ):
         raise ValueError(f"unrecognized absolute Cargo path: {word!r}")
     return path

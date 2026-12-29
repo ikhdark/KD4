@@ -20,7 +20,6 @@ const MODEL_CURSOR_PREFIX: &str = "v1:";
 
 pub(super) struct CurrentCatalog {
     codex_home: AbsolutePathBuf,
-    http_clients: codex_http_client::HttpClientFactory,
     manager: SharedModelsManager,
     _worker: crate::models_refresh_worker::ModelsRefreshWorker,
 }
@@ -95,9 +94,6 @@ impl ModelPaginationState {
         let Some(cursor) = cursor else {
             return Ok(0);
         };
-        if cursor == "0" {
-            return Ok(0);
-        } // Legacy restart, never a continuation.
         let prefix = format!(
             "{MODEL_CURSOR_PREFIX}{}:{}:{}:",
             self.nonce,
@@ -130,7 +126,6 @@ impl CatalogRequestProcessor {
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let config = load_latest_config(&self.config_manager, None).await?;
-        let http_clients = config.http_client_factory();
         let manager = if config.codex_home == self.config.codex_home {
             self.models_manager.clone()
         } else {
@@ -138,34 +133,29 @@ impl CatalogRequestProcessor {
                 .current_catalogs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = catalogs.iter().find(|entry| {
-                entry.codex_home == config.codex_home
-                    && entry.http_clients == http_clients
-            }) {
+            if let Some(entry) = catalogs.iter().find(|entry| entry.codex_home == config.codex_home) {
                 entry.manager.clone()
             } else {
                 let manager = build_models_manager(&config, Arc::clone(&self.auth_manager));
-                let worker = crate::models_refresh_worker::spawn(&manager, http_clients.clone());
+                let worker = crate::models_refresh_worker::spawn(&manager);
                 if catalogs.len() == 8 {
                     catalogs.remove(0);
                 }
                 catalogs.push(CurrentCatalog {
                     codex_home: config.codex_home,
-                    http_clients: http_clients.clone(),
                     manager: manager.clone(),
                     _worker: worker,
                 });
                 manager
             }
         };
-        Self::list_models(manager, http_clients, params, &self.pagination)
+        Self::list_models(manager, params, &self.pagination)
             .await
             .map(|response| Some(response.into()))
     }
 
     async fn list_models(
         models_manager: SharedModelsManager,
-        http_client_factory: codex_http_client::HttpClientFactory,
         params: ModelListParams,
         pagination: &std::sync::Mutex<ModelPaginationState>,
     ) -> Result<ModelListResponse, JSONRPCErrorError> {
@@ -176,7 +166,7 @@ impl CatalogRequestProcessor {
         } = params;
         let identity = models_manager.catalog_identity();
         let snapshot = models_manager
-            .list_models_shared(http_client_factory)
+            .list_models_shared()
             .await
             .map_err(|err| internal_error(format!("failed to list models: {err}")))?;
         if models_manager.catalog_identity() != identity {

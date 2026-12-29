@@ -7,18 +7,11 @@ use std::time::Instant;
 use crate::StoreError;
 use crate::StoreResult;
 
-fn record_coordination_timing(
-    operation: &'static str,
-    phase: &'static str,
-    started_at: Instant,
-    error: Option<&sqlx::Error>,
-) {
+fn record_coordination_timing(started_at: Instant, error: &sqlx::Error) {
     let elapsed_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
-    let contention = error.and_then(crate::error::sqlite_contention);
+    let contention = crate::error::sqlite_contention(error);
     tracing::info!(
         target: "codex_agent_task_store::coordination",
-        operation,
-        phase,
         elapsed_ms,
         sqlite_contention = contention.map(|(family, _)| family.as_str()),
         sqlite_extended_code = contention.map(|(_, code)| code),
@@ -27,8 +20,6 @@ fn record_coordination_timing(
     if let Some((sqlite_contention, sqlite_extended_code)) = contention {
         tracing::warn!(
             target: "codex_agent_task_store::coordination",
-            operation,
-            phase,
             elapsed_ms,
             sqlite_contention = sqlite_contention.as_str(),
             sqlite_extended_code,
@@ -49,9 +40,7 @@ pub(super) async fn source_sensitive_write<'a, T>(
     for _ in 0..OPTIMISTIC_ATTEMPTS {
         let started_at = Instant::now();
         match operation(false).await {
-            Err(StoreError::SourceSnapshotContention(error)) => record_coordination_timing(
-                "source_sensitive_write", "optimistic_promotion", started_at, Some(&error),
-            ),
+            Err(StoreError::SourceSnapshotContention(error)) => record_coordination_timing(started_at, &error),
             result => return result,
         }
     }

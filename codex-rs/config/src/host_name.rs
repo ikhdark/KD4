@@ -17,7 +17,7 @@ fn compute_host_name() -> Option<String> {
     // Remote sandbox requirements are meant to target remote hosts by DNS name,
     // so prefer the canonical FQDN when the local resolver can provide one.
     // This is best-effort host classification, not authenticated device proof.
-    if let Some(fqdn) = local_fqdn_for_hostname(&kernel_hostname) {
+    if let Some(fqdn) = local_fqdn() {
         return Some(fqdn);
     }
 
@@ -32,7 +32,7 @@ pub(crate) fn normalize_host_name(hostname: &str) -> Option<String> {
     (!hostname.is_empty()).then(|| hostname.to_ascii_lowercase())
 }
 
-fn local_fqdn_for_hostname(_hostname: &str) -> Option<String> {
+fn local_fqdn() -> Option<String> {
     get_computer_name(ComputerNameKind::PhysicalDnsFullyQualified)
         .ok()
         .and_then(|hostname| hostname.into_string().ok())

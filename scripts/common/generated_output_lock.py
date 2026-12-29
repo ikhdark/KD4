@@ -55,8 +55,6 @@ def repository_lock(
     check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[Path]:
     """Acquire a Windows lock; zero timeout allows one attempt without waiting."""
-    if os.name != "nt":
-        raise GenerationLockError("KD4 repository generation locks require Windows")
     owner = owner.strip()
     if not owner:
         raise GenerationLockError(f"{resource} owner cannot be empty")

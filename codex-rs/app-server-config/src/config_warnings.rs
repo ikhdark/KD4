@@ -51,14 +51,15 @@ pub fn project_config_warning(config: &Config) -> Option<ConfigWarningNotificati
     })
 }
 
-pub fn config_warning_from_error(
-    summary: impl Into<String>,
-    err: &std::io::Error,
-) -> ConfigWarningNotification {
+pub fn config_warning_from_error(err: &std::io::Error) -> ConfigWarningNotification {
     let location = config_error_location(err)
         .map(|(path, range)| (Some(path), Some(range)))
         .unwrap_or_default();
-    error_warning(summary, err, location)
+    error_warning(
+        "The configuration was invalid at startup; requests that need it are refused until it is corrected.",
+        err,
+        location,
+    )
 }
 
 fn config_error_location(err: &std::io::Error) -> Option<(String, AppTextRange)> {

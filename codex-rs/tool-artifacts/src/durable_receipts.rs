@@ -1,14 +1,10 @@
-//! Durable receipt creation, release and authenticated loading.
+//! Durable recovery artifacts: creation and release of their protection.
 use std::path::Path;
 
 use codex_tools::CanonicalToolResult;
-use sha2::Digest;
-use sha2::Sha256;
 
 use crate::{
-    ArtifactProtection, CanonicalOutputArtifact, DURABLE_RECEIPT_PROTECTION_MARKER_BYTES,
-    ReadToolOutputError, ToolOutputArtifactId, load_tool_output_snapshot, run_blocking_artifact_io,
-    sync_parent_directory,
+    ArtifactProtection, CanonicalOutputArtifact, ToolOutputArtifactId, run_blocking_artifact_io,
 };
 use crate::canonical::create::create_canonical_output_artifact_with_backing;
 use crate::canonical::metadata::normalized_unavailable_ranges;
@@ -27,36 +23,10 @@ fn has_complete_bytes(canonical: &CanonicalToolResult) -> bool {
         && canonical.exact_bytes == canonical.bytes.len() as u64
 }
 
-/// Retains recovery owned by a durable receipt outside conversation history.
-/// Its protection survives history pruning and lasts until the existing
-/// unresumable-thread artifact reclamation removes the containing store.
-pub async fn create_durable_receipt_artifact(
-    codex_home: &Path,
-    thread_id: &str,
-    canonical: &CanonicalToolResult,
-) -> CanonicalOutputArtifact {
-    // Validate the loader contract before any filesystem staging or protection.
-    if !has_complete_bytes(canonical)
-        || decode_durable_receipt(&canonical.bytes).is_none()
-        || hex::encode(Sha256::digest(&canonical.bytes)) != canonical.sha256
-    {
-        return CanonicalOutputArtifact {
-            id: None,
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: normalized_unavailable_ranges(
-                canonical.exact_bytes, &canonical.unavailable_ranges, 0,
-            ),
-            error: Some(durable_receipt_requirements()),
-        };
-    }
-    create_durable_recovery_artifact(codex_home, thread_id, canonical).await
-}
-
 /// Retains complete selector-addressable evidence for an external durable
-/// owner, such as an automatically acknowledged wake delivery. Unlike the
-/// decoded receipt API, these payloads are recovered via ordinary selectors
-/// and can use the canonical artifact size limit.
+/// owner, such as an automatically acknowledged wake delivery. Its protection
+/// survives history pruning and lasts until the existing unresumable-thread
+/// artifact reclamation removes the containing store.
 pub async fn create_durable_recovery_artifact(
     codex_home: &Path,
     thread_id: &str,
@@ -126,8 +96,7 @@ pub async fn release_unpublished_durable_receipt_artifact(
         let result = (|| {
             let marker = ArtifactProtection::DurableReceipt.path(&path);
             match std::fs::remove_file(&marker) {
-                Ok(()) => sync_parent_directory(&marker)
-                    .map_err(|error| format!("durable receipt release sync failed: {error}"))?,
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("durable receipt release failed: {error}")),
             }
@@ -144,82 +113,4 @@ pub async fn release_unpublished_durable_receipt_artifact(
         }
         Ok(result)
     }).await.map_err(|error| format!("durable receipt release worker failed: {error}"))?
-}
-
-const MAX_DURABLE_RECEIPT_BYTES: usize = 64 * 1024;
-
-fn durable_receipt_requirements() -> String {
-    format!(
-        "durable receipt requires complete JSON of at most {} KiB with a matching digest",
-        MAX_DURABLE_RECEIPT_BYTES / 1024,
-    )
-}
-
-fn decode_durable_receipt(bytes: &[u8]) -> Option<serde_json::Value> {
-    if bytes.len() > MAX_DURABLE_RECEIPT_BYTES {
-        return None;
-    }
-    serde_json::from_slice(bytes).ok()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DurableReceiptLoadError {
-    InvalidId,
-    Missing,
-    Unreadable,
-    Unauthenticated,
-    Incompatible,
-}
-
-impl DurableReceiptLoadError {
-    pub fn model_reason(self) -> &'static str {
-        match self {
-            Self::InvalidId => "native validation receipt ID is invalid; use the original receipt ID",
-            Self::Missing => "no native validation proof was loaded: that receipt ID is absent from this thread's durable receipt store; keep the obligation unresolved until the original receipt is available and verifies current inputs",
-            Self::Unreadable => "native validation receipt could not be read; resolve access at the original receipt store before rechecking",
-            Self::Unauthenticated => "native validation receipt is incomplete or could not be authenticated; do not use it as proof",
-            Self::Incompatible => "native validation receipt format is incompatible; use a supported receipt from the original owner",
-        }
-    }
-
-    fn from_io(error: std::io::Error) -> Self {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Self::Missing
-        } else {
-            Self::Unreadable
-        }
-    }
-}
-
-/// Load a small immutable receipt via the existing thread-confined artifact
-/// owner. Ordinary output snapshots never acquire receipt authority.
-pub async fn load_durable_receipt_checked(
-    codex_home: &Path,
-    thread_id: &str,
-    artifact_id: &str,
-) -> Result<serde_json::Value, DurableReceiptLoadError> {
-    use DurableReceiptLoadError as Error;
-    let id = ToolOutputArtifactId::parse_canonical(artifact_id).ok_or(Error::InvalidId)?;
-    let path = codex_home.join("tool-output").join(thread_id).join(format!("{id}.log"));
-    let marker = ArtifactProtection::DurableReceipt.path(&path);
-    if tokio::fs::metadata(&marker).await.map_err(Error::from_io)?.len()
-        != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES.len() as u64
-        || tokio::fs::read(marker).await.map_err(Error::from_io)? != DURABLE_RECEIPT_PROTECTION_MARKER_BYTES
-    {
-        return Err(Error::Unauthenticated);
-    }
-    if tokio::fs::metadata(&path).await.map_err(Error::from_io)?.len() > MAX_DURABLE_RECEIPT_BYTES as u64 {
-        return Err(Error::Incompatible);
-    }
-    let snapshot = load_tool_output_snapshot(codex_home, thread_id, artifact_id).await.map_err(|error| match error {
-        ReadToolOutputError::Expired | ReadToolOutputError::OwnedByOtherThread { .. } => Error::Missing,
-        ReadToolOutputError::Io(_) => Error::Unreadable,
-        _ => Error::Unauthenticated,
-    })?;
-    if snapshot.authenticity() != crate::HistoricalAuthenticity::Authenticated
-        || !snapshot.metadata.coverage_complete()
-    {
-        return Err(Error::Unauthenticated);
-    }
-    decode_durable_receipt(&snapshot.bytes).ok_or(Error::Incompatible)
 }

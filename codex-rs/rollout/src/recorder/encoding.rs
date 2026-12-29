@@ -102,7 +102,7 @@ impl<'a> RolloutLineRef<'a> {
                 })
             }
             RolloutItem::EventMsg(event @ (EventMsg::Warning(_) | EventMsg::Error(_)
-                | EventMsg::StreamError(_) | EventMsg::ModelReroute(_))) => {
+                | EventMsg::StreamError(_))) => {
                 let Some(turn_id) = turn_id else { return Line::Ordinary(self) };
                 ("event_msg", Payload::Event { event, turn_id })
             }
@@ -230,8 +230,7 @@ impl JsonlWriter {
             };
             let mut line = RolloutLineRef::new(item, captured.captured_at)?;
             line.diagnostic_origin = captured.diagnostic_origin.as_deref();
-            let known_large_body = crate::payload_artifact::is_large_turn_diff(item)
-                || crate::payload_artifact::is_large_validation_context(item);
+            let known_large_body = crate::payload_artifact::is_large_turn_diff(item);
             let has_large_command_stdout = matches!(
                 item.as_ref(),
                 RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ItemCompleted(event))

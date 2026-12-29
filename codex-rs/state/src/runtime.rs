@@ -3,8 +3,6 @@
 use crate::migrations::runtime_logs_migrator;
 use crate::migrations::runtime_state_migrator;
 use crate::telemetry::DbKind;
-use crate::telemetry::DbTelemetry;
-use crate::telemetry::DbTelemetryHandle;
 use crate::telemetry::RuntimeInitTimer;
 use chrono::Utc;
 use codex_protocol::ThreadId;
@@ -89,7 +87,6 @@ pub struct StateRuntime {
     logs_pool: SqlitePool,
     deleted_thread_log_cleanup: Arc<deleted_thread_logs::DeletedThreadLogCleanup>,
     closing: Arc<AtomicBool>,
-    db_telemetry: Option<DbTelemetryHandle>,
     thread_updated_at_millis: Arc<AtomicI64>,
     thread_recency_at_millis: Arc<AtomicI64>,
     backfill_worker: Arc<backfill::BackfillWorker>,
@@ -102,11 +99,8 @@ impl StateRuntime {
     /// keeping logs in a dedicated file to reduce lock contention with the
     /// rest of the state store.
     pub async fn init(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
-        let total = RuntimeInitTimer::total(None, "init");
-        let result = run_owned_initialization(codex_home, None, None, "init", |home| {
-            Self::init_inner(home, None)
-        })
-        .await;
+        let total = RuntimeInitTimer::total("init");
+        let result = run_owned_initialization(codex_home, None, "init", Self::init_inner).await;
         total.finish(&result);
         result
     }
@@ -116,7 +110,7 @@ impl StateRuntime {
     pub async fn recover_for_fresh_start(
         database_path: PathBuf,
     ) -> anyhow::Result<Vec<RuntimeDbBackup>> {
-        let total = RuntimeInitTimer::total(None, "recover_for_fresh_start");
+        let total = RuntimeInitTimer::total("recover_for_fresh_start");
         let result = async {
             let home = database_path
                 .parent()
@@ -133,7 +127,6 @@ impl StateRuntime {
             run_owned_initialization(
                 home,
                 Some(&database_path),
-                None,
                 "recover_for_fresh_start",
                 move |_| async move {
                     let path = recovery_path.as_path();
@@ -159,9 +152,9 @@ impl StateRuntime {
             DbKind::State => runtime_state_migrator(),
             DbKind::Logs => runtime_logs_migrator(),
         };
-        let pool = open_sqlite(path, &migrator, spec, None).await?;
+        let pool = open_sqlite(path, &migrator, spec).await?;
         let result = if matches!(spec.kind, DbKind::State) {
-            read_initialized_state(&pool, path, None).await.map(|_| ())
+            read_initialized_state(&pool, path).await.map(|_| ())
         } else {
             Ok(())
         };
@@ -169,22 +162,18 @@ impl StateRuntime {
         result
     }
 
-    async fn init_inner(
-        codex_home: PathBuf,
-        telemetry_override: Option<DbTelemetryHandle>,
-    ) -> anyhow::Result<Arc<Self>> {
+    async fn init_inner(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
         tokio::fs::create_dir_all(&codex_home).await?;
 
         let state_migrator = runtime_state_migrator();
         let state_path = STATE_DB.path(codex_home.as_path());
-        let telemetry = telemetry_override.as_deref();
         let logs_migrator = runtime_logs_migrator();
         let logs_path = LOGS_DB.path(codex_home.as_path());
         // Await both independent openers so failure cleanup can close
         // the pool that succeeded concurrently.
         let (state, logs) = tokio::join!(
-            open_state_sqlite(&state_path, &state_migrator, telemetry),
-            open_logs_sqlite(&logs_path, &logs_migrator, telemetry),
+            open_state_sqlite(&state_path, &state_migrator),
+            open_logs_sqlite(&logs_path, &logs_migrator),
         );
         if state.is_err() || logs.is_err() {
             for pool in [state.as_ref().ok(), logs.as_ref().ok()].into_iter().flatten() {
@@ -194,7 +183,7 @@ impl StateRuntime {
         let pool = Arc::new(state?);
         let logs_pool = logs?;
         let (thread_updated_at_millis, thread_recency_at_millis) =
-            match read_initialized_state(pool.as_ref(), &state_path, telemetry).await {
+            match read_initialized_state(pool.as_ref(), &state_path).await {
                 Ok(value) => value,
                 Err(err) => {
                     close_sqlite_pools(&[pool.as_ref(), &logs_pool]).await;
@@ -209,7 +198,6 @@ impl StateRuntime {
             logs_pool,
             deleted_thread_log_cleanup: Default::default(),
             closing: Default::default(),
-            db_telemetry: telemetry_override,
             codex_home,
             thread_updated_at_millis: Arc::new(AtomicI64::new(thread_updated_at_millis)),
             thread_recency_at_millis: Arc::new(AtomicI64::new(thread_recency_at_millis)),
@@ -247,7 +235,6 @@ impl StateRuntime {
 async fn run_owned_initialization<T, Fut>(
     home: PathBuf,
     database: Option<&Path>,
-    telemetry: Option<&dyn DbTelemetry>,
     operation: &'static str,
     initialize: impl FnOnce(PathBuf) -> Fut + Send + 'static,
 ) -> anyhow::Result<T>
@@ -255,7 +242,7 @@ where
     T: Send + 'static,
     Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
 {
-    let admission = RuntimeInitTimer::admission(telemetry, operation);
+    let admission = RuntimeInitTimer::admission(operation);
     let owners = recovery::lock_runtime_initialization(&home, database)
         .await
         .map_err(anyhow::Error::from);
@@ -273,7 +260,6 @@ where
 async fn read_initialized_state(
     pool: &SqlitePool,
     state_path: &Path,
-    telemetry: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<(Option<i64>, Option<i64>)> {
     let started = Instant::now();
     let backfill_state_result = ensure_backfill_state_row_in_pool(pool)
@@ -287,7 +273,6 @@ async fn read_initialized_state(
             ))
         });
     crate::telemetry::record_init_result(
-        telemetry,
         DbKind::State,
         "ensure_backfill_state",
         started.elapsed(),
@@ -314,7 +299,6 @@ SELECT
             ))
         });
     crate::telemetry::record_init_result(
-        telemetry,
         DbKind::State,
         "post_init_query",
         started.elapsed(),

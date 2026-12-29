@@ -2,8 +2,11 @@
 
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
+use codex_protocol::tool_failure::ToolOperationHandle;
 use codex_tools::CodeModeToolSearchStatus;
 use codex_tools::ToolOutput;
 use codex_tools::ToolOutputDiagnosticClass;
@@ -19,11 +22,8 @@ use serde_json::Value as JsonValue;
 
 use super::function_output::function_tool_response;
 
-const REISSUE_READ_ONLY_CALL: &str =
-    "This read-only call changed nothing; reissue it if its result is still needed.";
-
-/// The shared disposition tag, independent of each owner's retained result shape.
-#[derive(Clone, Copy, serde::Deserialize, Serialize)]
+/// How the handler of a stopped call ended.
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HandlerDisposition {
     SettledSuccess,
@@ -31,62 +31,41 @@ pub(crate) enum HandlerDisposition {
     Unresolved,
 }
 
-pub struct AbortedToolOutput {
-    pub message: String,
-    pub recovery: Option<JsonValue>,
+/// What the owner of a cancellation established about the stopped call.
+pub(crate) struct CancellationRecovery {
+    pub(crate) execution_state: ToolExecutionState,
+    pub(crate) effects: ToolEffectsState,
+    /// The call only reads or checks, so it can run again although its effects are not known.
+    pub(crate) repeatable: bool,
+    pub(crate) next_action: &'static str,
+    pub(crate) live_operations: Vec<ToolOperationHandle>,
+    /// The result that still arrived, and what the cleanup left open.
+    pub(crate) details: serde_json::Map<String, JsonValue>,
+}
+
+pub(crate) struct AbortedToolOutput {
+    pub(crate) message: String,
+    pub(crate) recovery: CancellationRecovery,
 }
 
 impl AbortedToolOutput {
     pub(crate) const STATUS: &'static str = "aborted";
 
     pub(super) fn failure(&self) -> ToolFailure {
-        use codex_protocol::tool_failure::ToolEffectsState;
-        use codex_protocol::tool_failure::ToolExecutionState;
-        use serde::Deserialize;
-
-        let mut failure = ToolFailure::new(ToolFailureCode::Cancelled, &self.message);
-        if let Some(recovery) = &self.recovery {
-            let settlement = &recovery["handler_settlement"];
-            // Only string tags are valid. Never promote a missing, unknown or
-            // malformed disposition to evidence that execution finished.
-            let disposition = settlement.get("disposition")
-                .filter(|tag| tag.is_string())
-                .and_then(|tag| HandlerDisposition::deserialize(tag).ok());
-            failure.execution_state = match disposition {
-                Some(HandlerDisposition::SettledSuccess) => ToolExecutionState::Completed,
-                Some(HandlerDisposition::SettledFailure) if !settlement["result"].is_null() => {
-                    settlement["result"].get("tool_failure")
-                        .and_then(|value| ToolFailure::deserialize(value).ok())
-                        .map(|failure| failure.execution_state)
-                        .unwrap_or(ToolExecutionState::Completed)
-                }
-                Some(HandlerDisposition::SettledFailure | HandlerDisposition::Unresolved) | None => {
-                    failure.execution_state
-                }
-            };
-            failure.effects = match &recovery["effects_state"] {
-                tag @ JsonValue::String(_) => ToolEffectsState::deserialize(tag).unwrap_or(ToolEffectsState::Unknown),
-                _ => ToolEffectsState::Unknown,
-            };
-            // Only the cancellation owner certifies a no-effect call safe to
-            // reissue; a call refused before admission keeps its explicit false.
-            if failure.effects == ToolEffectsState::None && recovery["retry_safe"] == true {
-                failure.retry_safe = true;
-                failure.safe_next_actions = vec![
-                    REISSUE_READ_ONLY_CALL.into(),
-                ];
-            }
-            // Live operations belong to the typed field that callers inspect;
-            // keep the remaining recovery in its original key order.
-            let mut details = recovery.clone();
-            failure.live_operations = details
-                .as_object_mut()
-                .and_then(|object| object.shift_remove("live_operations"))
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or_default();
-            failure.details = Some(details);
+        let recovery = &self.recovery;
+        ToolFailure {
+            code: ToolFailureCode::Cancelled,
+            message: self.message.clone(),
+            execution_state: recovery.execution_state,
+            dispatch_state: None,
+            effects: recovery.effects,
+            // Whether the call is still wanted is not the harness's decision; repeating it is harmless.
+            retry_safe: recovery.repeatable || recovery.effects == ToolEffectsState::None,
+            safe_next_actions: vec![recovery.next_action.to_string()],
+            live_operations: recovery.live_operations.clone(),
+            field_errors: Vec::new(),
+            details: (!recovery.details.is_empty()).then(|| recovery.details.clone().into()),
         }
-        failure
     }
 
     pub(super) fn rendered(&self) -> String {

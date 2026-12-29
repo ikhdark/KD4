@@ -11,7 +11,6 @@ mod retained_delivery;
 mod section;
 mod snapshot;
 mod subagents;
-mod task_state;
 
 pub use agents_md::AgentsMdState;
 pub use apps_instructions::AppsInstructionsState;
@@ -21,7 +20,6 @@ pub use nested_agents_md::NestedAgentsMdDocument;
 pub use nested_agents_md::NestedAgentsMdState;
 pub use plugins_instructions::PluginsInstructionsState;
 pub use subagents::SubagentsState;
-pub use task_state::TaskState;
 
 use crate::context::ContextualUserFragment;
 use codex_context_fragments::ModelContextBudget;
@@ -68,22 +66,6 @@ impl WorldState {
         );
         self.sections.insert(S::ID, std::sync::Arc::new(section));
     }
-
-
-    pub fn snapshot(&self) -> WorldStateSnapshot {
-        WorldStateSnapshot {
-            sections: self
-                .sections
-                .iter()
-                .filter_map(|(id, section)| {
-                    section
-                        .snapshot()
-                        .map(|snapshot| ((*id).to_string(), Arc::new(snapshot)))
-                })
-                .collect(),
-        }
-    }
-
 
     /// Keep producer identity for bootstrap layout without changing admission order.
     pub fn render_full_with_snapshot(

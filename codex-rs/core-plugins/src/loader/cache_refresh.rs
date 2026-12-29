@@ -7,7 +7,7 @@ use crate::is_openai_curated_marketplace_name;
 use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
 use crate::marketplace::MarketplacePluginSource;
-use crate::marketplace::list_marketplaces_with_home;
+use crate::marketplace::list_marketplaces_from_roots;
 use crate::store::PluginStore;
 use crate::store::plugin_version_for_source;
 use crate::store::plugin_version_for_source_with_fallback_manifest;
@@ -32,25 +32,11 @@ pub(crate) fn refresh_non_curated_plugin_cache_if_contents_changed_detailed(
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: &[String],
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
-    refresh_non_curated_plugin_cache_with_mode(
+    refresh_non_curated_plugin_cache_with_discovery(
         codex_home,
-        additional_roots,
         configured_plugin_keys,
         NonCuratedCacheRefreshMode::IfContentsChanged,
-    )
-}
-
-fn refresh_non_curated_plugin_cache_with_mode(
-    codex_home: &Path,
-    additional_roots: &[AbsolutePathBuf],
-    configured_plugin_keys: &[String],
-    mode: NonCuratedCacheRefreshMode,
-) -> Result<NonCuratedCacheRefreshOutcome, String> {
-    refresh_non_curated_plugin_cache_with_discovery(
-        codex_home, configured_plugin_keys, mode, || {
-            list_marketplaces_with_home(additional_roots, /*home_dir*/ None)
-                .map_err(|err| format!("failed to discover marketplaces for cache refresh: {err}"))
-        },
+        || list_marketplaces_from_roots(additional_roots),
     )
 }
 
@@ -59,14 +45,14 @@ pub(crate) fn refresh_non_curated_plugin_cache_from_marketplaces(
     configured_plugin_keys: &[String],
     mut marketplaces: MarketplaceListOutcome,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
-    // Discovery errors were historically appended even when no configured
-    // non-curated IDs required refresh. Keep them outside the lazy discovery.
+    // Report discovery errors even when no configured non-curated plugin needs
+    // a refresh: the lazy discovery would not run then.
     let discovery_errors = std::mem::take(&mut marketplaces.errors);
     let mut outcome = refresh_non_curated_plugin_cache_with_discovery(
         codex_home,
         configured_plugin_keys,
         NonCuratedCacheRefreshMode::IfVersionChanged,
-        || Ok(marketplaces),
+        || marketplaces,
     )?;
     outcome.errors.extend(discovery_errors.into_iter().map(marketplace_discovery_error));
     Ok(outcome)
@@ -76,7 +62,7 @@ fn refresh_non_curated_plugin_cache_with_discovery(
     codex_home: &Path,
     configured_plugin_keys: &[String],
     mode: NonCuratedCacheRefreshMode,
-    discover: impl FnOnce() -> Result<MarketplaceListOutcome, String>,
+    discover: impl FnOnce() -> MarketplaceListOutcome,
 ) -> Result<NonCuratedCacheRefreshOutcome, String> {
     let mut configured_non_curated_plugin_ids = configured_plugin_keys
         .iter()
@@ -109,7 +95,7 @@ fn refresh_non_curated_plugin_cache_with_discovery(
         .collect::<HashSet<_>>();
 
     let store = PluginStore::try_new(codex_home.to_path_buf()).map_err(|err| err.to_string())?;
-    let marketplace_outcome = discover()?;
+    let marketplace_outcome = discover();
     let mut plugin_sources = HashMap::<String, (MarketplacePluginSource, Option<String>, String, AbsolutePathBuf)>::new();
 
     for marketplace in marketplace_outcome.marketplaces {
@@ -190,8 +176,8 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             };
             let mut lease = Some(validate()?);
             // Use proof attached to the committed installation, not the configured
-            // selector or the plugin.json version. Unbound legacy installs use the
-            // same materialize-and-compare path as before.
+            // selector or the plugin.json version. An install without that proof is
+            // materialized and compared.
             let recorded_revision = if source.is_install_materialized() {
                 let installed = store.read_plugin(&plugin_id).map_err(|err| err.to_string())?;
                 if installed.root.is_some() && installed.matches_marketplace_source(&source_identity) {
@@ -289,7 +275,7 @@ fn refresh_non_curated_plugin_cache_with_discovery(
                         None
                     };
                     // Preserve the active root and capability identity while
-                    // backfilling older or source-equivalent publications.
+                    // recording the revision of an equal publication.
                     drop(current);
                     if let (Some(expected), Some(revision)) =
                         (observed.as_deref(), plugin_source_revision.as_deref())

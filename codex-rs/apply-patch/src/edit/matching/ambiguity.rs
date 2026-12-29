@@ -82,7 +82,7 @@ impl<'a> ChunkMatcher<'a, '_> {
             if ambiguity.context && !chunk.old_lines.is_empty() {
                 let pattern = ambiguity.pattern.iter().chain(&chunk.old_lines).cloned().collect::<Vec<_>>();
                 let lines = &self.original_lines[ambiguity.start..];
-                let sites = seek_sequence::candidate_starts_at_any_tier(lines, &pattern, 2);
+                let sites = seek_sequence::candidate_starts_at_any_tier(lines, &pattern);
                 if let [offset] = sites.as_slice()
                     && lines[*offset..*offset + pattern.len()] == pattern
                 {

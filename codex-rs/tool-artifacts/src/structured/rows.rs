@@ -1,4 +1,4 @@
-//! Owns decoding a JSON, JSONL, CSV or TSV source into rows.
+//! Owns decoding a JSON or JSONL source into rows.
 
 use std::borrow::Cow;
 use std::io::BufRead;
@@ -102,7 +102,7 @@ pub(super) fn skip_jsonl_rows(
 
 fn document_too_large() -> String {
     format!(
-        "JSON/CSV/TSV extraction supports at most {} MiB; use JSONL for streaming logs",
+        "JSON extraction supports at most {} MiB; use JSONL for streaming logs",
         MAX_DOCUMENT_BYTES / (1024 * 1024),
     )
 }
@@ -134,41 +134,6 @@ pub(super) fn json_rows<'a, R>(
     Ok(Rows::Document(rows))
 }
 
-/// One unnamed column is usable, for example an exported index.
-pub(crate) fn unique_column_names(headers: &csv::StringRecord) -> bool {
-    let mut seen = std::collections::BTreeSet::new();
-    headers.iter().all(|header| seen.insert(header))
-}
-
-const HEADER_ROW_REQUIRED: &str = "CSV/TSV requires a header row with unique column names";
-
-pub(super) fn delimited_reader<R: Read>(
-    input: R,
-    format: Format,
-) -> Result<(csv::Reader<R>, csv::StringRecord), String> {
-    let mut csv = csv::ReaderBuilder::new()
-        .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
-        .from_reader(input);
-    let headers = csv
-        .headers()
-        .map_err(|error| format!("invalid header: {error}"))?
-        .clone();
-    if headers.is_empty() || !unique_column_names(&headers) {
-        return Err(HEADER_ROW_REQUIRED.into());
-    }
-    Ok((csv, headers))
-}
-
-pub(super) fn delimited_row(headers: &csv::StringRecord, record: &csv::StringRecord) -> Value {
-    Value::Object(
-        headers
-            .iter()
-            .zip(record.iter())
-            .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
-            .collect(),
-    )
-}
-
 /// Yields rows numbered from `start_row`; earlier rows are skipped.
 pub(super) fn rows<'a, R: BufRead + 'a>(
     reader: R,
@@ -178,35 +143,21 @@ pub(super) fn rows<'a, R: BufRead + 'a>(
     cancellation: Option<&'a CancellationToken>,
 ) -> Result<Rows<'a, R>, String> {
     let skip = start_row.saturating_sub(1);
-    if format == Format::Jsonl {
-        let mut reader = reader;
-        skip_jsonl_rows(&mut reader, skip, cancellation)?;
-        return Ok(Rows::Jsonl(reader));
-    }
-    // JSON documents and delimited records use a bounded source. JSONL remains
-    // streaming, so arbitrarily large retained logs need no whole-log buffer.
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    check_document_size(&bytes)?;
-    if format == Format::Json {
-        let document = parse_snapshot_json(&bytes, cancellation)?;
-        return json_rows(Cow::Owned(document), pointer, skip);
-    }
-    let (csv, headers) = delimited_reader(std::io::Cursor::new(bytes), format)?;
-    let mut records = csv.into_records();
-    for _ in 0..skip {
-        if cancelled(cancellation) {
-            return Err(SELECTION_CANCELLED.into());
+    match format {
+        // Streamed, so arbitrarily large retained logs need no whole-log buffer.
+        Format::Jsonl => {
+            let mut reader = reader;
+            skip_jsonl_rows(&mut reader, skip, cancellation)?;
+            Ok(Rows::Jsonl(reader))
         }
-        if records.next().is_none() {
-            break;
+        Format::Json => {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_DOCUMENT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            check_document_size(&bytes)?;
+            json_rows(Cow::Owned(parse_snapshot_json(&bytes, cancellation)?), pointer, skip)
         }
     }
-    Ok(Rows::Document(Box::new(records.map(move |record| {
-        let record = record.map_err(|error| error.to_string())?;
-        Ok(Cow::Owned(delimited_row(&headers, &record)))
-    }))))
 }

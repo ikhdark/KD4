@@ -26,22 +26,12 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 static LAST_PRUNE: LazyLock<Arc<Mutex<Option<Instant>>>> = LazyLock::new(Arc::default);
 
-#[derive(Clone, Copy)]
-struct SpillRetentionPolicy {
-    max_age: Duration,
-    active_grace: Duration,
-    max_files: usize,
-    max_bytes: u64,
-}
-
+const SPILL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const SPILL_ACTIVE_GRACE: Duration = Duration::from_secs(60 * 60);
 // These are opportunistic cleanup targets, not admission limits. Quota
 // cleanup leaves recent payloads alone, so bursts can exceed either target.
-const SPILL_RETENTION_POLICY: SpillRetentionPolicy = SpillRetentionPolicy {
-    max_age: Duration::from_secs(7 * 24 * 60 * 60),
-    active_grace: Duration::from_secs(60 * 60),
-    max_files: 512,
-    max_bytes: 64 * 1024 * 1024,
-};
+const SPILL_MAX_FILES: usize = 512;
+const SPILL_MAX_BYTES: u128 = 64 * 1024 * 1024;
 
 struct SpillFile {
     path: PathBuf,
@@ -94,17 +84,13 @@ fn prune_crash_leftovers(root: &Path) -> io::Result<()> {
         .truncate(false)
         .open(lock_path)?;
     match lock.try_lock() {
-        Ok(()) => prune_crash_leftovers_at(root, SPILL_RETENTION_POLICY, SystemTime::now()),
+        Ok(()) => prune_crash_leftovers_at(root, SystemTime::now()),
         Err(TryLockError::WouldBlock) => Ok(()),
         Err(TryLockError::Error(error)) => Err(error),
     }
 }
 
-fn prune_crash_leftovers_at(
-    root: &Path,
-    policy: SpillRetentionPolicy,
-    now: SystemTime,
-) -> io::Result<()> {
+fn prune_crash_leftovers_at(root: &Path, now: SystemTime) -> io::Result<()> {
     let mut eligible = Vec::new();
     let mut retained_count = 0;
     let mut retained_bytes = 0_u128;
@@ -138,7 +124,7 @@ fn prune_crash_leftovers_at(
         if entries.peek().is_none() {
             drop(entries);
             if spool_entry("read directory mtime", &thread_dir, metadata.modified())
-                .is_some_and(|modified| age_at(now, modified) >= policy.active_grace)
+                .is_some_and(|modified| age_at(now, modified) >= SPILL_ACTIVE_GRACE)
             {
                 reclaim_empty_directory(&thread_dir);
             }
@@ -169,23 +155,23 @@ fn prune_crash_leftovers_at(
                 continue;
             };
             let age = age_at(now, modified);
-            if age <= policy.max_age || !remove_spill_file(&path) {
+            if age <= SPILL_MAX_AGE || !remove_spill_file(&path) {
                 let len = metadata.len();
                 retained_count += 1;
                 retained_bytes += u128::from(len);
-                if age >= policy.active_grace {
+                if age >= SPILL_ACTIVE_GRACE {
                     eligible.push(SpillFile { path, modified, len });
                 }
             }
         }
     }
 
-    if retained_count <= policy.max_files && retained_bytes <= u128::from(policy.max_bytes) {
+    if retained_count <= SPILL_MAX_FILES && retained_bytes <= SPILL_MAX_BYTES {
         return Ok(());
     }
     eligible.sort_unstable_by_key(|file| file.modified);
     for file in &eligible {
-        if retained_count <= policy.max_files && retained_bytes <= u128::from(policy.max_bytes) {
+        if retained_count <= SPILL_MAX_FILES && retained_bytes <= SPILL_MAX_BYTES {
             break;
         }
         if remove_spill_file(&file.path) {

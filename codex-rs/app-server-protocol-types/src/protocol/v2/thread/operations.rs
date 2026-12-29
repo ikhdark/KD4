@@ -1,7 +1,6 @@
 //! Thread lifecycle commands: archive, delete, unsubscribe, rename, unarchive, compact, shell command and rollback.
 
 mod background_terminals;
-mod elicitation_lease;
 mod injected_items;
 mod metadata;
 
@@ -17,10 +16,6 @@ pub use background_terminals::ThreadBackgroundTerminalsListParams;
 pub use background_terminals::ThreadBackgroundTerminalsListResponse;
 pub use background_terminals::ThreadBackgroundTerminalsTerminateParams;
 pub use background_terminals::ThreadBackgroundTerminalsTerminateResponse;
-pub use elicitation_lease::ThreadDecrementElicitationParams;
-pub use elicitation_lease::ThreadDecrementElicitationResponse;
-pub use elicitation_lease::ThreadIncrementElicitationParams;
-pub use elicitation_lease::ThreadIncrementElicitationResponse;
 pub use injected_items::ThreadInjectItemsParams;
 pub use injected_items::ThreadInjectItemsResponse;
 pub use metadata::ThreadMetadataGitInfoUpdateParams;
@@ -117,10 +112,7 @@ pub struct ThreadCompactStartParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadCompactStartResponse {
     /// Accepted compaction turn ID, also used by its lifecycle notifications.
-    /// Older servers can omit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub turn_id: Option<String>,
+    pub turn_id: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -143,7 +135,7 @@ pub struct ThreadShellCommandResponse {}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-/// Deprecated: `thread/rollback`.
+/// Drops the newest instruction turns of a thread.
 pub struct ThreadRollbackParams {
     pub thread_id: String,
     /// The number of instruction turns to drop from the end of the thread. Must be >= 1.

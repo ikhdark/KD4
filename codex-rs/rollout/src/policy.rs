@@ -83,13 +83,11 @@ pub fn should_persist_event_msg(ev: &EventMsg) -> bool {
         | EventMsg::TurnAborted(_)
         | EventMsg::TurnStarted(_)
         | EventMsg::TurnComplete(_)
-        | EventMsg::ImportedTurnClosed(_)
         // These have no completed TurnItem equivalent. Preserve failures and
         // host interventions for replay and diagnosis.
         | EventMsg::Error(_)
         | EventMsg::Warning(_)
         | EventMsg::StreamError(_)
-        | EventMsg::ModelReroute(_)
         | EventMsg::ModelVerification(_)
         | EventMsg::HookStarted(_)
         | EventMsg::HookCompleted(_)
@@ -99,11 +97,9 @@ pub fn should_persist_event_msg(ev: &EventMsg) -> bool {
         | EventMsg::AgentReasoningSectionBreak(_)
         | EventMsg::McpToolCallProgress(_)
         | EventMsg::McpStartupUpdate(_)
-        | EventMsg::McpStartupComplete(_)
-        | EventMsg::DeprecationNotice(_) => true,
+        | EventMsg::McpStartupComplete(_) => true,
 
-        // Only canonical events above enter new rollouts. Live-only events
-        // and historical compatibility mirrors are not new history records.
+        // Every other event is live only.
         _ => false,
     }
 }

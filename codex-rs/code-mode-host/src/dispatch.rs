@@ -46,7 +46,8 @@ struct PreparedExecute {
     session: Arc<InProcessCodeModeSession>,
     session_id: SessionId,
     request: ExecuteRequest,
-    catalog: Option<(WireToolCatalog, CatalogTurn)>,
+    catalog: WireToolCatalog,
+    turn: CatalogTurn,
 }
 
 pub(super) struct HostState {
@@ -138,35 +139,28 @@ impl HostState {
         &self,
         request_id: RequestId,
         session_id: SessionId,
-        mut wire: WireExecuteRequest,
+        wire: WireExecuteRequest,
     ) -> Result<PreparedExecute, String> {
-        let catalog = wire.catalog.take();
-        if catalog.as_ref().is_some_and(|catalog| !catalog.register)
-            && !wire.enabled_tools.is_empty()
-        {
+        let catalog = wire.catalog.clone();
+        if !catalog.register && !wire.enabled_tools.is_empty() {
             return Err("catalog references cannot carry tool definitions; no cell started".to_string());
         }
         let request = ExecuteRequest::try_from(wire)
             .map_err(|err| format!("invalid code-mode execute request: {err}"))?;
         // Conversion and sizing precede the lock, including on refused work.
         let bytes = retained_tool_catalog_bytes(&request.enabled_tools);
-        let (session, catalog) = {
+        let (session, turn) = {
             let mut catalogs = self.catalogs.lock().unwrap_or_else(PoisonError::into_inner);
             let session = self.session(&session_id)?;
-            let catalog = catalogs.prepare(
-                &session_id,
-                request_id,
-                &request.enabled_tools,
-                bytes,
-                catalog,
-            )?;
-            (session, catalog)
+            let turn = catalogs.prepare(&session_id, request_id, &request.enabled_tools, bytes)?;
+            (session, turn)
         };
         Ok(PreparedExecute {
             session,
             session_id,
             request,
             catalog,
+            turn,
         })
     }
 
@@ -189,35 +183,32 @@ impl HostState {
             session_id,
             mut request,
             catalog,
+            turn,
         } = execute;
         if self.reject_if_closing(request_id) {
             return;
         }
-        let registration = if let Some((catalog, turn)) = catalog {
-            let resolved = match turn.wait(&cancellation).await {
-                Ok(()) => self
-                    .catalogs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .resolve(&session_id, &catalog),
-                Err(error) => Err(error),
-            };
-            match resolved {
-                Ok(Some(tools)) => {
-                    request.enabled_tools = tools;
-                    // The reference has its immutable snapshot; later requests
-                    // may resolve without waiting for this cell's admission.
-                    drop(turn);
-                    None
-                }
-                Ok(None) => Some((catalog.revision, turn)),
-                Err(error) => {
-                    self.respond(request_id, Err(error));
-                    return;
-                }
+        let resolved = match turn.wait(&cancellation).await {
+            Ok(()) => self
+                .catalogs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .resolve(&session_id, &catalog),
+            Err(error) => Err(error),
+        };
+        let registration = match resolved {
+            Ok(Some(tools)) => {
+                request.enabled_tools = tools;
+                // The reference has its immutable snapshot; later requests
+                // may resolve without waiting for this cell's admission.
+                drop(turn);
+                None
             }
-        } else {
-            None
+            Ok(None) => Some((catalog.revision, turn)),
+            Err(error) => {
+                self.respond(request_id, Err(error));
+                return;
+            }
         };
         let Ok(active_cell_permit) = Arc::clone(&self.active_cell_permits).try_acquire_owned() else {
             self.respond(

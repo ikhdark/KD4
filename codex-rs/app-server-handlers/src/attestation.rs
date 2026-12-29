@@ -18,10 +18,6 @@ use crate::thread_state::ThreadStateManager;
 
 const ATTESTATION_GENERATE_TIMEOUT: Duration = Duration::from_millis(100);
 
-fn attestation_timeout_milliseconds(timeout_duration: Duration) -> u128 {
-    timeout_duration.as_millis()
-}
-
 pub(crate) fn app_server_attestation_provider(
     outgoing: Arc<OutgoingMessageSender>,
     thread_state_manager: ThreadStateManager,
@@ -71,23 +67,17 @@ impl AttestationProvider for AppServerAttestationProvider {
         };
         let thread_state_manager = self.thread_state_manager.clone();
         Box::pin(async move {
-            request_attestation_header_value_with_timeout(
-                outgoing,
-                thread_state_manager,
-                context.thread_id,
-                ATTESTATION_GENERATE_TIMEOUT,
-            )
-            .await
-            .and_then(|value| HeaderValue::from_bytes(value.as_bytes()).ok())
+            request_attestation_header_value(outgoing, thread_state_manager, context.thread_id)
+                .await
+                .and_then(|value| HeaderValue::from_bytes(value.as_bytes()).ok())
         })
     }
 }
 
-async fn request_attestation_header_value_with_timeout(
+async fn request_attestation_header_value(
     outgoing: Arc<OutgoingMessageSender>,
     thread_state_manager: ThreadStateManager,
     thread_id: codex_protocol::ThreadId,
-    timeout_duration: Duration,
 ) -> Option<String> {
     let request = async {
         let connection_ids = thread_state_manager
@@ -106,7 +96,7 @@ async fn request_attestation_header_value_with_timeout(
                 .await,
         )
     };
-    let result = match timeout(timeout_duration, request).await {
+    let result = match timeout(ATTESTATION_GENERATE_TIMEOUT, request).await {
         Ok(None) => return None,
         Ok(Some(Ok(Ok(result)))) => result,
         Ok(Some(Ok(Err(err)))) => {
@@ -129,7 +119,7 @@ async fn request_attestation_header_value_with_timeout(
         }
         Err(_) => {
             warn!(
-                timeout_milliseconds = attestation_timeout_milliseconds(timeout_duration),
+                timeout_milliseconds = ATTESTATION_GENERATE_TIMEOUT.as_millis(),
                 "attestation generation request timed out"
             );
             return app_server_attestation_header_value(

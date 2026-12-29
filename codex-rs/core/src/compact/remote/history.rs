@@ -22,9 +22,7 @@ pub(crate) async fn process_compacted_history_with_retained_input(
     // Keep the current initial context before the retained tail and checkpoint.
     let (initial_context, world_state_baseline, fragment_digests) =
         build_compaction_initial_context(sess, turn_context, world_state).await;
-    if !crate::compact::has_authoritative_task_state_context(&initial_context)
-        && let Some(plan) = crate::compact::recovery::retained_plan_context(sess).await?
-    {
+    if let Some(plan) = crate::compact::recovery::retained_plan_context(sess).await? {
         retained_input.push(plan);
     }
 

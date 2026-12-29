@@ -17,28 +17,17 @@ const MAX_SYSTEM_LOOKUPS: usize = 8;
 const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) static SYSTEM_RESOLVER: LazyLock<Arc<SystemResolver>> =
-    LazyLock::new(|| Arc::new(SystemResolver::new(MAX_SYSTEM_LOOKUPS, SYSTEM_LOOKUP_TIMEOUT)));
+    LazyLock::new(|| Arc::new(SystemResolver { permits: Arc::new(Semaphore::new(MAX_SYSTEM_LOOKUPS)) }));
 
 pub(crate) struct SystemResolver {
     permits: Arc<Semaphore>,
-    timeout: Duration,
-}
-
-impl SystemResolver {
-    fn new(max_lookups: usize, timeout: Duration) -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(max_lookups)),
-            timeout,
-        }
-    }
 }
 
 impl Resolve for SystemResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let permits = Arc::clone(&self.permits);
-        let timeout = self.timeout;
         Box::pin(async move {
-            let addrs = run_lookup(permits, timeout, move || (name.as_str(), 0).to_socket_addrs())
+            let addrs = run_lookup(permits, move || (name.as_str(), 0).to_socket_addrs())
                 .await?;
             Ok(Box::new(addrs) as Addrs)
         })
@@ -55,10 +44,9 @@ impl<T> Drop for AbortQueuedLookup<T> {
 
 async fn run_lookup<T: Send + 'static>(
     permits: Arc<Semaphore>,
-    timeout: Duration,
     lookup: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::time::timeout(timeout, async move {
+    tokio::time::timeout(SYSTEM_LOOKUP_TIMEOUT, async move {
         let permit = permits.acquire_owned().await.map_err(io::Error::other)?;
         let mut task = AbortQueuedLookup(tokio::task::spawn_blocking(move || {
             // The async waiter may time out or be dropped. Don't release a

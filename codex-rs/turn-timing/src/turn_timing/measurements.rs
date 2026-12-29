@@ -1,12 +1,10 @@
 //! Bounded evidence attached to the existing terminal timing snapshot.
-//! Facts are recorded at transport/result ownership boundaries. Semantic work
-//! labels are explicit assertions, never inferred from a failed call or edit.
+//! Facts are recorded at transport/result ownership boundaries.
 use super::*;
-use super::labels::{AttemptRetention, RecoveryOutcome};
+use super::labels::RecoveryOutcome;
 use codex_protocol::timing::ModelAttemptOutcome;
 use serde_json::Value;
 
-mod annotations;
 mod budgets;
 mod closures;
 pub use budgets::BudgetDecision;
@@ -23,7 +21,6 @@ mod causal_links;
 mod steering;
 pub use structural::structural_observer_for_source;
 pub use request_owner::ModelRequestOwnerGuard;
-use annotations::REQUEST_ANNOTATION_FIELDS;
 use model_input::LOGICAL_CONTEXT_BASIS;
 use provider_quota::QuotaReading;
 
@@ -45,10 +42,6 @@ pub(super) struct Capture {
     actual_outputs: u64,
     attempts: BTreeMap<String, Value>,
     outputs: BTreeMap<String, Value>,
-    annotations: BTreeMap<String, Value>,
-    next_annotation_ordering_gaps: u64,
-    annotation_admission_conflicts: u64,
-    dependency_annotations: BTreeMap<String, Value>,
     nested_dependencies: BTreeMap<String, Value>,
     nested_cell_parents: BTreeMap<String, ToolExecutionId>,
     nested_parent_joins: closures::Closures,
@@ -60,7 +53,6 @@ pub(super) struct Capture {
     tool_handler_lifecycle_omissions: BTreeMap<String, u32>,
     causal_agents: Vec<Value>,
     dropped_causal_records: u64,
-    recovery_evidence: Option<Value>,
     dropped_attempts: u64,
     dropped_outputs: u64,
     actual_nested_results: u64,
@@ -83,10 +75,6 @@ pub(super) struct Capture {
     request_owner_ends: closures::Closures,
     unbound_request_owners: u64,
     tool_owner_ends: closures::Closures,
-}
-
-fn text(value: Option<&Value>) -> bool {
-    value.and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty() && value.len() <= 256)
 }
 
 impl Capture {

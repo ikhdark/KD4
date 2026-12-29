@@ -23,7 +23,6 @@ use crate::events::CodexRuntimeMetadata;
 use crate::events::CodexTurnDeliveryEventRequest;
 use crate::events::FinalApprovalOutcome;
 use crate::events::ReviewSubjectKind;
-use crate::events::ReviewTrigger;
 use crate::events::ToolItemFailureKind;
 use crate::events::ToolItemTerminalStatus;
 use crate::events::TrackEventRequest;
@@ -115,20 +114,14 @@ pub(crate) struct PendingReviewState {
     item_id: Option<String>,
     review_id: String,
     subject_kind: ReviewSubjectKind,
-    trigger: ReviewTrigger,
     started_at_ms: u64,
-    requested_additional_permissions: bool,
-    requested_network_access: bool,
 }
 
 #[derive(Clone, Default)]
 struct ItemReviewSummary {
     review_count: u64,
-    user_review_count: u64,
     final_approval_outcome: Option<FinalApprovalOutcome>,
     final_failure_kind: Option<ToolItemFailureKind>,
-    requested_additional_permissions: bool,
-    requested_network_access: bool,
 }
 
 #[derive(Clone)]
@@ -298,18 +291,6 @@ impl AnalyticsReducer {
             } => {
                 self.ingest_server_response(completed_at_ms, *response, out);
             }
-            AnalyticsFact::EffectivePermissionsApprovalResponse {
-                completed_at_ms,
-                request_id,
-                response,
-            } => {
-                self.ingest_effective_permissions_approval_response(
-                    completed_at_ms,
-                    request_id,
-                    *response,
-                    out,
-                );
-            }
             AnalyticsFact::ServerRequestAborted {
                 completed_at_ms,
                 request_id,
@@ -354,9 +335,6 @@ impl AnalyticsReducer {
                 }
                 CustomAnalyticsFact::PluginUsed(input) => {
                     self.ingest_plugin_used(input, out);
-                }
-                CustomAnalyticsFact::PluginInstallRequested(input) => {
-                    self.ingest_plugin_install_requested(input, out);
                 }
                 CustomAnalyticsFact::PluginStateChanged(input) => {
                     self.ingest_plugin_state_changed(input, out);

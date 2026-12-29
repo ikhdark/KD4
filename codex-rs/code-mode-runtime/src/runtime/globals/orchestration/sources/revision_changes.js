@@ -25,8 +25,8 @@ function unlistedChanges(paths) {
   return "also changed, differences not shown: " + paths.slice(0, changeNoteNameLimit).join(", ") + (rest > 0 ? " and " + rest + " more files" : "");
 }
 
-function fileRevisionKey(environment, uri, sha256) {
-  return JSON.stringify([environment, uri, sha256]);
+function fileRevisionKey(uri, sha256) {
+  return JSON.stringify([uri, sha256]);
 }
 
 // Lines that occur once on both sides, in an order both sides share.
@@ -80,25 +80,13 @@ function lineChanges(before, after) {
 
 function installRevisionChanges() {
   const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-  const lastRead = (environment, uri) => JSON.stringify(["last_read", environment, uri]);
-
-  // The session's own exact edit of a revision it read is no news. An edit of any other
-  // revision leaves the last read in place, so the next full read shows what was there.
-  // A file this session created or deleted has no earlier text left to compare with.
-  registerCommandEvidence.rememberOwnEdits = patch => {
-    if (typeof patch?.environment_id !== "string" || !Array.isArray(patch.manifest)) return;
-    for (const {path, outcome, rolled_back, before, after} of patch.manifest) {
-      if (outcome !== PatchOutcome.Committed || rolled_back !== false) continue;
-      const key = lastRead(patch.environment_id, path);
-      if (!digest(before?.sha256) || !digest(after?.sha256)) sessionFact(key, null);
-      else if (sessionFact(key) === before.sha256) sessionFact(key, after.sha256);
-    }
-  };
+  // The host's tool responses keep this fact current across the session's own patches.
+  const lastRead = uri => JSON.stringify([statuses.LastReadFact, uri]);
 
   const describe = (row, previous, remaining) => {
-    const {environment_id, canonical_uri, source_sha256} = row.value.initial;
+    const {canonical_uri, source_sha256} = row.value.initial;
     let title = row.path + " @" + previous.slice(0, 12) + " to @" + source_sha256.slice(0, 12);
-    const before = snapshotBytes(fileRevisionKey(environment_id, canonical_uri, previous), previous, true);
+    const before = snapshotBytes(fileRevisionKey(canonical_uri, previous), previous, true);
     if (typeof before !== "string") return title + "\n" + earlierTextUnavailable;
     const after = full_read_text(row);
     title += lineEndingChange(before, after);
@@ -122,10 +110,10 @@ function installRevisionChanges() {
     for (const row of rows) {
       const read = row.value?.initial;
       if (!row.file_complete || !read || read.git_source || read.module_resolution || seen.has(row.path) ||
-          typeof read.environment_id !== "string" || !read.canonical_uri || !digest(read.source_sha256) ||
+          !read.canonical_uri || !digest(read.source_sha256) ||
           !hasOriginalUtf8(read, read.source_sha256)) continue;
       seen.add(row.path);
-      const previous = sessionFact(lastRead(read.environment_id, read.canonical_uri), read.source_sha256);
+      const previous = sessionFact(lastRead(read.canonical_uri), read.source_sha256);
       if (previous === undefined || previous === read.source_sha256) continue;
       // Titles and line numbers count too: a branch switch can change hundreds of files.
       if (remaining <= 0) { unlisted.push(row.path); continue; }

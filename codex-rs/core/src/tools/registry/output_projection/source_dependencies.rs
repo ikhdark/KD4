@@ -40,13 +40,12 @@ pub(crate) fn precomputed_projection_source_dependencies()
 
 pub(super) async fn resolve_projection_source_dependencies<F>(
     turn_timing_state: &Arc<TurnTimingState>,
-    precomputed: Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
     fallback: F,
 ) -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>
 where
     F: FnOnce() -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
 {
-    match precomputed {
+    match precomputed_projection_source_dependencies() {
         Some(source_dependencies) => {
             turn_timing_state
                 .record_projection_source_dependencies_reuse_async()
@@ -72,7 +71,6 @@ pub(super) async fn resolve_dependencies(
     
     resolve_projection_source_dependencies(
         &invocation.step_context.turn.turn_timing_state,
-        precomputed_projection_source_dependencies(),
         || {
             crate::tool_history::source_dependencies_for_tool_call_with_parsed_arguments(
                 flat_tool_name(&invocation.tool_name).as_ref(),

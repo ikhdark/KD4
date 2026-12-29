@@ -1,6 +1,5 @@
 //! MCP launch configuration and server selection.
 
-mod permission_prompts;
 pub(crate) mod plugin_provenance;
 mod status_snapshot;
 
@@ -12,8 +11,6 @@ use codex_protocol::protocol::AskForApproval;
 use rmcp::model::ElicitationCapability;
 
 use crate::ResolvedMcpCatalog;
-pub use permission_prompts::McpPermissionPromptAutoApproveContext;
-pub use permission_prompts::mcp_permission_prompt_is_auto_approved;
 pub use plugin_provenance::ToolPluginProvenance;
 pub use plugin_provenance::tool_plugin_provenance;
 pub use status_snapshot::McpServerStatusSnapshot;
@@ -28,9 +25,6 @@ const LOG_TARGET: &str = module_path!();
 pub struct McpConfig {
     /// Approval policy used for MCP tool calls and MCP elicitation requests.
     pub approval_policy: Constrained<AskForApproval>,
-    /// Whether model-visible MCP tool namespaces should keep the legacy
-    /// `mcp__` prefix.
-    pub prefix_mcp_tool_names: bool,
     /// Client-side elicitation capabilities advertised during MCP initialization.
     pub client_elicitation_capability: ElicitationCapability,
     /// Resolved MCP registrations keyed by logical server name.

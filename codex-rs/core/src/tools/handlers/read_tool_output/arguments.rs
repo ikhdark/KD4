@@ -128,14 +128,14 @@ pub(super) fn resolved_selectors(
     }])
 }
 
-pub(in crate::tools::handlers) fn max_bytes_out_of_range(limit: usize) -> String {
-    format!("max_bytes must be between 1 and {limit}")
+fn max_bytes_out_of_range() -> String {
+    format!("max_bytes must be between 1 and {READ_TOOL_OUTPUT_MAX_BYTES}")
 }
 
 pub(super) fn resolved_max_bytes(max_bytes: Option<usize>, code_mode: bool) -> Result<usize, FunctionCallError> {
     let limit = if code_mode { READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES } else { READ_TOOL_OUTPUT_MAX_BYTES };
     match max_bytes {
-        Some(0) => Err(FunctionCallError::RespondToModel(max_bytes_out_of_range(READ_TOOL_OUTPUT_MAX_BYTES))),
+        Some(0) => Err(FunctionCallError::RespondToModel(max_bytes_out_of_range())),
         Some(bytes) => Ok(bytes.min(limit)),
         None => Ok(limit),
     }

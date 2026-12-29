@@ -50,7 +50,7 @@
   async function awaitReady(key, kept, ready, timeout_ms, result) {
     if (typeof kept.ready === "string" && ready.includes(kept.ready)) return result;
     const observed = await interact(kept.server, { event_filter: { contains: ready, timeout_ms } },
-      { timeout_ms: timeout_ms + returnMarginMs });
+      { timeout_ms });
     const matched = observed.events?.find(event => ready.includes(event.contains));
     if (observed.exit_status !== ExecutionState.Exited && matched) {
       update(key, kept, { ...kept, ready: matched.contains });

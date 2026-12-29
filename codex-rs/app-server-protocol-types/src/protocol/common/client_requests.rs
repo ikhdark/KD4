@@ -56,7 +56,6 @@ client_request_definitions! {
         response: v1::InitializeResponse,
     },
 
-    /// NEW APIs
     // Thread lifecycle
     // Uses `inspect_params` because only some fields are experimental.
     ThreadStart => "thread/start" {
@@ -90,27 +89,6 @@ client_request_definitions! {
         params: v2::ThreadUnsubscribeParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadUnsubscribeResponse,
-    },
-    /// Acquire a connection-owned out-of-band elicitation lease for the thread.
-    ///
-    /// This is used by external helpers to pause timeout accounting while a user
-    /// approval or other elicitation is pending outside the app-server request flow. The
-    /// response token can only be released by this connection.
-    ThreadIncrementElicitation => "thread/incrementElicitation" {
-        params: v2::ThreadIncrementElicitationParams,
-        // The lease registry orders mutations; a dispatch-quiescence wait must
-        // not occupy either the ordinary thread queue or the interrupt lane.
-        serialization: None,
-        response: v2::ThreadIncrementElicitationResponse,
-    },
-    /// Idempotently release a connection-owned out-of-band elicitation lease.
-    ///
-    /// The caller must provide the server-issued lease token. When the count reaches zero,
-    /// timeout accounting resumes for the thread.
-    ThreadDecrementElicitation => "thread/decrementElicitation" {
-        params: v2::ThreadDecrementElicitationParams,
-        serialization: None,
-        response: v2::ThreadDecrementElicitationResponse,
     },
     ThreadSetName => "thread/name/set" {
         params: v2::ThreadSetNameParams,
@@ -333,11 +311,6 @@ client_request_definitions! {
         params: v2::PluginShareListParams,
         serialization: global_shared_read("config"),
         response: v2::PluginShareListResponse,
-    },
-    PluginShareCheckout => "plugin/share/checkout" {
-        params: v2::PluginShareCheckoutParams,
-        serialization: global("config"),
-        response: v2::PluginShareCheckoutResponse,
     },
     PluginShareDelete => "plugin/share/delete" {
         params: v2::PluginShareDeleteParams,
@@ -582,18 +555,6 @@ client_request_definitions! {
         response: v2::GetAccountTokenUsageResponse,
     },
 
-    GetWorkspaceMessages => "account/workspaceMessages/read" {
-        params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
-        serialization: None,
-        response: v2::GetWorkspaceMessagesResponse,
-    },
-
-    SendAddCreditsNudgeEmail => "account/sendAddCreditsNudgeEmail" {
-        params: v2::SendAddCreditsNudgeEmailParams,
-        serialization: global("account-auth"),
-        response: v2::SendAddCreditsNudgeEmailResponse,
-    },
-
     /// Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.
     OneOffCommandExec => "command/exec" {
         params: v2::CommandExecParams,
@@ -611,12 +572,6 @@ client_request_definitions! {
         params: v2::CommandExecTerminateParams,
         serialization: command_process_id(params.process_id),
         response: v2::CommandExecTerminateResponse,
-    },
-    /// Resize a running PTY-backed `command/exec` session by client-supplied `processId`.
-    CommandExecResize => "command/exec/resize" {
-        params: v2::CommandExecResizeParams,
-        serialization: command_process_id(params.process_id),
-        response: v2::CommandExecResizeResponse,
     },
     #[experimental("process/spawn")]
     /// Spawn a standalone process (argv vector) without a Codex sandbox.
@@ -677,7 +632,6 @@ client_request_definitions! {
         response: v2::GetAccountResponse,
     },
 
-    /// DEPRECATED APIs below
     GetConversationSummary => "getConversationSummary" {
         params: v1::GetConversationSummaryParams,
         serialization: None,
@@ -688,13 +642,12 @@ client_request_definitions! {
         serialization: None,
         response: v1::GitDiffToRemoteResponse,
     },
-    /// DEPRECATED in favor of GetAccount
     GetAuthStatus => "getAuthStatus" {
         params: v1::GetAuthStatusParams,
         serialization: global_shared_read_unless("account-auth", params.refresh_token),
         response: v1::GetAuthStatusResponse,
     },
-    // Legacy fuzzy search cancellation is intentionally concurrent: clients reuse a
+    // Fuzzy search cancellation is intentionally concurrent: clients reuse a
     // cancellation token so a newer request can cancel an older in-flight search.
     FuzzyFileSearch => "fuzzyFileSearch" {
         params: FuzzyFileSearchParams,

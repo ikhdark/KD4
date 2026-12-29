@@ -7,9 +7,13 @@ use similar::Algorithm;
 use similar::DiffOp;
 use similar::capture_diff_slices_deadline;
 
-use crate::blame::BlameRange;
-
 const DIFF_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Serialize)]
+pub struct LineRange {
+    pub start: usize,
+    pub end: usize,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,16 +44,16 @@ pub struct LineSegment {
     pub kind: SegmentKind,
     /// Requested lines; absent for removed lines.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lines: Option<BlameRange>,
+    pub lines: Option<LineRange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub committed_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub committed: Option<BlameRange>,
+    pub committed: Option<LineRange>,
 }
 
 /// The numbered text of one path and how it differs from the commit.
 pub(super) struct FileLines {
-    /// The working text, or the committed text when lines are counted at the commit.
+    /// The working text, or the committed text of a file deleted in the working tree.
     text: Vec<u8>,
     ops: Vec<DiffOp>,
     deleted: bool,
@@ -68,15 +72,15 @@ pub(super) fn split_lines(text: &[u8]) -> Vec<&[u8]> {
 }
 
 /// One-based inclusive lines of a zero-based half-open range; None when it is empty.
-pub(super) fn one_based(range: Range<usize>) -> Option<BlameRange> {
-    (!range.is_empty()).then_some(BlameRange { start: range.start + 1, end: range.end })
+pub(super) fn one_based(range: Range<usize>) -> Option<LineRange> {
+    (!range.is_empty()).then_some(LineRange { start: range.start + 1, end: range.end })
 }
 
 impl FileLines {
-    pub(super) fn committed(text: Vec<u8>, deleted: bool) -> Self {
+    pub(super) fn deleted_file(text: Vec<u8>) -> Self {
         let len = split_lines(&text).len();
         let ops = vec![DiffOp::Equal { old_index: 0, new_index: 0, len }];
-        Self { text, ops, deleted }
+        Self { text, ops, deleted: true }
     }
 
     pub(super) fn working(committed: Option<Vec<u8>>, text: Vec<u8>) -> Self {

@@ -39,10 +39,7 @@ impl PreparedOutputSchema {
                     error.schema_path(),
                 )
             })?;
-        let request = Arc::new(crate::client_common::RequestOutputSchema::new(
-            original.clone(),
-            true,
-        ));
+        let request = Arc::new(crate::client_common::RequestOutputSchema::new(original.clone()));
         Ok(Arc::new(Self {
             original,
             request,

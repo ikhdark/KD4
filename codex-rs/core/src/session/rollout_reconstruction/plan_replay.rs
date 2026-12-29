@@ -25,11 +25,6 @@ pub(super) fn replay_plan(
     discarded_history_effect_indexes: &HashSet<usize>,
     plan: &mut Option<UpdatePlanArgs>,
 ) -> Option<RestoredPlanLineage> {
-    let SourceIndex {
-        review_plan_indexes,
-        has_plan_history,
-        ..
-    } = source_index;
     // Reuse rollback ownership for the native plan stream. Compaction
     // replaces model history, not the raw owner ledger. A checkpoint copy
     // cannot donate a missing predecessor to this stream.
@@ -37,19 +32,22 @@ pub(super) fn replay_plan(
     let mut native_plan = crate::plan_store::PlanHistoryReplay::default();
     let mut latest_native_plan = None;
     let mut latest_owned_plan_event = None;
-    if *has_plan_history {
+    if source_index.has_plan_history {
         for (index, item) in rollout_items.iter().enumerate() {
-            if discarded_history_effect_indexes.contains(&index)
-                || review_plan_indexes.contains(&index)
-            {
+            if discarded_history_effect_indexes.contains(&index) {
                 continue;
             }
             match item {
-                RolloutItem::ResponseItem(response)
-                    if crate::plan_store::PlanHistoryReplay::is_record(response) =>
-                {
+                RolloutItem::ResponseItem(response) => {
+                    // Order user input alongside the plan, but only a plan record
+                    // can supersede the latest checklist event.
                     native_plan.observe(response);
-                    latest_native_plan = Some(index);
+                    if crate::plan_store::PlanHistoryReplay::is_record(response) {
+                        latest_native_plan = Some(index);
+                    }
+                }
+                RolloutItem::Compacted(compacted) => {
+                    native_plan.observe_checkpoint(&compacted.replacement_history);
                 }
                 RolloutItem::EventMsg(EventMsg::PlanUpdate(update)) => {
                     // Unlike tool outputs, these events are emitted while
@@ -65,13 +63,13 @@ pub(super) fn replay_plan(
     if let Some((selected, lineage)) = native_plan.finish() {
         if let Some((_, (_, update))) = newer_unmatched_event {
             *plan = Some(update.clone());
-            plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
+            plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref()));
         } else if let Some(selected) = selected {
             *plan = Some(selected);
             plan_lineage = Some(lineage);
         } else {
             // A malformed record cannot supply authority for the checklist.
-            plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
+            plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref()));
         }
     }
     plan_lineage
@@ -79,12 +77,11 @@ pub(super) fn replay_plan(
 
 pub(super) fn append_plan_gap_notice(
     history: &mut Vec<ResponseItem>,
-    review_marker_gap: bool,
     plan_lineage: Option<&RestoredPlanLineage>,
 ) -> Option<ResponseItem> {
     // Compaction preserves integrity notices verbatim, including their IDs.
     // Reuse only our exact notice; a similar user message cannot suppress it.
-    if (review_marker_gap || plan_lineage.is_some_and(|lineage| !lineage.is_complete()))
+    if plan_lineage.is_some_and(|lineage| !lineage.is_complete())
         && !history.iter().any(|item| {
             is_plan_reconstruction_notice(item)
                 && matches!(item, ResponseItem::Message { content, .. }

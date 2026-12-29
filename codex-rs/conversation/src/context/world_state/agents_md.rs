@@ -44,8 +44,8 @@ pub struct AgentsMdState {
     freshness: AgentsMdFreshness,
     unread_sources_notice: Option<Arc<str>>,
     source_snapshot: Option<Arc<serde_json::Value>>,
-    retained_contributions: Vec<LegacyAgentsMd>,
-    recovered_current: Option<LegacyAgentsMd>,
+    retained_contributions: Vec<AgentsMdContribution>,
+    recovered_current: Option<AgentsMdContribution>,
     instructions_are_recovered_aggregate: bool,
 }
 
@@ -60,23 +60,20 @@ impl Default for AgentsMdState {
 pub struct AgentsMdSnapshot {
     directory: Option<String>,
     text: Option<String>,
-    #[serde(default)]
     freshness: AgentsMdFreshness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unread_sources_notice: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_snapshot: Option<Arc<serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_retained: Option<LegacyAgentsMd>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    retained_contributions: Vec<LegacyAgentsMd>,
+    retained_contributions: Vec<AgentsMdContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    current_contribution: Option<LegacyAgentsMd>,
+    current_contribution: Option<AgentsMdContribution>,
 }
 
 impl AgentsMdSnapshot {
     fn has_retained_contributions(&self) -> bool {
-        self.legacy_retained.is_some() || !self.retained_contributions.is_empty()
+        !self.retained_contributions.is_empty()
     }
 
     fn observation_scope(&self) -> Option<&serde_json::Value> {
@@ -85,7 +82,7 @@ impl AgentsMdSnapshot {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-struct LegacyAgentsMd {
+struct AgentsMdContribution {
     directory: Option<String>,
     text: String,
 }
@@ -130,7 +127,7 @@ impl AgentsMdState {
                 previous().and_then(|value| serde_json::from_value::<AgentsMdSnapshot>(value).ok())
             && let Some(body) = instruction_body(&previous)
         {
-            let opaque_body = || LegacyAgentsMd {
+            let opaque_body = || AgentsMdContribution {
                 directory: previous.directory.clone(),
                 text: body.to_string(),
             };
@@ -141,8 +138,6 @@ impl AgentsMdState {
                 });
                 self.source_snapshot = previous.source_snapshot.clone();
                 self.retained_contributions = if previous.retained_contributions.is_empty() {
-                    // Old rollouts cannot separate the accepted current body
-                    // from its older legacy subset. Keep the whole body once.
                     vec![opaque_body()]
                 } else {
                     previous.retained_contributions.clone()
@@ -158,9 +153,7 @@ impl AgentsMdState {
                 // observation scope. Across scopes, retain the previous accepted
                 // current bundle separately along with older unresolved bodies.
                 self.retained_contributions = previous.retained_contributions.clone();
-                let unresolved = if previous.legacy_retained.is_some()
-                    || (!same_scope && self.retained_contributions.is_empty())
-                {
+                let unresolved = if !same_scope && self.retained_contributions.is_empty() {
                     Some(opaque_body())
                 } else if !same_scope {
                     previous.current_contribution.clone()
@@ -232,7 +225,6 @@ impl WorldStateSection for AgentsMdState {
         match self.effective_instructions() {
             Some(instructions) => AgentsMdSnapshot {
                 directory: instructions.directory.clone(),
-                // Preserve the persisted format used by existing rollout baselines.
                 text: Some(format!(
                     "{}\n\n{}",
                     self.freshness.model_visible_description(),
@@ -241,12 +233,11 @@ impl WorldStateSection for AgentsMdState {
                 freshness: self.freshness,
                 unread_sources_notice: self.unread_sources_notice.clone(),
                 source_snapshot: self.source_snapshot.clone(),
-                legacy_retained: None,
                 retained_contributions: self.retained_contributions.clone(),
                 current_contribution: if self.instructions_are_recovered_aggregate {
                     self.recovered_current.clone()
                 } else if !self.retained_contributions.is_empty() {
-                    self.instructions.as_ref().map(|current| LegacyAgentsMd {
+                    self.instructions.as_ref().map(|current| AgentsMdContribution {
                         directory: current.directory.clone(),
                         text: current.text.clone(),
                     })
@@ -262,7 +253,7 @@ impl WorldStateSection for AgentsMdState {
         }
     }
 
-    fn matches_legacy_fragment(role: &str, text: &str) -> bool {
+    fn matches_fragment(role: &str, text: &str) -> bool {
         role == "user" && (UserInstructions::matches_text(text) || parse_update(text).is_some())
     }
 

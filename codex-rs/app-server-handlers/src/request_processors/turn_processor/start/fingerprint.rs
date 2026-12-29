@@ -44,22 +44,12 @@ impl std::io::Write for Sha256Writer {
     }
 }
 
-fn preserve_local_turn_request_digest(request: &mut Value) {
-    // Before selection was removed, omitting it serialized as null in the
-    // durable input receipt fingerprint. Retain those receipts across upgrades.
-    // This is hash-format padding only; the decoded request has no such field.
-    if let Value::Object(request) = request {
-        request.insert("environments".to_string(), Value::Null);
-    }
-}
-
 /// The request as sent, without the per-send clientUserMessageId.
 fn canonical_turn_request(params: &TurnStartParams) -> Value {
     let mut request = serde_json::to_value(params).unwrap_or(Value::Null);
     if let Value::Object(request) = &mut request {
         request.remove("clientUserMessageId");
     }
-    preserve_local_turn_request_digest(&mut request);
     canonicalize_task_fingerprint_json(&mut request);
     request
 }
@@ -114,7 +104,7 @@ fn normalized_task_fingerprint_pair(
     }
 
     let mut envelope = Sha256Writer(Sha256::new());
-    // This order is part of the existing task fingerprint encoding.
+    // Fingerprints are compared across turns, so the order is part of them.
     envelope.write_all(b"{\"request\":").ok()?;
     let mut both = Both {
         request: Sha256::new(),
@@ -154,9 +144,6 @@ pub(super) fn submission_fingerprint(
 ) -> Result<String, JSONRPCErrorError> {
     let mut value = serde_json::to_value((params, additional_context))
         .map_err(|error| internal_error(format!("failed to fingerprint input: {error}")))?;
-    if let Some(request) = value.get_mut(0) {
-        preserve_local_turn_request_digest(request);
-    }
     canonicalize_task_fingerprint_json(&mut value);
     let mut writer = Sha256Writer(Sha256::new());
     serde_json::to_writer(&mut writer, &value).map_err(|error| internal_error(error.to_string()))?;
@@ -189,11 +176,7 @@ impl TurnRequestProcessor {
             "modelProviderId": OPENAI_PROVIDER_ID,
             "serviceTier": snapshot.service_tier,
             "approvalPolicy": format!("{:?}", snapshot.approval_policy),
-            "permissionProfile": format!("{:?}", snapshot.permission_profile),
             "activePermissionProfile": format!("{:?}", snapshot.active_permission_profile),
-            "windowsSandboxLevel": format!("{:?}", snapshot.windows_sandbox_level),
-            // Preserve the legacy fingerprint of durable threads.
-            "ephemeral": false,
             "reasoningEffort": format!("{:?}", snapshot.reasoning_effort),
             "reasoningSummary": format!("{:?}", snapshot.reasoning_summary),
             "personality": format!("{:?}", snapshot.personality),

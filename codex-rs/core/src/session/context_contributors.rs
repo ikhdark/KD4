@@ -1,13 +1,18 @@
 //! Owns polling the context contributors and rendering their fragments.
 
 use super::*;
-use codex_extension_api::PromptFragment;
 
 mod admission;
 pub(super) mod collection;
 mod retention;
 
 const SOURCE_COUNT_FITS: &str = "context source count fits usize";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::session) enum PromptSlot {
+    DeveloperCapabilities,
+    SeparateDeveloper,
+}
 
 /// The fragment's identity across turns, its place in the prompt, and its text.
 pub(super) type RenderedFragment = (String, PromptSlot, String);
@@ -113,27 +118,18 @@ pub(super) fn rendered_context_contribution_bytes(slot: PromptSlot, text: String
 }
 
 pub(super) fn take_prompt_fragment_with_identity(
-    fragment: PromptFragment,
+    rendered: &str,
     budget: &mut ModelContextBudget,
     turn_id: &str,
     contribution_index: usize,
 ) -> Option<(PromptSlot, String)> {
-    let rendered = fragment.text().to_string();
-    let slot = fragment.slot();
-    if slot == PromptSlot::SeparateDeveloper && rendered.is_empty() {
-        return None;
-    }
+    let slot = PromptSlot::DeveloperCapabilities;
     // Charge each fragment as its own normal message, including its envelope and turn ID.
     // Grouping fragments into fewer messages later can only reduce this conservative charge.
     let identify = |text: &str| crate::stable_context::turn_contribution_text(contribution_index, text);
     let message_bytes =
         |text: &str| rendered_context_contribution_bytes(slot, identify(text), turn_id);
-    if slot == PromptSlot::DeveloperPolicy {
-        return budget
-            .try_take_bytes(message_bytes(&rendered))
-            .then(|| (slot, identify(&rendered)));
-    }
-    let text = budget.clone().take(&rendered)?;
+    let text = budget.clone().take(rendered)?;
     let charge = message_bytes(&text);
     if budget.try_take_bytes(charge) {
         return Some((slot, identify(&text)));
@@ -145,14 +141,10 @@ pub(super) fn take_prompt_fragment_with_identity(
     let mut admitted = None;
     while lower <= upper {
         let middle = lower + (upper - lower) / 2;
-        let Some(text) = budget.clone().take_up_to(&rendered, middle) else {
+        let Some(text) = budget.clone().take_up_to(rendered, middle) else {
             lower = middle + 1;
             continue;
         };
-        if slot == PromptSlot::SeparateDeveloper && text.is_empty() {
-            lower = middle + 1;
-            continue;
-        }
         let charge = message_bytes(&text);
         if charge <= budget.remaining_bytes() {
             admitted = Some((text, charge));
@@ -171,15 +163,11 @@ fn push_rendered_prompt_fragment(
     slot: PromptSlot,
     text: String,
     developer_sections: &mut Vec<String>,
-    contextual_user_sections: &mut Vec<String>,
     separate_developer_sections: &mut Vec<String>,
 ) {
     match slot {
-        PromptSlot::DeveloperPolicy | PromptSlot::DeveloperCapabilities => {
+        PromptSlot::DeveloperCapabilities => {
             developer_sections.push(text);
-        }
-        PromptSlot::ContextualUser => {
-            contextual_user_sections.push(text);
         }
         PromptSlot::SeparateDeveloper => {
             separate_developer_sections.push(text);
@@ -190,7 +178,7 @@ fn push_rendered_prompt_fragment(
 impl Session {
     pub(super) async fn poll_context_contributors(
         &self,
-    ) -> Vec<Option<Vec<PromptFragment>>> {
+    ) -> Vec<Option<Vec<String>>> {
         // Poll contributors concurrently, but yield their fragments in registration order.
         let mut pending = FuturesOrdered::new();
         let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
@@ -207,7 +195,6 @@ impl Session {
             );
             pending.push_back(async move {
                 match tokio::time::timeout_at(deadline, contribution).await {
-                    Ok(fragments) if fragments.iter().any(PromptFragment::is_unavailable) => None,
                     Ok(fragments) => Some(fragments),
                     Err(_) => {
                         warn!(target: "codex_core::session",
@@ -233,19 +220,17 @@ impl Session {
         rendered_fragments: Vec<(PromptSlot, String)>,
     ) -> Vec<ResponseItem> {
         let mut developer_sections = Vec::new();
-        let mut contextual_user_sections = Vec::new();
         let mut separate_developer_sections = Vec::new();
         for (slot, text) in rendered_fragments {
             push_rendered_prompt_fragment(
                 slot,
                 text,
                 &mut developer_sections,
-                &mut contextual_user_sections,
                 &mut separate_developer_sections,
             );
         }
 
-        let mut items = Vec::with_capacity(3);
+        let mut items = Vec::with_capacity(2);
         if let Some(developer_message) =
             crate::context_manager::updates::build_developer_update_item(developer_sections)
         {
@@ -257,11 +242,6 @@ impl Session {
             {
                 items.push(developer_message);
             }
-        }
-        if let Some(contextual_user_message) =
-            crate::context_manager::updates::build_contextual_user_message(contextual_user_sections)
-        {
-            items.push(contextual_user_message);
         }
         items
     }

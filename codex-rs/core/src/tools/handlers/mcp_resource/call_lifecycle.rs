@@ -137,8 +137,7 @@ where
             let content = function_call_output_content_items_to_text(&output.visible.body)
                 .unwrap_or_default();
             if output.visible.success == Some(false) {
-                // Keep the legacy error half of the event contract for
-                // all-server failure; the tool result still owns its artifact.
+                // The event reports the failure of every server as an error; the tool result still owns its artifact.
                 Err(content)
             } else {
                 Ok(call_tool_result_from_content(

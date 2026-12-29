@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
+use codex_code_mode_protocol::CellStartError;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::ExecuteRequest;
@@ -110,7 +111,7 @@ impl Connection {
         request: ExecuteRequest,
         before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
         on_possible_execution: Box<dyn FnOnce() + Send>,
-    ) -> Result<StartedCell, String> {
+    ) -> Result<StartedCell, CellStartError> {
         let cancellation = CallerCancellation::new();
         let (response_tx, response_rx) = oneshot::channel();
         self.send(DriverCommand::Execute {
@@ -121,8 +122,13 @@ impl Connection {
             caller_cancellation: cancellation.token(),
             response_tx,
         })
-        .await?;
-        let delivered = match self.receive(response_rx).await {
+        .await
+        .map_err(CellStartError::NotStarted)?;
+        // A driver that ended without a reply does not say how far the request came.
+        let reply = response_rx
+            .await
+            .unwrap_or_else(|_| Err(CellStartError::Unconfirmed(self.lifecycle.failure_message())));
+        let delivered = match reply {
             Ok(delivered) => delivered,
             Err(err) => {
                 cancellation.disarm();
@@ -132,7 +138,7 @@ impl Connection {
         // Record the exact claim before exposing StartedCell, without an
         // await that could let caller cancellation abandon the admitted cell.
         if !self.execute_claims.submit(delivered.request_id) {
-            return Err(self.lifecycle.failure_message());
+            return Err(CellStartError::Unconfirmed(self.lifecycle.failure_message()));
         }
         cancellation.disarm();
         Ok(delivered.started)

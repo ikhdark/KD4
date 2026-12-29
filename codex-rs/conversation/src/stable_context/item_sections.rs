@@ -9,7 +9,6 @@ use crate::stable_context::StableContextKind;
 use crate::stable_context::StableContextSlot;
 use crate::stable_context::classification::StablePayload;
 use crate::stable_context::classification::classify_stable_text;
-use crate::stable_context::classification::is_legacy_repository_observation;
 use crate::stable_context::classification::known_open_marker_kind;
 use crate::stable_context::is_trusted_stable_context_item;
 
@@ -77,9 +76,7 @@ pub(super) fn classify_stable_item(item: &ResponseItem) -> StableItemState<'_> {
             continue;
         };
         let Some(classification) = classify_stable_text(role, text) else {
-            if let Some(kind) = known_open_marker_kind(text)
-                && !is_legacy_repository_observation(role, text)
-            {
+            if let Some(kind) = known_open_marker_kind(text) {
                 kinds.insert(kind);
                 ambiguous = true;
             }

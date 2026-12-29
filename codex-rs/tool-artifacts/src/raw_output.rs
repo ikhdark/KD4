@@ -235,31 +235,6 @@ impl RawOutputArtifact {
         }
     }
 
-    pub fn render_for_model(&self) -> String {
-        match self {
-            Self::Empty | Self::Pending { .. } => String::new(),
-            Self::Stored {
-                id,
-                bytes,
-                truncated,
-                ..
-            } => {
-                let suffix = if *truncated {
-                    ", incomplete capture"
-                } else {
-                    ""
-                };
-                format!("Raw output artifact: {id} ({bytes} bytes retained{suffix})")
-            }
-            Self::Failed {
-                id: Some(id),
-                bytes,
-                ..
-            } => format!("Raw output artifact {id} unavailable ({bytes} bytes retained)"),
-            Self::Failed { .. } => "Raw output artifact unavailable".to_string(),
-        }
-    }
-
     pub fn model_projection(
         &self,
     ) -> (Option<ToolOutputArtifactId>, Option<u64>, Option<String>) {

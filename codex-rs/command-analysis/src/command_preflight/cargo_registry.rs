@@ -79,7 +79,6 @@ impl Registry {
             CommandInvocation::Argv { .. } => return None,
         };
         Some(CommandPreflightOutcome {
-            validation_invocations: vec![rewritten.clone()],
             repair_notice: Some(read_only_repair_notice(
                 CommandPreflightIssueCode::CargoRegistryHome,
                 invocation,

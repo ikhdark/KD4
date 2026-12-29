@@ -152,7 +152,7 @@ pub(super) fn try_run_sampling_request<'a>(
             .record_next_sample_block_reason_async(next_sample_reason).await;
         trace!(target: "codex_core::session::turn", ?next_sample_reason, "sampling admission reconciliation");
         if !sess.has_reference_context_item().await {
-            client_session.invalidate_provider_history_inheritance(
+            client_session.invalidate_incremental_history(
                 "realized context baseline is unknown before sampling",
             );
         }
@@ -330,8 +330,10 @@ pub(super) fn try_run_sampling_request<'a>(
                     // A failed provider terminal is not an unknown transport outcome.
                     // Retain the non-replayable envelope even if its underlying error
                     // would be retryable before dispatch. Retire the socket as before.
+                    // A capacity refusal without output or usage did no work to repeat.
                     if let CodexErr::TerminalResponse { source, .. } = &err
                         && source.is_retryable()
+                        && !source.is_overload_refusal()
                     {
                         client_session.replace_websocket_for_recovery();
                         break Err(err);

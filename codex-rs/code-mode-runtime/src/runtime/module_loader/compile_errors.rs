@@ -2,7 +2,6 @@
 
 use super::ILLEGAL_RETURN;
 use super::INVALID_REGEX;
-use super::MAIN_MODULE;
 use super::script_origin;
 
 const TOP_LEVEL_RETURN_HINT: &str =
@@ -46,7 +45,7 @@ pub(super) fn missing_closer(
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();
         let candidate = v8::String::new_from_two_byte(&tc, &units, v8::NewStringType::Normal)?;
-        let origin = script_origin(&mut tc, MAIN_MODULE, 0).ok()?;
+        let origin = script_origin(&mut tc, 0).ok()?;
         let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
         if v8::script_compiler::compile_module(&tc, &mut candidate).is_some()
             && found.replace(closing).is_some()

@@ -1,7 +1,6 @@
 //! Scope-bound discovery cooldown and typed error replay.
 
 use super::CatalogScope;
-use codex_http_client::HttpClientFactory;
 use codex_protocol::error::CodexErr;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -12,7 +11,6 @@ const MODEL_REFRESH_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 pub(super) struct ModelsRefreshFailure {
     scope: CatalogScope,
     request_etag: Option<String>,
-    http_client_factory: HttpClientFactory,
     retry_at: Instant,
     error: Option<CodexErr>,
 }
@@ -21,13 +19,11 @@ impl ModelsRefreshFailure {
     pub(super) fn new(
         scope: CatalogScope,
         request_etag: Option<String>,
-        http_client_factory: &HttpClientFactory,
         error: &CodexErr,
     ) -> Self {
         Self {
             scope,
             request_etag,
-            http_client_factory: http_client_factory.clone(),
             retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
             error: replay_discovery_error(error),
         }
@@ -37,9 +33,8 @@ impl ModelsRefreshFailure {
         &self,
         scope: &CatalogScope,
         request_etag: Option<&str>,
-        http_client_factory: &HttpClientFactory,
     ) -> Option<CodexErr> {
-        if !self.matches(scope, request_etag, http_client_factory) {
+        if !self.matches(scope, request_etag) {
             return None;
         }
         self.error.as_ref().and_then(replay_discovery_error)
@@ -49,11 +44,9 @@ impl ModelsRefreshFailure {
         &self,
         scope: &CatalogScope,
         request_etag: Option<&str>,
-        http_client_factory: &HttpClientFactory,
     ) -> bool {
         &self.scope == scope
             && self.request_etag.as_deref() == request_etag
-            && &self.http_client_factory == http_client_factory
             && Instant::now() < self.retry_at
     }
 }
@@ -65,7 +58,6 @@ fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
     use codex_protocol::error::ConnectionFailedError;
     use codex_protocol::error::EnvVarError;
     use codex_protocol::error::ResponseStreamFailed;
-    use codex_protocol::error::RetryLimitReachedError;
     use codex_protocol::error::UnexpectedResponseError;
     use codex_protocol::error::UsageLimitReachedError;
     let copy_status = |error: &UnexpectedResponseError| UnexpectedResponseError {
@@ -103,8 +95,9 @@ fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
         CodexErr::CyberPolicy { message } => CodexErr::CyberPolicy {
             message: message.clone(),
         },
-        CodexErr::ServerOverloaded { retry_after } => CodexErr::ServerOverloaded {
+        CodexErr::ServerOverloaded { retry_after, refused_before_output } => CodexErr::ServerOverloaded {
             retry_after: *retry_after,
+            refused_before_output: *refused_before_output,
         },
         CodexErr::InternalServerError { retry_after } => CodexErr::InternalServerError {
             retry_after: *retry_after,
@@ -118,19 +111,12 @@ fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
         CodexErr::ResponseStreamFailed(error) => {
             CodexErr::ResponseStreamFailed(ResponseStreamFailed {
                 message: error.message.clone(),
-                status: error.status,
-                request_id: error.request_id.clone(),
                 idle_timeout: error.idle_timeout,
                 reconnectable_close: error.reconnectable_close,
                 connection_interrupted: error.connection_interrupted,
                 close_code: error.close_code,
             })
         }
-        CodexErr::RetryLimit(error) => CodexErr::RetryLimit(RetryLimitReachedError {
-            retry_after: error.retry_after,
-            status: error.status,
-            request_id: error.request_id.clone(),
-        }),
         CodexErr::UsageLimitReached(error) => CodexErr::UsageLimitReached(UsageLimitReachedError {
             plan_type: error.plan_type.clone(),
             resets_at: error.resets_at,

@@ -37,7 +37,6 @@ pub(in crate::session::turn) async fn select_admitted_prompt(
                     // this recovery-only fallback the catalog is inert: make
                     // room for the required data, then admit the actual prompt.
                     projected.tools = Arc::new(crate::client_common::ToolSchemaArtifact::default());
-                    projected.digests.tools = None;
                     admission = prepared_prompt_admission(sess, turn_context, &projected).await;
                 }
                 (Some(projected), Some(admission), true)

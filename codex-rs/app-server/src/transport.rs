@@ -38,13 +38,11 @@ pub(crate) use codex_app_server_transport::start_control_socket_acceptor;
 pub(crate) use codex_app_server_transport::start_remote_control;
 pub(crate) use codex_app_server_transport::start_stdio_connection;
 pub(crate) use codex_app_server_transport::start_websocket_acceptor;
-pub use codex_app_server_transport::take_remote_control_disabled_env;
 pub(crate) use codex_app_server_transport::validate_websocket_listener;
 pub(crate) use notification_filter::OutboundNotificationOptOuts;
 pub(crate) use notification_filter::apply_session_capabilities;
 pub(crate) use request_ingress::ConnectionRequestIngress;
 pub(crate) use request_ingress::QueuedConnectionRequest;
-use notification_filter::filter_outgoing_message_for_connection;
 use notification_filter::should_skip_notification;
 use notification_filter::should_skip_notification_for_connection;
 
@@ -59,7 +57,6 @@ pub(crate) struct ConnectionState {
 
 impl ConnectionState {
     pub(crate) fn new(
-        _origin: ConnectionOrigin,
         outbound_initialized: Arc<AtomicBool>,
         outbound_experimental_api_enabled: Arc<AtomicBool>,
         outbound_opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
@@ -239,7 +236,7 @@ fn disconnect_connection(
 async fn send_message_to_connection(
     connections: &mut HashMap<ConnectionId, OutboundConnectionState>,
     connection_id: ConnectionId,
-    message: OutgoingMessage,
+    mut message: OutgoingMessage,
     write_complete_tx: Option<OutgoingWriteReceipt>,
     notification_prechecked: bool,
     delivery_tasks: &mut tokio::task::JoinSet<()>,
@@ -257,7 +254,6 @@ async fn send_message_to_connection(
         }
         return disconnect_connection(connections, connection_id);
     }
-    let mut message = filter_outgoing_message_for_connection(connection_state, message);
     if !notification_prechecked && should_skip_notification_for_connection(connection_state, &message) {
         if let Some(receipt) = write_complete_tx
             && let Some(filtered) = receipt.filtered

@@ -6,8 +6,8 @@ import type { PathUri } from "../PathUri";
 
 export type ThreadBackgroundTerminal = { itemId: string, processId: string, command: string,
 /**
- * Legacy host-native cwd, present when the terminal cwd can be represented
- * on the app-server host.
+ * Host-native cwd, present when the terminal cwd can be represented on the
+ * app-server host.
  */
 cwd?: AbsolutePathBuf,
 /**

@@ -1,13 +1,63 @@
-//! Bind worker source references to captured Code Mode file reads, never to live files.
+//! Resolve worker source references and byte coverage from captured reads, never live files.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
+use codex_agent_task_store::AttemptId;
+use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use codex_utils_string::is_sha256_hex;
 use serde_json::Value;
 
 use super::super::ToolHistoryState;
 
+use crate::operation_history::worker_read::{ReadSource, WorkerRead};
+
+type WorkerSourceRanges = BTreeMap<String, BTreeMap<String, Vec<(u64, u64)>>>;
+
 impl ToolHistoryState {
+    /// Literal acquisition by one bound attempt, not currentness or semantic review.
+    /// File and recovery operations occupy distinct journal buckets with no shared order.
+    pub fn worker_source_ranges(&self, thread: &str, attempt: AttemptId) -> Option<WorkerSourceRanges> {
+        let mut observed = false;
+        let mut sources = WorkerSourceRanges::new();
+        let mut origins = BTreeMap::new();
+        let mut recoveries = Vec::new();
+        let mut add = |uri: &str, read: &WorkerRead| {
+            if !read.ranges.is_empty() {
+                sources.entry(uri.to_owned()).or_default()
+                    .entry(read.sha256.clone()).or_default().extend_from_slice(&read.ranges);
+            }
+        };
+        for call in self.operation_attempts.values().flat_map(|calls| calls.iter()) {
+            let Some(observation) = call.worker_observation(thread, attempt) else { continue };
+            observed = true;
+            let Some(read) = &observation.read else { continue };
+            match &read.source {
+                ReadSource::File { uri, snapshot } => {
+                    add(uri, read);
+                    if let Some(id) = snapshot {
+                        origins.entry(id).and_modify(|entry| *entry = None)
+                            .or_insert(Some((&call.call_id, uri, read)));
+                    }
+                }
+                ReadSource::Recovery { origin_call_id, artifact } => {
+                    recoveries.push((origin_call_id, artifact, read));
+                }
+            }
+        }
+        for (origin, artifact, page) in recoveries {
+            if let Some((call, uri, file)) = origins.get(artifact).copied().flatten()
+                && origin == call && page.sha256 == file.sha256 && page.bytes == file.bytes
+            {
+                add(uri, page);
+            }
+        }
+        for ranges in sources.values_mut().flat_map(|hashes| hashes.values_mut()) {
+            *ranges = normalize_byte_ranges_with_fit(std::mem::take(ranges), |_, _| true);
+        }
+        observed.then_some(sources)
+    }
+
     /// Resolve (canonical URI, lowercase hash prefix) pairs in order, or
     /// return the first unresolved index. This proves neither coverage nor
     /// freshness. A fork, correction or past turn cannot lend its reads.
@@ -15,11 +65,10 @@ impl ToolHistoryState {
         &self,
         thread_id: &str,
         turn_id: &str,
-        environment_id: &str,
         prefixes: &[(String, String)],
     ) -> Result<Vec<String>, usize> {
         let mut captures = prefixes.iter()
-            .map(|(uri, _)| (uri.as_str(), BTreeMap::<String, bool>::new()))
+            .map(|(uri, _)| (uri.as_str(), BTreeSet::<String>::new()))
             .collect::<BTreeMap<_, _>>();
         // Join both native and carrier IDs, not user-controlled printed
         // output or a candidate from the enclosing script.
@@ -48,8 +97,7 @@ impl ToolHistoryState {
             let Some(hashes) = captures.get_mut(uri) else {
                 continue;
             };
-            if packet["environment_id"] != environment_id
-                || !packet["git_source"].is_null()
+            if !packet["git_source"].is_null()
                 || !packet["canonical_bytes"].is_u64()
                 || !is_sha256_hex(hash)
                 || packet["results"].as_array().is_none_or(Vec::is_empty)
@@ -61,20 +109,15 @@ impl ToolHistoryState {
             }
             // For decoded UTF-16 this is the original file digest, not
             // canonical_sha256 (the retained UTF-8 representation).
-            // Re-registering the call can invalidate its workspace
-            // observation after the nested packet was retained.
-            let current = observation.source_dependencies_current
-                && self.workspace_evidence.get(&attempt.call_id)
-                    .is_none_or(|entry| entry.source_dependencies_current);
-            *hashes.entry(hash.to_ascii_lowercase()).or_default() |= current;
+            // A command with unknown effects marks every earlier read as not
+            // current. The prefix still names the revision that was read.
+            hashes.insert(hash.to_ascii_lowercase());
         }
         prefixes.iter().enumerate().map(|(index, (uri, prefix))| {
-            // A superseded digest still counts for prefix collisions. Do
-            // not guess between contradictory uninvalidated observations.
             let mut candidates = captures[uri.as_str()].iter()
-                .filter(|(hash, current)| **current || hash.starts_with(prefix.as_str()));
+                .filter(|hash| hash.starts_with(prefix.as_str()));
             match (candidates.next(), candidates.next()) {
-                (Some((hash, true)), None) if hash.starts_with(prefix.as_str()) => Ok(hash.clone()),
+                (Some(hash), None) => Ok(hash.clone()),
                 _ => Err(index),
             }
         }).collect()

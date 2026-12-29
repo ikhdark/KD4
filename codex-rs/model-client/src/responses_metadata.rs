@@ -26,7 +26,7 @@ pub(crate) const SESSION_ID_KEY: &str = "session_id";
 pub(crate) const THREAD_ID_KEY: &str = "thread_id";
 pub(crate) const TURN_ID_KEY: &str = "turn_id";
 pub(crate) const WINDOW_ID_KEY: &str = "window_id";
-/// Core no longer sends this key; it stays reserved so client metadata cannot
+/// Never sent by core. Reserved so that client metadata cannot
 /// request server-side history ingestion.
 pub(crate) const HISTORY_INGEST_REQUESTED_KEY: &str = "history_ingest_requested";
 pub(crate) const REQUEST_KIND_KEY: &str = "request_kind";
@@ -106,7 +106,6 @@ impl CompactionTurnMetadata {
 #[derive(Clone, Copy, Debug)]
 pub enum CodexResponsesRequestKind {
     Turn,
-    Auxiliary,
     Compaction(CompactionTurnMetadata),
 }
 
@@ -114,7 +113,6 @@ impl CodexResponsesRequestKind {
     fn metadata(self) -> (&'static str, Option<CompactionTurnMetadata>) {
         match self {
             CodexResponsesRequestKind::Turn => ("turn", None),
-            CodexResponsesRequestKind::Auxiliary => ("auxiliary", None),
             CodexResponsesRequestKind::Compaction(metadata) => ("compaction", Some(metadata)),
         }
     }
@@ -291,10 +289,10 @@ impl CodexResponsesMetadata {
 
 pub fn subagent_header_value(session_source: &SessionSource) -> Option<String> {
     let source = subagent_source(session_source)?;
-    // Thread spawns use a historical header alias, unlike request metadata.
+    // The service knows a spawned agent by another name in the header than in
+    // request metadata.
     Some(match source {
         SubAgentSource::ThreadSpawn { .. } => "collab_spawn",
-        _ => source.kind(),
     }.to_owned())
 }
 

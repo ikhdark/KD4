@@ -94,7 +94,6 @@ pin_project! {
     pub struct TokioIo<T> {
         #[pin]
         inner: T,
-        wire: Option<crate::kd4_timing::Wire>,
     }
 }
 
@@ -121,7 +120,6 @@ where
     Fut::Output: Send + 'static,
 {
     fn execute(&self, fut: Fut) {
-        let fut = crate::kd4_timing::scope(crate::kd4_timing::current(), fut);
         #[cfg(feature = "rt-tracing-exec-force")]
         tokio::spawn(fut.in_current_span());
 
@@ -142,12 +140,7 @@ impl TokioExecutor {
 impl<T> TokioIo<T> {
     /// Wrap a type implementing Tokio's or hyper's IO traits.
     pub fn new(inner: T) -> Self {
-        Self { inner, wire: None }
-    }
-
-    /// KD4: observe raw socket operations, not TLS plaintext or decoded bodies.
-    pub(crate) fn new_observed_socket(inner: T) -> Self {
-        Self { inner, wire: crate::kd4_timing::Wire::new() }
+        Self { inner }
     }
 
     /// Borrow the inner type.
@@ -175,16 +168,11 @@ where
         cx: &mut Context<'_>,
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        let this = self.project();
-        if let Some(wire) = this.wire.as_mut() { wire.begin(true); }
         let n = unsafe {
             let mut tbuf = tokio::io::ReadBuf::uninit(buf.as_mut());
-            let result = tokio::io::AsyncRead::poll_read(this.inner, cx, &mut tbuf)
-                .map_ok(|()| tbuf.filled().len());
-            if let Some(wire) = this.wire.as_mut() { wire.end(true, &result); }
-            match result {
-                Poll::Ready(Ok(n)) => n,
-                other => return other.map_ok(|_| ()),
+            match tokio::io::AsyncRead::poll_read(self.project().inner, cx, &mut tbuf) {
+                Poll::Ready(Ok(())) => tbuf.filled().len(),
+                other => return other,
             }
         };
 
@@ -204,11 +192,7 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        let this = self.project();
-        if let Some(wire) = this.wire.as_mut() { wire.begin(false); }
-        let result = tokio::io::AsyncWrite::poll_write(this.inner, cx, buf);
-        if let Some(wire) = this.wire.as_mut() { wire.end(false, &result); }
-        result
+        tokio::io::AsyncWrite::poll_write(self.project().inner, cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
@@ -231,11 +215,7 @@ where
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<Result<usize, std::io::Error>> {
-        let this = self.project();
-        if let Some(wire) = this.wire.as_mut() { wire.begin(false); }
-        let result = tokio::io::AsyncWrite::poll_write_vectored(this.inner, cx, bufs);
-        if let Some(wire) = this.wire.as_mut() { wire.end(false, &result); }
-        result
+        tokio::io::AsyncWrite::poll_write_vectored(self.project().inner, cx, bufs)
     }
 }
 

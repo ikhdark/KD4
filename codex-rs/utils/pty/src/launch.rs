@@ -13,8 +13,6 @@ pub struct NativeLaunch<'a> {
     pub args: &'a [String],
     pub cwd: &'a Path,
     pub env: &'a HashMap<String, String>,
-    pub arg0: &'a Option<String>,
-    pub inherited_fds: &'a [i32],
     pub terminal: Option<TerminalSize>,
     pub pipe_stdin: bool,
 }
@@ -26,26 +24,19 @@ impl NativeLaunch<'_> {
             args,
             cwd,
             env,
-            arg0,
-            inherited_fds,
             terminal,
             pipe_stdin,
         } = self;
         // Streaming terminal input is not a separate pipe.
         match (terminal, pipe_stdin) {
             (Some(size), _) => {
-                pty::spawn_process_with_inherited_fds(program, args, cwd, env, arg0, size, inherited_fds)
-                    .await
+                pty::spawn_process(program, args, cwd, env, size).await
             }
             (None, true) => {
-                pipe::spawn_process_with_inherited_fds(program, args, cwd, env, arg0, inherited_fds)
-                    .await
+                pipe::spawn_process(program, args, cwd, env).await
             }
             (None, false) => {
-                pipe::spawn_process_no_stdin_with_inherited_fds(
-                    program, args, cwd, env, arg0, inherited_fds,
-                )
-                .await
+                pipe::spawn_process_no_stdin(program, args, cwd, env).await
             }
         }
     }
@@ -53,7 +44,6 @@ impl NativeLaunch<'_> {
 
 /// Only the native creation markers prove an OS refusal. Setup, deadline
 /// and post-creation failures may also contain I/O errors.
-#[cfg(windows)]
 pub fn creation_error_kind(error: &anyhow::Error) -> Option<std::io::ErrorKind> {
     if let Some(error) = error.downcast_ref::<pipe::PipeSpawnError>() {
         return Some(error.0.kind());

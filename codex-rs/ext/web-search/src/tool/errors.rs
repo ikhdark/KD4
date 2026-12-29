@@ -196,7 +196,7 @@ pub(super) fn temporary_search_error(advice: Option<RetryAfter>) -> FunctionCall
     FunctionCallError::RespondToModel(message)
 }
 
-// Provider code, legacy message prefix, and the only reason exposed for either.
+// Provider code, message prefix when there is no code, and the only reason exposed for either.
 const PARAMETER_ERRORS: &[(&str, &str, &str)] = &[
     ("invalid_type", "Invalid type for '", "wrong value type"),
     ("invalid_value", "Invalid value for '", "invalid value"),

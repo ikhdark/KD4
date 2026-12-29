@@ -2,22 +2,14 @@
 
 use std::path::PathBuf;
 
-pub(crate) use crate::git_path::path_from_git_bytes;
-pub(crate) use crate::git_path::relative_git_path;
-pub(crate) use crate::git_path::relative_git_paths;
-pub(crate) use crate::operations::read::git_diagnostic;
-pub(crate) use crate::operations::read::read_git;
-pub(crate) use crate::operations::read::read_git_command;
-pub(crate) use crate::operations::read::spawn_git_read;
-pub(crate) use crate::operations::read::strip_git_line_ending;
-pub(crate) use crate::revision::read_raw_commit_parents;
+use crate::git_path::relative_git_path;
+use crate::git_path::repository_root;
+use crate::operations::read::read_git;
+use crate::operations::read::spawn_git_read;
 use crate::revision::resolve_read_revision;
-pub(crate) use crate::revision::valid_oid;
-pub(crate) use crate::revision::valid_sha256;
-pub(crate) use crate::worktree_mode::track_worktree_file_mode;
-pub(crate) use crate::worktree_mode::worktree_is_executable;
+use crate::revision::valid_oid;
 
-pub(crate) const PATH_MISSING_AT_COMMIT: &str = "path is missing at the resolved commit";
+const PATH_MISSING_AT_COMMIT: &str = "path is missing at the resolved commit";
 
 /// Exact, unfiltered blob bytes and their immutable repository identities.
 pub struct HistoricalFile {
@@ -41,8 +33,7 @@ pub async fn read_historical_file(
         let run = |dir: &std::path::Path, args: &[&str], limit: usize| -> Result<String, String> {
             read_git(dir, args, limit, control)
         };
-        let root = run(&cwd, &["rev-parse", "--show-toplevel"], 32 * 1024)?;
-        let repository_root = PathBuf::from(strip_git_line_ending(&root));
+        let repository_root = repository_root(&cwd, control)?;
         let commit_oid = resolve_read_revision(&repository_root, &revision, control)?;
         let entry = run(&repository_root, &[
             "--literal-pathspecs", "ls-tree", "-l", "-z", &commit_oid, "--", &path,

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crate::StoreResult;
 use super::RepoScope;
 use super::is_descendant;
+use super::is_scratch;
 
 /// Whether lookups in a directory resolve spellings that differ only by case
 /// to the same entry. Observed from the filesystem rather than the platform:
@@ -66,6 +67,10 @@ pub(crate) fn scopes_overlap_observed(
     candidate: &RepoScope,
     semantics: &[ScopeCaseSemantics],
 ) -> bool {
+    // A scope around the disposable folder does not own what lies in it.
+    if is_scratch(&existing.path) != is_scratch(&candidate.path) {
+        return false;
+    }
     if existing.overlaps(candidate) {
         return true;
     }

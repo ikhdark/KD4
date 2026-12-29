@@ -22,7 +22,6 @@ pub(super) struct WsIngressSender {
     tx: mpsc::Sender<StagedWsMessage>,
     queued_bytes: Arc<AtomicUsize>,
     capacity_released: Arc<Notify>,
-    max_queued_bytes: usize,
 }
 
 pub(super) struct WsIngressReceiver {
@@ -37,11 +36,8 @@ pub(super) enum WsIngressSendError {
     Closed,
 }
 
-pub(super) fn ws_ingress_channel(
-    capacity: usize,
-    max_queued_bytes: usize,
-) -> (WsIngressSender, WsIngressReceiver) {
-    let (tx, rx) = mpsc::channel(capacity);
+pub(super) fn ws_ingress_channel() -> (WsIngressSender, WsIngressReceiver) {
+    let (tx, rx) = mpsc::channel(super::WEBSOCKET_INGRESS_CAPACITY);
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     let capacity_released = Arc::new(Notify::new());
     (
@@ -49,7 +45,6 @@ pub(super) fn ws_ingress_channel(
             tx,
             queued_bytes: Arc::clone(&queued_bytes),
             capacity_released: Arc::clone(&capacity_released),
-            max_queued_bytes,
         },
         WsIngressReceiver {
             rx,
@@ -62,7 +57,7 @@ pub(super) fn ws_ingress_channel(
 impl WsIngressSender {
     pub(super) async fn send(&self, staged: &StagedWsMessage) -> Result<(), WsIngressSendError> {
         let payload_bytes = staged.payload_bytes;
-        if payload_bytes > self.max_queued_bytes {
+        if payload_bytes > super::WEBSOCKET_INGRESS_MAX_QUEUED_BYTES {
             return Err(WsIngressSendError::Full);
         }
         let permit = self
@@ -80,7 +75,7 @@ impl WsIngressSender {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                     queued
                         .checked_add(payload_bytes)
-                        .filter(|next| *next <= self.max_queued_bytes)
+                        .filter(|next| *next <= super::WEBSOCKET_INGRESS_MAX_QUEUED_BYTES)
                 })
                 .is_ok()
             {

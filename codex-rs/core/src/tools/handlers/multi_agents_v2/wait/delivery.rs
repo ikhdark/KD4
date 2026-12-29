@@ -37,7 +37,7 @@ pub(super) async fn publish_delivery(
         store.automatic_wake_delivery(root.to_string(), consumer.agent_path.clone()),
         cursor
     ).await?.map_err(|error| task_store_context_error(
-        "wait_agent", "wait_agent could not recover its prior delivery", error,
+        "wait_agent", "agent_team/wait could not recover its prior delivery", error,
     ))?;
     result.previous_delivery = decode_previous_delivery(previous_delivery)?;
     let Some(next) = result.cursor.as_deref().map(WakeEventId::parse).transpose()
@@ -59,22 +59,20 @@ pub(super) async fn publish_delivery(
     } else {
         capture.await
     }.map_err(|error| FunctionCallError::RespondToModel(format!(
-        "wait_agent delivery capture owner failed: {error}"
+        "agent_team/wait delivery capture owner failed: {error}"
     )))?;
     if !retained_artifact.artifact.complete {
-        return Err(FunctionCallError::RespondToModel("wait_agent could not retain its delivery; cursor unchanged".to_string()).into());
+        return Err(FunctionCallError::RespondToModel("agent_team/wait could not retain its delivery; cursor unchanged".to_string()).into());
     }
-    let artifact_id = retained_artifact.artifact.artifact_id().ok_or_else(|| FunctionCallError::RespondToModel("wait_agent retained delivery has no identity".to_string()))?;
+    let artifact_id = retained_artifact.artifact.artifact_id().ok_or_else(|| FunctionCallError::RespondToModel("agent_team/wait retained delivery has no identity".to_string()))?;
     let recovery = codex_tool_artifacts::pointer_recovery_recipe(&artifact_id, "");
     let receipt = json!({
-        "cursor": result.cursor,
         "artifact_id": artifact_id,
         "thread_id": session.thread_id,
-        "recovery_tool": codex_tool_artifacts::READ_TOOL_OUTPUT_TOOL_NAME,
         "recovery": recovery,
     });
     let publish_error = |error| task_store_context_error(
-        "wait_agent", "wait_agent could not publish its retained delivery", error,
+        "wait_agent", "agent_team/wait could not publish its retained delivery", error,
     );
     let prepare = store.prepare_automatic_wake_delivery(
         root.to_string(), consumer.agent_path.clone(), cursor, next, receipt.to_string(),
@@ -99,15 +97,15 @@ pub(super) async fn publish_delivery(
             crate::tools::command_output_artifact::release_unpublished_durable_receipt_artifact(
                 &home, &thread_id, id,
             ).await.map_err(|error| {
-                tracing::warn!(target: WAIT_TRACE_TARGET, %error, "wait_agent unpublished delivery cleanup failed");
+                tracing::warn!(target: WAIT_TRACE_TARGET, %error, "agent_team/wait unpublished delivery cleanup failed");
                 FunctionCallError::RespondToModel(format!(
-                    "wait_agent unpublished delivery cleanup failed: {error}"
+                    "agent_team/wait unpublished delivery cleanup failed: {error}"
                 ))
             })?;
         }
         Ok::<_, FunctionCallError>(published)
     }).await.map_err(|error| FunctionCallError::RespondToModel(format!(
-        "wait_agent delivery commit owner failed: {error}"
+        "agent_team/wait delivery commit owner failed: {error}"
     )))??;
     if !published {
         return Err(FunctionCallError::RespondToModel(CONCURRENT_CURSOR_CONSUMER.to_string()).into());
@@ -161,7 +159,7 @@ impl Drop for PendingWakeArtifact {
                 if let Err(error) = crate::tools::command_output_artifact::release_unpublished_durable_receipt_artifact(
                     &home, &thread_id, id,
                 ).await {
-                    tracing::warn!(target: super::WAIT_TRACE_TARGET, %error, "wait_agent abandoned delivery cleanup failed");
+                    tracing::warn!(target: super::WAIT_TRACE_TARGET, %error, "agent_team/wait abandoned delivery cleanup failed");
                 }
             });
         }

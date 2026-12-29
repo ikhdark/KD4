@@ -17,7 +17,6 @@ pub use truncate::approx_token_count;
 pub use truncate::approx_token_count_exceeds;
 pub use truncate::approx_tokens_from_byte_count;
 pub use truncate::truncate_middle_chars;
-pub use truncate::truncate_middle_chars_from_parts;
 pub use truncate::truncate_middle_with_token_budget;
 
 /// Normalize CRLF and bare CR, retaining the input allocation when unchanged.
@@ -42,6 +41,17 @@ pub fn normalize_newlines<'a>(
         }
     }
     std::borrow::Cow::Owned(normalized)
+}
+
+/// The ASCII character that a typographic dash, quote or space stands for; any other stays itself.
+pub fn plain_punctuation(ch: char) -> char {
+    match ch {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}'..='\u{201B}' => '\'',
+        '\u{201C}'..='\u{201F}' => '"',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    }
 }
 
 /// Whether `value` has the shape of a SHA-256 digest: 64 hexadecimal digits of

@@ -1,7 +1,5 @@
 use super::*;
 use codex_code_mode::command_outcome::ExecutionState;
-use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use crate::tools::command_execution::EndPublication;
 use crate::unified_exec::process_inventory::ObservationStatus;
 use serde_json::Value;
@@ -208,7 +206,6 @@ pub(super) fn observe_command_record(
                     "shutdown": metadata.shutdown,
                     "search_no_match": metadata.search_no_match,
                     "outcome":metadata.outcome,
-                    "sandbox_denied": metadata.sandbox_denied,
                     "failure_cause": metadata.failure_cause,
                     "raw_output_artifact_id": metadata.raw_output_artifact_id})).or(previous),
             "raw_output_artifact_id": metadata.and_then(|metadata| metadata.raw_output_artifact_id.as_deref()),
@@ -481,14 +478,13 @@ impl Session {
         let record = records.get(&(process_id, incarnation))?;
         let receipt = &record["terminal_receipt"];
         let detailed = receipt["source"] == DurableOrigin::Command.receipt_source();
-        let sandbox_denied = receipt["sandbox_denied"] == true;
         let mut facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(receipt);
         facts.exit = codex_code_mode::command_outcome::CommandExit::classify(
             receipt["exit_code"].as_i64(),
             receipt["search_no_match"] == true,
             facts.result.filter(|_| facts.drained == Some(true)),
         );
-        facts.failure |= sandbox_denied || !receipt["failure_cause"].is_null();
+        facts.failure |= !receipt["failure_cause"].is_null();
         let success = if detailed || facts.failure { facts.success() } else { None };
         let artifact_id = receipt["raw_output_artifact_id"].clone();
         let mut result = json!({
@@ -517,9 +513,6 @@ impl Session {
             },
             "notice": REUSED_TERMINAL_EVIDENCE,
         });
-        if sandbox_denied {
-            result["tool_failure"] = json!(recorded_sandbox_denial_failure());
-        }
         if let Some(id) = artifact_id.as_str() {
             let recovery = crate::tools::command_output_artifact::command_log_recovery_recipe(id);
             result["output_reference"]["recovery"] = recovery.clone();
@@ -543,18 +536,4 @@ pub(in crate::session) struct DurableProcessCache {
 pub(crate) struct DurableProcessRecords {
     terminal_records: BTreeMap<(u32, uuid::Uuid), Value>,
     incomplete_history: Option<String>,
-}
-
-/// Builds before the removal of the sandbox could report a denial after launch. The command may
-/// have performed work already, so neither rollback nor retry is established.
-fn recorded_sandbox_denial_failure() -> ToolFailure {
-    let mut failure = ToolFailure::new(
-        ToolFailureCode::PermissionDenied,
-        "The local executor reported a sandbox denial.",
-    )
-    .with_completed_execution();
-    failure.details = Some(json!({
-        "permission_denial": {"source": "executor_sandbox", "scope": "local_process"},
-    }));
-    failure
 }

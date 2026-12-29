@@ -19,7 +19,6 @@ codex-tools = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-string = { workspace = true }
 codex-utils-path-uri = { workspace = true }
-csv = { workspace = true }
 dunce = { workspace = true }
 hex = { workspace = true }
 memchr = { workspace = true }
@@ -29,7 +28,6 @@ pulldown-cmark = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-similar = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
 tokio-util = { workspace = true }
@@ -42,9 +40,4 @@ tree-sitter-python = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-typescript = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

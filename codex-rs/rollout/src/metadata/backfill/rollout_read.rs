@@ -4,21 +4,23 @@ use codex_state::ExtractionOutcome;
 
 use crate::metadata::backfill::discovery::BackfillRolloutPath;
 use crate::metadata::backfill::memo::BackfillMemo;
-use crate::metadata::backfill::memo::BackfillMemoStatus;
+use crate::metadata::backfill::memo::BackfillMemoOutcome;
 use crate::metadata::expected_thread_metadata_for_rollout;
 use crate::metadata::read_stop::BackfillReadStop;
+use crate::metadata::scan::UnreadableCause;
 use crate::metadata::scan::extract_metadata_inner;
+use crate::metadata::scan::unreadable_cause;
 use crate::metadata::source_fence::RolloutSourceVersion;
 use crate::metadata::source_fence::backfill_source_version;
-use crate::payload_artifact::PayloadDependencyVersion;
 
 /// One rollout's independent read work within a backfill pass.
 pub(in crate::metadata) enum BackfillRead {
     SourceUnavailable,
+    /// The file is there, but nobody can open it as it is.
+    Unopenable(UnreadableCause),
     AuthorityUnavailable,
     Unchanged {
         source_version: RolloutSourceVersion,
-        status: BackfillMemoStatus,
     },
     Read {
         start: Box<BackfillReadStart>,
@@ -29,7 +31,6 @@ pub(in crate::metadata) enum BackfillRead {
 /// A rollout's stamps and row snapshot, taken before its history is read.
 pub(in crate::metadata) struct BackfillReadStart {
     pub(super) source_version: RolloutSourceVersion,
-    pub(super) gap_dependencies: Option<Vec<PayloadDependencyVersion>>,
     pub(super) expected: Option<codex_state::ThreadMetadata>,
 }
 
@@ -41,37 +42,26 @@ pub(in crate::metadata) async fn start_backfill_read(
     runtime: &codex_state::StateRuntime,
     rollout: &BackfillRolloutPath,
     memo: &BackfillMemo,
-    stop: &BackfillReadStop,
 ) -> Result<BackfillReadStart, BackfillRead> {
-    let Ok(source_version) = backfill_source_version(&rollout.path).await else {
-        return Err(BackfillRead::SourceUnavailable);
+    let source_version = match backfill_source_version(&rollout.path).await {
+        Ok(source_version) => source_version,
+        Err(error) => {
+            return Err(match unreadable_cause(Err(&error.into())) {
+                Some(cause) => BackfillRead::Unopenable(cause),
+                None => BackfillRead::SourceUnavailable,
+            });
+        }
     };
     let Ok(expected) = expected_thread_metadata_for_rollout(runtime, &rollout.path).await else {
         return Err(BackfillRead::AuthorityUnavailable);
     };
-    if let Some(status) = memo.reusable_outcome(&rollout.path, &source_version).await
-        && (status != BackfillMemoStatus::Settled || expected.is_some())
-    {
-        return Err(BackfillRead::Unchanged {
-            source_version,
-            status,
-        });
+    if memo.reusable_outcome(&rollout.path, &source_version).is_some_and(|outcome| {
+        *outcome != BackfillMemoOutcome::Settled || expected.is_some()
+    }) {
+        return Err(BackfillRead::Unchanged { source_version });
     }
-    // Stamp a known gap's payloads before reading it again, so a payload that
-    // appears during or after this read is still a change for the next pass.
-    let gap_dependencies = if memo.payload_gap_at(&rollout.path, &source_version) {
-        crate::payload_artifact::named_payload_versions_for_backfill(
-            &source_version.state_version.0,
-            stop.clone(),
-        )
-        .await
-        .ok()
-    } else {
-        None
-    };
     Ok(BackfillReadStart {
         source_version,
-        gap_dependencies,
         expected,
     })
 }

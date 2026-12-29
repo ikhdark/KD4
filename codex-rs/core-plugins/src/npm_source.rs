@@ -19,6 +19,7 @@ use tempfile::TempDir;
 const NPM_PLUGIN_SOURCE_MAX_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
 const NPM_PLUGIN_SOURCE_MAX_EXTRACTED_BYTES: u64 = 250 * 1024 * 1024;
 const NPM_PACKAGE_ARCHIVE_ROOT: &str = "package";
+const NPM_COMMAND: &str = "npm.cmd";
 
 pub(crate) fn materialize_npm_plugin_source(
     codex_home: &Path,
@@ -63,7 +64,7 @@ pub(crate) fn npm_remote_plugin_integrity(
     // array for a selector matching several releases; do not guess which
     // artifact pack would choose when the observation is not singular.
     let staging = plugin_source_tempdir(codex_home).ok()?;
-    let mut command = Command::new(npm_command());
+    let mut command = Command::new(NPM_COMMAND);
     command
         .current_dir(staging.path())
         .args(["view", "--json", "--prefer-online"]);
@@ -153,7 +154,7 @@ fn acquire_npm_package(
 /// when a version manager owns PATH. Never retry via an unbounded acquisition.
 fn npm_runtime(destination: &Path) -> Result<(PathBuf, PathBuf), String> {
     let operation = "npm runtime discovery";
-    let mut command = Command::new(npm_command());
+    let mut command = Command::new(NPM_COMMAND);
     command.current_dir(destination).args([
         "--loglevel=verbose",
         "--color=false",
@@ -248,8 +249,4 @@ fn validate_npm_package_metadata(plugin_root: &Path, package: &str) -> Result<()
         ));
     }
     Ok(())
-}
-
-fn npm_command() -> &'static str {
-    if cfg!(windows) { "npm.cmd" } else { "npm" }
 }

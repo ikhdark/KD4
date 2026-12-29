@@ -9,8 +9,6 @@ use codex_api::ReqwestTransport;
 use codex_api::TransportError;
 use codex_api::auth_header_telemetry;
 use codex_api::map_api_error;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthEnvTelemetry;
 use codex_login::AuthManager;
@@ -59,12 +57,11 @@ impl OpenAiModelsEndpoint {
     async fn list_models_for_identity(
         &self,
         client_version: &str,
-        http_client_factory: HttpClientFactory,
         etag: Option<&str>,
         expected_identity: &str,
     ) -> CoreResult<ModelsFetchResult> {
         let _timer =
-            codex_otel::start_global_timer("codex.remote_models.fetch_update.duration_ms", &[]);
+            codex_otel::start_global_timer("codex.remote_models.fetch_update.duration_ms");
         let mut headers = HeaderMap::new();
         if let Some(etag) = etag {
             headers.insert(
@@ -97,7 +94,7 @@ impl OpenAiModelsEndpoint {
         let deadline = Instant::now() + MODELS_NETWORK_TIMEOUT;
         timeout_at(deadline, async {
             let transport = self
-                .transport_for(http_client_factory);
+                .transport_for();
             let client = ModelsClient::new(transport, api_provider, api_auth)
                 .with_telemetry(Some(request_telemetry));
             client
@@ -115,8 +112,8 @@ impl OpenAiModelsEndpoint {
         .map_err(|_| CodexErr::Timeout)?
     }
 
-    fn transport_for(&self, http_client_factory: HttpClientFactory) -> ReqwestTransport {
-        ReqwestTransport::from_client_pool(self.transport_builder.pool_for(http_client_factory))
+    fn transport_for(&self) -> ReqwestTransport {
+        ReqwestTransport::from_client_pool(self.transport_builder.pool_for())
     }
 
     fn auth_env(&self) -> AuthEnvTelemetry {
@@ -137,14 +134,12 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
     fn list_models_for_identity<'a>(
         &'a self,
         client_version: &'a str,
-        http_client_factory: HttpClientFactory,
         etag: Option<&'a str>,
         expected_identity: &'a str,
     ) -> ModelsEndpointFuture<'a, CoreResult<ModelsFetchResult>> {
         Box::pin(OpenAiModelsEndpoint::list_models_for_identity(
             self,
             client_version,
-            http_client_factory,
             etag,
             expected_identity,
         ))
@@ -153,38 +148,23 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
 
 #[derive(Debug, Default)]
 struct RouteAwareModelsTransportBuilder {
-    pool: Mutex<Option<(HttpClientFactory, HeaderMap, RouteAwareClientPool)>>,
+    pool: Mutex<Option<(HeaderMap, RouteAwareClientPool)>>,
 }
 
 impl RouteAwareModelsTransportBuilder {
-    fn pool_for(&self, factory: HttpClientFactory) -> RouteAwareClientPool {
-        self.pool_for_defaults(
-            factory,
-            default_headers(),
-        )
-    }
-
-    fn pool_for_defaults(
-        &self,
-        factory: HttpClientFactory,
-        headers: HeaderMap,
-    ) -> RouteAwareClientPool {
+    fn pool_for(&self) -> RouteAwareClientPool {
+        let headers = default_headers();
         let mut cached = self
             .pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((previous, previous_headers, pool)) = cached.as_ref()
-            && previous == &factory
+        if let Some((previous_headers, pool)) = cached.as_ref()
             && previous_headers == &headers
         {
             return pool.clone();
         }
-        let pool = create_client_pool_with_headers(
-            factory.clone(),
-            ClientRouteClass::Api,
-            headers.clone(),
-        );
-        *cached = Some((factory, headers, pool.clone()));
+        let pool = create_client_pool_with_headers(headers.clone());
+        *cached = Some((headers, pool.clone()));
         pool
     }
 }

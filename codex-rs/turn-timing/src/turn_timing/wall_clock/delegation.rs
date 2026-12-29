@@ -122,7 +122,6 @@ pub(in crate::turn_timing::wall_clock) fn delegation(ops: &Operations<'_>, timin
         rows.push(json!({"childSession": child, "spawnAtNs": spawn_at, "joinAtNs": join_at,
             "joined": true, "spawnOverheadNs": overhead, "delegatedSpanNs": delegated,
             "selectedJoinEnvelopeNs": selected_join, "outsideSelectedJoinEnvelopeNs": outside_join,
-            "parentBlockedNs": selected_join, "parentConcurrentNs": outside_join,
             "breakEvenLatencyNs": break_even}));
     }
     let mut unmatched_join_observations = 0usize;
@@ -162,11 +161,9 @@ pub(in crate::turn_timing::wall_clock) fn delegation(ops: &Operations<'_>, timin
         "joinEnvelopeBasis": "selected_join_tool_acceptance_clipped_to_spawn_through_observed_join_not_measured_blocking",
         "outsideJoinEnvelopeBasis": "may_include_other_waits_or_idle_time_not_productive_concurrency",
         "breakEvenBasis": "per_joined_child_spawn_overhead_plus_selected_join_envelope_not_savings",
-        "legacyAliases": {"parentBlocked": "selectedJoinEnvelope", "parentConcurrent": "outsideSelectedJoinEnvelope"},
         "observedSpawnOverheadSumNs": observed_spawn_sum,
         "totalsNs": {"spawnOverhead": totals[0], "selectedJoinEnvelope": totals[1],
-            "outsideSelectedJoinEnvelope": totals[2], "breakEvenLatency": totals[3],
-            "parentBlocked": totals[1], "parentConcurrent": totals[2]},
+            "outsideSelectedJoinEnvelope": totals[2], "breakEvenLatency": totals[3]},
         "parentElapsedUnionsNs": {"spawnOverhead": spawn_union, "selectedJoinEnvelope": join_union,
             "spawnOrSelectedJoinEnvelope": length(&merged(spawn_spans)), "lowerBound": !gaps.is_empty()},
         "rows": rows,

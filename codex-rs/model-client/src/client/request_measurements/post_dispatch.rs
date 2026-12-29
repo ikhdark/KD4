@@ -1,4 +1,4 @@
-//! Schedule diagnostics for the selected representation after the transport handoff.
+//! Schedule diagnostics for a request after the transport handoff.
 
 use std::sync::Arc;
 
@@ -12,7 +12,6 @@ use tracing::warn;
 
 use crate::client_common::Prompt;
 use crate::client_common::ResponseAttemptIdentity;
-use crate::client_common::SelectedInputRepresentation;
 use super::encoding::{
     ensure_measurement_not_cancelled, parse_measurement_fields, parse_measurement_items,
 };
@@ -29,22 +28,15 @@ pub(in crate::client) struct PostDispatchRequestMeasurements {
 pub(in crate::client) fn measure_responses_request_after_dispatch(
     request: ResponsesApiRequest,
     prompt: Prompt,
-    selected_representation: SelectedInputRepresentation,
     cancellation: CancellationToken,
-    logical_request_bytes: Option<u64>,
     encoded_request: Option<Bytes>,
     payload_timing: Option<(Arc<TurnTimingState>, ResponseAttemptIdentity)>,
     logical_context_hash: Option<(crate::client::logical_context_hash::LogicalContextHashMeasurement, ResponseAttemptIdentity)>,
     logical_input_measurements: LogicalInputMeasurementTicket,
     diagnostic_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> tokio::task::JoinHandle<PostDispatchRequestMeasurements> {
-    let input_reprojected = selected_representation.is_reprojected();
     tokio::spawn(async move {
-        let fallback_stable_context_manifest = if input_reprojected {
-            StableContextManifest::default()
-        } else {
-            prompt.stable_context_manifest.clone()
-        };
+        let fallback_stable_context_manifest = prompt.stable_context_manifest.clone();
         let blocking_cancellation = cancellation.clone();
         let span = tracing::Span::current();
         let result = tokio::task::spawn_blocking(move || {
@@ -84,11 +76,7 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
             let mut measured_full_encoded_input = false;
             let measurements = (|| {
                 ensure_measurement_not_cancelled(Some(&blocking_cancellation))?;
-                let provenance = if input_reprojected {
-                    prompt
-                        .prompt_provenance
-                        .for_reprojected_items(&prompt.input, &request.input.iter().collect::<Vec<_>>())
-                } else if let Some(positions) = request.input.logical_positions() {
+                let provenance = if let Some(positions) = request.input.logical_positions() {
                     // The Responses Lite envelope can carry hoisted history items.
                     prompt
                         .prompt_provenance
@@ -105,7 +93,6 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                         &provenance,
                         &prompt.base_instructions,
                         Some(&blocking_cancellation),
-                        logical_request_bytes,
                         &logical_input_measurements,
                     )
                 };
@@ -118,7 +105,6 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                             Some(&blocking_cancellation),
                             fields,
                             items,
-                            logical_request_bytes,
                         )
                         .inspect(|_| {
                             measured_full_encoded_input = true;
@@ -157,9 +143,7 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                 timing.record_model_output_exposures(&identity.sampling_request_id,
                     &identity.physical_attempt_id, outputs, measured.tool_result_attribution.len() <= 1024);
             }
-            let stable_context_manifest = if input_reprojected {
-                StableContextManifest::default()
-            } else if measurements.is_ok() && !blocking_cancellation.is_cancelled() {
+            let stable_context_manifest = if measurements.is_ok() && !blocking_cancellation.is_cancelled() {
                 // The shared deferred manifest accepts only the original
                 // full prompt input. Reuse the borrowed array where exact.
                 let serialized_input = full_encoded_fields

@@ -1,15 +1,15 @@
+//! Forwards nested calls and observations of a cell to the client.
+
 use std::sync::Arc;
 
 use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeNestedToolCall;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::NestedCancellation;
-use codex_code_mode_protocol::NotificationFuture;
 use codex_code_mode_protocol::ToolInvocationFuture;
 use codex_code_mode_protocol::host::DelegateRequest;
 use codex_code_mode_protocol::host::DelegateResponse;
 use codex_code_mode_protocol::host::SessionId;
-use tokio_util::sync::CancellationToken;
 
 use crate::peer::HostPeer;
 
@@ -31,53 +31,17 @@ impl CodeModeSessionDelegate for RemoteDelegate {
         cancellation: NestedCancellation,
     ) -> ToolInvocationFuture<'a> {
         Box::pin(async move {
-            let mut invocation: codex_code_mode_protocol::host::WireNestedToolCall = invocation.into();
-            if !self.peer.causal_inputs { invocation.causal_predecessors = None; }
-            match self
+            let DelegateResponse::ToolResult { result } = self
                 .peer
                 .call(
                     self.session_id.clone(),
                     DelegateRequest::InvokeTool {
-                        invocation,
+                        invocation: invocation.into(),
                     },
                     cancellation,
                 )
-                .await?
-            {
-                DelegateResponse::ToolResult { result } => Ok(result),
-                DelegateResponse::NotificationDelivered {} => {
-                    Err("code-mode client returned an invalid tool result".to_string())
-                }
-            }
-        })
-    }
-
-    fn notify<'a>(
-        &'a self,
-        call_id: String,
-        cell_id: CellId,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> NotificationFuture<'a> {
-        Box::pin(async move {
-            match self
-                .peer
-                .call(
-                    self.session_id.clone(),
-                    DelegateRequest::Notify {
-                        call_id,
-                        cell_id: cell_id.into(),
-                        text,
-                    },
-                    NestedCancellation::new(cancellation_token),
-                )
-                .await?
-            {
-                DelegateResponse::NotificationDelivered {} => Ok(()),
-                DelegateResponse::ToolResult { .. } => {
-                    Err("code-mode client returned an invalid notification result".to_string())
-                }
-            }
+                .await?;
+            Ok(result)
         })
     }
 
@@ -88,8 +52,7 @@ impl CodeModeSessionDelegate for RemoteDelegate {
         suspended_at: std::time::Instant,
         resumed_at: std::time::Instant,
     ) {
-        if self.peer.nested_parent_join
-            && let Some(observation) = codex_code_mode_protocol::host::WireNestedParentJoin::from_local(
+        if let Some(observation) = codex_code_mode_protocol::host::WireNestedParentJoin::from_local(
                 suspended_at, resumed_at,
             )
         {
@@ -101,21 +64,18 @@ impl CodeModeSessionDelegate for RemoteDelegate {
                     observation,
                 },
             );
-        }
-        else if self.peer.nested_parent_join {
+        } else {
             self.nested_parent_unavailable(cell_id, runtime_tool_call_id, codex_code_mode_protocol::host::NestedParentGap::TimingUnavailable);
         }
     }
 
     fn nested_parent_unavailable(&self, cell_id: &CellId, call: &str, reason: codex_code_mode_protocol::host::NestedParentGap) {
-        if self.peer.nested_parent_gap {
-            self.peer.send_optional_observation(
-                codex_code_mode_protocol::host::HostToClient::NestedParentUnavailable {
-                    session_id: self.session_id.clone(), cell_id: cell_id.into(),
-                    runtime_tool_call_id: call.to_owned(), reason,
-                },
-            );
-        }
+        self.peer.send_optional_observation(
+            codex_code_mode_protocol::host::HostToClient::NestedParentUnavailable {
+                session_id: self.session_id.clone(), cell_id: cell_id.into(),
+                runtime_tool_call_id: call.to_owned(), reason,
+            },
+        );
     }
 
     fn cell_closed(&self, cell_id: &CellId) {

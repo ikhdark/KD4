@@ -55,7 +55,6 @@ pub(super) async fn report_error(
         Some(CoreCodexErrorInfo::ThreadRollbackFailed)
     ) {
         return handle_thread_rollback_failed(
-            conversation_id,
             ev.message,
             thread_state,
             outgoing,

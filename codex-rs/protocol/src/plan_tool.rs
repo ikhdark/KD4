@@ -1,3 +1,5 @@
+//! The plan the model keeps: its checklist arguments and the states of its entries.
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -8,7 +10,27 @@ pub mod pending;
 /// Starts the obligation ID of an inventory entry, before the entry's own key.
 pub const INVENTORY_ID_PREFIX: &str = "inventory:";
 
-// Types for the TODO tool arguments matching codex-vscode/todo-mcp/src/main.rs
+/// Starts the key of an inventory entry for a task that was handed to a worker.
+pub const DELEGATION_ID_PREFIX: &str = "host-delegation-";
+
+/// The words around the dispatching call's ID.
+const DELEGATION_REQUIREMENT: [&str; 2] = [
+    "Reconcile delegation from call \"",
+    "\": the parent still owns unassigned work and any work left by failed, partial, or canceled attempts.",
+];
+
+/// What the parent still owes for a task that it handed to a worker.
+pub fn delegation_requirement(call_id: &str) -> String {
+    let [opening, remainder] = DELEGATION_REQUIREMENT;
+    format!("{opening}{call_id}{remainder}")
+}
+
+/// The call that a text of `delegation_requirement` names.
+pub fn delegated_call(requirement: &str) -> Option<&str> {
+    let [opening, remainder] = DELEGATION_REQUIREMENT;
+    requirement.strip_prefix(opening)?.strip_suffix(remainder)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
@@ -43,10 +65,39 @@ impl InventoryStatus {
     }
 }
 
+/// The state of an obligation that the user took back. Only results carry it: no input sets it.
+pub const WITHDRAWN: &str = "withdrawn";
+
+/// What a plan update changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum_macros::VariantArray)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanUpdateEffect {
+    Initial,
+    StructuralRevision,
+    StatusOnly,
+    ExplanationOnly,
+    NoOp,
+    AlreadySatisfied,
+}
+
+impl PlanUpdateEffect {
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+
+    /// Whether every row and obligation stays as it was.
+    pub const fn is_no_progress(self) -> bool {
+        matches!(self, Self::ExplanationOnly | Self::NoOp | Self::AlreadySatisfied)
+    }
+
+    /// Whether the checklist keeps the steps that the caller already knows.
+    pub const fn keeps_steps(self) -> bool {
+        !matches!(self, Self::Initial | Self::StructuralRevision)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct PlanItemArg {
-    #[schemars(schema_with = "crate::validation::nonblank_text_schema")]
+    #[schemars(schema_with = "crate::nonblank_text::nonblank_text_schema")]
     pub step: String,
     pub status: StepStatus,
 }

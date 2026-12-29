@@ -17,18 +17,13 @@ impl LocalAgentTaskStore {
         let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
         if attempt.state != AttemptState::Active
             || attempt_id != attempt.attempt_id
-            || retained_terminal_exists_tx(&mut transaction, attempt.attempt_id, None).await?
+            || retained_terminal_exists_tx(&mut transaction, attempt.attempt_id).await?
         {
             transaction.commit().await?;
             return Ok(false);
         }
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         let workspace_id = assignment.workspace_id;
-        let now = comparison_now();
-        if active_validation_leases_tx(&mut transaction, attempt.attempt_id, now).await? > 0 {
-            transaction.commit().await?;
-            return Ok(false);
-        }
         let updated = sqlx::query(
             "UPDATE workspace_actors
              SET nudge_sent_at = ?

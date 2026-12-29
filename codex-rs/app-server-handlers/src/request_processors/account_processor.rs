@@ -1,12 +1,10 @@
 //! Account status reads with the account admission they share (current_config, read epoch, backend client).
 
-mod credits_nudge;
 mod login;
 mod login_registry;
 mod rate_limit_resets;
 mod rate_limits;
 mod token_usage;
-mod workspace_messages;
 mod workspace_routing;
 
 use super::Account;
@@ -34,7 +32,6 @@ use super::invalid_request;
 use super::load_latest_config;
 use chrono::DateTime;
 use login_registry::ActiveLogin;
-use login_registry::CancelLoginError;
 use login_registry::LoginRegistry;
 
 const ACCOUNT_AUTH_CHANGED: &str = "authentication changed; retry the account request";
@@ -64,7 +61,7 @@ pub(crate) struct AccountRequestProcessor {
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
-    backend_client: Arc<std::sync::Mutex<(String, codex_http_client::HttpClientFactory, BackendClient)>>,
+    backend_client: Arc<std::sync::Mutex<(String, BackendClient)>>,
     active_login: Arc<LoginRegistry>,
 }
 
@@ -78,7 +75,6 @@ impl AccountRequestProcessor {
     ) -> Self {
         let backend_client = BackendClient::new(
             config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
         );
         Self {
             auth_manager,
@@ -87,7 +83,6 @@ impl AccountRequestProcessor {
             config_manager,
             backend_client: Arc::new(std::sync::Mutex::new((
                 config.chatgpt_base_url.clone(),
-                config.http_client_factory(),
                 backend_client,
             ))),
             active_login: Arc::new(LoginRegistry {
@@ -110,24 +105,21 @@ impl AccountRequestProcessor {
             self.config_manager.complete_auth_transition(
                 self.auth_manager.clone(),
                 config.chatgpt_base_url.clone(),
-                config.http_client_factory(),
             ).await;
         }
         Ok(config)
     }
 
     fn backend_client_for_auth(&self, auth: &CodexAuth, config: &Config) -> BackendClient {
-        let factory = config.http_client_factory();
         let mut cached = self.backend_client.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cached.0 != config.chatgpt_base_url || cached.1 != factory {
+        if cached.0 != config.chatgpt_base_url {
             *cached = (
                 config.chatgpt_base_url.clone(),
-                factory.clone(),
-                BackendClient::new(config.chatgpt_base_url.clone(), factory),
+                BackendClient::new(config.chatgpt_base_url.clone()),
             );
         }
-        cached.2.clone().with_auth(auth)
+        cached.1.clone().with_auth(auth)
     }
 
     fn account_read_epoch(&self, auth: Option<&CodexAuth>) -> Result<u64, JSONRPCErrorError> {

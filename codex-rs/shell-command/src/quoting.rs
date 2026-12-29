@@ -14,9 +14,6 @@ pub fn escape_powershell_single_quoted(input: &str) -> String {
 
 /// Quote one Windows command-line argument using the rules followed by
 /// `CommandLineToArgvW` and the Microsoft C runtime.
-///
-/// This helper is available on every host because callers can render commands
-/// for a Windows target while running on another platform.
 pub fn quote_windows_arg(arg: &str) -> String {
     let needs_quotes = arg.is_empty()
         || arg

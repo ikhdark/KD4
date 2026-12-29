@@ -1,10 +1,8 @@
 //! Text encoding detection and conversion utilities for shell output.
 //!
-//! Windows users frequently run into code pages such as CP1251 or CP866 when invoking commands
-//! through VS Code. Those bytes show up as invalid UTF-8 and used to be replaced with the standard
-//! Unicode replacement character. We now lean on `chardetng` and `encoding_rs` so we can
-//! automatically detect and decode the vast majority of legacy encodings, with localized
-//! replacement when the selected encoding cannot decode a byte sequence.
+//! Windows programs write shell output in code pages such as CP1251 or CP866, which is invalid
+//! UTF-8. `chardetng` and `encoding_rs` detect and decode it; only a byte sequence that the
+//! selected encoding cannot decode becomes the replacement character.
 
 use chardetng::EncodingDetector;
 use chardetng::Iso2022JpDetection;

@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
@@ -54,7 +53,6 @@ impl<'a> SourceOwners<'a> {
 
 #[derive(Default)]
 struct IncludedContent<'a> {
-    user_inputs: HashMap<&'a str, Option<&'a [ContentItem]>>,
     exact: HashMap<[u8; 32], Vec<IncludedBody<'a>>>,
     literal_exec_outputs: VecDeque<(&'a str, Value)>,
     layouts: exec_layout::Layouts<'a>,
@@ -62,13 +60,10 @@ struct IncludedContent<'a> {
     // its entire display changes, those hidden fields are no longer owners.
     new_field_owners: Vec<[u8; 32]>,
     packed_evidence: HashMap<String, Value>,
-    requirements: HashMap<String, Vec<IncludedBody<'a>>>,
     sources: HashMap<String, SourceOwners<'a>>,
     artifact_sources: HashMap<(String, String), String>,
-    plan_calls: std::collections::HashSet<&'a str>,
     exec_calls: std::collections::HashSet<&'a str>,
     exec_wait_calls: std::collections::HashSet<&'a str>,
-    plan_labels: HashMap<String, Value>,
 }
 
 #[derive(Clone)]
@@ -101,20 +96,6 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                 included.exec_wait_calls.insert(call_id);
                 continue;
             }
-            ResponseItem::FunctionCall { name, namespace, call_id, .. }
-                if name == "update_plan" && namespace.as_deref().is_none_or(str::is_empty) =>
-            {
-                included.plan_calls.insert(call_id);
-                continue;
-            }
-            ResponseItem::Message { id: Some(id), role, content, .. }
-                if role == "user" && id.starts_with("msg_user_") =>
-            {
-                included.user_inputs.entry(id.as_str())
-                    .and_modify(|owner| *owner = None)
-                    .or_insert(Some(content));
-                continue;
-            }
             ResponseItem::FunctionCallOutput {
                 call_id, output, ..
             }
@@ -139,10 +120,6 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                 })
                 .collect(),
         };
-        let is_direct_plan = included.plan_calls.remove(call_id.as_str())
-            && matches!(item, ResponseItem::FunctionCallOutput { .. })
-            && output.success == Some(true)
-            && matches!(&output.body, FunctionCallOutputBody::Text(_));
         let is_successful_exec = included.exec_calls.remove(call_id.as_str())
             && output.success == Some(true)
             && matches!(item, ResponseItem::CustomToolCallOutput { .. });
@@ -171,7 +148,6 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                 .or_else(|| included.project_text(
                     text,
                     &location,
-                    is_direct_plan,
                     is_successful_exec || is_successful_exec_wait,
                     plain_output.then_some(call_id.as_str()),
                 ))
@@ -303,7 +279,6 @@ impl<'a> IncludedContent<'a> {
         &mut self,
         text: &'a str,
         location: &Value,
-        is_plan: bool,
         is_code_mode_result: bool,
         layout_call: Option<&'a str>,
     ) -> Option<String> {
@@ -385,11 +360,7 @@ impl<'a> IncludedContent<'a> {
                     cursor = line_end;
                     continue;
                 };
-                let shaped =
-                    self.project_json(&mut value, None, location, &mut frames, is_code_mode_result);
-                let shared_plan = is_plan && cursor == 0 && line_end == text.len()
-                    && self.project_plan_labels(&mut value, location);
-                if shaped || shared_plan {
+                if self.project_json(&mut value, None, location, &mut frames, is_code_mode_result) {
                     let replacement = value.to_string();
                     if saves_tokens(line, &replacement) {
                         let result = result.get_or_insert_with(String::new);
@@ -414,8 +385,8 @@ impl<'a> IncludedContent<'a> {
         // Ordinary exec and completed wait results often use content items,
         // not a single text body. Both can carry a literal earlier excerpt.
         // An excerpt hides every field in this output. Keep structured
-        // sources and requirements literal, and don't orphan a new field
-        // owner by turning its only display into a reference to another call.
+        // sources literal, and don't orphan a new field owner by turning its
+        // only display into a reference to another call.
         if is_code_mode_result
             && self.new_field_owners.is_empty()
             && let Some(excerpt) = self.project_exec_excerpt(text)
@@ -609,7 +580,7 @@ fn source_label(line: &str) -> Option<Value> {
 }
 
 /// Counted frames, including their original trailing newline, are indivisible
-/// unless the complete body is present. Truncated/legacy frames stay verbatim.
+/// unless the complete body is present. Truncated frames stay verbatim.
 fn body_bounds(text: &str, start: usize, lines: usize) -> Option<(usize, usize)> {
     let mut search = start;
     for _ in 1..lines {

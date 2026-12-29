@@ -16,7 +16,7 @@ use tracing::error;
 
 /// Size of the bounded channels used to communicate between tasks. The value
 /// is a balance between throughput and memory usage - 128 messages should be
-/// plenty for an interactive CLI.
+/// plenty for the desktop app and a few remote clients.
 pub const CHANNEL_CAPACITY: usize = 128;
 
 mod remote_control;
@@ -28,7 +28,6 @@ mod ingress;
 mod listen_url;
 
 pub use remote_control::REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS;
-pub use remote_control::REMOTE_CONTROL_DISABLED_ENV_VAR;
 pub use remote_control::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 pub use remote_control::REMOTE_CONTROL_WITHOUT_STATE_DB;
 pub use remote_control::REMOTE_PREVIEW_FIELD_BYTES;
@@ -46,7 +45,6 @@ pub use remote_control::remote_control_retry_details;
 pub use remote_control::remote_control_user_agent;
 pub use remote_control::rpc_request_key_v1;
 pub use remote_control::start_remote_control;
-pub use remote_control::take_remote_control_disabled_env;
 pub use stdio::note_stdio_output_retirement;
 pub use stdio::start_stdio_connection;
 pub use unix_socket::AppServerStartupLock;
@@ -57,7 +55,6 @@ pub use unix_socket::prepare_control_socket_path;
 pub use unix_socket::start_control_socket_acceptor;
 pub use unix_socket::startup_cancelled;
 pub use websocket::start_websocket_acceptor;
-pub use websocket::start_websocket_acceptor_with_local_addr;
 pub use websocket::validate_websocket_listener;
 pub use control_reserve::ControlReserveSender;
 pub use ingress::CONTROL_INGRESS_RESERVE;

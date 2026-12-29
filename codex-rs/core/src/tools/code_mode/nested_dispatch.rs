@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::NestedCancellation;
+use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
+use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolFailure;
 use serde_json::Value as JsonValue;
 
 use crate::FunctionCallError;
@@ -42,9 +45,25 @@ struct AdmittedCall<'a> {
 #[derive(Clone, Copy)]
 struct SelectedTool {
     no_dispatch_hooks: bool,
+    changes_nothing: bool,
     native_command: bool,
     native_read: bool,
     native_read_without_hooks: bool,
+}
+
+impl SelectedTool {
+    /// Whether the settled call certainly changed nothing. A read that was cut off may lack the
+    /// evidence of its end, but it has no effect that is still open.
+    fn settled_without_effects(self, failure: Option<&ToolFailure>) -> bool {
+        let Some(failure) = failure else { return self.changes_nothing };
+        self.no_dispatch_hooks
+            && failure.live_operations.is_empty()
+            && match failure.effects {
+                ToolEffectsState::None => true,
+                ToolEffectsState::Unknown => self.changes_nothing,
+                ToolEffectsState::Reported => false,
+            }
+    }
 }
 
 pub(super) async fn call_nested_tool(
@@ -79,6 +98,9 @@ pub(super) async fn call_nested_tool(
     let recovery_arguments = (native_read_without_hooks && native_name == Some("read_tool_output"))
         .then_some(input.as_ref()).flatten();
     let dispatch_state = Arc::new(ToolDispatchState::new());
+    if native_read_without_hooks {
+        dispatch_state.record_access(CommandWorkspaceAccess::ReadOnly);
+    }
     let identity = operation_evidence::CallIdentity {
         exec: &exec,
         cell_id,
@@ -95,7 +117,6 @@ pub(super) async fn call_nested_tool(
         .admit_packet_call(
             identity,
             Arc::clone(&dispatch_state),
-            native_read_without_hooks,
             recovery_arguments,
         )
         .map_err(|mut failure| {
@@ -151,25 +172,22 @@ pub(super) async fn call_nested_tool(
         ..admitted
     };
     let payload = owner.payload.clone();
-    // Filled by dispatch only after workspace admission, including any edits
-    // that finish while this nested call waits for its lease.
-    let admitted_revision = Arc::new(std::sync::Mutex::new(None));
 
     let dispatch_started_at = std::time::Instant::now();
     let result = tool_runtime
         .clone()
-        .handle_tool_call_with_admitted_revision(
+        .handle_nested_tool_call(
             call,
             resolved,
             &invocation,
             &cancellation,
-            Arc::clone(&admitted_revision),
             Arc::clone(&dispatch_state),
         )
         .await;
     let no_dispatch_hooks = !dispatch_state.tool_hook_may_run();
     let tool = SelectedTool {
         no_dispatch_hooks,
+        changes_nothing: dispatch_state.changes_nothing(),
         native_command,
         native_read,
         native_read_without_hooks: native_read_without_hooks && native_read && no_dispatch_hooks,
@@ -178,7 +196,7 @@ pub(super) async fn call_nested_tool(
         Err(error) => Err(failed_call::settle_failed_call(admitted, tool, &payload, dispatch_started_at, error).await),
         Ok(result) => {
             returned_call::settle_returned_call(
-                admitted, tool, payload, &admitted_revision, dispatch_started_at, result,
+                admitted, tool, payload, dispatch_started_at, result,
             )
             .await
         }

@@ -138,9 +138,9 @@ impl ModelRequestTiming {
     }
 
     pub(super) fn aggregate_usage(&self) -> impl Iterator<Item = (&TurnTimingProviderTokenUsage, u64)> {
-        let legacy = self.token_usage.as_ref().filter(|_| self.token_usage_by_attempt.is_empty())
+        let unattributed = self.token_usage.as_ref().filter(|_| self.token_usage_by_attempt.is_empty())
             .map(|usage| (usage, self.output_tokens));
-        legacy.into_iter().chain(self.dispatched_attempt_ids.iter().filter_map(|id| {
+        unattributed.into_iter().chain(self.dispatched_attempt_ids.iter().filter_map(|id| {
             self.token_usage_by_attempt.get(id).map(|usage| (&usage.receipt, usage.output_tokens))
         }))
     }

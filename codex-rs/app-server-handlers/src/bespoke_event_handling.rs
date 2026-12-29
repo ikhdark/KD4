@@ -10,7 +10,6 @@ mod hook_notices;
 mod item_events;
 mod mcp_startup;
 mod model_notices;
-mod permission_request;
 mod rollback;
 mod thread_settings;
 mod turn_completion;
@@ -33,11 +32,9 @@ use self::item_events::publish_item_started;
 use self::item_events::publish_item_update;
 use self::mcp_startup::publish_mcp_startup_complete;
 use self::mcp_startup::publish_mcp_startup_update;
-use self::model_notices::publish_model_reroute;
 use self::model_notices::publish_model_verification;
 use self::model_notices::publish_moderation_metadata;
 use self::model_notices::publish_safety_buffering;
-use self::permission_request::request_permissions;
 use self::rollback::answer_rollback;
 use self::thread_settings::publish_applied_settings;
 use self::turn_completion::settle_aborted_turn;
@@ -54,7 +51,6 @@ use self::user_input::request_user_input;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::thread_state::ThreadState;
 use crate::thread_status::ThreadWatchManager;
-use codex_app_server_protocol_types::DeprecationNoticeNotification;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::McpToolCallProgressNotification;
 use codex_app_server_protocol_types::ServerNotification;
@@ -155,9 +151,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .send_server_notification(ServerNotification::Warning(notification))
                 .await;
         }
-        EventMsg::ModelReroute(event) => {
-            publish_model_reroute(event, event_turn_id, conversation_id, &outgoing).await;
-        }
         EventMsg::ModelVerification(event) => {
             publish_model_verification(event, event_turn_id, conversation_id, &outgoing).await;
         }
@@ -212,17 +205,6 @@ pub(crate) async fn apply_bespoke_event_handling(
             )
             .await;
         }
-        EventMsg::RequestPermissions(request) => {
-            request_permissions(
-                request,
-                conversation_id,
-                conversation,
-                outgoing,
-                thread_state,
-                &thread_watch_manager,
-            )
-            .await;
-        }
         EventMsg::McpToolCallProgress(event) => {
             outgoing
                 .send_server_notification(mcp_tool_call_progress_notification(
@@ -240,15 +222,6 @@ pub(crate) async fn apply_bespoke_event_handling(
         | EventMsg::ReasoningRawContentDelta(_)
         | EventMsg::AgentReasoningSectionBreak(_)) => {
             publish_item_delta(msg, &event_turn_id, conversation_id, &outgoing).await;
-        }
-        EventMsg::DeprecationNotice(event) => {
-            let notification = DeprecationNoticeNotification {
-                summary: event.summary,
-                details: event.details,
-            };
-            outgoing
-                .send_server_notification(ServerNotification::DeprecationNotice(notification))
-                .await;
         }
         EventMsg::TokenCount(token_count_event) => {
             handle_token_count_event(conversation_id, event_turn_id, token_count_event, &outgoing)
@@ -360,9 +333,9 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
         }
 
-        EventMsg::ImportedTurnClosed(_) | EventMsg::SessionConfigured(_) => {
-            // Rollout-only terminal and session initialization have no direct v2
-            // notification here. Keep the match exhaustive for new live events.
+        EventMsg::SessionConfigured(_) => {
+            // Session initialization has no direct v2 notification here. Keep
+            // the match exhaustive for new live events.
         }
     }
 }

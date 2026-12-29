@@ -31,19 +31,11 @@ impl SamplingRequestSignalState {
         tool_name: &ToolName,
         arguments: &Value,
         semantics: crate::tools::registry::ToolSemanticCapabilities,
-        validation: bool,
     ) {
         self.register_wait_action(ordinal, tool_name, arguments);
         self.saw_artifact_read |= tool_name_matches(tool_name, "read_tool_output");
-        self.saw_validation |= validation;
         self.saw_mutation |= semantics.mutation;
         self.saw_coordination |= semantics.coordination;
-        if semantics.native_command || tool_name_matches(tool_name, "write_stdin") {
-            self.record_validation_check(ordinal, tool_name, arguments);
-        }
-        if validation {
-            self.validation_ordinals.insert(ordinal);
-        }
     }
 
     fn register_wait_action(
@@ -59,7 +51,7 @@ impl SamplingRequestSignalState {
         }
         // Sending EOF and terminating a process both require empty chars,
         // but neither is a passive wait. A group wait is observation only:
-        // it never supplies the command collection proof used by validation.
+        // it never collects the result of a command.
         let passive_interaction = interact
             && arguments.is_object()
             && arguments.get("chars").is_none_or(|chars| chars == "")
@@ -86,7 +78,6 @@ impl SamplingRequestSignalCollector {
         let structured_action =
             structured_action_identity_from_canonical(tool_name, payload, &canonical);
         let semantics = self.runtime_semantics(tool_name);
-        let validation = Self::validation_semantics(semantics, &canonical.value);
 
         let (blocked_wait_guard, suppressed_failure) = self
             .dispatch_ledger
@@ -135,7 +126,7 @@ impl SamplingRequestSignalCollector {
         state.registered_count = state.registered_count.saturating_add(1);
         state.register_call_ordinal(current_call_id, ordinal);
 
-        state.register_tool_action(ordinal, tool_name, &canonical.value, semantics, validation);
+        state.register_tool_action(ordinal, tool_name, &canonical.value, semantics);
         if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
             state.dependency_wait_ordinals.insert(ordinal);
             state.wait_call_count = state.wait_call_count.saturating_add(1);
@@ -186,7 +177,6 @@ impl SamplingRequestSignalCollector {
         state.outcomes.push(SamplingToolOutcome::plain(
             ordinal,
             SamplingToolOutcomeKind::Blocked,
-            None,
         ));
         if let Some(evidence_identity) = response_evidence_identity(response) {
             state.evidence_items.insert(ordinal, evidence_identity);
@@ -196,7 +186,7 @@ impl SamplingRequestSignalCollector {
 
     pub(crate) fn record_suppressed_failure(&self, ordinal: u64, failure_fingerprint: &str) {
         let mut outcome =
-            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure, None);
+            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure);
         outcome.failure_fingerprint = Some(failure_fingerprint.to_string());
         outcome.failure_is_terminal = true;
         outcome.failure_diagnosis_reused = true;

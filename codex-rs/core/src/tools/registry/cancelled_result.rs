@@ -16,8 +16,6 @@ use crate::tools::registry::record_lifecycle_phase;
 use crate::tools::registry::result::AnyToolResult;
 
 const SEE_RESULT_TEXT: &str = "result text: outcome.result for this call_id";
-const SEE_RESULT_TEXT_WITH_HISTORY: &str =
-    "result text: outcome.result for this call_id plus operation_history here";
 
 impl AnyToolResult {
     pub(crate) fn cancellation_result(&self, inline: &mut Value) -> Value {
@@ -31,9 +29,6 @@ impl AnyToolResult {
                     && let Some(calls) = children.get_mut("calls").and_then(Value::as_array_mut)
                 {
                     for call in calls {
-                        let command = call["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
-                            && call["call_id"].is_string()
-                            && call["call_id"] == call["outcome"]["result"]["operation_history"]["instance"]["call_id"];
                         let Some(settled) = call.pointer_mut("/outcome/result") else { continue };
                         let exact = settled.to_string();
                         if exact.len() < 512 {
@@ -43,18 +38,6 @@ impl AnyToolResult {
                             *settled = serde_json::json!({
                                 "see": SEE_RESULT_TEXT
                             });
-                        } else if command {
-                            // Match only the directory's known first-attempt projection.
-                            // Retain the exact field needed to restore the native result.
-                            let mut projected = settled.clone();
-                            if projected.as_object_mut().is_some_and(codex_code_mode::omit_first_attempt_history)
-                                && text.contains(&projected.to_string())
-                            {
-                                *settled = serde_json::json!({
-                                    "see": SEE_RESULT_TEXT_WITH_HISTORY,
-                                    "operation_history": settled["operation_history"],
-                                });
-                            }
                         }
                     }
                 }

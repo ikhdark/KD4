@@ -2,6 +2,8 @@
 
 use super::command_basename;
 use super::format_check::is_read_only_format_command;
+use codex_shell_command::launch::checks_without_touching_sources;
+
 use super::git_reads::git_argv_is_read_only;
 use super::git_reads::git_argv_only_observes;
 use super::git_reads::git_subcommand;
@@ -15,9 +17,10 @@ use super::unwrap_command_tokens;
 pub enum CommandWorkspaceAccess {
     /// Argv alone proves a reader, so it also escapes mutation tracking.
     ReadOnly,
-    /// Argv only asks for contents, but Git or ripgrep configuration can start a
-    /// helper that argv cannot rule out. It may overlap other readers; mutation
-    /// tracking keeps treating it as unproven. Never launch approval.
+    /// Argv asks for contents or for a test, build, check or lint. Git or
+    /// ripgrep configuration and the checked code can still write something that
+    /// argv cannot rule out. It may overlap other readers; mutation tracking
+    /// keeps treating it as unproven. Never launch approval.
     Observes,
     /// No proof: exclusive lease, tracked as a possible writer.
     Unproven,
@@ -25,6 +28,11 @@ pub enum CommandWorkspaceAccess {
 
 impl CommandWorkspaceAccess {
     pub fn shares_lease(self) -> bool {
+        self != Self::Unproven
+    }
+
+    /// A reader, a test, a build or a check can run again whatever became of its last run.
+    pub fn repeatable(self) -> bool {
         self != Self::Unproven
     }
 }
@@ -79,6 +87,7 @@ fn workspace_access(command: &[String], direct: bool) -> CommandWorkspaceAccess 
         CommandWorkspaceAccess::ReadOnly
     } else if codex_shell_command::is_safe_command::plain_rg_status_candidate(command)
         || git_argv_only_observes(command)
+        || command.split_first().is_some_and(|(program, args)| checks_without_touching_sources(program, args))
     {
         CommandWorkspaceAccess::Observes
     } else {

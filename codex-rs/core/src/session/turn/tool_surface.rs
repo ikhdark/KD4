@@ -20,17 +20,12 @@ use crate::tools::router::extension_tool_surface_snapshot;
 use crate::tools::spec_plan::search_tool_enabled;
 use crate::turn_timing::TurnLocalPhase;
 use codex_async_utils::OrCancelExt;
-use codex_core_plugins::PluginLoadOutcome;
-use codex_core_plugins::RecommendedPluginCandidatesInput;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_tools::DiscoverablePluginInfo;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
-use tracing::Instrument;
 use tracing::instrument;
 use tracing::trace;
-use tracing::trace_span;
 
 /// Whether a request may keep the router its predecessor finalized.
 pub(super) async fn router_stays_valid(
@@ -58,36 +53,7 @@ async fn finalized_router_matches_current_exposure(
     {
         return false;
     }
-    if !router.matches_tool_search_context(step_context) {
-        return false;
-    }
-    let turn_context = step_context.turn.as_ref();
-    let loaded_plugins = sess
-        .services
-        .plugins_manager
-        .plugins_for_config(&turn_context.config.plugins_config_input())
-        .await;
-    // Advisory catalog fetches can finish without changing the turn config.
-    router.tool_suggest_candidates
-        == cached_tool_suggest_candidates(sess, turn_context, &loaded_plugins).await
-}
-
-async fn cached_tool_suggest_candidates(
-    sess: &Session,
-    turn_context: &TurnContext,
-    loaded_plugins: &PluginLoadOutcome,
-) -> Option<Vec<DiscoverablePluginInfo>> {
-    let auth = sess.services.auth_manager.auth().await;
-    let plugins_config = turn_context.config.plugins_config_input();
-    sess.services
-        .plugins_manager
-        .cached_recommended_plugin_candidates_for_config(RecommendedPluginCandidatesInput {
-            plugins_config: &plugins_config,
-            loaded_plugins,
-            auth: auth.as_ref(),
-            disabled_tools: &turn_context.config.tool_suggest.disabled_tools,
-            app_server_client_name: turn_context.app_server_client_name.as_deref(),
-        })
+    router.matches_tool_search_context(step_context)
 }
 
 async fn current_dynamic_tool_exposure_identity(
@@ -352,13 +318,6 @@ pub(crate) async fn built_tools(
     phases.mark("mcp_snapshot");
     let mcp_tool_catalog_revision = mcp_tool_snapshot.revision;
     let all_mcp_tools = mcp_tool_snapshot.tools.as_slice();
-    let loaded_plugins = sess
-        .services
-        .plugins_manager
-        .plugins_for_config(&turn_context.config.plugins_config_input())
-        .instrument(trace_span!("built_tools.load_plugins"))
-        .await;
-    phases.mark("plugins");
     let extension_snapshot = extension_tool_surface_snapshot(sess);
     let extension_tool_executors = extension_snapshot.tools;
     let worker_exposure = worker_tool_exposure(sess, step_context).await;
@@ -369,8 +328,6 @@ pub(crate) async fn built_tools(
         extension_snapshot.revision,
         worker_exposure,
     );
-    let tool_suggest_candidates =
-        cached_tool_suggest_candidates(sess, turn_context, &loaded_plugins).await;
     let mcp_tool_exposure = build_mcp_tool_exposure(
         all_mcp_tools,
         search_tool_enabled(turn_context),
@@ -390,7 +347,6 @@ pub(crate) async fn built_tools(
             ToolRouterParams {
                 mcp_tools,
                 deferred_mcp_tools,
-                tool_suggest_candidates,
                 extension_tool_executors,
                 dynamic_tools: router_step.turn.dynamic_tools.as_slice(),
                 exposure_identity,

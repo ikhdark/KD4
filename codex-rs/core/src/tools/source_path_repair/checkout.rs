@@ -8,11 +8,9 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::sandboxing::ToolCtx;
 use super::FILE_LIMIT;
 use super::NATIVE_DEADLINE;
 use super::RECONCILIATION_CANCELLED;
-use super::completion;
 
 const INVALID_ENDPOINT: &str = "invalid patch endpoint";
 
@@ -67,22 +65,13 @@ impl Checkout {
 }
 
 /// Select a single owner before acquiring the workspace lease. The submission
-/// cwd is still the base for relative paths, permission checks and retries.
+/// cwd is still the base for relative paths and retries.
 pub(in crate::tools) async fn checkout_for_admission(
     hunks: &[Hunk],
     cwd: &PathUri,
-    ctx: &ToolCtx,
     cancellation: &CancellationToken,
 ) -> Result<Option<Checkout>, &'static str> {
-    let turn = &ctx.turn;
-    if hunks.is_empty()
-        || !completion::managed(turn)
-        || !turn.file_system_sandbox_policy().has_full_disk_read_access()
-        || matches!(
-            turn.permission_profile(),
-            codex_protocol::models::PermissionProfile::External { .. }
-        )
-    {
+    if hunks.is_empty() {
         return Ok(None);
     }
     check_endpoint_count(hunks.len())?;
@@ -147,11 +136,7 @@ fn git_checkout(directory: &Path) -> Result<Option<PathBuf>, &'static str> {
 pub(super) fn relative_path(root: &Path, path: &PathUri) -> Option<String> {
     let absolute = path.to_abs_path().ok()?;
     let path = absolute.as_path().strip_prefix(root).ok()?.to_str()?;
-    let path = if cfg!(windows) {
-        path.replace('\\', "/")
-    } else {
-        path.into()
-    };
+    let path = path.replace('\\', "/");
     portable_relative(&path).then_some(path)
 }
 

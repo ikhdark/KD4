@@ -4,7 +4,6 @@ use std::io;
 
 /// Unlike a polling sleep, a Windows process handle wakes as soon as the
 /// process exits. The caller retains the child and controls cancellation.
-#[cfg(windows)]
 pub fn wait_for_child_exit_timeout(
     child: &std::process::Child,
     timeout_ms: u32,
@@ -23,7 +22,6 @@ pub fn wait_for_child_exit_timeout(
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn unexpected_wait_result(result: u32) -> String {
     format!("unexpected process wait result: 0x{result:08x}")
 }

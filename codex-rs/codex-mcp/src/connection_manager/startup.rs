@@ -28,7 +28,6 @@ use anyhow::anyhow;
 use async_channel::Sender;
 use codex_config::Constrained;
 use codex_config::McpServerConfig;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
@@ -121,9 +120,7 @@ impl McpConnectionManager {
         startup_origin: impl Into<McpStartupOrigin>,
         tx_event: Sender<Event>,
         startup_cancellation_token: CancellationToken,
-        initial_permission_profile: PermissionProfile,
         runtime_context: McpRuntimeContext,
-        prefix_mcp_tool_names: bool,
         client_elicitation_capability: ElicitationCapability,
         supports_openai_form_elicitation: bool,
         tool_plugin_provenance: ToolPluginProvenance,
@@ -137,9 +134,7 @@ impl McpConnectionManager {
             startup_origin,
             tx_event,
             startup_cancellation_token,
-            initial_permission_profile,
             runtime_context,
-            prefix_mcp_tool_names,
             client_elicitation_capability,
             supports_openai_form_elicitation,
             tool_plugin_provenance,
@@ -161,9 +156,7 @@ impl McpConnectionManager {
         startup_origin: impl Into<McpStartupOrigin>,
         tx_event: Sender<Event>,
         startup_cancellation_token: CancellationToken,
-        initial_permission_profile: PermissionProfile,
         runtime_context: McpRuntimeContext,
-        prefix_mcp_tool_names: bool,
         client_elicitation_capability: ElicitationCapability,
         supports_openai_form_elicitation: bool,
         tool_plugin_provenance: ToolPluginProvenance,
@@ -196,15 +189,12 @@ impl McpConnectionManager {
                     .is_compatible_with(&client_reuse_context)
                 && previous.elicitation_requests.approval_policy.lock()
                     .is_ok_and(|policy| *policy == approval_policy.value())
-                && previous.elicitation_requests.permission_profile.lock()
-                    .is_ok_and(|profile| *profile == initial_permission_profile)
         });
         let elicitation_requests = if let Some(previous) = reusable_previous_manager {
             previous.elicitation_requests.for_startup(&elicitation_router)
         } else {
             ElicitationRequestManager::new(
                 approval_policy.value(),
-                initial_permission_profile,
                 elicitation_lifecycle,
                 elicitation_router,
             )
@@ -234,7 +224,6 @@ impl McpConnectionManager {
             tool_plugin_provenance: Arc::clone(&tool_plugin_provenance),
             tool_catalog_revision: Arc::clone(&tool_catalog_revision),
             tool_catalog_cache: StdMutex::new(None),
-            prefix_mcp_tool_names,
             elicitation_requests: elicitation_requests.clone(),
             client_reuse_context,
             shutdown_started: AtomicBool::new(false),
@@ -293,7 +282,7 @@ impl McpConnectionManager {
                 explicit_refresh,
                 McpStartupUpdateEvent {
                     server: server_name.clone(),
-                    startup_attempt_id: Some(startup_attempt_id.clone()),
+                    startup_attempt_id: startup_attempt_id.clone(),
                     refresh_id: refresh_id.clone(),
                     // A deferred server advertises its identical catalog now and
                     // starts on first use.
@@ -357,12 +346,12 @@ impl McpConnectionManager {
                     id: submit_id,
                     msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
                         server: server_name.clone(),
-                        startup_attempt_id: Some(server_attempt_id),
+                        startup_attempt_id: server_attempt_id,
                         refresh_id: server_refresh_id,
                         status: status.as_update(),
                     }),
                 };
-                record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
+                record_mcp_diagnostic(diagnostics.as_ref(), &event, SystemTime::now()).await;
                 let _ = terminal.send((server_name, status));
                 crate::event_queue::send_startup_event(&tx_event, event, explicit_refresh).await;
             });
@@ -380,7 +369,7 @@ impl McpConnectionManager {
                 return;
             };
             let mut summary = McpStartupCompleteEvent {
-                startup_attempt_id: Some(startup_attempt_id),
+                startup_attempt_id,
                 refresh_id,
                 ready: reused_server_names,
                 ..Default::default()
@@ -404,7 +393,7 @@ impl McpConnectionManager {
                 id: startup_submit_id,
                 msg: EventMsg::McpStartupComplete(summary),
             };
-            record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
+            record_mcp_diagnostic(diagnostics.as_ref(), &event, SystemTime::now()).await;
             // Writer retirement need not wait for a stalled live consumer.
             drop(startup_diagnostics_complete);
             // Preserve update-before-summary order on the live event stream.

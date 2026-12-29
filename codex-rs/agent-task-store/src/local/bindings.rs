@@ -1,7 +1,6 @@
 //! Bind worker threads to attempts and resolve their durable identities.
 use super::*;
 use crate::AgentTaskBindingDraft;
-use crate::MAX_BINDING_LIMIT;
 
 const BINDING_REMOVAL_NEEDS_SEALED_ATTEMPT: &str =
     "an agent task binding may be removed only after the current attempt is sealed";
@@ -168,22 +167,6 @@ impl LocalAgentTaskStore {
         Ok(binding)
     }
 
-    /// The graph also contains edges without a typed assignment. Only an
-    /// exact retired root/thread identity can be excluded from restoration.
-    pub async fn retired_thread_ids(&self, root: &str) -> StoreResult<std::collections::HashSet<String>> {
-        let ids = sqlx::query_scalar::<_, String>(
-            "SELECT b.thread_id FROM agent_task_bindings b
-             JOIN assignments a USING (assignment_id, root_session_id)
-             JOIN attempts t USING (assignment_id, attempt_id)
-             WHERE b.root_session_id = ? AND b.thread_id IS NOT NULL
-               AND CASE WHEN json_valid(a.body_json)
-                        THEN json_type(a.body_json, '$.assignment_record_version') = 'integer'
-                         AND json_extract(a.body_json, '$.assignment_record_version') = ?
-                        ELSE 0 END",
-        ).bind(root).bind(RETIRED_ASSIGNMENT_RECORD_VERSION).fetch_all(&self.pool).await?;
-        Ok(ids.into_iter().collect())
-    }
-
     /// Pin the current durable thread bindings for a new selected wait in one snapshot.
     pub async fn select_agent_task_bindings(
         &self,
@@ -213,18 +196,8 @@ impl LocalAgentTaskStore {
     async fn list_agent_task_bindings_impl(
         &self,
         root_session_id: String,
-        limit: Option<usize>,
     ) -> StoreResult<Vec<AgentTaskBinding>> {
         crate::model::validate_nonempty("root session id", &root_session_id)?;
-        let limit = match limit {
-            Some(limit) if limit > MAX_BINDING_LIMIT => {
-                return Err(StoreError::InvalidBindingLimit(limit));
-            }
-            Some(limit) => limit as i64,
-            // None is the explicit exhaustive form used by coordination paths.
-            // SQLite's LIMIT -1 means no limit without duplicating the query.
-            None => -1,
-        };
         let rows = sqlx::query(
             "SELECT agent_task_bindings.assignment_id, agent_task_bindings.attempt_id,
                     agent_task_bindings.root_session_id, agent_path, task_name, thread_id,
@@ -236,13 +209,11 @@ impl LocalAgentTaskStore {
                AND CASE WHEN json_valid(assignments.body_json) THEN json_extract(assignments.body_json, '$.assignment_record_version') = ? ELSE 0 END
              ORDER BY CASE WHEN attempts.state = ? THEN 0 ELSE 1 END,
                       julianday(json_extract(agent_task_bindings.updated_at, '$')) DESC, agent_path,
-                      agent_task_bindings.assignment_id
-             LIMIT ?",
+                      agent_task_bindings.assignment_id",
         )
         .bind(root_session_id)
         .bind(ASSIGNMENT_RECORD_VERSION)
         .bind(encode(&AttemptState::Active)?)
-        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(|row| binding_from_row(&row)).collect()
@@ -288,12 +259,8 @@ impl LocalAgentTaskStore {
     pub fn list_agent_task_bindings(
         &self,
         root_session_id: String,
-        limit: Option<usize>,
     ) -> TaskStoreFuture<'_, Vec<AgentTaskBinding>> {
-        Box::pin(async move {
-            self.list_agent_task_bindings_impl(root_session_id, limit)
-                .await
-        })
+        Box::pin(async move { self.list_agent_task_bindings_impl(root_session_id).await })
     }
 }
 

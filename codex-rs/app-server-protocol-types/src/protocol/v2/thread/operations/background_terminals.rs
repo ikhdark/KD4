@@ -40,8 +40,8 @@ pub struct ThreadBackgroundTerminal {
     pub item_id: String,
     pub process_id: String,
     pub command: String,
-    /// Legacy host-native cwd, present when the terminal cwd can be represented
-    /// on the app-server host.
+    /// Host-native cwd, present when the terminal cwd can be represented on the
+    /// app-server host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cwd: Option<AbsolutePathBuf>,

@@ -60,7 +60,7 @@ pub struct TurnTimingToolCallIdentity {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct TurnTimingToolClosure {
-    /// False when a legacy record omitted the entire closure ledger. Its zero
+    /// False when a record has no closure ledger at all. Its zero
     /// counts and incomplete verdict are unavailable evidence, not observations.
     #[serde(default = "closure_measurement_available")]
     pub measurement_available: bool,
@@ -204,7 +204,7 @@ pub enum ToolLifecycleBoundary {
 }
 
 // Zero lifecycle counters are omitted from serialized timing; a missing counter
-// deserializes as zero, so older records and readers stay compatible.
+// deserializes as zero.
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
@@ -280,12 +280,10 @@ pub struct TurnTimingToolLifecycleEvent {
     #[serde(default)]
     pub context: ToolLifecycleContext,
     #[serde(default, skip_serializing_if = "is_default")]
-    pub retry_count: u32,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub reentry_count: u32,
 }
 
-/// Native-precision durations, alongside legacy millisecond projections.
+/// Native-precision durations, next to the same durations in milliseconds.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -305,9 +303,6 @@ pub struct TurnTimingToolDurationsNs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub handler_duration: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace_evidence_before: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_evidence_after: Option<u64>,
@@ -414,9 +409,8 @@ pub struct TurnTimingToolCall {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub process_exited_at_ms: Option<u64>,
-    /// Historical relay-completion boundary. This predates persistence timing
-    /// and therefore does not prove that the output reached conversation
-    /// history or the rollout recorder.
+    /// The relay finished with the output. This does not prove that the output
+    /// reached conversation history or the rollout recorder.
     #[serde(default)]
     #[ts(type = "number | null")]
     pub delivered_at_ms: Option<u64>,
@@ -448,18 +442,6 @@ pub struct TurnTimingToolCall {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub handler_duration_ms: Option<u64>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub workspace_evidence_before_ms: Option<u64>,
-    /// Whether the pre-handler workspace identity came from the latest
-    /// authoritative capture instead of running a fresh capture.
-    #[serde(default)]
-    #[ts(type = "boolean | null")]
-    pub workspace_evidence_before_cache_hit: Option<bool>,
-    /// Git dependencies that crossed the bounded capture deadline during a
-    /// fresh pre-handler workspace capture.
-    #[serde(default)]
-    pub workspace_evidence_before_timed_out_git_dependencies: Vec<String>,
     #[serde(default)]
     #[ts(type = "number | null")]
     pub workspace_evidence_after_ms: Option<u64>,
@@ -495,8 +477,8 @@ pub struct TurnTimingToolCall {
     /// The process manager still retained this call after foreground cleanup.
     #[serde(default)]
     pub running_process_after_cleanup: bool,
-    /// Exact event-site lifecycle records. Older timestamp fields remain as
-    /// compatibility projections of these boundaries.
+    /// Exact event-site lifecycle records. The timestamp fields above
+    /// are the same boundaries, one value each.
     #[serde(default)]
     pub lifecycle_events: Vec<TurnTimingToolLifecycleEvent>,
     #[serde(default)]

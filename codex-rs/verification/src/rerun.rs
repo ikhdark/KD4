@@ -1,9 +1,6 @@
-//! Repeats the session's own commands after the program they ran was rebuilt, and
-//! records whether changed code has run at all. The host starts, selects and
-//! judges these runs. A result labels the work. It never holds an answer, closes
-//! a requirement or depends on the model asking for it.
-mod exercise;
-
+//! Repeats the session's own commands after the program they ran was rebuilt. The host
+//! starts, selects and judges these runs. A result labels the work. It never holds an
+//! answer, closes a requirement or depends on the model asking for it.
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -17,8 +14,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
-pub use exercise::Exercise;
-pub use exercise::exercise;
 
 const MAX_PRIOR_DURATION: Duration = Duration::from_secs(5);
 const MAX_REPEATS: usize = 6;
@@ -62,27 +57,17 @@ impl Invocation {
         self.command == other.command && self.cwd == other.cwd
     }
 
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         clip(&self.command.join(" "), MAX_COMMAND_CHARS)
     }
 }
 
-/// One command as the host admitted it.
+/// A direct launch of one program of a repository that the host can reproduce exactly.
 #[derive(Clone)]
 pub struct Launch {
-    pub exercise: Exercise,
-    pub at: SystemTime,
-    /// A built program's file, when it belongs to a repository.
-    pub version: Option<Version>,
-    /// Present only for a direct launch the host can reproduce exactly.
-    pub invocation: Option<Invocation>,
-}
-
-impl Launch {
-    /// Code at least this new was running. A built program is as old as its file.
-    fn code_as_of(&self) -> SystemTime {
-        self.version.map_or(self.at, |version| version.modified)
-    }
+    pub program: PathBuf,
+    pub version: Version,
+    pub invocation: Invocation,
 }
 
 #[derive(Clone, Debug)]
@@ -138,7 +123,7 @@ impl Repeat {
 
     /// A second run separates a changed result from one that always varies.
     pub fn needs_second_run(&self, first: &Outcome) -> bool {
-        !self.before.same_result(first) && !self.as_last(first)
+        first.only_printed && !self.before.same_result(first) && !self.as_last(first)
     }
 }
 
@@ -156,6 +141,14 @@ pub struct Attempt {
     pub second: Option<Result<Outcome, Unfinished>>,
 }
 
+/// One repeat that really ran the rebuilt program.
+pub struct Repeated {
+    pub program: PathBuf,
+    pub text: String,
+    /// Absent when it was stopped.
+    pub exit_code: Option<i32>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -164,16 +157,6 @@ pub enum Verdict {
     TimedOut,
     Varies,
     NotRun,
-}
-
-/// What a finish still has to say. A worker hands its own to the root agent, so
-/// the answer the user reads covers the whole tree.
-#[derive(Clone, Default)]
-pub struct OpenRuns {
-    /// Changed files with the time of their last edit.
-    pub edits: BTreeMap<PathBuf, SystemTime>,
-    /// Commands whose newest repeat differed.
-    pub differing: BTreeSet<String>,
 }
 
 /// The turn whose finish reported something. A hook can send that turn back, and
@@ -196,16 +179,9 @@ pub struct Programs(Mutex<State>);
 struct State {
     launches: VecDeque<(String, Launch)>,
     tracked: VecDeque<Tracked>,
-    /// Code at least this new has run, or may have run inside a shell.
-    code_as_of: Option<SystemTime>,
-    /// By the worker turn that handed it over.
-    handed_over: BTreeMap<String, (OpenRuns, Reported)>,
-}
-
-impl State {
-    fn ran(&mut self, code_as_of: SystemTime) {
-        self.code_as_of = self.code_as_of.max(Some(code_as_of));
-    }
+    /// The commands that differed for a worker, by the turn that handed them over. The
+    /// answer that the user reads covers the whole tree.
+    handed_over: BTreeMap<String, (BTreeSet<String>, Reported)>,
 }
 
 impl Programs {
@@ -216,15 +192,10 @@ impl Programs {
     }
 
     pub fn launched(&self, call: &str, launch: Launch) {
-        if launch.exercise == Exercise::None {
-            return;
-        }
         let mut state = self.state();
         state.launches.push_back((call.to_owned(), launch));
-        if state.launches.len() > MAX_LAUNCHES
-            && let Some((_, oldest)) = state.launches.pop_front()
-        {
-            state.ran(oldest.code_as_of());
+        if state.launches.len() > MAX_LAUNCHES {
+            state.launches.pop_front();
         }
     }
 
@@ -244,12 +215,7 @@ impl Programs {
         else {
             return;
         };
-        state.ran(launch.code_as_of());
-        let (Exercise::File { path, built: true }, Some(version), Some(invocation)) =
-            (launch.exercise, launch.version, launch.invocation)
-        else {
-            return;
-        };
+        let Launch { program: path, version, invocation } = launch;
         let earlier = state
             .tracked
             .iter()
@@ -313,9 +279,11 @@ impl Programs {
             .collect()
     }
 
-    pub fn judge(&self, attempts: Vec<Attempt>) -> Vec<Value> {
+    /// The rows for the model, and what ran of the rebuilt programs.
+    pub fn judge(&self, attempts: Vec<Attempt>) -> (Vec<Value>, Vec<Repeated>) {
         let mut state = self.state();
         let mut rows = Vec::new();
+        let mut repeated = Vec::new();
         for Attempt {
             repeat,
             first,
@@ -348,10 +316,23 @@ impl Programs {
                 }
             };
             row["result"] = json!(verdict);
-            if verdict != Verdict::NotRun {
-                state.ran(repeat.version.modified);
+            // Both actual exits matter, including a failed second run after a success.
+            let mut did_more = false;
+            for execution in std::iter::once(&first).chain(second.as_ref()) {
+                let exit_code = match execution {
+                    Ok(outcome) => {
+                        did_more |= !outcome.only_printed;
+                        Some(outcome.exit_code)
+                    }
+                    Err(Unfinished::TimedOut(_)) => None,
+                    Err(Unfinished::NotRun(_)) => continue,
+                };
+                repeated.push(Repeated {
+                    program: repeat.program.clone(),
+                    text: repeat.invocation.text(),
+                    exit_code,
+                });
             }
-            let did_more = first.as_ref().is_ok_and(|outcome| !outcome.only_printed);
             if did_more {
                 row["did_more_than_print"] = true.into();
             }
@@ -373,33 +354,23 @@ impl Programs {
                 run.last_repeat = Some(outcome);
             }
         }
-        rows
+        (rows, repeated)
     }
 
-    /// Keep only files edited after the newest code that has run. A command that
-    /// has not finished may be running any of them.
-    pub fn retain_not_run(&self, edits: &mut BTreeMap<PathBuf, SystemTime>) {
-        let state = self.state();
-        let running = state.launches.iter().map(|(_, launch)| launch.code_as_of());
-        let seen = running.chain(state.code_as_of).max();
-        edits.retain(|_, edited| seen.is_none_or(|seen| *edited > seen));
-    }
-
-    pub fn hand_over(&self, turn: &str, open: OpenRuns) {
+    pub fn hand_over(&self, turn: &str, differing: BTreeSet<String>) {
         self.state()
             .handed_over
-            .insert(turn.to_owned(), (open, Reported::default()));
+            .insert(turn.to_owned(), (differing, Reported::default()));
     }
 
-    /// Everything this turn's finish has to report.
-    pub fn open(&self, turn: &str) -> OpenRuns {
+    /// The commands whose newest repeat differed, as far as this turn's finish reports them.
+    pub fn differing(&self, turn: &str) -> BTreeSet<String> {
         let mut state = self.state();
-        let mut open = OpenRuns::default();
+        let mut differing = BTreeSet::new();
         state.handed_over.retain(|_, (worker, reported)| {
             let mine = reported.belongs_to(turn);
             if mine {
-                open.edits.extend(worker.edits.clone());
-                open.differing.extend(worker.differing.clone());
+                differing.extend(worker.iter().cloned());
             }
             mine
         });
@@ -409,10 +380,10 @@ impl Programs {
                 .as_mut()
                 .is_some_and(|reported| reported.belongs_to(turn))
             {
-                open.differing.insert(run.invocation.text());
+                differing.insert(run.invocation.text());
             }
         }
-        open
+        differing
     }
 }
 

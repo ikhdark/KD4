@@ -1,7 +1,6 @@
 //! Fetch account usage and map backend quotas to protocol snapshots.
 
 use super::Client;
-use crate::types::AdditionalRateLimitModel;
 use crate::types::RateLimitReachedKind as BackendRateLimitReachedKind;
 use crate::types::RateLimitStatusPayload;
 use crate::types::RateLimitStatusWithResetCredits;
@@ -15,48 +14,32 @@ use codex_protocol::protocol::RateLimitWindow;
 use codex_protocol::protocol::SpendControlLimitSnapshot;
 use http::Method;
 
-pub(super) const USAGE_ROUTE: &str = "usage";
-
 impl Client {
     pub async fn get_rate_limits_with_reset_credits(&self) -> Result<RateLimitsWithResetCredits> {
-        let payload = self.get_rate_limit_status().await?;
+        let mut payload = self.get_rate_limit_status().await?;
         let ordinary_usage_allowed = payload
             .rate_limits
             .rate_limit
             .as_ref()
             .and_then(|limit| limit.as_deref())
             .map(|limit| limit.allowed);
+        let additional_rate_limits = payload.rate_limits.additional_rate_limits.take().flatten();
         let primary = Self::primary_rate_limit_snapshot(payload.rate_limits);
         let plan_type = primary.plan_type;
         let mut rate_limits = vec![primary];
-        // The extension owns additional_rate_limits on the wire; derive both
-        // snapshots and model positions from its single ordered list.
-        let mut additional_rate_limit_models = Vec::new();
-        for limit in payload.additional_rate_limits.into_iter().flatten() {
-            if let Some(normal_model_slug) = limit.normal_model_slug {
-                additional_rate_limit_models.push(AdditionalRateLimitModel {
-                    rate_limit_index: rate_limits.len(),
-                    normal_model_slug,
-                });
-            }
-            rate_limits.push(Self::make_additional_rate_limit_snapshot(
-                limit.details,
-                plan_type,
-            ));
+        for limit in additional_rate_limits.into_iter().flatten() {
+            rate_limits.push(Self::make_additional_rate_limit_snapshot(limit, plan_type));
         }
         Ok(RateLimitsWithResetCredits {
             rate_limits,
-            additional_rate_limit_models,
             ordinary_usage_allowed,
             rate_limit_reset_credits: payload.rate_limit_reset_credits,
             account_id: payload.account_id,
-            user_id: payload.user_id,
-            rate_limit_upsell: payload.rate_limit_upsell,
         })
     }
 
     async fn get_rate_limit_status(&self) -> Result<RateLimitStatusWithResetCredits> {
-        let url = self.route_url(USAGE_ROUTE)?;
+        let url = self.route_url("usage")?;
         let url = url.as_str();
         let req = self.request(Method::GET, url).headers(self.headers()?);
         let (body, ct) = self.exec_request(req, "GET", url).await?;

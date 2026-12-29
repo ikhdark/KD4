@@ -20,12 +20,16 @@ use crate::unified_exec::process_manager::deadlines::output_observation_bound;
 use super::PreparedProcessHandles;
 use super::WriteStdinObservation;
 use super::WriteStdinRequest;
+use super::delivery::INTERRUPT;
 use super::poll_stdin_before;
 
 const ACKNOWLEDGE_NEEDS_PIPE: &str =
     "acknowledge_only requires piped stdin, not a terminal; input was not delivered";
 const TERMINAL_HAS_NO_EOF: &str =
     "terminal input cannot be half-closed; use pipe_stdin=true with tty=false, not Ctrl-D";
+/// Windows cannot interrupt one child that has no terminal of its own.
+const INTERRUPT_NEEDS_TERMINAL: &str =
+    "only a terminal delivers an interrupt and this process has none; nothing was sent. To stop it, use terminate=true with empty chars";
 
 /// Sole ownership of a process's interaction, for as long as this is held.
 pub(super) struct AdmittedInteraction {
@@ -117,7 +121,7 @@ impl UnifiedExecProcessManager {
         let max_yield = if input_operation {
             MAX_YIELD_TIME_MS
         } else {
-            self.max_write_stdin_yield_time_ms
+            crate::unified_exec::MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
         };
         let observation_bound = output_observation_bound(observation_deadline);
         let requested_admission_ms = request.yield_time_ms.max(MIN_YIELD_TIME_MS).min(max_yield);
@@ -212,6 +216,11 @@ impl UnifiedExecProcessManager {
         if !request.input.is_empty() && locked_process.termination_was_requested() {
             return Err(UnifiedExecError::StdinModeRefused {
                 message: "process shutdown requested; input was not delivered",
+            });
+        }
+        if request.input == INTERRUPT && !prepared_handles.tty {
+            return Err(UnifiedExecError::StdinModeRefused {
+                message: INTERRUPT_NEEDS_TERMINAL,
             });
         }
         Ok(Admission::Admitted(Box::new(AdmittedInteraction {

@@ -24,12 +24,10 @@ use tokio::task;
 use tokio_util::compat::Compat;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use windows_sys::Win32::Networking::WinSock;
-use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
 use super::socket_file::BoundSocketFile;
 use super::socket_file::check_socket_directory_cleanup;
 use super::socket_file::remove_socket_file;
-use super::socket_file::reparse_tag;
 
 pub(super) struct Stream(Compat<Async<WindowsUnixStream>>);
 
@@ -304,16 +302,6 @@ fn new_socket() -> IoResult<WinSock::SOCKET> {
 fn winsock_error() -> io::Error {
     // SAFETY: WSAGetLastError reads the error of the calling thread.
     io::Error::from_raw_os_error(unsafe { WinSock::WSAGetLastError() })
-}
-
-pub(super) async fn is_stale_socket_path(socket_path: &Path) -> IoResult<bool> {
-    let socket_path = socket_path.to_path_buf();
-    spawn_blocking_io(move || match reparse_tag(&socket_path) {
-        Ok(tag) => Ok(tag == Some(IO_REPARSE_TAG_AF_UNIX)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
-    })
-    .await
 }
 
 async fn spawn_blocking_io<T>(

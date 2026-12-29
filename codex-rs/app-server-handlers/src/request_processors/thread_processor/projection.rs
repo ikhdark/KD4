@@ -18,7 +18,7 @@ use crate::request_processors::path_utils;
 use crate::request_processors::strip_user_message_prefix;
 use crate::request_processors::warn;
 use crate::request_processors::with_thread_spawn_agent_metadata;
-use crate::request_processors::build_legacy_api_turns_from_rollout_items;
+use crate::request_processors::build_turns_from_persisted_items;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 
@@ -72,7 +72,6 @@ pub(crate) fn thread_from_stored_thread(
     let thread = Thread {
         project_id: thread.project_id,
         id: thread_id.clone(),
-        extra: None,
         session_id: thread
             .session_id
             .map(|id| id.to_string())
@@ -81,7 +80,7 @@ pub(crate) fn thread_from_stored_thread(
         parent_thread_id: thread.parent_thread_id.map(|id| id.to_string()),
         preview: thread.preview,
         ephemeral: false,
-        history_mode: codex_app_server_protocol_types::ThreadHistoryMode::Legacy,
+        history_mode: codex_app_server_protocol_types::ThreadHistoryMode::Full,
         model,
         reasoning_effort,
         model_provider: thread.model_provider,
@@ -152,13 +151,12 @@ pub(super) fn build_thread_from_snapshot(
     Thread {
         project_id: None,
         id: thread_id.to_string(),
-        extra: None,
         session_id,
         forked_from_id: None,
         parent_thread_id: config_snapshot.parent_thread_id.map(|id| id.to_string()),
         preview: String::new(),
         ephemeral: false,
-        history_mode: codex_app_server_protocol_types::ThreadHistoryMode::Legacy,
+        history_mode: codex_app_server_protocol_types::ThreadHistoryMode::Full,
         model: is_subagent.then(|| config_snapshot.model.clone()),
         reasoning_effort: is_subagent.then(|| config_snapshot.reasoning_effort.clone()),
         model_provider: OPENAI_PROVIDER_ID.to_string(),
@@ -204,7 +202,7 @@ pub(crate) fn populate_thread_turns_from_history(
     items: &[RolloutItem],
 ) -> std::result::Result<(), String> {
     codex_rollout::ensure_rollout_source_integrity(items).map_err(|error| error.to_string())?;
-    thread.turns = build_legacy_api_turns_from_rollout_items(items);
+    thread.turns = build_turns_from_persisted_items(items);
     Ok(())
 }
 

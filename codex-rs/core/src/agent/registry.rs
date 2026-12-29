@@ -26,7 +26,6 @@ use task_message_preview::bounded_task_message;
 pub(crate) struct AgentRegistry {
     active_agents: Mutex<ActiveAgents>,
     spawn_graph_revision: Option<Arc<std::sync::atomic::AtomicU64>>,
-    pub(crate) resource_locks: super::resource_locks::AgentResourceLocks,
     /// Latches on the first registered sub-agent and never clears.
     ///
     /// `has_live_agents` reflects the current graph, which empties when children
@@ -94,7 +93,6 @@ fn format_agent_nickname(name: &str, nickname_reset_count: usize) -> String {
 fn session_depth(session_source: &SessionSource) -> i32 {
     match session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { depth, .. }) => *depth,
-        SessionSource::SubAgent(_) => 0,
         _ => 0,
     }
 }

@@ -1,48 +1,16 @@
 use codex_http_client::Request;
-use codex_http_client::RetryOn;
-use codex_http_client::RetryPolicy;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
-use codex_model_provider_info::REQUEST_MAX_RETRIES;
 use codex_model_provider_info::STREAM_IDLE_TIMEOUT;
 use http::Method;
 use http::header::HeaderMap;
 use std::time::Duration;
 use url::Url;
 
-/// High-level retry configuration for a provider.
-///
-/// This is converted into a `RetryPolicy` used by `codex-http-client` to drive
-/// transport-level retries for unary HTTP calls.
-#[derive(Debug, Clone)]
-pub struct RetryConfig {
-    /// Maximum number of retries after the initial request.
-    pub max_retries: u64,
-    pub base_delay: Duration,
-    pub retry_429: bool,
-    pub retry_5xx: bool,
-    pub retry_transport: bool,
-}
-
-impl RetryConfig {
-    pub fn to_policy(&self) -> RetryPolicy {
-        RetryPolicy {
-            max_retries: self.max_retries,
-            base_delay: self.base_delay,
-            retry_on: RetryOn {
-                retry_429: self.retry_429,
-                retry_5xx: self.retry_5xx,
-                retry_transport: self.retry_transport,
-            },
-        }
-    }
-}
-
 /// Transport settings for the ChatGPT Codex deployment.
 #[derive(Debug, Clone)]
 pub struct Provider {
     pub(crate) base_url: Url,
     pub(crate) headers: HeaderMap,
-    pub(crate) retry: RetryConfig,
     pub(crate) stream_idle_timeout: Duration,
 }
 
@@ -52,13 +20,6 @@ impl Provider {
             base_url: Url::parse(CHATGPT_CODEX_BASE_URL)
                 .unwrap_or_else(|error| panic!("invalid fixed Codex URL: {error}")),
             headers,
-            retry: RetryConfig {
-                max_retries: REQUEST_MAX_RETRIES,
-                base_delay: Duration::from_millis(200),
-                retry_429: false,
-                retry_5xx: true,
-                retry_transport: true,
-            },
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
         }
     }
@@ -92,8 +53,8 @@ impl Provider {
         }
     }
 
-    pub fn websocket_url_for_path(&self, path: &str) -> Result<Url, url::ParseError> {
-        let mut url = Url::parse(&self.url_for_path(path))?;
+    pub fn responses_websocket_url(&self) -> Result<Url, url::ParseError> {
+        let mut url = Url::parse(&self.url_for_path("responses"))?;
         // A plain-HTTP loopback endpoint speaks plain WebSocket; every other base uses TLS.
         let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
         let _ = url.set_scheme(scheme);

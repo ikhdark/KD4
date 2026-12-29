@@ -33,7 +33,7 @@ impl DispatchTask {
         workspace_admission: WorkspaceAdmissionPlan,
         hook_lease: Option<&Arc<OwnedRwLockWriteGuard<()>>>,
         bypass_outer_gate: bool,
-        input: &mut SettledDispatchInput,
+        input: &SettledDispatchInput,
         dispatch_deadline_gate: Option<Arc<OnceLock<Arc<WorkspaceGateGuard>>>>,
     ) -> Result<HandlerAdmission, FunctionCallError> {
         let Self {
@@ -54,7 +54,7 @@ impl DispatchTask {
             ..
         } = self;
         let turn = &step_context.turn;
-        let SettledDispatchInput { evidence_call, pending_dispatch, .. } = input;
+        let SettledDispatchInput { evidence_call, .. } = input;
         let enters_workspace_gate = hook_lease.is_none() && !bypass_outer_gate;
         timing.record_boundary_with_live_gate(ToolLifecycleBoundary::WorkspaceGateWaitStart, enters_workspace_gate);
         let gate_guard = if let Some(lease) = hook_lease {
@@ -64,29 +64,22 @@ impl DispatchTask {
         } else if bypass_outer_gate {
             None
         } else {
-            // If a hold interrupts a queued scoped acquisition, retry
-            // conservatively under the global gate after release. The
-            // hook has already run and must never be replayed.
             // Use the registered owner, not a namespaced lookalike or lease mode.
             let gate_budget = GateBudget::for_native(
                 router.native_name(&evidence_call.tool_name),
             );
-            let mut first_admission = Some(workspace_admission);
             Some(
-                match session.services.elicitations.acquire_while_dispatch_clear(
-                    pending_dispatch,
-                    || acquire_workspace_gate_for_call(
-                        Arc::clone(lock),
-                        Arc::clone(workspace_execution),
-                        first_admission.take().unwrap_or_else(WorkspaceAdmissionPlan::exclusive),
-                        &turn.turn_timing_state,
-                        global_gate_holders,
-                        evidence_call,
-                        source,
-                        gate_budget,
-                    ),
+                match acquire_workspace_gate_for_call(
+                    Arc::clone(lock),
+                    Arc::clone(workspace_execution),
+                    workspace_admission,
+                    &turn.turn_timing_state,
+                    global_gate_holders,
+                    evidence_call,
+                    source,
+                    gate_budget,
                 )
-                    .await
+                .await
                 {
                     Ok(guard) => guard,
                     Err(result) => {

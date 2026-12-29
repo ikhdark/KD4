@@ -5,6 +5,6 @@
 export type McpServerRefreshResponse = {
 /**
  * Identifies this queued batch, not a completed startup. A pending batch
- * may be replaced before a thread applies it. Absent on older servers.
+ * may be replaced before a thread applies it.
  */
-refreshId?: string, };
+refreshId: string, };

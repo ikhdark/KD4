@@ -118,13 +118,12 @@ pub fn remote_control_retry_details(error: &io::Error) -> Option<(&'static str, 
 
 impl RemoteControlEnrollmentState {
     pub(super) fn new(
-        enrollment: Option<RemoteControlEnrollment>,
         request_policy: watch::Receiver<RemoteControlPolicyDecision>,
         request_auth_manager: Arc<AuthManager>,
         persistence_shutdown: CancellationToken,
     ) -> Self {
         Self {
-            enrollment: StdMutex::new(enrollment),
+            enrollment: StdMutex::new(None),
             selection_changed: watch::Sender::new(()),
             client_activity: StdMutex::default(),
             lock: Arc::new(Semaphore::new(1)),

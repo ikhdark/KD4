@@ -43,7 +43,7 @@ pub(crate) use tool_catalog::ManagedCatalogListing;
 pub(crate) use tool_catalog::NegotiatedCatalog;
 use tool_catalog::ToolDiscoveryTimeout;
 pub use startup::DEFAULT_TOOL_TIMEOUT;
-pub(crate) use duration_metric::McpDuration;
+use duration_metric::ToolListDuration;
 pub(crate) use startup::DEFAULT_STARTUP_TIMEOUT;
 use startup::ManagedClientStartup;
 
@@ -58,8 +58,6 @@ pub const MCP_SANDBOX_STATE_META_CAPABILITY: &str = "codex/sandbox-state-meta";
 
 pub(crate) const MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC: &str =
     "codex.mcp.tools.fetch_uncached.duration_ms";
-const MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC: &str =
-    "codex.mcp.tools.fetch_uncached.attempt.duration_ms";
 
 #[derive(Clone)]
 pub(crate) struct ManagedClient {

@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[example]]
-name = "generate-proto"
-path = "examples/generate-proto.rs"
-
 [lints]
 workspace = true
 
@@ -25,7 +21,6 @@ gethostname = { workspace = true }
 hex = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }
 multimap = { workspace = true }
-prost = { workspace = true }
 regex-lite = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -37,8 +32,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt"] }
 toml = { workspace = true, features = ["preserve_order"] }
 toml_edit = { workspace = true, features = ["serde"] }
-tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
-tonic-prost = { workspace = true }
 tracing = { workspace = true }
 unicode-width = "0.2.3"
 url = { workspace = true }
@@ -50,9 +43,6 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
-
-[dev-dependencies]
-tonic-prost-build = { workspace = true, default-features = false, features = ["transport"] }
 
 [lib]
 doctest = false

@@ -8,12 +8,7 @@ mod tool_metadata;
 use std::sync::Arc;
 
 use super::RuntimeState;
-use crate::runtime::timers::clear_timeout_callback;
-use super::callbacks::exit_callback;
-use super::callbacks::notify_callback;
-use crate::runtime::timers::set_timeout_callback;
 use super::callbacks::yield_control_callback;
-use super::output_callbacks::console_log_callback;
 use super::output_callbacks::format_tool_result_callback;
 use super::output_callbacks::generated_image_callback;
 use super::output_callbacks::image_callback;
@@ -22,20 +17,18 @@ use super::storage_callbacks::load_callback;
 use super::storage_callbacks::store_callback;
 
 use evidence::output_projections_callback;
-use crate::runtime::globals::tool_metadata::all_tools_callback;
 use tool_bindings::build_all_tool_names_value;
 use tool_bindings::build_tools_object;
-use tool_bindings::install_tool_aliases;
+use tool_bindings::install_exec_alias;
 use tool_bindings::resolve_tool_callback;
 pub(super) use bootstrap_scripts::BootstrapScript;
 pub(super) use bootstrap_scripts::PreparedHelpers;
 pub(super) use bootstrap_scripts::prepare_helpers;
 
-const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
-
 pub(super) fn install_globals<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     prepared: PreparedHelpers<'s>,
+    worker_scratch: Option<&str>,
 ) -> Result<(), String> {
     let global = scope.get_current_context().global(scope);
     delete_global(scope, global, "console")?;
@@ -50,8 +43,6 @@ pub(super) fn install_globals<'s>(
     let tools = build_tools_object(scope, &enabled_tools)?;
     let all_tool_names = build_all_tool_names_value(scope, &enabled_tools)?;
     let resolve_tool = helper_function(scope, "resolve_tool", resolve_tool_callback)?;
-    let clear_timeout = helper_function(scope, "clearTimeout", clear_timeout_callback)?;
-    let set_timeout = helper_function(scope, "setTimeout", set_timeout_callback)?;
     let text = helper_function(scope, "text", text_callback)?;
     let extract_result = helper_function(
         scope,
@@ -70,21 +61,14 @@ pub(super) fn install_globals<'s>(
         "deleteStored",
         super::storage_callbacks::delete_stored_callback,
     )?;
-    let notify = helper_function(scope, "notify", notify_callback)?;
     let yield_control = helper_function(scope, "yield_control", yield_control_callback)?;
-    let exit = helper_function(scope, "exit", exit_callback)?;
 
     set_global(scope, global, "tools", tools.into())?;
-    let all_tools_key = v8::String::new(scope, "ALL_TOOLS")
-        .ok_or_else(|| "failed to allocate ALL_TOOLS key".to_string())?;
-    if global.set_lazy_data_property(scope, all_tools_key.into(), all_tools_callback) != Some(true)
-    {
-        return Err("failed to install lazy ALL_TOOLS".to_string());
-    }
     let projections_key = v8::String::new(scope, "output_projections")
         .ok_or_else(|| "failed to allocate output_projections key".to_string())?;
+    let no_data = v8::undefined(scope).into();
     if global.set_lazy_data_property_with_data(
-        scope, projections_key.into(), output_projections_callback, prepared.statuses,
+        scope, projections_key.into(), output_projections_callback, no_data,
         v8::PropertyAttribute::NONE, v8::SideEffectType::HasSideEffect,
         v8::SideEffectType::HasSideEffect,
     ) != Some(true) {
@@ -92,22 +76,6 @@ pub(super) fn install_globals<'s>(
     }
     set_global(scope, global, "ALL_TOOL_NAMES", all_tool_names)?;
     set_global(scope, global, "resolve_tool", resolve_tool.into())?;
-    // Recorded cells call `tools.resolve_tool(...)` (audit 2026-10-28 #5). Alias
-    // the global helper there, unlisted and never shadowing a real tool.
-    let resolve_tool_key = v8::String::new(scope, "resolve_tool")
-        .ok_or_else(|| "failed to allocate resolve_tool key".to_string())?;
-    if tools.has_own_property(scope, resolve_tool_key.into()) == Some(false)
-        && tools.define_own_property(
-            scope,
-            resolve_tool_key.into(),
-            resolve_tool.into(),
-            v8::PropertyAttribute::DONT_ENUM,
-        ) != Some(true)
-    {
-        return Err("failed to alias tools.resolve_tool".to_string());
-    }
-    set_global(scope, global, "clearTimeout", clear_timeout.into())?;
-    set_global(scope, global, "setTimeout", set_timeout.into())?;
     set_global(scope, global, "text", text.into())?;
     set_global(scope, global, "extract_result", extract_result.into())?;
     set_global(
@@ -122,26 +90,20 @@ pub(super) fn install_globals<'s>(
     set_global(scope, global, "load", load.into())?;
     set_global(scope, global, "listKeys", list_keys.into())?;
     set_global(scope, global, "deleteStored", delete_stored.into())?;
-    set_global(scope, global, "notify", notify.into())?;
     set_global(scope, global, "yield_control", yield_control.into())?;
-    set_global(scope, global, "exit", exit.into())?;
     let monotonic_now = helper_function(
         scope,
         "__codex_monotonic_now",
         super::callbacks::monotonic_now_callback,
     )?;
     set_global(scope, global, "__codex_monotonic_now", monotonic_now.into())?;
-    let observe_graph = helper_function(scope, "__codex_graph_observation",
-        super::observation_callbacks::graph_observation_callback)?;
-    set_global(scope, global, "__codex_graph_observation", observe_graph.into())?;
     let is_proxy = helper_function(
         scope,
         "__codex_is_proxy",
         super::callbacks::is_proxy_callback,
     )?;
     set_global(scope, global, "__codex_is_proxy", is_proxy.into())?;
-    install_tool_aliases(scope, global, &enabled_tools)?;
-    install_console_shim(scope, global)?;
+    install_exec_alias(scope, global, &enabled_tools)?;
     prepared.text_encoding.run(scope)
         .ok_or_else(|| "failed to install text encoding helpers".to_string())?;
     // Before the helpers capture JSON.stringify and compare it by identity.
@@ -152,14 +114,14 @@ pub(super) fn install_globals<'s>(
     set_global(scope, global, "__codex_aggregate_observation", observe_aggregate.into())?;
     prepared.aggregates.run(scope)
         .ok_or_else(|| "failed to install promise aggregate provenance".to_string())?;
-    let graph = prepared.graph.run(scope)
-        .ok_or_else(|| "failed to install dependency graph helper".to_string())?;
-    let graph = v8::Local::<v8::Function>::try_from(graph)
-        .map_err(|_| "invalid dependency graph factory".to_string())?;
+    let command_facts = prepared.command_facts.run(scope)
+        .ok_or_else(|| "failed to install command facts".to_string())?;
+    let command_facts = v8::Local::<v8::Function>::try_from(command_facts)
+        .map_err(|_| "invalid command facts factory".to_string())?;
     let classify = helper_function(scope, "classifyCommandExit", classify_command_exit)?;
     let receiver = v8::undefined(scope).into();
-    let command_facts = graph.call(scope, receiver, &[classify.into(), prepared.statuses])
-        .ok_or_else(|| "failed to initialize dependency graph helper".to_string())?;
+    let command_facts = command_facts.call(scope, receiver, &[classify.into(), prepared.statuses])
+        .ok_or_else(|| "failed to initialize command facts".to_string())?;
     // Keep helper registration capabilities private to the owned closures.
     let factory = prepared.orchestration.run(scope)
         .ok_or_else(|| "failed to install orchestration helpers".to_string())?;
@@ -172,7 +134,8 @@ pub(super) fn install_globals<'s>(
         .ok_or_else(|| super::output_projection::PROJECTOR_UNAVAILABLE.to_string())?;
     let register_command = projector.call(scope, receiver, &[])
         .ok_or_else(|| "failed to initialize command evidence registration".to_string())?;
-    let read_file_full_snapshot = v8::Boolean::new(scope, enabled_tools.read_file_full_snapshot);
+    let observe_helper = helper_function(scope, "observeHelper",
+        super::observation_callbacks::helper_observation_callback)?;
     let callback_capacity = helper_function(scope, "canAdmitCallback",
         super::callbacks::callback_capacity_available)?;
     let expired_search_keys = helper_function(scope, "expiredSearchKeys",
@@ -183,30 +146,16 @@ pub(super) fn install_globals<'s>(
     let resolve_native = helper_function(scope, "resolveNativeTool",
         tool_bindings::resolve_native_tool_callback)?;
     let emit_answer = helper_function(scope, "emitAnswer", super::output_callbacks::checked_answer_callback)?;
+    let scratch_dir = v8::String::new(scope, worker_scratch.unwrap_or(".local/scratch"))
+        .ok_or_else(|| "failed to allocate scratch directory".to_string())?;
     factory.call(scope, receiver, &[
-        register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
+        register.into(), register_command, observe_helper.into(),
         callback_capacity.into(), expired_search_keys.into(),
         snapshot_bytes.into(), session_fact.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
-        emit_answer.into(),
+        emit_answer.into(), scratch_dir.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())
-}
-
-fn install_console_shim<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: v8::Local<'s, v8::Object>,
-) -> Result<(), String> {
-    let console = v8::Object::new(scope);
-    for method in CONSOLE_METHODS {
-        let function = helper_function(scope, method, console_log_callback)?;
-        let key = v8::String::new(scope, method)
-            .ok_or_else(|| format!("failed to allocate console.{method}"))?;
-        if console.set(scope, key.into(), function.into()) != Some(true) {
-            return Err(format!("failed to set console.{method}"));
-        }
-    }
-    set_global(scope, global, "console", console.into())
 }
 
 // Only the exceptional exit path crosses into Rust. No object traversal,

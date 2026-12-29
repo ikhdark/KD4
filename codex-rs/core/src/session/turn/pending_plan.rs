@@ -9,11 +9,9 @@ use codex_analytics::build_track_events_context;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
-use codex_protocol::user_input::UserInput;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::trace_span;
@@ -43,24 +41,15 @@ use crate::turn_timing::TurnLocalPhase;
 use super::input::record_inspected_inputs;
 use super::tool_surface::built_tools_for_pending_turn;
 use super::LOG_TARGET;
-use super::turn_diff::turn_diff_display_roots;
+use super::turn_diff::turn_diff_display_root;
 
-mod context_items;
 mod prompt_pressure;
 
-use context_items::build_recommended_plugin_items;
 use prompt_pressure::estimate_pending_additional_context_tokens;
 use prompt_pressure::estimate_pending_tokens;
 use prompt_pressure::projected_prompt_pressure;
 
 pub(super) const MAINTENANCE_OBSERVATION: &str = "pending-turn maintenance observation";
-
-async fn join_recommendations_and_mcp<A, B>(
-    recommendations: impl Future<Output = A> + Send,
-    mcp_tools: impl Future<Output = B> + Send,
-) -> (A, B) {
-    tokio::join!(recommendations, mcp_tools)
-}
 
 pub(super) struct PendingTurnPlan {
     pub(super) planning_generation: u64,
@@ -157,59 +146,38 @@ async fn build_pure_pending_turn_plan(
     // Start MCP inventory only when a mentioned plugin can consume it.
     let mentioned_plugins =
         collect_explicit_plugin_mentions(&user_input, loaded_plugins.capability_summaries());
-    let recommended_plugin_input = user_input
-        .iter()
-        .filter_map(|item| match item {
-            UserInput::Text { text, .. } => Some(ContentItem::InputText { text: text.clone() }),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let (recommended_plugin_items, mcp_tools) = join_recommendations_and_mcp(
-        time_planning_step("recommendations", || {
-            build_recommended_plugin_items(
-                sess,
-                turn_context,
-                &plugins_config_input,
-                &loaded_plugins,
-                &recommended_plugin_input,
-            )
-        }),
-        time_planning_step("mcp_catalog", || async {
-            if !mentioned_plugins.is_empty() {
-                let mentioned_server_names = step_context
-                    .mcp
-                    .config()
-                    .mcp_server_catalog
-                    .plugin_attributions_by_server_name()
-                    .into_iter()
-                    .filter_map(|(name, attribution)| {
-                        mentioned_plugins
-                            .iter()
-                            .any(|plugin| plugin.config_name == attribution.plugin_id())
-                            .then_some(name)
-                    })
-                    .collect::<Vec<_>>();
-                step_context
-                    .mcp
-                    .manager()
-                    .wait_for_startup_for_servers(&mentioned_server_names)
-                    .or_cancel(cancellation_token)
-                    .await?;
-                step_context.mcp_tools().or_cancel(cancellation_token).await
-            } else {
-                Ok(&[][..])
-            }
-        }),
-    )
-    .await;
-    let mcp_tools = mcp_tools?;
-    let plugin_items = build_plugin_injections(
+    let mcp_tools = time_planning_step("mcp_catalog", || async {
+        if !mentioned_plugins.is_empty() {
+            let mentioned_server_names = step_context
+                .mcp
+                .config()
+                .mcp_server_catalog
+                .plugin_attributions_by_server_name()
+                .into_iter()
+                .filter_map(|(name, attribution)| {
+                    mentioned_plugins
+                        .iter()
+                        .any(|plugin| plugin.config_name == attribution.plugin_id())
+                        .then_some(name)
+                })
+                .collect::<Vec<_>>();
+            step_context
+                .mcp
+                .manager()
+                .wait_for_startup_for_servers(&mentioned_server_names)
+                .or_cancel(cancellation_token)
+                .await?;
+            step_context.mcp_tools().or_cancel(cancellation_token).await
+        } else {
+            Ok(&[][..])
+        }
+    })
+    .await?;
+    let mut injection_items = build_plugin_injections(
         &mentioned_plugins,
         mcp_tools,
         &step_context.mcp.config().mcp_server_catalog,
     );
-    let mut injection_items = recommended_plugin_items;
-    injection_items.extend(plugin_items);
     let history = sess.clone_history().await;
     for item in &mut injection_items {
         mark_trusted_stable_context_item(item);
@@ -302,7 +270,7 @@ fn stabilize_pending_turn_plan<'a>(
 
             // Model-transition compaction is independent of pending input. Context-pressure
             // compaction waits for the absolute next-prompt projection built below.
-            let history_compaction = time_planning_step("history_compaction", || {
+            let history_compacted = time_planning_step("history_compaction", || {
                 run_history_pre_sampling_compact(
                     sess,
                     turn_context,
@@ -314,7 +282,7 @@ fn stabilize_pending_turn_plan<'a>(
             })
             .await?;
             check_previous_model_compaction = false;
-            if history_compaction.is_some() {
+            if history_compacted {
                 last_retry_reason = "history compaction invalidated the plan";
                 client_session.invalidate_incremental_history("compaction");
                 turn_context
@@ -525,7 +493,7 @@ pub(super) enum PendingPlanCommit {
     Committed {
         pending_turn_plan: PendingTurnPlan,
         world_state: Arc<WorldState>,
-        display_roots: Vec<(String, PathBuf)>,
+        display_root: Option<PathBuf>,
     },
     Finished(TurnTaskResult),
 }
@@ -559,13 +527,13 @@ pub(super) async fn commit_pending_turn_plan(
         };
         let prepared_context_update =
             take_stabilized_context_update(&mut pending_turn_plan.prepared_context_update)?;
-        let (world_state, display_roots) = tokio::join!(
+        let (world_state, display_root) = tokio::join!(
             time_planning_step("context_commit", || sess
                 .compare_and_record_context_updates(
                     prepared_context_update,
                     pending_turn_plan.planning_generation,
                 )),
-            time_planning_step("diff_roots", || turn_diff_display_roots(
+            time_planning_step("diff_roots", || turn_diff_display_root(
                 sess.as_ref(),
                 turn_context.as_ref()
             )),
@@ -591,10 +559,10 @@ pub(super) async fn commit_pending_turn_plan(
                 .record_planning_invalidation();
             continue;
         };
-        break Ok((pending_turn_plan, world_state, display_roots));
+        break Ok((pending_turn_plan, world_state, display_root));
     };
     drop(planning_timing_guard);
-    let (pending_turn_plan, world_state, display_roots) = match pending_turn_plan_result {
+    let (pending_turn_plan, world_state, display_root) = match pending_turn_plan_result {
         Ok(committed) => committed,
         Err(err) => {
             return finish_pending_turn_planning_failure(sess, turn_context, input, err)
@@ -605,6 +573,6 @@ pub(super) async fn commit_pending_turn_plan(
     Ok(PendingPlanCommit::Committed {
         pending_turn_plan,
         world_state,
-        display_roots,
+        display_root,
     })
 }

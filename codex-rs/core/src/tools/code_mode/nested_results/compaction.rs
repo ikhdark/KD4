@@ -237,6 +237,9 @@ pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &
     // The full environment stays in the canonical directory. Apply the
     // same conservative launch classification as a directly printed receipt.
     let mut compacted = false;
+    for key in codex_code_mode::SCRIPT_ONLY_COMMAND_FACTS {
+        compacted |= result.shift_remove(key).is_some();
+    }
     if let Some(receipt) = result.get_mut("environment_receipt")
         && let Some(projection) = codex_code_mode::routine_launch_receipt(receipt)
         && projection.to_string().len() < receipt.to_string().len()

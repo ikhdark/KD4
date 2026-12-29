@@ -7,23 +7,6 @@ use codex_otel::OtelSettings;
 use std::error::Error;
 use tokio_util::task::AbortOnDropHandle;
 
-/// Build an OpenTelemetry provider from the app Config.
-///
-/// Returns `None` when OTEL export is disabled.
-pub fn build_provider(
-    config: &Config,
-    service_version: &str,
-    service_name_override: Option<&str>,
-    default_analytics_enabled: bool,
-) -> Result<Option<OtelProvider>, Box<dyn Error>> {
-    OtelProvider::from(&provider_settings(
-        config,
-        service_version,
-        service_name_override,
-        default_analytics_enabled,
-    ))
-}
-
 /// Build an OpenTelemetry provider without blocking async startup on configured TLS files.
 ///
 /// A Tokio runtime is required when an exporter reads TLS files.

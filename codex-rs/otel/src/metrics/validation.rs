@@ -1,14 +1,6 @@
 use crate::metrics::error::MetricsError;
 use crate::metrics::error::Result;
 use crate::metrics::tags::APP_VERSION_TAG;
-use std::collections::BTreeMap;
-
-pub(crate) fn validate_tags(tags: &BTreeMap<String, String>) -> Result<()> {
-    for (key, value) in tags {
-        validate_tag(key, value)?;
-    }
-    Ok(())
-}
 
 pub(crate) fn validate_metric_name(name: &str) -> Result<()> {
     if name.is_empty() {

@@ -34,7 +34,6 @@ use backend_stall::within_host_budget;
 use host_process::HostProcessGuard;
 use host_process::OwnedHostProcess;
 use host_process::drain_host_stderr;
-#[cfg(windows)]
 use host_process::process_has_console;
 
 // Child modules log under this module's path, so existing log filters keep matching.
@@ -63,9 +62,10 @@ const SHUTDOWN_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Connection {
     observation: ObservedProcess,
-    pub(super) named_state_snapshots: bool,
     command_tx: mpsc::Sender<DriverCommand>,
     execute_claims: Arc<ExecuteClaims>,
+    idle_shutdown: CancellationToken,
+    supervisor: JoinHandle<()>,
     lifecycle: Arc<ConnectionLifecycle>,
 }
 
@@ -79,6 +79,7 @@ struct ConnectionLifecycle {
 
 struct ConnectionSupervisor {
     process: HostProcessGuard,
+    idle_shutdown: CancellationToken,
     event_tx: mpsc::Sender<DriverEvent>,
     lifecycle: Arc<ConnectionLifecycle>,
     driver_task: JoinHandle<()>,
@@ -96,7 +97,6 @@ impl Connection {
         // Without a console to inherit, as under a console-less Desktop
         // app-server, Windows opens a visible console for the host (~250 ms
         // per spawn). Inheriting one is ~5 ms faster than a hidden console.
-        #[cfg(windows)]
         if !process_has_console() {
             command.creation_flags(/*flags*/ 0x0800_0000); // CREATE_NO_WINDOW
         }
@@ -128,7 +128,6 @@ impl Connection {
             "code_mode_host",
             codex_utils_pty::process_observation::ProcessRole::AuxiliaryRoot,
             child.id(),
-            None,
         );
         let mut process = HostProcessGuard {
             owned: Some(OwnedHostProcess {
@@ -175,22 +174,19 @@ impl Connection {
             .ok_or_else(|| "spawned code-mode host has no stdout".to_string())?;
         let mut reader = FramedReader::new(stdout);
         let mut writer = FramedWriter::new(stdin);
-        let handshake = transport::negotiate(&mut reader, &mut writer);
-        let handshake = within_host_budget("negotiate", HOST_HANDSHAKE_TIMEOUT, handshake);
+        let handshake = transport::handshake(&mut reader, &mut writer);
+        let handshake = within_host_budget("handshake", HOST_HANDSHAKE_TIMEOUT, handshake);
         let handshake_result = match handshake.await {
             Some(result) => result,
             None => {
                 process.cleanup().await;
-                return Err("timed out negotiating with the code-mode host".to_string());
+                return Err("timed out in the handshake with the code-mode host".to_string());
             }
         };
-        let capabilities = match handshake_result {
-            Ok(enabled) => enabled,
-            Err(err) => {
-                process.cleanup().await;
-                return Err(err);
-            }
-        };
+        if let Err(err) = handshake_result {
+            process.cleanup().await;
+            return Err(err);
+        }
 
         tracing::debug!(?host_process_id, stage = LifecycleStage::HandshakeReady.as_str(),
             "code-mode host lifecycle");
@@ -213,19 +209,19 @@ impl Connection {
                 async move { drive_reader(reader, reader_events, reader_cancellation).await },
             );
 
-        let named_state_snapshots = capabilities.named_state_snapshots;
         let (driver, execute_claims) = ConnectionDriver::new(
             command_rx,
             event_rx,
             event_tx.clone(),
             outgoing_tx,
             Arc::clone(&lifecycle),
-            capabilities,
         );
         let driver_task = tokio::spawn(driver.run());
-        tokio::spawn(
+        let idle_shutdown = CancellationToken::new();
+        let supervisor = tokio::spawn(
             ConnectionSupervisor {
                 process,
+                idle_shutdown: idle_shutdown.clone(),
                 event_tx,
                 lifecycle: Arc::clone(&lifecycle),
                 driver_task,
@@ -236,12 +232,24 @@ impl Connection {
         );
 
         Ok(Self {
-            named_state_snapshots,
             observation,
             command_tx,
             execute_claims,
+            idle_shutdown,
+            supervisor,
             lifecycle,
         })
+    }
+
+    /// Only the final binding, after an acknowledged session shutdown and pool
+    /// release, can close the host's input. Other bindings still own their IPC.
+    pub(super) async fn finish_if_idle(self: Arc<Self>) {
+        if let Some(mut connection) = Arc::into_inner(self) {
+            connection.idle_shutdown.cancel();
+            if let Err(error) = (&mut connection.supervisor).await {
+                tracing::warn!(%error, "code-mode host supervisor stopped during shutdown");
+            }
+        }
     }
 
     pub(super) fn is_alive(&self) -> bool {
@@ -268,6 +276,16 @@ impl ConnectionSupervisor {
         let reason = tokio::select! {
             biased;
             _ = self.lifecycle.cancellation.cancelled() => self.lifecycle.failure_message(),
+            _ = self.idle_shutdown.cancelled() => {
+                // Dropping the writer gives the idle host EOF. Forced cleanup below
+                // still owns a stalled host; never reinterpret its exit code.
+                self.lifecycle.retire(HOST_CONNECTION_CLOSED.to_string());
+                root_reaped = matches!(
+                    tokio::time::timeout(HOST_RESPONSE_DRAIN_TIMEOUT, self.process.owned_mut().child.wait()).await,
+                    Ok(Ok(_))
+                );
+                self.lifecycle.failure_message()
+            }
             result = &mut self.driver_task => {
                 driver_finished = true;
                 match result {

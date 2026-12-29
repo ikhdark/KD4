@@ -5,7 +5,6 @@ use std::path::Path;
 use super::journal_path;
 use super::ledger_path;
 use super::replay::ToolHistoryRecoverySource;
-use crate::tool_history::persistence::legacy_directories::hydrate_legacy_artifact_directories;
 use super::replay::load_tool_history_snapshot;
 use crate::tool_history::persistence::repair::repair_failure;
 use crate::tool_history::persistence::repair::repair_tool_history_snapshot;
@@ -125,18 +124,12 @@ async fn load_tool_history_state(
     // callers may race after the snapshot lock is released, including while
     // artifact hydration/sync is in flight. Never write back a stale snapshot.
     for _ in 0..3 {
-        let (mut outcome, recovery) = match tokio::task::spawn_blocking({
+        let (outcome, recovery) = match tokio::task::spawn_blocking({
             let path = path.clone();
             let journal_path = journal_path.clone();
             move || {
                 let mut recovery = None;
-                let mut outcome = load_tool_history_snapshot(path, journal_path, repair, &mut recovery);
-                if repair
-                    && let ToolHistoryLoadOutcome::Loaded(state)
-                    | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } = &mut outcome
-                {
-                    state.shorten_operation_attempts();
-                }
+                let outcome = load_tool_history_snapshot(path, journal_path, repair, &mut recovery);
                 (outcome, recovery)
             }
         })
@@ -150,13 +143,6 @@ async fn load_tool_history_state(
                 };
             }
         };
-        match &mut outcome {
-            ToolHistoryLoadOutcome::Loaded(state)
-            | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } => {
-                hydrate_legacy_artifact_directories(codex_home, thread_id, state).await;
-            }
-            _ => {}
-        }
         let Some(source) = recovery else {
             return outcome;
         };

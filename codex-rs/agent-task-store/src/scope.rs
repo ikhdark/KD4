@@ -22,9 +22,7 @@ pub(crate) use case_semantics::ScopeCaseSemantics;
 pub(crate) use case_semantics::ownership_path_identity_keys;
 pub(crate) use case_semantics::scopes_overlap_observed;
 pub(crate) use repository_identity::RepositoryIdentity;
-pub(crate) use repository_identity::is_legacy_workspace_id;
 pub(crate) use repository_identity::repository_identity;
-pub(crate) use repository_identity::repository_identity_async;
 
 pub(crate) async fn normalize_repo_path_async(repo_root: &Path, path: &str) -> StoreResult<String> {
     let repo_root = repo_root.to_path_buf();
@@ -36,11 +34,47 @@ pub(crate) async fn normalize_repo_path_async(repo_root: &Path, path: &str) -> S
         })?
 }
 
+/// An enclosing source scope stops at scratch. Explicit scopes inside it are
+/// ordinary deliverables; only the assignment's own workspace is implicit.
+const DISPOSABLE_FOLDER: &str = ".local/scratch";
+
+pub fn worker_scratch(id: crate::AssignmentId) -> String {
+    format!("{DISPOSABLE_FOLDER}/{id}")
+}
+
+pub(crate) fn is_worker_scratch(assignment: &crate::Assignment, path: &str) -> bool {
+    is_descendant(&worker_scratch(assignment.assignment_id), path)
+        && !assignment.write_scope.iter().any(|scope| is_scratch(&scope.path) && scope.covers_path(path))
+}
+
+pub(crate) fn is_scratch(path: &str) -> bool {
+    let (path, folder) = (format!("/{}/", path.to_ascii_lowercase()), format!("/{DISPOSABLE_FOLDER}/"));
+    path.contains(&folder)
+}
+
+/// A scope as the author of an assignment writes it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredScope {
+    path: String,
+    recursive: Option<bool>,
+}
+
+impl DeclaredScope {
+    /// Only an existing file is known to have nothing below it. A folder, or a path that the
+    /// worker is still to create, includes what lies below unless the author says otherwise.
+    fn resolve(&self, repo_root: &Path) -> RepoScope {
+        RepoScope {
+            path: self.path.clone(),
+            recursive: self.recursive.unwrap_or_else(|| !repo_root.join(&self.path).is_file()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoScope {
     pub path: String,
-    #[serde(default)]
     pub recursive: bool,
 }
 
@@ -54,6 +88,11 @@ impl RepoScope {
             || self.recursive && is_descendant(&self.path, &other.path)
             || other.recursive && is_descendant(&other.path, &self.path)
     }
+}
+
+pub(crate) fn normalize_declared_scopes(repo_root: &Path, scopes: &[DeclaredScope]) -> StoreResult<Vec<RepoScope>> {
+    let resolved = scopes.iter().map(|scope| scope.resolve(repo_root)).collect::<Vec<_>>();
+    normalize_repo_scopes(repo_root, &resolved)
 }
 
 pub fn normalize_repo_scopes(

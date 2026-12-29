@@ -16,7 +16,6 @@ pub(crate) fn authorized_tool_invocation_sha256(
     serde_json::to_vec(&(
         invocation_hash,
         turn.cwd(),
-        turn.permission_profile(),
         turn.approval_policy.get(),
     ))
     .ok()

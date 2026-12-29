@@ -1,3 +1,5 @@
+//! Owns the session interface between a turn and its Code Mode runtime.
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -8,7 +10,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 
 use crate::CancellationCause;
 use crate::CodeModeNestedToolCall;
@@ -20,11 +21,12 @@ use crate::WaitRequest;
 
 pub type CodeModeSessionResultFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+pub type CellStartFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<StartedCell, CellStartError>> + Send + 'a>>;
 pub type CodeModeSessionProviderFuture<'a> =
     CodeModeSessionResultFuture<'a, Arc<dyn CodeModeSession>>;
 pub type ToolInvocationFuture<'a> =
     Pin<Box<dyn Future<Output = Result<JsonValue, String>> + Send + 'a>>;
-pub type NotificationFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct CellId(String);
@@ -92,6 +94,26 @@ impl StartedCell {
     }
 }
 
+/// Why starting a cell returned none.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CellStartError {
+    /// The host that ran the session's earlier cells exited. This cell did not run.
+    RuntimeReplaced,
+    /// Refused before any of it could run.
+    NotStarted(String),
+    /// Submitted, but its start was never confirmed. The cell may have run.
+    Unconfirmed(String),
+}
+
+impl fmt::Display for CellStartError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::RuntimeReplaced => RUNTIME_REPLACED_NOTICE,
+            Self::NotStarted(message) | Self::Unconfirmed(message) => message,
+        })
+    }
+}
+
 /// Host callbacks used by a code-mode session while cells are executing.
 pub trait CodeModeSessionDelegate: Send + Sync {
     /// Invokes a nested tool.
@@ -104,14 +126,6 @@ pub trait CodeModeSessionDelegate: Send + Sync {
         invocation: CodeModeNestedToolCall,
         cancellation: NestedCancellation,
     ) -> ToolInvocationFuture<'a>;
-
-    fn notify<'a>(
-        &'a self,
-        call_id: String,
-        cell_id: CellId,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> NotificationFuture<'a>;
 
     /// Reports a local nested response that settled the waiting module promise.
     ///
@@ -151,30 +165,16 @@ pub trait CodeModeSession: Send + Sync {
     /// Starts a cell and returns its identity before the initial response.
     /// Cancellation before this returns can race with admission; it is not a
     /// portable guarantee that the cell never started.
-    fn execute<'a>(
-        &'a self,
-        request: ExecuteRequest,
-    ) -> CodeModeSessionResultFuture<'a, StartedCell>;
+    fn execute<'a>(&'a self, request: ExecuteRequest) -> CellStartFuture<'a>;
 
     /// Attach the owner's snapshot on normal execution. Remote implementations
     /// can defer this choice until negotiating with the actual host generation.
-    fn execute_with_default_state(
-        &self,
-        mut request: ExecuteRequest,
-        path: Option<std::path::PathBuf>,
-    ) -> CodeModeSessionResultFuture<'_, StartedCell> {
-        request.state_path = path;
-        self.execute(request)
-    }
-
     /// Observes an existing cell. Dropping the observation does not terminate it
     /// or guarantee that output already consumed by that observation is replayed.
     fn wait<'a>(&'a self, request: WaitRequest) -> CodeModeSessionResultFuture<'a, WaitOutcome>;
 
-    /// Requests termination; dropping this future is not confirmation of cleanup.
-    fn terminate<'a>(&'a self, cell_id: CellId) -> CodeModeSessionResultFuture<'a, WaitOutcome>;
-
     /// Requests termination with the caller's turn-interrupt cause, if known.
+    /// Dropping this future is not confirmation of cleanup.
     fn terminate_with_interrupt_cause(
         &self,
         cell_id: CellId,
@@ -191,9 +191,8 @@ pub const RUNTIME_ENDED: &str = "exec runtime ended unexpectedly";
 pub const REQUEST_CANCELLED: &str = "code-mode request cancelled";
 pub const SESSION_SHUTTING_DOWN: &str = "code mode session is shutting down";
 
-/// Returned instead of running a cell when the host that ran a session's
-/// earlier cells exited. Only committed snapshots can survive host loss.
-pub const RUNTIME_REPLACED_NOTICE: &str = concat!(
+/// Only committed snapshots can survive host loss.
+const RUNTIME_REPLACED_NOTICE: &str = concat!(
     "The Code Mode host process exited, so its runtime was replaced and this cell did not run. In-memory values were lost. ",
     "Eligible snapshots restore automatically; check notices and listKeys() for committed values. ",
     "Reconcile earlier in-flight effects before resuming; recover only missing state and retry this unstarted cell only if still needed.",

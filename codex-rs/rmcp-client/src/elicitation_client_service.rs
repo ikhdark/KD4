@@ -264,8 +264,8 @@ fn normalize_mcp_response(
     }
     match response.action {
         ElicitationAction::Accept if is_url => {
-            // The regular core route historically expands omitted accept content
-            // into an empty object. URL acceptance must not carry form content.
+            // The regular core route expands omitted accept content into an
+            // empty object. URL acceptance must not carry form content.
             if response
                 .content
                 .as_ref()

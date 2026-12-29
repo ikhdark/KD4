@@ -22,12 +22,6 @@ pub(super) async fn finish_receipt(
         response.wall_time = interaction.passive_wait_started.elapsed();
     }
 
-    if args.terminate || interaction.input_operation {
-        // Proof describes only the originating successful validation, not
-        // a later control request that raced completion.
-        response.validation_receipt_id = None;
-        response.criterion_evidence = None;
-    }
     if response.process_id.is_none()
         && let Some(cwd) = session.services.command_execution
             .process_local_cwd(args.session_id, incarnation).await
@@ -35,7 +29,6 @@ pub(super) async fn finish_receipt(
         attach_search_advisories(
             &mut response,
             &cwd,
-            turn,
             Some(&session.services.git_workspace),
         )
         .await;
@@ -79,8 +72,7 @@ pub(super) async fn finish_receipt(
         append_notice(&mut response.repair_notice, "\n", unconfirmed_interaction_publication());
     }
 
-    // Presentation is per receipt, not a change to the process or its streams.
-    response.quiet_on_success = interaction.quiet_on_success;
+    response.quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
     response
         .prepare_recovery_artifact(
             turn.config.codex_home.as_path(),

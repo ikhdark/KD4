@@ -58,11 +58,7 @@ use super::TaskTracker;
 use super::Thread;
 use super::ThreadCompactStartParams;
 use super::ThreadCompactStartResponse;
-use super::ThreadDecrementElicitationParams;
-use super::ThreadDecrementElicitationResponse;
 use super::ThreadId;
-use super::ThreadIncrementElicitationParams;
-use super::ThreadIncrementElicitationResponse;
 use super::ThreadListState;
 use super::ThreadManager;
 use super::ThreadQueueRequestProcessor;
@@ -70,16 +66,13 @@ use super::ThreadStateManager;
 use codex_thread_store::LocalThreadStore;
 use codex_thread_store::unsupported_operation;
 use super::ThreadWatchManager;
-use super::Uuid;
 use super::internal_error;
 use super::invalid_request;
 use super::thread_access::load_thread;
-use super::thread_access::parse_thread_id_for_request;
 use super::thread_access::submit_core_op;
 use super::warn;
 use crate::error_code::method_not_found;
 use crate::outgoing_message::LOCAL_OPERATION_PREFIX;
-use crate::thread_state::OutOfBandElicitationLeaseKey;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use thread_identity::ParsedThreadId;
@@ -201,9 +194,6 @@ impl ThreadRequestProcessor {
             .thread_manager
             .shutdown_all_threads_bounded(Duration::from_secs(10))
             .await;
-        self.thread_state_manager
-            .clear_all_out_of_band_elicitation_leases()
-            .await;
         for thread_id in &report.submit_failed {
             warn!("failed to submit Shutdown to thread {thread_id}");
         }
@@ -247,62 +237,6 @@ impl ThreadRequestProcessor {
         }
     }
 
-    pub(crate) async fn thread_increment_elicitation(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: ThreadIncrementElicitationParams,
-    ) -> Result<ThreadIncrementElicitationResponse, JSONRPCErrorError> {
-        let (thread_id, thread) = load_thread(&self.thread_manager, &params.thread_id).await?;
-        let lease_id = Uuid::now_v7().to_string();
-        let lease = OutOfBandElicitationLeaseKey::new(request_id.connection_id, lease_id.clone());
-        let count = self
-            .thread_state_manager
-            .acquire_out_of_band_elicitation_lease(thread_id, lease, &thread, params.hold_dispatch)
-            .await
-            .map_err(|err| match err {
-                CodexErr::InvalidRequest(message) => invalid_request(message),
-                err => internal_error(format!(
-                    "failed to acquire out-of-band elicitation lease: {err}"
-                )),
-            })?;
-        Ok(ThreadIncrementElicitationResponse {
-            lease_id,
-            count,
-            paused: count > 0,
-        })
-    }
-
-    pub(crate) async fn thread_decrement_elicitation(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: ThreadDecrementElicitationParams,
-    ) -> Result<ThreadDecrementElicitationResponse, JSONRPCErrorError> {
-        let ThreadDecrementElicitationParams {
-            thread_id,
-            lease_id,
-        } = params;
-        let thread_id = parse_thread_id_for_request(&thread_id)?;
-        let lease = OutOfBandElicitationLeaseKey::new(request_id.connection_id, lease_id);
-        let released_count = self
-            .thread_state_manager
-            .release_out_of_band_elicitation_lease(thread_id, &lease)
-            .await;
-        let count = match released_count {
-            Some(count) => count,
-            None => self
-                .thread_manager
-                .get_thread(thread_id)
-                .await
-                .map_or(0, |thread| {
-                    thread.active_out_of_band_elicitation_lease_count()
-                }),
-        };
-        Ok(ThreadDecrementElicitationResponse {
-            count,
-            paused: count > 0,
-        })
-    }
-
     pub(crate) async fn thread_compact_start(
         &self,
         request_id: &ConnectionRequestId,
@@ -315,7 +249,7 @@ impl ThreadRequestProcessor {
             .await
             .map_err(|err| internal_error(format!("failed to start compaction: {err}")))?;
         Ok(ThreadCompactStartResponse {
-            turn_id: Some(turn_id),
+            turn_id,
         })
     }
 

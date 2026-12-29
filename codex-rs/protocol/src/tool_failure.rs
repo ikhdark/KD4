@@ -30,7 +30,7 @@ pub enum ToolFailureCode {
 }
 
 /// Settlement of the tool invocation, independent of external effects or child
-/// process lifetime. A missing legacy state or lost response remains unknown.
+/// process lifetime. A missing state or lost response remains unknown.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolExecutionState {
@@ -113,7 +113,6 @@ pub struct ToolFailure {
 
 const PERMISSION_DENIED: &str = "Respect the denial; continue independent permitted work. Do not retry through another route or escalate without authorization.";
 const RETRYABLE: &str = "Retry only if retry_safe is true.";
-const TIMED_OUT: &str = "The wait ended, not the process: it may still run. Resume the live operation instead of starting it again.";
 const CANCELLED: &str = "Cancelled is not rolled back: check what already took effect.";
 const UNCERTAIN_EFFECTS: &str = "It may have taken effect: check the current state before anything else; do not replay the request.";
 
@@ -125,7 +124,6 @@ impl ToolFailure {
         let action = match code {
             ToolFailureCode::PermissionDenied => Some(PERMISSION_DENIED),
             ToolFailureCode::RetryableFailure => Some(RETRYABLE),
-            ToolFailureCode::TimedOut => Some(TIMED_OUT),
             ToolFailureCode::Cancelled => Some(CANCELLED),
             ToolFailureCode::UncertainEffects => Some(UNCERTAIN_EFFECTS),
             ToolFailureCode::InvalidInput
@@ -134,6 +132,7 @@ impl ToolFailure {
             | ToolFailureCode::MissingAnchor
             | ToolFailureCode::AmbiguousAnchor
             | ToolFailureCode::RequiredOperationBlocked
+            | ToolFailureCode::TimedOut
             | ToolFailureCode::Failed => None,
         };
         Self {
@@ -152,12 +151,16 @@ impl ToolFailure {
 
     /// Only the effect owner may establish that execution never started.
     pub fn no_effects(code: ToolFailureCode, message: impl Into<String>) -> Self {
-        Self {
-            execution_state: ToolExecutionState::NotStarted,
-            effects: ToolEffectsState::None,
-            retry_safe: code == ToolFailureCode::RetryableFailure,
-            ..Self::new(code, message)
+        let mut failure = Self::new(code, message);
+        failure.execution_state = ToolExecutionState::NotStarted;
+        failure.effects = ToolEffectsState::None;
+        failure.retry_safe = code == ToolFailureCode::RetryableFailure;
+        if matches!(code, ToolFailureCode::Cancelled | ToolFailureCode::UncertainEffects
+            | ToolFailureCode::RetryableFailure) {
+            // Their advice is about what a stopped call left behind, or warns of an unsafe retry.
+            failure.safe_next_actions.clear();
         }
+        failure
     }
 
     /// A handler's own refusal of arguments its decoder accepted, decided

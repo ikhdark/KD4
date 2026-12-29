@@ -14,6 +14,5 @@ export type FuzzyFileSearchSessionCompletedNotification = { sessionId: string, q
 queryId?: string,
 /**
  * Terminal results are delivered even if best-effort progress updates were lost.
- * Absent only in legacy server payloads; absence does not prove completeness.
  */
-results?: FuzzyFileSearchResponse, cancelled?: boolean, };
+results: FuzzyFileSearchResponse, cancelled?: boolean, };

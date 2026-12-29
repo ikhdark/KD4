@@ -10,6 +10,6 @@ import type { TurnFinalTail } from "./TurnFinalTail";
  */
 export type TurnFinalAnswer = { message: AcceptedFinalMessage | null,
 /**
- * Absent in older records. Final-specific observations, not task acceptance.
+ * Final-specific observations, not task acceptance.
  */
 tail?: TurnFinalTail, };

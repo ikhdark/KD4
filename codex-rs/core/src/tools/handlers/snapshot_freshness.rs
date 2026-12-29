@@ -1,6 +1,8 @@
+//! The check_snapshot_freshness tool: whether files still have the content of recorded hashes.
+
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
-use std::path::PathBuf;
 
 use codex_protocol::artifact::FreshnessReason;
 use codex_protocol::artifact::FreshnessStatus;
@@ -9,14 +11,13 @@ use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::FunctionCallError;
 use crate::context_manager::ContextManager;
-use crate::tool_history::EvidenceAttribution;
-use crate::tool_history::ReadStatusQuery;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
@@ -30,24 +31,21 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-const FRESHNESS_IDENTITY_REQUIRED: &str =
-    "provide a nonempty path and exactly one of source_sha256 or snapshot_id";
-const SNAPSHOT_FRESHNESS_PATH_DESCRIPTION: &str = "Original file path in the selected environment.";
+const FRESHNESS_PATH_REQUIRED: &str = "provide a nonempty path";
+const FRESHNESS_HASH_FORM: &str = "source_sha256 must be a 64-character hexadecimal SHA-256";
+const CHECKS_COUNT: &str = "checks requires 1–32 items";
+const SNAPSHOT_FRESHNESS_PATH_DESCRIPTION: &str = "Original file path.";
 const SNAPSHOT_FRESHNESS_SOURCE_SHA256_DESCRIPTION: &str =
-    "Whole raw-file SHA-256, 64 hex characters; not a rendered-text or decoded-representation hash. Mutually exclusive with snapshot_id.";
-const SNAPSHOT_FRESHNESS_SNAPSHOT_ID_DESCRIPTION: &str =
-    "Exact snapshot_id returned by inspect_files/read_history for this path and environment. Missing history remains unknown.";
+    "Whole raw-file SHA-256, 64 hex characters; not a rendered-text or decoded-representation hash.";
 const SNAPSHOT_FRESHNESS_CHECKS_DESCRIPTION: &str =
-    "1–32 independent checks, in input order. Mutually exclusive with all single-file fields. Invalid identities return unknown without losing successful siblings.";
+    "1–32 independent checks, in input order. An empty path or malformed hash returns unknown without losing successful siblings.";
 const SNAPSHOT_FRESHNESS_DESCRIPTION: &str = concat!(
-    "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. ",
-    "Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. ",
-    "Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. ",
+    "Check current raw file bytes against known SHA-256 hashes without redisplaying or retaining content. ",
+    "Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved path within this call, even with different expected hashes. ",
     "Acquisition is bounded (at most 4 paths in flight; intervals may overlap), not an atomic workspace snapshot. ",
     "Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. ",
     "Reuses the inspect_files/checksum operation's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. ",
-    "Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. ",
-    "HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. ",
+    "Unavailable/denied/unstable sources remain unknown, as does a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. ",
     "Host/Git locators are not current filesystem sources. ",
     "A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. ",
     "Never reruns a producer or refreshes historical snapshots.",
@@ -63,10 +61,15 @@ const MAX_CONCURRENT_ACQUISITIONS: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Arguments {
+    checks: Vec<CheckInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CheckInput {
     path: String,
-    source_sha256: Option<String>,
-    snapshot_id: Option<String>,
+    source_sha256: String,
 }
 
 #[derive(serde::Serialize)]
@@ -99,17 +102,15 @@ struct Observation {
 // handler, never a spawned task, which keeps cancellation/task lifetime with
 // the existing checksum owner. Different expected identities still share one
 // authorized read of the same bound path.
-type Observations = BTreeMap<(String, String), Observation>;
+type Observations = HashMap<PathUri, Observation>;
 
-/// A check whose expected identity is resolved and whose outcome now depends
-/// only on the observation of its path.
+/// A check whose path is resolved and whose outcome now depends only on the
+/// observation of that path.
 struct PendingCheck {
     args: CheckInput,
     value: serde_json::Value,
     started: chrono::DateTime<chrono::Utc>,
-    key: (String, String),
-    paths: [PathBuf; 1],
-    expected: String,
+    path: PathUri,
 }
 
 enum Check {
@@ -119,19 +120,13 @@ enum Check {
 
 impl CheckInput {
     fn normalize(&mut self) -> Result<(), &'static str> {
-        if self.path.trim().is_empty() || self.source_sha256.is_some() == self.snapshot_id.is_some()
-        {
-            return Err(FRESHNESS_IDENTITY_REQUIRED);
+        if self.path.trim().is_empty() {
+            return Err(FRESHNESS_PATH_REQUIRED);
         }
-        for hash in [&mut self.source_sha256, &mut self.snapshot_id]
-            .into_iter()
-            .flatten()
-        {
-            if !is_sha256_hex(hash) {
-                return Err("snapshot identity must be a 64-character hexadecimal SHA-256");
-            }
-            hash.make_ascii_lowercase();
+        if !is_sha256_hex(&self.source_sha256) {
+            return Err(FRESHNESS_HASH_FORM);
         }
+        self.source_sha256.make_ascii_lowercase();
         Ok(())
     }
 }
@@ -149,104 +144,73 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
         let fields = BTreeMap::from([
             ("path".into(), JsonSchema::string(Some(SNAPSHOT_FRESHNESS_PATH_DESCRIPTION.into()))),
             ("source_sha256".into(), JsonSchema::string(Some(SNAPSHOT_FRESHNESS_SOURCE_SHA256_DESCRIPTION.into()))),
-            ("snapshot_id".into(), JsonSchema::string(Some(SNAPSHOT_FRESHNESS_SNAPSHOT_ID_DESCRIPTION.into()))),
         ]);
-        let mut properties = fields.clone();
-        properties.insert("checks".into(), JsonSchema {
+        let checks = JsonSchema {
             min_items: Some(1), max_items: Some(MAX_CHECKS as u64),
-            ..JsonSchema::array(JsonSchema::object(fields, Some(vec!["path".into()]), Some(false.into())),
+            ..JsonSchema::array(JsonSchema::object(fields, Some(vec!["path".into(), "source_sha256".into()]), Some(false.into())),
                 Some(SNAPSHOT_FRESHNESS_CHECKS_DESCRIPTION.into()))
-        });
+        };
         let outcome = json!({
             "type":"object", "additionalProperties":false,
             "properties":{
-                "path":{"type":"string"}, "environment_id":{"type":"string"},
-                "canonical_uri":{"type":"string"},
-                "snapshot_id":{"type":"string"}, "source_sha256":{"type":"string"},
+                "path":{"type":"string"}, "canonical_uri":{"type":"string"},
+                "source_sha256":{"type":"string"},
                 "status":{"type":"string","enum":FreshnessStatus::ALL},
                 "reason":{"type":"string"}, "input_index":{"type":"integer","minimum":0},
                 "checked_sha256":{"type":"string"}, "bytes_hashed":{"type":"integer","minimum":0},
                 "source_identity":{"type":"string"},
                 "check_started_at":{"type":"string"}, "observed_at":{"type":"string"}
             },
-            "required":["path","status","reason","check_started_at","observed_at"]
+            "required":["path","status","reason","input_index","check_started_at","observed_at"]
         });
         ToolSpec::Function(ResponsesApiTool {
             name: "check_snapshot_freshness".into(),
             description: SNAPSHOT_FRESHNESS_DESCRIPTION.into(),
             strict: false, defer_loading: None,
-            parameters: JsonSchema::object(properties, None, Some(false.into())),
-            output_schema: Some(json!({"oneOf":[outcome, {
+            parameters: JsonSchema::object(BTreeMap::from([("checks".into(), checks)]), Some(vec!["checks".into()]), Some(false.into())),
+            output_schema: Some(json!({
                 "type":"object","additionalProperties":false,
                 "properties":{
                     "results":{"type":"array","minItems":1,"maxItems":MAX_CHECKS,"items":outcome},
-                    "coherent_snapshot_verified":{"const":false}
-                    ,"checksum_acquisitions":{"type":"integer","minimum":0,"maximum":MAX_CHECKS}
+                    "coherent_snapshot_verified":{"const":false},
+                    "checksum_acquisitions":{"type":"integer","minimum":0,"maximum":MAX_CHECKS}
                 },
                 "required":["results","coherent_snapshot_verified","checksum_acquisitions"]
-            }]}).into()),
+            }).into()),
         })
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let checked = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(function_arguments_required("check_snapshot_freshness")));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("inspect_files/freshness")));
             };
-            let mut raw: serde_json::Value = parse_arguments(arguments)?;
-            let checks = raw
-                .as_object_mut()
-                .and_then(|fields| fields.remove("checks"));
-            let batch = checks.is_some();
-            let inputs = if let Some(checks) = checks {
-                let checks = checks
-                    .as_array()
-                    .filter(|checks| (1..=MAX_CHECKS).contains(&checks.len()))
-                    .ok_or_else(|| {
-                        FunctionCallError::RespondToModel("checks requires 1–32 items".into())
-                    })?;
-                if raw.as_object().is_none_or(|fields| !fields.is_empty()) {
-                    return Err(FunctionCallError::RespondToModel(
-                        "checks cannot be combined with single-file fields".into(),
-                    ));
-                }
-                checks.clone()
-            } else {
-                vec![raw]
-            };
+            let args: Arguments = parse_arguments(arguments)?;
+            if !(1..=MAX_CHECKS).contains(&args.checks.len()) {
+                return Err(FunctionCallError::RespondToModel(CHECKS_COUNT.into()));
+            }
             let invocation = &invocation;
-            // Expected identities resolve first, in input order and without
-            // hashing; a failure there settles its check with no acquisition.
-            let mut recorded = None;
-            let mut checks = Vec::with_capacity(inputs.len());
-            for input in inputs {
-                let parsed = serde_json::from_value::<CheckInput>(input.clone())
-                    .map_err(|_| "invalid_check_fields")
-                    .and_then(|mut args| {
-                        args.normalize()?;
-                        Ok(args)
-                    });
-                checks.push(match parsed {
-                    Ok(args) => resolve(invocation, args, &mut recorded).await,
-                    Err(reason) if batch => Check::Settled(json!({
-                        "path":input["path"].as_str().unwrap_or(""), "status":FreshnessStatus::Unknown, "reason":reason,
+            // Paths resolve first, in input order and without hashing; a
+            // failure there settles its check with no acquisition.
+            let mut checks = Vec::with_capacity(args.checks.len());
+            for mut input in args.checks {
+                checks.push(match input.normalize() {
+                    Ok(()) => resolve(invocation, input).await,
+                    Err(reason) => Check::Settled(json!({
+                        "path":input.path, "status":FreshnessStatus::Unknown, "reason":reason,
                         "check_started_at":chrono::Utc::now().to_rfc3339(),
                         "observed_at":chrono::Utc::now().to_rfc3339(),
                     })),
-                    Err(reason) => return Err(FunctionCallError::RespondToModel(reason.into())),
                 });
             }
-            // A history view held across the reads below would make a
-            // concurrent history write copy what it shares.
-            drop(recorded);
-            // One acquisition per resolved environment/path, admitted in
-            // first-use order under the first resolved spelling of that path.
-            let mut acquisitions: Vec<((String, String), String)> = Vec::new();
+            // One acquisition per resolved path, admitted in first-use order
+            // under the first resolved spelling of that path.
+            let mut acquisitions: Vec<(PathUri, String)> = Vec::new();
             for check in &checks {
                 if let Check::Pending(pending) = check
-                    && !acquisitions.iter().any(|(key, _)| *key == pending.key)
+                    && !acquisitions.iter().any(|(path, _)| *path == pending.path)
                 {
-                    acquisitions.push((pending.key.clone(), pending.args.path.clone()));
+                    acquisitions.push((pending.path.clone(), pending.args.path.clone()));
                 }
             }
             // A slot refills as soon as its read settles, so one large file
@@ -283,21 +247,16 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
                         conclude(invocation, *pending, &observations, &mut current).await
                     }
                 };
-                if batch {
-                    value["input_index"] = json!(index);
-                }
+                value["input_index"] = json!(index);
                 results.push(value);
             }
-            let value = if batch {
-                json!({"results":results,"coherent_snapshot_verified":false,"checksum_acquisitions":observations.len()})
-            } else {
-                results.remove(0)
-            };
-            let result = JsonToolOutput::new(value);
+            let result = JsonToolOutput::new(json!({
+                "results":results,"coherent_snapshot_verified":false,"checksum_acquisitions":observations.len(),
+            }));
             crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
             Ok(boxed_tool_output(result))
         };
-        // Checksums and history reads only observe; a legacy failure leaves no
+        // Checksums and history reads only observe; a plain text failure leaves no
         // effects to recover.
         Box::pin(async move {
             checked
@@ -307,8 +266,8 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
     }
 }
 
-/// One read-history view serves the lookups of a phase, which run back to back
-/// in memory: a view per lookup would only repeat the session-state lock.
+/// One read-history view serves all comparisons, which run back to back in
+/// memory: a view per lookup would only repeat the session-state lock.
 async fn shared_history<'a>(
     invocation: &ToolInvocation,
     view: &'a mut Option<ContextManager>,
@@ -333,48 +292,31 @@ fn unknown(
     value
 }
 
-/// Resolve what one check expects before any path is hashed.
-async fn resolve(
-    invocation: &ToolInvocation,
-    args: CheckInput,
-    recorded: &mut Option<ContextManager>,
-) -> Check {
+/// Resolve the path of one check before any path is hashed.
+async fn resolve(invocation: &ToolInvocation, args: CheckInput) -> Check {
     let started = chrono::Utc::now();
     let mut value = json!({
-        "path":args.path, "status":FreshnessStatus::Unknown, "reason":ChecksumFailureReason::SourceUnavailable,
+        "path":args.path, "source_sha256":args.source_sha256,
+        "status":FreshnessStatus::Unknown, "reason":ChecksumFailureReason::SourceUnavailable,
     });
-    if let Some(id) = &args.snapshot_id {
-        value["snapshot_id"] = json!(id);
-    }
-    if let Some(hash) = &args.source_sha256 {
-        value["source_sha256"] = json!(hash);
-    }
     let result = if invocation.cancellation_token.is_cancelled() {
         Err(ChecksumFailureReason::Cancelled.into())
     } else if super::read_file::is_host_locator(&args.path) || args.path.starts_with("git:") {
         Err(FreshnessReason::UnsupportedSource.into())
     } else {
-        expected_identity(invocation, &args, &mut value, recorded).await
+        resolve_path(invocation, &args, &mut value).await
     };
     match result {
-        Ok((key, paths, expected)) => Check::Pending(Box::new(PendingCheck {
-            args,
-            value,
-            started,
-            key,
-            paths,
-            expected,
-        })),
+        Ok(path) => Check::Pending(Box::new(PendingCheck { args, value, started, path })),
         Err(reason) => Check::Settled(unknown(value, reason, started)),
     }
 }
 
-async fn expected_identity(
+async fn resolve_path(
     invocation: &ToolInvocation,
     args: &CheckInput,
     value: &mut serde_json::Value,
-    recorded: &mut Option<ContextManager>,
-) -> Result<((String, String), [PathBuf; 1], String), Uncertainty> {
+) -> Result<PathUri, Uncertainty> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
         &invocation.cancellation_token,
@@ -382,49 +324,12 @@ async fn expected_identity(
     .await
     .map_err(|_| ChecksumFailureReason::EnvironmentUnavailable)?
     .ok_or(ChecksumFailureReason::EnvironmentUnavailable)?;
-    value["environment_id"] = json!(environment.environment_id);
     let path = environment
         .cwd()
         .join(&args.path)
         .map_err(|_| ChecksumFailureReason::SourceUnavailable)?;
     value["canonical_uri"] = json!(path.to_string());
-    let paths = [PathBuf::from(path.inferred_native_path_string())];
-    let expected = if let Some(id) = &args.snapshot_id {
-        // A snapshot ID is a digest of its recorded identity, source hash
-        // included, so any view that holds the record resolves it the same.
-        let history = shared_history(invocation, recorded).await;
-        let status = history.read_status_page(
-            &paths,
-            Some(&environment.environment_id),
-            &ReadStatusQuery {
-                snapshot_id: Some(id.clone()),
-                ..Default::default()
-            },
-        );
-        let snapshot = status["paths"][0]["snapshots"]
-            .as_array()
-            .filter(|snapshots| snapshots.len() == 1)
-            .and_then(|snapshots| snapshots.first())
-            .ok_or(FreshnessReason::SnapshotUnavailable)?;
-        if snapshot["source_attribution"] != EvidenceAttribution::Recorded.as_str()
-            || snapshot["environment_id"] != environment.environment_id
-            || snapshot["canonical_uri"] != path.to_string()
-        {
-            return Err(FreshnessReason::SourceAttributionUnknown.into());
-        }
-        if html_path(&args.path) {
-            return Err(FreshnessReason::RepresentationUnavailable.into());
-        }
-        snapshot["source_sha256"]
-            .as_str()
-            .ok_or(FreshnessReason::SnapshotUnavailable)?
-            .to_owned()
-    } else {
-        args.source_sha256.clone().ok_or(FreshnessReason::SnapshotUnavailable)?
-    };
-    value["source_sha256"] = json!(expected);
-    let key = (environment.environment_id.clone(), path.to_string());
-    Ok((key, paths, expected))
+    Ok(path)
 }
 
 /// Compare one resolved check with the observation of its path.
@@ -438,13 +343,12 @@ async fn conclude(
         args,
         mut value,
         started,
-        key,
-        paths,
-        expected,
+        path,
     } = pending;
+    let expected = args.source_sha256.as_str();
     let compared: Result<(), Uncertainty> = async {
         // Only a call cancelled before this path's turn leaves it unobserved.
-        let observation = observations.get(&key).ok_or_else(|| {
+        let observation = observations.get(&path).ok_or_else(|| {
             if invocation.cancellation_token.is_cancelled() {
                 ChecksumFailureReason::Cancelled
             } else {
@@ -461,27 +365,17 @@ async fn conclude(
         let matches = checksum.sha256 == expected;
         // Rendered HTML and decoded UTF-16 canonical hashes are not raw-file
         // identities. A mismatch cannot establish a change in those representations.
-        if !matches && args.snapshot_id.is_none() {
+        if !matches {
             if html_path(&args.path) {
                 return Err(FreshnessReason::RepresentationUnavailable.into());
             }
             // Taken after every acquisition, so never older than a view
             // taken right after this path's own read.
-            let status = shared_history(invocation, current).await.read_status_page(
-                &paths,
-                Some(&key.0),
-                &ReadStatusQuery {
-                    canonical_sha256: Some(expected.clone()),
-                    ..Default::default()
-                },
-            );
-            if status["paths"][0]["snapshots"]
-                .as_array()
-                .is_some_and(|snapshots| {
-                    snapshots
-                        .iter()
-                        .any(|snapshot| snapshot["source_sha256"] != expected)
-                })
+            if shared_history(invocation, current)
+                .await
+                .recorded_reads(Path::new(&path.inferred_native_path_string()))
+                .iter()
+                .any(|read| read.canonical_sha256 == expected && read.source_sha256 != expected)
             {
                 return Err(FreshnessReason::RepresentationUnavailable.into());
             }

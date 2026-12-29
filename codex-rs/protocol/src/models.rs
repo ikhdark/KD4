@@ -26,14 +26,12 @@ pub use input::{
     attachment_locator, attachment_locators_fit, attachment_locator_estimate,
 };
 pub use permission_profiles::{
-    ActivePermissionProfile, AdditionalPermissionProfile,
-    BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS, BUILT_IN_PERMISSION_PROFILE_READ_ONLY,
-    BUILT_IN_PERMISSION_PROFILE_WORKSPACE, FileSystemPermissions, LegacyReadWriteRoots,
-    ManagedFileSystemPermissions, NetworkPermissions, PermissionProfile, SandboxEnforcement,
-    SandboxPermissions,
+    ActivePermissionProfile, BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
+    BUILT_IN_PERMISSION_PROFILE_READ_ONLY, BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+    PermissionProfile,
 };
 pub use tool_output::{
-    FunctionCallOutputBody, FunctionCallOutputContentItem, FunctionCallOutputPayload,
+    CODEX_IMAGE_DETAIL_META_KEY, FunctionCallOutputBody, FunctionCallOutputContentItem, FunctionCallOutputPayload,
     function_call_output_content_items_to_text,
 };
 pub use allow_prefix_text::format_allow_prefixes;
@@ -46,7 +44,7 @@ pub use search_tool_call::SearchToolCallParams;
 /// Classifies assistant text as commentary, a partial answer, or a terminal answer.
 ///
 /// Providers do not emit this consistently, so callers must treat `None` as
-/// "phase unknown" and keep compatibility behavior for legacy models.
+/// "phase unknown" and judge by position in the turn.
 pub enum MessagePhase {
     /// Mid-turn assistant text (for example preamble/progress narration).
     ///
@@ -390,10 +388,8 @@ impl ResponseItem {
 }
 
 pub use crate::default_instructions::BASE_INSTRUCTIONS_DEFAULT;
-pub use crate::default_instructions::default_base_instructions;
 pub use crate::default_instructions::default_base_instructions_shared;
-pub use crate::default_instructions::default_base_policy_shared;
-pub use crate::default_instructions::embedded_base_policy_if_not_overridden;
+pub use crate::default_instructions::BASE_POLICY_REFERENCES;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]

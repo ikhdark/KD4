@@ -1,6 +1,5 @@
 //! Owns the notices about model routing or safety during a turn.
 
-use codex_protocol::protocol::ModelRerouteReason as CoreModelRerouteReason;
 use codex_protocol::protocol::ModelVerification as CoreModelVerification;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -11,27 +10,10 @@ use ts_rs::TS;
 use super::super::shared::v2_enum_from_core;
 
 v2_enum_from_core!(
-    pub enum ModelRerouteReason from CoreModelRerouteReason {
-        HighRiskCyberActivity
-    }
-);
-
-v2_enum_from_core!(
     pub enum ModelVerification from CoreModelVerification {
         TrustedAccessForCyber
     }
 );
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ModelReroutedNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub from_model: String,
-    pub to_model: String,
-    pub reason: ModelRerouteReason,
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

@@ -5,7 +5,6 @@ use std::sync::Weak;
 
 use arc_swap::ArcSwap;
 use codex_exec_server::EnvironmentManager;
-use codex_exec_server::ExecServerError;
 use codex_shell_command::powershell::script_with_native_exit_code;
 use codex_shell_command::powershell::script_with_utf8_output;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -18,7 +17,12 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::session::turn_context::TurnEnvironmentLifecycle;
 use crate::shell::LocalShell;
 
-type TurnEnvironmentResult = Result<TurnEnvironment, Arc<ExecServerError>>;
+/// Why the local environment is not ready, for everyone who waits for it.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct EnvironmentStartupError(Arc<str>);
+
+type TurnEnvironmentResult = Result<TurnEnvironment, EnvironmentStartupError>;
 type TurnEnvironmentResolution = Shared<BoxFuture<'static, TurnEnvironmentResult>>;
 
 /// A cwd and its startup lease. Copies keep the original startup alive; only
@@ -77,7 +81,7 @@ impl ThreadEnvironments {
         current: TurnEnvironmentSnapshot,
     ) -> Self {
         let workspace = match current.workspace {
-            Some(SnapshotWorkspace::Ready(workspace) | SnapshotWorkspace::Starting(workspace)) => {
+            Some(SnapshotWorkspace::Current(workspace) | SnapshotWorkspace::Starting(workspace)) => {
                 Some(workspace)
             }
             None => None,
@@ -142,7 +146,7 @@ impl ThreadEnvironments {
                 _ = cancellation.cancelled() => return Err(cancelled_environment_resolution()),
                 shell = local_shell.resolve(&resolution_tasks) => shell,
             }
-            .map_err(|error| Arc::new(ExecServerError::Protocol(error.to_string())))?;
+            .map_err(|error| EnvironmentStartupError(error.to_string().into()))?;
             let lifecycle = weak_lifecycle
                 .upgrade()
                 .ok_or_else(cancelled_environment_resolution)?;
@@ -172,11 +176,13 @@ impl ThreadEnvironments {
         true
     }
 
+    /// The workspace for one request. Its tools and instructions rely on a single answer, so a
+    /// workspace that is still starting stays so for the whole request.
     pub(crate) async fn snapshot(&self) -> TurnEnvironmentSnapshot {
         let current = self.state.load_full();
         let workspace = current.workspace.as_ref().map(|workspace| {
             if matches!(workspace.resolution.peek(), Some(Ok(_))) {
-                SnapshotWorkspace::Ready(workspace.clone())
+                SnapshotWorkspace::Current(workspace.clone())
             } else {
                 // A failed startup keeps its error and the exact cwd. It is
                 // not permission to operate in a different workspace.
@@ -186,6 +192,15 @@ impl ThreadEnvironments {
         TurnEnvironmentSnapshot {
             generation: current.generation,
             workspace,
+        }
+    }
+
+    /// The workspace for a whole turn, which outlives a startup that it began during.
+    pub(crate) fn snapshot_for_turn(&self) -> TurnEnvironmentSnapshot {
+        let current = self.state.load();
+        TurnEnvironmentSnapshot {
+            generation: current.generation,
+            workspace: current.workspace.clone().map(SnapshotWorkspace::Current),
         }
     }
 
@@ -204,7 +219,7 @@ impl ThreadEnvironments {
         timing.record_executor_status(match snapshot.workspace.as_ref() {
             Some(SnapshotWorkspace::Starting(workspace)) if workspace.has_failed() => ExecutorStatus::Failed,
             Some(SnapshotWorkspace::Starting(_)) => ExecutorStatus::Deferred,
-            Some(SnapshotWorkspace::Ready(_)) => ExecutorStatus::Ready,
+            Some(SnapshotWorkspace::Current(_)) => ExecutorStatus::Ready,
             None => ExecutorStatus::NotStarted,
         });
         snapshot
@@ -258,15 +273,15 @@ impl codex_hooks::HookShell for ThreadEnvironments {
     }
 }
 
-fn cancelled_environment_resolution() -> Arc<ExecServerError> {
-    Arc::new(ExecServerError::Protocol(
-        "turn environment resolution was cancelled".to_string(),
-    ))
+fn cancelled_environment_resolution() -> EnvironmentStartupError {
+    EnvironmentStartupError("turn environment resolution was cancelled".into())
 }
 
 #[derive(Clone, Debug)]
 enum SnapshotWorkspace {
-    Ready(StartingTurnEnvironment),
+    /// As ready as its startup is when asked.
+    Current(StartingTurnEnvironment),
+    /// Held at starting, also after its startup has completed.
     Starting(StartingTurnEnvironment),
 }
 
@@ -279,21 +294,23 @@ pub(crate) struct TurnEnvironmentSnapshot {
 impl TurnEnvironmentSnapshot {
     pub(crate) fn primary(&self) -> Option<&TurnEnvironment> {
         match self.workspace.as_ref()? {
-            SnapshotWorkspace::Ready(workspace) => workspace.resolution.peek()?.as_ref().ok(),
+            SnapshotWorkspace::Current(workspace) => workspace.resolution.peek()?.as_ref().ok(),
             SnapshotWorkspace::Starting(_) => None,
         }
     }
 
     pub(crate) fn starting(&self) -> Option<&StartingTurnEnvironment> {
         match self.workspace.as_ref()? {
-            SnapshotWorkspace::Ready(_) => None,
+            SnapshotWorkspace::Current(workspace) => {
+                (!matches!(workspace.resolution.peek(), Some(Ok(_)))).then_some(workspace)
+            }
             SnapshotWorkspace::Starting(workspace) => Some(workspace),
         }
     }
 
     pub(crate) fn cwd(&self) -> Option<&AbsolutePathBuf> {
         match self.workspace.as_ref()? {
-            SnapshotWorkspace::Ready(workspace) | SnapshotWorkspace::Starting(workspace) => {
+            SnapshotWorkspace::Current(workspace) | SnapshotWorkspace::Starting(workspace) => {
                 Some(&workspace.cwd)
             }
         }

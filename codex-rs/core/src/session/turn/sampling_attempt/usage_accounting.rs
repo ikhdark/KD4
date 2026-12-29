@@ -102,7 +102,7 @@ pub(super) async fn account_completed_response(
         .clone();
     turn_context
         .extension_data
-        .insert(prompt.calibration_basis_for_provider(effective_history, 0));
+        .insert(prompt.calibration_basis_for_provider(effective_history));
     let budget_result = sess
         .record_token_usage_info(
             turn_context,

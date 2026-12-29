@@ -14,9 +14,8 @@ use std::time::Instant;
 
 use super::AsyncManagedClient;
 use super::MCP_SANDBOX_STATE_META_CAPABILITY;
-use super::MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC;
 use super::MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC;
-use super::McpDuration;
+use super::ToolListDuration;
 use crate::connection_manager::LiveDeferredCatalog;
 use crate::runtime::emit_duration;
 use crate::tools::ToolFilter;
@@ -190,7 +189,6 @@ fn validator_slots(tools: &[ToolInfo], input: bool) -> ContractValidators {
 pub(super) fn negotiated_catalog(
     result: InitializeResult,
     discover_tools: bool,
-    tools: Vec<ToolInfo>,
 ) -> NegotiatedCatalog {
     NegotiatedCatalog {
         server_supports_sandbox_state_meta_capability: result
@@ -203,10 +201,10 @@ pub(super) fn negotiated_catalog(
         server_info: Arc::new(mcp_server_info_from_implementation(result.server_info)),
         server_capabilities: Arc::new(result.capabilities),
         server_instructions: result.instructions,
-        input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
-        output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
+        input_validators: Arc::default(),
+        output_validators: Arc::default(),
         retained_validators: Arc::default(),
-        tools,
+        tools: Vec::new(),
     }
 }
 
@@ -312,10 +310,7 @@ pub(super) async fn list_tools_for_session_uncached(
     server_instructions: Option<&str>,
 ) -> Result<Vec<ToolInfo>> {
     let fetch_start = Instant::now();
-    let attempt = McpDuration::new(
-        MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC,
-        [("trigger", refresh_trigger)],
-    );
+    let attempt = ToolListDuration::new(refresh_trigger);
     let result = collect_tool_list_pages(
         server_name,
         budget,

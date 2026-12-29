@@ -1,10 +1,10 @@
-//! Order-aware pairing for legacy histories. New provider ID collisions are
-//! assigned a fresh durable call ID before dispatch, not rejected or replayed.
+//! Order-aware pairing of recorded calls and outputs. New provider ID collisions
+//! are assigned a fresh durable call ID before dispatch, not rejected or replayed.
 use codex_protocol::models::ResponseItem;
 use codex_tools::CodeModeToolSearchStatus;
 use std::collections::HashMap;
 
-/// Explicit call IDs only. The live recorder uses this before dispatch.
+/// Kind, whether it is the call, and the explicit call ID.
 pub fn identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
     match item {
         ResponseItem::FunctionCall { call_id, .. } => Some((0, true, call_id)),
@@ -23,13 +23,7 @@ pub fn identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
     }
 }
 
-/// Identity for read-only history matching, not admission of new tool calls.
-pub fn history_identity(item: &ResponseItem) -> Option<(u8, bool, &str)> {
-    identity(item)
-}
-
 /// A synthetic pair repairs wire ordering, not the missing execution receipt.
-/// Recognize older normalized history that predates the outcome_unknown flag.
 pub fn is_missing_result(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::FunctionCallOutput { call_id, output, .. }
@@ -70,7 +64,7 @@ pub fn set_call_id(item: &mut ResponseItem, value: String) {
 }
 
 /// An output closes only a unique preceding unmatched call of the same kind.
-/// A duplicate outstanding legacy ID is ambiguous, never evidence of success.
+/// A duplicate outstanding ID is ambiguous, never evidence of success.
 pub fn pairs(items: &[ResponseItem]) -> Vec<Option<usize>> {
     let mut pending = HashMap::new();
     let mut pairs = vec![None; items.len()];
@@ -100,7 +94,7 @@ pub fn reused_call_ids(items: &[ResponseItem]) -> std::collections::HashSet<&str
     let mut seen = std::collections::HashSet::new();
     items
         .iter()
-        .filter_map(history_identity)
+        .filter_map(identity)
         .filter_map(|(_, call, id)| (call && !seen.insert(id)).then_some(id))
         .collect()
 }

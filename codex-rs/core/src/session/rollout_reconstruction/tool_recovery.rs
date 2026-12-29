@@ -3,7 +3,7 @@ use crate::stable_context::UNSETTLED_TOOLS_ITEM_ID_BASE;
 use crate::tool_history::UNSETTLED_TOOLS_LOCATOR_PREFIX;
 
 const UNSETTLED_TOOLS_GUIDANCE: &str =
-    "Handler return is not durable result delivery. These retained invocations have no available durable result; they may or may not have executed. Inspect affected targets before retrying. Null environment means the resolved environment was not recorded. Arguments are deliberately redacted. If omitted_count is nonzero, use read_file with the recovery_path and omit environment_id; this reads retained history, never repeats an operation.";
+    "Handler return is not durable result delivery. These retained invocations have no available durable result; they may or may not have executed. Inspect affected targets before retrying. Arguments are deliberately redacted. If omitted_count is nonzero, use read_file with the recovery_path; this reads retained history, never repeats an operation.";
 
 /// Recovery is derived from the existing durable invocation/result stream, not
 /// handler-return notifications. A crash after effects but before result append
@@ -48,8 +48,8 @@ pub(in crate::session) fn unsettled_tool_recovery_page(
 /// A stable world-state baseline may not write TurnContext before live work.
 pub(in crate::session) fn recovery_item_turn(item: &RolloutItem) -> Option<&str> {
     match item {
-        RolloutItem::TurnContext(context) => context.turn_id.as_deref(),
-        RolloutItem::SamplingBoundary(boundary) => boundary.turn_id.as_deref(),
+        RolloutItem::TurnContext(context) => Some(&context.turn_id),
+        RolloutItem::SamplingBoundary(boundary) => Some(&boundary.turn_id),
         RolloutItem::ResponseItem(response) => response.turn_id(),
         _ => None,
     }
@@ -117,7 +117,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
         self.finish_previous_result(Some(item));
         let response = match item {
             RolloutItem::TurnContext(context) => {
-                self.turn = Arc::from(context.turn_id.as_deref().unwrap_or_default());
+                self.turn = Arc::from(context.turn_id.as_str());
                 self.cwd = Some(Arc::new(context.cwd.to_path_buf()));
                 return;
             }
@@ -227,7 +227,6 @@ fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
     serde_json::json!({
         "turn_id": bounded(&turn), "call_id": bounded(&call_id), "rollout_item_index": index,
         "tool": bounded(&tool),
-        "environment": field(&["environment_id"]).map(bounded),
         "cwd": redacted_path(field(&["workdir", "cwd"]).unwrap_or(&cwd)),
         "target": field(&["path", "target"]).map(redacted_path),
         "invocation_sha256": hex::encode(argument_digest),

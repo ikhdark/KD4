@@ -38,7 +38,6 @@ fn decode_spawn(input: &JsonValue) -> Result<SpawnAgentArgs, FunctionCallError> 
             .any(|row| row.is_array() || row["evidence_policy"].is_array())
         || rows(&assignment["read_scope"])
             .chain(rows(&assignment["write_scope"]))
-            .chain(rows(&assignment["relevant_handles"]))
             .any(JsonValue::is_array)
         || rows(&assignment["prohibited_changes"])
             .any(|row| row.is_array() || rows(&row["scopes"]).any(JsonValue::is_array))

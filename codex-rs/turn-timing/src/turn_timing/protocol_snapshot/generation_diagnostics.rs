@@ -30,21 +30,15 @@ fn selected_generations(
         .collect()
 }
 
-pub(in crate::turn_timing) fn generation_owner_count(
-    requests: &[ModelRequestTiming],
-    purpose: TurnTimingGenerationPurpose,
-) -> u32 {
-    owners_for_purpose(requests, purpose)
+pub(in crate::turn_timing) fn failure_diagnosis_count(requests: &[ModelRequestTiming]) -> u32 {
+    owners_for_purpose(requests, TurnTimingGenerationPurpose::FailureDiagnosis)
         .count()
         .try_into()
         .unwrap_or(u32::MAX)
 }
 
-pub(in crate::turn_timing) fn unique_generation_failure_signature_count(
-    requests: &[ModelRequestTiming],
-    purpose: TurnTimingGenerationPurpose,
-) -> u32 {
-    owners_for_purpose(requests, purpose)
+pub(in crate::turn_timing) fn failure_signature_count(requests: &[ModelRequestTiming]) -> u32 {
+    owners_for_purpose(requests, TurnTimingGenerationPurpose::FailureDiagnosis)
         .filter_map(|request| request.failure_fingerprint.as_deref())
         .collect::<BTreeSet<_>>()
         .len()
@@ -77,7 +71,7 @@ fn usage_coverage<'a>(
         let count = request.expected_usage_count();
         expected = expected.saturating_add(count as u64);
         if count == 0 && request.token_usage.is_some() {
-            // Retain legacy totals without certifying an unbound receipt.
+            // Retain the total without certifying an unbound receipt.
             expected = expected.saturating_add(1);
             coverage = None;
         }
@@ -187,7 +181,6 @@ pub(in crate::turn_timing) fn purpose_aggregates(
                 reasoning_output_tokens: sum_usage(|usage, _| usage.reasoning_tokens),
                 input_tokens: sum_usage(|usage, _| usage.input_tokens),
                 cached_input_tokens: sum_usage(|usage, _| usage.cached_input_tokens),
-                visible_output_tokens: sum_usage(|usage, _| usage.visible_output_tokens),
                 total_tokens: sum_usage(|usage, _| usage.total_tokens),
             })
         })
@@ -227,9 +220,6 @@ pub(in crate::turn_timing) fn diagnostic_token_aggregate(
             .output_excluding_reported_reasoning_tokens
             .zip(usage.output_excluding_reported_reasoning_tokens)
             .and_then(|(total, tokens)| total.checked_add(tokens));
-        aggregate.visible_output_tokens = aggregate
-            .visible_output_tokens
-            .saturating_add(usage.visible_output_tokens);
         aggregate.reasoning_tokens = aggregate
             .reasoning_tokens
             .saturating_add(usage.reasoning_tokens);

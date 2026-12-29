@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use codex_app_server_protocol_types::AdditionalPermissionProfile as V2AdditionalPermissionProfile;
 use codex_app_server_protocol_types::CommandExecutionApprovalDecision;
 use codex_app_server_protocol_types::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol_types::CommandExecutionRequestApprovalResponse;
@@ -10,8 +9,6 @@ use codex_app_server_protocol_types::ExecPolicyAmendment as V2ExecPolicyAmendmen
 use codex_app_server_protocol_types::FileChangeApprovalDecision;
 use codex_app_server_protocol_types::FileChangeRequestApprovalParams;
 use codex_app_server_protocol_types::FileChangeRequestApprovalResponse;
-use codex_app_server_protocol_types::NetworkApprovalContext as V2NetworkApprovalContext;
-use codex_app_server_protocol_types::NetworkPolicyAmendment as V2NetworkPolicyAmendment;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::ServerRequestPayload;
 use codex_core::CodexThread;
@@ -91,7 +88,6 @@ async fn on_file_change_request_approval_response(
 async fn on_command_execution_request_approval_response(
     event_turn_id: String,
     conversation_id: ThreadId,
-    approval_id: Option<String>,
     item_id: String,
     pending_request_id: Option<RequestId>,
     receiver: PendingClientRequest,
@@ -130,10 +126,6 @@ async fn on_command_execution_request_approval_response(
                     ReviewDecision::ApprovedExecpolicyAmendment {
                         proposed_execpolicy_amendment: execpolicy_amendment.into_core(),
                     },
-                CommandExecutionApprovalDecision::ApplyNetworkPolicyAmendment { network_policy_amendment } =>
-                    ReviewDecision::NetworkPolicyAmendment {
-                        network_policy_amendment: network_policy_amendment.into_core(),
-                    },
                 CommandExecutionApprovalDecision::Decline => ReviewDecision::Denied,
                 CommandExecutionApprovalDecision::Cancel => ReviewDecision::Abort,
             }
@@ -151,7 +143,7 @@ async fn on_command_execution_request_approval_response(
 
     if let Err(err) = conversation
         .submit(Op::ExecApproval {
-            id: approval_id.unwrap_or_else(|| item_id.clone()),
+            id: item_id,
             turn_id: Some(event_turn_id),
             decision,
         })
@@ -183,7 +175,6 @@ pub(in crate::bespoke_event_handling) async fn request_file_change_approval(
         item_id: item_id.clone(),
         started_at_ms: event.started_at_ms,
         reason: event.reason.clone(),
-        grant_root: event.grant_root.clone(),
     };
     let (pending_request_id, rx) = outgoing
         .send_request(ServerRequestPayload::FileChangeRequestApproval(params))
@@ -213,68 +204,35 @@ pub(in crate::bespoke_event_handling) async fn request_command_approval(
     let permission_guard = thread_watch_manager
         .note_permission_requested(&conversation_id.to_string())
         .await;
-    let available_decisions = ev
-        .effective_available_decisions()
-        .into_iter()
-        .map(CommandExecutionApprovalDecision::from)
-        .collect::<Vec<_>>();
     let ExecApprovalRequestEvent {
         call_id,
-        approval_id,
         turn_id,
         started_at_ms,
         command,
         cwd,
         reason,
-        network_approval_context,
         proposed_execpolicy_amendment,
-        proposed_network_policy_amendments,
-        additional_permissions,
+        available_decisions,
         parsed_cmd,
-        ..
     } = ev;
     // Approval can be shown from its own request fields. A declined
     // request never starts an execution item; the command owner alone
     // publishes the execution lifecycle if a process is admitted.
-    let network_approval_context =
-        network_approval_context.map(V2NetworkApprovalContext::from);
-    let (command, cwd, command_actions) = if network_approval_context.is_some() {
-        (None, None, None)
-    } else {
-        let cwd = PathUri::from_abs_path(&cwd);
-        (
-            Some(codex_app_server_protocol_types::command_display_string_for_path_uri(&command, &cwd)),
-            Some(cwd.clone().into()),
-            Some(codex_app_server_protocol_types::command_actions_for_path_uri(&parsed_cmd, &cwd)),
-        )
-    };
-    let proposed_execpolicy_amendment_v2 =
-        proposed_execpolicy_amendment.map(V2ExecPolicyAmendment::from);
-    let proposed_network_policy_amendments_v2 =
-        proposed_network_policy_amendments.map(|amendments| {
-            amendments
-                .into_iter()
-                .map(V2NetworkPolicyAmendment::from)
-                .collect()
-        });
-    let additional_permissions =
-        additional_permissions.map(V2AdditionalPermissionProfile::from);
-
+    let cwd = PathUri::from_abs_path(&cwd);
     let params = CommandExecutionRequestApprovalParams {
         thread_id: conversation_id.to_string(),
         turn_id: turn_id.clone(),
         item_id: call_id.clone(),
         started_at_ms,
-        approval_id: approval_id.clone(),
         reason,
-        network_approval_context,
-        command,
-        cwd,
-        command_actions,
-        additional_permissions,
-        proposed_execpolicy_amendment: proposed_execpolicy_amendment_v2,
-        proposed_network_policy_amendments: proposed_network_policy_amendments_v2,
-        available_decisions: Some(available_decisions),
+        command: codex_app_server_protocol_types::command_display_string_for_path_uri(&command, &cwd),
+        command_actions: codex_app_server_protocol_types::command_actions_for_path_uri(&parsed_cmd, &cwd),
+        cwd: cwd.into(),
+        proposed_execpolicy_amendment: proposed_execpolicy_amendment.map(V2ExecPolicyAmendment::from),
+        available_decisions: available_decisions
+            .into_iter()
+            .map(CommandExecutionApprovalDecision::from)
+            .collect(),
     };
     let (pending_request_id, rx) = outgoing
         .send_request(ServerRequestPayload::CommandExecutionRequestApproval(
@@ -285,7 +243,6 @@ pub(in crate::bespoke_event_handling) async fn request_command_approval(
         on_command_execution_request_approval_response(
             event_turn_id,
             conversation_id,
-            approval_id,
             call_id,
             pending_request_id,
             rx,

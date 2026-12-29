@@ -50,45 +50,37 @@ pub(super) fn build_schema_bundle(schemas: Vec<GeneratedSchema>) -> Result<Value
                     .or_else(|| namespaced_types.get(name).map(String::as_str))
             }
         };
-        let legacy_definitions = take_definition_map(&mut value, "definitions", &logical_name)?;
-        let modern_definitions = take_definition_map(&mut value, "$defs", &logical_name)?;
-        // Only legacy v1 definitions override the normal namespace assignment.
-        // $defs is a separate source container and must own a key before it moves.
+        let local_definitions = take_definition_map(&mut value, &logical_name)?;
+        // Only v1 definitions override the normal namespace assignment.
         let v1_names: HashSet<_> = if in_v1_dir {
-            legacy_definitions.keys().cloned().collect()
+            local_definitions.keys().cloned().collect()
         } else {
             HashSet::new()
         };
-        let modern_names: HashSet<_> = modern_definitions.keys().cloned().collect();
         let retarget = |reference: &str| {
             let namespace_for_reference = |name: &str| {
-                if in_v1_dir
-                    && !reference.starts_with("#/$defs/")
-                    && !SPECIAL_DEFINITIONS.contains(&name)
-                {
+                if in_v1_dir && !SPECIAL_DEFINITIONS.contains(&name) {
                     namespaced_types.get(name).map(String::as_str)
                 } else {
                     namespace_for_local(name)
                 }
             };
-            retarget_local_ref(reference, &namespace_for_reference, &v1_names, &modern_names)
+            retarget_local_ref(reference, &namespace_for_reference, &v1_names)
         };
 
         rewrite_refs(&mut value, &retarget);
-        for defs in [legacy_definitions, modern_definitions] {
-            for (name, mut definition) in defs {
-                if IGNORED_DEFINITIONS.contains(&name.as_str()) || shared_roots.contains(&name) {
-                    // A registered shared envelope is authoritative, even when
-                    // the embedded generator copy has legacy envelope variants.
-                    continue;
-                }
-                annotate_schema(&mut definition, Some(name.as_str()));
-                rewrite_refs(&mut definition, &retarget);
-                if let Some(ns) = namespace_for_local(&name) {
-                    insert_into_namespace(&mut definitions, ns, name, definition, false)?;
-                } else {
-                    insert_definition(&mut definitions, name, definition, "root", true)?;
-                }
+        for (name, mut definition) in local_definitions {
+            if IGNORED_DEFINITIONS.contains(&name.as_str()) || shared_roots.contains(&name) {
+                // A registered shared envelope is authoritative: the embedded
+                // copy still holds the envelope variants its root leaves out.
+                continue;
+            }
+            annotate_schema(&mut definition, Some(name.as_str()));
+            rewrite_refs(&mut definition, &retarget);
+            if let Some(ns) = namespace_for_local(&name) {
+                insert_into_namespace(&mut definitions, ns, name, definition, false)?;
+            } else {
+                insert_definition(&mut definitions, name, definition, "root", true)?;
             }
         }
 
@@ -196,7 +188,7 @@ fn collect_non_v2_refs(value: &Value) -> HashSet<String> {
 fn collect_non_v2_refs_inner(value: &Value, refs: &mut HashSet<String>) {
     if let Some(reference) = value.get("$ref").and_then(Value::as_str)
         && !reference.starts_with("#/definitions/v2/")
-        && let Some(name) = super::json_schema::local_definition_name(reference, "definitions")
+        && let Some(name) = super::json_schema::local_definition_name(reference)
     {
         refs.insert(name.into_owned());
     }
@@ -231,7 +223,7 @@ fn rewrite_refs(value: &mut Value, rewrite: &impl Fn(&str) -> Option<String>) {
     {
         *reference = Value::String(replacement);
     }
-    super::json_schema::for_each_schema_child_mut(value, true, &mut |child| {
+    super::json_schema::for_each_schema_child_mut(value, &mut |child| {
         rewrite_refs(child, rewrite);
     });
 }
@@ -265,7 +257,7 @@ fn collect_missing_definitions(
     missing: &mut HashSet<String>,
 ) {
     if let Some(reference) = value.get("$ref").and_then(Value::as_str)
-        && (reference.starts_with("#/definitions/") || reference.starts_with("#/$defs/"))
+        && reference.starts_with("#/definitions/")
         && ((flat && reference.starts_with("#/definitions/v2/"))
             || root.pointer(&reference[1..]).is_none())
     {
@@ -349,14 +341,16 @@ fn insert_definition(
 
 fn take_definition_map(
     schema: &mut Value,
-    key: &str,
     schema_name: &str,
 ) -> Result<Map<String, Value>> {
-    match schema.as_object_mut().and_then(|object| object.remove(key)) {
+    match schema
+        .as_object_mut()
+        .and_then(|object| object.remove("definitions"))
+    {
         Some(Value::Object(definitions)) => Ok(definitions),
         None => Ok(Map::new()),
         Some(_) => Err(anyhow!(
-            "expected an object at {key} in schema {schema_name}"
+            "expected an object at definitions in schema {schema_name}"
         )),
     }
 }
@@ -365,20 +359,9 @@ fn retarget_local_ref<'a>(
     reference: &str,
     namespace_for_definition: &impl Fn(&str) -> Option<&'a str>,
     v1_names: &HashSet<String>,
-    modern_names: &HashSet<String>,
 ) -> Option<String> {
-    if let Some(suffix) = reference.strip_prefix("#/$defs/") {
-        let name = super::json_schema::local_definition_name(reference, "$defs")?;
-        if !modern_names.contains(name.as_ref()) {
-            return None;
-        }
-        return Some(match namespace_for_definition(&name) {
-            Some(ns) => format!("#/definitions/{ns}/{suffix}"),
-            None => format!("#/definitions/{suffix}"),
-        });
-    }
     let suffix = reference.strip_prefix("#/definitions/")?;
-    let name = super::json_schema::local_definition_name(reference, "definitions")?;
+    let name = super::json_schema::local_definition_name(reference)?;
     if v1_names.contains(name.as_ref()) || suffix.starts_with("v2/") {
         return None;
     }
@@ -396,9 +379,11 @@ fn collect_namespaced_types(schemas: &[GeneratedSchema]) -> HashMap<String, Stri
     for schema in schemas {
         if let Some(ns) = schema.namespace() {
             for name in std::iter::once(schema.logical_name()).chain(
-                ["definitions", "$defs"]
-                    .iter()
-                    .filter_map(|key| schema.value().get(*key).and_then(Value::as_object))
+                schema
+                    .value()
+                    .get("definitions")
+                    .and_then(Value::as_object)
+                    .into_iter()
                     .flat_map(|definitions| definitions.keys().map(String::as_str)),
             ) {
                 if !SPECIAL_DEFINITIONS.contains(&name) {

@@ -65,10 +65,9 @@ impl ModelClientSession {
         let request_auth_snapshot = client_setup.auth.clone();
         let connection_started = Instant::now();
         let had_connection = self.websocket_session.connection.is_some();
-        let (dial_observer, dial_health) =
-            self.foreground_dial_observers(attempt_identity);
+        let dial_observer = self.foreground_dial_observer(attempt_identity);
         // The connector's future is large in Windows debug builds. Keep
-        // it off the stack before the timing scopes wrap it by value.
+        // it off the stack before the timing scope wraps it by value.
         let connection_future = Box::pin(self.websocket_connection(WebsocketConnectParams {
             model: &request.model,
             session_telemetry,
@@ -93,23 +92,14 @@ impl ModelClientSession {
             progress_deadline: stream_progress_timeout,
         }));
         let connection_result = if let Some(observer) = dial_observer {
-            codex_http_client::capture_transport_timing_with_health(
-                connection_future,
-                Some(observer),
-                dial_health,
-            )
-            .await
-            .0
+            codex_api::observe_dial(observer, connection_future).await
         } else {
             connection_future.await
         }
         .map(|_| ());
         attempt_clock.mark_connection_setup_finished();
         if connection_result.is_ok() {
-            attempt_clock.record_routing_hint(
-                "websocket_handshake",
-                self.websocket_session.routing_hint.as_ref(),
-            );
+            attempt_clock.record_routing_hint(self.websocket_session.routing_hint.as_ref());
         }
         if let Some(timing) = &self.turn_timing {
             self.websocket_session.record_foreground_connection(

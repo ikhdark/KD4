@@ -182,8 +182,7 @@ impl Session {
             .map_err(|error| error.to_string())?;
         let home = turn.config.codex_home.as_path();
         let active_turn = turn.sub_id.as_str();
-        let mut work = (filter.is_none() && turn.file_system_sandbox_policy().has_full_disk_read_access())
-            .then(WorkGraph::default);
+        let mut work = filter.is_none().then(WorkGraph::default);
         let mut records = BTreeMap::new();
         let mut corrections = shutdown_corrections::ShutdownCorrections::default();
         let mut pending = PendingToolRecovery::default();
@@ -211,7 +210,7 @@ impl Session {
             }
             if let Some(call_id) = call_filter {
                 match &item {
-                    RolloutItem::TurnContext(context) => context_turn.clone_from(&context.turn_id),
+                    RolloutItem::TurnContext(context) => context_turn = Some(context.turn_id.clone()),
                     RolloutItem::ResponseItem(item) => {
                         if let Some(argument) = RecordedArgument::for_item(index, item, call_id, context_turn.as_deref()) {
                             argument_items.push(argument);
@@ -248,7 +247,6 @@ impl Session {
         for owner in &mut owners {
             if let Some(fields) = owner.as_object_mut() {
                 fields.remove("command_preview");
-                fields.remove("command_preview_truncated");
             }
             owner["verified_live"] =
                 json!(owner["status"] == ObservationStatus::Running.as_str() && owner["incarnation"].is_string());
@@ -343,7 +341,7 @@ impl Session {
         // bounded identities and exact pointers, never historical output bodies.
         summarize_outstanding(filter, total_operations, call_arguments, &mut inventory);
         if let Some(work) = work {
-            let (graph, summary) = work.project(self, turn).await;
+            let (graph, summary) = work.project(self).await;
             inventory["work_graph"] = graph;
             inventory["outstanding"]["work_graph"] = summary;
         }

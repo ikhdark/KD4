@@ -6,7 +6,7 @@ import type { JsonValue } from "../serde_json/JsonValue";
 /**
  * Authoritative typed tool result surfaced as the terminal result of a turn.
  * `canonicalMessage`, when present, is owner-authored and may be copied
- * unchanged into legacy last-message consumers. `value` is never rendered into
+ * unchanged to readers of the last message. `value` is never rendered into
  * synthetic assistant prose by the host.
  */
 export type SurfacedToolResult = { sourceCallId?: string, adapter: string, value: JsonValue, canonicalMessage?: string, };

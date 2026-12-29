@@ -3,7 +3,6 @@ mod config;
 mod error;
 pub(crate) mod names;
 mod process;
-pub(crate) mod runtime_metrics;
 pub(crate) mod tags;
 pub(crate) mod timer;
 pub(crate) mod validation;

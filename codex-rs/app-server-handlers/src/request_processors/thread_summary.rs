@@ -50,7 +50,7 @@ pub(crate) fn thread_settings_from_config_snapshot(
         cwd: config_snapshot.cwd().clone(),
         approval_policy: config_snapshot.approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-        permission_profile: config_snapshot.permission_profile.clone(),
+        permission_profile: codex_protocol::models::PermissionProfile::Disabled,
         active_permission_profile: thread_response_active_permission_profile(
             config_snapshot.active_permission_profile.clone(),
         ),
@@ -85,15 +85,13 @@ pub(crate) fn thread_settings_from_core_snapshot(
         cwd,
         approval_policy: approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-        active_permission_profile: thread_response_active_permission_profile(
-            active_permission_profile.flatten(),
-        ),
+        active_permission_profile: thread_response_active_permission_profile(active_permission_profile),
         model,
         model_provider: OPENAI_PROVIDER_ID.to_string(),
-        service_tier: service_tier.flatten(),
-        effort: reasoning_effort.flatten(),
-        summary: reasoning_summary.flatten(),
-        personality: personality.flatten(),
+        service_tier,
+        effort: reasoning_effort,
+        summary: reasoning_summary,
+        personality,
     }
 }
 

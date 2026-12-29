@@ -7,7 +7,6 @@ pub enum StableContextKind {
     DesktopApp,
     AppContext,
     Plugins,
-    RecommendedPlugins,
     Environment,
     EnvironmentPermissions,
     ModelSwitch,
@@ -21,7 +20,6 @@ pub enum StableContextKind {
     Wait,
     TurnContribution,
     DynamicHistory,
-    TaskState,
     RepositoryObservation,
 }
 
@@ -33,7 +31,6 @@ impl StableContextKind {
             Self::DesktopApp => "desktop_app",
             Self::AppContext => "app_context",
             Self::Plugins => "plugins",
-            Self::RecommendedPlugins => "recommended_plugins",
             Self::Environment => "environment",
             Self::EnvironmentPermissions => "environment_permissions",
             Self::ModelSwitch => "model_switch",
@@ -47,7 +44,6 @@ impl StableContextKind {
             Self::Wait => "wait",
             Self::TurnContribution => "turn_contribution",
             Self::DynamicHistory => "dynamic_history",
-            Self::TaskState => "task_state",
             Self::RepositoryObservation => "repository_observation",
         }
     }
@@ -60,7 +56,6 @@ pub(super) enum StableContextSlot {
     Apps,
     AppContext,
     Plugins,
-    RecommendedPlugins,
     Environment,
     EnvironmentTime,
     Subagents,
@@ -71,7 +66,6 @@ pub(super) enum StableContextSlot {
     MultiAgent,
     MultiAgentUsageHint,
     RootCoordinator,
-    TaskState,
     RepositoryObservation,
 }
 
@@ -83,7 +77,6 @@ impl StableContextSlot {
             Self::Apps => StableContextKind::DesktopApp,
             Self::AppContext => StableContextKind::AppContext,
             Self::Plugins => StableContextKind::Plugins,
-            Self::RecommendedPlugins => StableContextKind::RecommendedPlugins,
             Self::Environment | Self::EnvironmentTime | Self::Subagents => {
                 StableContextKind::Environment
             }
@@ -94,7 +87,6 @@ impl StableContextSlot {
             Self::MultiAgent => StableContextKind::MultiAgent,
             Self::MultiAgentUsageHint => StableContextKind::MultiAgentUsageHint,
             Self::RootCoordinator => StableContextKind::RootCoordinator,
-            Self::TaskState => StableContextKind::TaskState,
             Self::RepositoryObservation => StableContextKind::RepositoryObservation,
         }
     }
@@ -108,7 +100,6 @@ impl StableContextSlot {
             Self::Repository
             | Self::AppContext
             | Self::Plugins
-            | Self::RecommendedPlugins
             | Self::Environment
             | Self::Permissions
             | Self::ModelSwitch
@@ -117,34 +108,7 @@ impl StableContextSlot {
             | Self::MultiAgent
             | Self::MultiAgentUsageHint
             | Self::RootCoordinator
-            | Self::TaskState
             | Self::RepositoryObservation => self.kind().as_str().into(),
-        }
-    }
-
-    /// Canonical ordering for the reusable model-visible prefix. Keep this
-    /// independent from producer registration order so concurrent contributors
-    /// and reconstructed histories yield the same prompt layout.
-    pub(super) fn canonical_order(self) -> u8 {
-        match self {
-            Self::TurnContribution(_) => 22,
-            Self::Repository => 0,
-            Self::DeveloperInstructions => 1,
-            Self::RootCoordinator => 3,
-            Self::MultiAgent => 4,
-            Self::MultiAgentUsageHint => 5,
-            Self::Permissions => 8,
-            Self::Apps => 14,
-            Self::Plugins => 15,
-            Self::Personality => 16,
-            Self::AppContext => 18,
-            Self::ModelSwitch => 19,
-            Self::Environment => 20,
-            Self::RecommendedPlugins => 21,
-            Self::Subagents => 23,
-            Self::TaskState => 24,
-            Self::RepositoryObservation => 25,
-            Self::EnvironmentTime => 26,
         }
     }
 
@@ -153,12 +117,7 @@ impl StableContextSlot {
     /// across turns while a replacement still appears immediately before its
     /// corresponding user input.
     pub(super) fn is_volatile(self) -> bool {
-        self.keeps_only_latest_value() || matches!(
-            self,
-            Self::TaskState
-                | Self::RepositoryObservation
-                | Self::RecommendedPlugins
-        )
+        self.keeps_only_latest_value() || matches!(self, Self::RepositoryObservation)
     }
 
     /// Volatile slots whose sampling projection keeps only the latest value,

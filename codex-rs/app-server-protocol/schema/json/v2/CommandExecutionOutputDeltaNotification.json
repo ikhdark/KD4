@@ -12,10 +12,7 @@
   "properties": {
     "decodingLossy": {
       "description": "Whether invalid UTF-8 was replaced while decoding this delta.",
-      "type": [
-        "boolean",
-        "null"
-      ]
+      "type": "boolean"
     },
     "delta": {
       "type": "string"
@@ -24,15 +21,12 @@
       "type": "string"
     },
     "stream": {
-      "anyOf": [
+      "allOf": [
         {
           "$ref": "#/definitions/ExecOutputStream"
-        },
-        {
-          "type": "null"
         }
       ],
-      "description": "Origin of this delta; absent only for legacy producers."
+      "description": "Origin of this delta."
     },
     "threadId": {
       "type": "string"
@@ -42,8 +36,10 @@
     }
   },
   "required": [
+    "decodingLossy",
     "delta",
     "itemId",
+    "stream",
     "threadId",
     "turnId"
   ],

@@ -69,17 +69,6 @@ fn commit_non_context_usage(
 }
 
 impl Session {
-    /// Returns the complete token usage snapshot currently cached for this session.
-    ///
-    /// Resume and fork reconstruction seed this state from the last persisted rollout
-    /// `TokenCount` event. Callers that need to replay restored usage to a client
-    /// should use this accessor, because the app-server notification includes both
-    /// total and last-turn usage.
-    pub(crate) async fn token_usage_info(&self) -> Option<TokenUsageInfo> {
-        let state = self.state.lock().await;
-        state.published_token_info()
-    }
-
     pub(crate) async fn record_failed_attempt_usage(
         &self,
         turn_context: &TurnContext,

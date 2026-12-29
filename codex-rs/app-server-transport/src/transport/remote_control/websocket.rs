@@ -421,7 +421,6 @@ impl RemoteControlWebsocket {
             self.server_event_rx.clone(),
             self.used_rx.clone(),
             websocket_writer,
-            REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL,
             shutdown_token.clone(),
             socket_generation,
         ));
@@ -429,7 +428,6 @@ impl RemoteControlWebsocket {
             self.client_tracker.clone(),
             self.state.clone(),
             websocket_reader,
-            REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT,
             shutdown_token.clone(),
             socket_generation,
         ));
@@ -497,8 +495,7 @@ impl RemoteControlWebsocket {
         // the connection owner's cancellation boundary, not the first signal.
         let cancel_boundary_ns = socket_generation.and_then(|_| journal_ns(std::time::Instant::now()));
 
-        let worker_join = Self::join_connection_workers(&mut join_set, REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT)
-            .await;
+        let worker_join = Self::join_connection_workers(&mut join_set).await;
         if matches!(connection_end_reason, ConnectionEndReason::ConnectionWorkerStopped)
             && self.server_event_rx.lock().await.capacity_recovery_requested
         {
@@ -568,19 +565,19 @@ impl RemoteControlWebsocket {
         }
     }
 
-    async fn join_connection_workers(
-        join_set: &mut tokio::task::JoinSet<()>,
-        shutdown_timeout: std::time::Duration,
-    ) -> WorkerJoin {
-        if tokio::time::timeout(shutdown_timeout, Self::drain_join_set(join_set))
-            .await
-            .is_ok()
+    async fn join_connection_workers(join_set: &mut tokio::task::JoinSet<()>) -> WorkerJoin {
+        if tokio::time::timeout(
+            REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT,
+            Self::drain_join_set(join_set),
+        )
+        .await
+        .is_ok()
         {
             return WorkerJoin::Drained;
         }
 
         warn!(
-            shutdown_timeout = ?shutdown_timeout,
+            shutdown_timeout = ?REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT,
             remaining_workers = join_set.len(),
             "timed out waiting for remote control connection workers to stop; aborting"
         );

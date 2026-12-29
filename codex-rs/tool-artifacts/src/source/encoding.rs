@@ -274,8 +274,9 @@ pub fn display_page(bytes: &[u8], at_file_start: bool, budget_cutoff: bool) -> D
     text_classification(text).map_or(DisplayPage::Text(text), DisplayPage::Unsupported)
 }
 
-pub fn classify_page(bytes: &[u8], at_file_start: bool) -> Option<Classification> {
-    match display_page(bytes, at_file_start, false) {
+/// Classifies the start of a file.
+pub fn classify_page(bytes: &[u8]) -> Option<Classification> {
+    match display_page(bytes, true, false) {
         DisplayPage::Text(_) => None,
         DisplayPage::Unsupported(classification) => Some(classification),
     }

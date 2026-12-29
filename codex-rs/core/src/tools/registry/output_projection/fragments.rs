@@ -315,20 +315,21 @@ pub(super) fn select_typed_projection_fragments(
             let bounded = if token_limit == usize::MAX {
                 fragment.text.to_string()
             } else if let Some(source) = &fragment.shell_output {
-                crate::tools::shell_output_summary::summarize_shell_output_for_model_with_streams(
+                crate::tools::shell_output_summary::summarize_shell_output_with_source(
                     &fragment.text,
                     source.exit_code,
                     false,
                     crate::tools::shell_output_summary::ShellOutputSummaryOptions {
-                        enabled: true,
                         applied_token_limit: Some(remaining_budget),
                         command_text: source.command_text.as_deref(),
+                        is_check: source.is_check,
                     },
                     source
                         .streams
                         .as_ref()
                         .map(|(stdout, stderr)| (stdout.as_str(), stderr.as_str())),
                 )
+                .map(|summary| summary.text)
                 .unwrap_or_else(|| {
                     codex_utils_output_truncation::truncate_text_with_line_markers(
                         &fragment.text,

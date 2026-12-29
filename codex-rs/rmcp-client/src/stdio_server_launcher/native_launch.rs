@@ -7,11 +7,9 @@ use std::path::Path;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::NativeLaunch;
 use codex_utils_pty::SpawnedProcess;
-use codex_utils_pty::creation_error_kind;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
 
-use crate::stdio_process_error::RefusalCode;
 use crate::stdio_process_error::StdioProcessError;
 
 pub(super) struct ServerCommand {
@@ -42,16 +40,13 @@ impl ServerCommand {
         let cwd = self.cwd.as_path();
         let program = &self.program;
         let cwd_metadata = tokio::fs::metadata(cwd).await.map_err(|error| {
-            io_refusal(
-                error.kind(),
-                format!(
-                    "process not started: stage=cwd_metadata cwd={} program={program:?}: {error}",
-                    cwd.display()
-                ),
-            )
+            StdioProcessError::Failed(format!(
+                "process not started: stage=cwd_metadata cwd={} program={program:?}: {error}",
+                cwd.display()
+            ))
         })?;
         if !cwd_metadata.is_dir() {
-            return Err(StdioProcessError::internal(format!(
+            return Err(StdioProcessError::Failed(format!(
                 "process not started: stage=cwd_metadata cwd={} is not a directory",
                 cwd.display()
             )));
@@ -60,15 +55,12 @@ impl ServerCommand {
         let program = with_exe.as_ref().unwrap_or(program);
         if Path::new(program).is_absolute() {
             let metadata = tokio::fs::metadata(program).await.map_err(|error| {
-                io_refusal(
-                    error.kind(),
-                    format!(
-                        "process not started: stage=executable_metadata program={program:?}: {error}"
-                    ),
-                )
+                StdioProcessError::Failed(format!(
+                    "process not started: stage=executable_metadata program={program:?}: {error}"
+                ))
             })?;
             if !metadata.is_file() {
-                return Err(StdioProcessError::internal(format!(
+                return Err(StdioProcessError::Failed(format!(
                     "process not started: stage=executable_metadata program={program:?} is not a file"
                 )));
             }
@@ -78,21 +70,16 @@ impl ServerCommand {
             args: &self.args,
             cwd,
             env: &self.env,
-            arg0: &None,
-            inherited_fds: &[],
             terminal: None,
             pipe_stdin: true,
         }
         .spawn()
         .await
         .map_err(|error| {
-            io_refusal(
-                creation_error_kind(&error).unwrap_or(ErrorKind::Other),
-                format!(
-                    "process spawn failed: stage=spawn program={program:?} cwd={} tty=false: {error}",
-                    cwd.display()
-                ),
-            )
+            StdioProcessError::Failed(format!(
+                "process spawn failed: program={program:?} cwd={}: {error}",
+                cwd.display()
+            ))
         })
     }
 }
@@ -109,13 +96,4 @@ async fn with_implicit_exe(program: &str) -> Option<String> {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         _ => Some(with_exe),
     }
-}
-
-fn io_refusal(kind: ErrorKind, message: String) -> StdioProcessError {
-    let code = if kind == ErrorKind::PermissionDenied {
-        RefusalCode::StartRefused
-    } else {
-        RefusalCode::Internal
-    };
-    StdioProcessError::Refused { code, message }
 }

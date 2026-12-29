@@ -81,7 +81,7 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
       const rows = directory?.nested_result_recovery_directory;
       const header = directory?.read_rows;
       if (!nativeIsArray(rows) || (header !== undefined &&
-          ((header?.version !== undefined && header.version !== version) || header?.failed !== false ||
+          (header?.version !== version || header.failed !== false ||
            !nonempty(header.call_id_prefix) || nativeStringify(header.columns) !== nativeStringify(columns))))
         fail("recovery_directory: invalid directory or read_rows header", evidence);
       return rows.map(row => {

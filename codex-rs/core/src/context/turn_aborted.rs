@@ -165,11 +165,10 @@ pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String
     (notice, timing)
 }
 
-/// Extend the generated process-loss marker using the surviving model history
-/// and review-aware plan, not the append-only rollout.
-pub(crate) fn append_replayed_work(
+/// Extend the generated process-loss marker using the surviving review-aware
+/// plan, not the append-only rollout.
+pub(crate) fn append_replayed_plan(
     marker: &mut ResponseItem,
-    history: &[ResponseItem],
     plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
 ) {
     let ResponseItem::Message { content, .. } = marker else {
@@ -178,7 +177,7 @@ pub(crate) fn append_replayed_work(
     let Some(ContentItem::InputText { text: notice }) = content.last_mut() else {
         return;
     };
-    TurnAborted::append_retained_history(notice, history, plan);
+    TurnAborted::append_retained_plan(notice, plan);
 }
 
 fn append_in_flight_calls(notice: &mut String, calls: &[TurnTimingToolCall]) {
@@ -254,7 +253,7 @@ impl TimingRows {
                     .get_or_insert(RequestKey::Sampling(id.clone()))
                     .checkpoint(request);
             } else {
-                let key = RequestKey::LegacyGeneration(request.generation_index);
+                let key = RequestKey::Generation(request.generation_index);
                 if incremental {
                     self.requests.get_or_insert(key).checkpoint(request);
                 } else {
@@ -263,8 +262,7 @@ impl TimingRows {
                 }
             }
         }
-        // Detailed legacy checkpoints can reuse a wire ID in a later generation.
-        // Preserve those executions separately and keep the legacy fallback.
+        // A wire ID can be reused in a later generation. Keep those executions apart.
         self.tool_calls.merge(
             std::mem::take(&mut timing.tool_calls),
             |call| (call.call_id.clone(), call.execution_id.clone()),
@@ -340,7 +338,8 @@ impl TimingRows {
 #[derive(PartialEq, Eq, Hash)]
 enum RequestKey {
     Sampling(String),
-    LegacyGeneration(u32),
+    /// A request that ended before it had a sampling identity.
+    Generation(u32),
 }
 
 #[derive(Default)]
@@ -419,8 +418,7 @@ impl<K: Eq + Hash, V> IndexedRows<K, V> {
     }
 
     fn push_snapshot(&mut self, key: K, value: V) {
-        // Legacy full snapshots retained duplicate fallback identities. On
-        // later sparse updates use the first row, matching the old lookup.
+        // A full snapshot can repeat an identity. Later sparse updates use the first row.
         self.index.entry(key).or_insert(self.rows.len());
         self.rows.push(value);
     }

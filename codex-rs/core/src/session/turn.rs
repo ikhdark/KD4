@@ -16,7 +16,7 @@ mod loop_state;
 mod opened_project;
 mod ordered_tool_delivery;
 mod pending_plan;
-mod plan_blocker;
+mod required_tool_stop;
 mod policy_audit;
 mod prepared_prompt;
 mod request_context;
@@ -41,7 +41,7 @@ use input::drain_and_record_pending_inputs;
 use input::record_inspected_inputs;
 use crate::session::turn::resolved_config_analytics::track_turn_resolved_config_analytics;
 use request_context::record_developer_steering;
-pub(crate) use crate::session::turn::request_policy::validation_mode_base_instructions;
+pub(crate) use crate::session::turn::request_policy::policy_base_instructions;
 
 pub(super) use answer_delivery::NoProseAuthorization;
 pub(crate) use generation_budget::LogicalGenerationBudget;
@@ -54,7 +54,7 @@ pub(super) use tool_surface::agent_surface_stage;
 pub(crate) use tool_surface::built_tools;
 
 pub(crate) use crate::session::turn::sample_readiness::reconcile_turn_progress_event;
-pub(crate) use crate::session::turn::sample_readiness::reconcile_turn_progress_event_async;
+pub(crate) use crate::session::turn::sample_readiness::reconcile_process_cleanup;
 pub(crate) use prepared_prompt::ProviderReadOffers;
 pub(crate) use prepared_prompt::prompt_token_estimates;
 pub(crate) use turn_diff::send_turn_diff;
@@ -128,9 +128,8 @@ use loop_state::apply_accepted_input;
 use loop_state::reset_after_manual_compaction;
 use pending_plan::PendingPlanCommit;
 use pending_plan::commit_pending_turn_plan;
-use plan_blocker::BlockedPlanStop;
-use plan_blocker::stop_on_missing_prerequisite;
-use plan_blocker::stop_on_required_tool;
+use required_tool_stop::RequiredToolStop;
+use required_tool_stop::stop_on_required_tool;
 use request_settlement::SampledOutput;
 use request_settlement::observe_sampled_output;
 use request_settlement::settle_request_evidence;
@@ -201,7 +200,7 @@ pub(crate) fn run_turn<'a>(
             crate::turn_diff_tracker::SessionEditHistory::default,
         );
         let new_tracker = || Arc::new(tokio::sync::Mutex::new(
-            TurnDiffTracker::with_environment_display_roots([]).with_edit_history(history.as_ref().clone()),
+            TurnDiffTracker::new().with_edit_history(history.as_ref().clone()),
         ));
         let turn_diff_tracker = if turn_context.session_source.is_non_root_agent() {
             new_tracker()
@@ -212,7 +211,7 @@ pub(crate) fn run_turn<'a>(
         let mut preparation_timing_guard = None;
         let mut client_session =
             Box::pin(open_client_session(&sess, &turn_context, continuing_client_session)).await;
-        let (pending_turn_plan, mut world_state, display_roots) = match Box::pin(
+        let (pending_turn_plan, mut world_state, display_root) = match Box::pin(
             commit_pending_turn_plan(
                 &sess,
                 &turn_context,
@@ -226,8 +225,8 @@ pub(crate) fn run_turn<'a>(
             PendingPlanCommit::Committed {
                 pending_turn_plan,
                 world_state,
-                display_roots,
-            } => (pending_turn_plan, world_state, display_roots),
+                display_root,
+            } => (pending_turn_plan, world_state, display_root),
             PendingPlanCommit::Finished(result) => return Ok(result),
         };
         commit_pending_turn_plan_effects(&sess, &turn_context, &pending_turn_plan).await;
@@ -257,12 +256,11 @@ pub(crate) fn run_turn<'a>(
         track_turn_resolved_config_analytics(&sess, &turn_context, &input).await;
 
         let ordinary_root = !turn_context.session_source.is_non_root_agent();
-        // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
-        // many turns, from the perspective of the user, it is a single turn.
+        // One tracker covers every model request of the turn, because the user sees one diff per turn.
         turn_diff_tracker
             .lock()
             .await
-            .set_environment_display_roots(display_roots);
+            .set_display_root(display_root);
         crate::tools::source_path_repair::completion::restore(
             sess.as_ref(), turn_context.as_ref(),
         ).await;
@@ -275,12 +273,12 @@ pub(crate) fn run_turn<'a>(
 
         let mut turn_execution =
             TurnExecutionControl::new_with_timing(Arc::clone(&turn_context.turn_timing_state))
-                .with_active_plan(sess.services.plan_store.execution_snapshot().await);
+                .with_active_plan(sess.services.plan_store.execution_snapshot().await)
+                .with_earlier_commands(sess.services.unified_exec_manager.uncollected_commands().await);
         super::candidate::remember_inherited(
             &sess, &turn_context, turn_execution.plan_snapshot(), &mut *turn_diff_tracker.lock().await,
         );
         turn_execution.rehydrate_argument_failures(sess.state.lock().await.history.raw_items());
-
 
         // `ModelClientSession` is turn-scoped and caches WebSocket + sticky routing state, so we reuse
         // one instance across retries within this turn.
@@ -289,6 +287,7 @@ pub(crate) fn run_turn<'a>(
         // Only steering admitted after startup waits for the next sampling safe point;
         // compaction reopens the ordinary pending-input drain.
 
+        super::candidate::remember_start(&turn_context, &input, turn_execution.plan_snapshot());
         let mut state = TurnLoopState::new(
             first_step_context,
             first_router,
@@ -460,20 +459,13 @@ pub(crate) fn run_turn<'a>(
             // Answer repair, forced synthesis and completion hooks may
             // format a result, but cannot settle open requirements.
             let gate_plan_final = !authored_receipt_sealed();
-            // A historical proof can become stale while the provider is sampling,
-            // even with no local tool mutation. Hold its candidate until settlement.
-            let has_validation_receipts = !authored_receipt_sealed()
-                && turn_execution.plan_snapshot().is_some_and(|plan| {
-                    !plan.validation_receipts.is_empty()
-                });
             // Terminal hooks can veto the provisional answer even without plan receipts.
             let request_hooks = sess.hooks();
-            let hold_stop_final = completion_stop_hook_event(&turn_context.session_source)
-                .is_some_and(|event| {
-                    crate::hook_runtime::lifecycle_hooks(&turn_context)
-                        .as_ref().unwrap_or(&request_hooks).has_handler_for(event)
-                });
-            let hold_final_at_dispatch = ordinary_root || hold_stop_final || has_validation_receipts;
+            let hold_stop_final = crate::hook_runtime::lifecycle_hooks(&turn_context)
+                .as_ref()
+                .unwrap_or(&request_hooks)
+                .has_handler_for(completion_stop_hook_event(&turn_context.session_source));
+            let hold_final_at_dispatch = ordinary_root || hold_stop_final;
             if hold_final_at_dispatch {
                 let _ = turn_context.extension_data.get_or_init(
                     crate::output_item_completion::DeferredFinalOutput::default,
@@ -547,15 +539,8 @@ pub(crate) fn run_turn<'a>(
                         &request_signals,
                         &settled_state,
                         &background_completions,
-                        &required_tool_terminal,
-                        &generation_request,
-                        model_needs_follow_up,
-                        logical_generation_budget,
-                        &prior_delivery,
-                        authored_receipt_sealed,
-                        &cancellation_token,
                     ))
-                    .await?;
+                    .await;
                     match Box::pin(stop_on_required_tool(
                         &mut state,
                         &sess,
@@ -571,9 +556,9 @@ pub(crate) fn run_turn<'a>(
                     ))
                     .await?
                     {
-                        BlockedPlanStop::Resume => continue 'sampling_loop,
-                        BlockedPlanStop::Finish(result) => return Ok(result),
-                        BlockedPlanStop::Continue => {}
+                        RequiredToolStop::Resume => continue 'sampling_loop,
+                        RequiredToolStop::Finish(result) => return Ok(result),
+                        RequiredToolStop::Continue => {}
                     }
                     if let Some(stop_reason) = turn_context.post_tool_stop_reason.get() {
                         // Tool outcomes are already drained and retained. A workflow
@@ -609,24 +594,6 @@ pub(crate) fn run_turn<'a>(
                         &cancellation_token,
                     ))
                     .await?;
-                    match Box::pin(stop_on_missing_prerequisite(
-                        &mut state,
-                        &sess,
-                        &turn_context,
-                        &step_context,
-                        has_pending_input,
-                        allows_ordinary_final_reconciliation,
-                        &turn_execution,
-                        logical_generation_budget,
-                        &settled_state,
-                        &cancellation_token,
-                    ))
-                    .await?
-                    {
-                        BlockedPlanStop::Resume => continue 'sampling_loop,
-                        BlockedPlanStop::Finish(result) => return Ok(result),
-                        BlockedPlanStop::Continue => {}
-                    }
                     let needs_follow_up = decide_follow_up(
                         &mut state,
                         generation_budget_admission,
@@ -635,7 +602,7 @@ pub(crate) fn run_turn<'a>(
                     );
                     let ReconciledDelivery {
                         delivery_scope,
-                        carried_delivery,
+                        ready_delivery,
                         next_delivery_proof,
                     } = Box::pin(reconcile_held_delivery(
                         &state,
@@ -675,7 +642,7 @@ pub(crate) fn run_turn<'a>(
                         &request_baselines,
                         &request_signals,
                         &settled_state,
-                        carried_delivery,
+                        ready_delivery,
                         needs_follow_up,
                         has_pending_input,
                         logical_generation_budget,
@@ -793,7 +760,7 @@ pub(crate) fn run_turn<'a>(
                         if !matches!(repair, StopHookRepair::Repair)
                             && let Some(assessment) = &state.completion_assessment
                         {
-                            report_completion(&sess, &turn_context, &turn_execution, assessment).await;
+                            report_completion(&sess, &turn_context, assessment).await;
                         }
                         match repair {
                             StopHookRepair::Repair => continue 'sampling_loop,
@@ -813,7 +780,6 @@ pub(crate) fn run_turn<'a>(
                             hold_final_at_dispatch,
                             &turn_execution,
                             logical_generation_budget,
-                            authored_receipt_sealed,
                             &cancellation_token,
                         ))
                         .await?

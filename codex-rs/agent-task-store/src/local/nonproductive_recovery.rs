@@ -4,7 +4,6 @@ mod stalled_nudges;
 
 use super::*;
 use crate::NonproductiveRecovery;
-use crate::ProductivitySummary;
 use launch_bindings::delete_provisional_binding_tx;
 
 enum RecoveryTarget {
@@ -44,18 +43,13 @@ impl LocalAgentTaskStore {
         }
         // Retention takes the same SQLite write lock. Recheck here, not only
         // in the in-process coordinator, and respect even acknowledged rows.
-        if retained_terminal_exists_tx(&mut transaction, attempt.attempt_id, None).await? {
+        if retained_terminal_exists_tx(&mut transaction, attempt.attempt_id).await? {
             transaction.commit().await?;
             return Ok(NonproductiveRecovery::NotEligible);
         }
         let workspace_id = assignment_workspace_id_tx(&mut transaction, assignment_id).await?;
         let now = comparison_now();
-        let recovery_threshold_seconds = u64::try_from(
-            now.signed_duration_since(no_progress_before)
-                .num_seconds()
-                .max(0),
-        )
-        .unwrap_or(u64::MAX);
+        let idle_seconds = now.signed_duration_since(no_progress_before).num_seconds().max(0);
         let idle = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(
                 SELECT 1 FROM workspace_actors
@@ -75,30 +69,10 @@ impl LocalAgentTaskStore {
             transaction.commit().await?;
             return Ok(NonproductiveRecovery::NotEligible);
         }
-        let active_owned_operation_count =
-            active_validation_leases_tx(&mut transaction, attempt.attempt_id, now).await?;
-        if active_owned_operation_count > 0 {
-            transaction.commit().await?;
-            return Ok(NonproductiveRecovery::Suspended(ProductivitySummary {
-                active_owned_operation_count,
-                cancelled_expired_operation_count: 0,
-                recovery_threshold_seconds,
-                recovery_policy_version: crate::NONPRODUCTIVE_RECOVERY_POLICY_VERSION,
-            }));
-        }
-        let cancelled_expired_operation_count =
-            cancel_expired_validation_leases_tx(&mut transaction, attempt.attempt_id, now).await?;
         let receipt = receipts::abandoned_receipt(
             &assignment,
             &attempt,
-            format!(
-                "assignment abandoned after {recovery_threshold_seconds} seconds without meaningful progress (recovery policy v{})",
-                crate::NONPRODUCTIVE_RECOVERY_POLICY_VERSION
-            ),
-            vec![format!(
-                "nonproductive_recovery_policy_version={}",
-                crate::NONPRODUCTIVE_RECOVERY_POLICY_VERSION
-            )],
+            format!("assignment abandoned after {idle_seconds} seconds without meaningful progress"),
             now,
         );
         receipts::insert_receipt_tx(&mut transaction, &receipt).await?;
@@ -123,7 +97,6 @@ impl LocalAgentTaskStore {
             attempt.attempt_id,
             ObservationKind::Abandoned,
             "nonproductive assignment recovered by the typed heartbeat watcher".to_string(),
-            None,
         )
         .await?;
 
@@ -138,15 +111,7 @@ impl LocalAgentTaskStore {
         }
 
         transaction.commit().await?;
-        Ok(NonproductiveRecovery::Recovered {
-            receipt: Box::new(receipt),
-            productivity: ProductivitySummary {
-                active_owned_operation_count: 0,
-                cancelled_expired_operation_count,
-                recovery_threshold_seconds,
-                recovery_policy_version: crate::NONPRODUCTIVE_RECOVERY_POLICY_VERSION,
-            },
-        })
+        Ok(NonproductiveRecovery::Recovered(Box::new(receipt)))
     }
 
     /// Settle stalled work only if the attempt observed by the caller still owns
@@ -165,7 +130,7 @@ impl LocalAgentTaskStore {
                     RecoveryTarget::Stalled(expected_attempt_id),
                 )
                 .await;
-            if matches!(&result, Ok(NonproductiveRecovery::Recovered { .. })) {
+            if matches!(&result, Ok(NonproductiveRecovery::Recovered(_))) {
                 self.notify_wake_waiters();
             }
             result
@@ -187,7 +152,7 @@ impl LocalAgentTaskStore {
                 RecoveryTarget::Unstarted { owner },
             )
             .await;
-        if matches!(&result, Ok(NonproductiveRecovery::Recovered { .. })) { self.notify_wake_waiters(); }
+        if matches!(&result, Ok(NonproductiveRecovery::Recovered(_))) { self.notify_wake_waiters(); }
         result
     }
 

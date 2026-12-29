@@ -7,8 +7,6 @@ use crate::models::ImageDetail;
 
 pub const USER_INPUT_ITEM_ID_BASE: &str = "msg_user";
 
-// The state store retains arbitrary historical kind values. Only these
-// two identities are issued by live client admission.
 #[derive(Clone, Copy)]
 pub enum InputReceiptKind {
     Start,
@@ -46,36 +44,6 @@ pub const MAX_USER_INPUT_TEXT_CHARS: usize = 1 << 20;
 /// Aggregate UTF-8 attachment custody, independent of the inline instruction cap.
 /// Transport, queue and artifact retention limits still apply.
 pub const MAX_USER_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
-
-/// Compatibility for stored selections only. Never accept these as new wire input.
-pub fn discard_retired_selections(input: Option<&mut serde_json::Value>) -> bool {
-    let Some(items) = input.and_then(serde_json::Value::as_array_mut) else {
-        return false;
-    };
-    let count = items.len();
-    items.retain(|item| {
-        !(item.get("type").and_then(serde_json::Value::as_str) == Some("skill")
-            && item.get("name").is_some_and(serde_json::Value::is_string)
-            && item.get("path").is_some_and(serde_json::Value::is_string))
-    });
-    items.len() != count
-}
-
-/// Decode ordinary payloads directly, without a second JSON tree.
-/// Only a failed decode of a persisted record can enter compatibility handling.
-pub fn decode_stored_input<T: serde::de::DeserializeOwned>(
-    payload: &str,
-    migrate: impl FnOnce(&mut serde_json::Value) -> bool,
-) -> serde_json::Result<T> {
-    serde_json::from_str(payload).or_else(|original| {
-        let mut value = serde_json::from_str(payload)?;
-        if crate::json_members::has_unique_keys(payload, &value) && migrate(&mut value) {
-            serde_json::from_value(value)
-        } else {
-            Err(original)
-        }
-    })
-}
 
 /// User input
 #[non_exhaustive]
@@ -126,7 +94,7 @@ pub struct TextElement {
     /// Byte range in the parent `text` buffer that this element occupies.
     pub byte_range: ByteRange,
     /// Optional human-readable placeholder for the element, displayed in the UI.
-    placeholder: Option<String>,
+    pub placeholder: Option<String>,
 }
 
 impl TextElement {
@@ -135,27 +103,6 @@ impl TextElement {
             byte_range,
             placeholder,
         }
-    }
-
-
-    pub fn set_placeholder(&mut self, placeholder: Option<String>) {
-        self.placeholder = placeholder;
-    }
-
-    /// Transfers the range and stored placeholder without falling back to the text buffer.
-    ///
-    /// This must only be used inside `From<TextElement>` implementations on equivalent
-    /// protocol types where the source text is unavailable. Prefer `placeholder(text)`
-    /// everywhere else.
-    #[doc(hidden)]
-    pub fn _into_parts_for_conversion_only(self) -> (ByteRange, Option<String>) {
-        (self.byte_range, self.placeholder)
-    }
-
-    pub fn placeholder<'a>(&'a self, text: &'a str) -> Option<&'a str> {
-        self.placeholder
-            .as_deref()
-            .or_else(|| text.get(self.byte_range.start..self.byte_range.end))
     }
 }
 

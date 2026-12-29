@@ -34,14 +34,13 @@ use crate::retention::index::{
     capture_retention_token, reject_stale_delta, tool_output_root_for_directory,
 };
 use crate::retention::locks::retention_shared_lock_held;
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
 
 /// Upgrades an existing exact raw-output artifact into the canonical logical
-/// artifact without allocating another ID. The first segment stays the legacy
+/// artifact without allocating another ID. The first segment stays the raw
 /// `.log`; additional segments and metadata remain private to that ID.
 pub async fn attach_canonical_output_artifact(
     codex_home: &Path,
@@ -294,7 +293,6 @@ fn commit_attach_canonical_output_artifact(
         drop(_retention_permit);
         return staged.prepare_smaller(retained_bytes, deadline);
     }
-    #[cfg(windows)]
     let _cache_mutation = immutable_snapshot_cache::shared().mutating(&path);
     let retention_token = capture_retention_token(directory);
     let staged_segments = std::mem::take(&mut staged.segments);
@@ -327,7 +325,6 @@ fn commit_attach_canonical_output_artifact(
     }
     staged.owner.pending_segments_installed = true;
     let sidecar = logical_metadata_path(&path);
-    #[cfg(windows)]
     let _sidecar_cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&sidecar);
     let write = write_bytes_atomically(&sidecar, &staged.prepared.metadata_bytes);
     if let Err(err) = write {

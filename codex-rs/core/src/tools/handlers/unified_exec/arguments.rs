@@ -1,15 +1,12 @@
 //! Owns how exec_command arguments are decoded, repaired or refused.
 
 use codex_command_analysis::command_shape::CommandInvocation;
-use codex_protocol::models::AdditionalPermissionProfile;
+use codex_protocol::tool_failure::ToolFailure;
 use serde::Deserialize;
 
-use codex_protocol::models::SandboxPermissions;
 use crate::tools::handlers::parse_arguments;
 use super::observation_window::default_exec_yield_time_ms;
 
-const TIMEOUT_MS_IGNORED: &str =
-    "Ignored `timeout_ms`; `yield_time_ms` controls observation, not a process deadline.";
 const LOGIN_NEEDS_SCRIPT: &str =
     "`login=true` requires a script command; omit `login` or set it to false with program/args.";
 const YIELD_TIME_STRING_INTERPRETED: &str =
@@ -19,9 +16,8 @@ fn yield_time_adjusted(yield_time_ms: impl std::fmt::Display) -> String {
     format!("Adjusted `yield_time_ms` to {yield_time_ms}.")
 }
 
-fn exec_field_ignored(field: impl std::fmt::Display) -> String {
-    format!("Ignored unsupported exec_command field `{field}`.")
-}
+const ARTIFACT_ONLY_NEEDS_CODE_MODE: &str =
+    "Ignored `artifact_only_on_success`; it applies only to exec_command calls from Code Mode.";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawExecCommandArgs")]
@@ -38,31 +34,20 @@ pub(crate) struct ExecCommandArgs {
     pub(super) stall_timeout_requested: bool,
     pub(super) max_output_tokens: Option<usize>,
     pub(super) quiet_on_success: bool,
-    pub(super) sandbox_permissions: SandboxPermissions,
-    pub(super) additional_permissions: Option<AdditionalPermissionProfile>,
     pub(super) justification: Option<String>,
     pub(super) prefix_rule: Option<Vec<String>>,
-    pub(super) validation: Option<codex_protocol::validation::ValidationCommandContext>,
-    extra_argument_fields: Vec<ExtraExecArgumentField>,
+    /// The nested result projector reads this from the original payload.
+    artifact_only_requested: bool,
     argument_repairs: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-enum ExtraExecArgumentField {
-    Unsupported(String),
-    CodeModeProjection(String),
-}
-
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawExecCommandArgs {
-    #[serde(default, rename = "output_encoding")]
-    _output_encoding: Option<crate::tools::context::ExecOutputEncoding>,
     #[serde(default)]
     env: std::collections::HashMap<String, String>,
     #[serde(default)]
     cmd: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
     #[serde(default)]
     program: Option<String>,
     #[serde(default)]
@@ -71,7 +56,7 @@ struct RawExecCommandArgs {
     script_body: Option<String>,
     #[serde(default)]
     login: Option<bool>,
-    #[serde(default = "default_tty")]
+    #[serde(default)]
     tty: bool,
     #[serde(default)]
     pipe_stdin: bool,
@@ -86,16 +71,11 @@ struct RawExecCommandArgs {
     #[serde(default)]
     prefix_rule: Option<Vec<String>>,
     #[serde(default)]
-    validation: Option<codex_protocol::validation::ValidationCommandContext>,
-    // A hard deadline is never used to kill a command; the repair note says so.
-    #[serde(default)]
-    timeout_ms: Option<serde_json::Value>,
+    artifact_only_on_success: Option<bool>,
     #[serde(default)]
     stall_timeout_ms: Option<u64>,
     #[serde(default)]
     workdir: Option<String>,
-    #[serde(flatten)]
-    extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,31 +120,12 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
                 return Err("Invalid command environment: names must be nonempty and contain neither '=' nor NUL; values must not contain NUL.".into());
             }
         }
-        if raw.extra.contains_key("shell") {
-            return Err(super::super::SHELL_OVERRIDE_REMOVED.into());
-        }
-        let extra_argument_fields = raw
-            .extra
-            .into_iter()
-            .map(|(field, value)| {
-                // The nested result projector reads this from the original payload.
-                if field == "artifact_only_on_success" && value.is_boolean() {
-                    ExtraExecArgumentField::CodeModeProjection(field)
-                } else {
-                    ExtraExecArgumentField::Unsupported(field)
-                }
-            })
-            .collect();
         let mut argument_repairs = Vec::new();
-        if raw.timeout_ms.is_some() {
-            argument_repairs.push(TIMEOUT_MS_IGNORED.to_string());
-        }
 
         let command = CommandInvocation::from_parts(
             "exec_command",
             "cmd",
             raw.cmd.as_deref(),
-            raw.kind.as_deref(),
             raw.program.as_deref(),
             raw.args.as_deref(),
             raw.script_body.as_deref(),
@@ -175,7 +136,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
         }
         // Workdir resolution intentionally happens in a separate boundary pass
         // before the command arguments are decoded. It stays declared here so
-        // it is not reported as an unsupported field.
+        // it is not refused as an unknown field.
         let _workdir_resolved_at_boundary = &raw.workdir;
 
         // Native PowerShell parsing can wait on IPC. Deserialization also runs
@@ -211,13 +172,9 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             stall_timeout_requested: raw.stall_timeout_ms.is_some(),
             max_output_tokens: raw.max_output_tokens,
             quiet_on_success: raw.quiet_on_success,
-            // KD4 has no sandbox: every command already runs with full access.
-            sandbox_permissions: SandboxPermissions::UseDefault,
-            additional_permissions: None,
             justification: raw.justification,
             prefix_rule: raw.prefix_rule,
-            validation: raw.validation,
-            extra_argument_fields,
+            artifact_only_requested: raw.artifact_only_on_success.is_some(),
             argument_repairs,
         })
     }
@@ -225,15 +182,9 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
 
 impl ExecCommandArgs {
     pub(super) fn argument_notices(&self, nested: bool) -> impl Iterator<Item = String> + '_ {
-        self.extra_argument_fields
-            .iter()
-            .filter_map(move |field| match field {
-                ExtraExecArgumentField::CodeModeProjection(_) if nested => None,
-                ExtraExecArgumentField::Unsupported(field)
-                | ExtraExecArgumentField::CodeModeProjection(field) => {
-                    Some(exec_field_ignored(field))
-                }
-            })
+        (self.artifact_only_requested && !nested)
+            .then(|| ARTIFACT_ONLY_NEEDS_CODE_MODE.to_string())
+            .into_iter()
             .chain(self.argument_repairs.iter().cloned())
     }
 
@@ -246,18 +197,16 @@ impl ExecCommandArgs {
     }
 }
 
-pub(crate) fn validate_exec_command_arguments(arguments: &str) -> Result<(), String> {
+pub(crate) fn validate_exec_command_arguments(arguments: &str) -> Result<(), ToolFailure> {
     parse_arguments::<ExecCommandArgs>(arguments)
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.failure())
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ExecCommandEnvironmentArgs {
-    #[serde(default)]
-    pub(super) output_encoding: Option<crate::tools::context::ExecOutputEncoding>,
-    // Keep this raw until after environment selection; relative paths must be
-    // resolved against the selected environment cwd, not the process cwd.
+    // Keep this raw until the environment is ready; relative paths must be
+    // resolved against its cwd, not the process cwd.
     #[serde(default)]
     workdir: Option<String>,
 }
@@ -276,10 +225,3 @@ impl ExecCommandEnvironmentArgs {
             )
     }
 }
-
-fn default_tty() -> bool {
-    false
-}
-
-pub(in crate::tools::handlers) const SHELL_OVERRIDE_REMOVED: &str =
-    "`shell` is not supported; omit it. Script commands use the environment's PowerShell 7 executable.";

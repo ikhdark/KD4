@@ -196,7 +196,6 @@ SELECT
     threads.session_id,
     threads.forked_from_id,
     threads.rollout_parent_thread_id,
-    threads.legacy_name,
     "#,
     );
     builder.push(parent);

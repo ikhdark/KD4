@@ -258,19 +258,11 @@
   },
   "properties": {
     "pendingSubmissionsSuperseded": {
-      "description": "One pending submission superseded if its effective input changed, otherwise zero. Absent only when reading a response from a legacy server.",
-      "enum": [
-        0,
-        1,
-        null
-      ],
+      "description": "One pending submission superseded if its effective input changed, otherwise zero.",
       "format": "uint8",
-      "maximum": 255,
+      "maximum": 1.0,
       "minimum": 0,
-      "type": [
-        "integer",
-        "null"
-      ]
+      "type": "integer"
     },
     "queuedSubmission": {
       "allOf": [
@@ -278,10 +270,11 @@
           "$ref": "#/definitions/QueuedSubmission"
         }
       ],
-      "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput` supported and requested, `input` is empty in the reply only. Use the queue list for the authoritative pending submission."
+      "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput`, `input` is empty in the reply only. Use the queue list for the authoritative pending submission."
     }
   },
   "required": [
+    "pendingSubmissionsSuperseded",
     "queuedSubmission"
   ],
   "title": "ThreadQueueReplaceResponse",

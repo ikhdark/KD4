@@ -118,10 +118,8 @@ impl LogRetentionScope {
         for entry in entries {
             if let Some(thread_id) = entry.thread_id.as_ref() {
                 scope.thread_ids.insert(thread_id.clone());
-            } else if let Some(process_uuid) = entry.process_uuid.as_ref() {
-                scope.threadless_process_uuids.insert(process_uuid.clone());
             } else {
-                scope.has_threadless_null_process_uuid = true;
+                scope.threadless_process_uuids.insert(entry.process_uuid.clone());
             }
             if scope.key_limit_exceeded() {
                 return Self::for_reconciliation();
@@ -212,7 +210,7 @@ enum RetentionBatchResult {
 
 impl StateRuntime {
     pub(crate) fn record_log_retention_event(&self, event: LogRetentionEvent) {
-        crate::telemetry::record_log_retention_event(self.db_telemetry.as_deref(), event);
+        crate::telemetry::record_log_retention_event(event);
     }
 
     /// Run one bounded quantum, returning true only when all of its work is done.
@@ -236,7 +234,6 @@ impl StateRuntime {
                 }
                 .await;
                 crate::telemetry::record_log_phase(
-                    self.db_telemetry.as_deref(),
                     LogOperation::Retention,
                     LogPhase::Decision,
                     started.elapsed(),
@@ -282,7 +279,6 @@ impl StateRuntime {
                 let started = Instant::now();
                 let plan = plan_log_partition_size(&self.logs_pool, partition, &keys).await;
                 crate::telemetry::record_log_phase(
-                    self.db_telemetry.as_deref(),
                     LogOperation::Retention,
                     LogPhase::Decision,
                     started.elapsed(),
@@ -311,7 +307,6 @@ impl StateRuntime {
                         .load_reconciliation_page(partition, after.as_deref(), through)
                         .await;
                     crate::telemetry::record_log_phase(
-                        self.db_telemetry.as_deref(),
                         LogOperation::Retention,
                         LogPhase::Decision,
                         started.elapsed(),
@@ -421,7 +416,6 @@ impl StateRuntime {
         let started = Instant::now();
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Retention,
             LogPhase::PoolAcquire,
             started.elapsed(),
@@ -435,7 +429,6 @@ impl StateRuntime {
             .await
             .map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Retention,
             LogPhase::TransactionBegin,
             started.elapsed(),
@@ -457,7 +450,6 @@ impl StateRuntime {
             RetentionDeletion::Size(plan) => apply_log_partition_size_plan(&mut tx, plan).await,
         };
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Retention,
             LogPhase::Deletion,
             started.elapsed(),
@@ -467,7 +459,6 @@ impl StateRuntime {
         let started = Instant::now();
         let commit_result = tx.commit().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Retention,
             LogPhase::Commit,
             started.elapsed(),
@@ -502,7 +493,6 @@ impl StateRuntime {
         }
         .await;
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Retention,
             LogPhase::Vacuum,
             started.elapsed(),

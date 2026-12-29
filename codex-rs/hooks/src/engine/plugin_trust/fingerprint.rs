@@ -9,11 +9,16 @@ use std::fs;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
 use sha2::Digest;
 use sha2::Sha256;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 pub(in crate::engine) fn plugin_content_hash(
     root: &AbsolutePathBuf,
@@ -24,7 +29,6 @@ pub(in crate::engine) fn plugin_content_hash(
 }
 
 /// Stage bytes before fingerprinting the read-only copy itself.
-#[cfg(windows)]
 pub(in crate::engine) fn copy_bundle(
     root: &AbsolutePathBuf,
     destination: &Path,
@@ -70,16 +74,11 @@ fn walk_bundle(
             hash.update(name);
         }
         let metadata = fs::symlink_metadata(&path)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::other(format!(
-                    "plugin bundle contains a reparse point: {}",
-                    path.display()
-                )));
-            }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(format!(
+                "plugin bundle contains a reparse point: {}",
+                path.display()
+            )));
         }
         let target = destination
             .filter(|_| !relative_path.as_os_str().is_empty())
@@ -100,28 +99,17 @@ fn walk_bundle(
             pending.extend(entries.iter().rev().map(fs::DirEntry::path));
         } else if metadata.is_file() {
             super::ensure_active(cancelled)?;
-            let mut open_source = fs::OpenOptions::new();
-            open_source.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::{
-                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-                };
-                open_source.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ);
-            }
-            let source = open_source.open(&path)?;
+            let source = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ)
+                .open(&path)?;
             let opened = source.metadata()?;
             if !opened.is_file() {
                 return Err(io::Error::other("plugin entry changed while opening"));
             }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                if opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Err(io::Error::other("plugin entry changed into a reparse point"));
-                }
+            if opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::other("plugin entry changed into a reparse point"));
             }
             let length = opened.len();
             if let Some(hash) = &mut hash {

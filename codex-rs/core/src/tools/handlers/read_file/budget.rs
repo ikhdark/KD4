@@ -3,6 +3,7 @@
 use crate::tools::command_output_artifact::RECOVERY_AGGREGATE_TOKEN_CEILING;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
+use crate::tools::handlers::read_file::acquisition::SourceOwner;
 use std::sync::Arc;
 
 // Path-only reads are previews, not an implicit request to fill the context.
@@ -29,7 +30,7 @@ pub(super) async fn choose_budget(
     invocation: &ToolInvocation,
     script_consumer: bool,
     turn: &Arc<crate::TurnContext>,
-    environment_id: &str,
+    owner: SourceOwner,
     explicit_selection: bool,
 ) -> ReadBudget {
     let output_budget = match &invocation.source {
@@ -56,8 +57,7 @@ pub(super) async fn choose_budget(
         output_budget.saturating_sub(256)
     }
     .min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000));
-    let default_preview = !explicit_selection
-        && !matches!(environment_id, "host-context");
+    let default_preview = !explicit_selection && owner == SourceOwner::Workspace;
     let selection_ceiling = if default_preview {
         if script_consumer {
             token_ceiling

@@ -122,7 +122,7 @@ impl<'a> RetainedToolResultTokenLookup<'a> {
         let Some(items) = source.items.upgrade() else { return Ok(None) };
         let mut positions: [HashMap<String, Option<usize>>; 2] = Default::default();
         // Retain only lookup keys during diagnostics, not the raw history Arc.
-        // An ambiguous legacy ID takes the representation-checked fallback.
+        // An ambiguous ID takes the representation-checked fallback.
         for (index, item) in items.iter().enumerate() {
             checkpoint()?;
             if let Some((kind, false, call_id)) = crate::tool_occurrence::identity(item)

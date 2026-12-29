@@ -21,10 +21,9 @@ mod project;
 mod remote_control;
 mod thread;
 mod turn;
-mod windows_sandbox;
 mod error_info;
 mod approval_policy;
-mod legacy_sandbox;
+mod client_sandbox;
 
 pub use account::*;
 pub use apps::*;
@@ -47,5 +46,4 @@ pub use remote_control::*;
 pub use shared::*;
 pub use thread::*;
 pub use turn::*;
-pub use windows_sandbox::*;
 

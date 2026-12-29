@@ -295,9 +295,7 @@ impl UnifiedExecProcessManager {
         initial_exec_command_active: Arc<AtomicBool>,
         registration: &mut PendingProcessRegistration,
         classified_search: bool,
-        validation_launch: bool,
         validation_started_at: Option<Instant>,
-        validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<(), UnifiedExecError> {
         let command_execution_id = context
             .session
@@ -327,7 +325,6 @@ impl UnifiedExecProcessManager {
             hook_command,
             hook_cwd,
             tty,
-            validation_launch,
             managed_build_wait: managed_build_wait_key.map(|key| (key, false)),
             session: Arc::downgrade(&context.session),
             last_used: started_at,
@@ -389,7 +386,6 @@ impl UnifiedExecProcessManager {
                 tty,
                 classified_search,
                 validation_started_at,
-                validation_owner.transfer_to_watcher(),
                 append,
             );
             let reserved = store.reserved_process_slots.remove(&process_id);

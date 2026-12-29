@@ -9,7 +9,6 @@ use super::SubscriberWatchKey;
 use super::SubscriberWatchState;
 use super::WatchPath;
 use crate::event_paths::EventPathIndex;
-#[cfg(windows)]
 use crate::event_paths::windows_child_names_match;
 
 /// Returns the actual OS watch path and canonical match path for a request.
@@ -73,8 +72,7 @@ pub(super) fn guard_aliases(
         .filter_map(|(key, watch)| {
             let requested = key.requested.path.as_path();
             let canonical = watch.matched.path.as_path();
-            (key.namespace_guard && (cfg!(windows) || requested != canonical))
-                .then_some((requested, canonical))
+            key.namespace_guard.then_some((requested, canonical))
         })
         .collect()
 }
@@ -87,14 +85,13 @@ pub(super) fn canonical_guard_child(guards: &HashMap<&Path, &Path>, requested: &
 /// Maps backend reports into requested spellings through namespace guards.
 ///
 /// A native watch reports an entry in its directory's canonical spelling. When
-/// a request differs from that spelling above an alias on its path (a Windows
-/// path without `\\?\`, macOS `/var` for `/private/var`, or an alias inside an
-/// aliased directory), the report of that alias entry, such as a retarget,
-/// matches neither the requested namespace nor the canonical one, which is the
-/// alias's target. A guard pairs a requested directory with its canonical
-/// location, so it maps a report of that directory or of one of its entries
-/// back to the requested spelling. The result maps each requested-spelling
-/// path to the reports that name it.
+/// a request differs from that spelling above an alias on its path (a path
+/// without `\\?\` or an alias inside an aliased directory), the report of that
+/// alias entry, such as a retarget, matches neither the requested namespace nor
+/// the canonical one, which is the alias's target. A guard pairs a requested
+/// directory with its canonical location, so it maps a report of that directory
+/// or of one of its entries back to the requested spelling. The result maps each
+/// requested-spelling path to the reports that name it.
 pub(super) fn guard_mapped_event_paths<'a>(
     watched_paths: &HashMap<SubscriberWatchKey, SubscriberWatchState>,
     event_paths: &EventPathIndex<'a>,
@@ -122,7 +119,6 @@ pub(super) fn guard_mapped_event_paths<'a>(
                 if let Some(path) = event_paths.exact(&projected) {
                     mapped.entry(requested.to_path_buf()).or_default().push(path);
                 }
-                #[cfg(windows)]
                 if let Some(parent) = projected.parent()
                     && let Some(name) = projected.file_name()
                 {

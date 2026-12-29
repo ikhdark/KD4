@@ -1,9 +1,9 @@
 //! Implements the `codex doctor` diagnostic report.
 //!
 //! Doctor is intentionally read-mostly: checks inspect the current installation,
-//! configuration, authentication, terminal, state paths, and bounded reachability
+//! configuration, authentication, state paths, and bounded reachability
 //! probes without attempting repair or starting long-lived services. Each check
-//! returns a redacted, serializable row so the same data can back the human
+//! returns a redacted row so the same data can back the human
 //! summary and `--json` support report.
 //!
 //! A failing check should describe the problem and remediation, but it should not
@@ -18,11 +18,9 @@ use std::path::PathBuf;
 
 use crate::RootOptions;
 use clap::Parser;
-use codex_arg0::Arg0DispatchPaths;
 use codex_core::config::Config;
 use codex_core::config::find_codex_home_async;
 use codex_login::AuthManager;
-use codex_http_client::HttpClientFactory;
 use codex_login::load_auth_dot_json;
 use codex_utils_cli::CliConfigOverrides;
 use supports_color::Stream;
@@ -47,14 +45,12 @@ mod report;
 mod runtime;
 mod state;
 mod system;
-mod terminal;
 mod thread_inventory;
-mod title;
 mod updates;
 
 use auth::auth_check;
 use config::config_check;
-use config::sandbox_check;
+use config::permissions_check;
 use git::git_check;
 use installation::installation_check;
 use json::redacted_json_report;
@@ -65,14 +61,13 @@ use network::websocket_reachability_check;
 use output::HumanOutputOptions;
 use output::render_human_report;
 use progress::doctor_progress;
+use runtime::CURRENT_EXECUTABLE_LABEL;
 use runtime::runtime_check;
 use crate::doctor::companion_binaries::search_check;
 use state::fallback_state_check;
 use state::state_check;
 use system::system_check;
-use terminal::terminal_check;
 use thread_inventory::thread_inventory_check;
-use title::terminal_title_check;
 use updates::updates_check;
 use check_execution::run_async_check;
 use check_execution::run_sync_check;
@@ -98,7 +93,7 @@ pub struct DoctorCommand {
 
     /// Only verify runtime provenance and the local Desktop runtime, without loading config or probing services.
     #[arg(long, default_value_t = false)]
-    runtime_only: bool,
+    pub(crate) runtime_only: bool,
 
     /// Only show grouped check rows and the final count summary.
     #[arg(long, default_value_t = false)]
@@ -128,13 +123,8 @@ pub async fn run_doctor(
     command: DoctorCommand,
     root_config_overrides: CliConfigOverrides,
     interactive: &RootOptions,
-    arg0_paths: &Arg0DispatchPaths,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !command.runtime_only || interactive.cwd.is_none(),
-        "`--cd` is not supported for `codex doctor --runtime-only`"
-    );
-    let report = build_report(&command, root_config_overrides, interactive, arg0_paths).await;
+    let report = build_report(&command, root_config_overrides, interactive).await;
 
     if command.json {
         out_println!(
@@ -163,7 +153,6 @@ async fn build_report(
     command: &DoctorCommand,
     root_config_overrides: CliConfigOverrides,
     interactive: &RootOptions,
-    arg0_paths: &Arg0DispatchPaths,
 ) -> DoctorReport {
     let progress = doctor_progress(command.json);
     let mut checks = Vec::new();
@@ -204,7 +193,6 @@ async fn build_report(
     if command.runtime_only {
         progress.settle();
         return DoctorReport {
-            schema_version: 1,
             generated_at: generated_at(),
             overall_status: overall_status(&checks),
             codex_version: codex_utils_build_info::CODEX_VERSION.to_string(),
@@ -215,14 +203,13 @@ async fn build_report(
     checks.push(run_async_check("search", progress.clone(), search_check()).await);
 
     progress.begin("config");
-    let config_result = load_config(root_config_overrides, interactive, arg0_paths).await;
+    let config_result = load_config(root_config_overrides, interactive).await;
     match &config_result {
         Ok(config) => {
             let auth_manager =
                 AuthManager::shared_from_config(config).await;
             let blocking_config = config.clone();
             let blocking_progress = progress.clone();
-            let no_color = command.no_color;
             let blocking_checks = tokio::task::spawn_blocking(move || {
                 let config = &blocking_config;
                 let progress = blocking_progress;
@@ -233,11 +220,7 @@ async fn build_report(
                         auth_check(config, &stored_auth)
                     }),
                     run_sync_check("network", progress.clone(), network_check),
-                    run_sync_check("sandbox", progress.clone(), || sandbox_check(config)),
-                    run_sync_check("terminal", progress.clone(), || terminal_check(no_color)),
-                    run_sync_check("terminal title", progress.clone(), || {
-                        terminal_title_check(config)
-                    }),
+                    run_sync_check("permissions", progress.clone(), || permissions_check(config)),
                 ]
             });
             let (
@@ -255,19 +238,18 @@ async fn build_report(
                         .await
                         .expect("doctor blocking checks task panicked")
                 },
-                run_async_check("updates", progress.clone(), updates_check(config)),
+                run_async_check("updates", progress.clone(), updates_check()),
                 run_async_check(
                     "provider reachability",
                     progress.clone(),
                     provider_reachability_check(
-                        config.http_client_factory(),
                         config.openai_base_url.as_deref(),
                     ),
                 ),
                 run_async_check(
                     "websocket",
                     progress.clone(),
-                    websocket_reachability_check(config, Some(auth_manager)),
+                    websocket_reachability_check(Some(auth_manager)),
                 ),
                 run_async_check("MCP", progress.clone(), mcp_check(config)),
                 run_async_check("git", progress.clone(), git_check(config.cwd.as_path())),
@@ -282,9 +264,7 @@ async fn build_report(
                 config_check,
                 auth_check,
                 network_check,
-                sandbox_check,
-                terminal_check,
-                terminal_title_check,
+                permissions_check,
             ] = sync_checks;
             checks.extend([
                 config_check,
@@ -293,10 +273,8 @@ async fn build_report(
                 network_check,
                 websocket_check,
                 mcp_check,
-                sandbox_check,
-                terminal_check,
+                permissions_check,
                 git_check,
-                terminal_title_check,
                 state_check,
                 thread_inventory_check,
                 reachability_check,
@@ -314,17 +292,13 @@ async fn build_report(
                     CheckStatus::Fail,
                     "config could not be loaded",
                 )
-                .detail(err.to_string())
+                .detail(format!("{err:#}"))
                 .remediation("Fix the reported config error, then rerun codex doctor.")
             });
             let blocking_progress = progress.clone();
-            let no_color = command.no_color;
             let blocking_checks = tokio::task::spawn_blocking(move || {
                 (
                     run_sync_check("network", blocking_progress.clone(), network_check),
-                    run_sync_check("terminal", blocking_progress.clone(), || {
-                        terminal_check(no_color)
-                    }),
                     run_sync_check("state", blocking_progress, fallback_state_check),
                 )
             });
@@ -334,15 +308,14 @@ async fn build_report(
                 run_async_check(
                     "provider reachability",
                     progress.clone(),
-                    provider_reachability_check(HttpClientFactory::new(), None),
+                    provider_reachability_check(None),
                 ),
             );
-            let (network_check, terminal_check, state_check) =
+            let (network_check, state_check) =
                 blocking_checks.expect("doctor fallback blocking checks task panicked");
             checks.extend([
                 config_check,
                 network_check,
-                terminal_check,
                 git_check,
                 state_check,
                 reachability_check,
@@ -354,7 +327,6 @@ async fn build_report(
 
     let overall_status = overall_status(&checks);
     DoctorReport {
-        schema_version: 1,
         generated_at: generated_at(),
         overall_status,
         codex_version: codex_utils_build_info::CODEX_VERSION.to_string(),
@@ -369,10 +341,10 @@ fn read_probe_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn push_path_detail(details: &mut Vec<String>, label: &str, path: Option<&Path>) {
+fn push_current_executable_detail(details: &mut Vec<String>, path: Option<&Path>) {
     match path {
-        Some(path) => details.push(format!("{label}: {}", path.display())),
-        None => details.push(format!("{label}: none")),
+        Some(path) => details.push(format!("{CURRENT_EXECUTABLE_LABEL}: {}", path.display())),
+        None => details.push(format!("{CURRENT_EXECUTABLE_LABEL}: none")),
     }
 }
 

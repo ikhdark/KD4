@@ -120,14 +120,9 @@ pub(super) fn plugin_path_exists(path: &Path) -> io::Result<bool> {
 }
 
 fn is_ordinary_path(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
-            return false;
-        }
-    }
-    !metadata.is_symlink()
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && !metadata.is_symlink()
 }
 
 fn read_transaction_file(path: &Path, limit: u64) -> io::Result<Option<String>> {
@@ -151,7 +146,7 @@ pub(super) fn config_plugin_state(codex_home: &Path, target: &Path, key: &str) -
     let id = PluginId::parse(key).map_err(io::Error::other)?;
     let matches_component = |actual: Option<&std::ffi::OsStr>, expected: &str| {
         actual.and_then(std::ffi::OsStr::to_str).is_some_and(|actual| {
-            actual == expected || (cfg!(windows) && actual.eq_ignore_ascii_case(expected))
+            actual.eq_ignore_ascii_case(expected)
         })
     };
     if !matches_component(target.file_name(), id.plugin_name())

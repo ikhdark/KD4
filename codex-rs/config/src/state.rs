@@ -13,6 +13,7 @@ use crate::ConfigLayer;
 use crate::ConfigLayerMetadata;
 use crate::ConfigLayerSource;
 use crate::ProfileV2Name;
+use codex_features::FeatureOrigin;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -25,23 +26,11 @@ pub struct ConfigLayerEntry {
     pub config: TomlValue,
     pub version: String,
     pub disabled_reason: Option<String>,
-    raw_toml: Option<RawTomlLayer>,
+    raw_toml: Option<std::sync::Arc<str>>,
     hooks_config_folder_override: Option<AbsolutePathBuf>,
-    session_flag_overlay: Option<SessionFlagOverlay>,
-}
-
-// Preserve the common SessionFlags precedence and wire identity. Only the
-// startup diagnostic needs to distinguish overrides from thread config.
-#[derive(Debug, Clone, PartialEq)]
-enum SessionFlagOverlay {
-    ThreadConfig,
-    Request(Vec<Vec<String>>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct RawTomlLayer {
-    contents: std::sync::Arc<str>,
-    base_dir: AbsolutePathBuf,
+    /// Feature paths that an app-server request added to the CLI layer. Only the
+    /// startup diagnostic needs to tell the two apart.
+    request_feature_paths: Vec<Vec<String>>,
 }
 
 impl ConfigLayerEntry {
@@ -54,23 +43,16 @@ impl ConfigLayerEntry {
             disabled_reason: None,
             raw_toml: None,
             hooks_config_folder_override: None,
-            session_flag_overlay: None,
+            request_feature_paths: Vec::new(),
         }
-    }
-
-    pub(crate) fn thread_session(config: TomlValue) -> Self {
-        let mut entry = Self::new(ConfigLayerSource::SessionFlags, config);
-        entry.session_flag_overlay = Some(SessionFlagOverlay::ThreadConfig);
-        entry
     }
 
     pub fn new_with_raw_toml(
         name: ConfigLayerSource,
         config: TomlValue,
         raw_toml: impl Into<std::sync::Arc<str>>,
-        raw_toml_base_dir: AbsolutePathBuf,
     ) -> Self {
-        Self::new(name, config).with_raw_toml(raw_toml, raw_toml_base_dir)
+        Self::new(name, config).with_raw_toml(raw_toml)
     }
 
     pub fn new_disabled(
@@ -90,25 +72,13 @@ impl ConfigLayerEntry {
     pub(crate) fn with_raw_toml(
         mut self,
         contents: impl Into<std::sync::Arc<str>>,
-        base_dir: AbsolutePathBuf,
     ) -> Self {
-        self.raw_toml = Some(RawTomlLayer {
-            contents: contents.into(),
-            base_dir,
-        });
+        self.raw_toml = Some(contents.into());
         self
     }
 
-    pub fn raw_toml(&self) -> Option<&str> {
-        self.raw_toml_source().map(AsRef::as_ref)
-    }
-
     pub(crate) fn raw_toml_source(&self) -> Option<&std::sync::Arc<str>> {
-        self.raw_toml.as_ref().map(|raw_toml| &raw_toml.contents)
-    }
-
-    pub fn raw_toml_base_dir(&self) -> Option<&AbsolutePathBuf> {
-        self.raw_toml.as_ref().map(|raw_toml| &raw_toml.base_dir)
+        self.raw_toml.as_ref()
     }
 
     pub(crate) fn with_hooks_config_folder_override(
@@ -145,7 +115,7 @@ impl ConfigLayerEntry {
             ConfigLayerSource::User { file, .. } => file.parent(),
             ConfigLayerSource::Project { dot_codex_folder } => Some(dot_codex_folder.clone()),
             ConfigLayerSource::SessionFlags => None,
-            ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. } => None,
+            ConfigLayerSource::ManagedConfigToml { .. } => None,
         }
     }
 
@@ -186,8 +156,8 @@ pub struct ConfigLayerStack {
     /// layers.
     requirements: ConfigRequirements,
 
-    /// Raw requirements data as loaded from requirements.toml and legacy
-    /// sources. This preserves the original allow-lists so they can be
+    /// Raw requirements data as loaded from requirements.toml and
+    /// the managed sources. This preserves the original allow-lists so they can be
     /// surfaced via APIs.
     requirements_toml: ConfigRequirementsToml,
 
@@ -195,10 +165,7 @@ pub struct ConfigLayerStack {
     ignore_user_and_project_exec_policy_rules: bool,
 
     /// Startup warnings discovered while building this stack.
-    ///
-    /// `None` means the loader did not check for stack-level warnings, while
-    /// `Some(vec![])` means it checked and found nothing to report.
-    startup_warnings: Option<Vec<String>>,
+    startup_warnings: Vec<String>,
 
     /// Discovery results that were used to construct this exact layer stack.
     project_discovery: Option<ProjectDiscoveryContext>,
@@ -217,7 +184,7 @@ impl ConfigLayerStack {
             requirements,
             requirements_toml,
             ignore_user_and_project_exec_policy_rules: false,
-            startup_warnings: None,
+            startup_warnings: Vec::new(),
             project_discovery: None,
         })
     }
@@ -235,7 +202,7 @@ impl ConfigLayerStack {
     }
 
     pub(crate) fn with_startup_warnings(mut self, startup_warnings: Vec<String>) -> Self {
-        self.startup_warnings = Some(startup_warnings);
+        self.startup_warnings = startup_warnings;
         self
     }
 
@@ -245,14 +212,14 @@ impl ConfigLayerStack {
         self
     }
 
-    pub fn startup_warnings(&self) -> Option<&[String]> {
-        self.startup_warnings.as_deref()
+    pub fn startup_warnings(&self) -> &[String] {
+        &self.startup_warnings
     }
 
     /// Returns the active raw user config layer, if any.
     ///
     /// This does not merge other config layers or apply any requirements. When
-    /// a profile-v2 layer is active, this returns that profile layer rather than
+    /// a profile layer is active, this returns that profile layer rather than
     /// the base `$CODEX_HOME/config.toml` layer because the active layer is the
     /// writable target for profile-aware edits.
     pub fn get_active_user_layer(&self) -> Option<&ConfigLayerEntry> {
@@ -268,36 +235,6 @@ impl ConfigLayerStack {
         Some(file)
     }
 
-    /// Returns all user config layers in the requested precedence order.
-    ///
-    /// With profile-v2 enabled, `LowestPrecedenceFirst` returns the base user
-    /// config before the profile overlay, while `HighestPrecedenceFirst` returns
-    /// the profile overlay before the base user config.
-    pub fn get_user_layers(
-        &self,
-        ordering: ConfigLayerStackOrdering,
-        include_disabled: bool,
-    ) -> Vec<&ConfigLayerEntry> {
-        self.get_layers(ordering, include_disabled)
-            .into_iter()
-            .filter(|layer| matches!(layer.name, ConfigLayerSource::User { .. }))
-            .collect()
-    }
-
-    /// Returns whether any enabled ordinary layer defines `key` at its top level.
-    ///
-    /// This is a cheap presence check for callers that only need to decide whether
-    /// constructing the full merged config can affect their result.
-    pub fn enabled_layers_contain_top_level_key(&self, key: &str) -> bool {
-        self.layers.iter().any(|layer| {
-            !layer.is_disabled()
-                && layer
-                    .config
-                    .as_table()
-                    .is_some_and(|table| table.contains_key(key))
-        })
-    }
-
     pub fn requirements(&self) -> &ConfigRequirements {
         &self.requirements
     }
@@ -309,7 +246,7 @@ impl ConfigLayerStack {
     /// Creates a new [ConfigLayerStack] using the specified values to inject one
     /// user layer into the stack. If such a layer already exists, it is replaced;
     /// otherwise, it is inserted into the stack at the appropriate position
-    /// based on precedence rules. When the stack has both base and profile-v2
+    /// based on precedence rules. When the stack has both base and profile
     /// user layers, this updates only the layer whose file matches
     /// `config_toml`.
     pub fn with_user_config(&self, config_toml: &AbsolutePathBuf, user_config: TomlValue) -> Self {
@@ -354,34 +291,7 @@ impl ConfigLayerStack {
                 .filter(|(index, _)| Some(*index) != replaced_index)
                 .map(|(_, layer)| layer.clone()),
         );
-        self.with_inserted_user_layers(layers, [user_layer])
-    }
-
-    /// Returns a new stack with the user layers copied from `other`, preserving
-    /// every non-user layer already present in this stack.
-    pub fn with_user_layer_from(&self, other: &Self) -> Self {
-        let user_layers = other
-            .layers
-            .iter()
-            .filter(|layer| matches!(layer.name, ConfigLayerSource::User { .. }))
-            .cloned();
-        let layers = self
-            .layers
-            .iter()
-            .filter(|layer| !matches!(layer.name, ConfigLayerSource::User { .. }))
-            .cloned()
-            .collect::<Vec<_>>();
-        self.with_inserted_user_layers(layers, user_layers)
-    }
-
-    fn with_inserted_user_layers(
-        &self,
-        mut layers: Vec<ConfigLayerEntry>,
-        user_layers: impl IntoIterator<Item = ConfigLayerEntry>,
-    ) -> Self {
-        for user_layer in user_layers {
-            insert_layer_by_precedence(&mut layers, user_layer);
-        }
+        insert_layer_by_precedence(&mut layers, user_layer);
         let user_layer_index = layers
             .iter()
             .rposition(|layer| matches!(layer.name, ConfigLayerSource::User { .. }));
@@ -416,38 +326,34 @@ impl ConfigLayerStack {
     /// The app server appends request overrides to the CLI layer. Retain their
     /// parsed feature paths, never values, on that layer across session rebuilds.
     pub fn record_request_feature_overrides(&mut self, paths: Vec<Vec<String>>) {
-        if let Some(layer) = self.layers.iter_mut().find(|layer| {
-            matches!(layer.name, ConfigLayerSource::SessionFlags)
-                && !matches!(layer.session_flag_overlay, Some(SessionFlagOverlay::ThreadConfig))
-        }) {
-            layer.session_flag_overlay = Some(SessionFlagOverlay::Request(paths));
+        if let Some(layer) =
+            self.layers.iter_mut().find(|layer| matches!(layer.name, ConfigLayerSource::SessionFlags))
+        {
+            layer.request_feature_paths = paths;
         }
     }
 
-    /// Locate the highest-precedence declaration of an effective feature.
+    /// The highest layer under the user's control that sets this feature.
     /// Structured settings have only leaf entries in the general origins map.
-    pub fn feature_warning_origin(&self, key: &str) -> Option<String> {
+    pub fn feature_origin(&self, key: &str) -> FeatureOrigin {
+        // A request can replace the entire features table or set
+        // one feature (including a dotted subfield) within it.
+        let requested = |layer: &ConfigLayerEntry| layer.request_feature_paths.iter().any(|path| {
+            path.first().is_some_and(|root| root == "features")
+                && path.get(1).is_none_or(|feature| feature == key)
+        });
         let layer = self.layers.iter().rev().find(|layer| {
             !layer.is_disabled()
                 && layer.config.get("features").and_then(|table| table.get(key)).is_some()
-        })?;
-        match &layer.name {
-            ConfigLayerSource::User { profile: None, .. } => None,
-            ConfigLayerSource::SessionFlags => {
-                let producer = match &layer.session_flag_overlay {
-                    Some(SessionFlagOverlay::ThreadConfig) => "thread config",
-                    // A request can replace the entire features table or set
-                    // one feature (including a dotted subfield) within it.
-                    Some(SessionFlagOverlay::Request(paths))
-                        if paths.iter().any(|path| {
-                            path.first().is_some_and(|root| root == "features")
-                                && path.get(1).is_none_or(|feature| feature == key)
-                        }) => "app-server request",
-                    Some(SessionFlagOverlay::Request(_)) | None => "CLI overrides",
-                };
-                Some(format!("session-flags: {producer}"))
+                && !requested(layer)
+        });
+        match layer.map(|layer| &layer.name) {
+            None => FeatureOrigin::Client,
+            Some(ConfigLayerSource::User { profile: None, .. }) => FeatureOrigin::UserConfig,
+            Some(ConfigLayerSource::SessionFlags) => FeatureOrigin::Layer("the command line".into()),
+            Some(source) => {
+                FeatureOrigin::Layer(crate::format_config_layer_source(source, crate::CONFIG_TOML_FILE))
             }
-            source => Some(crate::format_config_layer_source(source, crate::CONFIG_TOML_FILE)),
         }
     }
 
@@ -515,7 +421,7 @@ impl ConfigLayerStack {
 }
 
 /// Insert after peers so later layers win within the same precedence tier.
-pub(crate) fn insert_layer_by_precedence(
+fn insert_layer_by_precedence(
     layers: &mut Vec<ConfigLayerEntry>,
     layer: ConfigLayerEntry,
 ) {

@@ -6,9 +6,9 @@ import type { McpServerStartupState } from "./McpServerStartupState";
 export type McpServerStatusUpdatedNotification = { threadId: string | null,
 /**
  * Correlates events from one attempt. A recovered connection may emit a
- * standalone Ready with a new attempt ID. Absent on older servers.
+ * standalone Ready with a new attempt ID.
  */
-startupAttemptId?: string,
+startupAttemptId: string,
 /**
  * Explicit queued refresh that initiated this startup, when applicable.
  */

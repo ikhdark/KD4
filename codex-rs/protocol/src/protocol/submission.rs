@@ -17,14 +17,12 @@ use ts_rs::TS;
 use crate::approvals::ElicitationAction;
 use crate::dynamic_tools::DynamicToolOutcome;
 use crate::mcp::RequestId;
-use crate::request_permissions::RequestPermissionsResponse;
 use crate::request_user_input::RequestUserInputResponse;
 use crate::user_input::UserInput;
 
 use super::ReviewDecision;
 pub use approval_policy::AskForApproval;
 pub use approval_policy::GranularApprovalConfig;
-pub use inter_agent_message::AgentProgressSnapshot;
 pub use inter_agent_message::InterAgentCommunication;
 pub use thread_listing::SortDirection;
 pub use thread_listing::ThreadRelationFilter;
@@ -156,19 +154,11 @@ pub enum Op {
         /// Turn id with `call_id`, or the event's per-prompt `response_key`
         /// without `call_id`. The first prompt also accepts a bare turn id.
         id: String,
-        /// Request item identity. Legacy turn-only answers are accepted only
+        /// Request item identity. An answer with only the turn ID is accepted only
         /// while the turn has issued exactly one request.
         call_id: Option<String>,
         /// User-provided answers.
         response: RequestUserInputResponse,
-    },
-
-    /// Resolve a request_permissions tool call.
-    RequestPermissionsResponse {
-        /// Call id for the in-flight request.
-        id: String,
-        /// User-granted permissions.
-        response: RequestPermissionsResponse,
     },
 
     /// Resolve a dynamic tool call request.
@@ -235,7 +225,6 @@ impl Op {
             Self::PatchApproval { .. } => "patch_approval",
             Self::ResolveElicitation { .. } => "resolve_elicitation",
             Self::UserInputAnswer { .. } => "user_input_answer",
-            Self::RequestPermissionsResponse { .. } => "request_permissions_response",
             Self::DynamicToolResponse { .. } => "dynamic_tool_response",
             Self::Compact => "compact",
             Self::ThreadRollback { .. } => "thread_rollback",

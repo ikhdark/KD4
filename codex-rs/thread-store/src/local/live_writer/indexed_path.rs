@@ -15,8 +15,8 @@ pub(in crate::local) async fn sync_materialized_rollout_path(
 ) -> ThreadStoreResult<()> {
     // Publication order already binds the caller to this writer generation.
     let rollout_path = recorder.rollout_path();
-    // Preserve the first maintenance trigger, which used to require a
-    // materialized rollout. After it, only a path mismatch can require repair.
+    // The first use of the state database starts deletion recovery, so it waits
+    // for a rollout on disk. After it, only a path mismatch can require repair.
     let first_observation = store.deletion_recovery.get().is_none();
     if first_observation && codex_rollout::existing_rollout_path(rollout_path).await.is_none() {
         return Ok(());

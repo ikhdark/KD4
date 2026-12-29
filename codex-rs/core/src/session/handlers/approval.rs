@@ -107,8 +107,7 @@ pub async fn patch_approval(sess: &Arc<Session>, id: String, decision: ReviewDec
         ReviewDecision::Abort => {
             let _ = sess.abort_turn_if_active(&originating_turn_id, TurnAbortReason::Interrupted).await;
         }
-        ReviewDecision::ApprovedExecpolicyAmendment { .. }
-        | ReviewDecision::NetworkPolicyAmendment { .. } => {
+        ReviewDecision::ApprovedExecpolicyAmendment { .. } => {
             warn!(target: super::LOG_TARGET, id, "policy amendments do not apply to patch approval");
             let _ = approval.send(ReviewDecision::Denied);
         }

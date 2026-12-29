@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use codex_async_utils::OrCancelExt;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::AcceptedFinalMessage;
@@ -22,12 +21,9 @@ use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::output_item_completion::FinalizedAssistantOutput;
 use crate::tools::context::SharedTurnDiffTracker;
-use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 
 use super::LOG_TARGET;
 use super::background_completions::BackgroundCommandCompletion;
-use super::generation_budget::LogicalGenerationBudget;
-use super::held_delivery::BlockedNativeDelivery;
 use super::loop_state::TurnLoopState;
 use super::request_policy::no_prose_authorized;
 
@@ -39,44 +35,20 @@ async fn collect_post_sampling_state<A, B>(
 }
 
 /// The progress this request made: its kinds, and whether there was any.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn settle_request_evidence(
     sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
+    turn_context: &TurnContext,
     turn_execution: &mut TurnExecutionControl,
     turn_diff_tracker: &SharedTurnDiffTracker,
     request_baselines: &SamplingRequestBaselines,
     request_signals: &SamplingRequestSignalCollector,
     settled_state: &SamplingRequestSettledState,
     background_completions: &[BackgroundCommandCompletion],
-    required_tool_terminal: &Option<RequiredToolTerminal>,
-    generation_request: &GenerationRequestDisposition,
-    model_needs_follow_up: bool,
-    logical_generation_budget: &LogicalGenerationBudget,
-    prior_delivery: &Option<BlockedNativeDelivery>,
-    authored_receipt_sealed: impl Fn() -> bool,
-    cancellation_token: &CancellationToken,
-) -> CodexResult<(Vec<TurnTimingProgressKind>, bool)> {
+) -> (Vec<TurnTimingProgressKind>, bool) {
     // A worker's completed receipt closes its coverage row here,
     // before this boundary reads the plan debt.
     sess.settle_completed_delegations().await;
-    // An authored answer does not settle host-anchored input.
-    let plan = sess.services.plan_store.execution_snapshot().await;
-    if !authored_receipt_sealed()
-        && plan.as_ref().is_some_and(|plan| !plan.validation_receipts.is_empty())
-    {
-        let completion_possible = required_tool_terminal.is_some()
-            || generation_request.terminal_completion_only
-            || !model_needs_follow_up
-            || !logical_generation_budget.has_regular_generation_capacity()
-            || prior_delivery.is_some()
-            || request_signals.has_native_completion_candidate();
-        turn_execution.refresh_plan_for_settlement(
-            sess, turn_context, plan, completion_possible,
-        ).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
-    } else {
-        turn_execution.refresh_plan(plan);
-    }
+    turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
     let fresh_failure = turn_execution.settle(request_signals, background_completions);
     turn_context.interventions.generation_completed();
     let rework_only = if fresh_failure || request_baselines.has_patch_effect(settled_state) {
@@ -95,7 +67,7 @@ pub(super) async fn settle_request_evidence(
             .turn_timing_state
             .record_steering_outcome(guard.steering_kind(), changed);
     }
-    Ok((progress_kinds, progressed))
+    (progress_kinds, progressed)
 }
 
 pub(super) struct SampledOutput {

@@ -10,7 +10,6 @@ use codex_config::CloudConfigFragment;
 use codex_config::CloudConfigTomlBundle;
 use codex_config::CloudRequirementsFragment;
 use codex_config::CloudRequirementsTomlBundle;
-use codex_http_client::HttpClientFactory;
 use codex_login::default_client::get_codex_user_agent;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,9 +51,9 @@ pub(crate) struct BackendBundleClient {
 }
 
 impl BackendBundleClient {
-    pub(crate) fn new(base_url: String, http_client_factory: HttpClientFactory) -> Self {
+    pub(crate) fn new(base_url: String) -> Self {
         Self {
-            client: BackendClient::new(base_url, http_client_factory),
+            client: BackendClient::new(base_url),
         }
     }
 

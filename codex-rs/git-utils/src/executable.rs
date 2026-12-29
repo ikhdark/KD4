@@ -37,12 +37,6 @@ pub async fn git_executable_async() -> &'static Path {
     }
 }
 
-#[cfg(not(windows))]
-fn resolve_git_executable() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(windows)]
 fn resolve_git_executable() -> Option<PathBuf> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let policy = CapturePolicy {
@@ -63,7 +57,6 @@ fn resolve_git_executable() -> Option<PathBuf> {
     (Instant::now() < deadline).then_some(path)
 }
 
-#[cfg(windows)]
 fn executable_from_exec_path(output: &[u8]) -> Option<PathBuf> {
     let text = std::str::from_utf8(output)
         .ok()?

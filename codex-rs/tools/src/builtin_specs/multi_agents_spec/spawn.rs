@@ -15,13 +15,12 @@ const SPAWN_AGENT_COMMON: &str = concat!(
     "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
     "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
     "Model and reasoning effort are inherited, and the root's current service tier always applies; name no role, model, effort or tier.\n",
-    "Edits need an explicit nonempty write_scope. For a single nonrecursive file the host adds a missing current inspection to your criteria and reports it in effective_capabilities.task_contract.generated_criteria. ",
-    "Otherwise include source_inspection for an owned file. ",
+    "Edits need a nonempty write_scope; the host records every change in it. ",
     "Never infer write authority from natural-language instructions. ",
     "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
-    "Use report_only for findings and reports of permitted builds, benchmarks and behavior observations; ask for raw evidence and exact inputs. ",
-    "Report-only criteria do not replace required native proof or verification at the affected consumer.\n",
-    r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs"}],"write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"edit","text":"Inspect the full current src/parser.rs after editing.","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}},{"id":"findings","text":"Report what changed, with exact inputs and raw evidence.","evidence_policy":{"kind":"report_only"}}],"stop_condition":"<when to stop>"}}}"#,
+    "Write each criterion as an observable result and ask for raw evidence and exact inputs. ",
+    "Reported results do not replace verification at the affected consumer.\n",
+    r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"fix","text":"<observable result>"}]}}}"#,
 );
 const SPAWN_AGENT_BATCH: &str = concat!(
     "\nFor several workers pass arguments.assignments, an array of these argument objects without the operation wrapper. ",
@@ -43,26 +42,21 @@ const SPAWN_TASK_NAME: &str =
 const SPAWN_ASSIGNMENTS: &str =
     "Independent ready spawns, each with its own task_name and assignment. Use distinct task names.";
 const SPAWN_CWD: &str =
-    "Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.";
+    "Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the parent's cwd. This does not add workspace roots or broaden inherited permissions.";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SpawnAgentToolOptions {
-    pub hide_agent_metadata: bool,
-    pub usage_hint_text: Option<String>,
     pub single_assignment_only: bool,
 }
 
 pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "spawn_agent".to_string(),
-        description: spawn_agent_tool_description_v2(
-            options.usage_hint_text,
-            options.single_assignment_only,
-        ),
+        description: spawn_agent_tool_description_v2(options.single_assignment_only),
         strict: false,
         defer_loading: None,
         parameters: spawn_agent_input_schema_v2(options.single_assignment_only),
-        output_schema: Some(spawn_agent_output_schema_v2(options.hide_agent_metadata).into()),
+        output_schema: Some(spawn_agent_output_schema_v2().into()),
     })
 }
 
@@ -121,24 +115,16 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
 
 // Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
 // and assignment guidance belongs to protocol/src/agent_execution_guidance.rs.
-fn spawn_agent_tool_description_v2(
-    usage_hint_text: Option<String>,
-    single_assignment_only: bool,
-) -> String {
+fn spawn_agent_tool_description_v2(single_assignment_only: bool) -> String {
     let form = if single_assignment_only {
         SPAWN_AGENT_SINGLE
     } else {
         SPAWN_AGENT_BATCH
     };
-    let mut description = format!("{SPAWN_AGENT_COMMON}{form}{SPAWN_AGENT_HANDOFF}");
-    if let Some(usage_hint_text) = usage_hint_text {
-        description.push('\n');
-        description.push_str(&usage_hint_text);
-    }
-    description
+    format!("{SPAWN_AGENT_COMMON}{form}{SPAWN_AGENT_HANDOFF}")
 }
 
-pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
+pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2() -> Value {
     let integration_plan = json!({
         "type": "string",
         "enum": ["single_writer", "root_owned"]
@@ -155,7 +141,7 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
         "required": ["write_scope", "read_scope"],
         "additionalProperties": false
     });
-    let mut spawned = json!({
+    let spawned = json!({
         "type": "object",
         "properties": {
             "task_name": {"type": "string"},
@@ -163,7 +149,6 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
             "attempt_id": {"type": "string"},
             "integration_plan": integration_plan,
             "coverage_id": {"type": "string"},
-            "effective_capabilities": {"type": "object"},
             "overlap_warnings": {
                 "type": "array",
                 "items": {
@@ -174,22 +159,19 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
                         "task_name": {"type": ["string", "null"]},
                         "agent_path": {"type": ["string", "null"]},
                         "thread_id": {"type": ["string", "null"]},
-                        "kind": {"enum": ["write_scope_conflict", "read_write_dependency", "contract_overlap"]},
+                        "kind": {"enum": ["write_scope_conflict", "read_write_dependency"]},
                         "objective_matches": {"type": "boolean"},
                         "deliverable_overlap": {"type": "boolean"},
-                        "contract_overlap": {"type": "boolean"},
-                        "scope_overlap": {"type": "boolean"},
                         "existing_write_scope": write_scope,
                         "requested_write_scope": write_scope,
                         "existing_write_requested_read": dependency,
                         "requested_write_existing_read": dependency,
                         "next_action": {"type": "string"}
                     },
-                    "required": ["assignment_id", "attempt_id", "task_name", "agent_path", "thread_id", "kind", "objective_matches", "deliverable_overlap", "contract_overlap", "scope_overlap", "next_action"],
+                    "required": ["assignment_id", "attempt_id", "task_name", "agent_path", "thread_id", "kind", "objective_matches", "deliverable_overlap", "next_action"],
                     "oneOf": [
                         {"properties": {"kind": {"const": "write_scope_conflict"}}, "required": ["existing_write_scope", "requested_write_scope"]},
-                        {"properties": {"kind": {"const": "read_write_dependency"}}, "anyOf": [{"required": ["existing_write_requested_read"]}, {"required": ["requested_write_existing_read"]}]},
-                        {"properties": {"kind": {"const": "contract_overlap"}}}
+                        {"properties": {"kind": {"const": "read_write_dependency"}}, "anyOf": [{"required": ["existing_write_requested_read"]}, {"required": ["requested_write_existing_read"]}]}
                     ],
                     "additionalProperties": false
                 }
@@ -198,10 +180,6 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
         "required": ["task_name", "assignment_id", "attempt_id", "integration_plan", "overlap_warnings"],
         "additionalProperties": false
     });
-    if !hide_agent_metadata {
-        spawned["properties"]["nickname"] = json!({"type": ["string", "null"]});
-        spawned["required"] = json!(["task_name", "nickname", "assignment_id", "attempt_id", "integration_plan", "overlap_warnings"]);
-    }
     json!({
         "type": "object",
         "oneOf": [

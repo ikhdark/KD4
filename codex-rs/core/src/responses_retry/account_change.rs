@@ -49,7 +49,8 @@ pub(crate) async fn wait_for_account_change(
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    if !is_interactive_recovery(&turn_context.session_source) {
+    // A scripted model, including a worker, never dispatches to an account.
+    if sess.services.offline_tools.is_some() || !is_interactive_recovery(&turn_context.session_source) {
         return Ok(false);
     }
     let Some(auth_manager) = turn_context.provider.auth_manager() else {

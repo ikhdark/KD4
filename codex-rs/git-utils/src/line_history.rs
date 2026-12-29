@@ -15,14 +15,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::blame::ATTRIBUTES_PREVENT_ATTRIBUTION;
-use crate::blame::BlameRange;
-use crate::blame::BlameSource;
-use crate::blame::NOT_A_REGULAR_FILE;
-use crate::blame::require_owned_untracked_path;
-use crate::blame::read_working_file;
 use crate::git_path::relative_git_path;
-use crate::inspection::repository_root;
+use crate::git_path::repository_root;
 use crate::operations::GitCommandControl;
 use crate::operations::read::read_git;
 use crate::operations::read::read_git_command;
@@ -30,20 +24,28 @@ use crate::operations::read::git_diagnostic;
 use crate::operations::read::spawn_git_read;
 use crate::revision::resolve_read_revision;
 use crate::revision::valid_oid;
+use crate::working_file::read_working_file;
+use crate::working_file::require_owned_untracked_path;
 use line_log::LineSpan;
 use mapping::FileLines;
+use mapping::LineRange;
 use mapping::LineSegment;
 pub use mapping::SegmentKind;
 
 pub const MAX_HISTORY_RANGES: usize = 64;
 /// Hunk text of one call when the caller names no budget.
 pub const DEFAULT_HISTORY_PATCH_BYTES: usize = 16 * 1024;
+pub const MAX_HISTORY_PATCH_BYTES: usize = 128 * 1024;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const PARALLEL_ROWS: usize = 4;
 /// Rows stop this long before the operation deadline, so that finished rows are still delivered.
 const ROW_DEADLINE_MARGIN: Duration = Duration::from_secs(4);
 
+/// The commit whose lines the working tree is compared with.
+const BASELINE_REVISION: &str = "HEAD";
+const NOT_A_REGULAR_FILE: &str = "line history requires a regular file, not a tree, symlink or submodule";
+const ATTRIBUTES_PREVENT_ATTRIBUTION: &str = "line history is unavailable for files with filter, working-tree-encoding or ident attributes";
 const RANGE_FORM: &str = "a range needs one-based inclusive lines with start <= end";
 const NUL_BYTES: &str = "line history requires text without NUL bytes";
 const FILE_TOO_LARGE: &str = "line history exceeds the 8 MiB file limit";
@@ -64,8 +66,6 @@ pub struct HistoryRange {
 
 pub struct LineHistoryRequest {
     pub ranges: Vec<HistoryRange>,
-    pub revision: String,
-    pub source: BlameSource,
     pub max_patch_bytes: usize,
 }
 
@@ -126,8 +126,6 @@ pub struct LineHistoryRow {
 #[derive(Serialize)]
 pub struct LineHistoryResult {
     pub repository_root: Option<PathBuf>,
-    pub revision: String,
-    pub source: BlameSource,
     pub commit_oid: Option<String>,
     /// True when Git's local history is cut off, so the oldest commits may not be origins.
     pub shallow: bool,
@@ -150,8 +148,6 @@ pub async fn line_history(
     spawn_git_read(move |control| {
         let mut result = LineHistoryResult {
             repository_root: None,
-            revision: request.revision,
-            source: request.source,
             commit_oid: None,
             shallow: false,
             history_complete: false,
@@ -170,7 +166,6 @@ pub async fn line_history(
 struct Baseline {
     root: PathBuf,
     commit: String,
-    source: BlameSource,
     /// Regular files at the commit by path; None for another kind of entry.
     entries: BTreeMap<String, Option<String>>,
     /// Paths whose working bytes differ from the committed form by a conversion.
@@ -187,7 +182,7 @@ fn capture(
 ) -> Result<(), String> {
     let root = repository_root(cwd, control)?;
     result.repository_root = Some(root.clone());
-    let commit = resolve_read_revision(&root, &result.revision, control)?;
+    let commit = resolve_read_revision(&root, BASELINE_REVISION, control)?;
     result.commit_oid = Some(commit.clone());
     result.shallow =
         read_git(&root, &["rev-parse", "--is-shallow-repository"], 1024, control)?.trim() == "true";
@@ -200,7 +195,6 @@ fn capture(
     let baseline = Baseline {
         entries: baseline_entries(&root, &commit, &paths, control)?,
         converted: converted_paths(&root, &paths, control)?,
-        source: result.source,
         control: control.ending_before(ROW_DEADLINE_MARGIN),
         root,
         commit,
@@ -356,17 +350,10 @@ impl Baseline {
             Some(None) => return Err(unavailable(NOT_A_REGULAR_FILE.into())),
             None => None,
         };
-        let working = if self.source == BlameSource::WorkingTree {
-            self.working_bytes(path, committed.is_some()).map_err(unavailable)?
-        } else {
-            None
-        };
+        let working = self.working_bytes(path, committed.is_some()).map_err(unavailable)?;
         match (committed, working) {
             (None, None) => Err((LineHistoryStatus::PathNotFound, NOT_AT_COMMIT.into())),
-            (Some(committed), None) => Ok(FileLines::committed(
-                committed,
-                self.source == BlameSource::WorkingTree,
-            )),
+            (Some(committed), None) => Ok(FileLines::deleted_file(committed)),
             (committed, Some(working)) => Ok(FileLines::working(committed, working)),
         }
     }
@@ -418,7 +405,7 @@ fn committed_spans(segments: &[LineSegment]) -> Vec<LineSpan> {
     let mut own: Option<LineSpan> = None;
     let mut moved = Vec::new();
     for segment in segments {
-        let (Some(path), Some(BlameRange { start, end })) =
+        let (Some(path), Some(LineRange { start, end })) =
             (&segment.committed_path, &segment.committed)
         else {
             continue;

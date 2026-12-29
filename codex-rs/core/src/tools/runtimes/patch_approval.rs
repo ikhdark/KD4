@@ -15,7 +15,6 @@ use crate::tools::sandboxing::with_cached_approval;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize)]
 pub(crate) struct ApplyPatchApprovalKey {
-    environment_id: String,
     approval_scope_id: String,
     path: PathUri,
 }
@@ -25,25 +24,24 @@ pub(crate) struct ApplyPatchApprovalKey {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize)]
 struct ApplyPatchEscalationApprovalKey(ApplyPatchApprovalKey);
 
+/// "Allow, don't ask again" holds per file: the patch counts as approved for the
+/// session only if all keys are, and a later patch of some of them is covered.
+fn approval_keys(req: &ApplyPatchRequest) -> Vec<ApplyPatchApprovalKey> {
+    req.file_paths
+        .iter()
+        .cloned()
+        .map(|path| ApplyPatchApprovalKey {
+            approval_scope_id: req
+                .turn_environment
+                .environment
+                .approval_scope_id()
+                .to_string(),
+            path,
+        })
+        .collect()
+}
+
 impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
-    type ApprovalKey = ApplyPatchApprovalKey;
-
-    fn approval_keys(&self, req: &ApplyPatchRequest) -> Vec<Self::ApprovalKey> {
-        req.file_paths
-            .iter()
-            .cloned()
-            .map(|path| ApplyPatchApprovalKey {
-                environment_id: req.turn_environment.environment_id.clone(),
-                approval_scope_id: req
-                    .turn_environment
-                    .environment
-                    .approval_scope_id()
-                    .to_string(),
-                path,
-            })
-            .collect()
-    }
-
     fn start_approval_async<'a>(
         &'a mut self,
         req: &'a ApplyPatchRequest,
@@ -53,12 +51,9 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
         let turn = ctx.turn;
         let call_id = ctx.call_id.to_string();
         let retry_reason = ctx.retry_reason.clone();
-        let approval_keys = self.approval_keys(req);
+        let approval_keys = approval_keys(req);
         let changes = req.changes.clone();
         Box::pin(async move {
-            if req.permissions_preapproved && retry_reason.is_none() {
-                return ApprovalResolution::preapproved();
-            }
             if let Some(reason) = retry_reason {
                 let escalation_approval_keys = approval_keys
                     .into_iter()
@@ -75,7 +70,6 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
                                 call_id,
                                 changes,
                                 Some(reason),
-                                /*grant_root*/ None,
                             )
                             .await
                     },
@@ -90,7 +84,7 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
                 || async move {
                     session
                         .request_patch_approval(
-                            turn, call_id, changes, /*reason*/ None, /*grant_root*/ None,
+                            turn, call_id, changes, /*reason*/ None,
                         )
                         .await
                 },
@@ -100,14 +94,8 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
     }
 
     // apply_patch approvals are decided upstream by assess_patch_safety.
-    //
-    // This override ensures the orchestrator runs the patch approval flow when required instead
-    // of falling back to the global exec approval policy.
-    fn exec_approval_requirement(
-        &self,
-        req: &ApplyPatchRequest,
-    ) -> Option<ExecApprovalRequirement> {
-        Some(req.exec_approval_requirement.clone())
+    fn exec_approval_requirement<'a>(&self, req: &'a ApplyPatchRequest) -> &'a ExecApprovalRequirement {
+        &req.exec_approval_requirement
     }
 
     fn permission_request_payload(

@@ -171,7 +171,7 @@ pub(super) async fn collect_compaction_output(
                 {
                     sess.record_refusal_quota(turn, limit).await;
                 }
-                return Err(error);
+                return Err(if error.is_overload_refusal() { error.into_response_error() } else { error });
             }
         };
         let _model_stream_processing_timing_guard =

@@ -61,7 +61,6 @@ impl Eq for TextChunk {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Capture {
-    clock: Option<String>,
     capture_id: String,
     events: Vec<Value>,
     requested: BTreeSet<String>,
@@ -107,12 +106,11 @@ impl Capture {
         self.events.push(row);
     }
 
-    pub(super) fn start(&mut self, at_ns: u128, clock: Option<&str>) {
+    pub(super) fn start(&mut self, at_ns: u128) {
         if self.started {
             self.invalid = true;
             return;
         }
-        self.clock = clock.map(str::to_owned);
         self.capture_id = uuid::Uuid::new_v4().to_string();
         self.started = true;
         self.event(at_ns, TraceEvent::TurnStarted, None);
@@ -213,7 +211,6 @@ impl Capture {
         inventory_complete: bool,
     ) -> Option<Arc<ClosedTrace>> {
         if !self.started
-            || self.clock.is_none()
             || thread.is_empty()
             || thread.len() > 256
             || turn.is_empty()
@@ -265,7 +262,6 @@ impl Capture {
                 ungated,
                 inventory_complete,
                 complete,
-                clock: self.clock.clone(),
                 capture_id: self.capture_id.clone(),
                 invalid: self.invalid,
                 dropped: self.dropped,
@@ -323,7 +319,6 @@ struct FrozenTrace {
     ungated: bool,
     inventory_complete: bool,
     complete: bool,
-    clock: Option<String>,
     capture_id: String,
     invalid: bool,
     dropped: u64,
@@ -351,7 +346,7 @@ impl FrozenTrace {
         // Move the event array into the packet rather than cloning it.
         let events = Value::Array(self.events);
         let mut packet = json!({"version":1, "thread_id":self.thread, "complete":self.complete,
-            "clock_id":self.clock, "sequence_domain":self.capture_id,
+            "clock_id":codex_protocol::timing::process_clock_domain_id(), "sequence_domain":self.capture_id,
             "turn_inventory_complete":self.complete, "capabilities":capabilities, "events":null,
             "source":"kd4_native_accepted_tool_lifecycle",
             "call_identity_basis":"native_execution_id_not_reused_wire_call_id",
@@ -457,7 +452,7 @@ impl TurnTimingState {
     pub fn begin_text_delivery_stream(&self) -> bool {
         let mut state = self.state();
         let capture = &mut state.measurements.app_server;
-        if !capture.started || capture.closed.is_some() || capture.clock.is_none() {
+        if !capture.started || capture.closed.is_some() {
             return false;
         }
         let started = &mut capture.text_delivery.summary.streams_started;

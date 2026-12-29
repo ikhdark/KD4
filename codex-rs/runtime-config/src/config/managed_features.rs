@@ -11,8 +11,7 @@ use codex_config::Sourced;
 use codex_config::config_toml::ConfigToml;
 use codex_features::Feature;
 use codex_features::Features;
-use codex_features::feature_requirement_for_key;
-use codex_features::user_settable_feature_for_key;
+use codex_features::feature_for_key;
 
 /// Wrapper around [`Features`] which enforces constraints defined in
 /// `FeatureRequirementsToml` and provides normalization to ensure constraints
@@ -154,7 +153,7 @@ fn parse_feature_requirements(
         .entries
         .into_iter()
         .map(|(key, enabled)| {
-            let feature = feature_requirement_for_key(&key).ok_or_else(|| {
+            let feature = feature_for_key(&key).ok_or_else(|| {
                 // A mandatory requirement that this build cannot enforce is
                 // not permission to proceed without it.
                 std::io::Error::new(
@@ -172,7 +171,7 @@ fn explicit_feature_settings_in_config(cfg: &ConfigToml) -> Vec<(String, Feature
 
     if let Some(features) = cfg.features.as_ref() {
         for (key, enabled) in features.iter_entries() {
-            if let Some(feature) = user_settable_feature_for_key(key) {
+            if let Some(feature) = feature_for_key(key) {
                 explicit_settings.push((format!("features.{key}"), feature, enabled));
             }
         }

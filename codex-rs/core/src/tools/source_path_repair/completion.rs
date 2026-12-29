@@ -78,12 +78,6 @@ const RECEIPT_STILL_QUEUED: &str =
 const MAX_PENDING: usize = 128;
 const MAX_ENDPOINTS: usize = 4 * super::FILE_LIMIT;
 
-pub(super) const fn managed(_turn: &TurnContext) -> bool {
-    // Match the Windows publication boundary; changing an unrelated feature
-    // profile must never suppress the associated completion obligations.
-    cfg!(windows)
-}
-
 fn hash(text: Option<&str>) -> Option<Hash> {
     text.map(|text| Sha256::digest(text.as_bytes()).into())
 }
@@ -96,11 +90,6 @@ async fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> O
             f()
         }).await.ok()
     }).await.ok().flatten()
-}
-
-fn can_read(turn: &TurnContext) -> bool {
-    turn.file_system_sandbox_policy().has_full_disk_read_access()
-        && !matches!(turn.permission_profile(), codex_protocol::models::PermissionProfile::External { .. })
 }
 
 /// Final producer-side checkpoint, after any effectful completion hooks and
@@ -123,9 +112,6 @@ pub(crate) async fn settle_completion(session: &Session, turn: &TurnContext) -> 
         }
         if pending.entries.is_empty() {
             return None;
-        }
-        if !can_read(turn) {
-            return Some("the selected policy does not admit current managed-patch reconciliation".into());
         }
         (pending.version, pending.observation_version, pending.entries.clone(), pending.observed.clone())
     };

@@ -1,16 +1,24 @@
 //! Bind runtime evidence and held answers to the current work and its published endpoints.
 
 mod behavior;
-mod harness;
+mod beside;
+mod deletions;
+mod project;
 mod route;
+mod runnable;
 mod runtime_gap;
 mod unfinished_work;
 
+pub(crate) use beside::is_beside;
+pub(crate) use beside::may_continue_work;
+pub(crate) use beside::remember_start;
 pub(super) use route::first_run_route;
 pub(crate) use runtime_gap::RuntimeGap;
 pub(crate) use runtime_gap::Uncovered;
 pub(crate) use runtime_gap::ask_again;
+pub(crate) use unfinished_work::record_worker_edits;
 pub(super) use unfinished_work::restore_unfinished_work;
+pub(crate) use unfinished_work::save_command_edits;
 pub(crate) use unfinished_work::save_unfinished_work;
 use unfinished_work::UnfinishedWork;
 use super::Session;
@@ -19,29 +27,13 @@ use crate::plan_store::{PlanExecutionSnapshot, PlanLineage};
 use crate::tools::context::SharedTurnDiffTracker;
 use codex_agent_task_store::{AssignmentId, AttemptId, RepoScope, SourceManifest, capture_source_manifest};
 use codex_verification::adapter::FileChanges;
-use codex_verification::ledger::Ledger;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-fn harness(turn: &TurnContext) -> Arc<harness::Harness> {
-    turn.extension_data.get_or_init(|| harness::Harness::discover(turn.cwd().as_path()))
+fn project(turn: &TurnContext) -> Arc<project::Project> {
+    turn.extension_data.get_or_init(|| project::Project::discover(turn.cwd().as_path()))
 }
-
-pub(crate) fn requires_runtime(turn: &TurnContext) -> bool {
-    harness(turn).active()
-}
-
-const WORKER_COVERAGE_PENDING: &str =
-    "Worker coverage is pending or unavailable; reconcile the exact attempts.";
-const MISSING_BASELINE: &str =
-    "The resumed plan has no complete pre-restart root edit inventory.";
-const CANDIDATE_CHANGED: &str =
-    "Input or workspace activity changed while checking the candidate. Recheck the final state.";
-const UNKNOWN_COMMAND_EFFECTS: &str =
-    "A mutating command supplied no authoritative endpoint inventory.";
-const INCOMPLETE_ENDPOINTS: &str =
-    "Endpoint coverage is incomplete; the host cannot identify all candidate effects.";
 
 // A no-op plan closure can reclaim an otherwise unrelated finished plan.
 pub(crate) struct PlanObserved;
@@ -60,28 +52,37 @@ pub(super) fn remember_inherited(
         return;
     }
     // Bind the project before any model-directed changes to checkout markers.
-    let _ = harness(turn);
+    let _ = project(turn);
     // Initialize even without a plan: late input may re-enter this same turn.
     let inherited = turn.extension_data.get_or_init(|| {
         let ids = plan.into_iter().flat_map(|p| p.completed_requirement_ids.iter()
-            .chain(p.retired_requirement_ids.iter()).chain(p.obligations.unresolved.iter()))
+            .chain(p.withdrawn_requirement_ids.iter()).chain(p.obligations.unresolved.iter()))
             .cloned().collect::<BTreeSet<_>>();
         let history = &session.services.session_extension_data;
-        let work = if let Some(open) = plan.filter(|p| !p.obligations.unresolved.is_empty()) {
+        let open_plan = plan.filter(|p| !p.obligations.unresolved.is_empty());
+        let work = match (open_plan, history.get::<UnfinishedWork>()) {
             // A restart without a saved inventory has durable dispatches but no complete
             // root edit ledger. Do not certify just the edits observed after it.
-            history.get_or_init(|| UnfinishedWork::unknown(open.completed_requirement_ids.as_ref().clone()))
-        } else {
-            history.insert(UnfinishedWork::new(ids));
-            history.get_or_init(UnfinishedWork::default)
+            (Some(open), _) => {
+                let work = history.get_or_init(|| UnfinishedWork::unknown(open.completed_requirement_ids.as_ref().clone()));
+                work.go_on();
+                work
+            }
+            // The turn that made these edits was interrupted before it could say what has not run.
+            (None, Some(work)) if !work.is_answered() => work,
+            (None, _) => {
+                history.insert(UnfinishedWork::new(ids));
+                history.get_or_init(UnfinishedWork::default)
+            }
         };
+        // A settled dispatch can still own edits the root never answered for.
+        let finished = plan.filter(|p| p.obligations.unresolved.is_empty() && !work.has_delegations(p));
         Inherited {
             work,
-            finished: plan.filter(|p| p.obligations.unresolved.is_empty()).map(|p| p.progress_revision.clone()),
+            finished: finished.map(|p| p.progress_revision.clone()),
         }
     });
     tracker.inherit_plan_endpoints(&inherited.work.endpoints);
-    turn.extension_data.get_or_init(Ledger::default).inherit(inherited.work.proofs());
 }
 
 /// The unfinished work that this turn continues, or its own.
@@ -112,13 +113,17 @@ pub(crate) enum Delivery {
     Exact(AssignmentId, AttemptId),
 }
 
+/// Files that a worker may have changed, where they count. No scopes: none of them.
 struct WorkerPaths {
     root: PathBuf,
     repository_id: String,
     workspace_id: String,
     scopes: Vec<RepoScope>,
-    // An incomplete or amended attempt retains the original dispatch baseline.
+    // An incomplete or amended attempt retains the original dispatch baseline, and so
+    // does work from another worktree: only what was merged differs from it here.
     baseline: Option<Arc<SourceManifest>>,
+    layouts: codex_agent_task_store::HostLayouts,
+    unsealed: bool,
 }
 
 // Cache only immutable endpoints for committed dispatches. Open bindings
@@ -162,49 +167,78 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
     let assignment = match delivery {
         Delivery::Spawn(id) | Delivery::Exact(id, _) => id,
     };
-    let mut baseline = None;
     let owner = coordinator.get_agent_task_authorization(assignment).await.ok()?;
-    let mut scopes = owner.assignment.write_scope.clone();
-    if !scopes.is_empty() {
-        let attempt = match delivery {
-            Delivery::Spawn(_) => owner.current_attempt.attempt_id,
-            Delivery::Exact(_, attempt) => attempt,
-        };
-        let (record, receipt) = coordinator.store()?.get_agent_attempt(assignment, attempt).await.ok()?;
-        let receipt = receipt?;
-        if receipt.assignment_id != assignment || receipt.attempt_id != attempt {
-            return None;
-        }
-        let owns_runtime = harness(turn).owns(std::path::Path::new(&owner.repo_root));
-        let first_handoff = (record.ordinal == 0 && receipt.status.is_success())
-            .then_some(receipt.handoff_source_manifest.as_ref()).flatten();
-        let before = if first_handoff.is_some() || owns_runtime {
-            codex_agent_task_store::dispatch_manifest(&owner.assignment, None).ok()
-        } else {
-            None
-        };
-        // A receipt attributes changes to its writer, but execution and delivery cover the
-        // candidate, including scoped changes attributed to another writer.
-        if let (Some(after), Some(before)) = (first_handoff, before.as_ref())
-            && receipt.dispatch_manifest_sha256.as_deref() == Some(before.sha256.as_str())
-            && after.matches_source_scope(&before.repository_id, &before.workspace_id, &before.scopes)
-            && after.verify().is_ok()
-        {
-            scopes = before.content_changes_to(after).into_iter()
-                .map(|(path, _)| RepoScope { path: path.to_owned(), recursive: false }).collect();
-        } else if owns_runtime {
-            // Failed or corrected attempts need a live comparison against
-            // the original baseline, not just the last attempt's own writes.
-            baseline = Some(Arc::new(before?));
-        }
-    }
-    Some(WorkerPaths {
+    let mut paths = WorkerPaths {
         root: owner.repo_root.into(),
         repository_id: owner.assignment.repository_id.clone(),
         workspace_id: owner.assignment.workspace_id.clone(),
-        scopes,
-        baseline,
-    })
+        scopes: Vec::new(),
+        baseline: None,
+        layouts: Default::default(),
+        unsealed: false,
+    };
+    if owner.assignment.write_scope.is_empty() {
+        return Some(paths);
+    }
+    let attempt = match delivery {
+        Delivery::Spawn(_) => owner.current_attempt.attempt_id,
+        Delivery::Exact(_, attempt) => attempt,
+    };
+    let (record, receipt) = coordinator.store()?.get_agent_attempt(assignment, attempt).await.ok()?;
+    paths.unsealed = receipt.is_none();
+    if receipt.as_ref().is_some_and(|r| r.assignment_id != assignment || r.attempt_id != attempt) {
+        return None;
+    }
+    let project = project(turn);
+    let merged_into = project.merges(&paths.root, &owner.assignment).ok()?;
+    let mut before = codex_agent_task_store::dispatch_manifest(&owner.assignment, None).ok()?;
+    // A receipt attributes changes to its writer, but execution and delivery cover the
+    // candidate, including scoped changes attributed to another writer.
+    let changed = receipt.as_ref().and_then(|r| r.handoff_source_manifest.as_ref()).filter(|after|
+        after.matches_source_scope(&before.repository_id, &before.workspace_id, &before.scopes)
+            && after.verify().is_ok()
+    ).map(|after| before.content_changes_to(after).into_iter()
+        .map(|(path, _)| path.to_owned()).collect::<BTreeSet<_>>());
+    let first_handoff = record.ordinal == 0 && receipt.as_ref().is_some_and(|r| {
+        r.status.is_success() && r.dispatch_manifest_sha256.as_deref() == Some(before.sha256.as_str())
+    });
+    match (changed, merged_into) {
+        (Some(changed), Some(_)) => {
+            before.entries.retain(|entry| changed.contains(&entry.path));
+            paths.scopes = files(changed);
+            paths.baseline = Some(Arc::new(before));
+        }
+        (Some(changed), None) if first_handoff => {
+            paths.scopes = files(changed);
+            let sealed = receipt?;
+            let after = sealed.handoff_source_manifest?;
+            // Only transfer evidence bound to this exact successful handoff. The live
+            // file is checked separately at assessment, including on cached deliveries.
+            let mut layouts = sealed.host_layouts;
+            for entry in &after.entries {
+                if let Some(layout) = layouts.remove(&entry.path)
+                    && entry.content_hash.as_ref() == Some(&layout.current_sha256)
+                {
+                    paths.layouts.insert(entry.path.clone(), layout);
+                }
+            }
+        }
+        // Failed or corrected attempts need a live comparison against
+        // the original baseline, not just the last attempt's own writes.
+        _ => {
+            paths.scopes = owner.assignment.write_scope.clone();
+            paths.baseline = Some(Arc::new(before));
+        }
+    }
+    if let Some(root) = merged_into {
+        paths.root = root.to_owned();
+        paths.workspace_id = codex_agent_task_store::repository_workspace_id(root).ok()?;
+    }
+    Some(paths)
+}
+
+fn files(paths: BTreeSet<String>) -> Vec<RepoScope> {
+    paths.into_iter().map(|path| RepoScope { path, recursive: false }).collect()
 }
 
 async fn delivered_paths(
@@ -263,9 +297,15 @@ async fn delivered_paths(
                 paths.unavailable = true;
                 continue;
             };
+            // Interrupted workers may have written before sealing. Compare the live scope
+            // with dispatch, but never cache it in place of a future receipt.
+            if worker.unsealed {
+                paths.runtime.include_worker(&worker).await;
+                continue;
+            }
             cache.get_or_init(|| worker)
         };
-        paths.runtime.include_worker(worker, turn).await;
+        paths.runtime.include_worker(worker).await;
     }
     (paths, published)
 }
@@ -275,7 +315,6 @@ async fn delivered_paths(
 struct Revision {
     epoch: u64,
     edits: u64,
-    command_intent: u64,
     unproven_commands: u64,
 }
 
@@ -284,7 +323,6 @@ impl Revision {
         Self {
             epoch,
             edits: tracker.attributed_mutation_revision(),
-            command_intent: tracker.command_mutation_intent_revision(),
             unproven_commands: tracker.unproven_command_revision(),
         }
     }
@@ -315,8 +353,8 @@ impl DeliveryScope {
     pub(crate) async fn is_current(
         &self, session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     ) -> bool {
-        let (now, coverage) = current(session, turn, tracker).await;
-        !coverage.holds_answer(turn) && self.matches(&now)
+        let Candidate { scope, gap, .. } = current(session, turn, tracker).await;
+        !gap.is_some_and(|gap| gap.holds_answer(turn)) && self.matches(&scope)
     }
 
     pub(crate) async fn unchanged_after_hook(&self, session: &Session, turn: &TurnContext) -> bool {
@@ -342,104 +380,67 @@ impl DeliveryScope {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Coverage {
-    pub(crate) runtime_gap: Option<RuntimeGap>,
-    pub(crate) endpoint_gap: Option<&'static str>,
-}
-
-impl Coverage {
-    pub(crate) fn is_complete(&self) -> bool {
-        self.runtime_gap.is_none() && self.endpoint_gap.is_none()
-    }
-
-    /// Whether a tool-owned answer has to wait. Unknown effects always hold it. A
-    /// missing run holds one answer, so that the model can still close the gap.
-    pub(crate) fn holds_answer(&self, turn: &TurnContext) -> bool {
-        self.endpoint_gap.is_some()
-            || self.runtime_gap.as_ref().is_some_and(|gap| gap.holds_answer(turn))
-    }
-
-    /// What is missing, for a receipt that does not hold anything back.
-    pub(crate) async fn notice(&self, session: &Session, turn: &TurnContext) -> Option<String> {
-        match (&self.runtime_gap, self.endpoint_gap) {
-            (Some(gap), _) if gap.holds_answer(turn) => Some(gap.request(session).await),
-            (Some(gap), Some(endpoints)) => Some(format!("{} {endpoints}", gap.record())),
-            (Some(gap), None) => Some(gap.record()),
-            (None, endpoints) => endpoints.map(str::to_owned),
-        }
-    }
-}
-
 // A plan update already holds the publication guard and may own a staged
 // lineage. Never reacquire the plan lock or snapshot files for a checklist.
-pub(crate) async fn plan_coverage(
+// It is work on the plan itself, so the turn does not stand beside it.
+pub(crate) async fn plan_gap(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     epoch: u64, lineage: &Arc<PlanLineage>, closing: &[Delivery],
-) -> Coverage {
-    observe(session, turn, tracker, epoch, Some(Arc::clone(lineage)), closing).await.1
+) -> Option<RuntimeGap> {
+    observe(session, turn, tracker, epoch, Some(Arc::clone(lineage)), closing, false).await.gap
+}
+
+/// The finished work as it is now, and what the runs so far say about it.
+pub(crate) struct Candidate {
+    pub(crate) scope: DeliveryScope,
+    pub(crate) gap: Option<RuntimeGap>,
+    /// What to tell the user about the newest run of the changed code, when it failed: after an
+    /// earlier one had passed, or although the model was asked and stands by its answer.
+    pub(crate) failed_last: Option<String>,
 }
 
 async fn observe(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
-    epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery],
-) -> (DeliveryScope, Coverage) {
-    let (revision, root_files, mut required) = {
-        let t = tracker.lock().await;
-        (Revision::new(epoch, &t), lineage.as_ref().and_then(|_| t.plan_endpoints()), behavior::Required::observe(&t, turn))
+    epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery], is_beside: bool,
+) -> Candidate {
+    let (scope, mut required) = {
+        let tracker = tracker.lock().await;
+        let scope = DeliveryScope { revision: Revision::new(epoch, &tracker), lineage };
+        (scope, behavior::Required::observe(&tracker))
     };
-    let mut coverage = Coverage::default();
-    let scope = DeliveryScope { revision, lineage };
-    let mut bindings_changed = false;
+    let mut published = None;
+    let missing_baseline = turn.extension_data.get::<Inherited>().is_some_and(|i| i.work.missing_baseline);
     if let Some(lineage) = scope.lineage.as_deref() {
-        let (mut paths, published) = delivered_paths(session, turn, lineage, closing).await;
-        if requires_runtime(turn) {
-            required.include_workers(&mut paths);
-        }
-        let missing_baseline = turn.extension_data.get::<Inherited>().is_some_and(|i| i.work.missing_baseline);
-        coverage.endpoint_gap = if missing_baseline {
-            Some(MISSING_BASELINE)
-        } else if revision.command_intent != 0 {
-            Some(UNKNOWN_COMMAND_EFFECTS)
-        } else if paths.unavailable {
-            Some(WORKER_COVERAGE_PENDING)
-        } else {
-            root_files.is_none().then_some(INCOMPLETE_ENDPOINTS)
-        };
-        coverage.runtime_gap = if missing_baseline && requires_runtime(turn) {
-            Some(RuntimeGap::MissingBaseline)
-        } else {
-            required.gap(turn).await
-        };
+        let (mut paths, bindings) = delivered_paths(session, turn, lineage, closing).await;
+        required.include_workers(&mut paths);
+        published = Some(bindings);
+    }
+    let behavior::Assessed { gap, failed_last } = required.assess(session, turn, is_beside).await;
+    // All of this took time. Compare with the state that it started from.
+    let bindings_changed = published.is_some_and(|published| {
         let inputs = turn.extension_data.get_or_init(DeliveryInputs::default);
-        bindings_changed = inputs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        inputs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter().any(|(binding, cache)| {
                 published.get(binding).is_none_or(|prior| !Arc::ptr_eq(prior, cache))
-            });
-    } else if !requires_runtime(turn) {
-        return (scope, coverage);
-    } else {
-        coverage.runtime_gap = required.gap(turn).await;
-    }
-    let current = Revision::new(session.input_queue.incorporated_user_intent_epoch(), &*tracker.lock().await);
-    if current != revision || bindings_changed {
-        if scope.lineage.is_some() {
-            coverage.endpoint_gap = Some(CANDIDATE_CHANGED);
-        }
-        if requires_runtime(turn) {
-            coverage.runtime_gap.get_or_insert(RuntimeGap::CandidateChanged);
-        }
-    }
-    (scope, coverage)
+            })
+    });
+    let now = Revision::new(session.input_queue.incorporated_user_intent_epoch(), &*tracker.lock().await);
+    let moved = now != scope.revision || bindings_changed;
+    let gap = gap
+        .or(moved.then_some(RuntimeGap::CandidateChanged))
+        .or(missing_baseline.then_some(RuntimeGap::MissingBaseline));
+    let failed_last = failed_last.map(|(command, miss)| runtime_gap::failure_note(&command, miss));
+    Candidate { scope, gap, failed_last }
 }
 
 pub(crate) async fn current(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
-) -> (DeliveryScope, Coverage) {
+) -> Candidate {
     let _publication = session.services.plan_store.publication_guard().await;
     let epoch = session.input_queue.incorporated_user_intent_epoch();
     let lineage = active_lineage(session, turn).await;
-    observe(session, turn, tracker, epoch, lineage, &[]).await
+    let is_beside = is_beside(session, turn).await;
+    observe(session, turn, tracker, epoch, lineage, &[], is_beside).await
 }
 
 /// Admit the answer of a finished delivery cell, or say what holds it. The caller
@@ -447,39 +448,80 @@ pub(crate) async fn current(
 pub(crate) async fn delivery_scope(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
 ) -> Result<DeliveryScope, String> {
-    let (scope, coverage) = current(session, turn, tracker).await;
-    if let Some(gap) = coverage.runtime_gap.as_ref().filter(|gap| gap.holds_answer(turn)) {
-        return Err(gap.ask(session, turn).await);
-    }
-    match coverage.endpoint_gap {
-        Some(gap) => Err(gap.into()),
+    let Candidate { scope, gap, .. } = current(session, turn, tracker).await;
+    match gap.filter(|gap| gap.holds_answer(turn)) {
+        Some(gap) => Err(gap.ask(session, turn).await),
         None => Ok(scope),
     }
 }
 
-/// Every changed KD4 file that can run, whether or not an earlier run covers it.
+/// Every changed file that can run, whether or not an earlier run covers it.
 pub(crate) async fn changed_files(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
 ) -> FileChanges {
-    if !requires_runtime(turn) {
-        return FileChanges::default();
-    }
     let _publication = session.services.plan_store.publication_guard().await;
-    let mut required = behavior::Required::observe(&*tracker.lock().await, turn);
+    let mut required = behavior::Required::observe(&*tracker.lock().await);
     if let Some(lineage) = active_lineage(session, turn).await {
         required.include_workers(&mut delivered_paths(session, turn, &lineage, &[]).await.0);
     }
-    required.into_files()
+    required.into_files(&project(turn)).await
 }
 
-/// The changed KD4 files that no run covers yet, if they can be named.
+/// The changed files that no run covers yet, if they can be named.
 pub(crate) async fn uncovered(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
 ) -> Option<Uncovered> {
-    if !requires_runtime(turn) {
-        return None;
+    only_uncovered(current(session, turn, tracker).await.gap)
+}
+
+/// The same for the changes of one worker, wherever they were made or merged.
+pub(crate) async fn gap_of_attempt(
+    session: &Session, turn: &TurnContext, assignment: AssignmentId, attempt: AttemptId,
+) -> Option<RuntimeGap> {
+    let Some(worker) = worker_paths(session, turn, Delivery::Exact(assignment, attempt)).await else {
+        return Some(RuntimeGap::UnknownEndpoints);
+    };
+    let mut required = behavior::Required::default();
+    required.include_worker(&worker).await;
+    required.assess(session, turn, false).await.gap
+}
+
+/// Keep only layout evidence that starts at dispatch or follows a known code
+/// edit. Neither a worker's claims nor a comment over another writer's change suffice.
+pub(crate) async fn worker_handoff(
+    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
+    task: &codex_agent_task_store::AgentTask, names: &[String],
+) -> (Option<Uncovered>, codex_agent_task_store::HostLayouts) {
+    let project = project(turn);
+    let root = codex_utils_absolute_path::normalize_for_native_workdir(project.root());
+    let mut layouts = codex_agent_task_store::HostLayouts::new();
+    let mut edits = tracker.lock().await.behavior_edits();
+    let mut required = behavior::Required::default();
+    for name in names {
+        if let Some(layout) = edits.get_mut(&root.join(name)).and_then(|edit| edit.take_layout()) {
+            layouts.insert(name.clone(), layout);
+        }
     }
-    match current(session, turn, tracker).await.1.runtime_gap {
+    if !layouts.is_empty() {
+        if task.current_attempt.ordinal == 0
+            && let Ok(before) = codex_agent_task_store::dispatch_manifest(&task.assignment, None)
+        {
+            // Capture emits manifest entries in canonical path order.
+            layouts.retain(|name, layout| layout.last_code_edit.is_some()
+                || before.entries.binary_search_by(|entry| entry.path.cmp(name)).is_ok_and(|index|
+                    before.entries[index].content_hash.as_ref() == Some(&layout.original_sha256)));
+        } else {
+            layouts.clear();
+        }
+    }
+    for name in names {
+        required.add_worker_file(&root, name, &layouts);
+    }
+    (only_uncovered(required.assess(session, turn, false).await.gap), layouts)
+}
+
+fn only_uncovered(gap: Option<RuntimeGap>) -> Option<Uncovered> {
+    match gap {
         Some(RuntimeGap::Uncovered(files)) => Some(files),
         _ => None,
     }

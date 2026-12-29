@@ -11,14 +11,23 @@
 
 - Windows only; maintain only Windows build and run workflows.
 - KD4 and KDR features apply automatically when their conditions are met. No opt-ins; preserve explicit authorization and safety gates.
-- Never write or run tests.
-- Perform checks only when the active validation policy and task restrictions permit them.
+- Do not add permanent tests to the repository, including inline Rust tests and test modules.
+- Run existing tests or other checks only when the active validation policy and task restrictions permit them.
+- Use compilation, builds, checks and existing tests as feedback, never as proof that a change works.
+- To verify behavior, run the changed code on a real case after the last relevant edit and observe the result.
 - Edit only projects authorized by the user. Permission to edit KD4, KDR or KDB does not extend to any other project.
 - Keep the KD4 and KDR root `AGENTS.md` files byte-identical. If a change requires permission for the other copy, ask before editing either file.
 - README's are not allowed.
 - Verification, diagnostics and disposable non-test workloads belong in `.local/scratch/`, except for the private benchmark results below.
 - Keep KD4 prompt prefixes stable. Avoid dynamic rewrites that invalidate caches.
 - New gates in `run_turn` require measured benefit and preservation on representative recorded cases.
+
+## Subagent tool contract
+
+- Use subagents aggressively for coverage and completion on every task with independent work.
+- Delegate ready work in parallel early, with clear deliverables and non-overlapping write scopes.
+- Reassess as gaps emerge, integrate results, and verify the full requested outcome before reporting completion.
+- Through December 30, 2026, do not hold back useful delegation to conserve subscription usage.
 
 ## Change decisions
 

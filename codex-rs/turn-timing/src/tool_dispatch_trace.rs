@@ -113,7 +113,6 @@ impl PhaseTiming {
 #[derive(Debug, Clone, Copy, Default)]
 struct ToolPhaseTimings {
     authorization_state_coordination: PhaseTiming,
-    workspace_evidence_before: PhaseTiming,
     workspace_evidence_after: PhaseTiming,
     pre_tool_hook: PhaseTiming,
     post_tool_hook: PhaseTiming,
@@ -167,8 +166,6 @@ pub struct ToolDispatchTiming {
     first_poll_at: OnceLock<Instant>,
     first_poll_at_ms: OnceLock<u64>,
     parallel_gate_admitted_at: OnceLock<Instant>,
-    workspace_evidence_before_cache_hit: OnceLock<bool>,
-    workspace_evidence_before_timed_out_git_dependencies: OnceLock<Vec<String>>,
     output_collected_at: OnceLock<(Instant, u64)>,
     exec_cleanup_state_recorded: AtomicBool,
     exec_background_process_expected: AtomicBool,
@@ -177,10 +174,6 @@ pub struct ToolDispatchTiming {
 }
 
 impl ToolDispatchTiming {
-    // Re-entering an output wait is not a new execution attempt. Preserve the
-    // protocol's retry count separately from the observed reentry count.
-    const RETRY_COUNT: u32 = 0;
-
     pub fn new_with_turn_clock(
         turn_timing: Arc<TurnTimingState>,
         item_accepted_at: Instant,
@@ -205,8 +198,6 @@ impl ToolDispatchTiming {
             first_poll_at: OnceLock::new(),
             first_poll_at_ms: OnceLock::new(),
             parallel_gate_admitted_at: OnceLock::new(),
-            workspace_evidence_before_cache_hit: OnceLock::new(),
-            workspace_evidence_before_timed_out_git_dependencies: OnceLock::new(),
             output_collected_at: OnceLock::new(),
             exec_cleanup_state_recorded: AtomicBool::new(false),
             exec_background_process_expected: AtomicBool::new(false),
@@ -270,7 +261,6 @@ impl ToolDispatchTiming {
             boundary,
             at_ms,
             context: self.turn_timing.lifecycle_context(),
-            retry_count: Self::RETRY_COUNT,
             reentry_count: self.reentry_count.load(Ordering::Acquire),
         }
     }
@@ -408,21 +398,6 @@ impl ToolDispatchTiming {
         let mut lifecycle = self.lifecycle();
         let handler_entries = lifecycle.handler.entries;
         phase(&mut lifecycle.phases).record(handler_entries, duration);
-    }
-
-    pub fn record_workspace_evidence_before(&self, duration: Duration) {
-        self.record_phase(duration, |phases| &mut phases.workspace_evidence_before);
-    }
-
-    pub fn record_workspace_evidence_before_attribution(
-        &self,
-        cache_hit: bool,
-        timed_out_git_dependencies: Vec<String>,
-    ) {
-        let _ = self.workspace_evidence_before_cache_hit.set(cache_hit);
-        let _ = self
-            .workspace_evidence_before_timed_out_git_dependencies
-            .set(timed_out_git_dependencies);
     }
 
     pub fn record_workspace_evidence_after(&self, duration: Duration) {

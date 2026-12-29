@@ -55,15 +55,14 @@ pub(super) struct PatchMismatchSource<'a> {
     pub(super) source_hash: &'a std::cell::OnceCell<String>,
 }
 
-pub(super) fn patch_context_mismatch(
+pub(super) fn expected_lines_mismatch(
     source: PatchMismatchSource<'_>,
     chunk_ordinal: usize,
     chunk: &UpdateFileChunk,
-    kind: PatchContextMismatchKind,
     message: String,
 ) -> ApplyPatchError {
     let excerpt = bounded_patch_mismatch_excerpt(source.original_lines, chunk);
-    located_patch_mismatch(source, chunk_ordinal, kind, message, excerpt)
+    located_patch_mismatch(source, chunk_ordinal, PatchContextMismatchKind::ExpectedLinesNotFound, message, excerpt)
 }
 
 pub(super) fn located_patch_mismatch(

@@ -61,7 +61,6 @@ pub(in crate::turn_timing) fn consume_tool_results(
                             boundary: ToolLifecycleBoundary::NextModelSampleStart,
                             at_ms: model_resumed_at_ms,
                             context: lifecycle_context,
-                            retry_count: tool_call.retry_count,
                             reentry_count: tool_call.reentry_count,
                         },
                     );

@@ -270,12 +270,10 @@ fn commit_create_canonical_output_artifact(
         present(&path).and_then(|has_base| {
             if has_base {
                 Ok(true)
-            } else if cfg!(windows) {
+            } else {
                 // A failed publication can leave extra segments without the
                 // base; they still occupy the fixed receipt identity.
                 logical_artifact_family_exists(&path)
-            } else {
-                present(&logical_metadata_path(&path))
             }
         })
     };

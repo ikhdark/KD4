@@ -30,7 +30,6 @@ pub(super) mod subscriptions;
 use super::*;
 use crate::WakeEvent;
 use crate::WakeRead;
-use crate::WakeReadStatus;
 
 impl LocalAgentTaskStore {
     async fn wait_for_wake_events_impl(
@@ -40,23 +39,14 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<WakeRead> {
         let waiter = self.durable_wake_poller.register(&root_session_id, false);
         let mut wake_rx = waiter.wake_rx.clone();
-        let mut shutdown_rx = self.durable_wake_poller.shutdown.subscribe();
         loop {
-            if *shutdown_rx.borrow() {
-                return Err(sqlx::Error::PoolClosed.into());
-            }
             let current = self
                 .read_wake_events_impl(root_session_id.clone(), after_event_id)
                 .await?;
             if !current.updated_agents.is_empty() {
                 return Ok(current);
             }
-            tokio::select! {
-                changed = wake_rx.changed() => {
-                    changed.map_err(|_| StoreError::from(sqlx::Error::PoolClosed))?;
-                }
-                _ = shutdown_rx.changed() => return Err(sqlx::Error::PoolClosed.into()),
-            }
+            wake_rx.changed().await.map_err(|_| StoreError::from(sqlx::Error::PoolClosed))?;
         }
     }
 
@@ -76,14 +66,11 @@ impl LocalAgentTaskStore {
                 return Err(StoreError::InvalidWakeWatermark(event_id.to_string()));
             }
             return Ok(WakeRead {
-                status: WakeReadStatus::NoStream,
-                reason: None,
                 updated_agents: Vec::new(),
                 latest_event_id: None,
                 lost_to_retention_count: 0,
                 remaining_count: 0,
                 truncated_count: 0,
-                timed_out: false,
             });
         }
         let after_sequence = if let Some(event_id) = after_event_id {
@@ -152,20 +139,12 @@ impl LocalAgentTaskStore {
             .map(|row| wake_event_from_observation_row(&row))
             .collect::<StoreResult<Vec<WakeEvent>>>()?;
         let not_returned = available.saturating_sub(updated_agents.len() as u64);
-        let reason = updated_agents.last().map(|event| event.reason);
         let latest_event_id = updated_agents
             .last()
             .map(|event| event.event_id)
             .or(after_event_id);
         transaction.commit().await?;
         Ok(WakeRead {
-            status: if updated_agents.is_empty() {
-                WakeReadStatus::Empty
-            } else {
-                WakeReadStatus::EventsAvailable
-            },
-            reason,
-            timed_out: false,
             updated_agents,
             latest_event_id,
             lost_to_retention_count: lost_to_retention,

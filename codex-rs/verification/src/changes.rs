@@ -5,6 +5,8 @@ mod eligible_path;
 
 use serde::Serialize;
 use std::ops::Range;
+pub use eligible_path::eligible_build_input;
+pub use eligible_path::can_run;
 pub use eligible_path::eligible_code;
 pub use eligible_path::eligible_source;
 use credentials::labels_secret;

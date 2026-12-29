@@ -8,15 +8,12 @@ use codex_extension_api::ContextContributor;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
-use codex_extension_api::PromptFragment;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ToolCall;
 use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolSurfaceSnapshot;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_model_provider::SharedModelProvider;
@@ -38,20 +35,17 @@ type SaveRootResolver = dyn Fn(&Config) -> Option<AbsolutePathBuf> + Send + Sync
 #[derive(Clone, PartialEq)]
 struct ImageGenerationSettings {
     save_root: Option<AbsolutePathBuf>,
-    http_client_factory: HttpClientFactory,
 }
 
 impl ImageGenerationSettings {
     fn from_config(config: &Config, resolve_save_root: &SaveRootResolver) -> Self {
         Self {
             save_root: resolve_save_root(config),
-            http_client_factory: config.http_client_factory(),
         }
     }
 
     fn matches(&self, config: &Config, resolve_save_root: &SaveRootResolver) -> bool {
-        self.http_client_factory == config.http_client_factory()
-            && self.save_root == resolve_save_root(config)
+        self.save_root == resolve_save_root(config)
     }
 }
 
@@ -91,9 +85,7 @@ impl ImageGenerationThreadState {
             // A transport retains its TLS roots. Preserve config-triggered refreshes for
             // mutable process trust overrides, including rotation at an unchanged path.
             let reuse_pool = !previous.mutable_tls_roots
-                && !mutable_tls_roots
-                && (same_settings
-                    || previous.settings.http_client_factory == settings.http_client_factory);
+                && !mutable_tls_roots;
             if same_settings && reuse_pool {
                 return;
             }
@@ -108,7 +100,7 @@ impl ImageGenerationThreadState {
                 http_clients: if reuse_pool {
                     previous.http_clients.clone()
                 } else {
-                    image_generation_http_clients(settings.http_client_factory.clone())
+                    image_generation_http_clients()
                 },
                 settings,
                 mutable_tls_roots,
@@ -116,7 +108,7 @@ impl ImageGenerationThreadState {
         } else {
             ImageGenerationExtensionConfig {
                 revision: 1,
-                http_clients: image_generation_http_clients(settings.http_client_factory.clone()),
+                http_clients: image_generation_http_clients(),
                 settings,
                 mutable_tls_roots,
             }
@@ -160,12 +152,8 @@ impl ImageGenerationExtension {
     }
 }
 
-fn image_generation_http_clients(http_client_factory: HttpClientFactory) -> RouteAwareClientPool {
-    RouteAwareClientPool::with_connect_timeout(
-        http_client_factory,
-        ClientRouteClass::Api,
-        Duration::from_secs(30),
-    )
+fn image_generation_http_clients() -> RouteAwareClientPool {
+    RouteAwareClientPool::with_connect_timeout(Duration::from_secs(30))
 }
 
 impl ThreadLifecycleContributor<Config> for ImageGenerationExtension {
@@ -184,7 +172,6 @@ impl ConfigContributor<Config> for ImageGenerationExtension {
     /// Refreshes image-generation configuration after thread configuration changes.
     fn on_config_changed(
         &self,
-        _session_store: &ExtensionData,
         thread_store: &ExtensionData,
         previous_config: &Config,
         new_config: &Config,
@@ -202,13 +189,13 @@ impl ContextContributor for ImageGenerationExtension {
         &'a self,
         _session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
-    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
+    ) -> ExtensionFuture<'a, Vec<String>> {
         Box::pin(async move {
             if ImageGenerationThreadState::snapshot(thread_store).is_none() {
                 return Vec::new();
             }
             // The CLI route must be discoverable even when the native tool is not exposed.
-            vec![PromptFragment::developer_capability(image_workflow_hint())]
+            vec![image_workflow_hint()]
         })
     }
 }

@@ -96,7 +96,7 @@ fn bounded_response_message(body: &str) -> Option<String> {
         fn visit_str<E: serde::de::Error>(self, msg: &str) -> std::result::Result<Self::Value, E> {
             let msg = msg.trim();
             Ok((matches!(self, Self::Message) && !msg.is_empty())
-                .then(|| truncate_with_ellipsis(msg, UNEXPECTED_RESPONSE_BODY_MAX_BYTES)))
+                .then(|| truncate_with_ellipsis(msg)))
         }
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self::Value, M::Error> {
@@ -150,7 +150,7 @@ impl UnexpectedResponseError {
             return "Unknown error".to_string();
         }
 
-        truncate_with_ellipsis(body, UNEXPECTED_RESPONSE_BODY_MAX_BYTES)
+        truncate_with_ellipsis(body)
     }
 }
 
@@ -167,7 +167,9 @@ impl std::fmt::Display for UnexpectedResponseError {
         if let Some(cf_ray) = &self.cf_ray {
             write!(f, ", cf-ray: {cf_ray}")?;
         }
-        f.write_str(&super::request_id_suffix(self.request_id.as_deref()))?;
+        if let Some(request_id) = &self.request_id {
+            write!(f, ", request id: {request_id}")?;
+        }
         if let Some(auth_error) = &self.identity_authorization_error {
             write!(f, ", auth error: {auth_error}")?;
         }
@@ -180,12 +182,12 @@ impl std::fmt::Display for UnexpectedResponseError {
 
 impl std::error::Error for UnexpectedResponseError {}
 
-fn truncate_with_ellipsis(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
+fn truncate_with_ellipsis(text: &str) -> String {
+    if text.len() <= UNEXPECTED_RESPONSE_BODY_MAX_BYTES {
         return text.to_string();
     }
 
-    let mut cut = max_bytes;
+    let mut cut = UNEXPECTED_RESPONSE_BODY_MAX_BYTES;
     while !text.is_char_boundary(cut) {
         cut = cut.saturating_sub(1);
     }

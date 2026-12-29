@@ -180,8 +180,8 @@ pub struct ThreadQueueReplaceParams {
     #[ts(as = "Vec<crate::protocol::v2::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
     /// When true, omit input from the acknowledgement without changing the
-    /// stored submission, revision, or retry identity. Older servers may
-    /// still echo the full input. Omitted, null or false keeps the legacy response.
+    /// stored submission, revision, or retry identity. Omitted, null or false
+    /// echoes the input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub omit_echoed_input: Option<bool>,
@@ -199,16 +199,13 @@ pub struct ThreadQueueReplaceParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceResponse {
     /// Acknowledges the replacement. With `operationId`, both the initial reply
-    /// and retries omit inherited `additionalContext`. With `omitEchoedInput`
-    /// supported and requested, `input` is empty in the reply only. Use the
+    /// and retries omit inherited `additionalContext`. With `omitEchoedInput`,
+    /// `input` is empty in the reply only. Use the
     /// queue list for the authoritative pending submission.
     pub queued_submission: QueuedSubmission,
     /// One pending submission superseded if its effective input changed, otherwise zero.
-    /// Absent only when reading a response from a legacy server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "nullable_zero_or_one_schema")]
-    #[ts(optional)]
-    pub pending_submissions_superseded: Option<u8>,
+    #[schemars(range(max = 1))]
+    pub pending_submissions_superseded: u8,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -227,11 +224,9 @@ pub struct ThreadQueueReplaceStatusParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceReceipt {
     pub queued_submission_id: String,
-    /// Original pending-submission supersession count; absent on legacy servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "nullable_zero_or_one_schema")]
-    #[ts(optional)]
-    pub pending_submissions_superseded: Option<u8>,
+    /// Original pending-submission supersession count.
+    #[schemars(range(max = 1))]
+    pub pending_submissions_superseded: u8,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -272,14 +267,6 @@ fn operation_id_pattern(
     let mut invalid_characters = String::json_schema(generator).into_object();
     invalid_characters.string().pattern = Some("[^0-9a-f:-]".to_owned());
     schema.subschemas().not = Some(Box::new(invalid_characters.into()));
-    schema.into()
-}
-
-fn nullable_zero_or_one_schema(
-    generator: &mut schemars::r#gen::SchemaGenerator,
-) -> schemars::schema::Schema {
-    let mut schema = Option::<u8>::json_schema(generator).into_object();
-    schema.enum_values = Some(vec![0.into(), 1.into(), serde_json::Value::Null]);
     schema.into()
 }
 

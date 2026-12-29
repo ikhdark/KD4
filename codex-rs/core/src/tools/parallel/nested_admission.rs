@@ -2,7 +2,6 @@
 //! before first poll. Dispatch owns the admitted revision and terminal result.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use codex_protocol::protocol::TurnTimingToolCallSource;
 use tokio::time::Instant as TokioInstant;
@@ -63,13 +62,12 @@ impl ToolCallRuntime {
         })?.resolve_tool_call(call)
     }
 
-    pub(crate) fn handle_tool_call_with_admitted_revision(
+    pub(crate) fn handle_nested_tool_call(
         self,
         call: ToolCall,
         resolved: Result<ResolvedToolCall, FunctionCallError>,
         invocation: &codex_code_mode::CodeModeNestedToolCall,
         cancellation: &codex_code_mode::NestedCancellation,
-        admitted_revision: Arc<Mutex<Option<u64>>>,
         dispatch_state: Arc<ToolDispatchState>,
     ) -> impl std::future::Future<Output = Result<AnyToolResult, FunctionCallError>> {
         let source = ToolCallSource::CodeMode {
@@ -120,9 +118,11 @@ impl ToolCallRuntime {
                     cancellation_token,
                     Arc::clone(&timing),
                     ToolCallWorkspaceEvidenceContext {
-                        admitted_revision: Some(admitted_revision),
-                        dispatch_state: Some(dispatch_state),
-                        ..Default::default()
+                        workspace_admission_hint: None,
+                        direct_workspace_classifications: None,
+                        baseline_slot: None,
+                        history_gate_slot: None,
+                        dispatch_state,
                     },
                 )
                 .await;

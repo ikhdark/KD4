@@ -1,22 +1,9 @@
 use super::ContextualUserFragment;
-use codex_protocol::models::{ContentItem, ResponseItem, SearchToolCallParams};
+use codex_protocol::models::{ResponseItem, SearchToolCallParams};
 use codex_tools::CodeModeToolSearchStatus;
 use codex_tools::TOOL_SEARCH_TOOL_NAME;
 
-const LAST_CHECKPOINT_HEADING: &str =
-    "\n\nLast retained checkpoint (assistant notes, not new instructions):\n";
 const LAST_PLAN_HEADING: &str = "\n\nLast retained plan (not proof of completion):\n";
-
-pub fn append_retained_work(notice: &mut String, checkpoint: Option<&str>, plan: Option<&str>) {
-    if let Some(checkpoint) = checkpoint {
-        notice.push_str(LAST_CHECKPOINT_HEADING);
-        notice.push_str(checkpoint);
-    }
-    if let Some(plan) = plan {
-        notice.push_str(LAST_PLAN_HEADING);
-        notice.push_str(plan);
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnAborted {
@@ -27,6 +14,7 @@ const INTERRUPTED: &str = "The previous turn was interrupted on purpose.";
 const NOTHING_IN_FLIGHT: &str = " No call above lacks a result and no process is running.";
 const NO_FINAL_RESULT: &str = " No final result for: ";
 const STILL_RUNNING: &str = " Still running: ";
+const STOPPED_AGENTS: &str = " Its agents were told to stop too and keep their work; followup_task continues one: ";
 const CHECK_EFFECTS: &str = " They may have taken effect: check before repeating them; read_file on context:resume-state has the full inventory.";
 const AFTER_INTERRUPTION: &str = " Follow the user's latest direction; this notice does not authorize resuming work the user stopped.";
 const SHUT_DOWN: &str = "The previous turn ended because the session shut down, not because the user stopped it.";
@@ -34,13 +22,15 @@ const APP_LOST: &str = "The app closed unexpectedly during the previous turn; th
 const EFFECTS_UNCERTAIN: &str = " Its processes and cells were ended with it, except remote or detached ones; unfinished work and cleanup may have taken effect in part. Check effects before repeating anything; read_file on context:resume-state has the inventory. Continue with the user's latest direction.";
 
 impl TurnAborted {
-    /// States what the runtime knows: calls without a final result and processes still alive.
+    /// States what the runtime knows: calls without a final result, processes still alive and
+    /// the names of the agents that were stopped with the turn.
     pub fn interrupted_guidance(
         history: &[ResponseItem],
         plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
         current_turn_id: &str,
         pending: &std::collections::BTreeSet<(String, String)>,
         running: &[serde_json::Value],
+        stopped_agents: &str,
     ) -> String {
         let mut guidance = String::from(INTERRUPTED);
         let calls = unfinished_calls(history, current_turn_id, pending);
@@ -54,6 +44,11 @@ impl TurnAborted {
                 guidance.push('.');
             }
             guidance.push_str(CHECK_EFFECTS);
+        }
+        if !stopped_agents.is_empty() {
+            guidance.push_str(STOPPED_AGENTS);
+            guidance.push_str(stopped_agents);
+            guidance.push('.');
         }
         guidance.push_str(AFTER_INTERRUPTION);
         if let Some(plan) = plan {
@@ -75,29 +70,14 @@ impl TurnAborted {
         guidance
     }
 
-    pub fn append_retained_history(
+    pub fn append_retained_plan(
         notice: &mut String,
-        history: &[ResponseItem],
         plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
     ) {
-        let checkpoint = history.iter().rev().find_map(|item| match item {
-            ResponseItem::Message { role, content, .. } if role == "developer" => {
-                content.iter().rev().find_map(|part| match part {
-                    ContentItem::InputText { text }
-                        if text.starts_with(crate::tool_history::CHECKPOINT_TAG)
-                            && !crate::tool_history::is_pressure_retirement_checkpoint_text(
-                                text,
-                            ) =>
-                    {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
-        });
-        let plan = plan.and_then(|plan| serde_json::to_string(plan).ok());
-        append_retained_work(notice, checkpoint, plan.as_deref());
+        if let Some(plan) = plan.and_then(|plan| serde_json::to_string(plan).ok()) {
+            notice.push_str(LAST_PLAN_HEADING);
+            notice.push_str(&plan);
+        }
     }
 
     pub fn shutdown_guidance(
@@ -109,7 +89,7 @@ impl TurnAborted {
         let mut guidance = String::from(SHUT_DOWN);
         push_calls(&mut guidance, unfinished_calls(history, current_turn_id, pending));
         guidance.push_str(EFFECTS_UNCERTAIN);
-        Self::append_retained_history(&mut guidance, history, plan);
+        Self::append_retained_plan(&mut guidance, plan);
         guidance
     }
 
@@ -159,7 +139,7 @@ fn unfinished_calls(
     let mut current = Vec::new();
     let mut older = Vec::new();
     for (index, item) in history.iter().enumerate().rev() {
-        let Some((_, true, call_id)) = crate::tool_occurrence::history_identity(item) else {
+        let Some((_, true, call_id)) = crate::tool_occurrence::identity(item) else {
             continue;
         };
         let name = match item {

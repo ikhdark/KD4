@@ -14,7 +14,6 @@ use crate::prompt_safe_plugin_description;
 pub struct LoadedPlugin<M> {
     pub config_name: String,
     pub manifest_name: Option<String>,
-    pub plugin_namespace: Option<String>,
     pub manifest_description: Option<String>,
     pub root: AbsolutePathBuf,
     /// Exact committed publication observed while parsing this capability snapshot.
@@ -90,10 +89,6 @@ impl<M> PluginLoadOutcome<M> {
             load_warnings: Arc::default(),
             discovery_warnings_start: 0,
         }
-    }
-
-    pub fn with_load_warnings(self, warnings: Vec<String>) -> Self {
-        self.with_load_diagnostics(warnings, Vec::new())
     }
 
     pub fn with_load_diagnostics(

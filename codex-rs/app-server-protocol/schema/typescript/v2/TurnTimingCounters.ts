@@ -10,10 +10,9 @@ import type { TurnTimingGenerationReasonCounts } from "./TurnTimingGenerationRea
 export type TurnTimingCounters = {
 /**
  * Logical workflow generations. `model_request_count` remains the
- * authoritative physical transport-attempt aggregate in timing schema 34+:
- * each identity is counted once at transport entry, including internal auth
- * retries. This does not prove provider receipt. Older schemas may count
- * only the first dispatch/readiness in a sampling row.
+ * authoritative physical transport-attempt aggregate: each identity is
+ * counted once at transport entry, including internal auth retries.
+ * This does not prove provider receipt.
  */
 logicalGenerationCount: number, generationsByReason: TurnTimingGenerationReasonCounts, generationsByPurpose: TurnTimingGenerationPurposeCounts, generationsByDisposition: TurnTimingGenerationDispositionCounts,
 /**
@@ -62,11 +61,11 @@ modelRequestDetailEvictionCount: number, physicalAttemptDetailEvictionCount: num
 /**
  * Unique physical same-transport retries, not plans.
  */
-modelRetryCount: number, toolCallCount: number, approvalWaitCount: number, permissionWaitCount: number, userInputWaitCount: number, mcpElicitationWaitCount: number, waitOnlyGenerationCount: number, internallyDrainedWaitCount: number, noProgressDirectiveCount: number, provenLoopActivationCount: number,
+modelRetryCount: number, toolCallCount: number, approvalWaitCount: number, userInputWaitCount: number, mcpElicitationWaitCount: number, waitOnlyGenerationCount: number, internallyDrainedWaitCount: number, noProgressDirectiveCount: number, provenLoopActivationCount: number,
 /**
  * Cross-continuation guard notices; each is also a no-progress directive.
  */
-progressAssessmentCount: number, batchingAdviceCount: number, waitAdviceCount: number, toolRouterReuseCount: number, toolRouterRebuildCount: number, projectionSourceDependenciesReuseCount: number, projectionSourceDependenciesFallbackCount: number, toolOutputTruncationCount: number, toolOutputProjectedTokenCount: number, toolOutputArtifactRereadCount: number, toolOutputCanonicalByteCount: number, toolOutputCanonicalTokenCount: number, toolOutputModelByteCount: number, toolOutputModelTokenCount: number, toolOutputArtifactCreationCount: number, toolOutputArtifactReuseCount: number, toolOutputProjectionTruncationCount: number, toolOutputOmittedSectionCount: number, toolOutputRecoveryCallCount: number,
+progressAssessmentCount: number, waitAdviceCount: number, toolRouterReuseCount: number, toolRouterRebuildCount: number, projectionSourceDependenciesReuseCount: number, projectionSourceDependenciesFallbackCount: number, toolOutputTruncationCount: number, toolOutputProjectedTokenCount: number, toolOutputArtifactRereadCount: number, toolOutputCanonicalByteCount: number, toolOutputCanonicalTokenCount: number, toolOutputModelByteCount: number, toolOutputModelTokenCount: number, toolOutputArtifactCreationCount: number, toolOutputArtifactReuseCount: number, toolOutputProjectionTruncationCount: number, toolOutputOmittedSectionCount: number, toolOutputRecoveryCallCount: number,
 /**
  * Recovery transactions performed inside code-mode cells, without a
  * separate provider tool-result generation.

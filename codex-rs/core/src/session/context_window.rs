@@ -210,7 +210,7 @@ impl Session {
                 },
             )
         };
-        history.get_total_token_usage(false, &base_instructions)
+        history.get_total_token_usage(&base_instructions)
     }
 
     pub(crate) async fn get_context_tokens_for_turn(&self, turn: &TurnContext) -> i64 {

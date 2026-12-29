@@ -26,12 +26,12 @@ fn default_bytes() -> usize {
 
 impl DiffSourceRequest {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.context_lines > 100 || self.max_bytes > 128 * 1024 {
+        if self.context_lines > 100 || self.max_bytes > crate::inspection::MAX_PATCH_BYTES {
             return Err(
                 "source ranges require context_lines 0..100 and max_bytes 0..131072".into(),
             );
         }
-        if self.if_diff_sha256.as_deref().is_some_and(|hash| !crate::historical::valid_sha256(hash)) {
+        if self.if_diff_sha256.as_deref().is_some_and(|hash| hash.len() != 64 || !valid_oid(hash)) {
             return Err("if_diff_sha256 must be a 64-hex complete diff identity".into());
         }
         Ok(())

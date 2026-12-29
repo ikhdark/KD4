@@ -58,9 +58,7 @@ pub(super) fn retains_full_instructions(previous: &AgentsMdSnapshot, retained: &
 
 pub(super) fn is_substantive_delivery(role: &str, text: &str) -> bool {
     role == "user"
-        && ((UserInstructions::matches_text(text)
-            && !text.contains(UserInstructions::LEGACY_OBSERVATION_BODY))
-            || parse_update(text).is_some())
+        && (UserInstructions::matches_text(text) || parse_update(text).is_some())
 }
 
 pub(super) fn retained_parts(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item = (usize, &str, &str)> {

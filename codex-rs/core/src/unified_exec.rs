@@ -23,20 +23,16 @@
 //! - `async_watcher.rs`, `async_watcher/`: exit observation and streaming output delivery.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
-use codex_protocol::models::AdditionalPermissionProfile;
-use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
+use codex_command_analysis::checks::CommandChecks;
 use codex_utils_path_uri::PathUri;
 use rand::RngExt;
 use rand::rng;
 use tokio::sync::Mutex;
 
-use codex_protocol::models::SandboxPermissions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
@@ -62,7 +58,6 @@ mod yield_window;
 
 pub(crate) use process::shutdown_receipt::{SHUTDOWN_OBSERVATION, ShutdownReceipt};
 pub(crate) use errors::UnifiedExecError;
-pub(crate) use process::ObservedSpawnLifecycle;
 pub(crate) use process::ProcessOutputSnapshot;
 pub(crate) use process::UnifiedExecProcess;
 pub(crate) use process::events::ProcessEventFilter;
@@ -71,9 +66,6 @@ pub(crate) use process_manager::BoundedWait;
 pub(crate) use process_manager::bounded_wait;
 pub(crate) use process_manager::nested_poll_bound;
 
-// Minimum configurable ceiling for background `write_stdin` waits.
-pub(crate) use codex_features::MIN_EMPTY_YIELD_TIME_MS;
-pub(crate) use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 pub(crate) use crate::unified_exec::process_inventory::managed_build_wait::ManagedBuildWaitKey;
 pub(crate) use pending_spawns::PendingSpawnRegistration;
 pub(crate) use process_store::MAX_UNIFIED_EXEC_PROCESSES;
@@ -91,6 +83,13 @@ use process_store::ProcessEntry;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
+
+/// Shortest default wait of an empty `write_stdin` poll.
+pub(crate) const MIN_EMPTY_YIELD_TIME_MS: u64 = 5_000;
+
+/// Longest wait of an empty `write_stdin` poll. A nested tool call that can be
+/// asked to wait this long needs a hard deadline above it.
+pub(crate) const MAX_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 300_000;
 
 pub(crate) const UNIFIED_EXEC_OUTPUT_MAX_BYTES: usize = 1024 * 1024; // 1 MiB
 
@@ -127,7 +126,7 @@ impl UnifiedExecContext {
 // Contains the full launch environment; do not derive Debug.
 pub(crate) struct ExecCommandRequest {
     pub effective_environment: HashMap<String, String>,
-    pub validation: Option<crate::validation::CommandValidation>,
+    pub checks: Option<CommandChecks>,
     pub command: Vec<String>,
     pub command_for_safety: Vec<String>,
     pub attempt_key: CommandAttemptKey,
@@ -141,55 +140,25 @@ pub(crate) struct ExecCommandRequest {
     pub max_output_tokens: Option<usize>,
     pub cwd: PathUri,
 
-    pub normalization_cwd: Option<PathBuf>,
+    pub normalization_cwd: PathBuf,
     pub turn_environment: TurnEnvironment,
     pub tty: bool,
     pub pipe_stdin: bool,
-    pub sandbox_permissions: SandboxPermissions,
-    pub additional_permissions: Option<AdditionalPermissionProfile>,
-    pub additional_permissions_uri: Option<UriAdditionalPermissionProfile>,
-    pub additional_permissions_preapproved: bool,
     pub justification: Option<String>,
     pub prefix_rule: Option<Vec<String>>,
-    pub validation_launch: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct UnifiedExecProcessManager {
     process_store: Arc<Mutex<ProcessStore>>,
     pending_cleanup_owners: Arc<process_manager::PendingProcessCleanupOwners>,
-    max_write_stdin_yield_time_ms: u64,
-    executor_ready_environments: StdMutex<HashSet<String>>,
+    executor_ready: std::sync::atomic::AtomicBool,
 }
 
 impl UnifiedExecProcessManager {
-    pub(crate) fn new(max_write_stdin_yield_time_ms: u64) -> Self {
-        Self {
-            process_store: Arc::new(Mutex::new(ProcessStore::default())),
-            pending_cleanup_owners: Arc::new(StdMutex::new(Vec::new())),
-            max_write_stdin_yield_time_ms: max_write_stdin_yield_time_ms
-                .max(MIN_EMPTY_YIELD_TIME_MS),
-            executor_ready_environments: StdMutex::new(HashSet::new()),
-        }
-    }
-
-    /// Effective ceiling for an empty `write_stdin` poll. A nested tool call
-    /// that can be asked to wait this long needs a hard deadline above it.
-    pub(crate) fn max_write_stdin_yield_time_ms(&self) -> u64 {
-        self.max_write_stdin_yield_time_ms
-    }
-
-    fn mark_executor_ready(&self, environment_id: &str) -> bool {
-        let mut ready = self
-            .executor_ready_environments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !ready.insert(environment_id.to_string())
-    }
-}
-
-impl Default for UnifiedExecProcessManager {
-    fn default() -> Self {
-        Self::new(DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
+    /// Whether an earlier launch had already found the executor ready.
+    fn mark_executor_ready(&self) -> bool {
+        self.executor_ready.swap(true, std::sync::atomic::Ordering::AcqRel)
     }
 }
 

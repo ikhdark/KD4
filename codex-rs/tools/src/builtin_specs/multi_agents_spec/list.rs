@@ -14,7 +14,7 @@ use serde_json::Value;
 
 const LIST_AGENTS: &str = concat!(
     "List live agents of this root, including /root and possibly yourself. ",
-    "status_only:true with since_revision is enough for polling; finished reports are delivered automatically. ",
+    "Do not poll: finished reports are delivered automatically. For a status check, status_only:true with since_revision is enough. ",
     "Recover an omitted report with its completed_report_recovery arguments through read_tool_output instead of waking the worker. ",
     "A completed status proves neither task completion nor fresh sources.",
 );
@@ -90,10 +90,6 @@ pub(in crate::builtin_specs::multi_agents_spec) fn list_agents_output_schema() -
             "unresolved_descendants": {
                 "type": "array",
                 "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
-            },
-            "report_retrieval": {
-                "type": "array",
-                "items": { "type": "object", "additionalProperties": true }
             },
             "revision": { "type": "string" },
             "unchanged": { "type": "boolean" },

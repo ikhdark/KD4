@@ -215,8 +215,11 @@ impl ToolHistoryPersistenceQueue {
         if self.read_only {
             return Ok(());
         }
-        let target_sequence = self.writer().await.enqueue_command(
-            ToolHistoryPersistenceCommand::Checkpoint,
+        let command = ToolHistoryPersistenceCommand::Checkpoint;
+        let retained_bytes = command.retained_bytes();
+        let target_sequence = self.writer().await.enqueue_command_with_charge(
+            command,
+            retained_bytes,
             "completed-tool history checkpoint",
         )?;
         self.wait_for_sequence(target_sequence).await
@@ -316,15 +319,6 @@ impl<'queue> ToolHistoryPersistenceWriter<'queue> {
             sequence,
             committed: false,
         })
-    }
-
-    fn enqueue_command(
-        &mut self,
-        command: ToolHistoryPersistenceCommand,
-        description: &'static str,
-    ) -> Result<u64, ToolHistoryPersistenceEnqueueError> {
-        let retained_bytes = command.retained_bytes();
-        self.enqueue_command_with_charge(command, retained_bytes, description)
     }
 
     fn enqueue_command_with_charge(

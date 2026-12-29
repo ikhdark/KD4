@@ -1,9 +1,9 @@
 //! The tool invocation: its source, its payload identity, its shared diff tracker.
 
 mod aborted_output;
+mod check_result;
 mod direct_limit;
 mod dispatch;
-mod effect_recovery;
 mod encoded_size;
 mod exact_delivery;
 mod exec_output;
@@ -12,9 +12,9 @@ mod exec_receipt;
 mod exec_recovery;
 mod exec_result;
 mod exec_signal;
+mod failure_excerpt;
 mod function_output;
 mod mcp_output;
-mod output_encoding;
 mod patch_output;
 mod tool_search_output;
 
@@ -33,27 +33,30 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use dispatch::ToolDispatchAbort;
 pub(crate) use dispatch::ToolDispatchSettlement;
 pub(crate) use dispatch::ToolDispatchState;
-pub(crate) use crate::tools::context::effect_recovery::ToolEffectRecovery;
 pub(crate) use function_output::FunctionToolFailureOutput;
 pub use function_output::FunctionToolOutput;
 pub use crate::tools::context::tool_search_output::ToolSearchOutput;
 pub use mcp_output::McpToolOutput;
 pub use patch_output::ApplyPatchToolOutput;
-pub use aborted_output::AbortedToolOutput;
+pub(crate) use aborted_output::AbortedToolOutput;
+pub(crate) use aborted_output::CancellationRecovery;
 pub use exec_result::ExecCommandToolOutput;
 pub use exec_result::ExecSessionCapabilities;
 pub use exec_result::ExecSilenceObservation;
 pub(crate) use aborted_output::HandlerDisposition;
-pub(crate) use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
+pub(crate) use check_result::CheckEnd;
+pub(crate) use check_result::CheckFailure;
+pub(crate) use check_result::attach_checks;
+pub(crate) use check_result::check_failure_in;
+pub(crate) use check_result::checks_in;
+pub(crate) use check_result::detach_checks;
 pub(crate) use direct_limit::RESULT_TOKEN_CEILING;
 pub(crate) use direct_limit::direct_projection_limit;
 pub(crate) use encoded_size::encoded_size_at_most;
 pub(crate) use exact_delivery::deliver_exact_or_retain;
 pub(crate) use exact_delivery::ensure_exact_model_delivery;
 pub(crate) use exact_delivery::exact_or_retained_output_schema;
-pub(crate) use exec_result::QUIET_SUCCESS_SUMMARY;
 pub(crate) use exec_result::windows_abnormal_exit_notice;
-pub(crate) use output_encoding::ExecOutputEncoding;
 use function_output::function_tool_response;
 
 // Child modules log under this module's path, so existing log filters keep matching.

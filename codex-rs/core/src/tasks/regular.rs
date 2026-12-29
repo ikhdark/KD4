@@ -8,8 +8,6 @@ use crate::session::TurnInput;
 use crate::session::turn::LogicalGenerationBudget;
 use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
-use crate::session::turn_execution::label_stale_validation_at_publication;
-use crate::session::turn_execution::warn_unverified_completion;
 use crate::state::TaskKind;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
@@ -85,39 +83,6 @@ impl SessionTask for RegularTask {
                     // already recorded a terminal error has no final; keep that cause.
                     validate_final_response(&ctx, &turn_result).await?;
                     let reconciled_epoch = turn_result.reconciled_final_epoch;
-                    // Recheck receipt-bound answers at their first client publication,
-                    // after schema validation and completion hooks. Order that check
-                    // and publication with any in-flight durable plan update.
-                    let plan_store = &sess.services.plan_store;
-                    let validation_publication = if reconciled_epoch.is_some() {
-                        let publication = tokio::select! {
-                            biased;
-                            _ = cancellation_token.cancelled() => return Err(codex_protocol::error::CodexErr::TurnAborted),
-                            guard = plan_store.publication_guard() => guard,
-                        };
-                        if let Some(mut plan) = plan_store.execution_snapshot().await
-                            && ctx.extension_data.get::<crate::agent::task_coordinator::AuthoredReceiptSealed>().is_none()
-                        {
-                            if !plan.validation_receipts.is_empty() {
-                                tokio::select! {
-                                    biased;
-                                    _ = cancellation_token.cancelled() => return Err(codex_protocol::error::CodexErr::TurnAborted),
-                                    () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
-                                }
-                            }
-                            if let Some(message) = label_stale_validation_at_publication(
-                                &mut turn_result.completion_assessment,
-                                &plan,
-                            ) {
-                                warn_unverified_completion(&sess, &ctx, message).await;
-                            }
-                            Some(publication)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
                     let mut published = true;
                     if let Some(message) = turn_result.accepted_final_message.as_ref() {
                         // A withheld draft is already in canonical history;
@@ -164,7 +129,6 @@ impl SessionTask for RegularTask {
                             ctx.turn_timing_state.record_direct_final_content();
                         }
                     }
-                    drop(validation_publication);
                     if !published {
                         ctx.extension_data.remove::<crate::output_item_completion::DeferredFinalOutput>();
                         if !turn_result.defer_pending_input {

@@ -133,12 +133,6 @@ impl ThreadHistoryBuilder {
         self.active_turn().cloned()
     }
 
-    /// Lifecycle-only consumers need not clone the active turn's item payloads.
-    pub fn active_turn_status(&self) -> Option<TurnStatus> {
-        self.active_turn().map(|turn| turn.status.clone())
-    }
-
-
     /// Returns the current turn id only while the turn is still in progress.
     pub fn in_progress_turn_id(&self) -> Option<&str> {
         self.current_turn
@@ -202,9 +196,6 @@ impl ThreadHistoryBuilder {
             EventMsg::TurnAborted(payload) => self.handle_turn_aborted(payload),
             EventMsg::TurnStarted(payload) => self.handle_turn_started(payload),
             EventMsg::TurnComplete(payload) => self.handle_turn_complete(payload),
-            EventMsg::ImportedTurnClosed(payload) => {
-                self.handle_imported_turn_closed(payload);
-            }
             _ => {}
         }
     }
@@ -219,9 +210,7 @@ impl ThreadHistoryBuilder {
         match event {
             EventMsg::ItemStarted(value) => Some(value.turn_id.as_str()),
             EventMsg::ItemCompleted(value) => Some(value.turn_id.as_str()),
-            EventMsg::TurnComplete(value) | EventMsg::ImportedTurnClosed(value) => {
-                Some(value.turn_id.as_str())
-            }
+            EventMsg::TurnComplete(value) => Some(value.turn_id.as_str()),
             EventMsg::TurnAborted(value) => value.turn_id.as_deref(),
             _ => None,
         }

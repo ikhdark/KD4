@@ -1,3 +1,5 @@
+//! Bounds the output that one cell may buffer.
+
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -25,7 +27,6 @@ const TEXT_ITEM_ENCODING_OVERHEAD: usize = r#"{"type":"input_text","text":""}"#.
 
 pub(crate) struct OutputAdmission {
     state: Mutex<OutputAdmissionState>,
-    max_bytes: usize,
     yield_pending: AtomicBool,
 }
 
@@ -36,14 +37,13 @@ struct OutputAdmissionState {
 }
 
 impl OutputAdmission {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(OutputAdmissionState {
                 admitted_bytes: 0,
                 overflow_reported: false,
                 output_loss: codex_code_mode_protocol::OutputLoss::default(),
             }),
-            max_bytes,
             yield_pending: AtomicBool::new(false),
         }
     }
@@ -68,11 +68,10 @@ impl OutputAdmission {
             if let Some(next) = state
                 .admitted_bytes
                 .checked_add(admitted_bytes)
-                .filter(|next| *next <= self.max_bytes)
+                .filter(|next| *next <= MAX_BUFFERED_OUTPUT_BYTES)
             {
                 state.admitted_bytes = next;
                 return Some(RuntimeEvent::ContentItem {
-                    leading_item: None,
                     item,
                     admitted_bytes,
                 });
@@ -91,36 +90,6 @@ impl OutputAdmission {
         }
     }
 
-    fn admit_crop(
-        &self,
-        notice: FunctionCallOutputContentItem,
-        image: FunctionCallOutputContentItem,
-    ) -> Option<RuntimeEvent> {
-        let notice_bytes = output_item_bytes(&notice);
-        let image_bytes = output_item_bytes(&image);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(next) = state
-            .admitted_bytes
-            .checked_add(notice_bytes)
-            .and_then(|used| used.checked_add(image_bytes))
-            .filter(|next| *next <= self.max_bytes)
-        else {
-            let overflow = Self::record_loss(&mut state, output_payload_bytes(&notice));
-            let image_overflow = Self::record_loss(&mut state, output_payload_bytes(&image));
-            return overflow.or(image_overflow);
-        };
-        state.admitted_bytes = next;
-        // Keep the pair together across time-based observations and yields.
-        Some(RuntimeEvent::ContentItem {
-            leading_item: Some(notice),
-            item: image,
-            admitted_bytes: notice_bytes + image_bytes,
-        })
-    }
-
     fn record_loss(state: &mut OutputAdmissionState, bytes: usize) -> Option<RuntimeEvent> {
         state.output_loss.discarded_items = state.output_loss.discarded_items.saturating_add(1);
         state.output_loss.discarded_bytes_lower_bound = state
@@ -130,7 +99,6 @@ impl OutputAdmission {
         if !state.overflow_reported {
             state.overflow_reported = true;
             return Some(RuntimeEvent::ContentItem {
-                leading_item: None,
                 item: FunctionCallOutputContentItem::InputText {
                     text: OUTPUT_LIMIT_MESSAGE.to_string(),
                 },
@@ -156,7 +124,7 @@ impl OutputAdmission {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let required = bytes.saturating_add(overhead);
-        if required <= self.max_bytes.saturating_sub(state.admitted_bytes) {
+        if required <= MAX_BUFFERED_OUTPUT_BYTES.saturating_sub(state.admitted_bytes) {
             return None;
         }
         Some(Self::record_loss(&mut state, bytes))
@@ -208,31 +176,15 @@ impl RuntimeState {
         self.try_emit_output(item);
     }
 
-    pub(super) fn emit_crop(
-        &self,
-        notice: FunctionCallOutputContentItem,
-        image: FunctionCallOutputContentItem,
-    ) {
-        if !self.exit_requested
-            && let Some(event) = self.output_admission.admit_crop(notice, image)
-        {
-            let _ = self.event_tx.send(event);
-        }
-    }
-
     pub(super) fn try_emit_output(&self, item: FunctionCallOutputContentItem) -> bool {
-        !self.exit_requested
-            && self
-                .output_admission
-                .admit(item)
-                .is_some_and(|event| {
-                    // A zero-charge content event announces overflow; it
-                    // does not carry the submitted item.
-                    let admitted = matches!(
-                        &event,
-                        RuntimeEvent::ContentItem { admitted_bytes, .. } if *admitted_bytes != 0
-                    );
-                    self.event_tx.send(event).is_ok() && admitted
-                })
+        self.output_admission.admit(item).is_some_and(|event| {
+            // A zero-charge content event announces overflow; it
+            // does not carry the submitted item.
+            let admitted = matches!(
+                &event,
+                RuntimeEvent::ContentItem { admitted_bytes, .. } if *admitted_bytes != 0
+            );
+            self.event_tx.send(event).is_ok() && admitted
+        })
     }
 }

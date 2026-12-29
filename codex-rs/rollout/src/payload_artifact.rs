@@ -27,7 +27,6 @@ pub use collection::{collect_home_payloads, home_retention_enabled};
 pub use dependencies::PayloadDependencyVersion;
 pub use crate::payload_artifact::history_version::RolloutHistoryVersion;
 pub(crate) use dependencies::named_payload_version;
-pub(crate) use dependencies::named_payload_versions_for_backfill;
 pub use dependencies::payload_dependencies_unchanged;
 pub use dependencies::payload_versions_match;
 use durability::PayloadBodyVersion;
@@ -45,7 +44,6 @@ pub use stage_files::reclaim_payload_artifacts;
 pub(crate) use item_routing::is_artifact_candidate;
 pub(crate) use item_routing::is_file_change_record;
 pub(crate) use item_routing::is_large_turn_diff;
-pub(crate) use item_routing::is_large_validation_context;
 pub(crate) use item_routing::is_spooled_before_admission;
 pub(crate) use reference_record::INLINE_BYTES;
 pub(crate) use reference_record::KIND;
@@ -73,16 +71,6 @@ const SPOOLED_RECORD_TOO_LARGE: &str = "spooled record exceeds rollout payload s
 const PAYLOAD_INCOMPLETE: &str = "rollout payload is missing, replaced, or incomplete";
 const CHECKSUM_MISMATCH: &str = "rollout payload checksum mismatch";
 
-// A manifest does not override an existing legacy JSON object. Only confirmed
-// absence selects the blocks, both at publication and at subsequent reads.
-fn plain_payload_present(plain: &Path) -> io::Result<bool> {
-    match std::fs::symlink_metadata(plain) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, u64)>> {
     let hash = p["sha256"]
         .as_str()
@@ -94,12 +82,7 @@ fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, 
     {
         return Err(io::Error::other(INVALID_REFERENCE));
     }
-    let plain = directory.join(format!("{hash}.json"));
-    // Readers must keep the plain dependency on an inconclusive probe. Returning
-    // an error here would let best-effort dependency scans forget the selector.
-    if let Some(blocks) = replay_chunks::manifest(p)?
-        && matches!(plain_payload_present(&plain), Ok(false))
-    {
+    if let Some(blocks) = replay_chunks::manifest(p)? {
         return Ok(blocks
             .into_iter()
             .map(|(h, n, _)| {
@@ -110,7 +93,7 @@ fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, 
             })
             .collect());
     }
-    Ok(vec![(plain, size)])
+    Ok(vec![(directory.join(format!("{hash}.json")), size)])
 }
 
 pub(crate) fn root(path: &Path) -> PathBuf {

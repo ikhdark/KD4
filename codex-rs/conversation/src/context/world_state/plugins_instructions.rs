@@ -29,7 +29,7 @@ impl WorldStateSection for PluginsInstructionsState {
         self.available
     }
 
-    fn matches_legacy_fragment(role: &str, text: &str) -> bool {
+    fn matches_fragment(role: &str, text: &str) -> bool {
         role == "developer" && AvailablePluginsInstructions::matches_text(text)
     }
 

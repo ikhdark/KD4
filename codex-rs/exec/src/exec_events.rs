@@ -96,8 +96,8 @@ pub enum ItemProgress {
     },
     CommandOutput {
         delta: String,
-        stream: Option<codex_protocol::protocol::ExecOutputStream>,
-        decoding_lossy: Option<bool>,
+        stream: codex_protocol::protocol::ExecOutputStream,
+        decoding_lossy: bool,
         /// This update was display-reduced, independently of upstream decoding.
         truncated: bool,
     },
@@ -412,11 +412,7 @@ pub enum CollabToolCallStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CollabTool {
-    SpawnAgent,
-    SendInput,
-    ResumeAgent,
     Wait,
-    CloseAgent,
 }
 
 /// The status of a collab agent.

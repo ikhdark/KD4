@@ -6,16 +6,11 @@ import type { PluginListMarketplaceKind } from "./PluginListMarketplaceKind";
 
 export type PluginListParams = {
 /**
- * Refresh the global remote directory rather than serving a cached snapshot.
- */
-forceRefetch?: boolean | null,
-/**
  * Optional working directories used to discover repo marketplaces. When omitted,
  * only home-scoped marketplaces and the official curated marketplace are considered.
  */
 cwds?: Array<AbsolutePathBuf> | null,
 /**
- * Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus
- * the default remote catalog when backend authentication is available.
+ * Optional marketplace kind filter. When omitted, only local marketplaces are queried.
  */
 marketplaceKinds?: Array<PluginListMarketplaceKind> | null, };

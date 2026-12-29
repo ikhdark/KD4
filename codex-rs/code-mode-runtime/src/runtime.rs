@@ -15,19 +15,18 @@ mod observation_callbacks;
 mod output_admission;
 mod output_callbacks;
 mod output_projection;
+mod own_edits;
 mod receipt_status;
 mod regex_escapes;
 mod startup;
 mod storage_callbacks;
 mod stored_values;
-mod timers;
 mod tool_catalog;
 mod value;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc as std_mpsc;
@@ -82,14 +81,6 @@ pub(crate) enum RuntimeCommand {
         result: JsonValue,
         error_text: String,
     },
-    NotificationResponse {
-        id: String,
-    },
-    NotificationError {
-        id: String,
-        error_text: String,
-    },
-    TimersReady,
     Terminate,
 }
 
@@ -97,7 +88,6 @@ pub(crate) enum RuntimeCommand {
 pub(crate) enum RuntimeEvent {
     Started,
     ContentItem {
-        leading_item: Option<FunctionCallOutputContentItem>,
         item: FunctionCallOutputContentItem,
         admitted_bytes: usize,
     },
@@ -109,11 +99,6 @@ pub(crate) enum RuntimeEvent {
         kind: CodeModeToolKind,
         input: Option<JsonValue>,
         timeout_ms: u64,
-    },
-    Notify {
-        id: Option<String>,
-        call_id: String,
-        text: String,
     },
     NestedParentJoined {
         runtime_tool_call_id: String,
@@ -154,6 +139,7 @@ pub(crate) struct SessionEvidence {
 pub(crate) type Preimages = Arc<Mutex<SessionEvidence>>;
 
 struct RuntimeConfig {
+    worker_scratch: Option<String>,
     preimages: Preimages,
     tool_call_id: String,
     enabled_tools: Arc<EnabledToolCatalog>,
@@ -169,10 +155,7 @@ pub(super) struct RuntimeState {
     monotonic_origin: std::time::Instant,
     // The stored identity selects the local projection, not the wire callable.
     pending_tool_calls: HashMap<String, (v8::Global<v8::PromiseResolver>, ToolName)>,
-    graph_observations: HashMap<String, codex_protocol::timing::observations::Span>,
     output_projector: v8::Global<v8::Function>,
-    pending_notifications: HashMap<String, v8::Global<v8::PromiseResolver>>,
-    pending_timeouts: HashMap<u64, timers::ScheduledTimeout>,
     unhandled_rejections: Vec<v8::Global<v8::Promise>>,
     untracked_rejections: usize,
     stored_values: HashMap<String, StoredValue>,
@@ -185,12 +168,8 @@ pub(super) struct RuntimeState {
     enabled_tools: Arc<EnabledToolCatalog>,
     next_tool_call_id: u64,
     tool_functions: HashMap<usize, v8::Global<v8::Function>>,
-    next_notification_id: u64,
-    next_timeout_id: u64,
     default_tool_timeout_ms: u64,
     tool_call_id: String,
-    timer_scheduler: timers::TimerScheduler,
-    exit_requested: bool,
     output_admission: Arc<OutputAdmission>,
 }
 
@@ -199,12 +178,8 @@ pub(crate) const MAX_OUTSTANDING_CALLBACKS_PER_CELL: usize = 128;
 impl RuntimeState {
     const UNAVAILABLE: &str = "runtime state unavailable";
 
-    pub(super) fn outstanding_callbacks(&self) -> usize {
-        self.pending_tool_calls.len() + self.pending_notifications.len()
-    }
-
     pub(super) fn can_admit_callback(&self) -> bool {
-        self.outstanding_callbacks() < MAX_OUTSTANDING_CALLBACKS_PER_CELL
+        self.pending_tool_calls.len() < MAX_OUTSTANDING_CALLBACKS_PER_CELL
     }
 
     pub(super) fn stored_value_completion(&mut self) -> HashMap<String, StoredValue> {
@@ -234,7 +209,7 @@ fn run_runtime<'s>(
     if isolate_handle_tx
         .send(Ok(StartupIsolateHandle(Some(RuntimeTerminationHandle {
             isolate: isolate_handle,
-            command_tx: runtime_command_tx.clone(),
+            command_tx: runtime_command_tx,
         }))))
         .is_err()
     {
@@ -245,7 +220,6 @@ fn run_runtime<'s>(
     if admission_rx.blocking_recv().is_err() {
         return;
     }
-    let timer_scheduler = timers::TimerScheduler::new(runtime_command_tx);
     let total_stored_value_bytes = config
         .stored_values
         .values()
@@ -255,10 +229,7 @@ fn run_runtime<'s>(
         causal: causal::Capture::default(),
         monotonic_origin: std::time::Instant::now(),
         pending_tool_calls: HashMap::new(),
-        graph_observations: HashMap::new(),
         output_projector: projector,
-        pending_notifications: HashMap::new(),
-        pending_timeouts: HashMap::new(),
         unhandled_rejections: Vec::new(),
         untracked_rejections: 0,
         stored_values: config.stored_values,
@@ -271,17 +242,13 @@ fn run_runtime<'s>(
         enabled_tools: config.enabled_tools,
         next_tool_call_id: 1,
         tool_functions: HashMap::new(),
-        next_notification_id: 1,
-        next_timeout_id: 1,
         default_tool_timeout_ms: config.default_tool_timeout_ms,
         tool_call_id: config.tool_call_id,
-        timer_scheduler,
-        exit_requested: false,
         output_admission: config.output_admission,
     });
 
     causal::install(scope);
-    if let Err(error_text) = globals::install_globals(scope, helpers) {
+    if let Err(error_text) = globals::install_globals(scope, helpers, config.worker_scratch.as_deref()) {
         send_result(scope, &event_tx, HashMap::new(), Some(error_text));
         return;
     }
@@ -351,36 +318,6 @@ fn run_runtime<'s>(
             RuntimeCommand::ToolResponseAfterDeadline { id, result, error_text } => {
                 module_loader::resolve_tool_response(scope, id, Err(error_text), Some(result))
             }
-            RuntimeCommand::NotificationResponse { id } => {
-                module_loader::resolve_notification_response(scope, &id, Ok(())).map(|()| None)
-            }
-            RuntimeCommand::NotificationError { id, error_text } => {
-                module_loader::resolve_notification_response(scope, &id, Err(error_text)).map(|()| None)
-            }
-            RuntimeCommand::TimersReady => {
-                let fired = scope
-                    .get_slot::<RuntimeState>()
-                    .map(|state| state.timer_scheduler.take_fired())
-                    .unwrap_or_default();
-                for id in fired {
-                    match timers::invoke_timeout_callback(scope, id) {
-                        Ok(ControlFlow::Continue(())) => {}
-                        Ok(ControlFlow::Break(())) => {
-                            send_scope_result(scope, &event_tx, None);
-                            return;
-                        }
-                        Err(runtime_error) => {
-                            send_scope_result(scope, &event_tx, Some(runtime_error));
-                            return;
-                        }
-                    }
-                    scope.perform_microtask_checkpoint();
-                    if finish_if_settled(scope, &event_tx, pending_promise.as_ref()) {
-                        return;
-                    }
-                }
-                Ok(None)
-            }
         };
         let settled_tool_call = match settlement {
             Ok(settled) => settled,
@@ -390,11 +327,11 @@ fn run_runtime<'s>(
             }
         };
 
-        // Commit a measured wake at successful settlement. The resumed JS
-        // may itself request exit or terminate at the microtask checkpoint;
-        // that does not undo the command receipt that resumed it.
+        // Commit a measured wake at successful settlement. A termination at
+        // the microtask checkpoint does not undo the command receipt that
+        // resumed the script.
         if let Some((runtime_tool_call_id, outcome)) = settled_tool_call {
-            let unavailable = if module_loader::exit_requested(scope) || scope.is_execution_terminating() {
+            let unavailable = if scope.is_execution_terminating() {
                 Some(codex_code_mode_protocol::host::NestedParentGap::Cancelled)
             } else if let Some((suspended_at, resumed_at)) = wait {
                 tracing::debug!(

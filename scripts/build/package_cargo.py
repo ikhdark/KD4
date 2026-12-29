@@ -1680,8 +1680,7 @@ def resolve_command(command: str, *, env: dict[str, str] | None = None) -> str |
             (cwd / entry).resolve()
             for entry in effective_env.get("PATH", os.defpath).split(os.pathsep)
         ]
-        if os.name == "nt":
-            search_directories.insert(0, cwd)
+        search_directories.insert(0, cwd)
         # Absolute candidates prevent shutil.which on Windows from inserting
         # the parent process's working directory ahead of the supplied PATH.
         executable = next(

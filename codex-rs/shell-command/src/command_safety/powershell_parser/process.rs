@@ -4,47 +4,27 @@ use super::BLOCKING_PARSER_WORK;
 use super::MAX_CACHED_SYNTAX_ENTRIES;
 use super::MAX_FRAME_BYTES;
 use super::MAX_SPARE_PARSERS;
-use super::PossiblePowershellCommands;
 use super::PowershellDirectArgvCandidate;
 use super::PowershellParseAnalysis;
 use super::PowershellParseOutcome;
 use super::PowershellResolutionState;
 use super::TrustedPowershellHost;
 use super::encode_powershell_base64;
-#[cfg(not(windows))]
-use super::PARSER_SOURCE_ENV;
-#[cfg(not(windows))]
-use super::encoded_parser_bootstrap;
-#[cfg(not(windows))]
-use super::encoded_parser_source;
-#[cfg(windows)]
 use super::windows_process;
-#[cfg(windows)]
 use super::windows_process::Child;
+use crate::script_commands::ScriptCommands;
+use crate::script_commands::Statement;
 use crate::shell_detect::resolve_pwsh;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::VecDeque;
-#[cfg(windows)]
-use std::fs::File as ChildStdin;
-#[cfg(windows)]
-use std::fs::File as ChildStdout;
+use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 use std::path::PathBuf;
-#[cfg(not(windows))]
-use std::process::Child;
-#[cfg(not(windows))]
-use std::process::ChildStdin;
-#[cfg(not(windows))]
-use std::process::ChildStdout;
-#[cfg(not(windows))]
-use std::process::Command;
-#[cfg(not(windows))]
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::mpsc;
@@ -132,32 +112,8 @@ impl PowershellParserProcess {
             )
         })?;
         let slot = ParserChildSlot::try_acquire()?;
-        #[cfg(windows)]
         let child = windows_process::spawn(&trusted_executable, trusted_working_directory)?;
-        #[cfg(not(windows))]
-        let child = Command::new(&trusted_executable)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                encoded_parser_bootstrap(),
-            ])
-            .env(PARSER_SOURCE_ENV, encoded_parser_source())
-            .current_dir(trusted_working_directory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        #[cfg(windows)]
         let observation = child.observation.clone();
-        #[cfg(not(windows))]
-        let observation = codex_utils_pty::process_observation::observe_process_start(
-            "powershell_parser",
-            codex_utils_pty::process_observation::ProcessRole::AuxiliaryRoot,
-            Some(child.id()),
-            None,
-        );
         let mut process = ManagedParserChild { child, _slot: slot };
         let requests = take_child_stdin(&mut process.child).and_then(|stdin| {
             let stdout = take_child_stdout(&mut process.child)?;
@@ -299,8 +255,8 @@ struct ParserIoRequest {
 }
 
 fn spawn_parser_io_worker(
-    mut stdin: ChildStdin,
-    mut stdout: BufReader<ChildStdout>,
+    mut stdin: File,
+    mut stdout: BufReader<File>,
 ) -> std::io::Result<mpsc::Sender<ParserIoRequest>> {
     let (request_tx, request_rx) = mpsc::channel::<ParserIoRequest>();
     std::thread::Builder::new()
@@ -341,7 +297,7 @@ impl Drop for PowershellParserProcess {
     }
 }
 
-fn take_child_stdin(child: &mut Child) -> std::io::Result<ChildStdin> {
+fn take_child_stdin(child: &mut Child) -> std::io::Result<File> {
     child.stdin.take().ok_or_else(|| {
         std::io::Error::new(
             ErrorKind::BrokenPipe,
@@ -350,7 +306,7 @@ fn take_child_stdin(child: &mut Child) -> std::io::Result<ChildStdin> {
     })
 }
 
-fn take_child_stdout(child: &mut Child) -> std::io::Result<BufReader<ChildStdout>> {
+fn take_child_stdout(child: &mut Child) -> std::io::Result<BufReader<File>> {
     child.stdout.take().map(BufReader::new).ok_or_else(|| {
         std::io::Error::new(
             ErrorKind::BrokenPipe,
@@ -450,13 +406,15 @@ impl From<String> for ParserStatus {
 struct PowershellParserResponse {
     id: u64,
     status: ParserStatus,
-    commands: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    commands: Vec<Vec<String>>,
+    #[serde(default)]
+    statements: Vec<Statement>,
     #[serde(default)]
     standalone_command: bool,
     direct_argv: Option<Vec<String>>,
     #[serde(default)]
     inspection_argv: Option<Vec<String>>,
-    validation_argv: Option<Vec<String>>,
     native_argument_mode: Option<String>,
     powershell_version: Option<String>,
     resolved_application: Option<String>,
@@ -473,51 +431,44 @@ impl PowershellParserResponse {
         }
         Ok(match self.status {
             ParserStatus::Resolved => return Err(unexpected_resolution()),
-            ParserStatus::Ok => self
-                .commands
-                .filter(|commands| {
-                    !commands.is_empty()
-                        && commands
-                            .iter()
-                            .all(|cmd| !cmd.is_empty() && !cmd[0].is_empty())
-                })
-                .map(|commands| {
-                    let modern_argv = self.native_argument_mode.zip(self.powershell_version)
-                        .filter(|(mode, version)| {
-                            matches!(mode.as_str(), "Standard" | "Windows")
-                                && version.split('.').next() == Some("7")
-                        });
-                    let inspection_argv = self.inspection_argv.filter(|argv| {
-                        self.standalone_command
-                            && commands.len() == 1
-                            && !argv.is_empty()
-                            && !argv[0].is_empty()
-                            && modern_argv.is_some()
+            ParserStatus::Ok
+                if !self.commands.is_empty()
+                    && self.commands.iter().all(|command| command.first().is_some_and(|name| !name.is_empty())) =>
+            {
+                let modern_argv = self.native_argument_mode.zip(self.powershell_version)
+                    .filter(|(mode, version)| {
+                        matches!(mode.as_str(), "Standard" | "Windows")
+                            && version.split('.').next() == Some("7")
                     });
-                    let direct_argv = self
-                        .direct_argv
-                        .filter(|argv| !argv.is_empty() && !argv[0].is_empty())
-                        .zip(modern_argv)
-                        .map(|(argv, (native_argument_mode, powershell_version))| {
-                            PowershellDirectArgvCandidate {
-                                argv,
-                                native_argument_mode,
-                                powershell_version,
-                            }
-                        });
-                    PowershellParseOutcome::Analysis(PowershellParseAnalysis {
-                        commands,
-                        direct_argv,
-                        inspection_argv,
-                        resolved_application: None,
-                    })
+                let inspection_argv = self.inspection_argv.filter(|argv| {
+                    self.standalone_command
+                        && self.commands.len() == 1
+                        && !argv.is_empty()
+                        && !argv[0].is_empty()
+                        && modern_argv.is_some()
+                });
+                let direct_argv = self
+                    .direct_argv
+                    .filter(|argv| !argv.is_empty() && !argv[0].is_empty())
+                    .zip(modern_argv)
+                    .map(|(argv, (native_argument_mode, powershell_version))| {
+                        PowershellDirectArgvCandidate {
+                            argv,
+                            native_argument_mode,
+                            powershell_version,
+                        }
+                    });
+                PowershellParseOutcome::Analysis(PowershellParseAnalysis {
+                    commands: self.commands,
+                    statements: self.statements,
+                    direct_argv,
+                    inspection_argv,
+                    resolved_application: None,
                 })
-                .unwrap_or_else(|| {
-                    PowershellParseOutcome::Unsupported(PossiblePowershellCommands::default())
-                }),
-            ParserStatus::Unsupported => PowershellParseOutcome::Unsupported(PossiblePowershellCommands {
-                commands: self.commands.unwrap_or_default(),
-                validation_argv: self.validation_argv,
+            }
+            ParserStatus::Ok | ParserStatus::Unsupported => PowershellParseOutcome::Unsupported(ScriptCommands {
+                commands: self.commands,
+                statements: self.statements,
             }),
             ParserStatus::ParseErrors => {
                 PowershellParseOutcome::SyntaxError(self.syntax_error.unwrap_or_default())

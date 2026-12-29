@@ -1,3 +1,4 @@
+  // Writes exact JSON within a byte budget, and selects fields of a result.
   const budgetExceeded = new NativeError('Canonical JSON byte budget exceeded');
   const cloneWorkExceeded = new NativeError('Error evidence exceeds the bounded clone work allowance');
   function takeCloneWork(units = 1) {
@@ -105,23 +106,10 @@
       catch (error) { if (error === budgetExceeded) fail('formatted result exceeds 1 MiB'); throw error; }
     };
     encode(options);
-    const shape = (object, required, optional = []) => {
+    const shape = (object, required) => {
       if (!object || typeof object !== 'object' || isArray(object) ||
-          keys(object).some(key => !descriptor(object, key).enumerable ||
-            (!required.includes(key) && !optional.includes(key))) ||
+          keys(object).some(key => !descriptor(object, key).enumerable || !required.includes(key)) ||
           required.some(key => !descriptor(object, key))) fail('invalid declaration fields');
-    };
-    // JSON object equality is independent of member order and whether the
-    // caller used a null prototype; mutation guards intentionally are not.
-    const equal = (left, right, depth = 0) => {
-      if (left === right) return true;
-      if (depth >= 128 || left === null || right === null ||
-          typeof left !== 'object' || typeof right !== 'object' || isArray(left) !== isArray(right)) return false;
-      const names = keys(left);
-      return names.length === keys(right).length && names.every(key => {
-        const field = descriptor(right, key);
-        return field && equal(descriptor(left, key).value, field.value, depth + 1);
-      });
     };
     const pointer = path => {
       if (typeof path !== 'string' || (path !== '' && !path.startsWith('/')) ||
@@ -138,73 +126,27 @@
       }
       return object;
     };
-    shape(options, ['fields', 'format'], ['row']);
+    shape(options, ['fields', 'format']);
     const {fields, format} = options;
     if (!isArray(fields) || fields.length < 1 || fields.length > 64 ||
-        !['json', 'text', 'csv', 'tsv'].includes(format)) fail('requires 1..64 fields and an explicit json/text/csv/tsv format');
-    let selected = snapshot, prefix = '';
-    const rowField = descriptor(options, 'row');
-    if (rowField) {
-      const row = rowField.value;
-      shape(row, ['pointer', 'where']);
-      const rows = at(snapshot, row.pointer);
-      if (!isArray(rows) || !isArray(row.where) || row.where.length < 1 || row.where.length > 64)
-        fail('row requires an array pointer and 1..64 equality predicates');
-      for (const filter of row.where) {
-        shape(filter, ['pointer', 'value']);
-        pointer(filter.pointer);
-      }
-      let found = -1;
-      for (let index = 0; index < rows.length; ++index) {
-        // A missing predicate field is not an equal value, even for null.
-        const matches = row.where.every(filter => {
-          let field = rows[index];
-          for (const key of pointer(filter.pointer)) {
-            if (!field || typeof field !== 'object' ||
-                (isArray(field) && !/^(0|[1-9][0-9]*)$/.test(key))) return false;
-            const member = descriptor(field, key);
-            if (!member || !('value' in member)) return false;
-            field = member.value;
-          }
-          return equal(field, filter.value);
-        });
-        if (!matches) continue;
-        if (found !== -1) fail('ambiguous row: more than one match');
-        found = index;
-      }
-      if (found === -1) fail('missing row: no match');
-      selected = rows[found];
-      prefix = row.pointer + '/' + found;
-    }
+        !['json', 'text'].includes(format)) fail('requires 1..64 fields and an explicit json/text format');
     const values = Object.create(null), pointers = Object.create(null), seen = new Set();
     for (const field of fields) {
       shape(field, ['name', 'pointer']);
       if (typeof field.name !== 'string' || field.name.length === 0 || seen.has(field.name))
         fail('field names must be nonempty and unique');
       seen.add(field.name);
-      values[field.name] = at(selected, field.pointer);
-      pointers[field.name] = prefix + field.pointer;
+      values[field.name] = at(snapshot, field.pointer);
+      pointers[field.name] = field.pointer;
     }
-    // Bound selected data before allocating delimited or textual copies.
-    const json = encode(values);
-    const scalar = item => {
-      if (item === null || !['string', 'number', 'boolean', 'bigint'].includes(typeof item))
-        fail('text/csv/tsv require non-null scalar values');
-      return NativeString(item);
-    };
-    let text;
-    if (format === 'json') text = json;
-    else if (format === 'text') {
+    // Bound selected data before allocating a textual copy.
+    let text = encode(values);
+    if (format === 'text') {
       if (fields.length !== 1) fail('text requires exactly one field');
-      text = scalar(values[fields[0].name]);
-    } else {
-      const delimiter = format === 'csv' ? ',' : '\t';
-      const quote = item => {
-        const text = scalar(item);
-        return text.includes(delimiter) || /["\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
-      };
-      text = fields.map(field => quote(field.name)).join(delimiter) + '\r\n' +
-        fields.map(field => quote(values[field.name])).join(delimiter) + '\r\n';
+      const item = values[fields[0].name];
+      if (item === null || !['string', 'number', 'boolean', 'bigint'].includes(typeof item))
+        fail('text requires a non-null scalar value');
+      text = NativeString(item);
     }
     const identity = Object.create(null);
     for (const key of ['path', 'artifact_id', 'source_thread_id', 'source_sha256', 'canonical_sha256',

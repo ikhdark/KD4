@@ -97,12 +97,11 @@ impl ConfigDiagnosticSource<'_> {
     }
 }
 
-pub fn io_error_from_config_error(
-    kind: io::ErrorKind,
+pub(crate) fn io_error_from_config_error(
     error: ConfigError,
     source: Option<toml::de::Error>,
 ) -> io::Error {
-    io::Error::new(kind, ConfigLoadError::new(error, source))
+    io::Error::new(io::ErrorKind::InvalidData, ConfigLoadError::new(error, source))
 }
 
 pub fn config_error_from_toml(

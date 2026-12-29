@@ -1,6 +1,5 @@
 use anyhow::Result;
 use codex_config::types::McpServerEnvVar;
-#[cfg(windows)]
 use codex_protocol::shell_environment::WindowsEnvironmentKey;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -23,49 +22,33 @@ pub(crate) fn create_env_for_mcp_server(
         .copied()
         .chain(additional_env_vars)
         .filter_map(|var| env::var_os(var).map(|value| (OsString::from(var), value)));
-    let mut inherited = inherited.collect::<HashMap<_, _>>();
-    let explicit = extra_env.unwrap_or_default();
-    if cfg!(windows) {
-        return Ok(merge_windows_env_layers(inherited, explicit));
-    }
-    inherited.extend(explicit);
-    Ok(inherited)
+    Ok(merge_env_layers(
+        inherited.collect(),
+        extra_env.unwrap_or_default(),
+    ))
 }
 
 pub(crate) fn local_env_keys_equal(left: &OsStr, right: &OsStr) -> bool {
-    #[cfg(windows)]
-    {
-        WindowsEnvironmentKey::new(left) == WindowsEnvironmentKey::new(right)
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
+    WindowsEnvironmentKey::new(left) == WindowsEnvironmentKey::new(right)
 }
 
-fn merge_windows_env_layers(
+fn merge_env_layers(
     inherited: HashMap<OsString, OsString>,
     explicit: HashMap<OsString, OsString>,
 ) -> HashMap<OsString, OsString> {
-    #[cfg(windows)]
-    let key_for = WindowsEnvironmentKey::new;
-    #[cfg(not(windows))]
-    let key_for = |name: &OsStr| name.as_encoded_bytes().to_ascii_lowercase();
-
-    let mut winners = index_env_layer(inherited, key_for);
-    winners.extend(index_env_layer(explicit, key_for));
+    let mut winners = index_env_layer(inherited);
+    winners.extend(index_env_layer(explicit));
     winners.into_values().collect()
 }
 
-fn index_env_layer<K: Ord>(
+fn index_env_layer(
     layer: HashMap<OsString, OsString>,
-    key_for: impl Fn(&OsStr) -> K,
-) -> BTreeMap<K, (OsString, OsString)> {
+) -> BTreeMap<WindowsEnvironmentKey, (OsString, OsString)> {
     use std::collections::btree_map::Entry;
 
-    let mut indexed: BTreeMap<K, (OsString, OsString)> = BTreeMap::new();
+    let mut indexed: BTreeMap<_, (OsString, OsString)> = BTreeMap::new();
     for (key, value) in layer {
-        match indexed.entry(key_for(&key)) {
+        match indexed.entry(WindowsEnvironmentKey::new(&key)) {
             // Match the original deterministic same-layer tie break: the
             // lexicographically last spelling wins, regardless of iteration order.
             Entry::Occupied(mut entry) if key > entry.get().0 => {

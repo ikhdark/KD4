@@ -1,6 +1,6 @@
 //! Bounded effect context for a non-transactional copy failure.
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CopyFailure {
     pub completed_entries: u64,
     pub target_may_have_changed: bool,

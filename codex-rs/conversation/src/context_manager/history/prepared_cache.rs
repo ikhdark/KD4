@@ -1,22 +1,15 @@
 use super::ContextManager;
-use super::prepared_prompt::SharedPromptProjections;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
 use crate::stable_context::StableContextManifest;
-use crate::stable_context::StableContextTarget;
-use sha2::Digest;
-use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use crate::context::PromptProvenanceSidecar;
-use crate::tool_history::ToolHistorySubstitution;
 use std::sync::Weak;
-
-const PREPARED_HISTORY_HASH_DOMAIN: &[u8] = b"codex.pending-turn.prepared-history.v8";
 
 #[derive(Debug)]
 struct PreparedPromptItemsAppend {
@@ -33,13 +26,13 @@ struct PreparedPromptItemsInner {
 }
 
 /// Persistent prompt items. Safe history appends add one shared suffix instead
-/// of copying every prepared projection's full prefix. A projection is flattened
+/// of copying the full prefix. The projection is flattened
 /// once, on demand, when a transport-facing caller asks for a shared slice.
 #[derive(Clone, Debug)]
 pub(super) struct PreparedPromptItems(Arc<PreparedPromptItemsInner>);
 
 impl PreparedPromptItems {
-    fn from_shared(items: Arc<[ResponseItem]>) -> Self {
+    pub(super) fn from_shared(items: Arc<[ResponseItem]>) -> Self {
         Self(Arc::new(PreparedPromptItemsInner {
             len: items.len(),
             source: StdMutex::new(None),
@@ -117,144 +110,6 @@ impl PreparedPromptItems {
     pub(super) fn as_slice(&self) -> &[ResponseItem] {
         self.flattened().as_ref()
     }
-
-    fn shares_storage_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-}
-
-/// The four projections of one prepared history. Those that share storage keep
-/// sharing it through every change, so that each array is flattened and sent once.
-#[derive(Clone, Debug)]
-pub(super) struct PreparedItemSet {
-    pub(super) items: PreparedPromptItems,
-    pub(super) fallback_items: PreparedPromptItems,
-    unreplaced_items: PreparedPromptItems,
-    unreplaced_fallback_items: PreparedPromptItems,
-}
-
-impl PreparedItemSet {
-    pub(super) fn from_shared(projections: &SharedPromptProjections) -> Self {
-        let [items, fallback_items, unreplaced_items, unreplaced_fallback_items] = projections;
-        Self::map_distinct(
-            [items, fallback_items, unreplaced_items, unreplaced_fallback_items],
-            Arc::ptr_eq,
-            |items| PreparedPromptItems::from_shared(Arc::clone(items)),
-        )
-    }
-
-    fn appended(&self, suffix: &Arc<[ResponseItem]>) -> Self {
-        let Self { items, fallback_items, unreplaced_items, unreplaced_fallback_items } = self;
-        Self::map_distinct(
-            [items, fallback_items, unreplaced_items, unreplaced_fallback_items],
-            PreparedPromptItems::shares_storage_with,
-            |items| items.appended(Arc::clone(suffix)),
-        )
-    }
-
-    /// The projections in `Prompt` input order. Equal storage gives equal pointers.
-    pub(super) fn shared_projections(&self) -> SharedPromptProjections {
-        let Self { items, fallback_items, unreplaced_items, unreplaced_fallback_items } = self;
-        [items, fallback_items, unreplaced_items, unreplaced_fallback_items]
-            .map(PreparedPromptItems::shared)
-    }
-
-    fn map_distinct<T>(
-        [items, fallback, unreplaced, unreplaced_fallback]: [&T; 4],
-        same: impl Fn(&T, &T) -> bool,
-        build: impl Fn(&T) -> PreparedPromptItems,
-    ) -> Self {
-        let new_items = build(items);
-        let new_fallback = if same(fallback, items) {
-            new_items.clone()
-        } else {
-            build(fallback)
-        };
-        let new_unreplaced = if same(unreplaced, items) {
-            new_items.clone()
-        } else if same(unreplaced, fallback) {
-            new_fallback.clone()
-        } else {
-            build(unreplaced)
-        };
-        let new_unreplaced_fallback = if same(unreplaced_fallback, items) {
-            new_items.clone()
-        } else if same(unreplaced_fallback, fallback) {
-            new_fallback.clone()
-        } else if same(unreplaced_fallback, unreplaced) {
-            new_unreplaced.clone()
-        } else {
-            build(unreplaced_fallback)
-        };
-        Self {
-            items: new_items,
-            fallback_items: new_fallback,
-            unreplaced_items: new_unreplaced,
-            unreplaced_fallback_items: new_unreplaced_fallback,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct PreparedHistoryFingerprint {
-    hasher: Sha256,
-    pub(super) digest: [u8; 32],
-}
-
-impl PreparedHistoryFingerprint {
-    pub(super) fn new(
-        items: &[ResponseItem],
-        manifest: &StableContextManifest,
-        policy: PreparedHistoryPolicy,
-    ) -> serde_json::Result<Self> {
-        let mut hasher = Sha256::new();
-        hasher.update(PREPARED_HISTORY_HASH_DOMAIN);
-        hasher.update(policy.version.to_be_bytes());
-        hasher.update([u8::from(policy.supports_images)]);
-        hasher.update([match policy.stable_context_target {
-            StableContextTarget::Sampling => 1,
-            StableContextTarget::FailOpen => 0,
-        }]);
-        // Keep disabled-policy fingerprints compatible with pre-feature history.
-        if policy.pressure_reasoning_retirement {
-            hasher.update(b"pressure_reasoning_retirement");
-        }
-        hasher.update(manifest.fingerprint());
-        Self::with_items(hasher, items)
-    }
-
-    pub(super) fn append(&self, items: &[ResponseItem]) -> serde_json::Result<Self> {
-        Self::with_items(self.hasher.clone(), items)
-    }
-
-    fn with_items(mut hasher: Sha256, items: &[ResponseItem]) -> serde_json::Result<Self> {
-        hash_prepared_history_items(&mut hasher, items)?;
-        let digest = hasher.clone().finalize().into();
-        Ok(Self {
-            hasher,
-            digest,
-        })
-    }
-}
-
-fn hash_prepared_history_items(
-    hasher: &mut Sha256,
-    items: &[ResponseItem],
-) -> serde_json::Result<()> {
-    let mut encoded = Vec::new();
-    for item in items {
-        // Turn IDs are rollout bookkeeping, not model-visible history. Normalize
-        // them out so reconstruction and compaction do not churn an otherwise
-        // unchanged prompt prefix.
-        encoded.clear();
-        item.serialize_without_internal_chat_message_metadata_passthrough(
-            &mut serde_json::Serializer::new(&mut encoded),
-        )?;
-        hasher.update((encoded.len() as u64).to_be_bytes());
-        hasher.update(&encoded);
-    }
-    Ok(())
 }
 
 /// Tracks only pairing identities while outputs arrive. Raw history already
@@ -284,11 +139,8 @@ impl PendingPreparedAppend {
                         && content.iter().all(|content| {
                             matches!(content, ContentItem::InputText { .. } | ContentItem::OutputText { .. })
                         }) => {}
-                ResponseItem::FunctionCall { name, namespace, .. }
-                    if namespace.is_some() || name != "update_plan"
-                        // Sampling preserves earlier plan receipts.
-                        || policy.stable_context_target == StableContextTarget::Sampling => {}
-                ResponseItem::CustomToolCall { .. }
+                ResponseItem::FunctionCall { .. }
+                | ResponseItem::CustomToolCall { .. }
                 | ResponseItem::ToolSearchCall { .. }
                 | ResponseItem::ToolSearchOutput { .. } => {}
                 ResponseItem::FunctionCallOutput { output, .. }
@@ -306,7 +158,7 @@ impl PendingPreparedAppend {
                         return None;
                     }
                 }
-                // User boundaries and legacy shell ID repair still require full preparation.
+                // User boundaries still require full preparation.
                 _ => return None,
             }
             if let Some((kind, is_call, id)) = crate::tool_occurrence::identity(item) {
@@ -367,8 +219,7 @@ impl ContextManager {
             return Some(preserved_policy);
         }
         let append = Arc::<[ResponseItem]>::from(&self.items[pending.start..]);
-        let item_set = entry.prepared.item_set.appended(&append);
-        let fingerprint = entry.prepared.fingerprint.as_ref()?.append(&append).ok()?;
+        let items = entry.prepared.items.appended(Arc::clone(&append));
         let preserved_policy = entry.prepared.policy;
         let mut prompt_provenance = entry
             .prepared
@@ -384,14 +235,9 @@ impl ContextManager {
             source_items: Arc::downgrade(&self.items),
             projection_revision: self.projection_revision,
             prepared: PreparedHistoryProjection {
-                item_set,
-                tool_history_substitutions: entry.prepared.tool_history_substitutions,
-                fallback_tool_history_substitutions: entry
-                    .prepared
-                    .fallback_tool_history_substitutions,
+                items,
                 stable_context_manifest: entry.prepared.stable_context_manifest,
                 prompt_provenance,
-                fingerprint: Some(fingerprint),
                 // The append fast path never accepts a user message.
                 omitted_restored_user_images: entry.prepared.omitted_restored_user_images,
                 policy: entry.prepared.policy,
@@ -406,21 +252,16 @@ impl ContextManager {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedHistoryPolicy {
-    pub(super) version: u16,
     pub(super) supports_images: bool,
-    pub(super) stable_context_target: StableContextTarget,
     pub(super) pressure_reasoning_retirement: bool,
 }
 
 // Cache the prepared projection without pinning the canonical transcript or ledger.
 #[derive(Clone, Debug)]
 pub(super) struct PreparedHistoryProjection {
-    pub(super) item_set: PreparedItemSet,
-    pub(super) tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
-    pub(super) fallback_tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
+    pub(super) items: PreparedPromptItems,
     pub(super) stable_context_manifest: StableContextManifest,
     pub(super) prompt_provenance: PromptProvenanceSidecar,
-    pub(super) fingerprint: Option<PreparedHistoryFingerprint>,
     pub(super) omitted_restored_user_images: bool,
     pub(super) policy: PreparedHistoryPolicy,
 }

@@ -19,15 +19,3 @@ pub struct DeliveredManagedLayers {
     #[serde(rename = "system_overlay")]
     pub system_overlay: Vec<models::DeliveredTomlFragment>,
 }
-
-impl DeliveredManagedLayers {
-    pub fn new(
-        baseline: Vec<models::DeliveredTomlFragment>,
-        system_overlay: Vec<models::DeliveredTomlFragment>,
-    ) -> DeliveredManagedLayers {
-        DeliveredManagedLayers {
-            baseline,
-            system_overlay,
-        }
-    }
-}

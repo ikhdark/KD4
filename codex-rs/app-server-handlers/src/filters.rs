@@ -3,15 +3,20 @@ use codex_core::INTERACTIVE_SESSION_SOURCES;
 use codex_protocol::protocol::SessionSource as CoreSessionSource;
 use codex_protocol::protocol::SubAgentSource as CoreSubAgentSource;
 
+/// `None` means that no thread can match.
 pub(crate) fn compute_source_filters(
     source_kinds: Option<Vec<ThreadSourceKind>>,
-) -> (Vec<CoreSessionSource>, Option<Vec<ThreadSourceKind>>) {
-    let Some(source_kinds) = source_kinds.filter(|kinds| !kinds.is_empty()) else {
-        return (INTERACTIVE_SESSION_SOURCES.to_vec(), None);
+) -> Option<(Vec<CoreSessionSource>, Option<Vec<ThreadSourceKind>>)> {
+    let Some(mut source_kinds) = source_kinds.filter(|kinds| !kinds.is_empty()) else {
+        return Some((INTERACTIVE_SESSION_SOURCES.to_vec(), None));
     };
+    source_kinds.retain(|kind| *kind != ThreadSourceKind::Unrecognized);
+    if source_kinds.is_empty() {
+        return None;
+    }
 
     // Only push down the full disjunction. Custom and subagent kinds need variant
-    // matching, and legacy rows without a source can match Unknown.
+    // matching, and a row without a source can match Unknown.
     let allowed_sources = source_kinds
         .iter()
         .map(|kind| match kind {
@@ -21,16 +26,15 @@ pub(crate) fn compute_source_filters(
             ThreadSourceKind::AppServer => Some(CoreSessionSource::Mcp),
             ThreadSourceKind::Custom
             | ThreadSourceKind::SubAgent
-            | ThreadSourceKind::SubAgentCompact
             | ThreadSourceKind::SubAgentThreadSpawn
-            | ThreadSourceKind::SubAgentOther
-            | ThreadSourceKind::Unknown => None,
+            | ThreadSourceKind::Unknown
+            | ThreadSourceKind::Unrecognized => None,
         })
         .collect::<Option<Vec<_>>>();
-    match allowed_sources {
+    Some(match allowed_sources {
         Some(sources) => (sources, None),
         None => (Vec::new(), Some(source_kinds)),
-    }
+    })
 }
 
 /// Spawn nickname and role overlays affect presentation, never the source kind.
@@ -48,21 +52,12 @@ pub(crate) fn source_kind_matches(
         ThreadSourceKind::AppServer => matches!(source, CoreSessionSource::Mcp),
         ThreadSourceKind::Custom => matches!(source, CoreSessionSource::Custom(_)),
         ThreadSourceKind::SubAgent => matches!(source, CoreSessionSource::SubAgent(_)),
-        ThreadSourceKind::SubAgentCompact => {
-            matches!(
-                source,
-                CoreSessionSource::SubAgent(CoreSubAgentSource::Compact)
-            )
-        }
         ThreadSourceKind::SubAgentThreadSpawn => matches!(
             source,
             CoreSessionSource::SubAgent(CoreSubAgentSource::ThreadSpawn { .. })
         ),
-        ThreadSourceKind::SubAgentOther => matches!(
-            source,
-            CoreSessionSource::SubAgent(CoreSubAgentSource::Other(_))
-        ),
         ThreadSourceKind::Unknown => matches!(source, CoreSessionSource::Unknown),
+        ThreadSourceKind::Unrecognized => false,
     })
 }
 

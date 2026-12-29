@@ -180,10 +180,7 @@ pub(in crate::tools::code_mode) fn nested_failure_delivery_identity(error: &Func
     {
         return None;
     }
-    let mut object = serde_json::Map::new();
-    object.insert("tool_failure".to_string(), serde_json::to_value(error.failure()).ok()?);
-    codex_code_mode::omit_first_failure_history(&mut object);
-    Some(JsonValue::Object(object))
+    Some(serde_json::json!({"tool_failure": error.failure()}))
 }
 
 // A packet drains on yield, but the admitted count spans the entire cell.
@@ -206,13 +203,12 @@ pub(in crate::tools::code_mode) fn reported_failure_ordinal(packet: &mut crate::
         // Small failures carry the whole envelope instead of a sidecar.
         // Compare both sizes under the same bridge projection, not substring
         // matches against the script error or a stack frame.
-        let Ok(JsonValue::Object(mut envelope)) = serde_json::from_str(&result.output) else {
+        let Ok(JsonValue::Object(envelope)) = serde_json::from_str(&result.output) else {
             return None;
         };
         if envelope.len() != 1 || !envelope.get("tool_failure").is_some_and(JsonValue::is_object) {
             return None;
         }
-        codex_code_mode::omit_first_failure_history(&mut envelope);
         result.failure_identity = Some(JsonValue::Object(envelope));
     }
     crate::tools::code_mode::nested_results::unique_reported_native_failure(&packet.nested_results, error)

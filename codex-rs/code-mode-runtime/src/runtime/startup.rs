@@ -110,6 +110,7 @@ pub(crate) async fn spawn_runtime_with_catalog(
         ..
     } = request;
     let config = RuntimeConfig {
+        worker_scratch: request.worker_scratch,
         tool_call_id,
         enabled_tools,
         source,
@@ -146,7 +147,7 @@ pub(crate) async fn spawn_runtime_with_catalog(
     prewarm_runtime();
 
     let isolate_handle =
-        receive_runtime_startup(isolate_handle_rx, RUNTIME_STARTUP_TIMEOUT).await?;
+        receive_runtime_startup(isolate_handle_rx).await?;
     Ok((
         command_tx,
         isolate_handle.into_inner(),
@@ -156,13 +157,12 @@ pub(crate) async fn spawn_runtime_with_catalog(
 
 async fn receive_runtime_startup<T>(
     receiver: tokio::sync::oneshot::Receiver<Result<T, String>>,
-    timeout: Duration,
 ) -> Result<T, String> {
-    match tokio::time::timeout(timeout, receiver).await {
+    match tokio::time::timeout(RUNTIME_STARTUP_TIMEOUT, receiver).await {
         Ok(Ok(value)) => value,
         Err(_) => Err(format!(
             "code mode runtime initialization exceeded its {}ms timeout",
-            timeout.as_millis()
+            RUNTIME_STARTUP_TIMEOUT.as_millis()
         )),
         Ok(Err(_)) => Err("failed to initialize code mode runtime".to_string()),
     }

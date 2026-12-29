@@ -27,7 +27,7 @@ impl TurnTimingState {
         self.apply_tool_sample_block_reason(&mut self.state(), &mut archive, reason);
     }
 
-    /// Preserve legacy attribution when the collector is available. An
+    /// Attribute the wait when the collector is available. An
     /// optional attribution must never postpone polling a process wait timer.
     pub fn observe_process_wait_before(
         &self,
@@ -86,8 +86,8 @@ impl TurnTimingState {
     }
 
     /// Record an async tool observer without changing the live sampling phase.
-    pub async fn record_tool_sample_block_reason_async(&self, reason: NextSampleBlockReason) {
-        self.record_tool_sample_block_reason(reason);
+    pub fn record_process_cleanup_block(&self) {
+        self.record_tool_sample_block_reason(NextSampleBlockReason::WaitingForProcessCleanup);
     }
 
     /// Reserve both sampling observations before returning to live admission.

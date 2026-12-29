@@ -1,17 +1,11 @@
 //! Owns the project boundary evidence attached to a layer stack, including when it may be reused.
 
-use codex_file_system::ExecutorFileSystem;
-use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::ConfigLayerSource;
 use super::ConfigLayerStack;
 
 /// Project-boundary evidence captured while loading a configuration snapshot.
-///
-/// The filesystem identity keeps this process-local evidence from being reused
-/// against a different executor filesystem that happens to expose the same
-/// path strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectDiscoveryContext {
     cwd: AbsolutePathBuf,
@@ -23,7 +17,6 @@ pub struct ProjectDiscoveryContext {
     /// Whether an ancestor of `cwd` held one of `project_root_markers`. When the
     /// loader did not record it, assume one was found (the conservative answer).
     has_project_root_marker: bool,
-    filesystem_identity: Option<FileSystemDiscoveryIdentity>,
 }
 
 impl ProjectDiscoveryContext {
@@ -33,7 +26,6 @@ impl ProjectDiscoveryContext {
         project_root_markers: Vec<String>,
         git_checkout_root: Option<AbsolutePathBuf>,
         git_trust_root: Option<AbsolutePathBuf>,
-        fs: &dyn ExecutorFileSystem,
     ) -> Self {
         Self {
             cwd,
@@ -43,7 +35,6 @@ impl ProjectDiscoveryContext {
             git_trust_root,
             active_project_lookup_keys: None,
             has_project_root_marker: true,
-            filesystem_identity: fs.discovery_identity(),
         }
     }
 
@@ -61,20 +52,8 @@ impl ProjectDiscoveryContext {
         self.has_project_root_marker
     }
 
-    pub fn matches(&self, cwd: &AbsolutePathBuf, fs: &dyn ExecutorFileSystem) -> bool {
-        self.matches_cwd(cwd)
-            && self
-                .filesystem_identity
-                .as_ref()
-                .is_some_and(|identity| fs.discovery_identity().as_ref() == Some(identity))
-    }
-
     pub fn matches_cwd(&self, cwd: &AbsolutePathBuf) -> bool {
         self.cwd == *cwd
-    }
-
-    pub fn cwd(&self) -> &AbsolutePathBuf {
-        &self.cwd
     }
 
     pub fn project_root(&self) -> &AbsolutePathBuf {
@@ -105,7 +84,7 @@ impl ConfigLayerStack {
     }
 
     /// Resolve the boundary before project-local layers can influence it. The
-    /// loader includes the legacy managed file here too. Merging layers replaces
+    /// loader includes the managed file here too. Merging layers replaces
     /// the marker array whole, so the highest layer that sets it decides.
     pub fn non_project_root_markers(&self) -> std::io::Result<Vec<String>> {
         let markers = self

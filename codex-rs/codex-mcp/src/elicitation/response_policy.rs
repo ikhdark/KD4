@@ -21,8 +21,8 @@ pub(super) fn validate_form_response(
     if let Some(validator) = validator
         && response.action == ElicitationAction::Accept
     {
-        // Older clients can acknowledge empty forms with an action alone, but
-        // filling in an empty object must not bypass required fields.
+        // An empty form can be accepted with the action alone. Filling in an
+        // empty object must not bypass required fields.
         let content = response
             .content
             .take()

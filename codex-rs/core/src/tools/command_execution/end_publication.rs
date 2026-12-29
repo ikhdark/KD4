@@ -6,7 +6,7 @@ use tokio::sync::watch;
 
 use crate::session::BackgroundCommandAppendReceipt;
 
-pub(crate) const END_APPEND_UNCONFIRMED: &str = "Command End append was not confirmed";
+const END_APPEND_UNCONFIRMED: &str = "Command End append was not confirmed";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,8 +34,8 @@ impl EndPublication {
     }
 }
 
-/// The synchronous callback is authoritative even when the event emitter
-/// returns Ok after attempting live delivery.
+/// The synchronous callback is authoritative: the event emitter says nothing
+/// about the append.
 #[derive(Default)]
 pub(crate) struct EndAppendObservation(OnceLock<Result<EndPublication, String>>);
 
@@ -48,12 +48,7 @@ impl EndAppendObservation {
         let _ = self.0.set(result);
     }
 
-    pub(crate) fn observed(&self) -> bool {
-        self.0.get().is_some()
-    }
-
-    pub(crate) fn settle(self, emitted: codex_protocol::error::Result<()>) -> Result<EndPublication, String> {
-        emitted.map_err(|error| error.to_string())?;
+    pub(crate) fn settle(self) -> Result<EndPublication, String> {
         self.0.into_inner().unwrap_or_else(|| Err(END_APPEND_UNCONFIRMED.to_owned()))
     }
 }

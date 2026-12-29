@@ -24,7 +24,6 @@ pub(super) const INSTALLATION_IDENTITY_TOO_LARGE: &str = "plugin installation id
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PluginInstallMetadata {
     pub(super) publication_id: String,
-    #[serde(default)]
     pub(super) marketplace_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) plugin_source_revision: Option<String>,
@@ -72,12 +71,7 @@ impl PluginReadLease {
     }
 
     pub(crate) fn matches_marketplace_source(&self, expected: &str) -> bool {
-        self.marketplace_source.as_deref().is_some_and(|recorded| {
-            recorded == expected
-                || crate::installed_marketplaces::metadata::recorded_git_marketplace_source_matches(
-                    recorded, expected,
-                )
-        })
+        self.marketplace_source.as_deref() == Some(expected)
     }
 }
 
@@ -122,7 +116,7 @@ impl PluginStore {
         })
     }
 
-    /// Backfill or advance artifact provenance after the caller compared the
+    /// Record or advance artifact provenance after the caller compared the
     /// staged and committed trees. A concurrent publication invalidates that
     /// comparison, so never update a different installation's metadata.
     pub(crate) fn record_plugin_source_revision_if_current(

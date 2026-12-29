@@ -70,7 +70,7 @@ impl TurnTimingDeterministicContinuationReceipt {
     }
 
     pub fn wire_identity(&self) -> String {
-        self.expected_wire_identity()
+        self.wire_identity.clone()
     }
 
     pub fn runtime_identity(&self) -> Option<String> {
@@ -79,19 +79,10 @@ impl TurnTimingDeterministicContinuationReceipt {
         }
         Some(format!(
             "{}|bounds:{}:{}",
-            self.expected_wire_identity(),
+            self.wire_identity,
             self.action_bounds_hash.len(),
             self.action_bounds_hash,
         ))
-    }
-
-    fn expected_wire_identity(&self) -> String {
-        derive_continuation_wire_identity(
-            self.class,
-            &self.resource_identity_hash,
-            &self.state_revision,
-            self.host_action,
-        )
     }
 }
 
@@ -132,7 +123,7 @@ struct DeterministicContinuationReceiptRef<'a> {
     resource_identity_hash: &'a str,
     state_revision: &'a str,
     host_action: DeterministicContinuationHostAction,
-    wire_identity: String,
+    wire_identity: &'a str,
     suppressed_continuation_count: u32,
 }
 
@@ -141,13 +132,12 @@ impl Serialize for TurnTimingDeterministicContinuationReceipt {
     where
         S: serde::Serializer,
     {
-        let expected = self.expected_wire_identity();
         DeterministicContinuationReceiptRef {
             class: self.class,
             resource_identity_hash: &self.resource_identity_hash,
             state_revision: &self.state_revision,
             host_action: self.host_action,
-            wire_identity: expected,
+            wire_identity: &self.wire_identity,
             suppressed_continuation_count: self.suppressed_continuation_count,
         }
         .serialize(serializer)

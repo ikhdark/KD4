@@ -2,26 +2,21 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::ExecServerError;
-use crate::ExecServerRuntimePaths;
 use crate::ExecutorFileSystem;
 use crate::local_file_system::LocalFileSystem;
 
-pub const LOCAL_ENVIRONMENT_ID: &str = "local";
-
-/// Owns the process-local filesystem and executable lookup.
+/// Owns the process-local filesystem.
 #[derive(Debug)]
 pub struct EnvironmentManager {
     environment: Arc<Environment>,
 }
 
 impl EnvironmentManager {
-    pub fn local(runtime_paths: ExecServerRuntimePaths) -> Self {
+    pub fn local() -> Self {
         Self {
             environment: Arc::new(Environment {
                 approval_scope_id: Uuid::new_v4().to_string(),
-                filesystem: Arc::new(LocalFileSystem::default()),
-                runtime_paths,
+                filesystem: Arc::new(LocalFileSystem),
             }),
         }
     }
@@ -31,11 +26,10 @@ impl EnvironmentManager {
     }
 }
 
-/// The local filesystem owner and runtime paths for this runtime.
+/// The local filesystem owner for this runtime.
 pub struct Environment {
     approval_scope_id: String,
     filesystem: Arc<dyn ExecutorFileSystem>,
-    runtime_paths: ExecServerRuntimePaths,
 }
 
 impl std::fmt::Debug for Environment {
@@ -45,29 +39,6 @@ impl std::fmt::Debug for Environment {
 }
 
 impl Environment {
-    /// Uses the local filesystem and process environment without launching anything.
-    pub async fn lookup_executable(
-        &self,
-        params: crate::LookupExecutableParams,
-    ) -> Result<crate::LookupExecutableResponse, ExecServerError> {
-        crate::executable_lookup::lookup_executable(self.filesystem.as_ref(), &params)
-            .await
-            .map_err(|error| ExecServerError::Protocol(error.to_string()))
-    }
-
-    pub async fn lookup_executables(
-        &self,
-        params: crate::LookupExecutablesParams,
-    ) -> Result<Vec<codex_file_system::FileSystemLookupResult>, ExecServerError> {
-        crate::executable_lookup::lookup_executables(self.filesystem.as_ref(), &params)
-            .await
-            .map_err(|error| ExecServerError::Protocol(error.to_string()))
-    }
-
-    pub fn runtime_paths(&self) -> &ExecServerRuntimePaths {
-        &self.runtime_paths
-    }
-
     /// Opaque identity used to scope reusable approvals to this instance.
     pub fn approval_scope_id(&self) -> &str {
         &self.approval_scope_id

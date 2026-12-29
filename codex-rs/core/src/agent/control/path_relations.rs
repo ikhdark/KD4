@@ -24,7 +24,7 @@ pub(crate) fn is_strict_descendant(path: &str, ancestor: &str) -> bool {
     descendant_suffix(path, ancestor).is_some()
 }
 
-pub(crate) fn is_self_or_descendant(path: &str, ancestor: &str) -> bool {
+fn is_self_or_descendant(path: &str, ancestor: &str) -> bool {
     path == ancestor || is_strict_descendant(path, ancestor)
 }
 

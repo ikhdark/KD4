@@ -24,6 +24,7 @@ use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::unified_exec::MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::ProcessEventFilter;
 use crate::unified_exec::process_inventory::EventLifecycle;
@@ -40,13 +41,10 @@ const WAIT_PROCESSES_PROCESSES_DESCRIPTION: &str =
 const WAIT_PROCESSES_MODE_DESCRIPTION: &str =
     "Wait for any or all independent outcomes; default all.";
 const WAIT_PROCESSES_SUCCEEDED_DESCRIPTION: &str =
-    "Owner verdict when available; an exit event alone is not a verdict.";
+    "Null for a stopped process, and for exit 1 of a search or comparison until its output is collected.";
 
-fn wait_processes_timeout_description(
-    default_timeout_ms: impl std::fmt::Display,
-    max_timeout_ms: impl std::fmt::Display,
-) -> String {
-    format!("Total group wait budget; default {default_timeout_ms}, maximum {max_timeout_ms} milliseconds.")
+fn wait_processes_timeout_description() -> String {
+    format!("Total group wait budget; default {DEFAULT_TIMEOUT_MS}, maximum {MAX_BACKGROUND_TERMINAL_TIMEOUT_MS} milliseconds.")
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -73,19 +71,9 @@ struct Arguments {
     timeout_ms: Option<u64>,
 }
 
-pub(crate) struct WaitProcessesHandler {
-    max_timeout_ms: u64,
-}
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-impl WaitProcessesHandler {
-    pub(crate) fn new(max_timeout_ms: u64) -> Self {
-        Self { max_timeout_ms }
-    }
-
-    fn default_timeout_ms(&self) -> u64 {
-        30_000_u64.min(self.max_timeout_ms)
-    }
-}
+pub(crate) struct WaitProcessesHandler;
 
 fn outcome(
     handle: ProcessHandle,
@@ -98,8 +86,7 @@ fn outcome(
             value["status"] = status.as_str().into();
             if lifecycle.exited {
                 value["exit_code"] = json!(lifecycle.exit_code);
-                // Exit-only evidence cannot classify an exceptional exit or
-                // certify a clean shutdown. A retained verdict is joined below.
+                // The process owner's verdict of a plain exit is joined below.
                 value["succeeded"] = if lifecycle.failure.is_some() { json!(false) } else { Value::Null };
             }
             if let Some(message) = lifecycle.failure {
@@ -160,8 +147,8 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 }),
                 ("timeout_ms".into(), JsonSchema {
                     minimum: Some(1.into()),
-                    maximum: Some(self.max_timeout_ms.into()),
-                    ..JsonSchema::integer(Some(wait_processes_timeout_description(self.default_timeout_ms(), self.max_timeout_ms)))
+                    maximum: Some(MAX_BACKGROUND_TERMINAL_TIMEOUT_MS.into()),
+                    ..JsonSchema::integer(Some(wait_processes_timeout_description()))
                 }),
             ]), Some(vec!["processes".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -197,17 +184,17 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 crate::tools::handlers::argument_refusal(message, "wait_processes_arguments")
             };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(refuse(function_arguments_required("wait_processes")));
+                return Err(refuse(function_arguments_required("manage_process/wait")));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            let timeout_ms = args.timeout_ms.unwrap_or_else(|| self.default_timeout_ms());
+            let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
             if args.processes.is_empty()
                 || args.processes.len() > MAX_UNIFIED_EXEC_PROCESSES
-                || !(1..=self.max_timeout_ms).contains(&timeout_ms)
+                || !(1..=MAX_BACKGROUND_TERMINAL_TIMEOUT_MS).contains(&timeout_ms)
             {
                 return Err(refuse(format!(
-                    "wait_processes requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles and timeout_ms from 1 to {}",
-                    self.max_timeout_ms
+                    "manage_process/wait requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles and timeout_ms from 1 to {}",
+                    MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
                 )));
             }
             let mut ids = HashSet::new();
@@ -217,7 +204,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 .any(|handle| !ids.insert(handle.session_id))
             {
                 return Err(refuse(
-                    "wait_processes requires distinct session_id values; no subscriptions created".into(),
+                    "manage_process/wait requires distinct session_id values; nothing was waited for".into(),
                 ));
             }
             let crate::unified_exec::BoundedWait { deadline, cut_by_caller } = crate::unified_exec::bounded_wait(
@@ -292,7 +279,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                             .await,
                     );
                     if status == ProcessWaitStatus::Exited {
-                        let verdict = match manager.finished_success(handle.session_id, handle.incarnation).await {
+                        let verdict = match manager.exit_success(handle.session_id, handle.incarnation).await {
                             Some(verdict) => Some(verdict),
                             None => session.services.command_execution
                                 .observed_verdict(handle.session_id, handle.incarnation).await,
@@ -382,6 +369,10 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
 }
 
 impl CoreToolRuntime for WaitProcessesHandler {
+    fn only_observes(&self, _payload: &ToolPayload) -> bool {
+        true
+    }
+
     fn is_workspace_independent(&self) -> bool {
         // A process can hold the workspace lease while this observer awaits exit.
         true

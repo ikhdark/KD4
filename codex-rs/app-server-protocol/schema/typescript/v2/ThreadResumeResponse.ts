@@ -24,7 +24,7 @@ approvalsReviewer: ApprovalsReviewer, sandbox?: LegacySandboxPolicy,
 /**
  * Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
  */
-permissionProfile: PermissionProfile<AbsolutePathBuf>,
+permissionProfile: PermissionProfile,
 /**
  * Named or implicit built-in profile that produced the active
  * permissions, when known.

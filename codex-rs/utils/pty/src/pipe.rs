@@ -20,73 +20,46 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::ManagedRootProcess;
-#[cfg(windows)]
 use crate::WINDOWS_CREATE_SUSPENDED;
-#[cfg(windows)]
 use crate::WINDOWS_PROCESS_OPERATION_TIMEOUT;
-#[cfg(windows)]
 use crate::configure_windows_command_args;
 use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
 use crate::process::SpawnedProcess;
 use crate::process::exit_code_from_status;
 use crate::process::publish_exit_status;
-#[cfg(windows)]
 use crate::managed_process::WindowsOperation;
-#[cfg(windows)]
 use crate::managed_process::run_windows_process_operation_before;
 
-#[cfg(windows)]
 use std::os::windows::io::BorrowedHandle;
-#[cfg(windows)]
 use std::os::windows::io::OwnedHandle;
-#[cfg(windows)]
 use std::os::windows::io::RawHandle;
 
 struct PipeChildTerminator {
     // Retains the Windows Job with cancellation control until replay release.
-    #[cfg(windows)]
     managed: Arc<ManagedRootProcess>,
-    #[cfg(windows)]
     process: Arc<OwnedHandle>,
 }
 
 impl ChildTerminator for PipeChildTerminator {
-    #[cfg(windows)]
     fn tree_is_empty(&self) -> io::Result<bool> {
         self.managed.tree_is_empty()
     }
 
-    #[cfg(windows)]
     fn replay_control(&self) -> Option<Box<dyn ChildTerminator>> {
         Some(Box::new(self.managed.replay_job()))
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            self.managed.terminate().map_err(|error| self.root_fallback(error))
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(())
-        }
+        self.managed.terminate().map_err(|error| self.root_fallback(error))
     }
 
     fn try_kill(&mut self) -> Option<io::Result<()>> {
-        #[cfg(windows)]
-        {
-            let status = self.managed.try_terminate().map_err(|error| self.root_fallback(error));
-            Some(crate::process::require_tree_empty(status))
-        }
-        #[cfg(not(windows))]
-        {
-            Some(self.kill())
-        }
+        let status = self.managed.try_terminate().map_err(|error| self.root_fallback(error));
+        Some(crate::process::require_tree_empty(status))
     }
 }
 
-#[cfg(windows)]
 impl PipeChildTerminator {
     fn root_fallback(&self, job_error: io::Error) -> io::Error {
         crate::win::root_fallback_error(
@@ -97,7 +70,6 @@ impl PipeChildTerminator {
     }
 }
 
-#[cfg(windows)]
 fn duplicate_process_handle(process: RawHandle) -> io::Result<OwnedHandle> {
     // SAFETY: The sole caller keeps its Child alive through duplication, so this borrowed
     // process handle remains valid until try_clone_to_owned returns.
@@ -162,23 +134,18 @@ enum PipeStdinMode {
     Null,
 }
 
-#[cfg(windows)]
 pub use crate::windows_environment::normalized_windows_environment;
-#[cfg(windows)]
 pub use crate::windows_environment::windows_environment_value;
 /// The Windows pipe owner's actual OS process-creation call failed.
-#[cfg(windows)]
 #[derive(Debug)]
 pub struct PipeSpawnError(pub io::Error);
 
-#[cfg(windows)]
 impl std::fmt::Display for PipeSpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
     }
 }
 
-#[cfg(windows)]
 impl std::error::Error for PipeSpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
@@ -192,28 +159,22 @@ async fn spawn_process_with_stdin_mode(
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    arg0: &Option<String>,
     stdin_mode: PipeStdinMode,
-    inherited_fds: &[i32],
 ) -> Result<SpawnedProcess> {
     if program.is_empty() {
         anyhow::bail!("missing program for pipe spawn");
     }
     // std::process::Command implicitly invokes CMD for batch files. Native argv
     // must not acquire shell semantics; match ConPTY's explicit-shell boundary.
-    #[cfg(windows)]
     if Path::new(program).extension().is_some_and(crate::win::is_batch_extension) {
         anyhow::bail!(
             "Pipe spawn {}", crate::win::BATCH_ARGV_REFUSED
         );
     }
 
-    let _ = inherited_fds;
-
     // Windows resolves a qualified executable before applying current_dir.
     // Anchor relative paths to the requested cwd, but leave bare PATH lookups
     // and absolute paths unchanged, matching ConPTY's qualified-path boundary.
-    #[cfg(windows)]
     let program_path = {
         let path = Path::new(program);
         if path.is_relative()
@@ -224,21 +185,11 @@ async fn spawn_process_with_stdin_mode(
             std::borrow::Cow::Borrowed(path)
         }
     };
-    #[cfg(windows)]
     let mut command = Command::new(program_path.as_os_str());
-    #[cfg(not(windows))]
-    let mut command = Command::new(program);
-    let _ = arg0;
     command.current_dir(cwd);
     command.env_clear();
-    #[cfg(windows)]
     command.envs(normalized_windows_environment(env));
-    #[cfg(not(windows))]
-    command.envs(env);
-    #[cfg(windows)]
     configure_windows_command_args(command.as_std_mut(), std::ffi::OsStr::new(program), args);
-    #[cfg(not(windows))]
-    command.args(args);
     match stdin_mode {
         PipeStdinMode::Piped => {
             command.stdin(Stdio::piped());
@@ -249,44 +200,37 @@ async fn spawn_process_with_stdin_mode(
     }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    #[cfg(windows)]
     command.creation_flags(WINDOWS_CREATE_SUSPENDED | 0x0800_0000); // CREATE_NO_WINDOW
 
-    #[cfg(windows)]
-    {
-        let deadline = tokio::time::Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
-        let managed = ManagedRootProcess::reserve_with_reclaim_before(deadline).await?;
-        command.kill_on_drop(true);
-        // The native owner retains admission through creation, containment,
-        // handle setup, and waiter installation. An undeliverable session terminates on drop,
-        // while its detached waiter retains admission until the child has been reaped.
-        run_windows_process_operation_before(deadline, move |launch| {
-            // Keep an OS spawn refusal separate from timeout and from failures
-            // attaching or configuring a process that did spawn.
-            launch.check()?;
-            Ok::<_, io::Error>(command.spawn().map(|child| {
-                finish_pipe_process_setup(child, managed, launch)
-            }))
-        })
-        .await?
-        .map_err(PipeSpawnError)?
-    }
-    #[cfg(not(windows))]
-    anyhow::bail!("KD4 pipe execution requires Windows");
+    let deadline = tokio::time::Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
+    let managed = ManagedRootProcess::reserve_with_reclaim_before(deadline).await?;
+    command.kill_on_drop(true);
+    // The native owner retains admission through creation, containment,
+    // handle setup, and waiter installation. An undeliverable session terminates on drop,
+    // while its detached waiter retains admission until the child has been reaped.
+    run_windows_process_operation_before(deadline, move |launch| {
+        // Keep an OS spawn refusal separate from timeout and from failures
+        // attaching or configuring a process that did spawn.
+        launch.check()?;
+        Ok::<_, io::Error>(command.spawn().map(|child| {
+            finish_pipe_process_setup(child, managed, launch)
+        }))
+    })
+    .await?
+    .map_err(PipeSpawnError)?
 }
 
 fn finish_pipe_process_setup(
     mut child: tokio::process::Child,
     managed: ManagedRootProcess,
-    #[cfg(windows)] launch: &WindowsOperation,
+    launch: &WindowsOperation,
 ) -> Result<SpawnedProcess> {
     let observation = crate::process_observation::observe_process_start(
         crate::process_observation::UNIFIED_PIPE_PRODUCER,
         crate::process_observation::ProcessRole::RequestedRoot,
         child.id(),
-        None,
     );
-    #[cfg(windows)]
+    let programs = managed.watch_programs();
     let windows_terminator = {
         // Complete fallible handle setup while the child is still suspended.
         // If cancellation won, transfer the suspended child before returning.
@@ -315,7 +259,6 @@ fn finish_pipe_process_setup(
             }
         }
     };
-    #[cfg(windows)]
     let managed = Arc::new(managed);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -411,11 +354,7 @@ fn finish_pipe_process_setup(
     let wait_exit_status = Arc::clone(&exit_status);
     let exit_code = Arc::new(StdMutex::new(None));
     let wait_exit_code = Arc::clone(&exit_code);
-    #[cfg(windows)]
     let wait_managed = Arc::clone(&managed);
-    #[cfg(not(windows))]
-    let wait_managed = managed;
-    #[cfg(windows)]
     let usage = (Arc::clone(&windows_terminator), Arc::clone(&capture.resources));
     let wait_handle: JoinHandle<()> = tokio::spawn(async move {
         let wait = child.wait();
@@ -431,7 +370,6 @@ fn finish_pipe_process_setup(
                 }
             }
         };
-        #[cfg(windows)]
         {
             let (process, resources) = usage;
             let _ = resources.set(crate::ProcessResources::observe(&process, wait_managed.usage()));
@@ -444,25 +382,17 @@ fn finish_pipe_process_setup(
             // Admission and the original Job stay owned through preservation.
             let _managed = wait_managed;
             observation.root_reaped();
-            #[cfg(windows)]
             if let Err(error) = _managed.preserve_descendants() {
                 log::warn!("Windows pipe descendant preservation uncertain after root exit: {error}");
             }
         };
-        #[cfg(windows)]
-        {
-            let _ = tokio::task::spawn_blocking(finish_exit).await;
-        }
-        #[cfg(not(windows))]
-        finish_exit();
+        let _ = tokio::task::spawn_blocking(finish_exit).await;
     });
 
     let handle = ProcessHandle::new(
         writer_tx,
         Box::new(PipeChildTerminator {
-            #[cfg(windows)]
             managed,
-            #[cfg(windows)]
             process: windows_terminator,
         }),
         reader_handle,
@@ -474,6 +404,7 @@ fn finish_pipe_process_setup(
         None,
     )
     .with_output_capture(capture)
+    .with_programs(programs)
     .with_stdin_close_request(stdin_close_tx)
     .with_stdin_close_receipt(stdin_receipt_rx);
 
@@ -486,44 +417,22 @@ fn finish_pipe_process_setup(
 }
 
 /// Spawn with writable pipe input.
-pub async fn spawn_process_with_inherited_fds(
+pub async fn spawn_process(
     program: &str,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    arg0: &Option<String>,
-    inherited_fds: &[i32],
 ) -> Result<SpawnedProcess> {
-    spawn_process_with_stdin_mode(
-        program,
-        args,
-        cwd,
-        env,
-        arg0,
-        PipeStdinMode::Piped,
-        inherited_fds,
-    )
-    .await
+    spawn_process_with_stdin_mode(program, args, cwd, env, PipeStdinMode::Piped).await
 }
 
 /// Spawn a pipe process with closed stdin.
-pub async fn spawn_process_no_stdin_with_inherited_fds(
+pub async fn spawn_process_no_stdin(
     program: &str,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    arg0: &Option<String>,
-    inherited_fds: &[i32],
 ) -> Result<SpawnedProcess> {
-    spawn_process_with_stdin_mode(
-        program,
-        args,
-        cwd,
-        env,
-        arg0,
-        PipeStdinMode::Null,
-        inherited_fds,
-    )
-    .await
+    spawn_process_with_stdin_mode(program, args, cwd, env, PipeStdinMode::Null).await
 }
 

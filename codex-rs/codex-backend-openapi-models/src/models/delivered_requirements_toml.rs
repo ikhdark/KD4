@@ -29,12 +29,3 @@ pub struct DeliveredRequirementsToml {
     )]
     pub managed_layers: Option<Option<Box<models::DeliveredManagedLayers>>>,
 }
-
-impl DeliveredRequirementsToml {
-    pub fn new() -> DeliveredRequirementsToml {
-        DeliveredRequirementsToml {
-            enterprise_managed: None,
-            managed_layers: None,
-        }
-    }
-}

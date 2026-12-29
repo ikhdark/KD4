@@ -16,7 +16,7 @@ pub(super) use crate::tools::code_mode::command_state::command_state_proven_succ
 pub(super) use visible_receipts::command_control_receipts;
 
 const COMMAND_SETTLEMENT_NOTICE: &str =
-    "This ready-only owner settlement supersedes the earlier command snapshot; no command was rerun.";
+    "The command ended while this cell ran. This is its final result and replaces the earlier one; nothing was run again.";
 
 pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut CodeModePacketReceipt) {
     use codex_tools::ToolOutput;
@@ -49,10 +49,11 @@ pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut Code
         {
             refreshed["repair"] = repair.clone();
         }
+        let command = codex_tools::ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME);
         packet.post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
             text: serde_json::json!({"nested_command_settlement": {
                 "call_id": state["call_id"], "polled_session_id": process_id,
-                "incarnation": incarnation, "result": result,
+                "result": codex_code_mode::printed_tool_result(&command, &result).unwrap_or(result),
                 "notice": COMMAND_SETTLEMENT_NOTICE,
             }}).to_string(),
         });

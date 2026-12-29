@@ -71,7 +71,6 @@
       ]
     },
     "scannedFileCount": {
-      "default": 0,
       "description": "Number of indexed files and directories, including entries that did not match.",
       "format": "uint",
       "maximum": 18446744073709551615,
@@ -82,7 +81,6 @@
       "type": "string"
     },
     "totalMatchCount": {
-      "default": 0,
       "description": "Matches found among scanned entries, before the result limit is applied. Zero when the query is empty and results are suppressed.",
       "format": "uint",
       "maximum": 18446744073709551615,
@@ -90,7 +88,6 @@
       "type": "integer"
     },
     "walkComplete": {
-      "default": false,
       "description": "True only after scanning and current-query matching finish without omissions. False during matching, or when limits, cancellation or errors interrupt search.",
       "type": "boolean"
     }
@@ -98,7 +95,10 @@
   "required": [
     "files",
     "query",
-    "sessionId"
+    "scannedFileCount",
+    "sessionId",
+    "totalMatchCount",
+    "walkComplete"
   ],
   "title": "FuzzyFileSearchSessionUpdatedNotification",
   "type": "object"

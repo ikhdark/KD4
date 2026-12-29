@@ -6,7 +6,6 @@ use crate::provider::Provider;
 use crate::responses_stream::ResponsesStreamMetadata;
 use crate::telemetry::WebsocketTelemetry;
 use codex_http_client::TransportError;
-use codex_http_client::HttpClientFactory;
 use codex_websocket_client::WebSocketConnector;
 use http::HeaderMap;
 use std::sync::Arc;
@@ -112,10 +111,6 @@ impl ResponsesWebsocketConnection {
         }
     }
 
-    pub async fn is_closed(&self) -> bool {
-        self.closure_reason().is_some()
-    }
-
     /// Handoff must exclude an active response that may still retire the socket
     /// when its consumer is dropped. Inspect the existing exclusive owner without
     /// waiting; connection health remains a separate check at reuse time.
@@ -145,7 +140,6 @@ impl ResponsesWebsocketClient {
     )]
     pub async fn connect_with_deadline(
         &self,
-        http_client_factory: &HttpClientFactory,
         extra_headers: HeaderMap,
         default_headers: HeaderMap,
         turn_state: Option<Arc<OnceLock<String>>>,
@@ -154,7 +148,6 @@ impl ResponsesWebsocketClient {
     ) -> Result<ResponsesWebsocketConnection, ApiError> {
         let connected = self
             .handshake(
-                http_client_factory,
                 extra_headers,
                 default_headers,
                 turn_state,
@@ -175,7 +168,6 @@ impl ResponsesWebsocketClient {
     /// A diagnostic probe and a live connection must authenticate and dial identically.
     async fn handshake(
         &self,
-        http_client_factory: &HttpClientFactory,
         extra_headers: HeaderMap,
         default_headers: HeaderMap,
         turn_state: Option<Arc<OnceLock<String>>>,
@@ -183,7 +175,7 @@ impl ResponsesWebsocketClient {
     ) -> Result<ConnectedWebsocket, ResponsesWebsocketProbeError> {
         let ws_url = self
             .provider
-            .websocket_url_for_path("responses")
+            .responses_websocket_url()
             .map_err(|err| {
                 ApiError::Transport(TransportError::Build(format!(
                     "failed to build websocket URL: {err}"
@@ -199,7 +191,7 @@ impl ResponsesWebsocketClient {
 
         codex_http_client::with_dispatch_guard(
             self.auth.dispatch_guard(),
-            connect_websocket(ws_url, headers, http_client_factory, turn_state, setup_deadline),
+            connect_websocket(ws_url, headers, turn_state, setup_deadline),
         )
         .await
     }
@@ -226,7 +218,6 @@ struct ConnectedWebsocket {
 async fn connect_websocket(
     url: Url,
     headers: HeaderMap,
-    http_client_factory: &HttpClientFactory,
     turn_state: Option<Arc<OnceLock<String>>>,
     setup_deadline: Instant,
 ) -> Result<ConnectedWebsocket, ResponsesWebsocketProbeError> {
@@ -239,9 +230,8 @@ async fn connect_websocket(
     })?;
     request.headers_mut().extend(headers);
 
-    let http_client_factory = http_client_factory.clone();
     let connector =
-        tokio::task::spawn_blocking(move || WebSocketConnector::new(&http_client_factory))
+        tokio::task::spawn_blocking(WebSocketConnector::new)
             .await
             .map_err(|err| {
                 ApiError::Stream(format!("websocket TLS configuration task failed: {err}"))

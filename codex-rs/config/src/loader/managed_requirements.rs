@@ -4,71 +4,40 @@ use std::io;
 
 use codex_file_system::ExecutorFileSystem;
 use codex_protocol::protocol::AskForApproval;
-use serde::Deserialize;
 use toml::Value as TomlValue;
 
 use crate::RequirementsLayerEntry;
 use crate::config_requirements::RequirementSource;
-use super::layer_io::LoadedConfigLayers;
+use super::layer_io::MangedConfigFromFile;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 
-pub(super) fn requirements_layers_from_legacy_scheme(
-    loaded_config_layers: &LoadedConfigLayers,
-) -> io::Result<Vec<RequirementsLayerEntry>> {
-    let Some(config) = &loaded_config_layers.managed_config else {
-        return Ok(Vec::new());
-    };
-    let fields = ["approval_policy"].into_iter()
-        .filter_map(|key| config.managed_config.get(key).map(|value| (key.to_owned(), value.clone())))
-        .collect();
-    let legacy_config: LegacyManagedConfigToml = TomlValue::Table(fields)
-        .try_into().map_err(|err: toml::de::Error| {
+/// `managed_config.toml` also limits what the user may choose: its
+/// `approval_policy` is the only one allowed.
+pub(super) fn requirements_from_managed_config(
+    config: &MangedConfigFromFile,
+) -> io::Result<RequirementsLayerEntry> {
+    let mut table = toml::map::Map::new();
+    if let Some(policy) = config.managed_config.get("approval_policy") {
+        let policy: AskForApproval = policy.clone().try_into().map_err(|err: toml::de::Error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Failed to parse config requirements as TOML: {err}"),
             )
         })?;
-    Ok(vec![RequirementsLayerEntry::from_toml_value(
-        RequirementSource::LegacyManagedConfigTomlFromFile { file: config.file.clone() },
-        legacy_requirements_to_toml_value(legacy_config)?,
-    )])
-}
-
-fn legacy_requirements_to_toml_value(legacy: LegacyManagedConfigToml) -> io::Result<TomlValue> {
-    let LegacyManagedConfigToml {
-        approval_policy,
-    } = legacy;
-    let mut table = toml::map::Map::new();
-    if let Some(approval_policy) = approval_policy {
-        table.insert(
-            "allowed_approval_policies".to_string(),
-            toml_value_from_serializable(vec![approval_policy])?,
-        );
+        let allowed = TomlValue::try_from(vec![policy])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        table.insert("allowed_approval_policies".to_string(), allowed);
     }
-    Ok(TomlValue::Table(table))
-}
-
-fn toml_value_from_serializable<T: serde::Serialize>(value: T) -> io::Result<TomlValue> {
-    TomlValue::try_from(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
-/// The legacy mechanism for specifying admin-enforced configuration is to read
-/// from `%ProgramData%\OpenAI\Codex\managed_config.toml`, which has the same
-/// structure as `config.toml` where fields like `approval_policy` can specify
-/// exactly one value rather than a list of allowed values.
-///
-/// If present, re-interpret `managed_config.toml` as a `requirements.toml`
-/// where each specified field is treated as a constraint. Most fields allow
-/// only the specified value.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
-struct LegacyManagedConfigToml {
-    approval_policy: Option<AskForApproval>,
+    Ok(RequirementsLayerEntry::from_toml_value(
+        RequirementSource::ManagedConfigToml { file: config.file.clone() },
+        TomlValue::Table(table),
+    ))
 }
 
 /// If available, load requirements from the Windows system `requirements.toml`
 /// location as a requirements layer.
-pub async fn load_requirements_toml(
+pub(super) async fn load_requirements_toml(
     fs: &dyn ExecutorFileSystem,
     requirements_toml_file: &AbsolutePathBuf,
 ) -> io::Result<Option<RequirementsLayerEntry>> {

@@ -28,7 +28,7 @@ impl LocalAgentTaskStore {
             return Ok(false);
         }
         let existing = sqlx::query(
-            "SELECT binding_json, status_json, event_json FROM pending_terminal_outcomes WHERE attempt_id = ? AND turn_id = ?",
+            "SELECT binding_json, status_json, event_json, acknowledged FROM pending_terminal_outcomes WHERE attempt_id = ? AND turn_id = ?",
         )
         .bind(binding.attempt_id.to_string())
         .bind(&turn_id)
@@ -50,9 +50,11 @@ impl LocalAgentTaskStore {
             let mut prior: AgentTaskBinding = decode(&existing.get::<String, _>("binding_json"))?;
             prior.updated_at = binding.updated_at;
             prior.bound_at = binding.bound_at;
+            // A delivered outcome no longer holds its event.
+            let delivered = existing.get::<i64, _>("acknowledged") != 0;
             if prior != binding
                 || existing.get::<String, _>("status_json") != status_json
-                || existing.get::<String, _>("event_json") != event_json
+                || !delivered && existing.get::<String, _>("event_json") != event_json
             {
                 return Err(StoreError::CorruptData(
                     "terminal outcome identity has a conflicting binding or payload".into(),
@@ -63,34 +65,6 @@ impl LocalAgentTaskStore {
             .bind(binding.attempt_id.to_string()).bind(binding.assignment_id.to_string())
             .bind(encoded).bind(turn_id).bind(status_json).bind(event_json).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(true)
-    }
-
-    /// Close expired operation evidence for the exact retained terminal owner,
-    /// without replacing that terminal's outcome with a recovery abandonment.
-    pub async fn settle_retained_terminal_validation_calls(
-        &self,
-        assignment_id: AssignmentId,
-        attempt_id: AttemptId,
-        turn_id: &str,
-    ) -> StoreResult<bool> {
-        let mut transaction = self.pool.begin().await?;
-        lock_assignment_tx(&mut transaction, assignment_id).await?;
-        let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        if attempt.attempt_id != attempt_id || attempt.state != AttemptState::Active {
-            return Err(StoreError::AttemptNotActive(attempt_id));
-        }
-        if !retained_terminal_exists_tx(&mut transaction, attempt_id, Some(turn_id)).await? {
-            return Err(StoreError::CorruptData("terminal validation settlement has no retained event".into()));
-        }
-        load_assignment_tx(&mut transaction, assignment_id).await?;
-        let now = comparison_now();
-        if active_validation_leases_tx(&mut transaction, attempt_id, now).await? != 0 {
-            transaction.commit().await?;
-            return Ok(false);
-        }
-        cancel_expired_validation_leases_tx(&mut transaction, attempt_id, now).await?;
-        transaction.commit().await?;
         Ok(true)
     }
 
@@ -161,9 +135,11 @@ impl LocalAgentTaskStore {
         })
     }
 
+    /// The event is only kept to repeat a delivery that nobody confirmed. With its
+    /// timing trace it can take a megabyte, so it goes with the confirmation.
     pub async fn acknowledge_terminal_outcome(&self, attempt: AttemptId, turn_id: &str) -> StoreResult<()> {
         sqlx::query(
-            "UPDATE pending_terminal_outcomes SET acknowledged = 1 WHERE attempt_id = ? AND turn_id = ?
+            "UPDATE pending_terminal_outcomes SET acknowledged = 1, event_json = '' WHERE attempt_id = ? AND turn_id = ?
              AND EXISTS (SELECT 1 FROM assignments a WHERE a.assignment_id = pending_terminal_outcomes.assignment_id
                          AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
         )
@@ -240,15 +216,11 @@ impl LocalAgentTaskStore {
 pub(super) async fn retained_terminal_exists_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
-    turn_id: Option<&str>,
 ) -> StoreResult<bool> {
     Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM pending_terminal_outcomes
-         WHERE attempt_id = ? AND (? IS NULL OR turn_id = ?))",
+        "SELECT EXISTS(SELECT 1 FROM pending_terminal_outcomes WHERE attempt_id = ?)",
     )
     .bind(attempt_id.to_string())
-    .bind(turn_id)
-    .bind(turn_id)
     .fetch_one(&mut **transaction)
     .await?
         != 0)

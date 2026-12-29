@@ -13,7 +13,7 @@ use crate::StateRuntime;
 use crate::runtime::LogRetentionScope;
 use crate::telemetry::LogRetentionEvent;
 use super::LOG_BATCH_SIZE;
-use super::LogSinkQueueConfig;
+use super::LOG_FLUSH_INTERVAL;
 
 const TARGET_LOG_BATCH_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -29,12 +29,11 @@ pub(super) enum LogDbCommand {
 pub(super) async fn run_inserter(
     state_db: std::sync::Arc<StateRuntime>,
     mut receiver: mpsc::Receiver<LogDbCommand>,
-    config: LogSinkQueueConfig,
 ) {
-    let mut buffer = Vec::with_capacity(config.batch_size.min(LOG_BATCH_SIZE));
+    let mut buffer = Vec::with_capacity(LOG_BATCH_SIZE);
     let mut buffered_body_bytes = 0;
     let mut insert_error = None;
-    let mut ticker = tokio::time::interval(config.flush_interval);
+    let mut ticker = tokio::time::interval(LOG_FLUSH_INTERVAL);
     // Flush once after a stall, then wait a full interval rather than replaying
     // elapsed ticks and reopening retention retries back-to-back.
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -55,7 +54,7 @@ pub(super) async fn run_inserter(
             maybe_command = receiver.recv() => {
                 match maybe_command {
                     Some(LogDbCommand::Entry(entry)) => {
-                        buffered_body_bytes += entry.feedback_log_body.as_ref().map_or(0, String::len);
+                        buffered_body_bytes += entry.feedback_log_body.len();
                         buffer.push(*entry);
                         if tracing::enabled!(target: "codex_state::log_batch_observation", tracing::Level::TRACE)
                             && let Some(thread_id) = buffer.last().and_then(|entry| entry.thread_id.as_deref())
@@ -64,11 +63,11 @@ pub(super) async fn run_inserter(
                                 target: "codex_state::log_batch_observation",
                                 thread_id,
                                 pending_entries = buffer.len(),
-                                batch_limit = config.batch_size,
+                                batch_limit = LOG_BATCH_SIZE,
                                 "log_entry_buffered"
                             );
                         }
-                        if buffer.len() >= config.batch_size
+                        if buffer.len() >= LOG_BATCH_SIZE
                             || buffered_body_bytes >= TARGET_LOG_BATCH_BODY_BYTES
                         {
                             buffered_body_bytes = 0;

@@ -59,9 +59,9 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 ));
             };
             let action: Action = parse_arguments(arguments)?;
-            let value = observe(&invocation, action)
-                .await
-                .map_err(FunctionCallError::RespondToModel)?;
+            let value = observe(&invocation, action).await.map_err(|message| {
+                super::refusals::settled_recovery_failure(FunctionCallError::RespondToModel(message))
+            })?;
             let result = JsonToolOutput::with_success(value, Some(true));
             crate::tools::context::ensure_exact_model_delivery(&result, &invocation)?;
             Ok(boxed_tool_output(result))
@@ -84,16 +84,6 @@ async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> 
         .await
         .map_err(|e| e.to_string())?
         .ok_or("missing verification environment")?;
-    if env.environment_id != "local"
-        || codex_sandboxing::retrieval_fixture().is_some()
-        || !turn
-            .file_system_sandbox_policy()
-            .has_full_disk_read_access()
-    {
-        return Err(
-            "verification requires the selected unrestricted local read environment".into(),
-        );
-    }
     let resolve = |s: &str| -> Result<PathBuf, String> {
         let uri = env.cwd().join(s).map_err(|e| e.to_string())?;
         Ok(uri

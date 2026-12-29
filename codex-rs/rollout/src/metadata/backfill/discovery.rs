@@ -3,13 +3,11 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_protocol::ThreadId;
 use tracing::warn;
 
 use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::SESSIONS_SUBDIR;
 use crate::compression;
-use crate::list::parse_timestamp_uuid_from_filename;
 
 pub(in crate::metadata) struct BackfillDiscovery {
     pub(super) home: PathBuf,
@@ -25,7 +23,6 @@ pub(in crate::metadata) struct BackfillRolloutPath {
     pub(super) watermark: String,
     pub(super) path: PathBuf,
     pub(super) archived: bool,
-    pub(super) filename_id: Option<ThreadId>,
 }
 
 fn backfill_watermark_for_path(codex_home: &Path, path: &Path) -> String {
@@ -97,11 +94,9 @@ impl BackfillDiscovery {
             } else if file_type.is_file()
                 && let Some(rollout_file) = compression::RolloutFile::from_path_async(path).await
             {
-                let filename_id = parse_timestamp_uuid_from_filename(rollout_file.plain_file_name())
-                    .and_then(|(_, id)| ThreadId::from_string(&id.to_string()).ok());
                 let path = rollout_file.into_path();
                 let watermark = backfill_watermark_for_path(&self.home, &path);
-                self.paths.insert(watermark.clone(), BackfillRolloutPath { watermark, path, archived, filename_id });
+                self.paths.insert(watermark.clone(), BackfillRolloutPath { watermark, path, archived });
             }
             self.entry.take();
         }

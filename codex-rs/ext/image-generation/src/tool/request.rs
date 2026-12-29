@@ -132,7 +132,6 @@ pub(super) async fn request_for_call_args(
                 prompt: args.prompt.clone(),
                 background: Some(ImageBackground::Auto),
                 model: IMAGE_MODEL.to_string(),
-                n: None,
                 quality: Some(ImageQuality::Auto),
                 size: Some("auto".to_string()),
             }));
@@ -175,7 +174,6 @@ pub(super) async fn request_for_call_args(
         prompt: args.prompt.clone(),
         background: Some(ImageBackground::Auto),
         model: IMAGE_MODEL.to_string(),
-        n: None,
         quality: Some(ImageQuality::Auto),
         size: Some("auto".to_string()),
     }))

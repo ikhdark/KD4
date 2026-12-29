@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::agent::control::SpawnAgentOptions;
-use crate::agent::control::completion::Acceptance;
 use crate::agent::next_thread_spawn_depth;
 use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use codex_tools::builtin_specs::create_spawn_agent_tool_v2;
@@ -73,7 +72,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_spawn_agent_tool_v2(self.options.clone())
+        create_spawn_agent_tool_v2(self.options)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -143,7 +142,7 @@ async fn spawn_agent_with_coverage(
     // `None` means no local environment was ready or starting.
     .ok_or_else(|| {
         pre_effect_capability_refusal(
-            "agent_control/spawn: durable assignments require a selected local environment",
+            "agent_control/spawn: durable assignments require a ready local environment",
         )
     })?;
     if cancellation_token.is_cancelled() {
@@ -189,7 +188,6 @@ async fn spawn_agent_with_coverage(
 
     let reservation = reserve_spawn(&session, &turn, call_id, &spawn_source, assignment_kind).await?;
     let task_name = args.task_name.clone();
-    let requested_criteria = args.assignment.criterion_count();
     let AdmittedSpawn {
         reservation_metric: mut typed_reservation_metric,
         consumed: consumed_typed_spawn,
@@ -228,8 +226,7 @@ async fn spawn_agent_with_coverage(
         task_name,
         thread_id: None,
     };
-    let mut effective_capabilities = JsonValue::Null;
-    let spawned_agent = async {
+    let spawned_thread = async {
         // Recheck after workspace/capsule preparation, through the same selected
         // backend. Errors enter the normal admitted-launch cleanup below.
         let launch_environment = crate::tools::handlers::wait_for_observed_tool_environment(
@@ -241,10 +238,9 @@ async fn spawn_agent_with_coverage(
         .ok_or_else(|| {
             CodexErr::InvalidRequest("worker launch environment disappeared".into())
         })?;
-        effective_capabilities =
-            worker_startup_preflight(&session, &turn, &config, &launch_environment, &cancellation_token)
-                .await
-                .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+        worker_startup_preflight(&session, &turn, &config, &launch_environment, &cancellation_token)
+            .await
+            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
         coverage.as_ref().ok_or_else(|| CodexErr::Fatal(MISSING_RETAINED_DISPATCH.into()))?
             .bind_spawn(binding.assignment_id).await
             .map_err(|error| CodexErr::InvalidRequest(format!("cannot persist spawn coverage: {error}")))?;
@@ -267,8 +263,8 @@ async fn spawn_agent_with_coverage(
         .await
     }
     .await;
-    let spawned_agent = match spawned_agent {
-        Ok(spawned_agent) => spawned_agent,
+    let thread_id = match spawned_thread {
+        Ok(thread_id) => thread_id,
         Err(failure) => {
             let error = roll_back_launch(
                 &session, failure.into_error(), turn.session_telemetry.clone(), admitted_launch_guard,
@@ -282,8 +278,8 @@ async fn spawn_agent_with_coverage(
     drop(admitted_launch_guard);
 
     typed_reservation_metric.mark_retained();
-    let nickname = record_started_worker(&session, &turn, call_id, StartedWorker {
-        agent: spawned_agent,
+    record_started_worker(&session, &turn, call_id, StartedWorker {
+        thread_id,
         agent_path: &new_agent_path,
         assignment_id: assignment.assignment_id,
         attempt_id: attempt.attempt_id,
@@ -295,22 +291,9 @@ async fn spawn_agent_with_coverage(
     let assignment_id = assignment.assignment_id.to_string();
     let attempt_id = attempt.attempt_id.to_string();
     let integration_plan = assignment.integration_plan;
-    effective_capabilities["task_contract"] = serde_json::json!({
-        "typed_prohibitions": assignment.prohibited_changes.len(),
-        "acceptance": Acceptance::UnverifiedUntilEvidenceAssessed,
-        "source_identity": "see_saved_task_capsule",
-    });
-    if let Some(generated) = assignment.acceptance_criteria.get(requested_criteria..)
-        && !generated.is_empty()
-    {
-        effective_capabilities["task_contract"]["generated_criteria"] = serde_json::json!(generated);
-    }
 
-    let hide_agent_metadata = turn.config.multi_agent_v2.hide_spawn_agent_metadata;
     Ok(SpawnAgentResult {
-        effective_capabilities,
         task_name,
-        nickname: (!hide_agent_metadata).then_some(nickname),
         assignment_id,
         attempt_id,
         integration_plan,

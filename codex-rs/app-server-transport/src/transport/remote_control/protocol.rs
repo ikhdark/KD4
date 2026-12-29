@@ -115,7 +115,7 @@ pub enum ClientEvent {
     },
     Ping,
     /// Close the addressed logical stream. A missing stream ID only addresses
-    /// the legacy stream, if one exists for this client.
+    /// the stream assigned to this client, if there is one.
     ClientClosed,
     /// Local only: retire a route whose segmented upload could not be accepted.
     #[serde(skip)]

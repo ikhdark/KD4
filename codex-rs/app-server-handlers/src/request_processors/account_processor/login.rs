@@ -1,6 +1,5 @@
 use super::AccountRequestProcessor;
 use super::ActiveLogin;
-use super::CancelLoginError;
 use super::LoginRegistry;
 use crate::request_processors::AccountLoginCompletedNotification;
 use crate::request_processors::AccountUpdatedNotification;
@@ -46,11 +45,9 @@ use codex_login::LOGIN_INCOMPLETE;
 // Duration before a browser ChatGPT login attempt is abandoned.
 const LOGIN_CHATGPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-// Login overrides are intentionally available only in debug builds.
+// The login override is intentionally available only in debug builds.
 #[cfg(debug_assertions)]
 const LOGIN_ISSUER_OVERRIDE_ENV_VAR: &str = "CODEX_APP_SERVER_LOGIN_ISSUER";
-#[cfg(debug_assertions)]
-const LOGIN_OPEN_APP_URL_OVERRIDE_ENV_VAR: &str = "CODEX_APP_SERVER_DEV_OPEN_APP_URL";
 
 fn invalid_open_app_url(err: &impl std::fmt::Display) -> String {
     format!("invalid Codex open app URL: {err}")
@@ -132,7 +129,7 @@ impl AccountRequestProcessor {
             Ok(config) => {
                 let refresh_thread_manager = Arc::clone(thread_manager);
                 let refresh_config_manager = config_manager.clone();
-                plugins_manager.maybe_start_remote_plugin_caches_refresh(
+                plugins_manager.maybe_start_remote_installed_plugins_cache_refresh(
                     &config.plugins_config_input(),
                     auth,
                     Some(Arc::new(move || {
@@ -211,8 +208,7 @@ impl AccountRequestProcessor {
             ..LoginServerOptions::new(
                 config.codex_home.to_path_buf(),
                 CLIENT_ID.to_string(),
-                self.auth_manager.effective_chatgpt_workspaces(),
-                config.auth_route_config(),
+                self.auth_manager.forced_chatgpt_workspace_id(),
             )
         };
         #[cfg(debug_assertions)]
@@ -222,14 +218,6 @@ impl AccountRequestProcessor {
                 && !issuer.trim().is_empty()
             {
                 opts.issuer = issuer;
-            }
-            if let LoginSuccessPage::Hosted { url, .. } = &mut opts.login_success_page
-                && let Ok(open_app_url) = std::env::var(LOGIN_OPEN_APP_URL_OVERRIDE_ENV_VAR)
-                && !open_app_url.trim().is_empty()
-            {
-                *url = open_app_url
-                    .parse()
-                    .map_err(|err| internal_error(invalid_open_app_url(&err)))?;
             }
             opts
         };
@@ -296,13 +284,12 @@ impl AccountRequestProcessor {
         let config_manager = self.config_manager.clone();
         let thread_manager = Arc::clone(&self.thread_manager);
         let chatgpt_base_url = config.chatgpt_base_url.clone();
-        let http_client_factory = config.http_client_factory();
         let active_login = self.active_login.clone();
         let auth_url = server.auth_url.clone();
         tokio::spawn(async move {
             // Observe commit completion even when response delivery is stalled:
             // transitions can wait on this task while holding the registry.
-            let completion = server.block_until_done_with_callback_result();
+            let completion = server.block_until_committed();
             tokio::pin!(completion);
             let (success, error_msg) =
                 match tokio::time::timeout(LOGIN_CHATGPT_TIMEOUT, &mut completion).await {
@@ -328,7 +315,6 @@ impl AccountRequestProcessor {
                 config_manager,
                 thread_manager,
                 chatgpt_base_url,
-                http_client_factory,
                 login_id,
                 success,
                 error_msg,
@@ -380,7 +366,7 @@ impl AccountRequestProcessor {
             // options before disturbing any login that started while we waited.
             self.validate_chatgpt_login()?;
             if opts.forced_chatgpt_workspace_id
-                != self.auth_manager.effective_chatgpt_workspaces()
+                != self.auth_manager.forced_chatgpt_workspace_id()
             {
                 return Err(invalid_request(
                     "ChatGPT login workspace restrictions changed. Restart device-code login.",
@@ -401,7 +387,6 @@ impl AccountRequestProcessor {
         let config_manager = self.config_manager.clone();
         let thread_manager = Arc::clone(&self.thread_manager);
         let chatgpt_base_url = config.chatgpt_base_url.clone();
-        let http_client_factory = config.http_client_factory();
         let active_login = self.active_login.clone();
         tokio::spawn(async move {
             let _ = response_enqueued.await;
@@ -410,7 +395,7 @@ impl AccountRequestProcessor {
                     _ = cancel.cancelled() => {
                         return Err(IoError::new(std::io::ErrorKind::Interrupted, LOGIN_INCOMPLETE));
                     }
-                    result = prepare_device_code_login(opts, device_code) => result?,
+                    result = prepare_device_code_login(device_code) => result?,
                 };
                 // Keep the admitted writer in cancellation accounting until it
                 // settles. Logout/replacement must join it before mutating auth.
@@ -436,7 +421,6 @@ impl AccountRequestProcessor {
                 config_manager,
                 thread_manager,
                 chatgpt_base_url,
-                http_client_factory,
                 login_id,
                 success,
                 error_msg,
@@ -459,25 +443,25 @@ impl AccountRequestProcessor {
     async fn cancel_login_chatgpt_common(
         &self,
         login_id: Uuid,
-    ) -> std::result::Result<(), CancelLoginError> {
+    ) -> CancelLoginAccountStatus {
         let mut guard = self.active_login.transition().await;
         if guard.active.as_ref().map(ActiveLogin::login_id) == Some(login_id) {
             if matches!(guard.active.as_ref(), Some(ActiveLogin::DeviceCode { commit_admitted: true, .. })) {
-                return Err(CancelLoginError::NotFound);
+                return CancelLoginAccountStatus::NotFound;
             }
             if let Some(ActiveLogin::Browser {
                 shutdown_handle, ..
             }) = guard.active.as_ref()
                 && !shutdown_handle.try_cancel()
             {
-                return Err(CancelLoginError::NotFound);
+                return CancelLoginAccountStatus::NotFound;
             }
             if let Some(active) = guard.active.take() {
                 drop(active);
             }
-            Ok(())
+            CancelLoginAccountStatus::Canceled
         } else {
-            Err(CancelLoginError::NotFound)
+            CancelLoginAccountStatus::NotFound
         }
     }
 
@@ -488,10 +472,7 @@ impl AccountRequestProcessor {
         let login_id = params.login_id;
         let uuid = Uuid::parse_str(&login_id)
             .map_err(|_| invalid_request(format!("invalid login id: {login_id}")))?;
-        let status = match self.cancel_login_chatgpt_common(uuid).await {
-            Ok(()) => CancelLoginAccountStatus::Canceled,
-            Err(CancelLoginError::NotFound) => CancelLoginAccountStatus::NotFound,
-        };
+        let status = self.cancel_login_chatgpt_common(uuid).await;
         Ok(CancelLoginAccountResponse { status })
     }
 
@@ -513,11 +494,10 @@ impl AccountRequestProcessor {
 
     async fn publish_saved_login(
         auth_manager: &AuthManager,
-        expected_mode: AuthMode,
     ) -> Result<(), String> {
         let published = auth_manager.reload_after_identity_transition().await
             .map_err(|err| format!("failed to publish saved login: {err}"))?;
-        if published.map(AuthMode::from) != Some(expected_mode) {
+        if published.is_none() {
             return Err("saved login did not become the active authentication method".into());
         }
         Ok(())
@@ -532,7 +512,6 @@ impl AccountRequestProcessor {
         config_manager: ConfigManager,
         thread_manager: Arc<ThreadManager>,
         chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
         login_id: Uuid,
         success: bool,
         error_msg: Option<String>,
@@ -543,7 +522,7 @@ impl AccountRequestProcessor {
             if !is_current {
                 (false, Some("login was superseded before publication".into()))
             } else {
-                match Self::publish_saved_login(&thread_manager.auth_manager(), AuthMode::Chatgpt).await {
+                match Self::publish_saved_login(&thread_manager.auth_manager()).await {
                     Ok(()) => (true, None),
                     Err(error) => (false, Some(error)),
                 }
@@ -558,7 +537,6 @@ impl AccountRequestProcessor {
                 .complete_auth_transition(
                     auth_manager.clone(),
                     chatgpt_base_url,
-                    http_client_factory,
                 )
                 .await;
 
@@ -595,13 +573,13 @@ impl AccountRequestProcessor {
     async fn logout_common(&self) -> std::result::Result<Option<AuthMode>, JSONRPCErrorError> {
         // A failed managed-config load must not prevent signing out.
         // Login and read requests still require fresh managed policy.
-        let (chatgpt_base_url, http_client_factory) = match self.current_config().await {
-            Ok(config) => (config.chatgpt_base_url.clone(), config.http_client_factory()),
+        let chatgpt_base_url = match self.current_config().await {
+            Ok(config) => config.chatgpt_base_url.clone(),
             Err(error) => {
                 tracing::warn!(target: "codex_app_server_handlers::request_processors::account_processor", code = error.code, "logging out without a fresh account configuration");
                 let cached = self.backend_client.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (cached.0.clone(), cached.1.clone())
+                cached.0.clone()
             }
         };
         let mut guard = self.active_login.transition().await;
@@ -614,7 +592,6 @@ impl AccountRequestProcessor {
                 .complete_auth_transition(
                     processor.auth_manager.clone(),
                     chatgpt_base_url,
-                    http_client_factory,
                 )
                 .await;
             drop(guard);

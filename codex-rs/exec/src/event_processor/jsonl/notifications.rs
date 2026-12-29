@@ -81,13 +81,6 @@ impl EventProcessorWithJsonOutput {
                 }
                 CodexStatus::Running
             }
-            ServerNotification::DeprecationNotice(notification) => {
-                events.push(self.warning_event(message_with_details(
-                    notification.summary,
-                    notification.details,
-                )));
-                CodexStatus::Running
-            }
             ServerNotification::HookStarted(_) | ServerNotification::HookCompleted(_) => {
                 CodexStatus::Running
             }
@@ -137,13 +130,6 @@ impl EventProcessorWithJsonOutput {
                         truncated,
                     }
                 }));
-                CodexStatus::Running
-            }
-            ServerNotification::ModelRerouted(notification) => {
-                events.push(self.warning_event(format!(
-                    "model rerouted: {} -> {} ({:?})",
-                    notification.from_model, notification.to_model, notification.reason
-                )));
                 CodexStatus::Running
             }
             ServerNotification::ModelVerification(_) => CodexStatus::Running,

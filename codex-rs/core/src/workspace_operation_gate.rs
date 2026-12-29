@@ -11,7 +11,7 @@ use codex_protocol::protocol::ToolLifecycleWakeReason;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::git_workspace::nearest_git_marker;
-use crate::scoped_workspace_gate::NativeAdditions;
+use crate::scoped_workspace_gate::NativeFootprint;
 use crate::scoped_workspace_gate::ScopedWorkspaceGate;
 use crate::scoped_workspace_gate::WorkspaceLease;
 use crate::tools::tool_dispatch_trace::observe_resource_wait;
@@ -116,7 +116,7 @@ pub(crate) async fn acquire_patch_additions_with_timeout(
             .map_err(patch_identity_error)?;
         let repo = local_repository_root(canonical_cwd.clone()).await?;
         let footprint = match additions {
-            Some(paths) => NativeAdditions::resolve(
+            Some(paths) => NativeFootprint::resolve(
                 repo.as_deref().unwrap_or(&canonical_cwd),
                 native_cwd.as_path(),
                 paths,

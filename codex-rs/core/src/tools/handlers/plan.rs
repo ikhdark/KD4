@@ -1,38 +1,26 @@
 //! Publishes one plan update in order: gate, durable commit, client event.
 
-mod inventory_evidence;
 mod receipt;
 
 use crate::FunctionCallError;
 use crate::plan_store::PlanToolArgs;
-use crate::plan_store::PlanUpdateEffect;
-use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 use codex_tools::builtin_specs::create_update_plan_tool_for_role;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::unsupported_payload;
-use crate::tools::handlers::unparsed_function_arguments;
+use codex_protocol::plan_tool::PlanUpdateEffect;
 use codex_protocol::protocol::EventMsg;
-use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use futures::StreamExt;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 pub use receipt::PlanToolOutput;
-use inventory_evidence::MAX_VALIDATION_RECEIPTS;
-use inventory_evidence::MAX_WORKER_PROOFS;
-use inventory_evidence::VALIDATION_RECEIPT_CONCURRENCY;
-use receipt::DirectInventorySelection;
-use receipt::FULL_RECEIPT;
-use receipt::PlanReceipt;
-use receipt::STATUS_RECEIPT;
 
-const REPORT_BLOCKED_STANDS_ALONE: &str =
-    "provide report_blocked and expected_revision without checklist edits or measurements";
 const USE_OBSERVED_PLAN_REVISION: &str =
     "Use the observed plan revision; do not replay the stale write.";
 
@@ -43,7 +31,7 @@ pub struct PlanHandler {
 
 impl ToolExecutor<ToolInvocation> for PlanHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("update_plan")
+        ToolName::plain(UPDATE_PLAN_TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -80,92 +68,22 @@ impl PlanHandler {
         let arguments = match &invocation.payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(no_effects(unsupported_payload("update_plan")));
+                return Err(no_effects(unsupported_payload(UPDATE_PLAN_TOOL_NAME)));
             }
         };
 
-        let invalid_arguments = |error: serde_json::Error| {
-            no_effects(unparsed_function_arguments(error))
-        };
-        let mut arguments: JsonValue = serde_json::from_str(arguments).map_err(invalid_arguments)?;
-        if let Some(args) = arguments.as_object_mut().and_then(|args| args.remove("report_blocked")) {
-            let expected_revision = arguments.as_object().filter(|args| args.len() == 1)
-                .and_then(|args| args.get("expected_revision"))
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| no_effects(REPORT_BLOCKED_STANDS_ALONE.into()))?;
-            let args = serde_json::from_value(args)
-                .map_err(|error| no_effects(format!("invalid report_blocked: {error}")))?;
-            let result = crate::session::turn_execution::report_blocked_prerequisite(
-                &invocation, expected_revision, args,
-            ).await.map_err(no_effects)?;
-            return Ok(boxed_tool_output(JsonToolOutput::new(result)));
-        }
+        let mut requested_args = parse_arguments::<PlanToolArgs>(arguments)?;
         let ToolInvocation {
             session,
             step_context,
             cancellation_token,
             tracker,
-            source,
             ..
         } = invocation;
         let turn = Arc::clone(&step_context.turn);
-        let receipt = arguments.as_object_mut().and_then(|obj| obj.remove("receipt"));
-        let receipt = match receipt.as_ref().map(JsonValue::as_str) {
-            None => PlanReceipt::Standard,
-            Some(Some(STATUS_RECEIPT)) => PlanReceipt::Status { checked: false },
-            // Deserialization defaults an omitted resolve to []; only omission permits inference.
-            Some(Some("checked_status_v1")) => PlanReceipt::Status {
-                checked: arguments.get("resolve").is_none(),
-            },
-            Some(Some(FULL_RECEIPT)) => PlanReceipt::Full,
-            _ => return Err(no_effects("unknown plan receipt format".into())),
-        };
-        // Direct routine receipts retain the full checklist for history
-        // projection, but need not replay every unrelated inventory row.
-        // These IDs only select output after the store validates and stages it.
-        let direct_inventory_summary = if matches!(receipt, PlanReceipt::Standard)
-            && source == ToolCallSource::Direct
-        {
-            if let Some(inventory) = arguments.get("inventory").and_then(JsonValue::as_object) {
-                Some(DirectInventorySelection::from_request(inventory))
-            } else if arguments.get("set").is_some_and(JsonValue::is_array) {
-                Some(DirectInventorySelection::default())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let measurements = arguments.as_object_mut().and_then(|arguments| arguments.remove("measurements"))
-            .map(|packet| turn.turn_timing_state.validate_measurement_annotations(&packet))
-            .transpose().map_err(no_effects)?;
-        let mut requested_args =
-            serde_json::from_value::<PlanToolArgs>(arguments).map_err(invalid_arguments)?;
         requested_args.sampling_revision = step_context.plan_sampling_revision.clone();
         requested_args.anchor_work_input = true;
-        requested_args.checked_delivery = matches!(receipt, PlanReceipt::Status { checked: true })
-            && measurements.is_none()
-            && !turn.session_source.is_non_root_agent()
-            && matches!(&source, ToolCallSource::CodeMode { cell_id, .. }
-                if session.services.code_mode_service.checked_plan_delivery(cell_id, &turn));
         requested_args.validate_operation().map_err(no_effects)?;
-        if requested_args.inventory.as_ref().is_some_and(codex_conversation::plan_store::InventoryUpdate::has_worker_evidence)
-            && turn.session_source.is_non_root_agent()
-        {
-            return Err(no_effects("worker evidence inventory is only available on the root thread".into()));
-        }
-        if let Some(inventory) = &requested_args.inventory {
-            if inventory.validation_receipts().take(MAX_VALIDATION_RECEIPTS + 1).count()
-                > MAX_VALIDATION_RECEIPTS
-            {
-                return Err(no_effects("cite at most eight native validation receipts per inventory update".into()));
-            }
-            if inventory.worker_proofs().take(MAX_WORKER_PROOFS + 1).count() > MAX_WORKER_PROOFS {
-                return Err(no_effects(format!(
-                    "cite at most {MAX_WORKER_PROOFS} sealed worker proofs per inventory update"
-                )));
-            }
-        }
         if let Some(plan) = &requested_args.plan {
             PlanToolArgs::validate_full_plan_in_progress(plan).map_err(no_effects)?;
         }
@@ -180,7 +98,7 @@ impl PlanHandler {
         let publication_tasks = session.terminal_tasks.clone();
         let observer = Arc::clone(&session);
         let observed_turn = Arc::clone(&turn);
-        let (mut output, coverage) = publication_tasks.spawn(async move {
+        let (mut output, gap) = publication_tasks.spawn(async move {
             // Session-local bookkeeping must not queue a repository-wide writer.
             // Keep this owner gate until durable commit AND client publication
             // finish; the state mutex alone does not order events.
@@ -201,12 +119,8 @@ impl PlanHandler {
                     "update_plan cannot publish after this turn sealed its receipt; no changes were made".into(),
                 ));
             }
-            if let Some(packet) = measurements.as_ref() {
-                turn.turn_timing_state.validate_measurement_annotation_capacity(packet)
-                    .map_err(no_effects)?;
-            }
-            // Anchor new work to accepted input, not to its checklist summary.
-            // Incremental status updates keep the existing input anchors.
+            // Keep the accepted input of new work, not its checklist summary.
+            // Incremental status updates add no input.
             let cancelled = || no_effects(
                 "update_plan was cancelled before durable publication; no changes were made".into(),
             );
@@ -215,120 +129,23 @@ impl PlanHandler {
             ).await.ok_or_else(cancelled)?;
             let scope_guard = if needs_scope_inputs {
                 let (guard, inputs) = tokio::select! {
-                    result = session.plan_scope_inputs_for_turn(
-                        Some(turn.sub_id.as_str()),
-                    ) => result.map_err(|error|
-                        no_effects(format!("scope authorization unavailable: {error}; no changes were made")))?,
-                    _ = cancellation_token.cancelled() => return Err(no_effects(
-                        "update_plan was cancelled before scope authorization; no changes were made".into(),
-                    )),
+                    result = session.plan_scope_inputs(&turn.sub_id, requested_args.quoted_words()) => result.map_err(|error|
+                        no_effects(format!("the user's inputs could not be read: {error}; no changes were made")))?,
+                    _ = cancellation_token.cancelled() => return Err(cancelled()),
                 };
                 requested_args.scope_inputs = Some(inputs);
                 Some(guard)
             } else {
                 None
             };
-            if let Some(inventory) = &requested_args.inventory {
-                // Old snapshots may have a typed follow-up ownership row in
-                // the task store but no native marker in the sender plan.
-                // Resolve the actual inventory key before taking that fence.
-                let coordinator = session.services.agent_control.task_coordinator();
-                let sender = session.thread_id.to_string();
-                let ids = cancellation_token.run_until_cancelled(
-                    session.services.plan_store.closing_delegation_ids(inventory)
-                ).await.ok_or_else(cancelled)?;
-                if let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) {
-                    for id in ids {
-                        let owned = cancellation_token.run_until_cancelled(
-                            store.owns_followup_coverage(&root, &sender, &id)
-                        ).await.ok_or_else(cancelled)?
-                            .map_err(|error| no_effects(format!("cannot resolve native follow-up ownership: {error}; no changes were made")))?;
-                        if owned {
-                            return Err(no_effects(crate::plan_store::PlanLineage::native_followup_refusal(&id)));
-                        }
-                    }
-                }
-
-                use crate::session::turn_execution::load_plan_validation_receipt;
-                use crate::session::turn_execution::verify_plan_validation_receipt;
-
-                let receipt_ids = inventory.validation_receipts().map(str::to_owned);
-                // Each check authenticates one immutable receipt and reads its
-                // live inputs independently. Keep admission and final plan CAS
-                // ordered, but overlap a bounded number of these read-only checks.
-                let session = session.as_ref();
-                let turn = turn.as_ref();
-                let receipts = futures::stream::iter(receipt_ids.enumerate())
-                    .map(|(index, call_id)| async move {
-                        let result = match load_plan_validation_receipt(session, turn, &call_id).await {
-                            Ok(proof) => verify_plan_validation_receipt(turn, &proof, &proof.argv)
-                                .await
-                                .map(|()| proof.argv)
-                                .map_err(str::to_owned),
-                            Err(error) => Err(error.model_reason().to_owned()),
-                        };
-                        (index, (call_id, result))
-                    })
-                    .buffer_unordered(VALIDATION_RECEIPT_CONCURRENCY)
-                    .collect::<Vec<_>>();
-                let mut receipts = cancellation_token
-                    .run_until_cancelled(receipts)
-                    .await
-                    .ok_or_else(cancelled)?;
-                receipts.sort_unstable_by_key(|(index, _)| *index);
-                requested_args.validated_receipts =
-                    receipts.into_iter().map(|(_, receipt)| receipt).collect();
-            }
-            // Keep a guarded task-store observation current through durable
-            // plan publication. This locks no task-store state on other paths.
-            let worker_proof_guard = if let Some(inventory) = requested_args.inventory.as_ref()
-                .filter(|inventory| inventory.has_worker_evidence())
-            {
-                let (store, root, repository) = session.plan_worker_owner(&turn)
-                    .map_err(|reason| no_effects(reason.into()))?;
-                let requirements = inventory.worker_requirements().collect::<Vec<_>>();
-                if !requirements.is_empty() {
-                    cancellation_token.run_until_cancelled(
-                        store.validate_plan_worker_requirements(&root, &repository, &requirements),
-                    ).await.ok_or_else(cancelled)?
-                        .map_err(|error| no_effects(format!("cannot register worker evidence: {error}")))?;
-                }
-                let targets = inventory.worker_proofs().cloned().collect::<Vec<_>>();
-                if !targets.is_empty() {
-                    let (verified, guard) = cancellation_token.run_until_cancelled(
-                        store.guard_plan_worker_proofs(&root, &repository, &targets),
-                    ).await.ok_or_else(cancelled)?
-                        .map_err(|error| no_effects(format!("cannot bind sealed worker proof: {error}")))?;
-                    requested_args.verified_worker_proofs = verified;
-                    Some(guard)
-                } else { None }
-            } else { None };
             let mutation_revision = cancellation_token
                 .run_until_cancelled(tracker.lock())
                 .await
                 .ok_or_else(cancelled)?
                 .current_mutation_revision();
-            if measurements.is_none() {
-                requested_args.bind_closure_scope(
-                    &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
-                );
-            }
-            let cites_native_validation = !requested_args.validated_receipts.is_empty()
-                || !requested_args.verified_worker_proofs.is_empty();
-            // Automatic input resolution happens during staging. Check the
-            // existing lineage first, and reuse that result in the receipt.
-            let checked_coverage = if requested_args.checked_delivery {
-                let lineage = session.services.plan_store.delivery_lineage().await;
-                let coverage = cancellation_token.run_until_cancelled(
-                    crate::session::candidate::plan_coverage(
-                        &session, &turn, &tracker, step_context.user_intent_epoch, &lineage, &[],
-                    ),
-                ).await.ok_or_else(cancelled)?;
-                requested_args.checked_delivery = coverage.is_complete();
-                Some(coverage)
-            } else {
-                None
-            };
+            requested_args.bind_closure_scope(
+                &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
+            );
             let requested_resolve = requested_args.requested_resolve().to_vec();
             let staged = cancellation_token.run_until_cancelled(
                 session.services.plan_store.stage_tool(requested_args),
@@ -343,23 +160,13 @@ impl PlanHandler {
                     "stale plan revision; user intent changed; no changes were made".into(),
                 ));
             }
-            cancellation_token.run_until_cancelled(
-                crate::session::turn_execution::check_exact_read_plan_closure(
-                    &step_context, &staged, mutation_revision,
-                ),
-            ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
             // Observe the proposed closures without registering anything until
             // this exact stage commits. The stage already holds the plan lock.
             let closing = staged.newly_completed_spawns(&session.thread_id.to_string())
                 .map(|binding| crate::session::candidate::Delivery::Spawn(binding.assignment_id))
                 .collect::<Vec<_>>();
-            let resolves_input = !requested_resolve.is_empty()
-                && crate::session::candidate::requires_runtime(&turn)
-                && requested_resolve.iter().any(|id| staged.update.lineage.is_input_pin(id));
             let output = PlanToolOutput {
-                receipt,
                 changed: staged.changed_step_states(),
-                direct_inventory_summary,
                 current_plan: staged.update.current.clone(),
                 effect: staged.update.effect,
                 revision: staged.revision().to_owned(),
@@ -373,27 +180,21 @@ impl PlanHandler {
             };
             // A missing run is reported with the receipt. It never refuses the update:
             // the finished answer is what gets asked about it.
-            let coverage = if checked_coverage.is_some() {
-                checked_coverage
-            } else if !turn.session_source.is_non_root_agent()
-                && (output.all_steps_completed() || resolves_input)
-            {
-                Some(cancellation_token.run_until_cancelled(
-                    crate::session::candidate::plan_coverage(
+            let closes_plan = !turn.session_source.is_non_root_agent() && output.all_steps_completed();
+            let gap = if closes_plan {
+                cancellation_token.run_until_cancelled(
+                    crate::session::candidate::plan_gap(
                         &session, &turn, &tracker, step_context.user_intent_epoch, &output.lineage, &closing,
                     ),
-                ).await.ok_or_else(cancelled)?)
+                ).await.ok_or_else(cancelled)?
             } else {
                 None
             };
             if !staged.needs_publication() {
-                if coverage.is_some() {
+                if closes_plan {
                     turn.extension_data.get_or_init(|| crate::session::candidate::PlanObserved);
                 }
-                if let Some(measurements) = measurements {
-                    turn.turn_timing_state.record_measurement_annotations(measurements);
-                }
-                return Ok((output, coverage));
+                return Ok((output, gap));
             }
             let snapshot = staged.snapshot_item();
             // Even a no-op may retry earlier failed publication or replace a
@@ -407,17 +208,11 @@ impl PlanHandler {
                     "durable plan publication failed: {error}; the previous plan and revision are unchanged"
                 )))?;
             let update = crate::session::candidate::commit_published(staged, &turn, &closing);
-            drop(worker_proof_guard);
-            if let Some(measurements) = measurements {
-                turn.turn_timing_state.record_measurement_annotations(measurements);
-            }
             drop(scope_guard);
-            if coverage.is_some() {
+            if closes_plan {
                 turn.extension_data.get_or_init(|| crate::session::candidate::PlanObserved);
             }
-            if cites_native_validation
-                || !update.lineage.obligation_summary(&update.current).unresolved.is_empty()
-            {
+            if !update.lineage.obligation_summary(&update.current).unresolved.is_empty() {
                 // Reuse turn-local state; a later resolution must not discard an
                 // already finalized candidate before the terminal owner accepts it.
                 let _ = turn.extension_data.get_or_init(
@@ -438,16 +233,16 @@ impl PlanHandler {
                 .send_event(turn.as_ref(), EventMsg::PlanUpdate(output.current_plan.clone()))
                 .await;
 
-            Ok((output, coverage))
+            Ok((output, gap))
         }).await.map_err(|error| FunctionCallError::RespondToModel(format!(
             "plan publication task failed: {error}"
         )))??;
 
-        // Observe once for both output forms, after releasing the plan and
-        // proof guards. A failed observation cannot undo a published update.
-        if let Some(coverage) = &coverage {
-            output.verification_gap = coverage.notice(&observer, &observed_turn).await;
-            output.gap_holds_answer = coverage.holds_answer(&observed_turn);
+        // Observe once for both output forms, after releasing the plan guard.
+        // A failed observation cannot undo a published update.
+        if let Some(gap) = &gap {
+            output.verification_gap = Some(gap.notice(&observer, &observed_turn).await);
+            output.gap_holds_answer = gap.holds_answer(&observed_turn);
         }
         if output.all_steps_completed() {
             let open = output.lineage.obligation_summary(&output.current_plan).unresolved;
@@ -463,25 +258,11 @@ impl CoreToolRuntime for PlanHandler {
         true
     }
 
-    fn cancellation_recovery(
-        &self,
-        result: Option<&JsonValue>,
-        error: Option<&str>,
-    ) -> crate::tools::context::ToolEffectRecovery {
-        if let Some(observation) =
-            result.filter(|value| value["effect"] == PlanUpdateEffect::AlreadySatisfied.as_str())
-        {
-            return crate::tools::context::ToolEffectRecovery {
-                committed_effects: Vec::new(),
-                uncertain_effects: Vec::new(),
-                safe_next_actions: vec![USE_OBSERVED_PLAN_REVISION.into()],
-                observed_result: Some(observation.clone()),
-            };
+    fn reported_effects_action(&self, result: &JsonValue) -> Option<&'static str> {
+        if result["effect"] == serde_json::json!(PlanUpdateEffect::AlreadySatisfied) {
+            return Some(USE_OBSERVED_PLAN_REVISION);
         }
-        match result.filter(|value| value.get("current_plan").is_some() || value.get("receipt").and_then(JsonValue::as_str) == Some(STATUS_RECEIPT)) {
-            Some(result) => crate::tools::context::ToolEffectRecovery::committed(result.clone()),
-            None => crate::tools::context::ToolEffectRecovery::unknown(result, error),
-        }
+        result.get("current_plan").map(|_| crate::tools::parallel::REUSE_COMMITTED_RESULT)
     }
 
     fn terminal_failure_reuse(&self) -> crate::tools::registry::TerminalFailureReuse {

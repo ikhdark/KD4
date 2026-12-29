@@ -166,9 +166,9 @@ impl Session {
                         &task,
                         &turn_context.session_telemetry,
                     );
-                    let mut snapshot = AgentAttemptResult::new(task.current_attempt, task.receipt);
-                    snapshot.projected_from = projected_from;
-                    inline_attempt = Some(snapshot);
+                    inline_attempt = Some(AgentAttemptResult::delivered(
+                        task.current_attempt, task.receipt, projected_from,
+                    ));
                 }
                 Err(error) => {
                     warn!(target: "codex_core::session", %assignment_id, %error, "failed to load durable typed-agent outcome for parent notification");

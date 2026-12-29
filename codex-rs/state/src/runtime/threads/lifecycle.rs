@@ -115,42 +115,6 @@ impl StateRuntime {
         self.delete_threads_with_boundary(thread_ids, Some(root), ArchiveRequirement::ArchivedOnly).await
     }
 
-    /// Explicit restore/import authorization only; ordinary metadata inference
-    /// must never clear deletion evidence. Receipts otherwise have no expiry.
-    /// Replace any ThreadManager that retired these UUIDs before reloading them;
-    /// its in-process retirement fence deliberately lasts for that manager's lifetime.
-    pub async fn restore_deleted_thread_owners(
-        &self,
-        thread_ids: &[ThreadId],
-    ) -> anyhow::Result<()> {
-        let ids: Vec<_> = thread_ids.iter().map(ToString::to_string).collect();
-        let ids = serde_json::to_string(&ids)?;
-        loop {
-            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            let pending: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pending_deleted_thread_log_cleanup
-                 WHERE thread_id IN (SELECT value FROM json_each(?)))",
-            )
-            .bind(&ids)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !pending {
-                sqlx::query(
-                    "DELETE FROM deleted_thread_owners WHERE thread_id IN (SELECT value FROM json_each(?))",
-                )
-                .bind(&ids)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                return Ok(());
-            }
-            // Do not expose old logs or let a stale purge touch restored
-            // logs. Release the state writer before acquiring the log writer.
-            tx.rollback().await?;
-            self.drain_deleted_thread_logs(Some(&ids)).await?;
-        }
-    }
-
     /// Candidates only: archive state and age are rechecked under the deletion transaction.
     pub async fn expired_archive_ids(&self, cutoff: i64) -> anyhow::Result<Vec<ThreadId>> {
         let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM threads WHERE archived=1 AND archive_observed_at<=? AND archived_at<=? ORDER BY archive_observed_at,id")
@@ -248,15 +212,6 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         .execute(&mut *tx)
         .await?;
 
-        // The legacy archive was created with CREATE TABLE AS and so
-        // does not inherit the original thread_goals cascade.
-        if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_goals_legacy_archive')",
-        ).fetch_one(&mut *tx).await? {
-            sqlx::query(
-                "DELETE FROM thread_goals_legacy_archive WHERE thread_id IN (SELECT value FROM json_each(?))",
-            ).bind(&thread_ids_json).execute(&mut *tx).await?;
-        }
         // A deleted thread has no rollout left to reconcile.
         sqlx::query(
             "DELETE FROM pending_rollout_publications WHERE thread_id IN (SELECT value FROM json_each(?))",

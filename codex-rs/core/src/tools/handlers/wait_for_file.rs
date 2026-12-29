@@ -1,5 +1,6 @@
+//! Waits until a local path exists or is absent.
+
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::io;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -24,34 +25,29 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::environment_required;
 use crate::tools::handlers::function_arguments_required;
-use crate::tools::handlers::selected_environment_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-const CHANGED_NEEDS_REGULAR_FILE: &str =
-    "changed requires a regular file; use exists or absent for directories";
-const WAIT_FOR_FILE_CONDITION_DESCRIPTION: &str =
-    "Requested state; default changed. changed requires a regular file with revision support; a directory fails.";
 const WAIT_FOR_FILE_TIMEOUT_DESCRIPTION: &str =
     "Total wait budget in milliseconds, including environment startup and registration; default 30000, maximum 300000. Nested Code Mode deadlines may shorten it.";
 const WAIT_FOR_FILE_DESCRIPTION: &str =
-    "Wait for local filesystem state without polling or shell sleeps, using the shared filesystem watcher. Conditions: exists, absent, or changed (default). changed compares a regular file's existence/opened-object revision against an initial observation, not content equivalence; metadata-only changes may qualify. exists/absent check path metadata and also accept directories. Notifications, duplicates and overflow only trigger state checks; they never establish success. Returns status matched, timed_out, deadline_exceeded or cancelled, plus elapsed_ms. A timeout whose latest check was still failing transiently (e.g. a sharing/lock violation, concurrent patch capture, pending deletion, or denial after a readable baseline) also returns that error as last_probe_error. Timeouts/cancellation do not prove the condition. The observed state can change after return.";
+    "Wait until a local file or directory exists or is absent, without polling or shell sleeps, using the shared filesystem watcher. Notifications, duplicates and overflow only trigger state checks; they never establish success. Returns status matched, timed_out, deadline_exceeded or cancelled, plus elapsed_ms. A timeout whose latest check was still failing transiently (e.g. a sharing/lock violation or concurrent patch capture) also returns that error as last_probe_error. Timeouts/cancellation do not prove the condition. The observed state can change after return.";
 const WAIT_FOR_FILE_PATH_DESCRIPTION: &str =
-    "Path, absolute or relative to the selected environment cwd; missing paths are supported.";
+    "Path, absolute or relative to cwd.";
+const WAIT_FOR_FILE_CONDITION_DESCRIPTION: &str = "Requested state of the path.";
 const MAX_TIMEOUT_MS: u64 = 300_000;
 const BUSY_RECHECK_INITIAL: Duration = Duration::from_millis(25);
 const BUSY_RECHECK_MAX: Duration = Duration::from_millis(500);
 
 pub(crate) struct WaitForFileHandler;
 
-#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Condition {
     Exists,
     Absent,
-    #[default]
-    Changed,
 }
 
 #[derive(serde::Serialize)]
@@ -67,100 +63,39 @@ enum WaitStatus {
 #[serde(deny_unknown_fields)]
 struct Arguments {
     path: String,
-    #[serde(default)]
     condition: Condition,
     timeout_ms: Option<u64>,
 }
 
-// Use the filesystem owner's opened-object revision, not size/mtime or the
-// notification itself. A one-byte range is bounded even for very large files.
-// Windows denies opening a directory or a delete-pending file; metadata tells
-// an unsupported directory and a removed file apart from that denial.
-async fn revision(
-    filesystem: &dyn ExecutorFileSystem,
-    path: &PathUri,
-) -> io::Result<Option<String>> {
-    match filesystem
-        .read_file_range(path, 0, 1, None)
-        .await
-    {
-        Ok(read) if !read.revision.is_empty() => Ok(Some(read.revision)),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "filesystem returned no file revision",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            match filesystem.get_metadata(path).await {
-                Ok(metadata) if metadata.is_directory => Err(io::Error::new(
-                    io::ErrorKind::IsADirectory,
-                    CHANGED_NEEDS_REGULAR_FILE,
-                )),
-                Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => {
-                    Ok(None)
-                }
-                _ => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-async fn path_exists(
-    filesystem: &dyn ExecutorFileSystem,
-    path: &PathUri,
-) -> io::Result<bool> {
-    match filesystem.get_metadata(path).await {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Windows sharing/lock violations (os errors 32/33). Sandbox helpers forward
-/// only the message, so its suffix identifies them as well.
+/// Windows sharing/lock violations: another handle excludes this read.
 pub(super) fn sharing_violation(error: &io::Error) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
-    let message = error.to_string();
     matches!(error.raw_os_error(), Some(32 | 33))
-        || message.ends_with("(os error 32)")
-        || message.ends_with("(os error 33)")
 }
 
 // Busy states hide the path's state without describing it: native patch
-// capture, Windows sharing/lock violations, a revision change during the probe
-// and, once the file was readable, the access denial Windows reports for a
-// pending deletion.
-fn transient(error: &io::Error, was_readable: bool) -> bool {
-    match error.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy => true,
-        io::ErrorKind::PermissionDenied => was_readable,
-        _ => {
-            sharing_violation(error)
-                || error
-                    .to_string()
-                    .contains(codex_exec_server::FILE_CHANGED_DURING_RANGE_READ)
-        }
-    }
+// capture and Windows sharing/lock violations.
+fn transient(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy)
+        || sharing_violation(error)
 }
 
 // Releasing a busy state may produce no notification, so recheck on a bounded
 // backoff. The caller's absolute deadline and cancellation bound every attempt,
 // so `last_busy` keeps an unresolved busy error for a timeout to report.
-async fn observe<T, Fut>(
-    mut probe: impl FnMut() -> Fut,
-    is_transient: impl Fn(&io::Error) -> bool,
+async fn observe(
+    filesystem: &dyn ExecutorFileSystem,
+    path: &PathUri,
     last_busy: &Mutex<Option<String>>,
-) -> io::Result<T>
-where
-    Fut: Future<Output = io::Result<T>>,
-{
+) -> io::Result<Condition> {
     let mut delay = BUSY_RECHECK_INITIAL;
     loop {
-        match probe().await {
-            Err(error) if is_transient(&error) => {
+        let probe = match filesystem.get_metadata(path).await {
+            Ok(_) => Ok(Condition::Exists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Condition::Absent),
+            Err(error) => Err(error),
+        };
+        match probe {
+            Err(error) if transient(&error) => {
                 *last_busy.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
             }
             result => {
@@ -184,7 +119,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
 
     fn spec(&self) -> ToolSpec {
         let condition = JsonSchema {
-            enum_values: Some(vec![json!(Condition::Exists), json!(Condition::Absent), json!(Condition::Changed)]),
+            enum_values: Some(vec![json!(Condition::Exists), json!(Condition::Absent)]),
             ..JsonSchema::string(Some(WAIT_FOR_FILE_CONDITION_DESCRIPTION.into()))
         };
         let timeout = JsonSchema {
@@ -201,7 +136,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                 ("path".into(), JsonSchema::string(Some(WAIT_FOR_FILE_PATH_DESCRIPTION.into()))),
                 ("condition".into(), condition),
                 ("timeout_ms".into(), timeout),
-            ]), Some(vec!["path".into()]), Some(false.into())),
+            ]), Some(vec!["path".into(), "condition".into()]), Some(false.into())),
             output_schema: None,
         })
     }
@@ -210,14 +145,14 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
         let waited = async move {
             let error = |message: String| FunctionCallError::RespondToModel(message);
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(error(function_arguments_required("wait_for_file")));
+                return Err(error(function_arguments_required("inspect_files/wait")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let timeout_ms = args.timeout_ms.unwrap_or(30_000);
             if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) || args.path.is_empty() {
-                return Err(error(
-                    "wait_for_file requires a nonempty path and timeout_ms from 1 to 300000".into(),
-                ));
+                return Err(error(format!(
+                    "inspect_files/wait requires a nonempty path and timeout_ms from 1 to {MAX_TIMEOUT_MS}"
+                )));
             }
             let started = Instant::now();
             let crate::unified_exec::BoundedWait { deadline, cut_by_caller } = crate::unified_exec::bounded_wait(
@@ -232,32 +167,14 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                 )
                 .await?
                 .ok_or_else(|| {
-                    error(selected_environment_required("wait_for_file"))
+                    error(environment_required("inspect_files/wait"))
                 })?;
                 let filesystem = environment.environment.get_filesystem();
-                if !filesystem.uses_host_native_paths() {
-                    return Err(error("wait_for_file requires a local native filesystem".into()));
-                }
                 let path = environment
                     .cwd()
                     .join(&args.path)
                     .map_err(|err| error(err.to_string()))?;
                 let native = path.to_abs_path().map_err(|err| error(err.to_string()))?;
-                // A busy file's baseline is its first readable observation;
-                // changes completed while it was unreadable are not reported.
-                let baseline = if matches!(args.condition, Condition::Changed) {
-                    observe(
-                        || revision(filesystem.as_ref(), &path),
-                        |err| transient(err, false),
-                        &last_busy,
-                    )
-                    .await
-                    .map_err(|err| {
-                        error(format!("unable to observe initial file revision: {err}"))
-                    })?
-                } else {
-                    None
-                };
                 codex_file_watcher::wait_until(
                     vec![WatchPath {
                         path: native.to_path_buf(),
@@ -266,26 +183,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                     deadline,
                     invocation.cancellation_token.cancelled(),
                     || async {
-                        match args.condition {
-                            Condition::Changed => {
-                                let current = observe(
-                                    || revision(filesystem.as_ref(), &path),
-                                    |err| transient(err, baseline.is_some()),
-                                    &last_busy,
-                                )
-                                .await?;
-                                Ok(current != baseline)
-                            }
-                            Condition::Exists | Condition::Absent => {
-                                let exists = observe(
-                                    || path_exists(filesystem.as_ref(), &path),
-                                    |err| transient(err, false),
-                                    &last_busy,
-                                )
-                                .await?;
-                                Ok(exists == matches!(args.condition, Condition::Exists))
-                            }
-                        }
+                        Ok(observe(filesystem.as_ref(), &path, &last_busy).await? == args.condition)
                     },
                 )
                 .await
@@ -333,7 +231,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
             Ok(boxed_tool_output(JsonToolOutput::new(value)))
         };
         // Watching and probing only observe the path; expiry and cancellation
-        // are results, not errors. A legacy failure leaves no effects.
+        // are results, not errors. A failure leaves no effects.
         Box::pin(async move {
             waited
                 .await
@@ -344,7 +242,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
 
 impl CoreToolRuntime for WaitForFileHandler {
     fn waits_for_workspace_changes(&self, _payload: &ToolPayload) -> bool {
-        // The watcher performs independently sandboxed, non-atomic probes.
+        // The watcher performs independent, non-atomic probes.
         // Producers must remain able to change the state being awaited.
         true
     }

@@ -6,16 +6,12 @@ mod settlement;
 mod thread_open;
 mod turn_events;
 
-use codex_app_server::in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server::in_process::InProcessStartArgs;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::TurnStartParams;
 use codex_app_server_protocol_types::TurnStartResponse;
-use codex_config::thread_config_loader_for_endpoint;
 use codex_exec_server::EnvironmentManager;
-use codex_exec_server::ExecServerRuntimePaths;
 use codex_git_utils::get_git_repo_root;
-use codex_protocol::protocol::SessionSource;
 use tracing::info;
 use tracing::warn;
 
@@ -61,7 +57,6 @@ struct ExecSession {
 /// can exit nonzero once session state and telemetry are released.
 pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bool> {
     let ExecRunArgs {
-        arg0_paths,
         cli_overrides,
         loader_overrides,
         strict_config,
@@ -90,7 +85,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
     let default_approval_policy = config.permissions.approval_policy.value();
 
     if !skip_git_repo_check && get_git_repo_root(&default_cwd).is_none() {
-        eprintln!("Not inside a trusted directory and --skip-git-repo-check was not specified.");
+        eprintln!("The working directory is not in a Git repository. Run from a repository or pass --skip-git-repo-check.");
         std::process::exit(1);
     }
 
@@ -108,38 +103,19 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
         })
         .transpose()?;
 
-    if matches!(mode, SessionMode::Fresh)
-        && json_mode
-        && skip_git_repo_check
-        && let Some(output) = last_message_file.as_deref()
-    {
-        config.bind_isolated_exec_inputs(output);
-    }
-
-    let local_runtime_paths =
-        ExecServerRuntimePaths::from_optional_path(arg0_paths.codex_self_exe.clone())?;
     let state_db = codex_core::init_state_db(&config).await;
-    let environment_manager = EnvironmentManager::local(local_runtime_paths);
+    let environment_manager = EnvironmentManager::local();
     // Unlike shared in-process handles, this command owns one runtime home.
     codex_protocol::timing::observations::configure_process(config.codex_home.as_path());
     let in_process_start_args = InProcessStartArgs {
-        arg0_paths,
         config: std::sync::Arc::new(config.clone()),
         cli_overrides,
         loader_overrides,
         strict_config,
         cloud_config_bundle,
-        thread_config_loader: thread_config_loader_for_endpoint(
-            config.experimental_thread_config_endpoint.as_deref(),
-        ),
-        log_db: None,
         state_db: state_db.clone(),
         environment_manager: std::sync::Arc::new(environment_manager),
-        config_warnings: client_start::config_warnings(&config),
-        session_source: SessionSource::Exec,
         initialize: client_start::initialize_params(json_mode, json_progress),
-        // Rendering can fall this far behind before best-effort events are dropped.
-        channel_capacity: 2 * DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
     };
 
     let mut request_ids = RequestIdSequencer::new();

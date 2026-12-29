@@ -114,7 +114,7 @@ pub(in crate::session) async fn submission_loop(
                     if let Ok(queued) = received {
                         if matches!(queued.submission.op,
                             Op::ExecApproval { .. } | Op::PatchApproval { .. }
-                            | Op::UserInputAnswer { .. } | Op::RequestPermissionsResponse { .. }
+                            | Op::UserInputAnswer { .. }
                             | Op::DynamicToolResponse { .. } | Op::ResolveElicitation { .. })
                         {
                             dispatch_submission(Arc::clone(&sess), queued, Some(&mut exec_approval_tail)).await;
@@ -370,10 +370,6 @@ async fn dispatch_submission(
                 response,
             } => {
                 request_user_input_response(&sess, id, call_id, response).await;
-                false
-            }
-            Op::RequestPermissionsResponse { id, response } => {
-                request_permissions_response(&sess, id, response).await;
                 false
             }
             Op::DynamicToolResponse {

@@ -1,5 +1,4 @@
 use super::*;
-use codex_code_mode::ToolHistoryPersistence;
 
 pub(super) const RECONCILIATION_GATE_OPEN: &str =
     "session-owned tool-history reconciliation semaphore is never closed";
@@ -77,10 +76,6 @@ impl Session {
             .completed_source_inspection(artifact_id, bytes, sha256, attempt_id)
     }
 
-    pub(crate) async fn child_report_retrieval(&self) -> Vec<serde_json::Value> {
-        self.state.lock().await.tool_history_state_ref().child_report_retrieval()
-    }
-
     pub(crate) async fn operation_attempt_advisory(
         &self,
         attempt: &crate::tools::operation_history::OperationAttempt,
@@ -95,7 +90,7 @@ impl Session {
         let owner_effects = attempt.owner_effects();
         let owner_continuation_count = attempt.owner_continuation_count();
         attempt.shorten_if_large();
-        let mut mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
+        let mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
             attempt: Box::new(attempt),
         };
         let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
@@ -107,28 +102,12 @@ impl Session {
         let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
             unreachable!("{PREPARED_ATTEMPT}");
         };
-        let mut advisory = state.tool_history_state_ref().operation_attempt_advisory(attempt).delivery;
+        let record = state.tool_history_state_ref().operation_attempt_advisory(attempt).record;
         // Preserve admission ordering, but a journal refusal must not erase
         // an owner's settlement or continuation from this live session.
-        let (persistence, failure) = match writer.enqueue_prepared_mutation(
-            command, retained_bytes, "operation retry memory",
-        ) {
-            Ok(()) => (ToolHistoryPersistence::Queued, None),
-            Err(error) => {
-                let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mut mutation else {
-                    unreachable!("{PREPARED_ATTEMPT}");
-                };
-                attempt.mark_persistence_unavailable();
-                (ToolHistoryPersistence::Unavailable, Some(error))
-            }
-        };
+        let queued = writer.enqueue_prepared_mutation(command, retained_bytes, "operation retry memory");
         let live_recorded = state.apply_tool_history_mutation(&mutation);
-        advisory["persistence"] = serde_json::json!(persistence);
-        if let Some(error) = failure {
-            advisory["restart_protection"] = serde_json::json!("not_confirmed");
-            let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
-                unreachable!("{PREPARED_ATTEMPT}");
-            };
+        if let Err(error) = queued {
             tracing::warn!(target: "codex_core::session", {
                 event.name = "operation_attempt_persistence_failed",
                 operation = %attempt.operation,
@@ -141,7 +120,7 @@ impl Session {
             }, "operation retry memory could not be queued",
             );
         }
-        advisory
+        record
     }
 
     pub(crate) async fn invalidate_tool_history_sources(
@@ -154,7 +133,6 @@ impl Session {
         };
         let mutation = crate::tool_history::ToolHistoryMutation::InvalidateSourceDependencies {
             affected_paths,
-            current_workspace_identity: None,
             excluded_call_ids: call_id.into_iter().map(str::to_owned).collect(),
         };
         let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);

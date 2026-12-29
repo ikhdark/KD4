@@ -1,4 +1,4 @@
-//! Owns the rule that every unfinished step a replacement removes must be carried or superseded.
+//! Owns the rule that every unfinished step a replacement removes must be carried or withdrawn.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -8,7 +8,6 @@ use codex_protocol::plan_tool::UpdatePlanArgs;
 
 use crate::plan_store::PlanLineage;
 use crate::plan_store::PlanStepArg;
-use crate::plan_store::SupersededStep;
 use crate::plan_store::repair_rows::PlanRepairRows;
 use crate::plan_store::repair_rows::quoted_step;
 
@@ -16,13 +15,14 @@ const ALREADY_CARRIED_HELP: &str =
     "omit it from continues. If it is still unresolved, use resolve once its work is complete. No changes were made.";
 const CONTINUES_ID_HELP: &str =
     "use returned step_ids or unresolved orphan IDs from retained plan obligations. No changes were made.";
-const ORPHAN_NEEDS_ONE_OUTCOME: &str =
-    "an orphan must be continued or covered by exact native scope-reduction approval and superseded with one non-empty reason, not both; no changes were made";
+const KEPT_AND_WITHDRAWN: &str =
+    "which the new plan still contains or continues. Leave it out of one of them; no changes were made.";
+/// KDR recognizes this refusal by its opening words.
 const REMOVED_STEPS_UNACCOUNTED: &str = concat!(
-    "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. ",
-    "Carry each ID via `continues` on its replacement step unless the user explicitly approved retirement of that ID through request_user_input scope_reduction at the exact current revision. ",
-    "List only approved IDs in `superseded` with a reason and cite the native approval. ",
-    "Compare with the latest full_v1 plan receipt for omitted rows:",
+    "every unfinished step a plan revision removes must be carried forward or withdrawn; no changes were made. ",
+    "Carry each ID via `continues` on its replacement step. ",
+    "Only what the user no longer wants goes into `withdrawn` (root only), with the user's own words. ",
+    "Compare with the latest plan result for omitted rows:",
 );
 
 pub(in crate::plan_store) fn account_for_removed_steps(
@@ -30,9 +30,8 @@ pub(in crate::plan_store) fn account_for_removed_steps(
     lineage: &PlanLineage,
     mapped: &HashSet<&str>,
     next: &[PlanStepArg],
-    superseded: &[SupersededStep],
-    explanation: Option<String>,
-) -> Result<Option<String>, String> {
+    withdrawn: &[String],
+) -> Result<(), String> {
     let previous_steps = previous
         .into_iter()
         .flat_map(|plan| &plan.plan)
@@ -52,7 +51,9 @@ pub(in crate::plan_store) fn account_for_removed_steps(
             if lineage.requirements.get(id).is_some_and(|r| r.inventory.is_some()) {
                 return Err(format!("inventory ID {id:?} cannot be carried by a checklist row; no changes were made"));
             }
-            if !previous_by_id.contains_key(id.as_str()) && lineage.orphan(id, mapped).is_none() {
+            if !previous_by_id.contains_key(id.as_str())
+                && lineage.orphan(id, mapped).is_none_or(|orphan| orphan.is_input(id))
+            {
                 if let Some((carrier, _)) = lineage.step_requirements.iter()
                     .find(|(_, requirements)| requirements.contains(id))
                 {
@@ -71,50 +72,16 @@ pub(in crate::plan_store) fn account_for_removed_steps(
             continued.insert(id.as_str());
         }
     }
-    let retirement = |step: &str, reason: &str| {
-        format!("Scope retirement proposal {}: {reason}", quoted_step(step))
+    let kept = |id: &str| {
+        continued.contains(id)
+            || previous_by_id.get(id).is_some_and(|item| retained.contains(item.step.as_str()))
     };
-    let mut dropped = HashSet::new();
-    let mut records = Vec::new();
-    for entry in superseded {
-        if let Some(orphan) = lineage.orphan(&entry.step_id, mapped) {
-            let reason = entry.reason.trim();
-            if reason.is_empty()
-                || !dropped.insert(entry.step_id.as_str())
-                || continued.contains(entry.step_id.as_str())
-            {
-                return Err(ORPHAN_NEEDS_ONE_OUTCOME.into());
-            }
-            records.push(retirement(&orphan.text, reason));
-            continue;
-        }
-        let Some(original) = previous_by_id.get(entry.step_id.as_str()) else {
-            return Err(format!(
-                "superseded names unknown step ID {}; no changes were made",
-                entry.step_id
-            ));
-        };
-        if original.status == StepStatus::Completed || retained.contains(original.step.as_str()) {
-            return Err(format!(
-                "superseded applies only to unfinished steps this revision removes, not {}; no changes were made",
-                quoted_step(&original.step)
-            ));
-        }
-        let reason = entry.reason.trim();
-        if reason.is_empty() || !dropped.insert(entry.step_id.as_str()) {
-            return Err(format!(
-                "each superseded step needs exactly one non-empty reason; check {}. No changes were made.",
-                entry.step_id
-            ));
-        }
-        records.push(retirement(&original.step, reason));
+    if let Some(id) = withdrawn.iter().find(|id| kept(id)) {
+        return Err(format!("withdrawn names {id}, {KEPT_AND_WITHDRAWN}"));
     }
     let mut unaccounted = PlanRepairRows::default();
     for (id, item) in previous_steps.iter().filter(|(id, item)| {
-        item.status != StepStatus::Completed
-            && !retained.contains(item.step.as_str())
-            && !continued.contains(id.as_str())
-            && !dropped.contains(id.as_str())
+        item.status != StepStatus::Completed && !kept(id) && !withdrawn.contains(id)
     }) {
         unaccounted.push_lazy(|| serde_json::json!({"step_id": id, "step_preview": quoted_step(&item.step), "status": item.status}));
     }
@@ -124,17 +91,5 @@ pub(in crate::plan_store) fn account_for_removed_steps(
             serde_json::json!(unaccounted)
         ));
     }
-    if records.is_empty() {
-        return Ok(explanation);
-    }
-    let mut stored = explanation
-        .filter(|text| !text.trim().is_empty())
-        .unwrap_or_default();
-    for record in records {
-        if !stored.is_empty() {
-            stored.push('\n');
-        }
-        stored.push_str(&record);
-    }
-    Ok(Some(stored))
+    Ok(())
 }

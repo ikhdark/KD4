@@ -31,7 +31,6 @@ impl AuthoritativeWaitDisposition {
 pub(crate) enum WaitOwnerAdapter {
     MultiAgentV2,
     CodeModeCell,
-    ArtifactHandoff,
     AgentReceipt,
     CodeModeDelivery,
 }
@@ -41,7 +40,6 @@ impl WaitOwnerAdapter {
         match self {
             Self::MultiAgentV2 => "multi_agent_v2",
             Self::CodeModeCell => "code_mode_cell",
-            Self::ArtifactHandoff => "artifact_handoff",
             Self::AgentReceipt => "agent_receipt",
             Self::CodeModeDelivery => "code_mode_delivery",
         }

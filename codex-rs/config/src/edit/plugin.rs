@@ -39,7 +39,6 @@ pub struct PluginEnabledRestore {
     config_path: PathBuf,
     file: LockedConfigFile,
     plugin_key: String,
-    enabled: bool,
     previous: Option<TomlItem>,
     created_entry: bool,
 }
@@ -48,20 +47,18 @@ impl fmt::Debug for PluginEnabledRestore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PluginEnabledRestore")
             .field("plugin_key", &self.plugin_key)
-            .field("enabled", &self.enabled)
             .finish_non_exhaustive()
     }
 }
 
-/// Set a plugin's `enabled` value from a blocking context and return what is
-/// needed to undo it if the caller's larger transaction later fails. Returns
-/// `None` when the config already had that value. The caller must commit or
-/// restore before attempting any other edit of the same config, since other
-/// cooperating writers wait while the restore token holds the config lock.
-pub fn set_user_plugin_enabled_blocking_with_restore(
+/// Enable a plugin from a blocking context and return what is needed to undo it
+/// if the caller's larger transaction later fails. Returns `None` when it was
+/// already enabled. The caller must commit or restore before attempting any
+/// other edit of the same config, since other cooperating writers wait while the
+/// restore token holds the config lock.
+pub fn enable_user_plugin_blocking(
     codex_home: &Path,
     plugin_key: String,
-    enabled: bool,
 ) -> std::io::Result<Option<PluginEnabledRestore>> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
     let file = LockedConfigFile::acquire(&config_path)?;
@@ -76,7 +73,7 @@ pub fn set_user_plugin_enabled_blocking_with_restore(
             .and_then(|plugin| plugin.get("enabled"))
             .cloned();
         std::io::Result::Ok(Edited {
-            changed: set_plugin_enabled(doc, &plugin_key, enabled)?,
+            changed: enable_plugin(doc, &plugin_key)?,
             outcome: (previous, created_entry),
         })
     })?;
@@ -87,7 +84,6 @@ pub fn set_user_plugin_enabled_blocking_with_restore(
         config_path,
         file,
         plugin_key,
-        enabled,
         previous,
         created_entry,
     };
@@ -107,7 +103,7 @@ pub fn set_user_plugin_enabled_blocking_with_restore(
     Ok(Some(restore))
 }
 
-/// Undo a write made by [`set_user_plugin_enabled_blocking_with_restore`] while
+/// Undo a write made by [`enable_user_plugin_blocking`] while
 /// still holding the original target lock. Do not follow a retargeted alias or
 /// overwrite a different value written by an editor that ignored the lock.
 pub fn restore_user_plugin_enabled_blocking(
@@ -152,7 +148,7 @@ fn restore_plugin_entry(doc: &mut DocumentMut, restore: &PluginEnabledRestore) -
     else {
         return false;
     };
-    if plugin.get("enabled").and_then(TomlItem::as_bool) != Some(restore.enabled) {
+    if plugin.get("enabled").and_then(TomlItem::as_bool) != Some(true) {
         return false;
     }
     match &restore.previous {
@@ -169,11 +165,7 @@ fn restore_plugin_entry(doc: &mut DocumentMut, restore: &PluginEnabledRestore) -
     true
 }
 
-fn set_plugin_enabled(
-    doc: &mut DocumentMut,
-    plugin_key: &str,
-    enabled: bool,
-) -> std::io::Result<bool> {
+fn enable_plugin(doc: &mut DocumentMut, plugin_key: &str) -> std::io::Result<bool> {
     let inline = doc.get("plugins").is_some_and(TomlItem::is_inline_table);
     let plugins = plugin_table(&mut doc["plugins"])?;
     let plugin = plugin_table(plugins.entry(plugin_key).or_insert_with(|| {
@@ -183,9 +175,9 @@ fn set_plugin_enabled(
             TomlItem::Table(new_implicit_table())
         }
     }))?;
-    let mut replacement = value(enabled);
+    let mut replacement = value(true);
     if let Some(existing) = plugin.get("enabled") {
-        if existing.as_bool() == Some(enabled) {
+        if existing.as_bool() == Some(true) {
             return Ok(false);
         }
         preserve_decor(existing, &mut replacement);

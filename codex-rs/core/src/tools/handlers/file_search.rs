@@ -12,27 +12,23 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::{ToolInvocation, ToolPayload, boxed_tool_output};
 use crate::tools::handlers::{parse_arguments, wait_for_tool_environment};
+use crate::tools::handlers::environment_required;
 use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
 
 mod arguments;
 mod capture;
-mod launch_proof;
 
 use arguments::Arguments;
-pub(crate) use launch_proof::cancelled_before_launch;
 use capture::CaptureFailure;
 use capture::retain_search_streams;
-use launch_proof::SearchLaunch;
 
 const FILE_SEARCH_COUNT_STATS_DESCRIPTION: &str =
     "Count mode only: append ripgrep's final traversal statistics.";
 const FILE_SEARCH_MAX_COUNT_DESCRIPTION: &str =
     "JSON mode only: 1..1001 matching lines per file, including any caller lookahead.";
 const FILE_SEARCH_DESCRIPTION: &str =
-    "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Requires bundled ripgrep and a local full-disk-read environment. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.";
-const FILE_SEARCH_NEEDS_FULL_DISK_READ: &str =
-    "file_search requires local full-disk read access; use read_file search selectors for known files";
+    "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8 and cancellation fail explicitly, never as complete search coverage. Does not grant worker command execution.";
 const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture";
 const FILE_SEARCH_INVALID_UTF8: &str =
     "file search captured both streams, but did not produce valid UTF-8 text; search coverage is unverified";
@@ -40,14 +36,16 @@ const INSPECT_RETAINED_SEARCH_BYTES: &str = concat!(
     "For needed retained bytes, pass details.captures[].recovery.arguments to read_tool_output when present. ",
     "For further bytes, use the same capture's artifact_id and bytes selectors within captured_bytes. Retained bytes alone do not establish complete search coverage. ",
     "For further authorized acquisition, partition the original scope into bounded path/glob searches preserving matching and path eligibility. ",
-    "Keep the original output requirements and track uncovered scope. Do not automatically replay this search.",
+    "Keep the original output requirements and track uncovered scope. ",
+    "If only file names are required, use files; if only totals are required, count one pattern in one path per call: that needs no capture of lines.",
 );
+const DO_NOT_REPLAY_SEARCH: &str = "Do not automatically replay this search.";
 const FILE_SEARCH_PATTERN_REPAIR: &str =
     "Pattern rejected before matching. Correct Rust regex syntax without changing the matching rules or search scope. For rules that require unsupported lookaround or backreferences, use an authorized read-only search workflow that evaluates those same rules over the original scope.";
 
 fn bundled_ripgrep_unavailable(error: impl std::fmt::Display) -> String {
     format!(
-        "file_search requires ripgrep bundled with this Windows installation ({error}); use read_file search selectors for known files"
+        "inspect_files/search requires ripgrep bundled with this Windows installation ({error}); use read_file search selectors for known files"
     )
 }
 
@@ -60,7 +58,26 @@ pub(crate) struct FileSearchHandler;
 pub(crate) const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const TIMEOUT_REASON: &str = "file search timed out";
+const CANCELLED_BEFORE_LAUNCH: &str = "file search cancelled before it started";
+const CANCELLED_AFTER_LAUNCH: &str = "file search cancelled after launch";
 const SEARCH_BACKEND: &str = "native_file_search";
+
+// A fixed read-only search can finish without yielding complete results.
+fn settled_search_failure(code: ToolFailureCode, reason: impl Into<String>) -> ToolFailure {
+    if crate::tools::parallel::dispatch_hook_entered() {
+        return ToolFailure::new(code, reason).with_completed_execution();
+    }
+    let mut failure = ToolFailure::no_effects(code, reason).with_completed_execution();
+    failure.retry_safe = matches!(code, ToolFailureCode::TimedOut | ToolFailureCode::Cancelled);
+    failure
+}
+
+fn capture_recovery(failure: &mut ToolFailure) {
+    failure.safe_next_actions.push(INSPECT_RETAINED_SEARCH_BYTES.into());
+    if !failure.retry_safe {
+        failure.safe_next_actions.push(DO_NOT_REPLAY_SEARCH.into());
+    }
+}
 
 impl FileSearchHandler {
     // Admission and dispatch must agree. Only a local publisher build pins a
@@ -110,17 +127,6 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({
-                "oneOf":[{
-                    "type":"object",
-                    "properties":{
-                        "exit_code":{"const":1}, "stdout":{"const":""}, "stderr":{"const":""},
-                        "search_backend":{"const":SEARCH_BACKEND}, "streams_complete":{"const":true},
-                        "execution_state":{"const":ExecutionState::NotStarted},
-                        "empty_manifest_selection":{"const":true}
-                    },
-                    "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","empty_manifest_selection"],
-                    "additionalProperties":false
-                }, {
                 "type":"object",
                 "properties":{
                     "exit_code":{"type":"integer"},
@@ -136,84 +142,54 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 },
                 "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
                 "additionalProperties":false
-                }]
             }).into()),
         })
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
-            // Until ripgrep is launched nothing has run. Later failures may
-            // follow a started process and keep unknown effects.
+            // Before launch there is no process to account for.
             let settled = super::read_tool_output::settled_recovery_failure;
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(settled(FunctionCallError::RespondToModel(function_arguments_required("file_search"))));
+                return Err(settled(FunctionCallError::RespondToModel(function_arguments_required("inspect_files/search"))));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            let fixture = codex_sandboxing::retrieval_fixture();
-            let argv = args.argv(fixture).map_err(settled)?;
+            let argv = args.argv().map_err(settled)?;
             let environment = wait_for_tool_environment(
                 &invocation.step_context.environments,
                 &invocation.cancellation_token,
             )
             .await;
             if invocation.cancellation_token.is_cancelled() {
-                return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true));
+                return Err(FunctionCallError::cancelled_before_execution(CANCELLED_BEFORE_LAUNCH));
             }
             let environment = environment
                 .map_err(settled)?
                 .ok_or_else(|| {
-                    settled(FunctionCallError::RespondToModel("file_search requires an environment".into()))
+                    settled(FunctionCallError::RespondToModel(environment_required("inspect_files/search")))
                 })?;
-            if fixture.is_none() && !invocation
-                    .step_context
-                    .turn
-                    .file_system_sandbox_policy()
-                    .has_full_disk_read_access()
-            {
-                return Err(settled(FunctionCallError::RespondToModel(FILE_SEARCH_NEEDS_FULL_DISK_READ.into())));
-            }
             tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true)),
+                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::cancelled_before_execution(CANCELLED_BEFORE_LAUNCH)),
                 () = crate::tools::parallel::wait_for_workspace_baseline() => {}
             }
             let cwd = environment
                 .cwd()
                 .to_abs_path()
                 .map_err(|e| settled(FunctionCallError::RespondToModel(e.to_string())))?;
-            if fixture.is_some_and(|fixture| cwd.as_path() != fixture.root()) {
-                return Err(settled(FunctionCallError::RespondToModel(
-                    "file_search requires the leased fixture working directory".into(),
-                )));
-            }
-            if fixture.is_some() && argv.is_empty() {
-                let output = JsonToolOutput::new(json!({
-                    "exit_code": 1, "stdout": "", "stderr": "",
-                    "search_backend": SEARCH_BACKEND, "streams_complete": true,
-                    "execution_state": ExecutionState::NotStarted, "empty_manifest_selection": true
-                }));
-                crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
-                return Ok(boxed_tool_output(output));
-            }
             let mut env = std::collections::HashMap::new();
             for (key, value) in std::env::vars_os() {
-                if fixture.is_some() && !key.to_str().is_some_and(|name| name.eq_ignore_ascii_case("SystemRoot")) {
-                    continue;
-                }
                 let key = key.into_string().map_err(|_| {
                     settled(FunctionCallError::RespondToModel(
-                        "file_search cannot launch with a non-Unicode environment name".into(),
+                        "inspect_files/search cannot launch with a non-Unicode environment name".into(),
                     ))
                 })?;
-                if key == "RIPGREP_CONFIG_PATH"
-                    || (cfg!(windows) && key.eq_ignore_ascii_case("RIPGREP_CONFIG_PATH"))
-                {
+                if key.eq_ignore_ascii_case("RIPGREP_CONFIG_PATH") {
                     continue;
                 }
                 let value = value.into_string().map_err(|_| {
                     settled(FunctionCallError::RespondToModel(
-                        "file_search cannot launch with a non-Unicode environment value".into(),
+                        "inspect_files/search cannot launch with a non-Unicode environment value".into(),
                     ))
                 })?;
                 env.insert(key, value);
@@ -225,7 +201,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 FunctionCallError::RespondToModel("bundled ripgrep path is not Unicode".into()),
             ))?;
             if invocation.cancellation_token.is_cancelled() {
-                return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true));
+                return Err(FunctionCallError::cancelled_before_execution(CANCELLED_BEFORE_LAUNCH));
             }
             // Once the spawn future can be polled, cancellation cannot prove
             // that the process was never started.
@@ -235,10 +211,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             let mut process = codex_utils_pty::NativeLaunch {
                 program: executable,
                 args: &argv,
-                cwd: fixture.map_or(cwd.as_path(), |fixture| fixture.root()),
+                cwd: cwd.as_path(),
                 env: &env,
-                arg0: &None,
-                inherited_fds: &[],
                 terminal: None,
                 pipe_stdin: false,
             }.spawn()
@@ -306,7 +280,6 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 SearchRoot { requested, resolved, error }
             }).collect::<Vec<_>>();
             let environment_receipt = json!({"roots":[{"environment":{
-                "environment_id":environment.environment_id,
                 "cwd":environment.cwd(),"search_roots":roots}}]});
             // Preserve the captured prefix without claiming full search coverage.
             // Overflow has its own recovery route even if cleanup also failed;
@@ -341,16 +314,15 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 };
                 let exact_capture = native_exit.is_some() && !capture_overflowed;
                 let captures = retain_search_streams(&invocation, stdout, stderr, exact_capture).await;
-                let mut failure = ToolFailure::new(
-                    code,
-                    file_search_prefix_recovery(&reason),
-                );
-                // Overflow settles the invocation, not the separate process-exit
-                // fact. Other collection errors require confirmed tree cleanup.
-                if capture_overflowed || cleanup_error.is_none() {
-                    failure = failure.with_completed_execution();
-                }
-                failure.safe_next_actions = vec![INSPECT_RETAINED_SEARCH_BYTES.into()];
+                let message = file_search_prefix_recovery(&reason);
+                let mut failure = if cleanup_error.is_none() {
+                    settled_search_failure(code, message)
+                } else {
+                    // Overflow settles the capture, not the outstanding process cleanup.
+                    let failure = ToolFailure::new(code, message);
+                    if capture_overflowed { failure.with_completed_execution() } else { failure }
+                };
+                capture_recovery(&mut failure);
                 let observed_exit = native_exit.is_some() || cleanup_error.is_none();
                 failure.details = Some(json!({
                     "search_backend":SEARCH_BACKEND,
@@ -372,20 +344,11 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             if let Some(error) = cleanup_error {
                 return Err(FunctionCallError::RespondToModel(cleanup_failure(&error)));
             }
-            let Some(result) = result else {
-                let mut failure = ToolFailure::new(
-                    ToolFailureCode::Cancelled,
-                    "file search cancelled after launch",
-                );
-                failure.details = Some(json!({
-                    "call_id": invocation.call_id,
-                    "file_search_launch": SearchLaunch::Launched,
-                    "handler_entered": true,
-                }));
-                return Err(FunctionCallError::structured(failure));
-            };
-            let exit_code = result.unwrap_or_else(|_| Err(TIMEOUT_REASON.to_owned()))
-                .map_err(FunctionCallError::RespondToModel)?;
+            let exit_code = match result {
+                None => Err(settled_search_failure(ToolFailureCode::Cancelled, CANCELLED_AFTER_LAUNCH)),
+                Some(Err(_)) => Err(settled_search_failure(ToolFailureCode::TimedOut, TIMEOUT_REASON)),
+                Some(Ok(result)) => result.map_err(|reason| settled_search_failure(ToolFailureCode::Failed, reason)),
+            }.map_err(FunctionCallError::structured)?;
             let (stdout, stderr) = match (String::from_utf8(stdout), String::from_utf8(stderr)) {
                 (Ok(stdout), Ok(stderr)) => (stdout, stderr),
                 (stdout, stderr) => {
@@ -395,9 +358,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     let captures = retain_search_streams(
                         &invocation, into_bytes(stdout), into_bytes(stderr), true,
                     ).await;
-                    let mut failure = ToolFailure::new(ToolFailureCode::Failed, FILE_SEARCH_INVALID_UTF8)
-                        .with_completed_execution();
-                    failure.safe_next_actions = vec![INSPECT_RETAINED_SEARCH_BYTES.into()];
+                    let mut failure = settled_search_failure(ToolFailureCode::Failed, FILE_SEARCH_INVALID_UTF8);
+                    capture_recovery(&mut failure);
                     failure.details = Some(json!({
                         "search_backend":SEARCH_BACKEND,
                         "capture_failure":CaptureFailure::InvalidTextEncoding,

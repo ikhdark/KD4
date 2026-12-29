@@ -18,8 +18,7 @@ pub struct ToolSearchReceiptV1 {
     pub arguments: serde_json::Value,
     pub result_set_sha256: String,
     pub result_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub callable_count: Option<usize>,
+    pub callable_count: usize,
     pub omitted_result_count: Option<usize>,
     pub complete: bool,
     pub ordered_tool_identities: Vec<String>,
@@ -28,8 +27,7 @@ pub struct ToolSearchReceiptV1 {
 
 impl ToolSearchReceiptV1 {
     pub fn is_valid(&self, call_id: &str, status: &str, execution: &str) -> bool {
-        ((self.version == 2 && self.callable_count.is_none())
-            || (self.version == TOOL_SEARCH_RECEIPT_VERSION && self.callable_count.is_some()))
+        self.version == TOOL_SEARCH_RECEIPT_VERSION
             && self.call_id == call_id
             && self.status == status
             && self.execution == execution
@@ -52,10 +50,7 @@ impl ToolSearchReceiptV1 {
                 .ordered_tool_identities
                 .len()
                 .checked_add(self.omitted_identity_count)
-                .is_some_and(|count| match self.callable_count {
-                    Some(expected) => count == expected,
-                    None => count <= self.result_count,
-                })
+                == Some(self.callable_count)
             && (!self.complete
                 || (status == codex_tools::CodeModeToolSearchStatus::Completed.as_str()
                     && self.omitted_result_count.unwrap_or(0) == 0))
@@ -74,15 +69,15 @@ pub fn tool_search_receipt_id(
     arguments: &serde_json::Value,
     result_set_sha256: &str,
     result_count: usize,
-    callable_count: Option<usize>,
+    callable_count: usize,
     omitted_result_count: Option<usize>,
     complete: bool,
     omitted_identity_count: usize,
     ordered_tool_identities: &[String],
 ) -> String {
-    // Versioned positional encoding avoids cloning the argument object and
-    // every identity into a temporary JSON map on each bounded-prefix trial.
-    let semantic_identity = serde_json::to_vec(&(
+    // Positional encoding avoids cloning the argument object and every identity
+    // into a temporary JSON map on each bounded-prefix trial.
+    let mut identity = serde_json::to_vec(&(
         call_id,
         status,
         execution,
@@ -95,12 +90,6 @@ pub fn tool_search_receipt_id(
         ordered_tool_identities,
     ))
     .expect("tool search receipt fields serialize");
-    match callable_count {
-        None => format!("tsr2-{}", &sha256(&semantic_identity)[..16]),
-        Some(count) => {
-            let mut bytes = semantic_identity;
-            bytes.extend_from_slice(format!(":callables:{count}").as_bytes());
-            format!("tsr3-{}", &sha256(&bytes)[..16])
-        }
-    }
+    identity.extend_from_slice(format!(":callables:{callable_count}").as_bytes());
+    format!("tsr{TOOL_SEARCH_RECEIPT_VERSION}-{}", &sha256(&identity)[..16])
 }

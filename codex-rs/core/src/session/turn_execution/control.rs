@@ -1,4 +1,4 @@
-//! Advance execution baselines, build per-request collectors and settle validation state.
+//! Advance execution baselines and build per-request collectors.
 
 use super::convergence::NO_PROGRESS_ASSESSMENT_THRESHOLD;
 
@@ -28,6 +28,7 @@ use super::SamplingRequestSignalState;
 use super::TurnExecutionControl;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::structured_action_identity_from_canonical;
+use super::turn_checks::FIRST_REQUEST;
 
 impl TurnExecutionControl {
 
@@ -52,18 +53,11 @@ impl TurnExecutionControl {
             delivered_coverage: BTreeMap::new(),
             evidence_fingerprint: OnceLock::new(),
             artifact_source_coverage: BTreeMap::new(),
-            failed_validation_checks: BTreeSet::new(),
-            validation_check_descriptions: BTreeMap::new(),
-            validation_check_labels: BTreeMap::new(),
-
-            validation_check_orders: BTreeMap::new(),
-            compilation_check_scopes: BTreeMap::new(),
-            successful_compilation_scopes: BTreeMap::new(),
-            next_validation_request: AtomicU64::new(0),
-            pending_validation_processes: BTreeMap::new(),
-            pending_command_collections: BTreeMap::new(),
+            checks: Default::default(),
+            next_request: AtomicU64::new(FIRST_REQUEST),
+            running_commands: BTreeMap::new(),
+            earlier_commands: BTreeMap::new(),
             late_commands: Default::default(),
-            validation_log_capture_incomplete: false,
             no_progress_streak: 0,
             continuations_without_progress: 0,
             source_actions_since_progress: 0,
@@ -131,7 +125,7 @@ impl TurnExecutionControl {
                 baselines.instruction_revision,
                 baselines.tool_exposure_revision,
             ),
-            request_ordinal: self.next_validation_request.fetch_add(1, Ordering::Relaxed),
+            request_ordinal: self.next_request.fetch_add(1, Ordering::Relaxed),
         }
     }
 

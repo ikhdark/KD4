@@ -20,6 +20,8 @@ pub enum StoreError {
     AttemptSealed(AttemptId),
     #[error("attempt {0} is not the active current attempt")]
     AttemptNotActive(AttemptId),
+    #[error("attempt {0} has no sealed receipt that a verdict could judge")]
+    AttemptNotSealed(AttemptId),
     #[error("assignment {0} already has an immutable task capsule")]
     TaskCapsuleAlreadyAttached(AssignmentId),
     #[error("invalid task capsule: {0}")]
@@ -30,16 +32,12 @@ pub enum StoreError {
     DependencyBlocked { blockers: Vec<DependencyBlocker> },
     #[error("only one immutable correction amendment is allowed for assignment {0}")]
     AmendmentLimitReached(AssignmentId),
-    #[error("only worker assignments may create a correction attempt: {0}")]
-    WorkerCorrectionRequired(AssignmentId),
+    #[error("only a scoped_write assignment can get a correction attempt: {0}")]
+    CorrectionNeedsWriteScope(AssignmentId),
     #[error("operation requires root authority")]
     RootAuthorityRequired,
-    #[error("actor is not authorized to set the {gate} gate")]
-    GateAuthorityRequired { gate: String },
     #[error("gate {gate} may be waived only through the root-authorized waiver operation")]
     GateWaiverRequired { gate: String },
-    #[error("gate {gate} cannot be waived")]
-    GateNotWaivable { gate: String },
     #[error("gate {gate} has no pending gate to waive")]
     GateNotPending { gate: String },
     #[error("gate {gate} is already sealed")]
@@ -50,8 +48,6 @@ pub enum StoreError {
     ValidationCallOwnership { call_ids: Vec<String> },
     #[error("validation call {0} is terminal and immutable")]
     ValidationCallImmutable(String),
-    #[error("receipt references validation calls with incompatible status: {call_ids:?}")]
-    ValidationCallStatusInvalid { call_ids: Vec<String> },
     #[error("observation limit must be between 0 and {max}, got {0}", max = crate::MAX_OBSERVATION_LIMIT)]
     InvalidObservationLimit(usize),
     #[error("wake watermark {0} does not belong to this root session")]
@@ -60,12 +56,6 @@ pub enum StoreError {
     WakeWatermarkRegression { current: i64, next: i64 },
     #[error("assignment {0} has no durable repository identity")]
     RepositoryBindingMissing(AssignmentId),
-    #[error("repository root does not match assignment {0}")]
-    RepositoryMismatch(AssignmentId),
-    #[error("binding limit must be between 0 and {max}, got {0}", max = crate::MAX_BINDING_LIMIT)]
-    InvalidBindingLimit(usize),
-    #[error("a retired review cannot establish an archived obligation")]
-    RetiredReview,
     #[error("agent task store contains invalid persisted data: {0}")]
     CorruptData(String),
     #[error(transparent)]

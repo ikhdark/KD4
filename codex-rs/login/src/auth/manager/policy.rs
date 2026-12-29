@@ -1,12 +1,10 @@
 //! Login configuration, stored account eligibility and live restriction changes.
 
-use codex_config::ManagedAuthPolicy;
 use std::path::PathBuf;
 
 use super::AuthManager;
 use super::CodexAuth;
 use super::credentials::load_auth;
-use crate::outbound_proxy::AuthRouteConfig;
 
 const CHATGPT_LOGIN_FORBIDDEN: &str = "authentication requirements do not permit ChatGPT login";
 
@@ -20,34 +18,25 @@ pub trait AuthManagerConfig {
     /// Returns the Codex home directory used for auth storage.
     fn codex_home(&self) -> PathBuf;
 
-
     /// Returns the workspace IDs that ChatGPT auth should be restricted to, if any.
     fn forced_chatgpt_workspace_id(&self) -> Option<Vec<String>>;
 
-    /// Returns administrator-managed authentication restrictions.
-    fn managed_auth_policy(&self) -> ManagedAuthPolicy;
-
-    /// Returns the ChatGPT backend base URL used for first-party backend authorization.
-    fn chatgpt_base_url(&self) -> String;
+    /// Returns whether the administrator's requirements permit ChatGPT login.
+    fn allow_chatgpt_login(&self) -> bool;
 
     /// Returns the validated loopback endpoint that serves the Codex Responses
     /// contract in place of ChatGPT, if configured.
     fn openai_base_url(&self) -> Option<String>;
-
-    /// Returns route-selection settings for auth-owned clients.
-    fn auth_route_config(&self) -> AuthRouteConfig;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthConfig {
     pub codex_home: PathBuf,
-    pub chatgpt_base_url: Option<String>,
     /// Loopback endpoint serving the Codex Responses contract; credentials go
     /// only to this endpoint or to the ChatGPT Codex service.
     pub openai_base_url: Option<String>,
     pub forced_chatgpt_workspace_id: Option<Vec<String>>,
-    pub managed_auth_policy: ManagedAuthPolicy,
-    pub auth_route_config: AuthRouteConfig,
+    pub allow_chatgpt_login: bool,
 }
 
 impl AuthConfig {
@@ -55,26 +44,14 @@ impl AuthConfig {
     pub fn from_config(config: &impl AuthManagerConfig) -> Self {
         Self {
             codex_home: config.codex_home(),
-            chatgpt_base_url: Some(config.chatgpt_base_url()),
             openai_base_url: config.openai_base_url(),
             forced_chatgpt_workspace_id: config.forced_chatgpt_workspace_id(),
-            managed_auth_policy: config.managed_auth_policy(),
-            auth_route_config: config.auth_route_config(),
+            allow_chatgpt_login: config.allow_chatgpt_login(),
         }
     }
 
-    pub fn is_chatgpt_login_allowed(&self) -> bool {
-        self.managed_auth_policy
-            .allows_chatgpt_login(self.forced_chatgpt_workspace_id.as_deref())
-    }
-
-    pub fn effective_chatgpt_workspaces(&self) -> Option<Vec<String>> {
-        self.managed_auth_policy
-            .effective_chatgpt_workspaces(self.forced_chatgpt_workspace_id.as_deref())
-    }
-
-    pub fn validate(&self) -> std::io::Result<()> {
-        if self.is_chatgpt_login_allowed() {
+    fn validate(&self) -> std::io::Result<()> {
+        if self.allow_chatgpt_login {
             Ok(())
         } else {
             Err(std::io::Error::new(
@@ -84,15 +61,16 @@ impl AuthConfig {
         }
     }
 
-    pub fn allows_auth(&self, auth: &CodexAuth) -> bool {
-        let workspaces = self.effective_chatgpt_workspaces();
-        validate_auth_restrictions(self.is_chatgpt_login_allowed(), workspaces.as_deref(), auth)
+    pub(super) async fn load_auth(&self) -> std::io::Result<Option<CodexAuth>> {
+        let auth = load_auth(&self.codex_home, self.allow_chatgpt_login).await?;
+        Ok(auth.filter(|auth| {
+            validate_auth_restrictions(
+                self.allow_chatgpt_login,
+                self.forced_chatgpt_workspace_id.as_deref(),
+                auth,
+            )
             .is_ok()
-    }
-
-    pub async fn load_auth(&self) -> std::io::Result<Option<CodexAuth>> {
-        let auth = load_auth(&self.codex_home, self.is_chatgpt_login_allowed()).await?;
-        Ok(auth.filter(|auth| self.allows_auth(auth)))
+        }))
     }
 }
 
@@ -150,7 +128,7 @@ pub(super) fn validate_auth_restrictions(
 /// Enforces configured login restrictions against the stored account.
 pub async fn enforce_login_restrictions(config: &AuthConfig) -> std::io::Result<()> {
     config.validate()?;
-    let Some(workspaces) = config.effective_chatgpt_workspaces() else {
+    let Some(workspaces) = config.forced_chatgpt_workspace_id.as_deref() else {
         return Ok(());
     };
 
@@ -160,7 +138,7 @@ pub async fn enforce_login_restrictions(config: &AuthConfig) -> std::io::Result<
 
     validate_auth_restrictions(
         /*allow_chatgpt_login*/ true,
-        Some(&workspaces),
+        Some(workspaces),
         &auth,
     )
     .map_err(|message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))
@@ -168,15 +146,14 @@ pub async fn enforce_login_restrictions(config: &AuthConfig) -> std::io::Result<
 
 impl AuthManager {
     pub(super) async fn load_auth(&self) -> std::io::Result<Option<CodexAuth>> {
-        let (allow_chatgpt_login, effective_chatgpt_workspaces) =
-            self.chatgpt_login_restrictions();
+        let (allow_chatgpt_login, workspaces) = self.chatgpt_login_restrictions();
         load_auth(&self.state.codex_home, allow_chatgpt_login)
             .await
             .map(|auth| {
                 auth.filter(|auth| {
                     validate_auth_restrictions(
                         allow_chatgpt_login,
-                        effective_chatgpt_workspaces.as_deref(),
+                        workspaces.as_deref(),
                         auth,
                     )
                     .is_ok()
@@ -204,17 +181,17 @@ impl AuthManager {
     pub fn set_login_restrictions(
         &self,
         workspaces: Option<Vec<String>>,
-        managed: ManagedAuthPolicy,
+        allowed: bool,
     ) -> std::io::Result<bool> {
         let mut restrictions = self.state.login_restrictions.write()
             .map_err(|_| std::io::Error::other("login restrictions lock is poisoned"))?;
-        if restrictions.workspaces == workspaces && restrictions.managed == managed {
+        if restrictions.workspaces == workspaces && restrictions.allowed == allowed {
             return Ok(false);
         }
         let mut cached = self.state.inner.write()
             .map_err(|_| super::auth_lock_poisoned())?;
         restrictions.workspaces = workspaces;
-        restrictions.managed = managed;
+        restrictions.allowed = allowed;
         Self::advance_load_retirement(&mut cached);
         cached.load_error = None;
         cached.auth = None;
@@ -227,31 +204,16 @@ impl AuthManager {
     }
 
     pub fn forced_chatgpt_workspace_id(&self) -> Option<Vec<String>> {
-        self.state.login_restrictions
-            .read()
-            .ok()
-            .and_then(|guard| guard.workspaces.clone())
-    }
-
-    pub fn effective_chatgpt_workspaces(&self) -> Option<Vec<String>> {
-        let restrictions = self.state.login_restrictions.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        restrictions.managed.effective_chatgpt_workspaces(restrictions.workspaces.as_deref())
+        self.chatgpt_login_restrictions().1
     }
 
     pub fn is_chatgpt_login_allowed(&self) -> bool {
-        let restrictions = self.state.login_restrictions.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        restrictions.managed.allows_chatgpt_login(restrictions.workspaces.as_deref())
+        self.chatgpt_login_restrictions().0
     }
 
     pub(super) fn chatgpt_login_restrictions(&self) -> (bool, Option<Vec<String>>) {
         let restrictions = self.state.login_restrictions.read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let forced = restrictions.workspaces.as_deref();
-        (
-            restrictions.managed.allows_chatgpt_login(forced),
-            restrictions.managed.effective_chatgpt_workspaces(forced),
-        )
+        (restrictions.allowed, restrictions.workspaces.clone())
     }
 }

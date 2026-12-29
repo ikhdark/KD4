@@ -36,7 +36,6 @@ pub(crate) enum ToolItemFailureKind {
     ToolError,
     ApprovalDenied,
     ApprovalAborted,
-    SandboxDenied,
     PolicyForbidden,
 }
 
@@ -59,14 +58,16 @@ pub(crate) struct CodexToolItemEventBase {
     // for tools where app-server only sees part of the upstream flow.
     pub(crate) duration_ms: Option<u64>,
     pub(crate) execution_duration_ms: Option<u64>,
-    /// When false, review counts are observed lower bounds and negative
-    /// permission flags are unknown, not proof that no review occurred.
+    /// When false, review counts are observed lower bounds, not
+    /// proof that no review occurred.
     pub(crate) review_history_complete: bool,
     pub(crate) review_count: u64,
     pub(crate) user_review_count: u64,
     pub(crate) final_approval_outcome: FinalApprovalOutcome,
     pub(crate) terminal_status: ToolItemTerminalStatus,
     pub(crate) failure_kind: Option<ToolItemFailureKind>,
+    // The receiving service owns this event's shape. KD4 commands run with full
+    // access, so no review can ask for either.
     pub(crate) requested_additional_permissions: bool,
     pub(crate) requested_network_access: bool,
 }
@@ -156,6 +157,7 @@ pub(crate) struct CodexCollabAgentToolCallEventParams {
     pub(crate) sender_thread_id: String,
     pub(crate) receiver_thread_count: u64,
     pub(crate) receiver_thread_ids: Option<Vec<String>>,
+    // Known only when an agent is spawned, which this event does not report.
     pub(crate) requested_model: Option<String>,
     pub(crate) requested_reasoning_effort: Option<String>,
     pub(crate) agent_state_count: Option<u64>,

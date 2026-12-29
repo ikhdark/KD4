@@ -1,9 +1,9 @@
 // Normalize search requests and bind paged results to guarded source identities.
 const __codex_search_inventory_limit = 128;
 const searchPartitionHint = "partition the original scope into bounded path/glob searches preserving matching, path eligibility and the required result mode; report any uncovered scope.";
-const searchCaptureRecovery = "Recover retained bytes from their owner-issued recipes when present; capture does not establish complete search coverage. Do not automatically replay the search. " +
+const searchCaptureRecovery = "Recover retained bytes from their owner-issued recipes when present; capture does not establish complete search coverage. " +
   "For outstanding required results that can be acquired, " + searchPartitionHint +
-  " Use files or count instead of line output only for files-only or totals-only requirements.";
+  " If only file names are required, use files; if only totals are required, count one pattern in one path per call: that needs no capture of lines.";
 
 function __codex_search_failure(cause, operation, options, evidence = {}) {
   const failure = cause?.tool_failure;
@@ -23,9 +23,10 @@ function __codex_search_failure(cause, operation, options, evidence = {}) {
     evidence.coverage = { ...capture.coverage, scope: __codex_search_scope(options, capture) };
     evidence.delivery = capture.delivery;
     evidence.recovery = capture.captures;
-    return wrap(`${operation}: ${failure.message}. ${searchCaptureRecovery}`);
+    const guidance = failure.safe_next_actions?.join(" ") || searchCaptureRecovery;
+    return wrap(`${operation}: ${failure.message.replace(/\.$/, "")}. ${guidance}`);
   }
-  return wrap(`${operation} could not run rg (ripgrep): ${cause?.message ?? cause}`);
+  return wrap(`${operation} failed: ${cause?.message ?? cause}`);
 }
 const {FreshnessStatus, FreshnessReason} = statuses;
 // rg already accepts literal path operands and directly matched dotfiles.
@@ -53,7 +54,7 @@ function __codex_search_visibility(globs, hidden) {
   return { hidden: true, glob: [...globs, "!.git", "!" + "**/.*/".repeat(depth) + "**/.*"] };
 }
 // Intended scope comes from the existing launch/path owner, never match paths.
-// Missing old-host provenance remains unknown, including on empty searches.
+// Without a launch receipt the scope remains unknown, including on empty searches.
 const __codex_search_scope = (options, result) => {
   const receipt = result?.environment_receipt;
   const environment = [...(receipt?.roots ?? []), ...(receipt?.shared_instance_references ?? [])]
@@ -65,7 +66,7 @@ const __codex_search_scope = (options, result) => {
   const roots = environment?.search_roots ?? paths.map(requested => ({ requested, resolved: null,
     error: "launch_scope_unavailable" }));
   return { kind: "intended", paths: [...paths], globs: [...globs],
-    environment_id: environment?.environment_id ?? null, cwd: environment?.cwd ?? null,
+    cwd: environment?.cwd ?? null,
     resolved_roots: roots, resolution: "lexical_not_canonical_or_access_verified",
     resolution_complete: !!environment && roots.every(root => typeof root.resolved === "string"),
     filters: { include: globs.filter(glob => !glob.startsWith("!")),
@@ -84,15 +85,12 @@ const __codex_search_scope = (options, result) => {
 // Key rg records by the launch owner's lexical roots, without changing rg argv,
 // proving physical file identity, or folding case on case-sensitive directories.
 const __codex_search_path_key = scope => {
-  const windows = scope.resolved_roots.some(({ resolved }) =>
-    /^(?:[a-z]:[\\/]|\\\\)/i.test(resolved ?? ""));
-  const spelling = path => (windows ? path.replaceAll("\\", "/") : path).replace(/^(\.\/)+/, "");
-  const relative = path => !path.startsWith("/") && !(windows && /^[a-z]:/i.test(path));
+  const spelling = path => path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
+  const relative = path => !path.startsWith("/") && !/^[a-z]:/i.test(path);
   const roots = scope.resolved_roots.flatMap(({ requested, resolved }) => {
     if (typeof resolved !== "string" || typeof requested !== "string") return [];
     const path = spelling(requested);
-    // On POSIX, a symlink followed by ".." is not a lexical parent.
-    if (!relative(path) || (!windows && path.split("/").includes(".."))) return [];
+    if (!relative(path)) return [];
     const from = path.replace(/\/+$/, "") || ".";
     return [{ from, to: spelling(resolved), prefix: from + "/" }];
   }).sort((a, b) => (b.from === "." ? 0 : b.from.length) - (a.from === "." ? 0 : a.from.length));
@@ -113,16 +111,14 @@ const __codex_search_path_key = scope => {
 // Share effective matching settings with ordinary results and cursor refusals.
 // Default only omitted values: null/non-booleans must never select another mode.
 const __codex_search_semantics = (pattern, {
-  fixed = Array.isArray(pattern), ignore_case = false, overlapping = false,
+  fixed = Array.isArray(pattern), ignore_case = false,
 } = {}) => {
-  for (const [name, value] of Object.entries({ fixed, ignore_case, overlapping }))
+  for (const [name, value] of Object.entries({ fixed, ignore_case }))
     if (typeof value !== "boolean") throw new TypeError(`${name} must be boolean`);
   if (Array.isArray(pattern) && !fixed)
     throw new TypeError("multi-pattern search supports fixed strings only");
-  if (overlapping && !fixed) throw new TypeError("overlapping requires fixed strings");
   return { fixed, case_sensitive: !ignore_case,
-    case_folding: !ignore_case ? "none" : fixed && (Array.isArray(pattern) || overlapping)
-      ? "ascii" : "ripgrep_unicode" };
+    case_folding: !ignore_case ? "none" : Array.isArray(pattern) ? "ascii" : "ripgrep_unicode" };
 };
 const SearchResult = Object.freeze({
   Files: "files", Count: "count", Lines: "lines", Context: "context",
@@ -158,7 +154,6 @@ const __codex_bounded_in_order = async (items, limit, run) => {
   return results;
 };
 const __codex_paginate_search = (search, {integer, capped}) => {
-  const legacyPrefix = "__search_files_v1_";
   const prefix = "__search_files_v2_";
   const continuation = (key, index) => `search-v2:${key}:${index}`;
   const ttl = 15 * 60 * 1000;
@@ -197,15 +192,13 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     return { paths, receipt };
   };
   const identities = async (scope) => {
-    const environment = scope.receipt.environment_id;
-    if (scope.paths.length && (typeof environment !== "string" || !environment))
-      throw new Error("search inventory owner unavailable");
+    if (scope.paths.length && !scope.receipt.cwd) throw new Error("search launch directory unavailable");
     const acquire = async (path) => {
       const source = await capability("inspect_files")({ operation: "checksum", arguments: { path } });
-      if (source.environment_id !== environment || typeof source.path !== "string" ||
+      if (typeof source.path !== "string" ||
           !/^[0-9a-f]{64}$/.test(source.sha256) || typeof source.source_identity !== "string")
         throw new Error("source identity unavailable");
-      return { path: source.path, environment_id: source.environment_id, sha256: source.sha256,
+      return { path: source.path, sha256: source.sha256,
         source_identity: source.source_identity, bytes_hashed: source.bytes_hashed };
     };
     return __codex_bounded_in_order(scope.paths, 8, acquire);
@@ -215,17 +208,15 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     // Keep the same guarded raw checksums and the same inventory sandwiches.
     // Batch only the dispatch, not the freshness decision or the observation time.
     const check = resolveNativeTool("inspect_files", "freshness");
-    const environment = scope.receipt.environment_id;
     if (!Array.isArray(expected) || expected.length !== scope.paths.length) return false;
-    if (expected.length < 2 || typeof check !== "function" || typeof environment !== "string")
+    if (expected.length < 2 || typeof check !== "function" || !scope.receipt.cwd)
       return same(await identities(scope), expected);
-    if (!expected.every(source => source?.environment_id === environment)) return false;
 
     let matches = true;
     for (let offset = 0; offset < expected.length; offset += 32) {
       const sources = expected.slice(offset, offset + 32);
       // The new inventory supplies the paths. Stored identities are only
-      // expectations, never authority to check a different file or environment.
+      // expectations, never authority to check a different file.
       const checks = sources.map((source, index) => ({
         path: scope.paths[offset + index],
         source_sha256: source.sha256,
@@ -236,7 +227,7 @@ const __codex_paginate_search = (search, {integer, capped}) => {
       for (let index = 0; index < results.length; ++index) {
         const result = results[index], source = sources[index];
         if (result?.input_index !== index || result.path !== checks[index].path ||
-            result.environment_id !== environment || result.source_sha256 !== source.sha256)
+            result.source_sha256 !== source.sha256)
           throw new Error("search source freshness identity unavailable");
         if (result.status === FreshnessStatus.Unknown && result.reason === FreshnessReason.RepresentationUnavailable) {
           // Hashes here came from checksum_file, not a rendered snapshot.
@@ -262,18 +253,19 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     return result;
   };
   const fields = [
-    "path", "glob", "ignore_case", "fixed", "hidden", "no_ignore", "lines", "max_per_file", "force_fresh",
-    "hydrate", "enclosing", "context_lines", "max_hydrated_files", "preferred_paths", "count_only",
-    "overlapping", "match_context", "page_size", "cursor",
+    "path", "glob", "ignore_case", "fixed", "hidden", "no_ignore", "lines", "max_per_file",
+    "hydrate", "enclosing", "context_lines", "count_only", "match_context", "page_size", "cursor",
   ];
-  const booleanOptions = ["hidden", "no_ignore", "lines", "force_fresh", "hydrate", "enclosing", "count_only"];
-  // Translate a single requested shape before hydration defaults or cursor
-  // comparison. Keep the legacy request representation, including stored pages.
-  const normalize = (input, context = false) => {
-    if (!input || typeof input !== "object" || Array.isArray(input) ||
-        Reflect.ownKeys(input).some(key => key !== "result" && !fields.includes(key) &&
-          !(context && (key === "owners" || key === "consumers"))))
-      throw new TypeError("search_files expects local search options; specify the root as { path: ... }");
+  const searchOptionsExpected = "search_files takes (pattern, {path, glob, result, fixed, ignore_case, hidden, no_ignore, " +
+    "max_per_file, context_lines, match_context, page_size, cursor}); path and glob take one string or an array";
+  const booleanOptions = ["hidden", "no_ignore", "lines", "hydrate", "enclosing", "count_only"];
+  // Translate a single requested shape before hydration defaults or cursor comparison.
+  const normalize = input => {
+    if (!input || typeof input !== "object" || Array.isArray(input))
+      throw new TypeError(searchOptionsExpected);
+    const unknown = Reflect.ownKeys(input).filter(key => key !== "result" && !fields.includes(key));
+    if (unknown.length)
+      throw new TypeError("unknown search option " + unknown.map(String).join(", ") + "; " + searchOptionsExpected);
     const { result } = input;
     // Copy by field so a non-enumerable scope cannot turn into a wider search.
     const options = Object.fromEntries(fields.map(name => [name, input[name]]));
@@ -283,28 +275,14 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     if (options.match_context !== undefined) integer(options.match_context, 0, 1000, "match_context");
     if (options.max_per_file !== undefined) integer(options.max_per_file, 1, 1000, "max_per_file");
     if (options.context_lines !== undefined) integer(capped(options.context_lines, 20), 0, 20, "context_lines");
-    if (options.max_hydrated_files !== undefined) integer(options.max_hydrated_files, 1, 32, "max_hydrated_files");
-    if (context) {
-      const { owners = [], consumers = [] } = input;
-      if (!Array.isArray(owners) || !Array.isArray(consumers) || options.preferred_paths !== undefined)
-        throw new TypeError("search_context takes owners and consumers instead of preferred_paths");
-      const preferred = [...new Set([...owners, ...consumers])];
-      if (preferred.length > 32 || preferred.some(path => typeof path !== "string" || !path))
-        throw new TypeError("search_context requires at most 32 distinct, nonempty result paths");
-      if (preferred.length && (options.hydrate === false || options.count_only === true))
-        throw new TypeError("search_context preferences require hydration");
-      if (preferred.length) options.preferred_paths = preferred;
-    }
     const paged = options.page_size !== undefined || options.cursor !== undefined;
     if (result === undefined) {
-      // A legacy limit names its only applicable output. Never infer a new
+      // A limit on its own names its only applicable output. Never infer a
       // shape for totals or a continuation, or override an explicit opt-out.
       if (!options.count_only && options.cursor === undefined) {
         if (!paged && options.max_per_file !== undefined) options.lines ??= true;
-        const priority = Array.isArray(options.preferred_paths) && options.preferred_paths.length > 0;
-        const source = options.lines !== false &&
-          (options.context_lines !== undefined || options.max_hydrated_files !== undefined);
-        if (priority || (!options.match_context && (context || source))) options.hydrate ??= true;
+        if (!options.match_context && options.lines !== false && options.context_lines !== undefined)
+          options.hydrate ??= true;
       }
       return options;
     }
@@ -335,30 +313,22 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     }
     if (result !== SearchResult.Excerpts && options.match_context !== undefined)
       throw new TypeError("match_context requires excerpts");
-    if (!options.hydrate && (options.context_lines !== undefined ||
-        options.max_hydrated_files !== undefined || options.preferred_paths !== undefined))
-      throw new TypeError("context_lines, max_hydrated_files and preferred_paths require context or enclosing");
+    if (!options.hydrate && options.context_lines !== undefined)
+      throw new TypeError("context_lines require context or enclosing");
     if (options.max_per_file !== undefined && (paged || result === SearchResult.Count || result === SearchResult.Files))
       throw new TypeError("max_per_file requires unpaged matching lines");
     return options;
   };
-  Object.defineProperty(globalThis, "search_context", {
-    value: async function search_context(pattern, input = {}) {
-      return dispatch(pattern, normalize(input, true));
-    },
-  });
-  async function search_files(pattern, input = {}) {
-    return dispatch(pattern, normalize(input));
-  }
-  async function dispatch(pattern, options) {
+  return async function search_files(pattern, input = {}) {
+    const options = normalize(input);
     const paged = options.page_size !== undefined || options.cursor !== undefined;
     const invalidScope = "invalid paged search paths or globs";
     const invalidGlob = paged ? invalidScope : "glob must be a nonempty string or at most 64 nonempty strings";
     const { glob = [] } = options;
-    const input = typeof glob === "string" ? [glob] : glob;
-    if (!Array.isArray(input) || input.length > 64) throw new TypeError(invalidGlob);
+    const requested = typeof glob === "string" ? [glob] : glob;
+    if (!Array.isArray(requested) || requested.length > 64) throw new TypeError(invalidGlob);
     // Inspect and dispatch the same bounded copy, even for accessor-backed globs.
-    const globs = Array.from({ length: input.length }, (_, index) => input[index]);
+    const globs = Array.from({ length: requested.length }, (_, index) => requested[index]);
     if (globs.some(value => typeof value !== "string" || !value)) throw new TypeError(invalidGlob);
     Object.assign(options, __codex_search_visibility(globs, options.hidden));
     if (!paged) return present(await search(pattern, options));
@@ -394,18 +364,15 @@ const __codex_paginate_search = (search, {integer, capped}) => {
       ignore_case: !semantics.case_sensitive, fixed: semantics.fixed,
       hidden: options.hidden, no_ignore: options.no_ignore ?? false,
       lines: true, max_per_file: options.max_per_file ?? 10,
-      force_fresh: true,
       hydrate: options.hydrate ?? false,
       enclosing: options.enclosing ?? false,
-      context_lines: options.context_lines ?? 3, max_hydrated_files: options.max_hydrated_files ?? 8,
-      preferred_paths: options.preferred_paths,
-      count_only: false, overlapping: options.overlapping ?? false,
+      context_lines: options.context_lines ?? 3, count_only: false,
     }, page_size: options.page_size }));
     const opts = request.options;
     const comparisonKey = request => {
       const { pattern, options } = request;
       return typeof pattern === "string" && pattern.length > 0 &&
-        !options.ignore_case && !options.overlapping && !/[^A-Za-z0-9_]/.test(pattern)
+        !options.ignore_case && !/[^A-Za-z0-9_]/.test(pattern)
         ? { ...request, options: { ...options, fixed: true } } : request;
     };
     if (!Array.isArray(opts.path) || opts.path.length < 1 || opts.path.length > 32 ||
@@ -414,23 +381,19 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     currentScope = __codex_search_scope({ ...opts, page_size: request.page_size });
     let state, key, index = 0, storageError;
     if (options.cursor !== undefined) {
-      const current = /^search-v2:([0-9]{13}_[a-z0-9]+):(\d+)$/.exec(options.cursor);
-      const legacy = current ? null : /^search-v1:([a-z0-9]+):(\d+):([a-z0-9]+)$/.exec(options.cursor);
-      const parts = current ?? legacy;
+      const parts = /^search-v2:([0-9]{13}_[a-z0-9]+):(\d+)$/.exec(options.cursor);
       if (!parts) return incomplete(pattern, "invalid_cursor");
       key = parts[1];
-      const storeKey = (current ? prefix : legacyPrefix) + key;
-      state = load(storeKey);
+      state = load(prefix + key);
       index = Number(parts[2]);
-      if (!state || state.version !== (current ? 2 : 1) || Date.now() >= state.expires_at) {
-        if (state?.version === (current ? 2 : 1) && Date.now() >= state.expires_at) deleteStored(storeKey);
+      if (!state || Date.now() >= state.expires_at) {
+        if (state) deleteStored(prefix + key);
         return incomplete(pattern, "traversal_state_expired");
       }
       if (!Number.isSafeInteger(index) || index < 1 ||
           !validPageSize(state.request?.page_size) || typeof state.request?.options?.hydrate !== "boolean" ||
           index >= Math.ceil(state.result?.match_count / state.request.page_size) ||
-          (legacy && state.cursors?.[index] !== options.cursor) ||
-          (current && continuation(key, index) !== options.cursor))
+          continuation(key, index) !== options.cursor)
         return incomplete(pattern, "invalid_cursor");
       // The bound traversal already chose its size and hydration. Omitted
       // values reuse those choices; supplied values must still match below.
@@ -462,7 +425,7 @@ const __codex_paginate_search = (search, {integer, capped}) => {
         for (const entry of result.files) entry.lines.sort((a, b) => a.line - b.line);
         const now = Date.now(), expires_at = now + ttl;
         const pages = Math.ceil(result.match_count / request.page_size);
-        state = { version: 2, expires_at, request, scope, sources, result };
+        state = { expires_at, request, scope, sources, result };
         if (pages > 1) {
           try {
             for (const expired of expiredSearchKeys(now)) deleteStored(expired);
@@ -515,8 +478,7 @@ const __codex_paginate_search = (search, {integer, capped}) => {
         coverage: { ...state.result.coverage, scope: currentScope, complete: !more, lower_bound: more, consistent: true,
           result_limit_hit: more, reasons: more ? ["page_limit"] : [] },
         continuation: more && storageError === undefined
-          ? (state.version === 1 ? state.cursors[index + 1] : continuation(key, index + 1))
-          : null,
+          ? continuation(key, index + 1) : null,
         pagination: { consistent: true, start, end, total_matching_lines: state.result.match_count,
           ...(storageError === undefined ? {} : {
             reason: "traversal_storage_unavailable", storage_error: storageError,
@@ -543,43 +505,5 @@ const __codex_paginate_search = (search, {integer, capped}) => {
         } : cause?.evidence ? { evidence: cause.evidence } : {}),
         ...(cause?.tool_failure ? { tool_failure: cause.tool_failure } : {}) };
     }
-  }
-
-  Object.defineProperty(search_files, "pages", {
-    value: async function pages(pattern, input = {}, {max_pages = 8} = {}) {
-      if (!Number.isInteger(max_pages) || max_pages < 1 || max_pages > 32)
-        throw new TypeError("search_files.pages max_pages must be from 1 through 32");
-      const options = normalize(input);
-      // Keep the selected mode, scope and matching parameters fixed across
-      // awaits. Every page still passes through the original cursor owner.
-      const declared = Object.fromEntries(fields.map(name => [name, options[name]]));
-      const request = JSON.parse(reparsedJson({pattern, options: declared}));
-      // JSON must not turn an explicit scope (or other option) into a default.
-      if (fields.some(name => declared[name] !== undefined && !Object.hasOwn(request.options, name)))
-        throw new TypeError("search_files.pages requires serializable search options");
-      if (request.options.page_size === undefined && request.options.cursor === undefined)
-        throw new TypeError("search_files.pages requires page_size or a search continuation cursor");
-      const pages = [];
-      let cursor = request.options.cursor;
-      for (let i = 0; i < max_pages; i++) {
-        const page = await search_files(request.pattern, {...request.options, cursor});
-        pages.push(page);
-        cursor = page.continuation;
-        if (typeof cursor !== "string") break;
-      }
-      const last = pages.at(-1);
-      return {
-        pages, continuation: cursor,
-        // Only a committed cursor yields a pending request. Keep the
-        // exact normalized options used by this batch, not the display scope.
-        ...(typeof cursor === "string" && {
-          continuation_arguments: [request.pattern, { ...request.options, cursor }],
-        }),
-        traversal_complete: cursor === null && last.search_complete === true &&
-          last.coverage?.complete === true && last.pagination?.consistent === true,
-        delivery_complete: pages.every(page => page.delivery?.complete === true),
-      };
-    },
-  });
-  return search_files;
+  };
 };

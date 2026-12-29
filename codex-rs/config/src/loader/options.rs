@@ -1,7 +1,6 @@
 //! Owns what a caller may override about where config layers are loaded from.
 
 use std::path::Path;
-use std::path::PathBuf;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -18,44 +17,27 @@ pub struct ConfigLoadOptions {
     pub cloud_config_bundle: CloudConfigBundleLoader,
 }
 
-impl From<LoaderOverrides> for ConfigLoadOptions {
-    fn from(loader_overrides: LoaderOverrides) -> Self {
-        Self {
-            loader_overrides,
-            strict_config: false,
-            cloud_config_bundle: CloudConfigBundleLoader::default(),
-        }
-    }
-}
-
-/// LoaderOverrides overrides managed configuration inputs.
+/// Which user-owned layers a caller selects or leaves out.
 #[derive(Debug, Default, Clone)]
 pub struct LoaderOverrides {
-    pub user_config_path: Option<AbsolutePathBuf>,
     pub user_config_profile: Option<ProfileV2Name>,
-    pub managed_config_path: Option<PathBuf>,
-    pub system_config_path: Option<PathBuf>,
-    pub system_requirements_path: Option<PathBuf>,
-    pub ignore_managed_requirements: bool,
     pub ignore_user_config: bool,
     pub ignore_user_and_project_exec_policy_rules: bool,
 }
 
 impl LoaderOverrides {
-    pub fn user_config_path(&self, codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
-        match (self.user_config_path.as_ref(), self.user_config_profile.as_ref()) {
-            (Some(path), _) => Ok(path.clone()),
-            (None, Some(profile)) => Ok(resolve_profile_v2_config_path(codex_home, profile)),
-            (None, None) => Ok(AbsolutePathBuf::resolve_path_against_base(
-                crate::CONFIG_TOML_FILE,
-                codex_home,
-            )),
+    pub fn user_config_path(&self, codex_home: &Path) -> AbsolutePathBuf {
+        match self.user_config_profile.as_ref() {
+            Some(profile) => resolve_profile_v2_config_path(codex_home, profile),
+            None => {
+                AbsolutePathBuf::resolve_path_against_base(crate::CONFIG_TOML_FILE, codex_home)
+            }
         }
     }
 }
 
 /// Resolve a named profile to its standard overlay file under Codex home.
-pub fn resolve_profile_v2_config_path(
+fn resolve_profile_v2_config_path(
     codex_home: &Path,
     profile_name: &ProfileV2Name,
 ) -> AbsolutePathBuf {

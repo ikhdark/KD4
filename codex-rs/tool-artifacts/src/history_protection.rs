@@ -9,7 +9,7 @@ use crate::{
     ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION, ACTIVE_TOOL_HISTORY_PROTECTION_MARKER_BYTES,
     LogicalArtifactMetadata, ReadToolOutputError, ToolOutputArtifactId, artifact_residency_file,
     defer_artifact_sync, logical_metadata_path, logical_segment_path,
-    run_blocking_artifact_io, sync_parent_directory,
+    run_blocking_artifact_io,
 };
 use crate::artifact_family::{
     LOG_SUFFIX, METADATA_SUFFIX, SEGMENT_INFIX, active_tool_history_protection_path, artifact_is_protected_blocking, open_protection_marker,
@@ -241,8 +241,6 @@ pub(super) fn publish_tool_history_protection(path: &Path) -> Result<(), String>
             }
             Err(error) => return Err(inspection_error(error)),
         }
-        sync_parent_directory(&marker)
-            .map_err(|error| format!("failed to sync active tool-history protection: {error}"))?;
         publish_known_remove(&token, path, false);
         Ok(())
     })();
@@ -321,9 +319,6 @@ pub async fn prune_active_tool_history_artifact_protection(
             })?;
             touched.push(marker.with_extension("log"));
         }
-        sync_parent_directory(&directory.join("retention-sync")).map_err(|error| {
-            format!("failed to sync pruned active tool-history protection: {error}")
-        })?;
         Ok(touched)
     })();
         let result = (|| {
@@ -364,7 +359,7 @@ pub async fn prune_active_tool_history_artifact_protection(
                     .and_then(|stem| sizes.get(stem)).copied();
                 let record = match bytes {
                     Some(bytes) => artifact_retention_record_with_bytes_blocking(&path, bytes),
-                    // Preserve the legacy observation for non-canonical names.
+                    // The batch measured canonical names only.
                     None => artifact_retention_record_blocking(&path),
                 };
                 match record {

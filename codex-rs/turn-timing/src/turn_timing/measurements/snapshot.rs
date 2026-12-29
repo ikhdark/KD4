@@ -1,6 +1,5 @@
 //! Project retained observations into terminal measurement and recovery evidence.
 
-mod recovery_assertions;
 mod request_rows;
 
 use std::collections::BTreeMap;
@@ -9,7 +8,7 @@ use codex_protocol::protocol::TurnTimingModelRequest;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Capture, text};
+use super::Capture;
 use super::{ModelAttemptOutcome, RecoveryOutcome};
 use crate::turn_timing::clock::evidence_seconds;
 use crate::turn_timing::labels::RetryPhase;
@@ -18,15 +17,11 @@ fn digest(value: &impl serde::Serialize) -> Option<String> {
     serde_json::to_vec(value).ok().map(|bytes| hex::encode(Sha256::digest(bytes)))
 }
 
-fn referenced_necessity_label(row: &Value) -> bool {
-    row["unnecessary"].is_boolean() && text(row.get("necessity_evidence_ref"))
-}
-
 impl Capture {
     pub(in crate::turn_timing) fn snapshot(&self, requests: &[TurnTimingModelRequest], duration_ns: u128,
                           clock: Option<&str>, scope: &str, retries: &Value) -> (Option<Value>, Option<Value>) {
         if !self.enabled { return (None, None); }
-        let annotations = self.request_context_rows(requests);
+        let request_rows = self.request_context_rows(requests);
         let mut attempts = self.attempts.values().cloned().collect::<Vec<_>>();
         // IDs index observations, not their order. Use the native turn clock
         // for both inventories, including decisions without a matching retry.
@@ -45,30 +40,6 @@ impl Capture {
                     attempt["first_token_basis"] = json!("provider_identified_output_tokens_at_client");
                 }
             }
-            if let Some(annotation) = attempt["request_id"].as_str().and_then(|id| self.annotations.get(id)) {
-                for (from, to) in [("unnecessary","unnecessary"),("necessityEvidenceRef","necessity_evidence_ref"),
-                                  ("operationId","operation_id"),("duplicateOf","duplicate_of"),
-                                  ("modelTimeAttribution","model_time_attribution")] {
-                    if let Some(value) = annotation.get(from) { attempt[to] = value.clone(); }
-                }
-                if let Some(mut packet) = annotation.get("modelTimeAttribution").cloned()
-                    && let Some(fields) = packet.as_object_mut()
-                    && let Some(segment) = fields.get("requestSpan")
-                {
-                    let segment_fields = match segment {
-                        Value::Object(fields) => Some(fields.clone()),
-                        Value::Null => Some(serde_json::Map::new()),
-                        _ => None,
-                    };
-                    if let Some(mut segment) = segment_fields {
-                        segment.insert("start_time".into(), attempt["start_time"].clone());
-                        segment.insert("end_time".into(), attempt["end_time"].clone());
-                        fields.remove("requestSpan");
-                        fields.insert("segments".into(), Value::Array(vec![Value::Object(segment)]));
-                        attempt["model_time_attribution"] = packet;
-                    }
-                }
-            }
             if attempt["recovery_induced"] == true {
                 let mut event = json!({
                     "event_id":attempt["recovery_event_id"], "mechanism":"retry",
@@ -80,7 +51,7 @@ impl Capture {
                 // actionable output. This is not reviewed task correctness.
                 match attempt["outcome"].as_str().and_then(ModelAttemptOutcome::from_wire) {
                     Some(ModelAttemptOutcome::Success) if attempt["native_actionable_output_observed"] == true => {
-                        event["outcome"] = json!(RecoveryOutcome::ProgressRestored.as_str());
+                        event["outcome"] = json!(RecoveryOutcome::ProgressRestored);
                         event["progress_evidence_ref"] = json!(format!("native:actionable_output:{}", attempt["attempt_id"].as_str().unwrap_or_default()));
                     }
                     Some(ModelAttemptOutcome::Success) => event["outcome"] = json!(RecoveryOutcome::NoProgress),
@@ -132,7 +103,7 @@ impl Capture {
         events.sort_by(by_start);
         // Retry decisions and attempts share the same turn clock. Do not
         // truncate the enclosing scope before projecting their exact offsets.
-        let mut recovery = json!({
+        let recovery = json!({
             "schema_version":1, "scope_id":scope, "clock_id":clock,
             "start_time":0, "end_time":evidence_seconds(duration_ns),
             "scope_complete":self.dropped_attempts == 0,
@@ -142,12 +113,11 @@ impl Capture {
             "counter_evidence_ref":"native:unique_physical_transport_entry",
             "attempts":attempts, "events_complete":self.dropped_attempts == 0 && retries["complete"] == true, "events":events,
             "event_inventory_scope":"physical_model_transport_retries",
-            "network_complete":false, "network_events":[], "necessity_complete":false,
+            "network_complete":false, "network_events":[],
             "nativeCapture":{"droppedAttempts":self.dropped_attempts,
                 "retryDecisions":retries,
                 "eventScope":"physical_model_retry_activity; other recovery mechanisms and causal delay require referenced evidence"}
         });
-        self.recovery_assertions(&mut recovery);
         let with_parent = |row: &Value| {
             let mut row = row.clone();
             if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
@@ -161,7 +131,6 @@ impl Capture {
         tool_owners["scope"] = json!("accepted tool dispatch owner exits; not delivery, release or tool success");
         (Some(json!({
             "schemaVersion":1,
-            "dependencyNodes":self.dependency_annotations.values().collect::<Vec<_>>(),
             "nestedDependencies":{"complete":self.dropped_causal_records == 0,
                 "rows":self.nested_dependencies.values().map(with_parent).collect::<Vec<_>>()},
             "nestedParentJoins": self.nested_parent_joins.snapshot(with_parent),
@@ -180,10 +149,8 @@ impl Capture {
                 "actualCount":self.actual_quota_updates,
                 "droppedTransitionCount":self.dropped_quota_transitions,
                 "rows":self.quota_updates.iter().map(|row| row.value.as_ref()).collect::<Vec<_>>()},
-            "requests":{"complete":annotations.len() as u64 == self.actual_logical_requests,
-                        "actualCount":self.actual_logical_requests, "rows":annotations,
-                        "nextAnnotationOrderingGaps":self.next_annotation_ordering_gaps,
-                        "annotationAdmissionConflicts":self.annotation_admission_conflicts},
+            "requests":{"complete":request_rows.len() as u64 == self.actual_logical_requests,
+                        "actualCount":self.actual_logical_requests, "rows":request_rows},
             "outputs":{"complete":self.dropped_outputs == 0, "actualCount":self.actual_outputs,
                        "rows":self.outputs.values().collect::<Vec<_>>()},
             "nestedResults":{"complete":self.dropped_nested_results == 0 && self.actual_nested_results != u64::MAX,
@@ -208,8 +175,7 @@ impl Capture {
                 "rows":self.output_exposures.values().collect::<Vec<_>>(),
                 "droppedRequests":self.dropped_output_exposures,
                 "scope":"optional effective logical input of dispatched attempts; missing rows are unknown"},
-            "capture":{"scope":"tool_runtime_results_before_caller_display", "droppedOutputs":self.dropped_outputs,
-                "semanticLabels":"explicit_referenced_assertions_not_automatic_waste_verdicts"}
+            "capture":{"scope":"tool_runtime_results_before_caller_display", "droppedOutputs":self.dropped_outputs}
         })), Some(recovery))
     }
 

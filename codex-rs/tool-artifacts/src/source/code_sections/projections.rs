@@ -62,9 +62,9 @@ pub(in crate::source) fn code_outline_sections(
     items: &[CodeItem],
     deadline: Instant,
 ) -> Option<Vec<ToolProjectionSection>> {
-    // Imports are not definitions: one row each used to fill the first pages
-    // of a large file before any item. Their exact sections stay addressable;
-    // the directory only summarizes where they are.
+    // Imports are not definitions: one row each would fill the first pages of
+    // a large file before any item. Their exact sections stay addressable; the
+    // directory only summarizes where they are.
     const MAX_IMPORT_RANGES: usize = 16;
     let mut import_ranges = Vec::<(usize, usize, usize)>::new();
     let mut import_range_count = 0;

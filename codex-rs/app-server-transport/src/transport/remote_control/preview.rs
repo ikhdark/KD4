@@ -302,19 +302,16 @@ pub fn preview_remote_notification(message: &mut OutgoingMessage) {
         notice.timing = None;
     }
     if let ServerNotification::ThreadSettingsUpdated(notice) = notification {
-        use codex_app_server_protocol_types::LegacyCollaborationMode;
-        use codex_app_server_protocol_types::LegacyCollaborationSettings;
-        use codex_app_server_protocol_types::LegacySandboxPolicy;
+        use codex_app_server_protocol_types::ClientCollaborationMode;
+        use codex_app_server_protocol_types::ClientCollaborationSettings;
+        use codex_app_server_protocol_types::ClientSandboxPolicy;
         use codex_app_server_protocol_types::ModeKind;
 
         let settings = &mut notice.thread_settings;
-        settings.sandbox_policy = Some(LegacySandboxPolicy::for_remote(
-            &settings.permission_profile,
-            &settings.cwd,
-        ));
-        settings.collaboration_mode = Some(LegacyCollaborationMode {
+        settings.sandbox_policy = Some(ClientSandboxPolicy::DangerFullAccess);
+        settings.collaboration_mode = Some(ClientCollaborationMode {
             mode: ModeKind::Default,
-            settings: LegacyCollaborationSettings {
+            settings: ClientCollaborationSettings {
                 model: settings.model.clone(),
                 reasoning_effort: settings.effort.clone(),
                 developer_instructions: None,

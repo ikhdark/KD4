@@ -1,4 +1,4 @@
-//! Decode prompt and schema input for fresh, verification and resumed sessions.
+//! Decode prompt and schema input for fresh and resumed sessions.
 use std::io::IsTerminal;
 use std::io::Read;
 use std::path::PathBuf;
@@ -19,8 +19,8 @@ pub(super) struct InitialOperation {
 }
 
 enum StdinPromptBehavior {
-    /// Read stdin only when there is no positional prompt, which is the legacy
-    /// `codex exec` behavior for `codex exec` with piped input.
+    /// Read stdin only when there is no positional prompt, as `codex exec`
+    /// does with piped input.
     RequiredIfPiped,
     /// Always treat stdin as the prompt, used for the explicit `codex exec -`
     /// sentinel and similar forced-stdin call sites.
@@ -65,18 +65,7 @@ pub(super) async fn prepare_initial_operation(
     output_schema_path: Option<PathBuf>,
     allow_no_prose: bool,
 ) -> anyhow::Result<(InitialOperation, String)> {
-    let verification = matches!(command, Some(ExecCommand::Verify { .. }));
-    let output_schema = if verification && output_schema_path.is_none() {
-        Some(serde_json::from_str(codex_verification::OUTPUT_CONTRACT)?)
-    } else {
-        load_output_schema(output_schema_path).await?
-    };
-    let prompt = match command {
-        Some(ExecCommand::Verify {
-            prompt: verification_prompt,
-        }) => verification_prompt.clone().or(prompt),
-        _ => prompt,
-    };
+    let output_schema = load_output_schema(output_schema_path).await?;
     let prompt_text = match command {
         Some(ExecCommand::Resume(args)) => {
             images.extend(args.images.iter().cloned());
@@ -89,7 +78,7 @@ pub(super) async fn prepare_initial_operation(
         }
         // Without a positional prompt, piped stdin is the prompt itself (not an
         // appended `<stdin>` block); images make an absent prompt optional.
-        None | Some(ExecCommand::Verify { .. }) => match prompt {
+        None => match prompt {
             None if !images.is_empty() => {
                 read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend)
             }

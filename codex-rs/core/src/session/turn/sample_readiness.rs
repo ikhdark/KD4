@@ -55,31 +55,15 @@ pub(in crate::session::turn) fn hold_sampling_readiness_for_ordered_prefix(
 // archive I/O. Keep their live reconciliation and reservation at the caller.
 pub(crate) fn reconcile_turn_progress_event(
     turn_timing_state: &TurnTimingState,
-    pending_tool_count: usize,
-    event: &'static str,
-) -> NextSampleBlockReason {
-    let mut active_without_pending_passes = 0;
-    record_reconciliation(
-        turn_timing_state,
-        pending_tool_count,
-        &mut active_without_pending_passes,
-        event,
-    )
-}
-
-pub(crate) async fn reconcile_turn_progress_event_async(
-    turn_timing_state: &TurnTimingState,
-    pending_tool_count: usize,
     event: &'static str,
 ) {
-    let mut active_without_pending_passes = 0;
-    record_reconciliation_async(
-        turn_timing_state,
-        pending_tool_count,
-        &mut active_without_pending_passes,
-        event,
-    )
-    .await;
+    record_reconciliation(turn_timing_state, /*pending_tool_count*/ 1, &mut 0, event);
+}
+
+pub(crate) async fn reconcile_process_cleanup(turn_timing_state: &TurnTimingState) {
+    let reason = reconcile_turn_progress(turn_timing_state, 0, &mut 0);
+    turn_timing_state.record_next_sample_block_reason_async(reason).await;
+    trace_reconciliation(reason, 0, "background process cleanup");
 }
 
 pub(super) fn record_reconciliation(
@@ -96,21 +80,6 @@ pub(super) fn record_reconciliation(
     turn_timing_state.record_next_sample_block_reason(reason);
     trace_reconciliation(reason, pending_tool_count, event);
     reason
-}
-
-async fn record_reconciliation_async(
-    turn_timing_state: &TurnTimingState,
-    pending_tool_count: usize,
-    active_without_pending_passes: &mut u8,
-    event: &'static str,
-) {
-    let reason = reconcile_turn_progress(
-        turn_timing_state,
-        pending_tool_count,
-        active_without_pending_passes,
-    );
-    turn_timing_state.record_next_sample_block_reason_async(reason).await;
-    trace_reconciliation(reason, pending_tool_count, event);
 }
 
 pub(in crate::session::turn) async fn record_sampling_timer_reconciliation(

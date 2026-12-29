@@ -153,7 +153,7 @@ pub struct TurnTimingModelRequest {
     /// Named setup-phase union durations in nanoseconds, frozen at dispatch.
     /// Measured from request preparation (or attempt start for retries), not
     /// cumulative across the turn. Phases can overlap and must not be summed.
-    /// Empty for older records or attempts that never dispatched.
+    /// Empty for attempts that never dispatched.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub setup_phase_ns: BTreeMap<String, u64>,
     /// SHA-256 of the exact serialized transport body for each dispatched
@@ -239,16 +239,15 @@ pub struct TurnTimingModelRequest {
     pub reasoning_output_tokens: u64,
     /// Provider-reported receipts keyed by retained physical attempt ID.
     /// A missing key is unknown, not zero. Sum this map only with appropriate
-    /// receipt and attempt-retention coverage; never add the compatibility
-    /// receipt below.
+    /// receipt and attempt-retention coverage; never add the single
+    /// `tokenUsage` receipt below.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub token_usage_by_attempt: BTreeMap<String, TurnTimingProviderTokenUsage>,
-    /// Owner of the compatibility `tokenUsage` receipt when observed.
-    /// Absent for legacy or unattributed usage.
+    /// Owner of the `tokenUsage` receipt when observed. Absent for unattributed usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub token_usage_physical_attempt_id: Option<String>,
-    /// Compatibility view of one receipt, never a logical-request total.
+    /// One receipt, never a logical-request total.
     /// For attributed usage, this is the last retained attempt in dispatch
     /// order with a receipt and duplicates its entry in `tokenUsageByAttempt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,16 +335,12 @@ pub struct TurnTimingProviderTokenUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub output_excluding_reported_reasoning_tokens: Option<u64>,
-    /// Deprecated compatibility remainder. Not a final-answer text count;
-    /// consult coverage and the canonical optional field before interpreting it.
-    pub visible_output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
 }
 
 impl From<&TokenUsage> for TurnTimingProviderTokenUsage {
     fn from(usage: &TokenUsage) -> Self {
-        let output_tokens = u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX);
         let reasoning_tokens =
             u64::try_from(usage.reasoning_output_tokens.max(0)).unwrap_or(u64::MAX);
         Self {
@@ -356,7 +351,6 @@ impl From<&TokenUsage> for TurnTimingProviderTokenUsage {
             input_tokens: u64::try_from(usage.input_tokens.max(0)).unwrap_or(u64::MAX),
             cached_input_tokens: u64::try_from(usage.cached_input_tokens.max(0))
                 .unwrap_or(u64::MAX),
-            visible_output_tokens: output_tokens.saturating_sub(reasoning_tokens),
             reasoning_tokens,
             total_tokens: u64::try_from(usage.total_tokens.max(0)).unwrap_or(u64::MAX),
         }
@@ -370,9 +364,8 @@ pub struct TurnTimingDiagnosticTokenAggregate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<TokenUsageCoverage>,
-    /// Expected physical usage reports. Absent in legacy aggregates and when
-    /// model request history is truncated; in that case token totals cover
-    /// retained history only, not the whole turn.
+    /// Expected physical usage reports. Absent when model request history is
+    /// truncated; token totals then cover retained history only, not the whole turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_usage_count: Option<u64>,
@@ -388,8 +381,6 @@ pub struct TurnTimingDiagnosticTokenAggregate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub output_excluding_reported_reasoning_tokens: Option<u64>,
-    /// Deprecated compatibility remainder; never add it to the canonical field.
-    pub visible_output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
 }

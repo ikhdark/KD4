@@ -103,7 +103,7 @@ impl McpRequestProcessor {
                 .await
                 .map_err(|err| internal_error(format!("failed to refresh MCP servers: {err}")))?;
         Ok(McpServerRefreshResponse {
-            refresh_id: Some(refresh_id),
+            refresh_id,
         })
     }
 

@@ -50,9 +50,6 @@ fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<Analyti
         ),
         SteerInputError::ActiveTurnNotSteerable { turn_kind } => {
             let turn_steer_error = match turn_kind {
-                codex_protocol::protocol::NonSteerableTurnKind::Review => {
-                    TurnSteerRequestError::NonSteerableReview
-                }
                 codex_protocol::protocol::NonSteerableTurnKind::Compact => {
                     TurnSteerRequestError::NonSteerableCompact
                 }

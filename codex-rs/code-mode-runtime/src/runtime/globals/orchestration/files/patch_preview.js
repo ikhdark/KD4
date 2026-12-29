@@ -126,7 +126,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       const rowKeys = row => {
         const initial = row.value?.initial;
         const keys = new Set([pathKey(row.path)]);
-        // A staged fresh literal uses the resolved checksum path even when
+        // A resolved fresh literal uses the checksum path even when
         // read_files was called relatively. Readbacks can prove the reverse.
         if (row.file_complete && row.value?.file_complete && !initial?.git_source &&
             !initial?.module_resolution && initial?.snapshot_original_utf8 === true) {
@@ -150,15 +150,12 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       const sources = new Map();
       for (const kind of ["guard","remove","replace","update"])
         for (const [path, hash] of draft[kind])
-          if (hash !== null && !sources.has(path)) sources.set(path, hash);
+          if (!sources.has(path)) sources.set(path, hash);
       const aliases = new Map(Array.from(sources, ([path, hash]) => [pathKey(path), hash]));
       // A retained revision can predate a delete. Only native create-only
       // admission proves vacancy; automatic review needs no row for an add.
       const creates = new Set(publication ? [] : draft.add.map(([path]) => pathKey(path)));
-      const rows = new Map(), endpoints = new Map(), kinds = new Map();
-      const bindings = new Map(draft.guard.filter(row => row.length === 3).map(
-        ([path,,endpoint]) => [path, endpoint]));
-      const claimed = new Set();
+      const rows = new Map(), endpoints = new Set(), kinds = new Map();
       const originalsByPath = new Map();
       for (const row of retained) {
         for (const key of rowKeys(row)) {
@@ -186,14 +183,8 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         }
         if (!kinds.has(path)) {
           const key = (initial?.path ?? path).replaceAll("\\", "/").toLowerCase();
-          const endpoint = bindings.get(path);
-          // Native admission revalidates the exact ledger URIs. Without both
-          // bindings, keep rejecting case aliases conservatively.
-          if ((endpoints.has(key) && (!endpoint || !endpoints.get(key))) ||
-              (endpoint && claimed.has(endpoint)))
-            throw new Error("aliased endpoint: " + path);
-          endpoints.set(key, endpoint);
-          if (endpoint) claimed.add(endpoint);
+          if (endpoints.has(key)) throw new Error("aliased endpoint: " + path);
+          endpoints.add(key);
           kinds.set(path, kind);
         } else if (kinds.get(path) === "guard" && kind !== "add") {
           // A validated source guard is a precondition, not a second mutation.
@@ -209,25 +200,13 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         chains.set(edit[0], edits);
       }
       for (const kind of ["guard","remove","replace","update","add"])
-        for (const [path, hash] of draft[kind]) {
-          if (kind === "guard" && hash === null) {
-            // The matching create checks known originals; native admission proves absence.
-            if (!draft.add.some(([target]) => target === path))
-              throw new Error("absent workspace guard requires a create: " + path);
-            continue;
-          }
+        for (const [path, hash] of draft[kind])
           claim(kind, path, kind === "update" ? chains.get(path)[0][1] : hash);
-        }
-      const selected = kind => Array.from(kinds).filter(([,k]) => k === kind).map(([p]) => rows.get(p));
       const expected = [];
-      const ordinary = [];
-      for (const [path, edits] of chains) {
-        if (edits.every(edit => edit[1] === edits[0][1])) ordinary.push(...edits);
-        else expected.push(planBuilder.rangeChain(path, edits, full_read_text(rows.get(path))));
-      }
-      if (ordinary.length) expected.push(...source_batch(selected("update")).previewRanges(
-        ordinary.map(([p,,...rest]) => [p,...rest])).expected);
-      if (draft.replace.length) expected.push(...previewReplacements(selected("replace"),
+      for (const [path, edits] of chains)
+        expected.push(planBuilder.rangeChain(path, edits, full_read_text(rows.get(path))));
+      if (draft.replace.length) expected.push(...previewReplacements(
+        Array.from(kinds).filter(([, kind]) => kind === "replace").map(([path]) => rows.get(path)),
         draft.replace.map(([p,,...rest]) => [p,...rest])).expected);
       for (const [path, content] of draft.add) {
         if (rows.has(path) && !rows.get(path)?.missing) throw new Error("create target exists: " + path);
@@ -317,8 +296,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       const row = rows.get(target.path);
       const original = row.value.initial;
       target.key = publishedPathKey(original.path);
-      if (!target.key || !hasOriginalUtf8(original, target.source_sha256) ||
-          (target.text === null && original.environment_id !== "local"))
+      if (!target.key || !hasOriginalUtf8(original, target.source_sha256))
         throw new TypeError(reviewPlanRequired + ": " + target.path);
       sources.push(row);
     }

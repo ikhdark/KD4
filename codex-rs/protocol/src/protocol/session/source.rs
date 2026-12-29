@@ -93,7 +93,6 @@ impl FromStr for ThreadSource {
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum SubAgentSource {
-    Compact,
     ThreadSpawn {
         parent_thread_id: ThreadId,
         depth: i32,
@@ -104,7 +103,6 @@ pub enum SubAgentSource {
         #[serde(default)]
         agent_role: Option<String>,
     },
-    Other(String),
 }
 
 impl fmt::Display for SessionSource {
@@ -187,13 +185,6 @@ impl SessionSource {
         }
     }
 
-    pub fn matches_product_restriction(&self, products: &[Product]) -> bool {
-        products.is_empty()
-            || self
-                .restriction_product()
-                .is_some_and(|product| product.matches_product_restriction(products))
-    }
-
     pub fn parent_thread_id(&self) -> Option<ThreadId> {
         match self {
             SessionSource::SubAgent(subagent_source) => subagent_source.parent_thread_id(),
@@ -210,7 +201,6 @@ impl SessionSource {
 impl fmt::Display for SubAgentSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SubAgentSource::Compact => f.write_str("compact"),
             SubAgentSource::ThreadSpawn {
                 parent_thread_id,
                 depth,
@@ -218,7 +208,6 @@ impl fmt::Display for SubAgentSource {
             } => {
                 write!(f, "thread_spawn_{parent_thread_id}_d{depth}")
             }
-            SubAgentSource::Other(other) => f.write_str(other),
         }
     }
 }
@@ -226,9 +215,7 @@ impl fmt::Display for SubAgentSource {
 impl SubAgentSource {
     pub fn kind(&self) -> &str {
         match self {
-            SubAgentSource::Compact => "compact",
             SubAgentSource::ThreadSpawn { .. } => "thread_spawn",
-            SubAgentSource::Other(other) => other,
         }
     }
 
@@ -237,7 +224,6 @@ impl SubAgentSource {
             SubAgentSource::ThreadSpawn {
                 parent_thread_id, ..
             } => Some(*parent_thread_id),
-            SubAgentSource::Compact | SubAgentSource::Other(_) => None,
         }
     }
 }

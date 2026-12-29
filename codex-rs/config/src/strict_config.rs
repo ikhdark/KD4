@@ -1,7 +1,6 @@
 //! Strict config validation built on top of serde's ignored-field tracking.
 
 use crate::config_toml::ConfigToml;
-use crate::config_toml::LegacyAgentRoleToml;
 use crate::diagnostics::ConfigDiagnosticSource;
 use crate::diagnostics::ConfigError;
 use crate::diagnostics::config_error_from_typed_toml_path;
@@ -9,8 +8,7 @@ use crate::diagnostics::default_range;
 use crate::diagnostics::span_for_toml_key_path;
 use crate::diagnostics::text_range_from_span;
 use crate::types::RawMcpServerConfig;
-use codex_features::is_ignored_compatibility_feature;
-use codex_features::is_known_feature_key;
+use codex_features::feature_for_key;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -96,8 +94,9 @@ impl<'de> Deserialize<'de> for LayerMcpServer {
     }
 }
 
-// Ignore only a well-typed retired flag during strict validation. Preserve
-// the raw configuration layers, and keep reporting unknown sibling keys.
+// The desktop app writes `skill_approval` among the granular approval switches.
+// KD4 has no such approval: ignore a well-typed value here and keep reporting
+// other unknown keys.
 fn strict_input<T>(mut value: TomlValue) -> TomlValue {
     if std::any::type_name::<T>() == std::any::type_name::<ConfigToml>()
         && let Some(granular) = value
@@ -187,22 +186,6 @@ fn unknown_flattened_config_path(
             }
         }
     }
-    if let Some(agents) = value.get("agents").and_then(TomlValue::as_table)
-        && let Some(path) = unknown_legacy_agent_role_field(agents, &["agents".to_string()], matches)
-    {
-        return Some(path);
-    }
-    if let Some(tui) = value.get("tui").and_then(TomlValue::as_table) {
-        // Tui serializes every fixed field, including flattened notifications
-        // and optional fields, so this stays aligned with its public contract.
-        let known = serde_json::to_value(crate::types::Tui::default()).ok()?;
-        let known = known.as_object()?;
-        return tui
-            .keys()
-            .filter(|key| !known.contains_key(*key))
-            .map(|key| vec!["tui".to_string(), key.clone()])
-            .find(|path| matches(path));
-    }
     None
 }
 
@@ -216,22 +199,6 @@ fn ignored_under<T: DeserializeOwned>(
         .ok()
         .flatten()
         .map(|path| qualify(&path))
-}
-
-fn unknown_legacy_agent_role_field(
-    agents: &toml::map::Map<String, TomlValue>,
-    prefix: &[String],
-    matches: &impl Fn(&[String]) -> bool,
-) -> Option<Vec<String>> {
-    agents
-        .iter()
-        // The fixed AgentsToml fields are scalars, not role tables. Their
-        // types are validated by the owning deserializer.
-        .filter(|(_, role)| role.is_table())
-        .find_map(|(name, role)| {
-            let prefix = [prefix, std::slice::from_ref(name)].concat();
-            ignored_under::<LegacyAgentRoleToml>(role, &prefix, matches)
-        })
 }
 
 pub(crate) fn unknown_feature_toml_value_field(value: &TomlValue) -> Option<String> {
@@ -272,42 +239,11 @@ fn unknown_field_error_from_path(
 }
 
 fn unknown_feature_toml_value_path(value: &TomlValue) -> Option<Vec<String>> {
-    let root = value.as_table()?;
-    if let Some(path) = first_unknown_feature_path(&["features"], root.get("features")) {
-        return Some(path);
-    }
-
-    if let Some(profiles) = root.get("profiles").and_then(TomlValue::as_table) {
-        for (profile_name, profile) in profiles {
-            let prefix = ["profiles", profile_name.as_str(), "features"];
-            let features = profile
-                .as_table()
-                .and_then(|profile| profile.get("features"));
-            if let Some(path) = first_unknown_feature_path(&prefix, features) {
-                return Some(path);
-            }
-        }
-    }
-
-    None
-}
-
-fn first_unknown_feature_path(
-    prefix: &[&str],
-    features: Option<&TomlValue>,
-) -> Option<Vec<String>> {
-    let features = features.and_then(TomlValue::as_table)?;
-    let (feature_key, _) = features.iter().find(|(key, value)| {
-        key.as_str() != codex_features::MULTI_AGENT_V2_CONFIG_KEY
-            && !is_known_feature_key(key)
-            && !is_ignored_compatibility_feature(key, value)
+    let features = value.get("features").and_then(TomlValue::as_table)?;
+    let feature_key = features.keys().find(|key| {
+        key.as_str() != codex_features::MULTI_AGENT_V2_CONFIG_KEY && feature_for_key(key).is_none()
     })?;
-    let mut path = prefix
-        .iter()
-        .map(|segment| (*segment).to_string())
-        .collect::<Vec<_>>();
-    path.push(feature_key.to_string());
-    Some(path)
+    Some(vec!["features".to_string(), feature_key.clone()])
 }
 
 fn ignored_path_segments(path: &serde_ignored::Path<'_>) -> Vec<String> {

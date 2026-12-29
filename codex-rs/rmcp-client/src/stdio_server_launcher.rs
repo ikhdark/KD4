@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use codex_config::types::McpServerEnvVar;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use tokio::time::Instant;
 
 use crate::program_resolver;
@@ -31,7 +31,7 @@ impl StdioServerLauncher {
         args: Vec<String>,
         env: Option<HashMap<String, String>>,
         env_vars: &[McpServerEnvVar],
-        cwd: Option<LegacyAppPathString>,
+        cwd: Option<ApiPathString>,
         deadline: Instant,
     ) -> Result<StdioProcessTransport> {
         let program_name = program.clone();

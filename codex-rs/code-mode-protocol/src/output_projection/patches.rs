@@ -1,7 +1,6 @@
 use serde_json::Value;
 
 use super::compact_failed_action_echoes;
-use super::omit_first_attempt_history;
 use crate::PatchChangeKind;
 use crate::output_projection::encoded_json_len;
 use serde_json::Map;
@@ -91,7 +90,6 @@ pub(super) fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {
                 Value::String(format!("{reason}\nFile: {identity}"));
         }
     }
-    omit_first_attempt_history(&mut projected);
     // Register even when nothing can be removed: fallback display must not
     // replace a partial delta or custom diagnostic with a generic success.
     Some(Value::Object(projected))
@@ -207,17 +205,9 @@ fn generic_patch_summary(text: &str, changes: &[Value]) -> bool {
 }
 
 /// The committed summary can use relative spelling while the change records
-/// use resolved paths. Compare exact components; case can distinguish files
-/// even on Windows, and backslash can be a filename byte on Unix.
+/// use resolved paths. Compare exact components; case can distinguish files.
 fn names_resolved_path(written: &str, resolved: &str) -> bool {
-    let windows = matches!(resolved.as_bytes(), [drive, b':', b'/' | b'\\', ..]
-        if drive.is_ascii_alphabetic()) || resolved.starts_with("\\\\");
-    let (written, resolved) = if windows {
-        (std::borrow::Cow::Owned(written.replace('\\', "/")),
-         std::borrow::Cow::Owned(resolved.replace('\\', "/")))
-    } else {
-        (std::borrow::Cow::Borrowed(written), std::borrow::Cow::Borrowed(resolved))
-    };
+    let (written, resolved) = (written.replace('\\', "/"), resolved.replace('\\', "/"));
     let written = written.strip_prefix("./").unwrap_or(&written);
     !written.is_empty()
         && !written.split('/').any(|component| component == "..")

@@ -10,9 +10,7 @@ use crate::session::McpRuntimeSnapshot;
 use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::router::ToolRouter;
-use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::ToolInfo;
-use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use tokio::sync::OnceCell;
 
@@ -59,8 +57,6 @@ pub(crate) struct StepContext {
     /// Plan owner observed before sampling, shared by direct and nested calls.
     pub(crate) plan_sampling_revision: Option<crate::plan_store::PlanSamplingRevision>,
     pub(crate) environments: TurnEnvironmentSnapshot,
-    /// Capability roots bound to ready environments in this exact step.
-    pub(crate) selected_capability_roots: Vec<ResolvedSelectedCapabilityRoot>,
     /// The exact MCP config and manager used to advertise and execute tools for this step.
     pub(crate) mcp: Arc<McpRuntimeSnapshot>,
     /// Shared by accepted calls and retries of this sampling step only.
@@ -93,7 +89,6 @@ impl StepContext {
     pub(crate) fn new_with_agents_md_freshness(
         turn: Arc<TurnContext>,
         environments: TurnEnvironmentSnapshot,
-        selected_capability_roots: Vec<ResolvedSelectedCapabilityRoot>,
         mcp: Arc<McpRuntimeSnapshot>,
         loaded_agents_md: Option<Arc<LoadedAgentsMd>>,
         agents_md_stable_context: Option<RepositoryStableContextBundle>,
@@ -105,7 +100,6 @@ impl StepContext {
             user_intent_epoch: 0,
             plan_sampling_revision: None,
             environments,
-            selected_capability_roots,
             mcp,
             mcp_tool_snapshot,
             output_context_tokens: Arc::new(OnceCell::new()),
@@ -239,11 +233,7 @@ impl Session {
         let user_intent_epoch = self.input_queue.incorporated_user_intent_epoch();
         let turn = &turn_context;
         let prepare_tools = |environments: TurnEnvironmentSnapshot| async move {
-            let selected_capability_roots = self.resolve_selected_capability_roots_for_step(&environments);
-            let mcp = self
-                .mcp_runtime_for_step(turn.as_ref(), &environments, &selected_capability_roots)
-                .await?;
-            Ok::<_, CodexErr>((selected_capability_roots, mcp))
+            self.mcp_runtime_for_step(turn.as_ref(), &environments).await
         };
         // Refresh project instructions before each sampling step, including
         // same-scope file changes. Capture deferred environments inside instruction
@@ -257,11 +247,10 @@ impl Session {
                     prepare_tools,
                 )
                 .await;
-        let (selected_capability_roots, mcp) = prepared_tools?;
+        let mcp = prepared_tools?;
         let mut step_context = StepContext::new_with_agents_md_freshness(
             turn_context,
             environments,
-            selected_capability_roots,
             mcp,
             agents_md_observation.loaded,
             agents_md_observation.stable_context,

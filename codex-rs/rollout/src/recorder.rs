@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
-use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_protocol::models::BaseInstructions;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
@@ -50,6 +48,7 @@ pub use admission::RolloutBatchAdmission;
 pub use admission::RolloutBatchAdmissionError;
 use append::open_rollout_for_append_with_replay;
 use append::open_rollout_for_append_with_replay_inner;
+use append::settle_rollout_tail;
 use append::sync_rollout_namespace;
 pub use checkpointed_append::DurableRolloutAppendOutcome;
 pub use checkpointed_append::RolloutAppendCheckpoint;
@@ -104,10 +103,8 @@ pub struct RolloutRecorderParams {
     source: Box<SessionSource>,
     thread_source: Option<ThreadSource>,
     originator: String,
-    base_instructions: BaseInstructions,
     dynamic_tools: Vec<DynamicToolSpec>,
-    selected_capability_roots: Vec<SelectedCapabilityRoot>,
-    initial_window_id: Option<String>,
+    initial_window_id: String,
 }
 
 enum RecorderStart {
@@ -159,8 +156,8 @@ impl RolloutRecorderParams {
         source: SessionSource,
         thread_source: Option<ThreadSource>,
         originator: String,
-        base_instructions: BaseInstructions,
         dynamic_tools: Vec<DynamicToolSpec>,
+        initial_window_id: String,
     ) -> Self {
         Self {
             session_id: conversation_id.into(),
@@ -170,10 +167,8 @@ impl RolloutRecorderParams {
             source: Box::new(source),
             thread_source,
             originator,
-            base_instructions,
             dynamic_tools,
-            selected_capability_roots: Vec::new(),
-            initial_window_id: None,
+            initial_window_id,
         }
     }
 
@@ -182,18 +177,6 @@ impl RolloutRecorderParams {
         self
     }
 
-    pub fn with_selected_capability_roots(
-        mut self,
-        selected_capability_roots: Vec<SelectedCapabilityRoot>,
-    ) -> Self {
-        self.selected_capability_roots = selected_capability_roots;
-        self
-    }
-
-    pub fn with_initial_window_id(mut self, initial_window_id: String) -> Self {
-        self.initial_window_id = Some(initial_window_id);
-        self
-    }
 }
 
 impl RolloutRecorder {
@@ -232,9 +215,9 @@ impl RolloutRecorder {
                 }
             })
             .await?;
-        let (_, errors, partial_tail, unresolved_payloads) = integrity
+        let (_, errors, unresolved_payloads) = integrity
             .ok_or_else(|| IoError::new(ErrorKind::InvalidData, EMPTY_SESSION_FILE))?;
-        Self::append_reconstruction_notice(&mut items, errors, partial_tail, unresolved_payloads);
+        Self::append_reconstruction_notice(&mut items, errors, unresolved_payloads);
         let recorder = Self::start(
             config,
             RecorderStart::Resume { path, writer, manifests, thread_id: expected_thread },
@@ -264,9 +247,7 @@ impl RolloutRecorder {
                 source,
                 thread_source,
                 originator,
-                base_instructions,
                 dynamic_tools,
-                selected_capability_roots,
                 initial_window_id,
             }) => {
                 let log_file_info = precompute_log_file_info(config, conversation_id)?;
@@ -290,21 +271,19 @@ impl RolloutRecorder {
                     cli_version: env!("CARGO_PKG_VERSION").to_string(),
                     // The first metadata write fills in the executable hash,
                     // which recorder creation started computing.
-                    harness_build: Some(initial_harness_build_info()),
+                    harness_build: initial_harness_build_info(),
                     agent_nickname: source.get_nickname(),
                     agent_role: source.get_agent_role(),
                     agent_path: source.get_agent_path().map(Into::into),
                     source: *source,
                     thread_source,
-                    model_provider: Some(codex_model_provider_info::OPENAI_PROVIDER_ID.to_string()),
-                    base_instructions: Some(base_instructions),
+                    model_provider: codex_model_provider_info::OPENAI_PROVIDER_ID.to_string(),
                     dynamic_tools: if dynamic_tools.is_empty() {
                         None
                     } else {
                         Some(dynamic_tools)
                     },
-                    selected_capability_roots,
-                    context_window: initial_window_id.map(SessionContextWindow::new),
+                    context_window: SessionContextWindow::new(initial_window_id),
                 };
 
                 (

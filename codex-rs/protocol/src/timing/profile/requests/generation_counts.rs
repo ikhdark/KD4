@@ -54,9 +54,8 @@ pub struct TurnTimingGenerationPurposeAggregate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<TokenUsageCoverage>,
-    /// Expected physical usage reports. Absent in legacy aggregates and when
-    /// model request history is truncated; in that case token totals cover
-    /// retained history only, not the whole turn.
+    /// Expected physical usage reports. Absent when model request history is
+    /// truncated; token totals then cover retained history only, not the whole turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_usage_count: Option<u64>,
@@ -89,9 +88,6 @@ pub struct TurnTimingGenerationPurposeAggregate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub output_excluding_reported_reasoning_tokens: Option<u64>,
-    /// Deprecated compatibility remainder; never add it to the canonical field.
-    #[serde(default)]
-    pub visible_output_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
 }

@@ -12,7 +12,6 @@ use crate::request_processors::Arc;
 use crate::request_processors::CodexErr;
 use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::EnsureConversationListenerResult;
-use crate::request_processors::ForkSnapshot;
 use crate::request_processors::InitialHistory;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::NewThread;
@@ -191,7 +190,6 @@ impl ThreadRequestProcessor {
             Arc::clone(&self.outgoing),
             request_id.connection_id,
             self.thread_manager.fork_thread_from_history_with_settings(
-                ForkSnapshot::Interrupted,
                 config,
                 InitialHistory::Resumed(ResumedHistory {
                     conversation_id: source_thread_id,
@@ -260,7 +258,7 @@ impl ThreadRequestProcessor {
                     .map_err(|err| core_thread_write_error("inherit source thread metadata", err))?;
             }
 
-            let instruction_sources = forked_thread.legacy_instruction_sources().await;
+            let instruction_sources = forked_thread.instruction_source_paths().await;
 
             // Core materializes the forked rollout before returning it.
             let stored_thread = self
@@ -354,7 +352,6 @@ impl ThreadRequestProcessor {
         let cwd = config_snapshot.cwd().clone();
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
-        let permission_profile = config_snapshot.permission_profile.clone();
         let thread_originator = config_snapshot.originator.clone();
 
         let notif = thread_started_notification(&mut thread);
@@ -369,7 +366,7 @@ impl ThreadRequestProcessor {
             approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
             sandbox: None,
-            permission_profile,
+            permission_profile: codex_protocol::models::PermissionProfile::Disabled,
             active_permission_profile,
             reasoning_effort,
         };

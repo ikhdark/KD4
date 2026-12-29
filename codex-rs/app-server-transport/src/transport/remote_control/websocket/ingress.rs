@@ -168,7 +168,7 @@ pub(super) async fn run_client_ingress(
                 envelope.cursor.as_deref().and_then(|cursor| state.client_segment_reassembler.replay.admission(cursor))
             });
             if closing_route && let Some(state) = locked.as_mut() {
-                let stream = key.1.as_ref().or_else(|| tracker.legacy_stream_id(&key.0));
+                let stream = key.1.as_ref().or_else(|| tracker.assigned_stream_id(&key.0));
                 // The reader can already have observed a later initialize. Only
                 // retire identities bound by this serialized ingress owner.
                 state.client_segment_reassembler.replay.retire_route(&key.0, stream);

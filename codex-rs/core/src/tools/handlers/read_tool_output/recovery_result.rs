@@ -152,13 +152,12 @@ pub(in crate::tools::handlers::read_tool_output) fn exact_code_mode_recovery_rec
         && output.unavailable_ranges.is_empty()
         && !output.results.is_empty()
         && output.results.iter().all(|result| result.status.is_resumable()))
-    .then(|| TurnTimingDeterministicContinuationReceipt {
-        class: DeterministicContinuationClass::ArtifactRange,
-        wire_identity: String::new(),
-        resource_identity_hash: crate::tool_history::sha256(output.artifact_id.as_bytes()),
-        state_revision: output.canonical_sha256.clone(),
-        host_action: DeterministicContinuationHostAction::DrainArtifactRanges,
+    .then(|| TurnTimingDeterministicContinuationReceipt::new(
+        DeterministicContinuationClass::ArtifactRange,
+        crate::tool_history::sha256(output.artifact_id.as_bytes()),
+        output.canonical_sha256.clone(),
+        DeterministicContinuationHostAction::DrainArtifactRanges,
         action_bounds_hash,
         suppressed_continuation_count,
-    })
+    ))
 }

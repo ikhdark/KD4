@@ -6,7 +6,7 @@ import type { PatchChangeKind } from "./PatchChangeKind";
 
 export type FileUpdateChange = {
 /**
- * Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.
+ * Display spelling. Prefer `pathUri` for non-Unicode native paths.
  */
 path: string,
 /**

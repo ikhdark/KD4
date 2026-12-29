@@ -26,13 +26,3 @@ pub struct AdditionalRateLimitDetails {
     )]
     pub rate_limit: Option<Option<Box<models::RateLimitStatusDetails>>>,
 }
-
-impl AdditionalRateLimitDetails {
-    pub fn new(limit_name: String, metered_feature: String) -> AdditionalRateLimitDetails {
-        AdditionalRateLimitDetails {
-            limit_name,
-            metered_feature,
-            rate_limit: None,
-        }
-    }
-}

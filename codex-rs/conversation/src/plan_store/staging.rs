@@ -1,13 +1,13 @@
 //! Owns plan update validation and staging before durable publication.
 
-mod checked_delivery;
-mod input_pins;
+mod accepted_inputs;
 mod step_revisions;
 
 use crate::plan_store::removed_steps::account_for_removed_steps;
 use crate::plan_store::tool_request::replaces_steps;
 use super::mapped_requirement_ids;
 use super::PlanLineage;
+use super::PlanStepArg;
 use super::PlanStore;
 use super::PlanStoreUpdate;
 use super::PlanToolArgs;
@@ -16,11 +16,9 @@ use super::StagedPlanUpdate;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
-use codex_protocol::plan_tool::pending::Kind;
 use std::collections::HashSet;
 use std::sync::Arc;
-use checked_delivery::certify_checked_delivery;
-use input_pins::retain_cited_inputs;
+use accepted_inputs::retain_accepted_inputs;
 use step_revisions::advance_step_revisions;
 
 const RESOLVE_NEEDS_REVISION: &str = "resolve-only requires the exact current expected_revision";
@@ -30,8 +28,7 @@ const INVENTORY_NEEDS_REVISION: &str =
     "inventory updates require expected_revision when the plan changed since sampling or no sampling fence is available";
 const REPLACEMENT_NEEDS_REVISION: &str =
     "plan replacements require expected_revision when the plan changed since sampling or no sampling fence is available";
-const RETIRED_BY_USER: &str =
-    "User approved retirement of this exact obligation via request_user_input";
+const NOTHING_TO_WITHDRAW: &str = "there is no plan to withdraw work from; no changes were made";
 const REQUIREMENT_ID_HELP: &str =
     "use the current plan's unresolved requirement IDs, not checklist indices; no changes were made";
 const LEAVE_UNRESOLVED_HELP: &str =
@@ -45,10 +42,8 @@ impl PlanStore {
     /// Prepare an update without publishing the plan or its revision.
     pub async fn stage_tool(&self, mut args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
         args.validate_operation()?;
-        let resolve_only = args.primary_action_count() == 0;
+        let resolve_only = args.primary_action_count() == 0 && args.withdrawn.is_none();
         let guard = self.current.lock().await;
-        let checked_delivery = args.checked_delivery && args.expected_revision.as_deref() == Some(guard.revision())
-            && args.resolve.is_empty() && args.set.is_some() && args.expected_step_revisions.is_none();
         // The rest of the update is unambiguous without them; the receipt names them as still open.
         if args.resolve.iter().any(|id| !guard.lineage.is_delegation_row(id)) || !resolve_only {
             args.resolve.retain(|id| !guard.lineage.is_delegation_row(id));
@@ -56,11 +51,7 @@ impl PlanStore {
         // A revision is an opaque 64-hex identity the caller copies by hand.
         // A 16-character exact prefix still names one revision this owner
         // issued; do not refuse a truncated or mistyped tail as stale.
-        // Scope retirement and sealed worker proof require the literal current CAS.
-        if args.superseded.is_empty()
-            && args.verified_worker_proofs.is_empty()
-            && let Some(expected) = args.expected_revision.as_mut()
-        {
+        if let Some(expected) = args.expected_revision.as_mut() {
             const IDENTIFYING_PREFIX: usize = 16;
             let current_revision = guard.revision();
             let known = expected.get(..IDENTIFYING_PREFIX)
@@ -78,7 +69,6 @@ impl PlanStore {
         }
         let anchor_input = guard.plan.is_none() || args.anchors_new_work(&guard);
         let closure = args.closure_fingerprint(&guard);
-        let requests_scope_change = args.requests_scope_change();
         let PlanToolArgs {
             explanation,
             expected_revision,
@@ -86,36 +76,14 @@ impl PlanStore {
             closure_scope: _,
             plan,
             set: statuses,
-            pin,
             inventory,
-            validated_receipts,
-            verified_worker_proofs,
-            expected_step_revisions,
-            superseded,
-            scope_change_instructions,
-            scope_change_refs,
-            scope_reduction_approval,
-            scope_change_reviewed_revision,
-            mut resolve,
-            scope_inputs,
+            withdrawn,
+            resolve,
+            mut scope_inputs,
             anchor_work_input: _,
-            checked_delivery: _,
         } = args;
-        // A reviewed input revision authorizes nothing by itself: only pin
-        // sources and structural retirement read it. Like a structural
-        // replacement without retirement, set/resolve ignore a bare one
-        // instead of failing a valid update into a full-plan retry.
-        const STRUCTURAL_REQUIRED: &str =
-            "scope changes require a structural plan replacement; no changes were made";
-        if plan.is_none() && requests_scope_change {
-            return Err(STRUCTURAL_REQUIRED.into());
-        }
+        let withdrawn_ids = withdrawn.as_ref().map_or(&[][..], |work| &work.step_ids);
         let revision = guard.revision().to_string();
-        if !superseded.is_empty()
-            && (expected_revision.as_deref() != Some(revision.as_str()) || !resolve.is_empty())
-        {
-            return Err(format!("scope retirement requires the exact current plan revision {revision} and cannot be combined with resolve; no changes were made"));
-        }
         let unchanged_since_sampling = sampling_revision
             .as_ref()
             .is_some_and(|sampled| std::sync::Arc::ptr_eq(&sampled.state, &guard.derived));
@@ -130,9 +98,6 @@ impl PlanStore {
             .as_ref()
             .zip(guard.sampling_owner.as_ref())
             .is_some_and(|(sampled, owner)| std::sync::Arc::ptr_eq(&sampled.step, owner));
-        if !verified_worker_proofs.is_empty() && expected_revision.as_deref() != Some(revision.as_str()) {
-            return Err(format!("worker proof requires the exact current plan revision {revision}; no changes were made"));
-        }
         let missing_revision =
             (plan.is_some() || inventory.is_some())
                 && guard.plan.is_some()
@@ -182,7 +147,7 @@ impl PlanStore {
             }
             let reconciliation = Self::conflict_view(
                 &guard, &revision, plan.as_deref(), statuses.as_deref(),
-                inventory.as_ref(), &resolve, &superseded,
+                inventory.as_ref(), &resolve, withdrawn_ids,
             );
             let reason = if resolve_only && missing_resolve_revision {
                 RESOLVE_NEEDS_REVISION
@@ -213,13 +178,12 @@ impl PlanStore {
                 // status updates the sample knows every change made since.
                 expected_revision.is_some() || unchanged_since_sampling || own_status_updates_only
                     || same_checklist_observation,
-                expected_step_revisions.as_ref(),
                 &revision,
             )?)
         } else {
             None
         };
-        if !checked_delivery && plan.is_none() && resolve.is_empty()
+        if plan.is_none() && resolve.is_empty() && withdrawn.is_none()
             && status_next
                 .as_ref()
                 .is_some_and(|next| guard.plan.as_ref() == Some(next))
@@ -234,18 +198,34 @@ impl PlanStore {
         let mut current = guard.clone();
         let mut lineage = std::mem::take(&mut current.lineage);
         // Anchor a checklist to the authentic request, not to its summary.
-        // A replacement can start new work after a plan persisted across turns.
-        // Retirement still requires the existing scope-authorization path.
-        retain_cited_inputs(
-            anchor_input,
-            pin,
-            scope_change_reviewed_revision,
-            &scope_inputs,
-            &mut lineage,
-        )?;
-        if let Some(inventory) = inventory {
-            Arc::make_mut(&mut lineage).reconcile_inventory(inventory, &validated_receipts, &verified_worker_proofs)?;
+        // A replacement can start new work after a plan persisted across turns;
+        // what the old steps left open still has to be carried or withdrawn.
+        if anchor_input && let Some(inputs) = &scope_inputs {
+            if guard.plan.as_ref().is_some_and(|plan| !guard.lineage.has_open_work(plan)) {
+                // New steps are not more work on the inputs of a finished plan.
+                Arc::make_mut(&mut lineage).close_inputs();
+            }
+            retain_accepted_inputs(inputs, &mut lineage)?;
         }
+        if let Some(inputs) = &mut scope_inputs {
+            let order = Arc::make_mut(&mut current.withdrawal_order);
+            for id in inputs.input_ids.drain(..) {
+                order.observe_input(id);
+            }
+        }
+        if let Some(inventory) = inventory {
+            Arc::make_mut(&mut lineage).reconcile_inventory(inventory)?;
+        }
+        let plan = if plan.is_none() && withdrawn.is_some() {
+            // The rows that stay are known here, so the caller need not repeat them.
+            let rows = status_next.as_ref().or(current.plan.as_ref()).ok_or(NOTHING_TO_WITHDRAW)?;
+            Some(rows.plan.iter()
+                .filter(|row| !withdrawn_ids.contains(&lineage.step_id(&row.step)))
+                .map(|row| PlanStepArg { step: row.step.clone(), status: row.status, continues: Vec::new() })
+                .collect::<Vec<_>>())
+        } else {
+            plan
+        };
         let next = if let Some(plan) = plan {
             let mut steps = HashSet::new();
             for item in &plan {
@@ -257,39 +237,24 @@ impl PlanStore {
                 );
             }
             PlanToolArgs::validate_full_plan_in_progress(&plan)?;
-            let structural = replaces_steps(current.plan.as_ref(), &plan) || !superseded.is_empty();
+            let structural = replaces_steps(current.plan.as_ref(), &plan) || withdrawn.is_some();
             let explanation = if structural {
-                let mapped = if superseded.is_empty() && plan.iter().all(|step| step.continues.is_empty()) {
+                let mapped = if plan.iter().all(|step| step.continues.is_empty()) {
                     HashSet::new()
                 } else {
                     mapped_requirement_ids(&lineage.step_requirements)
                 };
-                let explanation = account_for_removed_steps(
-                    current.plan.as_ref(), &lineage, &mapped, &plan, &superseded, explanation,
-                )?;
-                let reduction = Self::authorize_scope_changes(
-                    &lineage, &revision, &superseded, &scope_change_instructions,
-                    &scope_change_refs, scope_reduction_approval.as_ref(), scope_inputs.as_ref(),
-                )?;
+                account_for_removed_steps(current.plan.as_ref(), &lineage, &mapped, &plan, withdrawn_ids)?;
+                let withdrawal = withdrawn.as_ref().map(|work| {
+                    let rows = status_next.as_ref().or(current.plan.as_ref());
+                    lineage.accept_withdrawal(work, rows, scope_inputs.as_ref(), &current.withdrawal_order)
+                }).transpose()?;
                 let lineage = Arc::make_mut(&mut lineage);
                 lineage.revise(current.plan.as_ref(), &plan);
-                if let Some((receipt, targets)) = reduction {
-                    let mapped = mapped_requirement_ids(&lineage.step_requirements);
-                    if targets.keys().any(|id| mapped.contains(id.as_str())) {
-                        return Err("the replacement still carries some approved retirement targets; no changes were made".into());
-                    }
-                    let receipt = serde_json::to_value(receipt).map_err(|error| error.to_string())?;
-                    for id in targets.into_keys() {
-                        if let Some(requirement) = lineage.requirements.get_mut(&id) {
-                            requirement.superseded_reason = Some(RETIRED_BY_USER.into());
-                        }
-                        lineage.resolved_requirements.remove(&id);
-                        lineage.accepted_supersessions.insert(id, receipt.clone());
-                    }
+                match withdrawal {
+                    Some(withdrawal) => Some(withdrawal.record(lineage, explanation)),
+                    None => explanation,
                 }
-                explanation
-            } else if requests_scope_change {
-                return Err(STRUCTURAL_REQUIRED.into());
             } else {
                 explanation
             };
@@ -311,26 +276,25 @@ impl PlanStore {
             }
             next
         };
-        // A checked final status can certify the checklist's own input in
-        // this CAS. Never infer closure for summaries, extra pins, approved
-        // plans, replaced steps, inventory, or a different turn's request.
-        certify_checked_delivery(checked_delivery, &mut resolve, scope_inputs, &lineage, &next);
         if !resolve.is_empty() {
             let descendants = lineage.checklist_descendants(&next);
             for id in &resolve {
-                if lineage.authorized_supersession(id).is_some() {
-                    return Err(format!("obligation {id:?} was retired by an immutable user decision and cannot be marked completed; no changes were made"));
+                if lineage.is_withdrawn(id) {
+                    return Err(format!("obligation {id:?} was withdrawn by the user and cannot be marked completed; no changes were made"));
                 }
                 if lineage.is_delegation_row(id) {
                     return Err(format!("{id:?}: {DELEGATION_ROWS_NOT_RESOLVED} No changes were made."));
                 }
-                let Some(requirement) = lineage.requirements.get(id) else {
+                let Some(requirement) = lineage.requirements.get(id).filter(|row| !row.is_input(id)) else {
                     return Err(format!("unknown requirement {id:?}; {REQUIREMENT_ID_HELP}"));
                 };
                 if requirement.inventory.is_some() {
                     return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));
                 }
                 match descendants.get(id.as_str()) {
+                    None => {
+                        return Err(format!("requirement {id:?} has no mapped checklist steps; {RESTORE_COVERAGE_HELP}"));
+                    }
                     Some(steps) if steps.unfinished != 0 => {
                         let open = next.plan.iter()
                             .filter(|step| step.status != StepStatus::Completed)
@@ -341,9 +305,6 @@ impl PlanStore {
                             .collect::<Vec<_>>();
                         return Err(format!("requirement {id:?} still has unfinished descendant steps (first eight) {open:?} after the proposed update; {LEAVE_UNRESOLVED_HELP}"));
                     }
-                    None if requirement.checklist_kind(id) != Kind::Pin => {
-                        return Err(format!("requirement {id:?} is not pinned and has no mapped checklist steps; {RESTORE_COVERAGE_HELP}"));
-                    }
                     _ => {}
                 }
             }
@@ -352,9 +313,11 @@ impl PlanStore {
                 lineage.resolved_requirements.insert(id.clone());
                 if let Some(requirement) = lineage.requirements.get_mut(&id) {
                     requirement.status = StepStatus::Completed;
-                    requirement.superseded_reason = None;
                 }
             }
+        }
+        if scope_inputs.is_some() && lineage.requirements.len() > guard.lineage.requirements.len() {
+            Arc::make_mut(&mut current.withdrawal_order).observe_work(&lineage);
         }
         advance_step_revisions(&guard, &current, &mut lineage, &next)?;
         // Checklist equality does not imply graph equality: a retained pending
@@ -380,14 +343,12 @@ impl PlanStore {
             current.delegation_predecessors.clear();
             current.delegation_settled_at.clear();
             current.host_generation = 0;
-            current.host_pins = None;
             if update.effect != PlanUpdateEffect::ExplanationOnly {
                 current.checklist_observation = std::sync::Arc::new(());
             }
             current.last_closure = closure.filter(|_| {
-                guard.plan.as_ref().is_some_and(|prior| {
-                    !guard.lineage.obligation_summary(prior).unresolved.is_empty()
-                }) && update.lineage.obligation_summary(&update.current).unresolved.is_empty()
+                guard.plan.as_ref().is_some_and(|prior| guard.lineage.has_open_work(prior))
+                    && !update.lineage.has_open_work(&update.current)
             });
             current.sampling_owner = sampling_revision
                 .filter(|_| {

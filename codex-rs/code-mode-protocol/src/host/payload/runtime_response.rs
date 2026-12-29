@@ -1,4 +1,4 @@
-//! Owns the V1 wire form of runtime output.
+//! Owns the wire form of runtime output.
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -10,7 +10,7 @@ use crate::RuntimeResponse;
 use crate::WaitOutcome;
 use super::WireCellId;
 
-/// Image detail values accepted in a V1 runtime response.
+/// Image detail values accepted in a runtime response.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WireImageDetail {
@@ -42,7 +42,7 @@ impl From<WireImageDetail> for ImageDetail {
     }
 }
 
-/// One output item emitted by a V1 runtime response.
+/// One output item emitted by a runtime response.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
 pub enum WireContentItem {
@@ -55,7 +55,6 @@ pub enum WireContentItem {
     },
     InputImage {
         image_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<WireImageDetail>,
     },
 }
@@ -90,7 +89,7 @@ impl From<WireContentItem> for FunctionCallOutputContentItem {
     }
 }
 
-/// Runtime output returned over the V1 host connection.
+/// Runtime output returned over the host connection.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum WireRuntimeResponse {
@@ -110,29 +109,8 @@ pub enum WireRuntimeResponse {
         cell_id: WireCellId,
         content_items: Vec<WireContentItem>,
         error_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         output_loss: Option<crate::OutputLoss>,
     },
-}
-
-impl WireRuntimeResponse {
-    /// Keep the exact text when sending to a peer that does not recognize the
-    /// attributed-text item type.
-    pub fn discard_output_attribution(&mut self) {
-        let items = match self {
-            Self::Yielded { content_items, .. }
-            | Self::ExplicitYield { content_items, .. }
-            | Self::Terminated { content_items, .. }
-            | Self::Result { content_items, .. } => content_items,
-        };
-        for item in items {
-            if let WireContentItem::AttributedText { text, .. } = item {
-                *item = WireContentItem::InputText {
-                    text: std::mem::take(text),
-                };
-            }
-        }
-    }
 }
 
 impl From<RuntimeResponse> for WireRuntimeResponse {
@@ -213,7 +191,7 @@ impl From<WireRuntimeResponse> for RuntimeResponse {
     }
 }
 
-/// Whether a waited-for cell remained live in protocol V1.
+/// Whether a waited-for cell remained live.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum WireWaitOutcome {

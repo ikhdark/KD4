@@ -15,9 +15,7 @@ use crate::outgoing_message::OutgoingMessageSender;
 use crate::shutdown::NormalDrain;
 use crate::shutdown::SHUTDOWN_TIMEOUT;
 use crate::shutdown::ShutdownAction;
-use crate::shutdown::ShutdownSignal;
 use crate::shutdown::ShutdownState;
-use crate::shutdown::shutdown_signal;
 use crate::thread_attachment::ATTACHMENT_WORKER_FAILED;
 use crate::thread_attachment::ThreadAttachmentEvent;
 use crate::thread_attachment::ThreadAttachments;
@@ -71,8 +69,6 @@ pub(super) struct ProcessorTask<'a> {
     pub(super) remote_control_handle: &'a RemoteControlHandle,
     pub(super) backfill_state_db: StateDbHandle,
     pub(super) single_client_mode: bool,
-    pub(super) shutdown_when_no_connections: bool,
-    pub(super) graceful_signal_restart_enabled: bool,
     pub(super) caller_cancelled: CancellationToken,
     pub(super) transport_shutdown_token: &'a CancellationToken,
     pub(super) force_shutdown_token: &'a CancellationToken,
@@ -92,8 +88,6 @@ impl ProcessorTask<'_> {
             remote_control_handle,
             backfill_state_db,
             single_client_mode,
-            shutdown_when_no_connections,
-            graceful_signal_restart_enabled,
             caller_cancelled,
             transport_shutdown_token,
             force_shutdown_token,
@@ -131,8 +125,10 @@ impl ProcessorTask<'_> {
         tokio::spawn(async move {
             let mut shutdown_state = ShutdownState::default();
             // Keep the registered listener across unrelated select branches so a pending
-            // SIGTERM is not lost when transport traffic wins the race.
-            let mut shutdown_signal_wait = Box::pin(shutdown_signal());
+            // shutdown signal is not lost when transport traffic wins the race.
+            // Startup may have registered Ctrl-C even for stdio, so listen here in
+            // every mode instead of leaving Tokio's process-wide listener unserviced.
+            let mut shutdown_signal_wait = Box::pin(tokio::signal::ctrl_c());
             let mut last_connection_cleanup = None;
             let exit_reason = loop {
                 live.connection_cleanup_tasks.reap_ready();
@@ -150,27 +146,22 @@ impl ProcessorTask<'_> {
                 tokio::select! {
                     _ = live.transport_shutdown_token.cancelled() => break ProcessorExit::OutboundDeliveryFailed,
                     _ = caller_cancelled.cancelled(), if !shutdown_state.requested() => {
-                        shutdown_state.on_signal(
-                            ShutdownSignal::Forceable, live.connections.len(), running_turn_count,
-                        );
+                        shutdown_state.on_signal(live.connections.len(), running_turn_count);
                         live.processor.begin_drain();
                     }
                     _ = tokio::time::sleep_until(shutdown_state.deadline.unwrap_or_else(|| tokio::time::Instant::now() + SHUTDOWN_TIMEOUT)), if shutdown_state.requested() => {
                         shutdown_state.forced = true;
                         shutdown_state.timed_out = true;
                     }
-                    shutdown_signal_result = &mut shutdown_signal_wait, if graceful_signal_restart_enabled && !shutdown_state.forced() && !shutdown_state.signal_listener_failed => {
-                        shutdown_signal_wait.set(shutdown_signal());
-                        let signal = match shutdown_signal_result {
-                            Ok(signal) => signal,
-                            Err(err) => {
-                                warn!(target: APP_SERVER_LOG_TARGET, "failed to listen for shutdown signal during graceful restart drain: {err}");
-                                shutdown_state.signal_listener_failed = true;
-                                continue;
-                            }
-                        };
+                    shutdown_signal_result = &mut shutdown_signal_wait, if !shutdown_state.forced() && !shutdown_state.signal_listener_failed => {
+                        shutdown_signal_wait.set(tokio::signal::ctrl_c());
+                        if let Err(err) = shutdown_signal_result {
+                            warn!(target: APP_SERVER_LOG_TARGET, "failed to listen for shutdown signal during graceful restart drain: {err}");
+                            shutdown_state.signal_listener_failed = true;
+                            continue;
+                        }
                         let running_turn_count = *running_turn_count_rx.borrow();
-                        shutdown_state.on_signal(signal, live.connections.len(), running_turn_count);
+                        shutdown_state.on_signal(live.connections.len(), running_turn_count);
                         live.processor.begin_drain();
                     }
                     // Dropping run_main requests a drain even without a signal listener.
@@ -201,7 +192,7 @@ impl ProcessorTask<'_> {
                                 let Some(connection_state) = live.connections.remove(&connection_id) else {
                                     continue;
                                 };
-                                let is_last_connection = shutdown_when_no_connections && live.connections.is_empty();
+                                let is_last_connection = single_client_mode && live.connections.is_empty();
                                 let cleanup_complete = is_last_connection.then(|| {
                                     let (tx, rx) = oneshot::channel();
                                     last_connection_cleanup = Some((connection_id, rx));
@@ -262,7 +253,6 @@ impl ProcessorTask<'_> {
             let stdio_producers_drained = ProcessorDrain {
                 shutdown_state: &mut shutdown_state,
                 shutdown_signal_wait: shutdown_signal_wait.as_mut(),
-                graceful_signal_restart_enabled,
                 live: &mut live,
                 transport_event_rx: &mut transport_event_rx,
                 thread_attachments: &mut thread_attachments,
@@ -314,13 +304,7 @@ impl ProcessorTask<'_> {
             // ending supervision while outbound/transport owners still drain.
             let _ = shutdown_observation_tx.send(Box::pin(async move {
                 shutdown_state
-                    .finish_cleanup(std::future::pending(), async {
-                        if graceful_signal_restart_enabled {
-                            shutdown_signal_wait.await
-                        } else {
-                            std::future::pending().await
-                        }
-                    })
+                    .finish_cleanup(std::future::pending(), shutdown_signal_wait)
                     .await;
                 shutdown_state.timed_out
             }));

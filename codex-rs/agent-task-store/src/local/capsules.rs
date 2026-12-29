@@ -269,8 +269,8 @@ impl LocalAgentTaskStore {
                 };
                 if let Err(error) = validate_capsule_contract_tx(&mut transaction, &assignment, &capsule).await {
                     // A capsule whose manifest no longer matches its assignment,
-                    // e.g. an uncommitted publication after a repository identity
-                    // upgrade, is payload-local like any other contract mismatch.
+                    // e.g. an uncommitted publication after the folder became a
+                    // Git repository, is payload-local like any contract mismatch.
                     invalid_payload = matches!(error, StoreError::CorruptData(_)
                         | StoreError::AttemptNotFound(_) | StoreError::InvalidTaskCapsule(_));
                     return Err(error);
@@ -302,7 +302,7 @@ impl LocalAgentTaskStore {
                 }
                 let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
                 // Another process may have changed the assignment since the first
-                // check (e.g. upgraded its repository binding); classify exactly
+                // check (e.g. its repository binding); classify exactly
                 // as that check does, so a mismatch fails only this assignment.
                 let current = match load_assignment_tx(&mut transaction, capsule.assignment_id).await {
                     Ok(current) => current,
@@ -410,8 +410,7 @@ async fn validate_capsule_contract_tx(
         || capsule.requirements != assignment.acceptance_criteria
         || capsule.read_scope != assignment.read_scope || capsule.write_scope != assignment.write_scope
         || capsule.stop_condition != assignment.stop_condition
-        || capsule.dependencies != assignment.dependencies || capsule.risk_hints != assignment.risk_hints
-        || capsule.contract_claims != assignment.contract_claims
+        || capsule.dependencies != assignment.dependencies
         || capsule.integration_plan != assignment.integration_plan
         || capsule.prohibited_changes != assignment.prohibited_changes
         || capsule.required_evidence != assignment.required_evidence
@@ -421,7 +420,7 @@ async fn validate_capsule_contract_tx(
     if let Some(manifest) = &capsule.source_manifest {
         manifest.verify()?;
         if !manifest.matches_assignment_binding(assignment, assignment.write_scope.is_empty())
-            || capsule.workspace_manifest_hash != manifest.sha256 || capsule.source_manifest_error.is_some()
+            || capsule.workspace_manifest_hash != manifest.sha256
         {
             return Err(StoreError::InvalidTaskCapsule("source manifest does not match admitted repository/scopes".into()));
         }
@@ -586,15 +585,8 @@ pub(super) async fn hydrate_task_capsule(
             "persisted TaskCapsuleV1 integration plan does not match its assignment".to_string(),
         ));
     }
-    if !is_canonical_task_capsule(&capsule, &canonical_payload)? {
-        return Err(StoreError::CorruptData(
-            if restore_missing {
-                "noncanonical authoritative capsule"
-            } else {
-                "persisted TaskCapsuleV1 payload is not canonical"
-            }.to_string(),
-        ));
-    }
+    // Attachment admitted these exact bytes into the assignment, so equality
+    // with that copy is the integrity check of the published file.
     if assignment
         .task_capsule
         .as_ref()
@@ -605,8 +597,8 @@ pub(super) async fn hydrate_task_capsule(
         ));
     }
     if restore_missing {
-        // Repair only after the common authority, identity and canonical-byte
-        // checks. The immutable payload needs no second decode or SQL read.
+        // Repair only after the common authority and identity checks. The
+        // immutable payload needs no second decode or SQL read.
         restore_missing_capsule(capsule_path, canonical_payload).await?;
     }
     // Publication precedes commit. A sidecar without the authoritative copy

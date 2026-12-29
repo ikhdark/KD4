@@ -1,7 +1,9 @@
 //! The tools module tree with the flattened tool-name boundary.
 
 pub(crate) mod code_mode;
+pub(crate) mod command_edits;
 pub(crate) mod command_execution;
+pub(crate) mod workspace_preflight;
 pub(crate) use codex_tool_artifacts as command_output_artifact;
 pub(crate) mod context;
 pub(crate) mod events;
@@ -18,6 +20,7 @@ pub(crate) mod runtimes;
 pub(crate) mod sandboxing;
 pub(crate) use codex_command_analysis::shell_output_summary;
 pub(crate) mod reruns;
+pub(crate) mod runs;
 pub(crate) mod source_changes;
 pub(crate) mod source_path_repair;
 pub(crate) mod spec_plan;
@@ -30,14 +33,13 @@ pub(crate) use codex_command_analysis::run_blocking_command_analysis;
 use codex_tools::ToolName;
 pub use router::ToolRouter;
 pub use exec_output_text::format_exec_output_str;
-pub(crate) use exec_output_text::project_exec_output_for_model_with_budget;
-use exec_output_text::build_content_with_timeout;
+pub(crate) use exec_output_text::project_exec_output_for_model;
 
 pub(crate) const EXEC_COMMAND_TOOL_NAME: &str = "exec_command";
 
-/// Legacy boundaries such as hook payloads, telemetry tags, and Responses tool
-/// names still require a single flattened string. Keep comparisons and sorting
-/// on `ToolName` itself; use this only when crossing those boundaries.
+/// Hook payloads, telemetry tags and Responses tool names take a single flattened
+/// string. Keep comparisons and sorting on `ToolName` itself; use this only when
+/// crossing those boundaries.
 pub(crate) fn flat_tool_name(tool_name: &ToolName) -> Cow<'_, str> {
     match tool_name.namespace.as_deref() {
         Some(namespace) => {

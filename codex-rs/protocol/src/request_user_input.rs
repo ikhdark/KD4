@@ -44,10 +44,6 @@ pub struct RequestUserInputArgs {
     /// Between one and three questions, with distinct nonblank IDs.
     #[schemars(with = "Vec<RawRequestUserInputQuestion>", length(min = 1, max = "MAX_QUESTIONS"))]
     pub questions: Vec<RequestUserInputQuestion>,
-    /// Accepted for legacy callers; this hint cannot set the host deadline.
-    #[serde(rename = "autoResolutionMs", skip_serializing_if = "Option::is_none")]
-    #[schemars(rename = "autoResolutionMs")]
-    pub auto_resolution_ms: Option<u64>,
 }
 
 // The strict argument shape is separate from the reusable session event types.
@@ -61,7 +57,7 @@ struct RawRequestUserInputQuestionOption {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawRequestUserInputQuestion {
-    #[schemars(schema_with = "crate::validation::nonblank_text_schema")]
+    #[schemars(schema_with = "crate::nonblank_text::nonblank_text_schema")]
     id: String,
     #[schemars(length(max = "MAX_QUESTION_HEADER_CHARS"))]
     header: String,
@@ -83,8 +79,6 @@ impl<'de> Deserialize<'de> for RequestUserInputArgs {
         #[serde(deny_unknown_fields)]
         struct RawRequestUserInputArgs {
             questions: Vec<RawRequestUserInputQuestion>,
-            #[serde(rename = "autoResolutionMs")]
-            auto_resolution_ms: Option<u64>,
         }
 
         let raw = RawRequestUserInputArgs::deserialize(deserializer)?;
@@ -110,10 +104,7 @@ impl<'de> Deserialize<'de> for RequestUserInputArgs {
             .collect::<Vec<_>>();
         validate_request_user_input_questions(&questions).map_err(serde::de::Error::custom)?;
 
-        Ok(Self {
-            questions,
-            auto_resolution_ms: raw.auto_resolution_ms,
-        })
+        Ok(Self { questions })
     }
 }
 
@@ -148,10 +139,6 @@ fn validate_request_user_input_questions(
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct RequestUserInputAnswer {
     pub answers: Vec<String>,
-    /// Present only when the native client reports an actual built-in option selection.
-    #[serde(rename = "selectedOptionIndex", default, skip_serializing_if = "Option::is_none")]
-    #[ts(rename = "selectedOptionIndex", optional)]
-    pub selected_option_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, strum_macros::VariantArray)]
@@ -173,30 +160,21 @@ pub struct RequestUserInputResponse {
     pub answers: HashMap<String, RequestUserInputAnswer>,
     #[serde(default)]
     pub interrupted: bool,
-    /// Absent for legacy clients; empty legacy answers do not imply approval.
+    /// Absent when the client only sent answers; empty answers do not imply approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<RequestUserInputDisposition>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct RequestUserInputEvent {
-    /// Session-owned artifact picker deadline, independent of client reconnects.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub artifact_picker_timeout_ms: Option<u64>,
     /// Responses API call id for the associated tool call, if available.
     pub call_id: String,
     /// Turn ID that this request belongs to.
-    /// Uses `#[serde(default)]` for backwards compatibility.
-    #[serde(default)]
     pub turn_id: String,
     /// Per-prompt identity for direct clients using a call-id-less answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub response_key: Option<String>,
     pub questions: Vec<RequestUserInputQuestion>,
-    #[serde(rename = "autoResolutionMs", skip_serializing_if = "Option::is_none")]
-    #[schemars(rename = "autoResolutionMs")]
-    pub auto_resolution_ms: Option<u64>,
 }
 

@@ -14,13 +14,14 @@ use types::schema_support::unsupported_fields;
 use serde_json::json;
 
 use super::declaration_scanner::split_type_alias;
+use super::super::experimental_method_types;
 
 fn unsupported_member(field: &UnsupportedField) -> String {
     let harmless = match &field.harmless {
         HarmlessValues::Null => "null".to_string(),
         HarmlessValues::NullOrFalse => "false | null".to_string(),
         HarmlessValues::NullOrEmptyArray => "[] | null".to_string(),
-        HarmlessValues::LegacyPermission { value, .. } => format!("{} | null", value()),
+        HarmlessValues::SandboxWord { value, .. } => format!("{} | null", value()),
         HarmlessValues::DefaultCollaborationMode => format!(
             "{{ mode: {}, settings: {{ model?: string | null, reasoning_effort?: ReasoningEffort | null }} }} | null",
             json!(types::ModeKind::Default),
@@ -49,7 +50,7 @@ fn type_alias_missing(name: &impl std::fmt::Display) -> String {
 
 // ts-rs emits the shared payload shapes. Narrow only the messages whose wire
 // contracts constrain those shapes, keeping the generated fields and imports.
-pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Result<()> {
+pub(in crate::export) fn apply_wire_constraints(v2: &Path) -> Result<()> {
     let root = v2.parent().context("missing protocol export root")?;
     for name in ["ClientRequest", "ServerRequest", "ClientNotification", "ServerNotification"] {
         let path = root.join(format!("{name}.ts"));
@@ -114,10 +115,6 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         ),
         unsupported("TurnSteerParams", &["toolOutput"])?,
     );
-    let thread_settings = format!(
-        "{{ {} }}",
-        unsupported("ThreadSettingsUpdateParams", &["disabledPluginIds", "collaborationMode"])?,
-    );
     let thread_metadata =
         format!("{{ {} }}", unsupported("ThreadMetadataUpdateParams", &["daybreakEnabled"])?);
     let mcp_resource = format!(
@@ -125,7 +122,7 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         unsupported("McpResourceReadParams", &["originCallId", "target", "connectorId"])?,
     );
     let nonempty_input = "{ input: [SubmittedUserInput, ...SubmittedUserInput[]] }";
-    let stable = [
+    let constraints = [
         ("ThreadCommandOutputReadResponse", output_read.as_str()),
         ("ThreadStartParams", thread_start.as_str()),
         ("ThreadForkParams", thread_fork.as_str()),
@@ -143,7 +140,6 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         ),
         ("ThreadListParams", "({ parentThreadId?: null } | { ancestorThreadId?: null })"),
         ("ProjectListParams", "({ sortKey: ProjectSortKey } | { sortDirection?: null })"),
-        ("ConfigReadParams", "{ explainPaths?: [string, ...string[]] | null }"),
         (
             "CommandExecParams",
             concat!(
@@ -156,7 +152,7 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         ),
         (
             "CommandExecutionRequestApprovalParams",
-            "{ availableDecisions?: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] | null }",
+            "{ availableDecisions: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] }",
         ),
         ("TurnCompletedNotification", completed_turn.as_str()),
         ("ItemCompletedNotification", completed_item.as_str()),
@@ -175,36 +171,30 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
             "{ tools: Record<string, Tool & { inputSchema: Record<string, unknown>, outputSchema?: Record<string, unknown> | null }> }",
         ),
     ];
-    let experimental = [
-        ("ThreadSettingsUpdateParams", thread_settings.as_str()),
-        ("ProcessWriteStdinParams", stdin),
-        (
-            "ProcessSpawnParams",
-            "{ command: [string, ...string[]] } & ({ tty: true } | { size?: null })",
-        ),
-    ];
+    // The export leaves experimental methods out with their parameter types.
+    let left_out = experimental_method_types();
     for params_type in params_types_with_unsupported_fields() {
         anyhow::ensure!(
-            stable.iter().chain(&experimental).any(|(name, _)| *name == params_type),
+            left_out.contains(params_type)
+                || constraints.iter().any(|(name, _)| *name == params_type),
             "{params_type} has unsupported fields but no TypeScript constraint",
         );
     }
-    let constraints = stable.iter().chain(experimental.iter().filter(|_| experimental_api));
-    for &(name, constraint) in constraints {
+    for (name, constraint) in constraints {
         let path = v2.join(format!("{name}.ts"));
         let content = fs::read_to_string(&path)?;
         let (prefix, body, suffix) = split_type_alias(&content)
             .with_context(|| type_alias_missing(&name))?;
-        let legacy = unsupported_fields(name)
-            .filter(|field| matches!(field.harmless, HarmlessValues::LegacyPermission { .. }))
+        let sandbox_words = unsupported_fields(name)
+            .filter(|field| matches!(field.harmless, HarmlessValues::SandboxWord { .. }))
             .map(unsupported_member)
             .collect::<Vec<_>>();
-        let legacy = if legacy.is_empty() {
+        let sandbox_words = if sandbox_words.is_empty() {
             String::new()
         } else {
-            format!(" & {{ {} }}", legacy.join(", "))
+            format!(" & {{ {} }}", sandbox_words.join(", "))
         };
-        let constraint = format!("{constraint}{legacy}");
+        let constraint = format!("{constraint}{sandbox_words}");
         for field in unsupported_fields(name) {
             anyhow::ensure!(
                 constraint.contains(&unsupported_member(field)),

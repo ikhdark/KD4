@@ -36,12 +36,10 @@ pub(super) async fn create_thread_with_repository_context(
             params.source,
             params.thread_source,
             params.originator,
-            params.base_instructions,
             params.dynamic_tools,
+            params.initial_window_id,
         )
-        .with_session_id(params.session_id)
-        .with_selected_capability_roots(params.selected_capability_roots)
-        .with_initial_window_id(params.initial_window_id),
+        .with_session_id(params.session_id),
         Some(repository_context),
         lease,
     )

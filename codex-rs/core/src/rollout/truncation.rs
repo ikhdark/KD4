@@ -92,9 +92,11 @@ pub fn truncate_rollout_after_turn_id(
                 active_turn_id = &event.turn_id;
                 None
             }
-            RolloutItem::EventMsg(
-                EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event),
-            ) if event.turn_id == last_turn_id => Some(index),
+            RolloutItem::EventMsg(EventMsg::TurnComplete(event))
+                if event.turn_id == last_turn_id =>
+            {
+                Some(index)
+            }
             RolloutItem::EventMsg(EventMsg::TurnAborted(event))
                 if event.turn_id.as_deref().unwrap_or(active_turn_id) == last_turn_id =>
             {

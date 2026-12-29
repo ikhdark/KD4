@@ -1,3 +1,5 @@
+//! The manage_process/interact tool schema.
+
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
@@ -17,8 +19,6 @@ use super::quiet_on_success_schema;
 
 const INTERACTION_RECOVER_STREAMS_DESCRIPTION: &str =
     "For ordinary polling only, without input, close_stdin, terminate, quiet_on_success or observation-only modes. On a drained exit, recover exact UTF-8 stdout/stderr from the same owner's bounded snapshot, including earlier polls. Check streams_complete; unavailable for retained-history-only results, PTYs, gaps, or more than 1 MiB total. Recovery does not replay input, relaunch, or change this poll's combined display cursor.";
-const INTERACTION_RECORD_BUILD_WAIT_TIMEOUT_DESCRIPTION: &str =
-    "Internal Code Mode acknowledgement of an expired managed-build wait; not a process observation or input operation.";
 const INTERACTION_STATUS_ONLY_DESCRIPTION: &str =
     "Read the current owner's lifecycle snapshot or retained terminal evidence without collecting output, acknowledging bytes, advancing recovery/event cursors, or retiring the handle. Requires the originating incarnation. Expired owners reuse the original durable receipt and output reference, not a dead process handle. Omit input, termination, wait, output-budget and event_filter options. Returns running, exited, uncertain or unavailable; unavailable is not evidence of exit, and exited is not success or complete output delivery. This is not a command receipt for await_command; use ordinary manage_process/interact to collect output.";
 const INTERACTION_EVENT_FILTER_DESCRIPTION: &str =
@@ -33,7 +33,7 @@ const INTERACTION_TERMINATE_DESCRIPTION: &str =
 const INTERACTION_CLOSE_STDIN_DESCRIPTION: &str =
     "True closes piped stdin after previously accepted input, delivering real EOF. Idempotent; later writes fail. Requires empty chars and session_capabilities.close_stdin=true. Cannot combine with terminate, status_only, event_filter or wait_for_output=true. Terminal Ctrl-D is not pipe EOF.";
 const INTERACTION_INCARNATION_DESCRIPTION: &str =
-    "Exact creation identity from the originating session_capabilities.incarnation. Required with session_id for polling, input, and termination; legacy numeric-only handles are rejected.";
+    "Exact creation identity from the originating session_capabilities.incarnation. Required with session_id for polling, input, and termination; a session_id alone is rejected.";
 const INTERACTION_ACKNOWLEDGE_ONLY_DESCRIPTION: &str =
     "For nonempty input to piped stdin, return after the write without waiting for child output. yield_time_ms still bounds delivery. This is not EOF, exit, or proof that the child consumed input; check the interaction error before closing stdin separately.";
 const INTERACTION_WAIT_FOR_OUTPUT_DESCRIPTION: &str =
@@ -101,10 +101,6 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
             JsonSchema::boolean(Some(INTERACTION_RECOVER_STREAMS_DESCRIPTION.into())),
         ),
         (
-            "__codex_record_build_wait_timeout".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_RECORD_BUILD_WAIT_TIMEOUT_DESCRIPTION.into())),
-        ),
-        (
             "status_only".to_string(),
             JsonSchema::boolean(Some(INTERACTION_STATUS_ONLY_DESCRIPTION.into())),
         ),
@@ -157,7 +153,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
                 // The request is an upper bound, not permission to exceed the
                 // owner's configured cap. Accept the standard helper budget;
                 // the process manager still clamps it to max_timeout_ms.
-                max_timeout_ms.max(crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS),
+                max_timeout_ms.max(crate::unified_exec::MAX_BACKGROUND_TERMINAL_TIMEOUT_MS),
             ),
         ),
         (
@@ -183,16 +179,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         output_schema: Some(json!({"anyOf":[
             unified_exec_output_schema(),
             process_event_output_schema(),
-            process_status_output_schema(),
-            {
-                "type":"object",
-                "properties":{
-                    "status_only":{"const":true},
-                    "build_wait_timeout_recorded":{"type":"boolean"}
-                },
-                "required":["status_only","build_wait_timeout_recorded"],
-                "additionalProperties":false
-            }
+            process_status_output_schema()
         ]}).into()),
     })
 }

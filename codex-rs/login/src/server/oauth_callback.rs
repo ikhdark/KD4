@@ -17,8 +17,7 @@ use tracing::warn;
 
 use crate::auth::PreparedAuthCommit;
 use crate::auth::error::oauth_error_category;
-use crate::callback_params::LoginCallbackResult;
-use crate::callback_params::login_callback_result_from_state;
+use crate::callback_params::callback_state_matches;
 use crate::error_page::oauth_callback_error_message;
 use crate::error_page::render_login_error_page;
 use crate::oauth_login::LoginAdmission;
@@ -63,7 +62,6 @@ pub(super) enum HandledRequest {
     Response(CallbackResponse),
     Redirect {
         location: HeaderValue,
-        result: LoginCallbackResult,
         local: bool,
     },
     ResponseAndExit {
@@ -107,10 +105,9 @@ pub(super) async fn process_request(
             let has_code = params.get("code").is_some_and(|code| !code.is_empty());
             let has_state = params.get("state").is_some_and(|state| !state.is_empty());
             let has_error = params.get("error").is_some_and(|error| !error.is_empty());
-            let callback_result = params
+            let state_valid = params
                 .get("state")
-                .and_then(|callback_state| login_callback_result_from_state(callback_state, state));
-            let state_valid = callback_result.is_some();
+                .is_some_and(|callback_state| callback_state_matches(callback_state, state));
             info!(
                 target: super::LOG_TARGET, path = %path,
                 has_code,
@@ -157,7 +154,6 @@ pub(super) async fn process_request(
                     );
                 }
             };
-            let callback_result = callback_result.unwrap_or_default();
 
             match exchange_code_for_tokens(
                 &opts.issuer,
@@ -165,7 +161,6 @@ pub(super) async fn process_request(
                 redirect_uri,
                 pkce,
                 &code,
-                &opts.auth_route_config,
             )
             .await
             {
@@ -208,7 +203,6 @@ pub(super) async fn process_request(
                     match HeaderValue::from_str(url) {
                         Ok(location) => HandledRequest::Redirect {
                             location,
-                            result: callback_result,
                             local: matches!(redirect, LoginSuccessRedirect::Local(_)),
                         },
                         Err(_) => login_error_response(
@@ -244,7 +238,7 @@ pub(super) async fn process_request(
             let body = if use_streamlined_success {
                 include_str!("../assets/success.html")
             } else {
-                include_str!("../assets/success_legacy.html")
+                include_str!("../assets/success_full.html")
             };
             HandledRequest::ResponseAndExit {
                 response: html_response(body.as_bytes().to_vec()),

@@ -1,4 +1,3 @@
-use crate::responses::Reasoning;
 use codex_protocol::models::ResponseItem;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -10,8 +9,6 @@ use serde::ser::SerializeMap;
 pub struct SearchRequest {
     pub id: String,
     pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<Reasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<SearchInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +273,5 @@ pub struct SearchFilters {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SearchResponse {
-    pub encrypted_output: Option<String>,
     pub output: String,
 }

@@ -89,10 +89,10 @@ ignore = [
 # [possible values: any SPDX 3.11 short identifier (+ optional exception)].
 allow = [
     # Apache-2.0 - https://www.apache.org/licenses/LICENSE-2.0
-    # Used by: allocative, anyhow, assert_cmd, assert_matches, async-channel, async-trait, base64, chardetng, chrono, clap, clap_complete, ctor, dirs, dunce, encoding_rs, env_logger, escargot, futures, http, image, indexmap, insta, keyring, lazy_static, libc, log, maplit, multimap, once_cell, opentelemetry, opentelemetry-appender-tracing, opentelemetry-otlp, opentelemetry-semantic-conventions, opentelemetry_sdk, predicates, pretty_assertions, rand, regex-lite, reqwest, serde, serde_json, serde_with, sha1, sha2, shlex, similar, socket2, starlark, supports-color, sys-locale, tempfile, test-log, thiserror, time, tiny_http, toml, toml_edit, unicode-segmentation, url, uuid, webbrowser, wiremock, zeroize
+    # Used by: anyhow, async-channel, base64, chardetng, chrono, clap, clap_complete, dirs, dunce, encoding_rs, futures, http, image, indexmap, log, multimap, opentelemetry, opentelemetry-appender-tracing, opentelemetry-otlp, opentelemetry-semantic-conventions, opentelemetry_sdk, rand, regex-lite, reqwest, serde, serde_json, serde_with, sha1, sha2, shlex, similar, starlark, supports-color, sys-locale, tempfile, thiserror, time, toml, toml_edit, unicode-segmentation, url, uuid, webbrowser
     "Apache-2.0",
     # Apache-2.0 WITH LLVM-exception - https://spdx.org/licenses/LLVM-exception.html
-    # Used by: target-lexicon
+    # Used by: transitive only
     "Apache-2.0 WITH LLVM-exception",
     # BSD-2-Clause - https://opensource.org/license/bsd-2-clause
     # Used by: transitive only
@@ -106,20 +106,17 @@ allow = [
     # CC0-1.0 - https://creativecommons.org/publicdomain/zero/1.0/
     # Used by: dunce, notify
     "CC0-1.0",
-    # CDLA-Permissive-2.0 - https://cdla.dev/permissive-2-0/
-    # Used by: transitive only
-    "CDLA-Permissive-2.0",
     # ISC - https://opensource.org/license/isc-license-txt
     # Used by: transitive only
     "ISC",
     # MIT - https://opensource.org/license/mit
-    # Used by: allocative, anyhow, assert_cmd, assert_matches, async-channel, async-stream, async-trait, axum, base64, bytes, chardetng, chrono, clap, clap_complete, crossterm, ctor, dirs, dotenvy, encoding_rs, env_logger, escargot, futures, http, ignore, image, indexmap, keyring, lazy_static, libc, log, lru, maplit, mime_guess, multimap, once_cell, os_info, owo-colors, path-absolutize, portable-pty, predicates, pretty_assertions, pulldown-cmark, rand, regex-lite, reqwest, rmcp, schemars, serde, serde_json, serde_with, serial_test, sha1, sha2, shlex, socket2, strum, strum_macros, sys-locale, tempfile, test-log, thiserror, time, tiny_http, tokio, tokio-stream, tokio-test, tokio-util, toml, toml_edit, tonic, tracing, tracing-appender, tracing-subscriber, tracing-test, tree-sitter, tree-sitter-bash, tree-sitter-highlight, ts-rs, uds_windows, unicode-segmentation, url, urlencoding, uuid, walkdir, webbrowser, which, wildmatch, wiremock, zeroize
+    # Used by: anyhow, async-channel, axum, base64, bytes, chardetng, chrono, clap, clap_complete, dirs, dotenvy, encoding_rs, futures, http, ignore, image, indexmap, log, lru, mime_guess, multimap, os_info, owo-colors, portable-pty, pulldown-cmark, rand, regex-lite, reqwest, rmcp, schemars, serde, serde_json, serde_with, sha1, sha2, shlex, strum, strum_macros, sys-locale, tempfile, thiserror, time, tokio, tokio-util, toml, toml_edit, tonic, tracing, tracing-appender, tracing-subscriber, tree-sitter, tree-sitter-bash, ts-rs, uds_windows, unicode-segmentation, url, urlencoding, uuid, walkdir, webbrowser, which, wildmatch
     "MIT",
     # MIT-0 - https://opensource.org/license/mit-0
     # Used by: dunce
     "MIT-0",
     # MPL-2.0 - https://www.mozilla.org/MPL/2.0/
-    # Used by: nucleo-matcher
+    # Used by: transitive only
     "MPL-2.0",
     # Unicode-3.0 - https://opensource.org/license/unicode
     # Used by: icu_decimal, icu_locale_core, icu_provider
@@ -212,7 +209,6 @@ deny = [
     # Removing async-trait materially improves debug build times:
     # https://github.com/openai/codex/pull/27304
     { crate = "async-trait", wrappers = [
-        "hickory-proto",
         "opentelemetry-http",
         "pagable",
         "rmcp",

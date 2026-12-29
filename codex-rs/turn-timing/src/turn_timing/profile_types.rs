@@ -20,7 +20,7 @@ pub struct TurnTimingSnapshot {
     pub completed_at_unix_secs: Option<i64>,
     pub duration_ms: Option<i64>,
     pub time_to_first_token_ms: Option<i64>,
-    pub legacy_profile: TurnProfile,
+    pub sampling_profile: TurnProfile,
     pub profile: TurnTimingProfile,
 }
 
@@ -152,7 +152,6 @@ pub struct TimingMilestones {
 #[serde(rename_all = "snake_case")]
 pub enum ConvergenceGuardNotice {
     ProgressAssessment,
-    BatchingAdvice,
     WaitAdvice,
 }
 
@@ -182,7 +181,6 @@ pub struct TimingCounters {
     pub model_retry_count: u32,
     pub tool_call_count: u32,
     pub approval_wait_count: u32,
-    pub permission_wait_count: u32,
     pub user_input_wait_count: u32,
     pub mcp_elicitation_wait_count: u32,
     pub wait_only_generation_count: u32,
@@ -190,7 +188,6 @@ pub struct TimingCounters {
     pub no_progress_directive_count: u32,
     pub proven_loop_activation_count: u32,
     pub progress_assessment_count: u32,
-    pub batching_advice_count: u32,
     pub wait_advice_count: u32,
     pub tool_router_reuse_count: u32,
     pub tool_router_rebuild_count: u32,

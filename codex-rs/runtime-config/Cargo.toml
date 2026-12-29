@@ -20,15 +20,10 @@ codex-models-manager = { workspace = true }
 codex-otel = { workspace = true }
 codex-protocol = { workspace = true }
 codex-rollout = { workspace = true }
-codex-sandboxing = { workspace = true }
 codex-state = { workspace = true }
-codex-thread-store = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-home-dir = { workspace = true }
-codex-utils-path-uri = { workspace = true }
-dunce = { workspace = true }
 rmcp = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }

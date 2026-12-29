@@ -1,4 +1,4 @@
-//! Filter experimental and legacy API variants and prune unreachable local definitions.
+//! Filter experimental API variants and prune unreachable local definitions.
 
 use super::for_each_schema_child;
 use super::for_each_schema_child_mut;
@@ -24,10 +24,8 @@ pub(in crate::export) fn filter_experimental_schema_with_metadata(
     filter_experimental_fields_in_root(bundle, registered_fields);
     filter_experimental_fields_in_definitions(bundle, registered_fields);
     prune_experimental_methods_inner(bundle, methods);
-    for key in ["definitions", "$defs"] {
-        if let Some(definitions) = bundle.get_mut(key).and_then(Value::as_object_mut) {
-            remove_experimental_method_type_definitions_map(definitions, method_types);
-        }
+    if let Some(definitions) = bundle.get_mut("definitions").and_then(Value::as_object_mut) {
+        remove_experimental_method_type_definitions_map(definitions, method_types);
     }
 }
 
@@ -80,7 +78,7 @@ fn describe_stable_sandbox(name: &str, schema: &mut Value) {
         .any(|type_name| definition_matches_type(name, type_name))
         && let Some(description) = schema.pointer_mut("/properties/sandbox/description")
     {
-        *description = "Legacy compatibility view. Use permissionProfile for the effective permissions.".into();
+        *description = "Summary for display. permissionProfile holds the effective permissions.".into();
     }
 }
 
@@ -88,10 +86,8 @@ fn filter_experimental_fields_in_definitions(
     bundle: &mut Value,
     experimental_fields: &[&'static types::ExperimentalField],
 ) {
-    for key in ["definitions", "$defs"] {
-        if let Some(definitions) = bundle.get_mut(key).and_then(Value::as_object_mut) {
-            filter_experimental_fields_in_definitions_map(definitions, experimental_fields);
-        }
+    if let Some(definitions) = bundle.get_mut("definitions").and_then(Value::as_object_mut) {
+        filter_experimental_fields_in_definitions_map(definitions, experimental_fields);
     }
 }
 
@@ -154,7 +150,7 @@ fn prune_experimental_methods_inner(value: &mut Value, experimental_methods: &Ha
             });
         }
     }
-    for_each_schema_child_mut(value, true, &mut |child| {
+    for_each_schema_child_mut(value, &mut |child| {
         prune_experimental_methods_inner(child, experimental_methods);
     });
 }
@@ -255,10 +251,8 @@ fn strip_method_variants_from_json_schema(schema: &mut Value, methods_to_remove:
 
 pub(in crate::export) fn prune_unreachable_local_definitions(schema: &mut Value) {
     let reachable = reachable_local_definitions(schema);
-    for (key, names) in reachable {
-        if let Some(definitions) = schema.get_mut(key).and_then(Value::as_object_mut) {
-            definitions.retain(|name, _| names.contains(name));
-        }
+    if let Some(definitions) = schema.get_mut("definitions").and_then(Value::as_object_mut) {
+        definitions.retain(|name, _| reachable.contains(name));
     }
 }
 
@@ -278,31 +272,26 @@ fn is_method_variant_in_set(value: &Value, methods: &HashSet<&str>) -> bool {
     methods.contains(method)
 }
 
-fn reachable_local_definitions(schema: &Value) -> [(&'static str, HashSet<String>); 2] {
-    const KEYS: [&str; 2] = ["definitions", "$defs"];
-    let mut reachable = KEYS.map(|key| (key, HashSet::new()));
+fn reachable_local_definitions(schema: &Value) -> HashSet<String> {
+    let mut reachable = HashSet::new();
     let mut queue = Vec::new();
 
-    let collect = |value: &Value,
-                   reachable: &mut [(&'static str, HashSet<String>); 2],
-                   queue: &mut Vec<(&'static str, String)>| {
-        let Some(reference) = value.get("$ref").and_then(Value::as_str) else {
-            return;
-        };
-        for (key, names) in reachable {
-            if let Some(name) = local_definition_name(reference, key)
-                && !names.contains(name.as_ref())
-            {
-                let name = name.into_owned();
-                names.insert(name.clone());
-                queue.push((*key, name));
-            }
+    let collect = |value: &Value, reachable: &mut HashSet<String>, queue: &mut Vec<String>| {
+        if let Some(name) = value
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(local_definition_name)
+            && !reachable.contains(name.as_ref())
+        {
+            let name = name.into_owned();
+            reachable.insert(name.clone());
+            queue.push(name);
         }
     };
 
     walk_schema(schema, false, &mut |child| collect(child, &mut reachable, &mut queue));
-    while let Some((key, name)) = queue.pop() {
-        if let Some(definition) = schema.get(key).and_then(|defs| defs.get(&name)) {
+    while let Some(name) = queue.pop() {
+        if let Some(definition) = schema.get("definitions").and_then(|defs| defs.get(&name)) {
             walk_schema(definition, true, &mut |child| {
                 collect(child, &mut reachable, &mut queue);
             });

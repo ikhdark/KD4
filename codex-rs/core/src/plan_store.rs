@@ -1,3 +1,5 @@
+//! The plan store's types, as the session uses them.
+
 pub(crate) use codex_conversation::plan_store::{
     DELEGATION_ROWS_NOT_RESOLVED,
     PlanDelegationObservations,
@@ -8,9 +10,5 @@ pub(crate) use codex_conversation::plan_store::{
     PlanScopeInputs,
     PlanStore,
     PlanToolArgs,
-    PlanToolResponse,
-    PlanUpdateEffect,
-    SCOPE_REDUCTION_QUESTION_PREFIX,
-    checklist_completion_authority,
     plan_revision_with_lineage,
 };

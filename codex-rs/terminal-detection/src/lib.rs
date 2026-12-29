@@ -1,343 +1,56 @@
-//! Terminal detection utilities.
-//!
-//! This module feeds terminal metadata into OpenTelemetry user-agent logging and into
-//! terminal-specific configuration choices in the TUI. Detection only reads the
-//! environment; it must not execute helpers selected by an untrusted PATH.
+//! Names the terminal for the User-Agent header. Only reads the environment;
+//! it must not execute helpers selected by an untrusted PATH.
 
 use std::sync::OnceLock;
 
-mod user_agent;
-
-/// Structured terminal identification data.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TerminalInfo {
-    /// The detected terminal name category.
-    pub name: TerminalName,
-    /// The `TERM_PROGRAM` value when provided by the terminal.
-    pub term_program: Option<String>,
-    /// The terminal version string when available.
-    pub version: Option<String>,
-    /// The `TERM` value when falling back to capability strings.
-    pub term: Option<String>,
-    /// Multiplexer metadata when a terminal multiplexer is active.
-    pub multiplexer: Option<Multiplexer>,
-}
-
-/// Known terminal name categories derived from environment variables.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TerminalName {
-    /// Apple Terminal (Terminal.app).
-    AppleTerminal,
-    /// Ghostty terminal emulator.
-    Ghostty,
-    /// iTerm2 terminal emulator.
-    Iterm2,
-    /// Warp terminal emulator.
-    WarpTerminal,
-    /// Visual Studio Code integrated terminal.
-    VsCode,
-    /// WezTerm terminal emulator.
-    WezTerm,
-    /// kitty terminal emulator.
-    Kitty,
-    /// Alacritty terminal emulator.
-    Alacritty,
-    /// KDE Konsole terminal emulator.
-    Konsole,
-    /// GNOME Terminal emulator.
-    GnomeTerminal,
-    /// VTE backend terminal.
-    Vte,
-    /// Windows Terminal emulator.
-    WindowsTerminal,
-    /// Dumb terminal (TERM=dumb).
-    Dumb,
-    /// Unknown or missing terminal identification.
-    Unknown,
-}
-
-/// Detected terminal multiplexer metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Multiplexer {
-    /// tmux terminal multiplexer.
-    Tmux {
-        /// tmux version string when `TERM_PROGRAM=tmux` is available.
-        ///
-        /// This is derived from `TERM_PROGRAM_VERSION`.
-        version: Option<String>,
-    },
-    /// zellij terminal multiplexer.
-    Zellij {
-        /// Zellij version string when ZELLIJ_VERSION is available.
-        version: Option<String>,
-    },
-}
-
-impl TerminalInfo {
-    /// Creates terminal metadata from detected fields.
-    fn new(
-        name: TerminalName,
-        term_program: Option<String>,
-        version: Option<String>,
-        term: Option<String>,
-        multiplexer: Option<Multiplexer>,
-    ) -> Self {
-        Self {
-            name,
-            term_program,
-            version,
-            term,
-            multiplexer,
-        }
-    }
-
-    /// Creates terminal metadata from a `TERM_PROGRAM` match.
-    fn from_term_program(
-        name: TerminalName,
-        term_program: String,
-        version: Option<String>,
-        multiplexer: Option<Multiplexer>,
-    ) -> Self {
-        Self::new(
-            name,
-            Some(term_program),
-            version,
-            /*term*/ None,
-            multiplexer,
-        )
-    }
-
-    /// Creates terminal metadata from a known terminal name and optional version.
-    fn from_name(
-        name: TerminalName,
-        version: Option<String>,
-        multiplexer: Option<Multiplexer>,
-    ) -> Self {
-        Self::new(
-            name,
-            /*term_program*/ None,
-            version,
-            /*term*/ None,
-            multiplexer,
-        )
-    }
-
-    /// Creates terminal metadata from a `TERM` capability value.
-    fn from_term(term: String, multiplexer: Option<Multiplexer>) -> Self {
-        let name = match term.as_str() {
-            "dumb" => TerminalName::Dumb,
-            "xterm-ghostty" => TerminalName::Ghostty,
-            "wezterm" | "wezterm-mux" => TerminalName::WezTerm,
-            _ => TerminalName::Unknown,
-        };
-        Self::new(
-            name,
-            /*term_program*/ None,
-            /*version*/ None,
-            Some(term),
-            multiplexer,
-        )
-    }
-
-    /// Creates terminal metadata for unknown terminals.
-    fn unknown(multiplexer: Option<Multiplexer>) -> Self {
-        Self::new(
-            TerminalName::Unknown,
-            /*term_program*/ None,
-            /*version*/ None,
-            /*term*/ None,
-            multiplexer,
-        )
-    }
-}
-
-static TERMINAL_INFO: OnceLock<TerminalInfo> = OnceLock::new();
-
-/// Reads environment variables from the running process.
-struct ProcessEnvironment;
-
-impl ProcessEnvironment {
-    /// Returns an environment variable when set.
-    fn var(&self, name: &str) -> Option<String> {
-        match std::env::var(name) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                tracing::warn!("failed to read env var {name}: value not valid UTF-8");
-                None
-            }
-        }
-    }
-
-    /// Returns a non-empty environment variable.
-    fn var_non_empty(&self, name: &str) -> Option<String> {
-        self.var(name).and_then(none_if_whitespace)
-    }
-
-    /// Returns whether an environment variable is set and non-empty.
-    fn has_non_empty(&self, name: &str) -> bool {
-        self.var_non_empty(name).is_some()
-    }
-}
-
 /// Returns a sanitized terminal identifier for User-Agent strings.
 pub fn user_agent() -> String {
-    cached_terminal_info().user_agent_token()
+    static USER_AGENT: OnceLock<String> = OnceLock::new();
+    USER_AGENT
+        .get_or_init(|| sanitize_header_value(detect_terminal()))
+        .clone()
 }
 
-/// Returns structured terminal metadata for the current process.
-pub fn terminal_info() -> TerminalInfo {
-    cached_terminal_info().clone()
-}
-
-fn cached_terminal_info() -> &'static TerminalInfo {
-    TERMINAL_INFO
-        .get_or_init(|| detect_terminal_info_from_env(&ProcessEnvironment))
-}
-
-/// Detects structured terminal metadata from the process environment.
-///
-/// Detection order favors explicit identifiers before falling back to capability strings:
-/// - `TERM_PROGRAM` (plus `TERM_PROGRAM_VERSION`) drives the detected terminal name,
-///   except when it identifies tmux rather than the underlying terminal.
-///   This means `TERM_PROGRAM` can mask later probes (for example `WT_SESSION`).
-/// - Next, nonblank terminal-specific variables (WEZTERM, iTerm2, kitty, etc.)
-///   are checked. `TERM_SESSION_ID` is not terminal-specific.
-/// - Finally, `TERM` is used as the capability fallback.
-fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
-    let term_program = env.var_non_empty("TERM_PROGRAM");
-    let multiplexer = detect_multiplexer(env, term_program.as_deref());
-
-    if let Some(term_program) = term_program
-        && !is_tmux_term_program(&term_program)
-    {
-        let version = env.var_non_empty("TERM_PROGRAM_VERSION");
-        let name = terminal_name_from_term_program(&term_program).unwrap_or(TerminalName::Unknown);
-        return TerminalInfo::from_term_program(name, term_program, version, multiplexer);
+/// Explicit identifiers come first, so `TERM_PROGRAM` can mask later probes
+/// (for example `WT_SESSION`); `TERM` is the capability fallback.
+fn detect_terminal() -> String {
+    if let Some(program) = var_non_empty("TERM_PROGRAM") {
+        return match var_non_empty("TERM_PROGRAM_VERSION") {
+            Some(version) => format!("{program}/{version}"),
+            None => program,
+        };
     }
-
-    if env.has_non_empty("GHOSTTY_RESOURCES_DIR") {
-        return TerminalInfo::from_name(TerminalName::Ghostty, /*version*/ None, multiplexer);
+    if let Some(version) = var_non_empty("WEZTERM_VERSION") {
+        return format!("WezTerm/{version}");
     }
-
-    if let Some(version) = env.var_non_empty("WEZTERM_VERSION") {
-        return TerminalInfo::from_name(TerminalName::WezTerm, Some(version), multiplexer);
-    }
-
-    if env.has_non_empty("ITERM_SESSION_ID")
-        || env.has_non_empty("ITERM_PROFILE")
-        || env.has_non_empty("ITERM_PROFILE_NAME")
-    {
-        return TerminalInfo::from_name(TerminalName::Iterm2, /*version*/ None, multiplexer);
-    }
-
-    let term = env.var_non_empty("TERM");
-    if env.has_non_empty("KITTY_WINDOW_ID")
-        || term.as_ref().is_some_and(|term| term.contains("kitty"))
-    {
-        return TerminalInfo::from_name(TerminalName::Kitty, /*version*/ None, multiplexer);
-    }
-
-    if env.has_non_empty("ALACRITTY_SOCKET")
-        || env.has_non_empty("ALACRITTY_LOG")
+    let term = var_non_empty("TERM");
+    if var_non_empty("ALACRITTY_SOCKET").is_some()
+        || var_non_empty("ALACRITTY_LOG").is_some()
         || term.as_deref() == Some("alacritty")
     {
-        return TerminalInfo::from_name(
-            TerminalName::Alacritty,
-            /*version*/ None,
-            multiplexer,
-        );
+        return "Alacritty".to_string();
     }
-
-    if let Some(version) = env.var_non_empty("KONSOLE_VERSION") {
-        return TerminalInfo::from_name(TerminalName::Konsole, Some(version), multiplexer);
+    if var_non_empty("WT_SESSION").is_some() {
+        return "WindowsTerminal".to_string();
     }
-
-    if env.has_non_empty("GNOME_TERMINAL_SCREEN") {
-        return TerminalInfo::from_name(
-            TerminalName::GnomeTerminal,
-            /*version*/ None,
-            multiplexer,
-        );
-    }
-
-    if let Some(version) = env.var_non_empty("VTE_VERSION") {
-        return TerminalInfo::from_name(TerminalName::Vte, Some(version), multiplexer);
-    }
-
-    if env.has_non_empty("WT_SESSION") {
-        return TerminalInfo::from_name(
-            TerminalName::WindowsTerminal,
-            /*version*/ None,
-            multiplexer,
-        );
-    }
-
-    if let Some(term) = term {
-        return TerminalInfo::from_term(term, multiplexer);
-    }
-
-    TerminalInfo::unknown(multiplexer)
+    term.unwrap_or_else(|| "unknown".to_string())
 }
 
-fn detect_multiplexer(
-    env: &ProcessEnvironment,
-    term_program: Option<&str>,
-) -> Option<Multiplexer> {
-    let explicit_tmux = term_program.is_some_and(is_tmux_term_program);
-    if explicit_tmux || env.has_non_empty("TMUX") || env.has_non_empty("TMUX_PANE") {
-        return Some(Multiplexer::Tmux {
-            version: if explicit_tmux {
-                env.var_non_empty("TERM_PROGRAM_VERSION")
-            } else {
-                None
-            },
-        });
-    }
-
-    if env.has_non_empty("ZELLIJ")
-        || env.has_non_empty("ZELLIJ_SESSION_NAME")
-        || env.has_non_empty("ZELLIJ_VERSION")
-    {
-        return Some(Multiplexer::Zellij {
-            version: env.var_non_empty("ZELLIJ_VERSION"),
-        });
-    }
-
-    None
-}
-
-fn is_tmux_term_program(value: &str) -> bool {
-    value.trim().eq_ignore_ascii_case("tmux")
-}
-
-fn terminal_name_from_term_program(value: &str) -> Option<TerminalName> {
-    let normalized: String = value
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-
-    match normalized.as_str() {
-        "appleterminal" => Some(TerminalName::AppleTerminal),
-        "ghostty" => Some(TerminalName::Ghostty),
-        "iterm" | "iterm2" | "itermapp" => Some(TerminalName::Iterm2),
-        "warp" | "warpterminal" => Some(TerminalName::WarpTerminal),
-        "vscode" => Some(TerminalName::VsCode),
-        "wezterm" => Some(TerminalName::WezTerm),
-        "kitty" => Some(TerminalName::Kitty),
-        "alacritty" => Some(TerminalName::Alacritty),
-        "konsole" => Some(TerminalName::Konsole),
-        "gnometerminal" => Some(TerminalName::GnomeTerminal),
-        "vte" => Some(TerminalName::Vte),
-        "windowsterminal" => Some(TerminalName::WindowsTerminal),
-        "dumb" => Some(TerminalName::Dumb),
-        _ => None,
+fn var_non_empty(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => (!value.trim().is_empty()).then_some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::warn!("failed to read env var {name}: value not valid UTF-8");
+            None
+        }
     }
 }
 
-fn none_if_whitespace(value: String) -> Option<String> {
-    (!value.trim().is_empty()).then_some(value)
+/// Replaces characters that are invalid in User-Agent header values.
+fn sanitize_header_value(value: String) -> String {
+    value.replace(
+        |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')),
+        "_",
+    )
 }
-

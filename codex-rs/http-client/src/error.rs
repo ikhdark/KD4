@@ -47,8 +47,6 @@ pub enum TransportError {
         body: Option<String>,
         retry_after: Option<RetryAfter>,
     },
-    #[error("retry limit reached")]
-    RetryLimit,
     #[error("timeout")]
     Timeout,
     /// The connection deadline elapsed before any model request was sent.
@@ -78,12 +76,4 @@ impl TransportError {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Error)]
-pub enum StreamError {
-    #[error("stream failed: {0}")]
-    Stream(String),
-    #[error("timeout")]
-    Timeout,
 }

@@ -41,8 +41,6 @@ struct RawReadFileArgs {
     #[serde(default)]
     full_snapshot: bool,
     resume_filter: Option<crate::session::resume_inventory::ResumeInventoryFilter>,
-    #[serde(default)]
-    force_fresh: bool,
 }
 
 impl TryFrom<RawReadFileArgs> for ReadFileArgs {
@@ -54,17 +52,6 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         if raw.revision.is_none() && raw.path.contains(['\r', '\n']) {
             return Err(READ_FILE_TAKES_ONE_PATH.into());
         }
-        if raw.intent == Some(ReadIntent::Confined)
-            && (raw.revision.is_some() || raw.encoding.is_some() || raw.if_file_revision.is_some()
-                || raw.path.contains(':') || raw.path.trim().is_empty()
-                || std::path::Path::new(&raw.path).components()
-                    .any(|part| !matches!(part, std::path::Component::Normal(_))))
-        {
-            return Err("confined reads require a cwd-relative file snapshot without parent segments".into());
-        }
-        // Dispatch consumes this flag before replay lookup/storage; the handler
-        // always reads the selected filesystem when it is actually invoked.
-        // Freshness probes also require the exact requested path.
         if let Some(filter) = &raw.resume_filter {
             if raw.path != crate::session::resume_inventory::LOCATOR {
                 return Err("resume_filter is only supported for context:resume-state".into());
@@ -111,11 +98,7 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         }
         Ok(Self {
             path: raw.path,
-            intent: if raw.force_fresh && raw.intent != Some(ReadIntent::Confined) {
-                Some(ReadIntent::Exact)
-            } else {
-                raw.intent
-            },
+            intent: raw.intent,
             revision: raw.revision,
             if_source_hash,
             if_file_revision: raw.if_file_revision,
@@ -127,10 +110,10 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
     }
 }
 
-pub(crate) fn validate_read_file_arguments(arguments: &str) -> Result<(), String> {
+pub(crate) fn validate_read_file_arguments(arguments: &str) -> Result<(), codex_protocol::tool_failure::ToolFailure> {
     parse_read_file_arguments(arguments)
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.failure())
 }
 
 /// The handler's parser, shared with code-mode preflight. A rejected selector
@@ -205,14 +188,13 @@ fn accepted_selector_forms(arguments: &str) -> Option<String> {
 }
 
 /// Use the handler's parser for replay identity, not a second interpretation of
-/// legacy aliases/defaults. Path spelling and selector order remain exact;
+/// its defaults. Path spelling and selector order remain exact;
 /// filesystem identity and authorization still belong to the replay guard.
 pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_json::Value> {
     let args = parse_arguments::<ReadFileArgs>(arguments).ok()?;
     // Mutable revisions must resolve again; workspace replay guards cannot
     // establish Git ref/object identity (nor may they credit current source).
-    // A replay guard cannot prove a fresh no-follow open.
-    if args.confined() || args.path == crate::session::resume_inventory::LOCATOR
+    if args.path == crate::session::resume_inventory::LOCATOR
         || args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR || args.revision.is_some() || args.if_file_revision.is_some() || args.encoding.is_some() {
         return None;
     }
@@ -238,16 +220,12 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
 }
 
 impl ReadFileArgs {
-    pub(super) fn confined(&self) -> bool {
-        self.intent == Some(ReadIntent::Confined)
-    }
-
     pub(super) fn browses_rust_module(&self) -> bool {
         self.path.ends_with(".rs")
-            && ReadIntent::permits_module_lookup(self.intent)
+            && self.intent.is_none()
             && self.revision.is_none() && self.if_source_hash.is_none()
             && self.encoding.is_none() && self.if_file_revision.is_none()
-            && self.selectors.as_ref().map_or(self.intent == Some(ReadIntent::Browse), |selectors| {
+            && self.selectors.as_ref().is_some_and(|selectors| {
                 !selectors.is_empty() && selectors.iter().all(|selector| match selector {
                     FileSelector::Structure(structure::StructureSelector::Symbol { .. })
                     | FileSelector::Exact(ToolOutputSelector::Search { start_byte: 0, .. }) => true,

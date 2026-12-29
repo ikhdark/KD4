@@ -21,12 +21,9 @@ use codex_config::ConfigLayerStackOrdering;
 use codex_execpolicy::AmendError;
 use codex_execpolicy::Decision;
 use codex_execpolicy::Error as ExecPolicyRuleError;
-use codex_execpolicy::MatchOptions;
 use codex_execpolicy::Policy;
 use codex_execpolicy::blocking_append_allow_prefix_rule;
 use codex_protocol::approvals::ExecPolicyAmendment;
-use codex_protocol::models::PermissionProfile;
-use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::protocol::AskForApproval;
 use codex_shell_command::is_dangerous_command::command_might_be_dangerous;
 use codex_shell_command::is_dangerous_command::direct_argv_might_be_dangerous;
@@ -38,7 +35,6 @@ use tokio::task::spawn_blocking;
 use tracing::instrument;
 
 use crate::config::Config;
-use codex_protocol::models::SandboxPermissions;
 use crate::tools::sandboxing::ApprovalPrompt;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -73,17 +69,9 @@ pub(crate) enum ExecPolicyCommandOrigin {
 #[derive(Clone, Copy)]
 pub(crate) struct UnmatchedCommandContext<'a> {
     pub(crate) approval_policy: AskForApproval,
-    pub(crate) permission_profile: &'a PermissionProfile,
-    managed_without_backend: bool,
-    pub(crate) sandbox_permissions: SandboxPermissions,
     pub(crate) command_origin: ExecPolicyCommandOrigin,
+    /// None when the shell that would run the command is not trusted.
     pub(crate) execution_context: Option<(&'a Path, &'a HashMap<String, String>)>,
-}
-
-impl UnmatchedCommandContext<'_> {
-    fn needs_readonly_heuristics(self) -> bool {
-        self.approval_policy == AskForApproval::UnlessTrusted || self.managed_without_backend
-    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -118,7 +106,7 @@ fn exec_policy_config_folders(config_stack: &ConfigLayerStack) -> Vec<AbsolutePa
 
 #[derive(Debug, Error)]
 pub enum ExecPolicyError {
-    #[error("network rules require the removed managed network proxy; refusing to run without enforcement")]
+    #[error("rules files contain network rules, which cannot be enforced here; remove the network rules to run commands")]
     UnsupportedNetworkRules,
     #[error("failed to read rules files from {dir}: {source}")]
     ReadDir {
@@ -165,10 +153,8 @@ pub(crate) struct ExecApprovalRequest<'a> {
     /// This keeps encoded shell payloads executable without hiding their plain
     /// command shape from safety and approval rules.
     pub(crate) command_for_safety: Option<&'a [String]>,
-    pub(crate) execution_context: Option<(&'a Path, &'a HashMap<String, String>)>,
+    pub(crate) execution_context: (&'a Path, &'a HashMap<String, String>),
     pub(crate) approval_policy: AskForApproval,
-    pub(crate) permission_profile: PermissionProfile,
-    pub(crate) sandbox_permissions: SandboxPermissions,
     pub(crate) prefix_rule: Option<Vec<String>>,
 }
 
@@ -216,13 +202,12 @@ impl ExecPolicyManager {
             command_for_safety,
             execution_context,
             approval_policy,
-            permission_profile,
-            sandbox_permissions,
             prefix_rule,
         } = req;
         let command = command.to_vec();
         let command_for_safety = command_for_safety.map(<[String]>::to_vec);
-        let execution_context = execution_context.map(|(cwd, env)| (cwd.to_path_buf(), env.clone()));
+        let (cwd, env) = execution_context;
+        let (cwd, env) = (cwd.to_path_buf(), env.clone());
         let exec_policy = self.current();
         // PowerShell parsing can start a host and synchronously wait for its response.
         // Keep fallback safety parsing and executable resolution in the same worker.
@@ -232,12 +217,8 @@ impl ExecPolicyManager {
                 ExecApprovalRequest {
                     command: &command,
                     command_for_safety: command_for_safety.as_deref(),
-                    execution_context: execution_context
-                        .as_ref()
-                        .map(|(cwd, env)| (cwd.as_path(), env)),
+                    execution_context: (&cwd, &env),
                     approval_policy,
-                    permission_profile,
-                    sandbox_permissions,
                     prefix_rule,
                 },
                 shell_wrapper_is_owned,
@@ -259,8 +240,6 @@ impl ExecPolicyManager {
             command_for_safety,
             execution_context,
             approval_policy,
-            permission_profile,
-            sandbox_permissions,
             prefix_rule,
         } = req;
         let policy_command = if shell_wrapper_is_owned {
@@ -281,16 +260,11 @@ impl ExecPolicyManager {
         };
         let mut unmatched = UnmatchedCommandContext {
             approval_policy,
-            permission_profile: &permission_profile,
-            // Unified exec has no enforcing Windows backend. A managed
-            // filesystem policy alone is not protection.
-            managed_without_backend: profile_has_managed_filesystem_restrictions(&permission_profile),
-            sandbox_permissions,
             command_origin,
-            execution_context,
+            execution_context: Some(execution_context),
         };
-        if unmatched.needs_readonly_heuristics() && command_origin == ExecPolicyCommandOrigin::PowerShell {
-            unmatched.execution_context = execution_context.filter(|(cwd, env)| {
+        if approval_policy == AskForApproval::UnlessTrusted && command_origin == ExecPolicyCommandOrigin::PowerShell {
+            unmatched.execution_context = unmatched.execution_context.filter(|(cwd, env)| {
                 policy_command.first().is_some_and(|shell| {
                     codex_shell_command::powershell::is_trusted_powershell_executable_in_state(
                         shell, cwd, env,
@@ -299,14 +273,15 @@ impl ExecPolicyManager {
             });
         }
         let exec_policy_fallback = |cmd: &[String]| render_decision_for_unmatched_command(cmd, unmatched);
-        let match_options = MatchOptions {
-            resolve_host_executables: true,
-        };
-        let evaluation = exec_policy.check_multiple_with_options(
-            commands.iter(),
-            &exec_policy_fallback,
-            &match_options,
-        );
+        let mut evaluation = exec_policy.check_multiple(commands.iter(), &exec_policy_fallback);
+        // An owned script that was not lowered above stands there as one opaque command.
+        if command_origin == ExecPolicyCommandOrigin::Generic
+            && exec_policy.can_hold_back()
+            && let Some(recognized) =
+                codex_shell_command::powershell::recognized_powershell_commands(policy_command)
+        {
+            evaluation = exec_policy.hold_back(evaluation, &recognized);
+        }
 
         let policy_rule = evaluation.decisive_prefix();
         let proposed_amendment = || {
@@ -321,7 +296,6 @@ impl ExecPolicyManager {
                 exec_policy.as_ref(),
                 &commands,
                 &exec_policy_fallback,
-                &match_options,
             )
             .filter(|amendment| {
                 // A dangerous segment anywhere in the command prevents reuse.
@@ -358,7 +332,7 @@ impl ExecPolicyManager {
                 }
             }
             Decision::Allow => ExecApprovalRequirement::Skip {
-                bypass_sandbox: evaluation.is_explicitly_allowed(),
+                explicitly_allowed: evaluation.is_explicitly_allowed(),
                 proposed_execpolicy_amendment: proposed_amendment(),
             },
         }
@@ -392,19 +366,12 @@ impl ExecPolicyManager {
         spawn_blocking(move || {
             let _update_guard = update_guard;
             let current_policy = policy.load_full();
-            let match_options = MatchOptions {
-                resolve_host_executables: true,
-            };
-            let existing_evaluation = current_policy.check_with_options(
-                &prefix,
-                &|_| Decision::Forbidden,
-                &match_options,
-            );
+            let existing_evaluation = current_policy.check(&prefix, &|_| Decision::Forbidden);
             let updated_policy = if existing_evaluation.is_explicitly_allowed() {
                 None
             } else {
                 let mut updated = current_policy.as_ref().clone();
-                updated.add_prefix_rule(&prefix, Decision::Allow)?;
+                updated.add_allow_prefix_rule(&prefix)?;
                 Some(updated)
             };
             let saved = blocking_append_allow_prefix_rule(&policy_path, &prefix);
@@ -445,14 +412,10 @@ pub(crate) fn render_decision_for_unmatched_command(
 ) -> Decision {
     let UnmatchedCommandContext {
         approval_policy,
-        permission_profile,
-        managed_without_backend,
-        sandbox_permissions,
         command_origin,
         execution_context,
     } = context;
-    let file_system_sandbox_policy = permission_profile.file_system_sandbox_policy();
-    if context.needs_readonly_heuristics()
+    if approval_policy == AskForApproval::UnlessTrusted
         && execution_context.is_some_and(|(cwd, env)| match command_origin {
             ExecPolicyCommandOrigin::Generic => is_known_safe_command_in_state(command, cwd, env),
             ExecPolicyCommandOrigin::DirectArgv => is_known_safe_direct_argv_in_state(command, cwd, env),
@@ -464,69 +427,20 @@ pub(crate) fn render_decision_for_unmatched_command(
         return Decision::Allow;
     }
 
-    // If the command is flagged as dangerous or we have no sandbox protection,
-    // we should never allow it to run without approval.
-    //
-    // We prefer to prompt the user rather than outright forbid the command,
-    // but if the user has explicitly disabled prompts, we must
-    // forbid the command.
-    if policy_command_might_be_dangerous(command, command_origin) || managed_without_backend {
-        return match approval_policy {
-            AskForApproval::Never => {
-                let sandbox_is_explicitly_disabled = matches!(
-                    permission_profile,
-                    PermissionProfile::Disabled | PermissionProfile::External { .. }
-                );
-                if sandbox_is_explicitly_disabled {
-                    // If the sandbox is explicitly disabled, we should allow the command to run
-                    Decision::Allow
-                } else {
-                    Decision::Forbidden
-                }
-            }
-            AskForApproval::OnRequest
-            | AskForApproval::UnlessTrusted
-            | AskForApproval::Granular(_) => Decision::Prompt,
-        };
-    }
-
+    // Commands run with full access, so nothing but a question can hold one back.
     match approval_policy {
-        AskForApproval::Never => {
-            // We allow the command to run, relying on the sandbox for
-            // protection.
-            Decision::Allow
-        }
-        AskForApproval::UnlessTrusted => {
-            // We already checked the unmatched-command safelist and it
-            // returned false, so we must prompt.
-            Decision::Prompt
-        }
+        AskForApproval::Never => Decision::Allow,
+        // The safelist above did not know the command.
+        AskForApproval::UnlessTrusted => Decision::Prompt,
         // Granular controls whether the resulting prompt may be shown, not classification.
         AskForApproval::OnRequest | AskForApproval::Granular(_) => {
-            match file_system_sandbox_policy.kind {
-                FileSystemSandboxKind::Unrestricted | FileSystemSandboxKind::ExternalSandbox => {
-                    Decision::Allow
-                }
-                FileSystemSandboxKind::Restricted => {
-                    if sandbox_permissions.requests_sandbox_override() {
-                        Decision::Prompt
-                    } else {
-                        Decision::Allow
-                    }
-                }
+            if policy_command_might_be_dangerous(command, command_origin) {
+                Decision::Prompt
+            } else {
+                Decision::Allow
             }
         }
     }
-}
-
-pub(crate) fn profile_has_managed_filesystem_restrictions(permission_profile: &PermissionProfile) -> bool {
-    let file_system_sandbox_policy = permission_profile.file_system_sandbox_policy();
-    matches!(permission_profile, PermissionProfile::Managed { .. })
-        && matches!(
-            file_system_sandbox_policy.kind,
-            FileSystemSandboxKind::Restricted
-        )
-        && !file_system_sandbox_policy.has_full_disk_write_access()
 }
 
 fn default_policy_path(codex_home: &Path) -> PathBuf {

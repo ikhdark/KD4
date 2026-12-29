@@ -9,11 +9,6 @@ pub enum FunctionCallError {
     Structured(Box<ToolFailure>),
     #[error("{0}")]
     RespondToModel(String),
-    /// A model-visible refusal of this operation. Refusal does not establish
-    /// that the operation is required to finish the entire turn. Keep the
-    /// distinction from execution failure structured through relay.
-    #[error("{0}")]
-    DeniedToModel(String),
     /// A required operation was refused before it started, for example because
     /// its assignment was revoked. Unlike call-local denial, this is terminal.
     #[error("{0}")]
@@ -25,10 +20,6 @@ pub enum FunctionCallError {
 impl FunctionCallError {
     pub fn structured(failure: ToolFailure) -> Self {
         Self::Structured(Box::new(failure))
-    }
-
-    pub fn response_not_serialized(tool: &str, error: impl std::fmt::Display) -> Self {
-        Self::Fatal(format!("failed to serialize {tool} response: {error}"))
     }
 
     /// A pre-execution denial whose decision owner and scope are known.
@@ -44,14 +35,16 @@ impl FunctionCallError {
         Self::structured(failure)
     }
 
-    /// Preserve legacy diagnostics without guessing effect certainty from text.
+    /// A cancellation that came before anything of the call ran.
+    pub fn cancelled_before_execution(message: &str) -> Self {
+        Self::structured(ToolFailure::no_effects(ToolFailureCode::Cancelled, message))
+    }
+
+    /// Text alone never settles whether the call had effects.
     pub fn failure(&self) -> ToolFailure {
         match self {
             Self::Structured(failure) => (**failure).clone(),
             Self::RespondToModel(message) => ToolFailure::new(ToolFailureCode::Failed, message),
-            Self::DeniedToModel(message) => {
-                ToolFailure::new(ToolFailureCode::PermissionDenied, message)
-            }
             Self::RequiredOperationBlocked(message) => {
                 ToolFailure::no_effects(ToolFailureCode::RequiredOperationBlocked, message)
             }

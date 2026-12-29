@@ -1,9 +1,9 @@
 //! Owns collecting the extension context of one projection.
 
-use codex_extension_api::PromptSlot;
 use codex_protocol::protocol::ContextFragmentDigest;
 
 use super::CONTRIBUTION_SCOPE;
+use super::PromptSlot;
 use super::RenderedFragment;
 use super::context_contribution_index;
 use super::retention::retained_contributions;
@@ -56,8 +56,6 @@ impl Session {
                 contributions.push((format!("{prefix}{index}"), index, fragment));
             }
         }
-        contributions
-            .sort_by_key(|(_, _, fragment)| fragment.slot() != PromptSlot::DeveloperPolicy);
         let rendered_turn_context_fragments = self
             .admit_context_contributions(
                 turn_context,

@@ -21,7 +21,6 @@ struct ColdRecoveryNotices(Vec<ResponseItem>);
 pub(super) struct StartupRolloutFacts {
     pub(super) initial_messages: Option<Vec<EventMsg>>,
     pub(super) mailbox_communication_ids: Vec<codex_protocol::ResponseItemId>,
-    pub(super) mailbox_progress: Vec<InterAgentCommunication>,
     has_prior_user_turns: bool,
     last_token_info: Option<TokenUsageInfo>,
 }
@@ -45,7 +44,6 @@ impl StartupRolloutFacts {
         let mut initial_messages =
             (!matches!(history, InitialHistory::New | InitialHistory::Cleared)).then(Vec::new);
         let mut mailbox_communication_ids = Vec::new();
-        let mut mailbox_progress = Vec::new();
         let mut prior_user_turns = PriorUserTurnTracker::default();
         let mut last_token_info = None;
 
@@ -65,17 +63,6 @@ impl StartupRolloutFacts {
                 RolloutItem::ResponseItem(ResponseItem::AgentMessage { id: Some(id), .. }) => {
                     mailbox_communication_ids.push(id.clone());
                 }
-                RolloutItem::InterAgentCommunicationMetadata { trigger_turn, progress: Some((author, recipient, progress)) }
-                    if matches!(items.get(idx + 1), Some(RolloutItem::ResponseItem(ResponseItem::AgentMessage {
-                        id: Some(_), author: recorded_author, recipient: recorded_recipient, ..
-                    })) if recorded_author == author.as_str() && recorded_recipient == recipient.as_str()) =>
-                {
-                    // A trailing marker without its committed payload is not an
-                    // acknowledgment and must not suppress a sender's retry.
-                    let mut communication = InterAgentCommunication::new(author.clone(), recipient.clone(), Vec::new(), String::new(), *trigger_turn);
-                    communication.progress = Some(progress.clone());
-                    mailbox_progress.push(communication);
-                }
                 _ => {}
             }
         }
@@ -83,7 +70,6 @@ impl StartupRolloutFacts {
         Self {
             initial_messages,
             mailbox_communication_ids,
-            mailbox_progress,
             has_prior_user_turns: prior_user_turns.has_prior_user_turns(),
             last_token_info: last_token_info.cloned(),
         }
@@ -94,7 +80,6 @@ impl StartupRolloutFacts {
 /// the interrupted-turn marker followed by the abort event the live path records.
 fn unfinished_turn_boundary_items(
     rollout_items: &[RolloutItem],
-    turn_context: &TurnContext,
 ) -> Vec<RolloutItem> {
     let Some((turn_id, start)) =
         crate::thread_manager::resumed_rollout_unfinished_turn(rollout_items)
@@ -142,15 +127,11 @@ fn unfinished_turn_boundary_items(
     timing.counters.tool_call_count = calls.len() as u32;
     calls.retain(|call_id| !results.contains(call_id));
     let mut items = Vec::new();
-    if let Some(mut marker) = crate::tasks::unfinished_turn_history_marker(
-        crate::tasks::InterruptedTurnHistoryMarker::from_config(turn_context.config.as_ref()),
-        &calls,
-    ) {
-        if let ResponseItem::Message { content, .. } = &mut marker {
-            content.push(codex_protocol::models::ContentItem::InputText { text: recovery });
-        }
-        items.push(RolloutItem::ResponseItem(marker));
+    let mut marker = crate::tasks::unfinished_turn_history_marker(&calls);
+    if let ResponseItem::Message { content, .. } = &mut marker {
+        content.push(codex_protocol::models::ContentItem::InputText { text: recovery });
     }
+    items.push(RolloutItem::ResponseItem(marker));
     items.push(RolloutItem::EventMsg(EventMsg::TurnAborted(
         TurnAbortedEvent {
             turn_id,
@@ -194,7 +175,7 @@ impl Session {
                 let complete_history =
                     codex_rollout::ensure_rollout_source_integrity(&rollout_items).is_ok();
                 let mut unfinished_turn_boundary = if complete_history {
-                    unfinished_turn_boundary_items(&rollout_items, &turn_context)
+                    unfinished_turn_boundary_items(&rollout_items)
                 } else {
                     // A known gap cannot prove that a turn was unfinished.
                     Vec::new()
@@ -342,17 +323,15 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         rollout_items: &[RolloutItem],
-        invalidate_unified_exec_sessions: bool,
-    ) -> Option<PreviousTurnSettings> {
-        let (previous_turn_settings, notices) = self.apply_rollout_reconstruction_with_marker(
+    ) {
+        let (_, notices) = self.apply_rollout_reconstruction_with_marker(
             turn_context,
             rollout_items,
-            invalidate_unified_exec_sessions,
+            /*invalidate_unified_exec_sessions*/ false,
             /*recovery_marker*/ None,
         )
         .await;
         self.persist_rollout_items(&notices).await;
-        previous_turn_settings
     }
 
     /// Also returns the notices this rebuild added. The caller records them, so
@@ -376,10 +355,7 @@ impl Session {
             world_state_baseline,
             additional_context,
             repository_sources,
-            window_number,
-            first_window_id,
-            previous_window_id,
-            window_id,
+            window,
             window_first_input,
         } = self
             .reconstruct_history_from_rollout(turn_context, rollout_items, recovery_marker)
@@ -437,16 +413,16 @@ impl Session {
             }
         }
         // Keep the recorded rollout unchanged. Prepare its reconstructed history before
-        // installing it, so legacy images are processed once for this resume or fork and
+        // installing it, so recorded images are processed once for this resume or fork and
         // will be processed again if the rollout is reconstructed in a future session.
         // This meets image resizing requirements without modifying persisted rollouts.
         // Those cold decodes run on the bounded blocking stage, not on this task.
         let history = crate::image_preparation::prepare_response_items_async(history).await;
-        super::candidate::restore_unfinished_work(self, rollout_items).await;
         self.services
             .plan_store
             .restore_reconstructed(plan, plan_lineage)
             .await;
+        super::candidate::restore_unfinished_work(self, rollout_items).await;
         if let Some(source_snapshot) = world_state_baseline
             .as_ref()
             .and_then(|snapshot| snapshot.section("agents_md"))
@@ -479,16 +455,9 @@ impl Session {
             if let Some(world_state) = world_state_baseline {
                 state.history.set_world_state_baseline(world_state);
             }
-            let fallback_ids = state.auto_compact_window_ids();
-            let window_id = window_id.unwrap_or(fallback_ids.window_id);
-            state.restore_auto_compact_window(
-                window_number,
-                AutoCompactWindowIds {
-                    first_window_id: first_window_id.unwrap_or(window_id),
-                    previous_window_id,
-                    window_id,
-                },
-            );
+            if let Some(window) = window {
+                state.restore_auto_compact_window(window.number, window.ids);
+            }
             if let Some(first) = window_first_input {
                 state.restore_auto_compact_window_prefill(first);
             }

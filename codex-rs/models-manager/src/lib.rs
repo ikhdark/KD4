@@ -1,14 +1,11 @@
 pub(crate) mod cache;
 mod catalog;
 pub mod manager;
-pub mod model_info;
-mod prompt_resolver;
+mod model_info;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelsManagerConfig {
-    pub tool_output_token_limit: Option<usize>,
     pub base_instructions: Option<String>,
-    pub personality_enabled: bool,
 }
 
 // The workspace uses 0.0.0 for local source builds, not as a protocol capability

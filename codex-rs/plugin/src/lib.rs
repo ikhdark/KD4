@@ -7,7 +7,6 @@ pub mod manifest;
 pub mod mention_syntax;
 mod namespace;
 mod plugin_id;
-mod provider;
 
 pub use apps::AppConnectorId;
 pub use apps::AppDeclaration;
@@ -23,10 +22,6 @@ pub use namespace::find_plugin_manifest_path;
 pub use plugin_id::PluginId;
 pub use plugin_id::PluginIdError;
 pub use plugin_id::validate_plugin_segment;
-pub use provider::PluginResourceLocator;
-pub use provider::ResolvedPlugin;
-pub use provider::ResolvedPluginError;
-pub use provider::ResolvedPluginLocation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginHookSource {

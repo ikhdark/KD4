@@ -8,9 +8,6 @@ mod patch_parents_lease;
 mod snapshot;
 mod walk;
 
-pub use snapshot::FILE_CHANGED_DURING_RANGE_READ;
-
-use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_file_system::NativeFileIdentity;
 use codex_file_system::native_file_identity;
 use std::path::Path;
@@ -34,21 +31,18 @@ const LOG_TARGET: &str = module_path!();
 
 pub const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
-fn file_too_large_error(max_bytes: u64) -> io::Error {
+fn file_too_large_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!("file is too large to read: {max_bytes}-byte read response limit"),
+        format!("file is too large to read: {MAX_READ_FILE_BYTES}-byte read response limit"),
     )
 }
 
 pub static LOCAL_FS: LazyLock<Arc<dyn ExecutorFileSystem>> =
-    LazyLock::new(|| -> Arc<dyn ExecutorFileSystem> { Arc::new(LocalFileSystem::default()) });
+    LazyLock::new(|| -> Arc<dyn ExecutorFileSystem> { Arc::new(LocalFileSystem) });
 
 /// The local disk. Every operation runs with the access of this process.
-#[derive(Clone, Default)]
-pub struct LocalFileSystem {
-    discovery_identity: FileSystemDiscoveryIdentity,
-}
+pub struct LocalFileSystem;
 
 /// Keep the drop guard in the awaiting task: dropping a caller stops queued work
 /// before it starts, and running work at its next cooperative checkpoint.
@@ -105,18 +99,17 @@ fn file_metadata(metadata: &std::fs::Metadata, is_symlink: bool) -> FileMetadata
 pub(crate) async fn read_file_payload_capped<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     metadata_len: u64,
-    max_bytes: u64,
 ) -> io::Result<Vec<u8>> {
-    if metadata_len > max_bytes {
-        return Err(file_too_large_error(max_bytes));
+    if metadata_len > MAX_READ_FILE_BYTES {
+        return Err(file_too_large_error());
     }
     let mut bytes = Vec::with_capacity(metadata_len as usize);
     reader
-        .take(max_bytes.saturating_add(1))
+        .take(MAX_READ_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(file_too_large_error(max_bytes));
+    if bytes.len() as u64 > MAX_READ_FILE_BYTES {
+        return Err(file_too_large_error());
     }
     Ok(bytes)
 }

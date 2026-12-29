@@ -1,12 +1,9 @@
 //! Owns the command action, status or source shown in a command item.
 
-use std::path::PathBuf;
-
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
-use codex_protocol::parse_command::ParsedCommand as CoreParsedCommand;
 use codex_protocol::protocol::ExecCommandSource as CoreExecCommandSource;
 use codex_protocol::protocol::ExecCommandStatus as CoreExecCommandStatus;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -23,7 +20,7 @@ pub enum CommandAction {
         command: String,
         name: String,
         /// Absolute path in the executor's native path convention, not the host's.
-        path: LegacyAppPathString,
+        path: ApiPathString,
     },
     ListFiles {
         command: String,
@@ -37,32 +34,6 @@ pub enum CommandAction {
     Unknown {
         command: String,
     },
-}
-
-impl CommandAction {
-    pub fn into_core(self) -> CoreParsedCommand {
-        match self {
-            CommandAction::Read {
-                command: cmd,
-                name,
-                path,
-            } => CoreParsedCommand::Read {
-                cmd,
-                name,
-                path: PathBuf::from(path.into_string()),
-            },
-            CommandAction::ListFiles { command: cmd, path } => {
-                CoreParsedCommand::ListFiles { cmd, path }
-            }
-            CommandAction::Search {
-                command: cmd,
-                query,
-                path,
-            } => CoreParsedCommand::Search { cmd, query, path },
-            CommandAction::Unknown { command: cmd } => CoreParsedCommand::Unknown { cmd },
-        }
-    }
-
 }
 
 v2_enum_from_core! {
@@ -91,12 +62,8 @@ impl From<&CoreExecCommandStatus> for CommandExecutionStatus {
 }
 
 v2_enum_from_core! {
-    #[derive(Default)]
     pub enum CommandExecutionSource from CoreExecCommandSource {
-        #[default]
-        Agent,
         UserShell,
         UnifiedExecStartup,
-        UnifiedExecInteraction,
     }
 }

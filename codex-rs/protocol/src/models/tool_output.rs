@@ -14,6 +14,9 @@ use ts_rs::TS;
 use super::DEFAULT_IMAGE_DETAIL;
 use super::ImageDetail;
 
+/// `_meta` key of an MCP image block that selects its detail.
+pub const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
+
 /// Responses API compatible content items that can be returned by a tool call.
 /// `input_text` and `input_image` are also accepted as `ContentItem` variants.
 /// `encrypted_content` is specific to function-call output, so this is not a
@@ -74,7 +77,7 @@ impl FunctionCallOutputContentItem {
 /// - image items are ignored
 ///
 /// We use this helper where callers still need a string representation (for
-/// example telemetry previews or legacy string-only output paths) while keeping
+/// example telemetry previews or outputs that can only be text) while keeping
 /// the original multimodal `content_items` as the authoritative payload sent to
 /// the model.
 pub fn function_call_output_content_items_to_text(

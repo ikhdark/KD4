@@ -47,7 +47,7 @@ pub(super) async fn authorize_handle(
             Err(cause) => durable_error = Some(cause),
         }
     }
-    // Legacy numeric-only handles are readable history, not live authority.
+    // A handle without its incarnation is readable history, not live authority.
     // IDs are not reused inside a manager; the creation token additionally
     // prevents persisted values from controlling another runtime's process.
     let incarnation = match args.incarnation {

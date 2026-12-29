@@ -154,17 +154,17 @@ impl StdioServerProcessHandleInner {
             tokio::task::spawn_blocking(move || process.request_terminate())
                 .await
                 .map_err(|error| {
-                    StdioProcessError::internal(format!(
+                    StdioProcessError::Failed(format!(
                         "shutdown uncertain: termination worker failed: {error}"
                     ))
                 })?
                 .map_err(|error| {
-                    StdioProcessError::internal(format!(
+                    StdioProcessError::Failed(format!(
                         "shutdown uncertain: failed to confirm process tree cleanup: {error}"
                     ))
                 })?;
             if !self.process.termination_is_confirmed() {
-                return Err(StdioProcessError::internal(
+                return Err(StdioProcessError::Failed(
                     codex_utils_pty::TREE_SHUTDOWN_UNCONFIRMED.to_string(),
                 ));
             }

@@ -1,17 +1,9 @@
 //! The requirements.toml schema and its source-annotated twin.
 
-mod network;
-mod permissions;
 mod runtime;
 mod sandbox_mode;
 mod source;
 
-pub use self::network::NetworkConstraints;
-pub use self::network::NetworkRequirementsToml;
-pub use self::permissions::FilesystemConstraints;
-pub use self::permissions::FilesystemDenyReadPattern;
-pub use self::permissions::FilesystemRequirementsToml;
-pub use self::permissions::PermissionsRequirementsToml;
 pub use self::runtime::ConfigRequirements;
 pub use self::runtime::ConstrainedWithSource;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -24,13 +16,7 @@ use super::requirements_exec_policy::RequirementsExecPolicyToml;
 use crate::ManagedHooksRequirementsToml;
 use crate::mcp_requirements::McpServerRequirement;
 use crate::mcp_types::AppToolApproval;
-pub use crate::permissions_toml::NetworkDomainPermissionToml;
-pub use crate::permissions_toml::NetworkDomainPermissionsToml;
-pub use crate::permissions_toml::NetworkUnixSocketPermissionToml;
-pub use crate::permissions_toml::NetworkUnixSocketPermissionsToml;
-use crate::types::WindowsSandboxModeToml;
 pub use sandbox_mode::SandboxModeRequirement;
-pub use sandbox_mode::sandbox_mode_requirement_for_permission_profile;
 pub use source::RequirementSource;
 pub use source::Sourced;
 
@@ -93,7 +79,7 @@ impl ComputerUseRequirementsToml {
 
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowsRequirementsToml {
-    pub allowed_sandbox_implementations: Option<Vec<WindowsSandboxModeToml>>,
+    pub allowed_sandbox_implementations: Option<Vec<String>>,
 }
 
 impl WindowsRequirementsToml {
@@ -191,8 +177,8 @@ pub struct ConfigRequirementsToml {
     pub rules: Option<RequirementsExecPolicyToml>,
     pub enforce_residency: Option<ResidencyRequirement>,
     #[serde(rename = "experimental_network")]
-    pub network: Option<NetworkRequirementsToml>,
-    pub permissions: Option<PermissionsRequirementsToml>,
+    pub network: Option<toml::Table>,
+    pub permissions: Option<toml::Table>,
     pub models: Option<ModelsRequirementsToml>,
 }
 
@@ -248,8 +234,8 @@ pub struct ConfigRequirementsWithSources {
     pub apps: Option<Sourced<AppsRequirementsToml>>,
     pub rules: Option<Sourced<RequirementsExecPolicyToml>>,
     pub enforce_residency: Option<Sourced<ResidencyRequirement>>,
-    pub network: Option<Sourced<NetworkRequirementsToml>>,
-    pub permissions: Option<Sourced<PermissionsRequirementsToml>>,
+    pub network: Option<Sourced<toml::Table>>,
+    pub permissions: Option<Sourced<toml::Table>>,
     pub models: Option<Sourced<ModelsRequirementsToml>>,
 }
 

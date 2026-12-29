@@ -137,7 +137,7 @@ impl TurnTimingStateInner {
             current_relevant_state_fingerprint: self.current_relevant_state_fingerprint.clone(),
             current_failure_fingerprint: self.current_failure_fingerprint.clone(),
             next_attempt_kind: self.next_attempt_kind,
-            legacy: self.legacy.clone(),
+            sampling_profile: self.sampling_profile.clone(),
             completed_snapshot: self.completed_snapshot.clone(),
             attributed_client_union_ns: self.attributed_client_union_ns,
             client_critical_phases: self.client_critical_phases.clone(),

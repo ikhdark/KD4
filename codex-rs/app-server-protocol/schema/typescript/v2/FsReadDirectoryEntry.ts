@@ -7,9 +7,7 @@
  */
 export type FsReadDirectoryEntry = {
 /**
- * Direct child entry name only, not an absolute or relative path. Names
- * follow the server filesystem's rules (for example, on POSIX a backslash
- * is a literal character, not a separator).
+ * Direct child entry name only, not an absolute or relative path.
  */
 fileName: string,
 /**

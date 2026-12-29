@@ -76,7 +76,7 @@ pub(crate) fn normalized_project_lookup_keys(path: &Path) -> Vec<String> {
 
 /// Preserves path case and drops a Windows verbatim prefix wherever the ordinary
 /// spelling names the same location. The canonical key therefore stays in the `C:\...` form users
-/// write, and `\\?\` keys persisted by earlier builds still match.
+/// write, and a key with the `\\?\` prefix matches it.
 pub(crate) fn normalize_project_lookup_key(key: &str) -> String {
     normalize_for_native_workdir(key)
         .to_string_lossy()

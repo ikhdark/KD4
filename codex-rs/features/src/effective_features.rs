@@ -1,8 +1,7 @@
 //! Owns the effective set of enabled features.
 
 use super::Feature;
-use super::Stage;
-use super::canonical_feature_for_key;
+use super::feature_for_key;
 use super::features_toml::FeaturesToml;
 use crate::FEATURES;
 
@@ -46,12 +45,9 @@ impl Features {
         }
     }
 
-    /// Emit non-default public feature states without selecting a telemetry transport.
+    /// Emit non-default feature states without selecting a telemetry transport.
     pub fn emit_metrics(&self, mut emit: impl FnMut(&'static str, bool)) {
         for feature in FEATURES {
-            if matches!(feature.stage, Stage::Internal) {
-                continue;
-            }
             let enabled = self.enabled(feature.id);
             if enabled != feature.default_enabled {
                 emit(feature.key, enabled);
@@ -63,10 +59,7 @@ impl Features {
     pub fn from_toml(config: Option<&FeaturesToml>) -> Self {
         let mut features = Self::with_defaults();
         for (key, enabled) in config.into_iter().flat_map(FeaturesToml::iter_entries) {
-            match canonical_feature_for_key(key) {
-                Some(feature) if matches!(feature.stage(), Stage::Internal) => {
-                    tracing::warn!(target: super::LOG_TARGET, "internal feature key cannot be set in user config: {key}");
-                }
+            match feature_for_key(key) {
                 Some(feature) => {
                     features.set_enabled(feature, enabled);
                 }

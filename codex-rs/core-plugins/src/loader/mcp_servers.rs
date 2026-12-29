@@ -15,7 +15,8 @@ use crate::manifest::PluginManifestPaths;
 
 const MANIFEST_MCP_OBJECT_INVALID: &str = "failed to parse plugin manifest MCP object";
 
-const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
+/// Where a plugin keeps its MCP servers when its manifest names no path.
+pub const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
 
 fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
     config.enabled = policy.enabled;
@@ -44,16 +45,6 @@ fn plugin_mcp_config_paths(
         return Ok(vec![path.clone()]);
     }
     default_config_path(plugin_root, DEFAULT_MCP_CONFIG_FILE)
-}
-
-pub(crate) async fn load_plugin_mcp_servers_from_manifest(
-    plugin_root: &Path,
-    manifest_paths: &PluginManifestPaths,
-    plugin_policy: Option<&HashMap<String, PluginMcpServerConfig>>,
-) -> HashMap<String, McpServerConfig> {
-    discover_plugin_mcp_servers_from_manifest(plugin_root, manifest_paths, plugin_policy)
-        .await
-        .mcp_servers
 }
 
 pub(crate) async fn discover_plugin_mcp_servers_from_manifest(

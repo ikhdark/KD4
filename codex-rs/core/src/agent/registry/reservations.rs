@@ -3,8 +3,11 @@ use rand::prelude::IndexedRandom;
 use rand::prelude::IteratorRandom;
 use std::collections::hash_map::Entry;
 
+const TAKEN_AGENT_PATH_ACTION: &str =
+    "Choose another task_name, or continue that agent with followup_task.";
+
 fn agent_path_exists(path: &str) -> CodexErr {
-    CodexErr::UnsupportedOperation(format!("agent path `{path}` already exists"))
+    CodexErr::UnsupportedOperation(format!("agent path `{path}` is already used in this session. {TAKEN_AGENT_PATH_ACTION}"))
 }
 
 impl AgentRegistry {

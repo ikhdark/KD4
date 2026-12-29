@@ -66,8 +66,6 @@ pub(crate) struct AgentsMdObservation {
 struct AgentsMdEnvironmentKey {
     cwd: AbsolutePathBuf,
     owner_id: String,
-    environment_id: String,
-    environment_identity: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,7 +75,6 @@ struct AgentsMdCacheKey {
     ready: Option<AgentsMdEnvironmentKey>,
     starting_cwd: Option<AbsolutePathBuf>,
     project_doc_max_bytes: usize,
-    fallback_filenames: Vec<String>,
     project_root_markers: Vec<String>,
 }
 
@@ -86,31 +83,18 @@ impl AgentsMdCacheKey {
     /// aggregate without matching evidence remains an opaque original-scope
     /// fallback; it must not seed the current environment's source cache.
     fn persisted_scope(&self) -> serde_json::Value {
-        // Keep the existing persisted shape readable without making these
-        // serialized scopes execution selectors.
-        let ready = self.ready.iter().map(|workspace| {
-            (
-                serde_json::json!({
-                    "environment_id": workspace.environment_id,
-                    "cwd": PathUri::from_abs_path(&workspace.cwd),
-                }),
-                &workspace.owner_id,
-            )
-        });
-        let starting = self.starting_cwd.iter().map(|cwd| {
-            serde_json::json!({
-                "environment_id": codex_exec_server::LOCAL_ENVIRONMENT_ID,
-                "cwd": PathUri::from_abs_path(cwd),
-            })
-        });
         serde_json::json!({
             "version": 1,
             "active_cwd": self.active_cwd,
             "environment_generation": self.environment_generation,
-            "ready_environments": ready.collect::<Vec<_>>(),
-            "starting_environments": starting.collect::<Vec<_>>(),
+            "ready": self.ready.as_ref().map(|workspace| {
+                serde_json::json!({
+                    "cwd": PathUri::from_abs_path(&workspace.cwd),
+                    "owner_id": workspace.owner_id,
+                })
+            }),
+            "starting_cwd": self.starting_cwd.as_ref().map(PathUri::from_abs_path),
             "project_doc_max_bytes": self.project_doc_max_bytes,
-            "fallback_filenames": self.fallback_filenames,
             "project_root_markers": self.project_root_markers,
         })
     }
@@ -126,19 +110,16 @@ impl AgentsMdCacheKey {
             ready: environments.primary().map(|environment| AgentsMdEnvironmentKey {
                 cwd: environment.native_cwd().clone(),
                 owner_id: environment.owner_id(),
-                environment_id: environment.environment_id.clone(),
-                environment_identity: Arc::as_ptr(&environment.environment).cast::<()>() as usize,
             }),
             starting_cwd: environments.starting().map(|workspace| workspace.cwd.clone()),
             project_doc_max_bytes: config.project_doc_max_bytes,
-            fallback_filenames: config.project_doc_fallback_filenames.clone(),
             project_root_markers: project_root_markers.to_vec(),
         }
     }
 }
 
 impl AgentsMdCache {
-    fn unverified_recovery_observation(&self, freshness: AgentsMdFreshness) -> AgentsMdObservation {
+    fn unverified_recovery_observation(&self) -> AgentsMdObservation {
         let loaded = self
             .loaded
             .as_ref()
@@ -154,7 +135,7 @@ impl AgentsMdCache {
         AgentsMdObservation {
             loaded,
             stable_context,
-            freshness,
+            freshness: AgentsMdFreshness::CachedFallback,
             unread_sources_notice: None,
             nested: self.nested.without_coverage(),
         }
@@ -357,7 +338,7 @@ impl AgentsMdManager {
         if let Ok(cache) = self.cache.try_lock()
             && cache.key.as_ref() == Some(&key)
         {
-            return cache.unverified_recovery_observation(AgentsMdFreshness::CachedFallback);
+            return cache.unverified_recovery_observation();
         }
         let loaded = self.user_instructions.as_ref().map(|instructions| {
             Arc::new(LoadedAgentsMd::new_user(
@@ -534,7 +515,7 @@ impl AgentsMdManager {
             .as_ref()
             .is_some_and(|loaded| loaded.has_unverified_omission_receipt(verified.as_deref()))
         {
-            return cache.unverified_recovery_observation(AgentsMdFreshness::CachedFallback);
+            return cache.unverified_recovery_observation();
         }
         cache.cached_observation(AgentsMdFreshness::CachedFallback)
     }
@@ -552,12 +533,11 @@ impl AgentsMdManager {
             .await
     }
 
-    /// Note a file that read_file delivered from the session's environment.
+    /// Note a workspace file that read_file delivered.
     pub(crate) fn note_read(
         &self,
         config: &Config,
         environments: &TurnEnvironmentSnapshot,
-        environment_id: &str,
         path: &str,
     ) {
         if config.project_doc_max_bytes == 0 {
@@ -566,12 +546,8 @@ impl AgentsMdManager {
         // A read-only tool can finish startup without changing its frozen
         // sampling snapshot. Do not wait again or consult a newer workspace.
         let primary = environments.primary();
-        let local_read = match primary {
-            Some(environment) => environment.environment_id == environment_id,
-            None => environments.starting().is_some()
-                && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID,
-        };
-        if local_read && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(path) {
+        if (primary.is_some() || environments.starting().is_some())
+            && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(path) {
             self.nested.note_read(environments.generation, primary, &path);
         }
     }
@@ -585,7 +561,7 @@ impl AgentsMdManager {
     ) {
         if config.project_doc_max_bytes > 0 {
             for path in paths {
-                self.nested.note_edit(config, environment, &environment.native_cwd().join(path));
+                self.nested.note_edit(environment, &environment.native_cwd().join(path));
             }
         }
     }

@@ -15,13 +15,12 @@ use codex_install_context::InstallMethod;
 use super::CheckStatus;
 use super::DoctorCheck;
 use super::DoctorIssue;
-use super::push_path_detail;
+use super::push_current_executable_detail;
 pub(super) use npm_root::NpmCheckContext;
 pub(super) use npm_root::NpmRootCheck;
 pub(super) use npm_root::npm_global_root_check;
 use crate::doctor::probe_command::run_command_with_timeout;
 use crate::doctor::probe_command::successful_command_stdout;
-use crate::doctor::runtime::CURRENT_EXECUTABLE_LABEL;
 
 pub(super) const IGNORED_LAUNCH_ENV: &str =
     "ignored inherited package-manager launch env for cargo-built binary";
@@ -38,7 +37,7 @@ const INSTALL_DISCOVERY_INCOMPLETE: &str = "Installation discovery reported inco
 pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
     let mut details = Vec::new();
     let current_exe = env::current_exe().ok();
-    push_path_detail(&mut details, CURRENT_EXECUTABLE_LABEL, current_exe.as_deref());
+    push_current_executable_detail(&mut details, current_exe.as_deref());
     let inherited_managed_env = inherited_managed_env_for_cargo_binary(current_exe.as_deref());
     let install_context = doctor_install_context(current_exe.as_deref());
     details.push(format!(
@@ -62,11 +61,10 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
         "{MANAGED_BY_PNPM_LABEL}: {}",
         env::var_os("CODEX_MANAGED_BY_PNPM").is_some()
     ));
-    push_env_path_detail(
-        &mut details,
-        MANAGED_PACKAGE_ROOT_LABEL,
-        "CODEX_MANAGED_PACKAGE_ROOT",
-    );
+    details.push(match env::var_os("CODEX_MANAGED_PACKAGE_ROOT") {
+        Some(path) => format!("{MANAGED_PACKAGE_ROOT_LABEL}: {}", PathBuf::from(path).display()),
+        None => format!("{MANAGED_PACKAGE_ROOT_LABEL}: not set"),
+    });
 
     let discovery_issues = InstallContext::current_discovery_issues().iter()
         .filter(|issue| !inherited_managed_env || !matches!(issue, InstallDiscoveryIssue::ConflictingPackageManagers))
@@ -94,24 +92,21 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
         }
         Err(err) => {
             details.push(format!("PATH codex probe: failed ({err})"));
-            // The Windows where utility is not expected on other platforms.
-            if cfg!(windows) {
-                status = CheckStatus::Warning;
-                summary = "Codex entries on PATH could not be checked".to_string();
-                path_probe_issue = Some(
-                    DoctorIssue::new(CheckStatus::Warning, "where codex probe failed")
-                        .measured(err)
-                        .expected("where codex returns matches or a no-match result")
-                        .remedy("Verify that where.exe is available and can search PATH.")
-                        .field("PATH codex probe"),
-                );
-            }
+            status = CheckStatus::Warning;
+            summary = "Codex entries on PATH could not be checked".to_string();
+            path_probe_issue = Some(
+                DoctorIssue::new("where codex probe failed")
+                    .measured(err)
+                    .expected("where codex returns matches or a no-match result")
+                    .remedy("Verify that where.exe is available and can search PATH.")
+                    .field("PATH codex probe"),
+            );
         }
     }
 
     let mut check = DoctorCheck::new("installation", "install", status, summary).details(details);
     for issue in discovery_issues {
-        check = check.issue(DoctorIssue::new(CheckStatus::Warning, issue.to_string()));
+        check = check.issue(DoctorIssue::new(issue.to_string()));
     }
     if let Some(issue) = path_probe_issue {
         check = check.issue(issue);
@@ -160,27 +155,9 @@ fn inherited_managed_env_for_cargo_binary(current_exe: Option<&Path>) -> bool {
 
 pub(super) fn describe_install_context(context: &InstallContext) -> String {
     match &context.method {
-        InstallMethod::Standalone {
-            release_dir,
-            resources_dir,
-        } => match &context.package_layout {
-            Some(package_layout) => {
-                let resources = display_optional_path(package_layout.resources_dir.as_deref());
-                let path = display_optional_path(package_layout.path_dir.as_deref());
-                format!(
-                    "standalone (windows, package {}, bin {}, resources {resources}, path {path})",
-                    package_layout.package_dir.display(),
-                    package_layout.bin_dir.display()
-                )
-            }
-            None => {
-                let resources = display_optional_path(resources_dir.as_deref());
-                format!(
-                    "standalone (windows, release {}, resources {resources})",
-                    release_dir.display()
-                )
-            }
-        },
+        InstallMethod::Standalone { .. } => {
+            describe_method_with_package_layout("standalone", context.package_layout.as_ref())
+        }
         InstallMethod::Npm => {
             describe_method_with_package_layout("npm", context.package_layout.as_ref())
         }
@@ -221,8 +198,8 @@ fn display_optional_path(path: Option<&Path>) -> String {
 
 fn codex_path_entries() -> Result<Vec<String>, String> {
     let output = run_command_with_timeout("where", ["codex"], Duration::from_secs(5))?;
-    // Windows where.exe reports no matches with exit code 1.
-    if cfg!(windows) && output.status.code() == Some(1) {
+    // where.exe reports no matches with exit code 1.
+    if output.status.code() == Some(1) {
         return Ok(Vec::new());
     }
     Ok(successful_command_stdout(output)?
@@ -231,11 +208,4 @@ fn codex_path_entries() -> Result<Vec<String>, String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect())
-}
-
-fn push_env_path_detail(details: &mut Vec<String>, label: &str, name: &str) {
-    match env::var_os(name) {
-        Some(path) => details.push(format!("{label}: {}", PathBuf::from(path).display())),
-        None => details.push(format!("{label}: not set")),
-    }
 }

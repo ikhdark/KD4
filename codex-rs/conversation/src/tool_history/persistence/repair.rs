@@ -8,8 +8,6 @@ use crate::tool_history::persistence::corrupt_ledger_quarantine_path;
 use crate::tool_history::persistence::rename_tool_history_for_quarantine;
 use crate::tool_history::persistence::replay::ToolHistoryRecoverySource;
 use crate::tool_history::persistence::replay::read_tool_history_source_digest;
-use crate::tool_history::persistence::sync_tool_history_ledger_directory;
-use super::NO_PARENT_DIRECTORY;
 
 pub(in crate::tool_history::persistence) fn repair_tool_history_snapshot(
     ledger_path: &Path,
@@ -31,19 +29,14 @@ pub(in crate::tool_history::persistence) fn repair_tool_history_snapshot(
                     let quarantine_path = corrupt_ledger_quarantine_path(path);
                     rename_tool_history_for_quarantine(path, &quarantine_path)
                         .map_err(|error| error.to_string())
-                        .and_then(|()| {
+                        .map(|()| {
                             let original = std::mem::replace(path, quarantine_path);
-                            let directory = path.parent().ok_or_else(|| {
-                                NO_PARENT_DIRECTORY.to_string()
-                            })?;
-                            sync_tool_history_ledger_directory(directory)?;
                             *error = format!(
                                 "{error}; quarantined from {} to {}",
                                 original.display(),
                                 path.display()
                             );
                             *source_retired = true;
-                            Ok(())
                         })
                 }
                 Ok(_) => return None,

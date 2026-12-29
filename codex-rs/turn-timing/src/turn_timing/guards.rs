@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use codex_api::ResponseEvent;
 
-use super::legacy::LegacyPhase;
+use super::sampling_profile::ProfilePhase;
 use super::ClientCriticalPhaseTiming;
 use super::MAX_MODEL_REQUEST_TIMINGS;
 use super::TurnTimingState;
@@ -46,11 +46,11 @@ fn decrement(counter: &mut u32) -> bool {
 
 impl TurnTimingState {
     pub fn begin_sampling(self: &Arc<Self>) -> TurnTimingGuard {
-        self.begin_guard(GuardKind::LegacySampling)
+        self.begin_guard(GuardKind::ProfileSampling)
     }
 
     pub fn begin_tool_blocking(self: &Arc<Self>) -> TurnTimingGuard {
-        self.begin_guard(GuardKind::LegacyToolBlocking)
+        self.begin_guard(GuardKind::ProfileToolBlocking)
     }
 
     pub fn begin_model_stream_wait(self: &Arc<Self>) -> TurnTimingGuard {
@@ -152,15 +152,7 @@ impl TurnTimingState {
         self: &Arc<Self>,
         preparation: &'a mut Option<TurnTimingGuard>,
     ) -> TurnPreparationPhaseGuard<'a> {
-        self.begin_phase_outside_preparation(preparation, TurnLocalPhase::StartupPrewarmWait)
-    }
-
-    fn begin_phase_outside_preparation<'a>(
-        self: &Arc<Self>,
-        preparation: &'a mut Option<TurnTimingGuard>,
-        phase: TurnLocalPhase,
-    ) -> TurnPreparationPhaseGuard<'a> {
-        debug_assert_ne!(phase, TurnLocalPhase::Preparation);
+        let phase = TurnLocalPhase::StartupPrewarmWait;
         let mut prior_preparation = preparation.take().filter(|guard| guard.active);
         let phase_guard = if let Some(prior_preparation) = &mut prior_preparation {
             debug_assert!(Arc::ptr_eq(&prior_preparation.timing, self));
@@ -237,17 +229,17 @@ impl TurnTimingStateInner {
             return false;
         }
         match kind {
-            GuardKind::LegacySampling => {
-                if !self.legacy.begin(now_ns, LegacyPhase::Sampling) {
-                    if self.legacy.active_phase == Some(LegacyPhase::Sampling) {
+            GuardKind::ProfileSampling => {
+                if !self.sampling_profile.begin(now_ns, ProfilePhase::Sampling) {
+                    if self.sampling_profile.active_phase == Some(ProfilePhase::Sampling) {
                         self.invalid_transition();
                     }
                     return false;
                 }
             }
-            GuardKind::LegacyToolBlocking => {
-                if !self.legacy.begin(now_ns, LegacyPhase::ToolBlocking) {
-                    if self.legacy.active_phase == Some(LegacyPhase::ToolBlocking) {
+            GuardKind::ProfileToolBlocking => {
+                if !self.sampling_profile.begin(now_ns, ProfilePhase::ToolBlocking) {
+                    if self.sampling_profile.active_phase == Some(ProfilePhase::ToolBlocking) {
                         self.invalid_transition();
                     }
                     return false;
@@ -305,8 +297,8 @@ impl TurnTimingStateInner {
         }
         self.advance(now_ns);
         let valid = match kind {
-            GuardKind::LegacySampling => self.legacy.end(now_ns, LegacyPhase::Sampling),
-            GuardKind::LegacyToolBlocking => self.legacy.end(now_ns, LegacyPhase::ToolBlocking),
+            GuardKind::ProfileSampling => self.sampling_profile.end(now_ns, ProfilePhase::Sampling),
+            GuardKind::ProfileToolBlocking => self.sampling_profile.end(now_ns, ProfilePhase::ToolBlocking),
             GuardKind::ModelRequestWait => {
                 self.pending_request_setup = None;
                 // The dispatched attempt still owns stream delivery. Only a terminal
@@ -385,7 +377,6 @@ impl TurnTimingStateInner {
     fn increment_wait_count(&mut self, kind: InteractiveWaitKind) {
         let counter = match kind {
             InteractiveWaitKind::Approval => &mut self.counters.approval_wait_count,
-            InteractiveWaitKind::Permission => &mut self.counters.permission_wait_count,
             InteractiveWaitKind::UserInput => &mut self.counters.user_input_wait_count,
             InteractiveWaitKind::McpElicitation => &mut self.counters.mcp_elicitation_wait_count,
         };
@@ -422,8 +413,8 @@ impl TurnTimingStateInner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GuardKind {
-    LegacySampling,
-    LegacyToolBlocking,
+    ProfileSampling,
+    ProfileToolBlocking,
     ModelRequestWait,
     ModelStreamWait,
     ModelStreamProcessing,
@@ -437,7 +428,6 @@ pub(super) enum GuardKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InteractiveWaitKind {
     Approval,
-    Permission,
     UserInput,
     McpElicitation,
 }

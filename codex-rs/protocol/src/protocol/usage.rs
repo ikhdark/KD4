@@ -28,11 +28,11 @@ pub struct TokenUsage {
     #[ts(type = "number")]
     pub total_tokens: i64,
     /// Known receipt sums, not a claim that unobserved provider work was free.
-    /// Absent on old records: component availability is unknown.
+    /// Absent when component availability is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage: Option<TokenUsageCoverage>,
-    /// Delta bookkeeping for mixed legacy/current totals. Their lifetime
+    /// Delta bookkeeping for totals that include usage without a receipt. Their lifetime
     /// coverage remains unknown, including to readers that do not know this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -73,7 +73,7 @@ impl TokenUsageIntervalCoverage {
 pub struct TokenUsageCoverage {
     #[ts(type = "number")]
     pub receipts: u64,
-    /// Whole usage objects received. None preserves legacy coverage uncertainty.
+    /// Whole usage objects received. None means their number is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub reported_receipts: Option<u64>,
@@ -254,17 +254,8 @@ impl TokenUsageInfo {
     }
 
     fn context_baseline(&self) -> Option<i64> {
-        let last = &self.last_token_usage;
         self.estimated_context_tokens
-            .or_else(|| Self::reported_context_tokens(last))
-            .or_else(|| {
-                // Older snapshots lack coverage. Keep their nonempty historical
-                // estimate without treating a default zero as observed context.
-                (last.coverage.is_none()
-                    && last.interval_coverage.is_none()
-                    && last.total_tokens > 0)
-                    .then_some(last.total_tokens)
-            })
+            .or_else(|| Self::reported_context_tokens(&self.last_token_usage))
     }
 
     fn reported_context_tokens(last: &TokenUsage) -> Option<i64> {
@@ -299,8 +290,8 @@ impl TokenUsageInfo {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TokenCountEvent {
-    /// Origin of this observation, not of the cumulative ledger. Older rows,
-    /// aggregate snapshots and quota-only updates have no attempt source.
+    /// Origin of this observation, not of the cumulative ledger. Aggregate
+    /// snapshots and quota-only updates have no attempt source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub usage_source: Option<String>,
@@ -481,8 +472,8 @@ impl TokenUsage {
                 && before.interval_coverage.is_none()
                 && before_totals == [0; 5]
             {
-                // Keep the empty-default baseline compatibility case for
-                // all-tracked usage. Without earlier interval bookkeeping,
+                // An empty baseline has nothing to cancel, so all-tracked
+                // usage counts in full. Without earlier interval bookkeeping,
                 // an opaque subtotal cannot otherwise be canceled safely.
                 delta.coverage = Some(after.tracked);
             }

@@ -1,3 +1,5 @@
+//! Dispatches the nested calls of a cell to the turn that owns it.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -8,7 +10,6 @@ use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSessionDelegate;
 use codex_code_mode::NestedCancellation;
-use codex_code_mode::NotificationFuture;
 use codex_code_mode::ToolInvocationFuture;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -17,7 +18,6 @@ use codex_verification::ledger::Ledger;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::agents_md::NestedObservation;
 use crate::session::step_context::StepContext;
@@ -285,8 +285,6 @@ fn nested_tool_cancelled(cell_id: &CellId, admitted: bool) -> String {
     ).model_message()
 }
 
-const NOTIFICATION_CANCELLED: &str = "code mode notification cancelled";
-
 impl CodeModeSessionDelegate for CodeModeDispatchBroker {
     fn invoke_tool<'a>(
         &'a self,
@@ -308,7 +306,7 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 biased;
                 _ = cancellation_token.cancelled() => return Err(nested_tool_cancelled(&cell_id, /*admitted*/ false)),
                 sent = self.dispatch_tx
-                .send(DispatchMessage::InvokeTool {
+                .send(DispatchMessage {
                     invocation: Box::new(invocation),
                     cancellation: cancellation.clone(),
                     enqueued_at: Instant::now(),
@@ -331,40 +329,6 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 },
                 _ = cancellation_token.cancelled() => {
                     Err(nested_tool_cancelled(&cell_id, /*admitted*/ true))
-                }
-            }
-        })
-    }
-
-    fn notify<'a>(
-        &'a self,
-        call_id: String,
-        cell_id: CellId,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> NotificationFuture<'a> {
-        Box::pin(async move {
-            if cancellation_token.is_cancelled() {
-                return Err(NOTIFICATION_CANCELLED.to_string());
-            }
-            let (response_tx, response_rx) = oneshot::channel();
-            tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => return Err(NOTIFICATION_CANCELLED.to_string()),
-                sent = self.dispatch_tx
-                .send(DispatchMessage::Notify {
-                    call_id,
-                    cell_id,
-                    text,
-                    cancellation_token: cancellation_token.clone(),
-                    response_tx,
-                }) => sent.map_err(|_| "code mode notification dispatcher is unavailable".to_string())?,
-            }
-            tokio::select! {
-                response = response_rx => response
-                    .map_err(|_| "code mode notification dispatcher stopped".to_string())?,
-                _ = cancellation_token.cancelled() => {
-                    Err(NOTIFICATION_CANCELLED.to_string())
                 }
             }
         })
@@ -416,18 +380,9 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
 
 type NestedDispatchReply = (Result<JsonValue, String>, Option<Arc<TurnTimingState>>);
 
-enum DispatchMessage {
-    InvokeTool {
-        invocation: Box<CodeModeNestedToolCall>,
-        cancellation: NestedCancellation,
-        enqueued_at: Instant,
-        response_tx: oneshot::Sender<NestedDispatchReply>,
-    },
-    Notify {
-        call_id: String,
-        cell_id: CellId,
-        text: String,
-        cancellation_token: CancellationToken,
-        response_tx: oneshot::Sender<Result<(), String>>,
-    },
+struct DispatchMessage {
+    invocation: Box<CodeModeNestedToolCall>,
+    cancellation: NestedCancellation,
+    enqueued_at: Instant,
+    response_tx: oneshot::Sender<NestedDispatchReply>,
 }

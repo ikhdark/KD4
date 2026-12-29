@@ -37,7 +37,7 @@ pub(in crate::doctor) fn code_mode_check() -> DoctorCheck {
 }
 
 /// Native file search requires the same trusted helper used at tool admission.
-/// A legacy command on PATH is not a substitute; never run it for this check.
+/// A command with the same name on PATH is not a substitute; never run it for this check.
 pub(in crate::doctor) async fn search_check() -> DoctorCheck {
     const REPAIR: &str = "Restore the bundled ripgrep from the same package or local publish as codex.exe.";
     let (rg_command, _lease) = match InstallContext::current().open_bundled_rg() {

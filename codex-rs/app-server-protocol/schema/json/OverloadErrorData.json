@@ -8,8 +8,6 @@
         "serializedRequestQueue",
         "inProcessRequestQueue",
         "inProcessServerRequestQueue",
-        "remoteAppServerEventQueue",
-        "inProcessAppServerEventQueue",
         "inFlightTaskCapacity"
       ],
       "type": "string"

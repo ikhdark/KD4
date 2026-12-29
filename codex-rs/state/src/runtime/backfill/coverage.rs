@@ -15,6 +15,29 @@ impl StateRuntime {
         self.backfill_worker.coverage_changed.subscribe()
     }
 
+    /// The rollouts that this runtime's worker settled as unreadable. Coverage is
+    /// certified without them, so whoever answers for the index must name them.
+    pub fn unreadable_rollouts(&self) -> tokio::sync::watch::Receiver<Vec<crate::UnreadableRollout>> {
+        self.backfill_worker.unreadable_rollouts.subscribe()
+    }
+
+    /// Replace what [`Self::unreadable_rollouts`] reports, and return the new entries.
+    pub fn publish_unreadable_rollouts(
+        &self,
+        rollouts: Vec<crate::UnreadableRollout>,
+    ) -> Vec<crate::UnreadableRollout> {
+        let mut added = Vec::new();
+        self.backfill_worker.unreadable_rollouts.send_if_modified(|known| {
+            if *known == rollouts {
+                return false;
+            }
+            added = rollouts.iter().filter(|rollout| !known.contains(rollout)).cloned().collect();
+            *known = rollouts;
+            true
+        });
+        added
+    }
+
     /// A committed rollout mutation could not be projected. Reopen from the
     /// beginning and fence any in-flight owner that may have passed that path.
     pub async fn invalidate_thread_index(&self) -> anyhow::Result<()> {

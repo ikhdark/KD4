@@ -31,17 +31,11 @@ pub(super) async fn settle_failed_call(
         exec, cell_id, call_id: nested_call_id, parent_call_id: parent_tool_call_id,
         runtime_tool_call_id, tool_name, native_name,
     } = identity;
-    let SelectedTool { no_dispatch_hooks, native_command, native_read_without_hooks, .. } = tool;
-    use codex_protocol::tool_failure::{ToolEffectsState, ToolExecutionState};
+    let SelectedTool { no_dispatch_hooks, native_command, .. } = tool;
     let owner_failure = error.failure();
     if native_command {
         exec.session.services.code_mode_service.record_process_handles(cell_id, &owner_failure);
     }
-    let settled_without_effects = no_dispatch_hooks
-        && owner_failure.live_operations.is_empty()
-        && ((native_read_without_hooks && owner_failure.effects != ToolEffectsState::Reported)
-            || (owner_failure.effects == ToolEffectsState::None
-                && matches!(owner_failure.execution_state, ToolExecutionState::Completed | ToolExecutionState::NotStarted)));
     let message = owner_failure.model_message();
     // The error channel uses this serialized failure envelope, not
     // the recovery-only result with its payload-authority metadata.
@@ -96,11 +90,12 @@ pub(super) async fn settle_failed_call(
         .complete_packet_call(
             cell_id,
             packet_ordinal,
-            settled_without_effects,
+            tool.settled_without_effects(Some(&owner_failure)),
             Vec::new(),
             Some((CodeModeNestedResultEvidence {
                 failed: true,
                 patch_advisory: None,
+                returned_failure: None,
                 command_state: None,
                 output_fingerprints: Vec::new(),
                 printed_read_projection: None,

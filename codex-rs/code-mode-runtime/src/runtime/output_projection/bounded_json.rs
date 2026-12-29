@@ -3,6 +3,7 @@
 use codex_code_mode_protocol::OutputAttribution;
 
 use super::super::RuntimeState;
+use super::super::value::MAX_PAYLOAD_BYTES;
 
 pub(in crate::runtime) fn stringify<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -29,16 +30,15 @@ pub(in crate::runtime) fn stringify_with_limit<'s>(
     Ok(value.and_then(|value| v8::Local::<v8::String>::try_from(value).ok()))
 }
 
-pub(in crate::runtime) fn stringify_attributed_with_limit<'s>(
+pub(in crate::runtime) fn stringify_attributed<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'_, v8::Value>,
-    max_bytes: usize,
 ) -> Result<Option<(v8::Local<'s, v8::String>, OutputAttribution)>, String> {
-    let Some(rendered) = bounded_json_codec_mode(scope, value, max_bytes, "display_attributed") else {
+    let Some(rendered) = bounded_json_codec_mode(scope, value, MAX_PAYLOAD_BYTES, "display_attributed") else {
         return Ok(None);
     };
     if rendered.is_null() {
-        return Err(super::super::value::payload_limit_error(max_bytes));
+        return Err(super::super::value::payload_limit_error(MAX_PAYLOAD_BYTES));
     }
     if let Ok(text) = v8::Local::<v8::String>::try_from(rendered) {
         return Ok(Some((text, OutputAttribution::default())));

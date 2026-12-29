@@ -80,10 +80,10 @@ impl RangeReadOptions<'_> {
 const LIVE_RANGES_NOTE: &str =
     "Live ranges, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations or missing_context; it is not a content hash.";
 
-fn live_output(path: &PathUri, environment_id: &str, revision: &str, size: u64) -> Value {
+fn live_output(path: &PathUri, revision: &str, size: u64) -> Value {
     json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
-        "environment_id":environment_id, "read_mode":super::ReadMode::ByteRanges,
+        "environment_id":codex_protocol::items::LOCAL_ENVIRONMENT_ID, "read_mode":super::ReadMode::ByteRanges,
         "selector_coordinate_space":super::encoding::SelectorCoordinateSpace::SourceBytes,
         "file_revision":revision, "file_bytes":size,
         "retained_bytes":0, "retained_artifact_complete":false,
@@ -95,7 +95,6 @@ fn live_output(path: &PathUri, environment_id: &str, revision: &str, size: u64) 
 /// prefix, split a scalar or claim that the rest of the file is text.
 pub fn text_preview(
     path: &PathUri,
-    environment_id: &str,
     prefix: &codex_file_system::FileRangeRead,
 ) -> Option<Value> {
     let size = prefix.file_bytes;
@@ -104,7 +103,7 @@ pub fn text_preview(
     if row["complete"] != false || row["text"].as_str()?.is_empty() {
         return None;
     }
-    let mut output = live_output(path, environment_id, &prefix.revision, size);
+    let mut output = live_output(path, &prefix.revision, size);
     output["results"] = Value::Array(vec![row]);
     update_range_coverage(&mut output, &[requested], size, None)?;
     Some(output)
@@ -125,7 +124,6 @@ pub async fn read_ranges(
     cancellation_token: &CancellationToken,
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    environment_id: &str,
 ) -> Result<serde_json::Value, FunctionCallError> {
     // This owner only observes source bytes, including on cancellation or a
     // revision refusal. Settled failures cannot leave uncertain mutations.
@@ -153,7 +151,7 @@ pub async fn read_ranges(
         if args.encoding.is_some() {
             return Err(error(ENCODING_NEEDS_BYTES.into()));
         }
-        return live::select(&mut reader, selectors, &args, environment_id).await.map_err(error);
+        return live::select(&mut reader, selectors, &args).await.map_err(error);
     };
     if requested.iter().any(|(start, end)| end <= start) {
         return Err(error(BYTE_RANGE_FORM.into()));
@@ -225,7 +223,7 @@ pub async fn read_ranges(
     }
     let size = reader.size.ok_or_else(missing_size)?;
     let revision = reader.revision.as_deref().ok_or_else(|| error("missing byte-range revision".into()))?;
-    let mut output = live_output(path, environment_id, revision, size);
+    let mut output = live_output(path, revision, size);
     output["results"] = Value::Array(results);
     if let Some(hash) = readback_sha256 {
         output["readback_sha256"] = json!(hash);

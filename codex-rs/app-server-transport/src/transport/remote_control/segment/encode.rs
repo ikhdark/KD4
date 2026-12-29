@@ -82,7 +82,7 @@ pub(in super::super) fn server_message_replay_segments(
 const SERVER_ROUTING_OVERHEAD: usize = 256;
 
 pub(in super::super) fn client_routing_fits(client: &ClientId, stream: Option<&StreamId>) -> bool {
-    // Legacy envelopes may acquire a generated UUID stream ID. Bound the
+    // An envelope without a stream ID may acquire a generated UUID stream ID. Bound the
     // escaped route before cloning identifiers or reserving replay capacity.
     let stream = stream.map_or("00000000-0000-0000-0000-000000000000", |id| id.0.as_str());
     // Longest Pong metadata (Unknown and the longest possible sequence).

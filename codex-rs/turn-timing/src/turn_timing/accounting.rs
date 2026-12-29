@@ -100,8 +100,8 @@ impl TurnTimingState {
             .find(|request| request.generation_index == generation_index)
             && request.token_usage_by_attempt.is_empty()
         {
-            // Compatibility for paths without a transport-owned receipt.
-            // A generation-relative callback cannot name a physical attempt.
+            // For paths without a transport-owned receipt. A generation-relative callback
+            // cannot name a physical attempt.
             request.set_latest_token_usage(None, usage.into());
         }
     }
@@ -181,7 +181,7 @@ impl TurnTimingState {
     pub fn claim_current_model_usage(
         &self, usage: &TokenUsage, delivered: Option<&codex_api::ResponseAttemptIdentity>,
     ) -> bool {
-        // Unidentified legacy usage must not claim another attempt's receipt or
+        // Usage without an attempt identity must not claim another attempt's receipt or
         // be discarded because an unrelated request already used that identity.
         let Some(delivered) = delivered else { return true; };
         let identity = (

@@ -44,11 +44,9 @@ pub(super) struct ObservedChanges {
     /// subscriber must rescan instead of relying on `paths`.
     pub(crate) rescan_required: bool,
     /// Whether loss could have hidden a native registration failure.
-    #[cfg(windows)]
     pub(crate) rearm_all: bool,
     /// Registration IDs that lost events, with true when the native watch
     /// also stopped delivering. A successful rearm still needs a refresh.
-    #[cfg(windows)]
     pub(crate) native_loss: HashMap<u64, bool>,
 }
 
@@ -56,7 +54,6 @@ impl ObservedChanges {
     pub(super) fn record(&mut self, raw_event: notify::Result<Event>) {
         match raw_event {
             Ok(event) => {
-                #[cfg(windows)]
                 if event.need_rescan() {
                     if let Some(id) = event.attrs.user_data() {
                         self.native_loss.entry(id).or_insert(false);
@@ -75,7 +72,7 @@ impl ObservedChanges {
                 if self.rescan_required {
                     return;
                 }
-                if cfg!(windows) && event.kind == EventKind::Modify(ModifyKind::Any) {
+                if event.kind == EventKind::Modify(ModifyKind::Any) {
                     self.root_metadata_paths.extend(event.paths.iter().cloned());
                 } else {
                     self.structural_paths.extend(event.paths.iter().cloned());
@@ -84,21 +81,18 @@ impl ObservedChanges {
             }
             Err(err) => {
                 warn!(target: super::TRACE_TARGET, "file watcher error requiring rescan: {err}");
-                #[cfg(windows)]
-                {
-                    // A pathless decoder error reports incomplete details,
-                    // not a stopped watch. A separate error with the same
-                    // ID reports failed rearm, even in a later batch.
-                    let failed = !err.paths.is_empty()
-                        || !matches!(&err.kind, notify::ErrorKind::Io(error)
-                            if error.kind() == std::io::ErrorKind::InvalidData);
-                    if let Some(id) = err.user_data() {
-                        *self.native_loss.entry(id).or_default() |= failed;
-                        return;
-                    }
-                    if err.paths.is_empty() && failed {
-                        self.rearm_all = true;
-                    }
+                // A pathless decoder error reports incomplete details,
+                // not a stopped watch. A separate error with the same
+                // ID reports failed rearm, even in a later batch.
+                let failed = !err.paths.is_empty()
+                    || !matches!(&err.kind, notify::ErrorKind::Io(error)
+                        if error.kind() == std::io::ErrorKind::InvalidData);
+                if let Some(id) = err.user_data() {
+                    *self.native_loss.entry(id).or_default() |= failed;
+                    return;
+                }
+                if err.paths.is_empty() && failed {
+                    self.rearm_all = true;
                 }
                 self.lost_watch_roots.extend(err.paths);
                 self.rescan_required = true;
@@ -107,7 +101,6 @@ impl ObservedChanges {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        #[cfg(windows)]
         if !self.native_loss.is_empty() {
             return false;
         }

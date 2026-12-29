@@ -12,12 +12,6 @@ pub struct WindowsTtyInputNormalizer {
 }
 
 impl WindowsTtyInputNormalizer {
-    pub fn normalize(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut normalized = bytes.to_vec();
-        self.normalize_in_place(&mut normalized);
-        normalized
-    }
-
     /// Normalize the bytes already held in stdin custody without allocating a
     /// second buffer or releasing the charge for any compacted bytes early.
     pub fn normalize_payload(&mut self, payload: &mut crate::StdinPayload) {

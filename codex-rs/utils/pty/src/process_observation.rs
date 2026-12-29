@@ -11,7 +11,6 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 
-#[cfg(windows)]
 mod cargo;
 
 /// Diagnostic only. A claimed channel does not imply a complete trace.
@@ -54,27 +53,16 @@ pub enum DescendantCleanupObservation {
     ContainedWindowsJobEmpty,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessProvenance {
-    BackendAcknowledgment,
-    LocalOsCreation,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessStart {
-    /// Local image observation; absent for remote/opaque or inaccessible roots.
+    /// The created image; absent when the process could not be inspected.
     pub resolved_executable: Option<String>,
-    pub executable_identity: crate::environment_receipt::ExecutableIdentity,
     pub environment: Option<crate::environment_receipt::LaunchEnvironment>,
     pub instance_id: String,
     pub execution_id: Option<String>,
     pub producer: String,
     pub role: ProcessRole,
     pub os_pid: Option<u32>,
-    /// An acknowledgment identifies a remote backend root, never a local OS PID.
-    pub backend_identity: Option<String>,
-    pub provenance: ProcessProvenance,
     pub observed_at_unix_ms: u64,
     pub cleanup_observation: Option<String>,
     /// Separate native containment evidence, not an inference from root exit.
@@ -82,25 +70,21 @@ pub struct ProcessStart {
     pub descendant_cleanup_observation: Option<DescendantCleanupObservation>,
 }
 
+/// The observed roots so far. A late creation may outlive the snapshot, and what
+/// the roots start themselves is unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessStartSnapshot {
-    pub schema_version: u16,
-    /// Preserves requested provenance when an opaque backend has no native observer.
+    /// The prepared environment of a launch whose root was not observed.
     pub unobserved_launch_environment: Option<crate::environment_receipt::LaunchEnvironment>,
     pub requested_root_starts_observed: u64,
     pub auxiliary_root_starts_observed: u64,
     pub dropped_details: u64,
     pub roots: Vec<ProcessStart>,
     pub shared_instance_references: Vec<ProcessStart>,
-    /// None means unknown, not zero. No OS-wide census is performed.
-    pub descendant_starts: Option<u64>,
-    pub requested_root_coverage: String,
-    pub auxiliary_root_coverage: String,
 }
 
 #[derive(Debug)]
 struct RecordedRoot {
-    #[cfg(windows)]
     cargo: Option<Option<cargo::Channel>>,
     creation: Arc<ProcessStart>,
     observation: Arc<ObservedProcessState>,
@@ -147,7 +131,6 @@ impl ProcessStartRecorder {
             })
             .unwrap_or_default();
         ProcessStartSnapshot {
-            schema_version: 2,
             unobserved_launch_environment: None,
             requested_root_starts_observed,
             auxiliary_root_starts_observed,
@@ -169,11 +152,6 @@ impl ProcessStartRecorder {
                 .into_iter()
                 .map(|observation| observation.creation.as_ref().clone())
                 .collect(),
-            descendant_starts: None,
-            requested_root_coverage:
-                "instrumented_boundaries_only; late creation may outlive this snapshot".into(),
-            auxiliary_root_coverage:
-                "instrumented_boundaries_only; uninstrumented producers unknown".into(),
         }
     }
 
@@ -186,14 +164,12 @@ impl ProcessStartRecorder {
         if let Ok(mut details) = self.details.try_lock()
             && details.roots.len() < DETAIL_LIMIT
         {
-            #[cfg(windows)]
             let cargo = (creation.producer == UNIFIED_PIPE_PRODUCER
                 && creation.role == ProcessRole::RequestedRoot
                 && creation.resolved_executable.as_deref().and_then(|s| std::path::Path::new(s).file_name())
                     .is_some_and(|s| s.eq_ignore_ascii_case("cargo.exe") || s.eq_ignore_ascii_case("cargo-real.exe")))
                 .then(|| creation.os_pid.and_then(cargo::Channel::create));
             details.roots.push(RecordedRoot {
-                #[cfg(windows)]
                 cargo,
                 creation,
                 observation: Arc::clone(observation),
@@ -250,34 +226,29 @@ impl ProcessObservationContext {
     }
     /// Consume only the root bound to this native execution, once, after exit.
     pub fn take_cargo(&self) -> Option<CargoObservation> {
-        #[cfg(not(windows))]
-        return None;
-        #[cfg(windows)]
-        {
-            let (start, channel) = {
-                let mut details = self.recorder.details.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let root = details.roots.iter_mut().find(|r| r.cargo.is_some()
-                    && r.creation.execution_id.as_ref() == Some(&self.execution_id))?;
-                (Arc::clone(&root.creation), root.cargo.take()?)
-            };
-            let (channel_status, writer_pid, attempted, rows) = match channel.map(cargo::Channel::read) {
-                None => (CargoChannelStatus::Unavailable, None, None, Vec::new()),
-                Some((0, _, rows)) => (CargoChannelStatus::Unclaimed, None, None, rows),
-                Some((writer, count, rows)) => {
-                    (CargoChannelStatus::Claimed, Some(writer), Some(count), rows)
-                }
-            };
-            Some(CargoObservation {
-                version: 1,
-                instance_id: start.instance_id.clone(),
-                execution_id: start.execution_id.clone(),
-                root_pid: start.os_pid,
-                channel_status,
-                writer_pid,
-                attempted,
-                rows,
-            })
-        }
+        let (start, channel) = {
+            let mut details = self.recorder.details.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let root = details.roots.iter_mut().find(|r| r.cargo.is_some()
+                && r.creation.execution_id.as_ref() == Some(&self.execution_id))?;
+            (Arc::clone(&root.creation), root.cargo.take()?)
+        };
+        let (channel_status, writer_pid, attempted, rows) = match channel.map(cargo::Channel::read) {
+            None => (CargoChannelStatus::Unavailable, None, None, Vec::new()),
+            Some((0, _, rows)) => (CargoChannelStatus::Unclaimed, None, None, rows),
+            Some((writer, count, rows)) => {
+                (CargoChannelStatus::Claimed, Some(writer), Some(count), rows)
+            }
+        };
+        Some(CargoObservation {
+            version: 1,
+            instance_id: start.instance_id.clone(),
+            execution_id: start.execution_id.clone(),
+            root_pid: start.os_pid,
+            channel_status,
+            writer_pid,
+            attempted,
+            rows,
+        })
     }
 
     pub fn snapshot(&self) -> ProcessStartSnapshot {
@@ -342,7 +313,6 @@ impl ObservedProcess {
         self.cleanup_observed("root_reaped; descendants_unknown");
     }
 
-    #[cfg(windows)]
     pub(crate) fn contained_windows_job_emptied(&self) {
         self.update_cleanup(|cleanup| {
             cleanup.descendant = Some(DescendantCleanupObservation::ContainedWindowsJobEmpty);
@@ -360,15 +330,14 @@ impl ObservedProcess {
     }
 }
 
-/// Call immediately after successful OS creation/remote acknowledgment, before
-/// containment or pipe setup. For a local OS PID, the caller must still own the
-/// newly created process, so it cannot have been recycled. Failed creation,
-/// polls and reuse must not call this.
+/// Call immediately after successful OS creation, before containment or pipe
+/// setup. The caller must still own the newly created process, so its PID
+/// cannot have been recycled. Failed creation, polls and reuse must not call
+/// this.
 pub fn observe_process_start(
     producer: &'static str,
     role: ProcessRole,
     os_pid: Option<u32>,
-    backend_identity: Option<String>,
 ) -> ObservedProcess {
     let observed_at_unix_ms = unix_ms();
     let context = ProcessObservationContext::current();
@@ -385,17 +354,11 @@ pub fn observe_process_start(
     let image_requested = context
         .as_ref()
         .is_some_and(|context| context.environment.is_some());
-    // Snapshot the local image while the creation owner still pins this PID.
-    let resolved_executable = if backend_identity.is_none() && image_requested {
-        os_pid.and_then(crate::environment_receipt::executable_for_pid)
-    } else {
-        None
-    };
+    // Snapshot the image while the creation owner still pins this PID.
+    let resolved_executable = os_pid
+        .filter(|_| image_requested)
+        .and_then(crate::environment_receipt::executable_for_pid);
     let start = ProcessStart {
-        executable_identity: crate::environment_receipt::ExecutableIdentity::observed(
-            resolved_executable.as_deref(),
-            environment.as_ref(),
-        ),
         resolved_executable,
         environment,
         instance_id,
@@ -403,12 +366,6 @@ pub fn observe_process_start(
         producer: producer.into(),
         role,
         os_pid,
-        provenance: if backend_identity.is_some() {
-            ProcessProvenance::BackendAcknowledgment
-        } else {
-            ProcessProvenance::LocalOsCreation
-        },
-        backend_identity,
         observed_at_unix_ms,
         cleanup_observation: None,
         descendant_cleanup_observation: None,

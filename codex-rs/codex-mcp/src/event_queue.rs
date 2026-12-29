@@ -31,82 +31,66 @@ pub fn event_fits_budget(event: &Event) -> bool {
     serde_json::to_writer(Counter(0), event).is_ok()
 }
 
-/// Why this module ended a stream that still owed a required event. The work
-/// behind that event is not undone; only its live delivery is incomplete.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DeliveryIncomplete {
-    /// The queue stayed full until the required-send deadline.
-    ConsumerStalled,
-}
+/// Why this module ended a stream that still owed a required event: the queue
+/// stayed full until the required-send deadline. The work behind that event is
+/// not undone; only its live delivery is incomplete.
+pub const CONSUMER_STALLED: &str = "consumer_stalled";
 
-impl DeliveryIncomplete {
-    /// Where the recovering side should look before regenerating anything.
-    pub const RECOVERY: &'static str = "Live delivery ended early; completed work is not undone. Items persisted before live publication remain in the thread's durable history: recover from that record instead of regenerating.";
+/// Where the recovering side should look before regenerating anything.
+pub const DELIVERY_RECOVERY: &str = "Live delivery ended early; completed work is not undone. Items persisted before live publication remain in the thread's durable history: recover from that record instead of regenerating.";
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ConsumerStalled => "consumer_stalled",
-        }
-    }
-}
-
-// Streams this module closed, each with the reason of the call that closed it.
-// An entry keeps one sender so the closed channel is recognised by identity. It
-// is released once no other sender could ask, so a retired queue is not retained.
-static DELIVERY_CLOSURES: std::sync::Mutex<Vec<(Sender<Event>, DeliveryIncomplete)>> =
+// Streams this module closed. An entry keeps one sender so the closed channel is
+// recognised by identity. It is released once no other sender could ask, so a
+// retired queue is not retained.
+static DELIVERY_CLOSURES: std::sync::Mutex<Vec<Sender<Event>>> =
     std::sync::Mutex::new(Vec::new());
 static DELIVERY_CLOSURE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn with_delivery_closures<T>(
-    visit: impl FnOnce(&mut Vec<(Sender<Event>, DeliveryIncomplete)>) -> T,
+    visit: impl FnOnce(&mut Vec<Sender<Event>>) -> T,
 ) -> T {
     let mut closures = DELIVERY_CLOSURES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    closures.retain(|(channel, _)| channel.sender_count() > 1);
+    closures.retain(|channel| channel.sender_count() > 1);
     let result = visit(&mut closures);
     DELIVERY_CLOSURE_COUNT.store(closures.len(), std::sync::atomic::Ordering::Relaxed);
     result
 }
 
-/// The reason this module closed `sender`'s stream, if it did. A stream closed
-/// by shutdown or by its consumer has no reason here.
-pub fn delivery_incomplete(sender: &Sender<Event>) -> Option<DeliveryIncomplete> {
+/// Whether this module closed `sender`'s stream, rather than shutdown or its
+/// consumer.
+pub fn delivery_incomplete(sender: &Sender<Event>) -> bool {
     with_delivery_closures(|closures| {
-        closures
-            .iter()
-            .find(|(channel, _)| channel.same_channel(sender))
-            .map(|(_, reason)| *reason)
+        closures.iter().any(|channel| channel.same_channel(sender))
     })
 }
 
-/// Only the call that actually closes the stream records and reports a reason.
+/// Only the call that actually closes the stream records and reports it.
 fn close_delivery_incomplete(
     sender: &Sender<Event>,
-    reason: DeliveryIncomplete,
     submission_id: &str,
     event_kind: &str,
 ) {
     if !sender.close() {
         return;
     }
-    with_delivery_closures(|closures| closures.push((sender.clone(), reason)));
+    with_delivery_closures(|closures| closures.push(sender.clone()));
     if let Some(metrics) = codex_otel::global() {
         let _ = metrics.counter(
             "codex.event_channel.delivery_incomplete",
             1,
-            &[("reason", reason.as_str())],
+            &[("reason", CONSUMER_STALLED)],
         );
     }
     tracing::warn!(
         event.name = "codex.event_channel.delivery_incomplete",
-        reason = reason.as_str(),
+        reason = CONSUMER_STALLED,
         %submission_id,
         event_kind,
         queued = sender.len(),
-        "{}",
-        DeliveryIncomplete::RECOVERY
+        "{DELIVERY_RECOVERY}"
     );
 }
 
@@ -158,13 +142,17 @@ pub enum SendEventError {
     Closed,
     #[error("required event queue remained full until the send deadline")]
     TimedOut,
-    #[error("sending into a stream closed after incomplete required delivery ({})", .0.as_str())]
-    DeliveryIncomplete(DeliveryIncomplete),
+    #[error("sending into a stream closed after incomplete required delivery ({CONSUMER_STALLED})")]
+    DeliveryIncomplete,
 }
 
 /// A later sender learns why the stream ended instead of an indistinct close.
 fn closed_send_error(sender: &Sender<Event>) -> SendEventError {
-    delivery_incomplete(sender).map_or(SendEventError::Closed, SendEventError::DeliveryIncomplete)
+    if delivery_incomplete(sender) {
+        SendEventError::DeliveryIncomplete
+    } else {
+        SendEventError::Closed
+    }
 }
 
 /// Ordinary required events may backpressure briefly; a frozen consumer cannot
@@ -187,7 +175,6 @@ pub async fn send_event(sender: &Sender<Event>, event: Event) -> Result<(), Send
                 Err(_) => {
                     close_delivery_incomplete(
                         sender,
-                        DeliveryIncomplete::ConsumerStalled,
                         &undelivered.0,
                         &undelivered.1,
                     );

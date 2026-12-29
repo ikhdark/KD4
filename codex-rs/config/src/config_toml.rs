@@ -6,24 +6,16 @@ mod project_lookup;
 pub use self::endpoints::DEFAULT_CHATGPT_BASE_URL;
 pub use self::endpoints::canonicalize_chatgpt_base_url;
 pub use self::endpoints::validate_openai_base_url;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use crate::HooksToml;
-use crate::permissions_toml::PermissionsToml;
 use crate::types::AnalyticsConfigToml;
 use crate::types::AppsConfigToml;
-use crate::types::FeedbackConfigToml;
-use crate::types::History;
 use crate::types::MarketplaceConfig;
 use crate::types::McpServerConfig;
-use crate::types::Notice;
 use crate::types::OtelConfigToml;
 use crate::types::PluginConfig;
 use crate::types::ShellEnvironmentPolicyToml;
-use crate::types::ToolSuggestConfig;
-use crate::types::Tui;
-use crate::types::UriBasedFileOpener;
 use crate::types::WindowsToml;
 use codex_features::FeaturesToml;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
@@ -34,7 +26,6 @@ use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchToolConfig;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::validation::ValidationMode;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -42,6 +33,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::de::Error as SerdeError;
 use serde_json::Value as JsonValue;
+use toml::Value as TomlValue;
 pub(crate) use project_lookup::ProjectLookup;
 pub(crate) use project_lookup::normalize_project_lookup_key;
 pub(crate) use project_lookup::normalized_project_lookup_keys;
@@ -57,16 +49,8 @@ const fn default_allow_login_shell() -> Option<bool> {
     Some(DEFAULT_ALLOW_LOGIN_SHELL)
 }
 
-fn default_history() -> Option<History> {
-    Some(History::default())
-}
-
 const fn default_project_doc_max_bytes() -> Option<usize> {
     Some(DEFAULT_PROJECT_DOC_MAX_BYTES)
-}
-
-fn default_project_doc_fallback_filenames() -> Option<Vec<String>> {
-    Some(Vec::new())
 }
 
 const fn default_hide_agent_reasoning() -> Option<bool> {
@@ -77,7 +61,7 @@ const fn default_show_raw_agent_reasoning() -> Option<bool> {
     Some(DEFAULT_SHOW_RAW_AGENT_REASONING)
 }
 
-/// Backward-compatible shape for ChatGPT workspace login restrictions in config.toml.
+/// The ChatGPT workspaces that may log in: one workspace ID, or a list of them.
 #[derive(Serialize, Debug, Clone, PartialEq, JsonSchema)]
 #[serde(untagged)]
 pub enum ForcedChatgptWorkspaceIds {
@@ -147,7 +131,7 @@ impl<'de> Deserialize<'de> for ConfigVersion {
     }
 }
 
-/// Base config deserialized from ~/.codex/config.toml.
+/// Base config deserialized from $CODEX_HOME/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigToml {
@@ -159,10 +143,6 @@ pub struct ConfigToml {
 
     /// Optional override of model selection.
     pub model: Option<String>,
-    // Accept existing configurations without advertising the retired option.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub review_model: Option<String>,
 
     /// Controls whether the model's auto-compaction limit applies to the full
     /// context or only to tokens after the carried prefix in the current window.
@@ -185,16 +165,17 @@ pub struct ConfigToml {
     #[serde(default = "default_allow_login_shell")]
     pub allow_login_shell: Option<bool>,
 
-    /// Default permissions profile to apply. Names starting with `:` refer to
-    /// built-in profiles; other names are resolved from the `[permissions]`
-    /// table.
+    /// Built-in permissions profile to apply. Only `:danger-full-access` can
+    /// run.
     pub default_permissions: Option<String>,
 
-    /// Named permissions profiles.
+    /// Permissions profiles defined in the settings. Loading refuses them.
     #[serde(default)]
-    pub permissions: Option<PermissionsToml>,
+    #[schemars(skip)]
+    pub permissions: Option<toml::Table>,
 
-    /// System instructions.
+    /// Replaces the built-in instructions of the selected model. To add
+    /// instructions and keep the built-in ones, use `developer_instructions`.
     pub instructions: Option<String>,
 
     /// Developer instructions inserted as a `developer` role message.
@@ -207,16 +188,9 @@ pub struct ConfigToml {
     /// Whether to inject the `<environment_context>` user block.
     pub include_environment_context: Option<bool>,
 
-    /// Optional path to a file containing model instructions that will override
-    /// the built-in instructions for the selected model. Users are STRONGLY
-    /// DISCOURAGED from using this field, as deviating from the instructions
-    /// sanctioned by Codex will likely degrade model performance.
-    pub model_instructions_file: Option<AbsolutePathBuf>,
-
     /// When set, restricts ChatGPT login to one or more workspace identifiers.
     #[serde(default)]
     pub forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds>,
-
 
     /// Definition for MCP servers that Codex can reach out to for tool calls.
     #[serde(default)]
@@ -230,56 +204,23 @@ pub struct ConfigToml {
     #[serde(default = "default_project_doc_max_bytes")]
     pub project_doc_max_bytes: Option<usize>,
 
-    /// Ordered list of fallback filenames to look for when AGENTS.md is missing.
-    #[serde(default = "default_project_doc_fallback_filenames")]
-    pub project_doc_fallback_filenames: Option<Vec<String>>,
-
-    /// Token budget applied when storing tool/function outputs in the context manager.
-    pub tool_output_token_limit: Option<usize>,
-
-    /// Validation policy marker. Full .5 (`full.5`) is the only accepted value.
-    pub validation_mode: Option<ValidationMode>,
-
-    /// Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds.
-    /// Default: `300000` (5 minutes). Values below `5000` are raised to `5000` at runtime.
-    pub background_terminal_max_timeout: Option<u64>,
-
-    /// Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.
-    #[serde(default = "default_history")]
-    pub history: Option<History>,
-
     /// Directory where Codex stores the SQLite state DB.
     /// Defaults to a nonblank `$CODEX_SQLITE_HOME` (relative to cwd if not
     /// absolute), otherwise `$CODEX_HOME`.
     pub sqlite_home: Option<AbsolutePathBuf>,
 
-    /// Directory where Codex writes log files.
-    /// Defaults to `$CODEX_HOME/log`.
-    pub log_dir: Option<AbsolutePathBuf>,
-
-    /// Debugging and reproducibility settings.
-    pub debug: Option<DebugToml>,
-
-    /// Legacy client compatibility; does not configure Codex-Fork. Optional URI-based file opener. If set, local Markdown links in model
-    /// output will be hyperlinked using the specified URI scheme.
-    pub file_opener: Option<UriBasedFileOpener>,
-
-    /// TUI compatibility settings. Codex-Fork does not use them for desktop preferences.
-    pub tui: Option<Tui>,
-
-    /// When set to `true`, `AgentReasoning` events will be hidden from the
-    /// UI/output. Defaults to `false`.
+    /// When `true`, the text output of `codex exec` leaves out reasoning. Defaults to `false`.
     #[serde(default = "default_hide_agent_reasoning")]
     pub hide_agent_reasoning: Option<bool>,
 
-    /// When set to `true`, `AgentReasoningRawContentEvent` events will be shown in the UI/output.
-    /// Defaults to `true`.
+    /// When `true`, raw reasoning is sent to clients as it streams, and `codex exec`
+    /// prints it instead of the summary. Defaults to `true`.
     #[serde(default = "default_show_raw_agent_reasoning")]
     pub show_raw_agent_reasoning: Option<bool>,
 
     pub model_reasoning_effort: Option<ReasoningEffort>,
     pub model_reasoning_summary: Option<ReasoningSummary>,
-    /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
+    /// Length of the model's answers (`text.verbosity`). Ignored for models without verbosity support.
     pub model_verbosity: Option<Verbosity>,
 
     /// Optionally specify a personality for the model
@@ -298,25 +239,10 @@ pub struct ConfigToml {
     /// `https` URLs whose host is a loopback IP address are accepted.
     pub openai_base_url: Option<String>,
 
-    /// Experimental / do not use. When set, app-server fetches thread-scoped
-    /// config from a remote service at this endpoint.
-    pub experimental_thread_config_endpoint: Option<String>,
-
     pub projects: Option<HashMap<String, ProjectConfig>>,
 
-    /// Nested tools section for feature toggles
+    /// Settings for individual tools.
     pub tools: Option<ToolsToml>,
-
-    /// Additional discoverable tools that can be suggested for installation.
-    pub tool_suggest: Option<ToolSuggestConfig>,
-
-    /// Agent-related settings (thread limits, etc.).
-    pub agents: Option<AgentsToml>,
-
-    // Ignore legacy entries without advertising them in the configuration schema.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub skills: Option<toml::Value>,
 
     /// Lifecycle hooks configured inline in TOML plus user-level overrides.
     pub hooks: Option<HooksToml>,
@@ -329,85 +255,40 @@ pub struct ConfigToml {
     #[serde(default)]
     pub marketplaces: HashMap<String, MarketplaceConfig>,
 
-    /// Centralized feature flags (new). Prefer this over individual toggles.
+    /// Feature switches by name, and the `multi_agent_v2` settings.
     #[serde(default)]
     // Injects known feature keys into the schema and forbids unknown keys.
     #[schemars(schema_with = "crate::schema::features_schema")]
     pub features: Option<FeaturesToml>,
-
-    /// Suppress warnings about unstable (under development) features.
-    pub suppress_unstable_features_warning: Option<bool>,
 
     /// Markers used to detect the project root when searching parent
     /// directories for `.codex` folders. Defaults to [".git"] when unset.
     #[serde(default)]
     pub project_root_markers: Option<Vec<String>>,
 
-    /// Legacy TUI compatibility; not a desktop input setting. When true, disables burst-paste detection for typed input entirely.
-    /// All characters are inserted as they are received, and no buffering
-    /// or placeholder replacement will occur for fast keypress bursts.
-    pub disable_paste_burst: Option<bool>,
-
     /// Built-in analytics settings. App-server event collection defaults off;
     /// built-in metrics follow the launcher's default. Set `enabled = false` to
     /// disable both. Explicit OTLP metrics exporters are controlled separately.
     pub analytics: Option<AnalyticsConfigToml>,
 
-    // Accept legacy [feedback] settings without enabling collection or advertising them.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub feedback: Option<FeedbackConfigToml>,
-
-    /// Settings for app-specific controls.
+    /// App (connector) settings. KD4 stores them and returns them to clients; it
+    /// does not enforce them.
     #[serde(default)]
     pub apps: Option<AppsConfigToml>,
 
     /// Opaque desktop settings stored alongside the rest of config.toml.
+    // TOML values, because resolving a layer's paths writes this struct back as
+    // TOML and a JSON number does not survive that.
     #[serde(default)]
-    pub desktop: Option<HashMap<String, JsonValue>>,
+    #[schemars(with = "Option<HashMap<String, JsonValue>>")]
+    pub desktop: Option<HashMap<String, TomlValue>>,
 
     /// OTEL configuration.
     pub otel: Option<OtelConfigToml>,
 
-    /// Empty Windows compatibility table; does not configure permissions.
+    /// Settings of the desktop app for Windows. KD4 stores them and does not act on them.
     #[serde(default)]
     pub windows: Option<WindowsToml>,
-
-    /// Collection of in-product notices (different from notifications)
-    /// See [`crate::types::Notice`] for more details
-    pub notice: Option<Notice>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct ConfigLockfileToml {
-    pub version: u32,
-    pub codex_version: String,
-
-    /// Replayable effective config captured in the lockfile.
-    pub config: ConfigToml,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct DebugToml {
-    pub config_lockfile: Option<DebugConfigLockToml>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct DebugConfigLockToml {
-    /// Directory where Codex writes effective session config lock files.
-    pub export_dir: Option<AbsolutePathBuf>,
-
-    /// Lockfile to replay as the authoritative effective config.
-    pub load_path: Option<AbsolutePathBuf>,
-
-    /// Allow replaying a lock generated by a different Codex version.
-    pub allow_codex_version_mismatch: Option<bool>,
-
-    /// Save fields resolved from the model catalog/session configuration.
-    pub save_fields_resolved_from_model_catalog: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
@@ -431,25 +312,4 @@ impl ProjectConfig {
 pub struct ToolsToml {
     /// Operation parameters for `web.run`.
     pub web_search: Option<WebSearchToolConfig>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct AgentsToml {
-    /// Whether to record a model-visible message when an agent turn is interrupted.
-    /// Defaults to true.
-    pub interrupt_message: Option<bool>,
-
-    // Round-trip old [agents.<name>] tables without advertising or applying them.
-    // Keep typed fields so strict configuration still diagnoses invalid entries.
-    #[serde(default, flatten)]
-    #[schemars(skip)]
-    legacy_roles: BTreeMap<String, LegacyAgentRoleToml>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LegacyAgentRoleToml {
-    description: Option<String>,
-    config_file: Option<AbsolutePathBuf>,
-    nickname_candidates: Option<Vec<String>>,
 }

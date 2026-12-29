@@ -138,12 +138,17 @@ impl CommandExecutionLedger {
         // Copy into the response after releasing the command ledger lock.
         drop(state);
         if let Some(streams) = streams {
-            let [stdout, stderr] = streams.as_ref();
+            let [stdout, stderr] = &streams.pipes;
             result["stdout"] = serde_json::json!(stdout);
             result["stderr"] = serde_json::json!(stderr);
             result["stream_ranges"] = serde_json::json!([0..stdout.len(), 0..stderr.len()]);
             result["stream_chunks_complete"] = true.into();
             result["streams_complete"] = true.into();
+            // The reader may already hold a first part of the display.
+            if let Some(transcript) = streams.transcript() {
+                result["retained_output"] = transcript.into();
+                result["retained_output_complete"] = true.into();
+            }
             if exit_code == Some(2) && result["success"] == false && result["error"].is_null()
                 && result.get("tool_failure").is_none()
                 && let Some(scope) = search_scope

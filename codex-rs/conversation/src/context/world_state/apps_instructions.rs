@@ -52,7 +52,7 @@ impl WorldStateSection for AppsInstructionsState {
         false
     }
 
-    fn matches_legacy_fragment(role: &str, text: &str) -> bool {
+    fn matches_fragment(role: &str, text: &str) -> bool {
         role == "developer" && AppsInstructionsUnavailable::matches_text(text)
     }
 

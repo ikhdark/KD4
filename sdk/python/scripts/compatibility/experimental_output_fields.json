@@ -22,29 +22,6 @@
           "type": "null"
         }
       ]
-    },
-    "network": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/NetworkRequirements"
-        },
-        {
-          "type": "null"
-        }
-      ]
-    }
-  },
-  "Thread": {
-    "extra": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadExtra"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Optional implementation-specific thread data."
     }
   },
   "ThreadForkResponse": {

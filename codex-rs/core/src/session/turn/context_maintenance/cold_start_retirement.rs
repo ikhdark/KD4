@@ -67,7 +67,6 @@ pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_
         turn_context,
         trigger,
         /*projected*/ false,
-        CONTEXT_PRESSURE_KEPT_GENERATIONS,
     );
     observation.output_decisions = decisions;
     observation.selected_outputs = call_ids.len();

@@ -47,10 +47,9 @@ impl LinkedRoot {
     }
 
     /// The answer for a link that leads out of the workspace.
-    pub(super) fn not_followed(&self, environment_id: &str) -> Value {
+    pub(super) fn not_followed(&self) -> Value {
         json!({
-            "path": self.requested, "environment_id": environment_id,
-            "linked_root": self.report(), "entries": [],
+            "path": self.requested, "linked_root": self.report(), "entries": [],
             "errors": [{"path": self.requested, "message": OUTSIDE_WORKSPACE}],
             "complete": false, "truncated": false,
         })

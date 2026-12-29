@@ -21,10 +21,6 @@ impl Session {
     ) -> WorldState {
 
         let turn_context = step_context.turn.as_ref();
-        tracing::trace!(
-            selected_capability_root_count = step_context.selected_capability_roots.len(),
-            "building step world state"
-        );
         let environment_subagents = if turn_context.config.include_environment_context {
             self.services
                 .agent_control
@@ -127,22 +123,12 @@ fn environment_state(
     turn_context: &crate::session::turn_context::TurnContext,
     snapshot: &crate::environment_selection::TurnEnvironmentSnapshot,
 ) -> EnvironmentsState {
-    use codex_conversation::context::environment_context::FileSystemContext;
-
-    let primary = snapshot.primary();
-    let relative_cwd = primary.is_some_and(|env| {
-        env.native_cwd() == &turn_context.config.cwd && turn_context.config.isolated_exec_inputs()
-    });
-    let local_environment = if let Some(environment) = primary {
+    let local_environment = if let Some(environment) = snapshot.primary() {
         let filesystem = turn_context.model_filesystem_context.get_or_init(|| {
-            Arc::from(
-                FileSystemContext::from_permission_profile(
-                    &turn_context.permission_profile,
-                    turn_context.effective_workspace_roots(),
-                )
-                .without_session_visualizations(&turn_context.config.codex_home)
-                .render_with_cwd(relative_cwd.then_some(environment.native_cwd().as_path())),
-            )
+            Arc::from(codex_conversation::context::environment_context::render_filesystem(
+                turn_context.effective_workspace_roots(),
+                &turn_context.config.codex_home,
+            ))
         });
         EnvironmentState::Available {
             cwd: environment.native_cwd().clone(),
@@ -168,10 +154,5 @@ fn environment_state(
             None => EnvironmentState::Unavailable,
         }
     };
-    let state = EnvironmentsState::new(local_environment);
-    if relative_cwd {
-        state.with_relative_cwd()
-    } else {
-        state
-    }
+    EnvironmentsState::new(local_environment)
 }

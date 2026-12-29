@@ -1,31 +1,20 @@
 //! Owns the meaning of a Cargo subcommand.
 
-use codex_shell_command::validation::cargo_global_option_takes_value;
-use codex_shell_command::validation::cargo_option;
-use codex_shell_command::validation::cargo_option_args;
+use codex_shell_command::launch::cargo_global_option_takes_value;
+use codex_shell_command::launch::cargo_option;
+use codex_shell_command::launch::cargo_option_args;
 
 use crate::command_syntax::program_name;
 
-pub(super) fn is_cargo_program(program: &str) -> bool {
+pub fn is_cargo_program(program: &str) -> bool {
     let name = program_name(program);
     name.eq_ignore_ascii_case("cargo") || name.eq_ignore_ascii_case("cargo-real")
 }
 
-/// Classification for direct launches only. Never persist arbitrary alias,
-/// plugin or user-supplied option strings in diagnostics.
-pub fn cargo_operation(argv: &[String]) -> Option<&'static str> {
-    let (program, args) = argv.split_first()?;
-    if !is_cargo_program(program) { return None; }
-    Some(match cargo_subcommand(args).map(|(_, name)| name) {
-        Some("check" | "c") => "check",
-        Some("build" | "b") => "build",
-        Some("run" | "r") => "run",
-        Some("rustc") => "rustc",
-        Some("clippy") => "clippy",
-        Some("metadata") => "metadata",
-        Some("tree") => "tree",
-        Some("doc" | "d") => "doc",
-        _ => "other",
+/// Whether a direct launch is `cargo build`, whose success leaves a program behind.
+pub fn is_cargo_build(argv: &[String]) -> bool {
+    argv.split_first().is_some_and(|(program, args)| {
+        is_cargo_program(program) && matches!(cargo_subcommand(args), Some((_, "build" | "b")))
     })
 }
 

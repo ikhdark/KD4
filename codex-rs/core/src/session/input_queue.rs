@@ -128,10 +128,6 @@ impl PartialEq for MailboxInput {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputQueueActivity {
-    /// Lowest priority: a deferred internal result is queued for the next
-    /// request. It is worth waking an owner-held wait, but it must never mask
-    /// user steering that is also pending.
-    InternalCompletion,
     Mailbox,
     Steer,
 }
@@ -268,15 +264,13 @@ struct MailboxState {
     pending_mails: VecDeque<(MailboxInput, usize)>,
     storage: Option<MailboxStorage>,
     bytes: usize,
-    // true until history acknowledgment (or explicit supersession). One index
-    // owns both retry deduplication and outstanding delivery, without dual hashes.
+    // true until history acknowledgment. One index owns both retry
+    // deduplication and outstanding delivery, without dual hashes.
     seen_communication_ids: HashMap<codex_protocol::ResponseItemId, bool>,
     seen_communication_id_order: VecDeque<codex_protocol::ResponseItemId>,
     // Exact consumed identities only when there is no receiver rollout.
     // Durable mail uses receiver-owned history instead of retaining every ID.
     transient_consumed_ids: HashSet<codex_protocol::ResponseItemId>,
-    // Retain revision watermarks after consumption, not just while mail is queued.
-    progress_revisions: indexmap::IndexMap<(codex_protocol::AgentPath, codex_protocol::AgentPath, String, String), u64>,
     // Host validation scope bound to an identified follow-up at first mailbox
     // acceptance. It follows the mail through in-memory recovery and is
     // dropped at history acknowledgment.

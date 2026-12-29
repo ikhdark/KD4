@@ -149,7 +149,6 @@ impl ModelClient {
             dispatched_account: None,
             stream_retry_source: None,
             preconnect_failure_credit: false,
-            tool_history_fail_open_pending: false,
             request_entered_transport: false,
             steer_redial: None,
             dispatched_cache_scope: None,
@@ -230,7 +229,6 @@ impl Drop for ModelClientSession {
                 Some(AuthMode::Chatgpt)
             )
             && self.dispatched_account.is_some()
-            && !self.tool_history_fail_open_pending
             && self.websocket_session.setup_fingerprint.is_some()
             && self.get_last_response().is_some_and(|response| !response.response_id.is_empty());
         let websocket_session = std::mem::take(&mut self.websocket_session);
@@ -271,9 +269,8 @@ impl ModelClientSession {
         let Some(receipt) = &state.last_cache_receipt else { return super::CacheForecast::Unknown };
         receipt.forecast(socket.diagnostic_connection_id.as_ref() == Some(&receipt.connection)
             && socket.connection.as_ref().is_some_and(|c| c.closure_reason().is_none())
-            && !websocket_connection_expiring(socket.connected_at, Instant::now())
-            && socket.last_request.is_some()
-            && (socket.last_request_history.is_some() || socket.pending_history.is_some()))
+            && !websocket_connection_expiring(socket.connected_at)
+            && socket.last_request.is_some())
     }
 
     /// The turn accepted its final reply. The next turn may inherit completed
@@ -345,7 +342,7 @@ impl ModelClientSession {
         self.websocket_session.routing_hint = None;
         self.websocket_session.transport_session_id = None;
         self.websocket_session.setup_fingerprint = None;
-        self.invalidate_incremental_history_for_transport("websocket reset");
+        self.invalidate_incremental_history("websocket reset");
         self.websocket_session
             .set_connection_reused(/*connection_reused*/ false);
     }

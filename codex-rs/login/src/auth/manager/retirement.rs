@@ -11,22 +11,14 @@ use super::CodexAuth;
 use crate::auth::revoke::revoke_auth_tokens;
 use crate::auth::storage::AuthStorage;
 use crate::auth::storage::create_auth_storage;
-use crate::outbound_proxy::AuthRouteConfig;
 
 const REVOKE_FAILED: &str = "failed to revoke auth tokens during logout";
 
-/// Delete the auth.json file inside `codex_home` if it exists. Returns `Ok(true)`
-/// if a file was removed, `Ok(false)` if no auth file was present.
-pub fn logout(codex_home: &Path) -> std::io::Result<bool> {
-    create_auth_storage(codex_home.to_path_buf()).delete()
-}
-
 pub async fn logout_with_revoke(
     codex_home: &Path,
-    auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<bool> {
     let snapshot = PreparedAuthLogout::capture_async(codex_home).await?;
-    if let Err(err) = revoke_auth_tokens(snapshot.auth(), auth_route_config).await {
+    if let Err(err) = revoke_auth_tokens(snapshot.auth()).await {
         tracing::warn!(target: "codex_login::auth::manager", "{REVOKE_FAILED}: {err}");
     }
     let (removed, changed) = tokio::task::spawn_blocking(move || snapshot.retire())
@@ -85,37 +77,10 @@ impl PreparedAuthLogout {
 }
 
 impl AuthManager {
-    /// Log out by deleting the on‑disk auth.json (if present). Returns Ok(true)
-    /// if a file was removed, Ok(false) if no auth file existed. On success,
-    /// reloads the in‑memory auth cache so callers immediately observe the
-    /// unauthenticated state.
-    pub async fn logout(&self) -> std::io::Result<bool> {
-        let manager = Self { state: Arc::clone(&self.state) };
-        // Keep both the storage commit and its cache publication owned if the
-        // calling request is dropped after this phase was admitted.
-        tokio::spawn(async move {
-            let state = Arc::clone(&manager.state);
-            let removed = tokio::task::spawn_blocking(move || {
-                let manager = Self { state };
-                // Do not hold auth or process-local storage locks during filesystem operations.
-                // A store failure leaves the active provider and cache unchanged.
-                let removed = logout(&manager.state.codex_home)?;
-                manager.set_cached_auth(None);
-                Ok::<_, std::io::Error>(removed)
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-            manager.reload().await;
-            Ok(removed)
-        })
-        .await
-        .map_err(std::io::Error::other)?
-    }
-
     pub async fn logout_with_revoke(&self) -> std::io::Result<bool> {
         let snapshot = PreparedAuthLogout::capture_async(&self.state.codex_home).await?;
         let retiring_lifecycle = snapshot.lifecycle();
-        if let Err(err) = revoke_auth_tokens(snapshot.auth(), &self.state.auth_route_config).await {
+        if let Err(err) = revoke_auth_tokens(snapshot.auth()).await {
             tracing::warn!(target: "codex_login::auth::manager", "{REVOKE_FAILED}: {err}");
         }
         let manager = Self { state: Arc::clone(&self.state) };

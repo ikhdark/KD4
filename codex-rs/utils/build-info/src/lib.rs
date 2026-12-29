@@ -11,7 +11,6 @@ use std::time::Instant;
 use sha2::Digest;
 use sha2::Sha256;
 
-#[cfg(windows)]
 pub mod windows_process;
 
 /// Version an executable reports about itself: `--version`, the TUI,
@@ -38,46 +37,12 @@ pub struct BuildInfo {
 
 impl BuildInfo {
     pub fn current() -> Self {
-        Self::from_values(
-            CODEX_VERSION,
-            option_env!("CODEX_BUILD_COMMIT"),
-            option_env!("GIT_COMMIT"),
-            option_env!("CODEX_BUILD_DIRTY"),
-            option_env!("CODEX_BUILD_PROFILE"),
-            option_env!("CODEX_BUILD_TIMESTAMP"),
-        )
-    }
-
-    #[doc(hidden)]
-    pub const fn from_values(
-        version: &'static str,
-        codex_commit: Option<&'static str>,
-        legacy_commit: Option<&'static str>,
-        dirty: Option<&'static str>,
-        profile: Option<&'static str>,
-        built: Option<&'static str>,
-    ) -> Self {
         Self {
-            version,
-            commit: match codex_commit {
-                Some(commit) => commit,
-                None => match legacy_commit {
-                    Some(commit) => commit,
-                    None => "unknown",
-                },
-            },
-            dirty: match dirty {
-                Some(dirty) => dirty,
-                None => "unknown",
-            },
-            profile: match profile {
-                Some(profile) => profile,
-                None => "unknown",
-            },
-            built: match built {
-                Some(built) => built,
-                None => "unknown",
-            },
+            version: CODEX_VERSION,
+            commit: option_env!("CODEX_BUILD_COMMIT").unwrap_or("unknown"),
+            dirty: option_env!("CODEX_BUILD_DIRTY").unwrap_or("unknown"),
+            profile: option_env!("CODEX_BUILD_PROFILE").unwrap_or("unknown"),
+            built: option_env!("CODEX_BUILD_TIMESTAMP").unwrap_or("unknown"),
         }
     }
 }

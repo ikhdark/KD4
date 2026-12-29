@@ -10,29 +10,17 @@ mod approval_requirement;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::hook_names::HookToolName;
-use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::error::CodexErr;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolName;
 use futures::future::BoxFuture;
-use serde::Serialize;
-use std::fmt::Debug;
-use std::hash::Hash;
 use std::sync::Arc;
 pub(crate) use approval_cache::ApprovalResolution;
 pub(crate) use approval_cache::ApprovalStore;
 pub(crate) use approval_cache::with_cached_approval;
 pub(crate) use approval_requirement::ApprovalPrompt;
 pub(crate) use approval_requirement::ExecApprovalRequirement;
-pub(crate) use approval_requirement::default_exec_approval_requirement;
 pub(crate) use approval_requirement::same_exec_authorization_envelope;
-
-/// Shared by approval, provenance rechecks and actual launch. Worker commands
-/// use the inherited turn permissions without a separate sandbox override.
-pub(crate) fn command_permission_profile(turn: &TurnContext) -> PermissionProfile {
-    turn.permission_profile()
-}
 
 #[derive(Clone)]
 pub(crate) struct ApprovalCtx<'a> {
@@ -40,7 +28,6 @@ pub(crate) struct ApprovalCtx<'a> {
     pub turn: &'a Arc<TurnContext>,
     pub call_id: &'a str,
     pub retry_reason: Option<String>,
-    pub network_approval_context: Option<NetworkApprovalContext>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,23 +55,8 @@ impl PermissionRequestPayload {
 }
 
 pub(crate) trait Approvable<Req> {
-    type ApprovalKey: Hash + Eq + Clone + Debug + Serialize;
-
-    // In most cases (shell, unified_exec), a request will have a single approval key.
-    //
-    // However, apply_patch needs session "Allow, don't ask again" semantics that
-    // apply to multiple atomic targets (e.g., apply_patch approves per file path). Returning
-    // a list of keys lets the runtime treat the request as approved-for-session only if
-    // *all* keys are already approved, while still caching approvals per-key so future
-    // requests touching a subset can be auto-approved.
-    fn approval_keys(&self, req: &Req) -> Vec<Self::ApprovalKey>;
-
-
-    /// Return `Some(_)` to specify a custom exec approval requirement, or `None`
-    /// to fall back to policy-based default.
-    fn exec_approval_requirement(&self, _req: &Req) -> Option<ExecApprovalRequirement> {
-        None
-    }
+    /// What the policy decided about this request before it reached the orchestrator.
+    fn exec_approval_requirement<'a>(&self, req: &'a Req) -> &'a ExecApprovalRequirement;
 
     /// Return hook input for approval-time policy hooks when this runtime wants
     /// hook evaluation to run before user approval.
@@ -124,12 +96,6 @@ pub(crate) enum ToolError {
 }
 
 pub(crate) trait ToolRuntime<Req, Out>: Approvable<Req> {
-    /// Runs once after approval. The owner of a launch refuses a permission profile
-    /// that it cannot enforce.
-    async fn run(
-        &mut self,
-        req: &Req,
-        permission_profile: &PermissionProfile,
-        ctx: &ToolCtx,
-    ) -> Result<Out, ToolError>;
+    /// Runs once after approval.
+    async fn run(&mut self, req: &Req, ctx: &ToolCtx) -> Result<Out, ToolError>;
 }

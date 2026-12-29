@@ -34,9 +34,7 @@ impl RetainedNodes {
 fn node(id: String, kind: Kind, start: u64, end: u64, deps: Vec<String>) -> Node {
     Node {
         id, kind, start_ns: Some(start), end_ns: Some(end), depends_on: deps,
-        sampling_request_id: None, repeat_of: None, work_identity: None,
-        input_identity: None, necessity: None, necessity_evidence: Vec::new(),
-        evidence_ref: None,
+        sampling_request_id: None, evidence_ref: None,
     }
 }
 

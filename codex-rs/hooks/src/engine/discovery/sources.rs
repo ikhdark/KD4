@@ -23,7 +23,6 @@ use super::HookDiscoveryPolicy;
 use super::HookHandlerSource;
 use super::PluginTrustSource;
 use crate::engine::plugin_trust;
-use crate::engine::plugin_trust::LegacyTrustBaseline;
 
 pub(super) fn append_managed_requirement_handlers(
     discovery: &mut Discovery<'_>,
@@ -56,13 +55,10 @@ pub(super) fn append_plugin_hook_sources(
     discovery: &mut Discovery<'_>,
     plugin_hook_sources: Vec<PluginHookSource>,
     policy: HookDiscoveryPolicy,
-    config_layer_stack: Option<&ConfigLayerStack>,
 ) {
     if policy.allow_managed_hooks_only {
         return;
     }
-    let mut baselines = HashMap::new();
-    #[cfg(windows)]
     let mut version_caches =
         HashMap::<AbsolutePathBuf, Arc<plugin_trust::PluginVersionCache>>::new();
     for source in plugin_hook_sources {
@@ -87,15 +83,6 @@ pub(super) fn append_plugin_hook_sources(
         // For OOTB compat with existing plugins that use this env var.
         env.insert("CLAUDE_PLUGIN_DATA".to_string(), plugin_data_root_value);
         let plugin_id = plugin_id.as_key();
-        let legacy_baseline = baselines
-            .entry(plugin_id.clone())
-            .or_insert_with(|| {
-                config_layer_stack
-                    .and_then(|stack| plugin_trust::legacy_trust_path(stack, &plugin_id))
-                    .map(LegacyTrustBaseline::new)
-                    .map(Arc::new)
-            })
-            .clone();
         discovery.append_hook_events(
             HookHandlerSource {
                 path: &source_path,
@@ -109,10 +96,8 @@ pub(super) fn append_plugin_hook_sources(
                 env,
                 plugin_id: Some(plugin_id),
                 plugin: Some(PluginTrustSource {
-                    #[cfg(windows)]
                     version_cache: version_caches.entry(plugin_root.clone()).or_default().clone(),
                     root: plugin_root,
-                    legacy_baseline,
                 }),
             },
             hooks,
@@ -125,7 +110,7 @@ fn managed_hooks_source_path(
     managed_hooks: &ManagedHooksRequirementsToml,
     requirement_source: Option<&RequirementSource>,
 ) -> AbsolutePathBuf {
-    if let Some(source_path) = managed_hooks.managed_dir_for_current_platform()
+    if let Some(source_path) = managed_hooks.windows_managed_dir.as_deref()
         && source_path.is_absolute()
         && let Ok(source_path) = AbsolutePathBuf::from_absolute_path(source_path)
     {
@@ -140,7 +125,7 @@ fn fallback_managed_hooks_source_path(
 ) -> AbsolutePathBuf {
     match requirement_source {
         Some(RequirementSource::SystemRequirementsToml { file })
-        | Some(RequirementSource::LegacyManagedConfigTomlFromFile { file }) => file.clone(),
+        | Some(RequirementSource::ManagedConfigToml { file }) => file.clone(),
         Some(RequirementSource::Composite { .. }) => {
             synthetic_layer_path("<requirements-composition>/requirements.toml")
         }
@@ -248,7 +233,7 @@ fn config_toml_source_path(layer: &ConfigLayerEntry) -> AbsolutePathBuf {
     match &layer.name {
         ConfigLayerSource::System { file }
         | ConfigLayerSource::User { file, .. }
-        | ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => file.clone(),
+        | ConfigLayerSource::ManagedConfigToml { file } => file.clone(),
         ConfigLayerSource::Project { dot_codex_folder } => layer
             .hooks_config_folder()
             .unwrap_or_else(|| dot_codex_folder.clone())
@@ -267,14 +252,7 @@ fn config_toml_source_path(layer: &ConfigLayerEntry) -> AbsolutePathBuf {
 }
 
 fn synthetic_layer_path(path: &str) -> AbsolutePathBuf {
-    #[cfg(windows)]
-    {
-        AbsolutePathBuf::resolve_path_against_base(path, r"C:\")
-    }
-    #[cfg(not(windows))]
-    {
-        AbsolutePathBuf::resolve_path_against_base(path, "/")
-    }
+    AbsolutePathBuf::resolve_path_against_base(path, r"C:\")
 }
 
 fn escape_xml_text(value: &str) -> String {
@@ -301,8 +279,8 @@ pub(crate) fn hook_metadata_for_config_layer_source(source: &ConfigLayerSource) 
         | ConfigLayerSource::EnterpriseManaged { .. }
         | ConfigLayerSource::CloudSystemOverlay { .. } => (HookSource::CloudManagedConfig, true),
         ConfigLayerSource::SessionFlags => (HookSource::SessionFlags, false),
-        ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. } => {
-            (HookSource::LegacyManagedConfigFile, true)
+        ConfigLayerSource::ManagedConfigToml { .. } => {
+            (HookSource::ManagedConfigFile, true)
         }
     }
 }
@@ -310,8 +288,8 @@ pub(crate) fn hook_metadata_for_config_layer_source(source: &ConfigLayerSource) 
 fn hook_source_for_requirement_source(source: Option<&RequirementSource>) -> HookSource {
     match source {
         Some(RequirementSource::SystemRequirementsToml { .. }) => HookSource::System,
-        Some(RequirementSource::LegacyManagedConfigTomlFromFile { .. }) => {
-            HookSource::LegacyManagedConfigFile
+        Some(RequirementSource::ManagedConfigToml { .. }) => {
+            HookSource::ManagedConfigFile
         }
         Some(RequirementSource::Composite { sources }) => {
             // Requirements hook composition preserves contributing sources in

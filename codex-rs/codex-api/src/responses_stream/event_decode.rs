@@ -333,7 +333,7 @@ pub(super) fn process_responses_event(
                     "response.completed event missing response",
                 ))
             })?;
-            // Older envelopes can omit status, but an explicit non-success
+            // An envelope can omit status, but an explicit non-success
             // status cannot establish completion or response ancestry.
             if response.status.as_ref().is_some_and(|status| status.as_str() != Some("completed"))
                 || response.error.as_ref().is_some_and(|error| !error.is_null())
@@ -397,7 +397,7 @@ pub(super) fn parse_required_response_item(
     })?;
     // The event name is not sufficient authority to execute a tool. Check
     // explicit provider finality before deserialization can discard status
-    // (notably for legacy FunctionCall). Omitted/null status remains compatible.
+    // (notably for FunctionCall). An omitted or null status is accepted.
     if done
         && matches!(
             item.get("type").and_then(Value::as_str),

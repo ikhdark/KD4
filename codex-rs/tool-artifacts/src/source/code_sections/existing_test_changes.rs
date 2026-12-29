@@ -5,28 +5,6 @@ use super::has_extension;
 use super::index_tree;
 use super::parse_source;
 
-/// Why a completion-time outline could not establish existing-test changes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExistingTestAnalysisGap {
-    SharedBudgetExhausted,
-    SyntaxRecovery,
-    UnsupportedOutline,
-    OutlineUnavailable,
-    AmbiguousPythonDefinitions,
-}
-
-impl ExistingTestAnalysisGap {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SharedBudgetExhausted => "shared_analysis_budget_exhausted",
-            Self::SyntaxRecovery => "parser_recovery",
-            Self::UnsupportedOutline => "unsupported_outline",
-            Self::OutlineUnavailable => "outline_unavailable",
-            Self::AmbiguousPythonDefinitions => "ambiguous_python_definitions",
-        }
-    }
-}
-
 /// Whether `after` removes or rewrites a test item of `before`: an item under
 /// a test attribute or `#[cfg(test)]` (every item when `whole_file_is_test`),
 /// compared by qualified name, occurrence count, exact text and enclosing
@@ -34,16 +12,14 @@ impl ExistingTestAnalysisGap {
 /// fixtures/oracles without treating a new sibling test as an existing edit.
 /// Duplicate Python bindings relevant to an existing test preclude an
 /// unchanged result without resolving which definitions execute.
-/// A gap is not evidence about whether a test was changed.
+/// `None` if this could not be established, which is no evidence either way.
 pub fn existing_tests_changed(
     path: &str,
     before: &str,
     after: Option<&str>,
     whole_file_is_test: bool,
     deadline: Instant,
-) -> Result<bool, ExistingTestAnalysisGap> {
-    use ExistingTestAnalysisGap::*;
-
+) -> Option<bool> {
     #[derive(Eq, Hash, PartialEq)]
     enum ExecutionHeader<'a> {
         Declaration(&'a str),
@@ -73,7 +49,7 @@ pub fn existing_tests_changed(
         source: &'a str,
         whole_file_is_test: bool,
         deadline: Instant,
-    ) -> Result<TestEvidence<'a>, ExistingTestAnalysisGap> {
+    ) -> Option<TestEvidence<'a>> {
         struct Scope<'tree, 'source> {
             node: tree_sitter::Node<'tree>,
             end: usize,
@@ -107,7 +83,7 @@ pub fn existing_tests_changed(
                         }
                         if node.end_byte() > self.cursor {
                             let header_end = if self.python {
-                                python_control_header_end(node, deadline).ok()?
+                                python_control_header_end(node, deadline)?
                             } else {
                                 None
                             };
@@ -162,8 +138,8 @@ pub fn existing_tests_changed(
                 source: &'source str,
                 deadline: Instant,
                 tests: &mut TestOccurrences<'source>,
-            ) -> Result<(), ExistingTestAnalysisGap> {
-                self.collect(source, self.end, deadline).ok_or(SharedBudgetExhausted)?;
+            ) -> Option<()> {
+                self.collect(source, self.end, deadline)?;
                 if self.active && !self.statements.is_empty() {
                     let headers = if self.python {
                         python_execution_headers(Some(self.node), source, deadline)?
@@ -178,7 +154,7 @@ pub fn existing_tests_changed(
                         .entry((format!("scope:{}", self.name), self.statements, headers))
                         .or_insert(0) += 1;
                 }
-                Ok(())
+                Some(())
             }
         }
         // Control-flow statements with suites are structural ancestors, not
@@ -187,53 +163,53 @@ pub fn existing_tests_changed(
         fn python_control_header_end(
             node: tree_sitter::Node<'_>,
             deadline: Instant,
-        ) -> Result<Option<usize>, ExistingTestAnalysisGap> {
+        ) -> Option<Option<usize>> {
             if !matches!(node.kind(),
                 "if_statement" | "elif_clause" | "else_clause" | "for_statement" | "while_statement"
                     | "try_statement" | "except_clause" | "finally_clause" | "with_statement"
                     | "match_statement" | "case_clause"
             ) {
-                return Ok(None);
+                return Some(None);
             }
             let mut cursor = node.walk();
             let mut colon = None;
             for child in node.children(&mut cursor) {
                 if Instant::now() >= deadline {
-                    return Err(SharedBudgetExhausted);
+                    return None;
                 }
                 if child.kind() == "block" {
-                    return Ok(colon);
+                    return Some(colon);
                 }
                 if child.kind() == ":" {
                     colon = Some(child.end_byte());
                 }
             }
-            Ok(None)
+            Some(None)
         }
 
         fn python_execution_headers<'source>(
             mut ancestor: Option<tree_sitter::Node<'_>>,
             source: &'source str,
             deadline: Instant,
-        ) -> Result<Vec<ExecutionHeader<'source>>, ExistingTestAnalysisGap> {
+        ) -> Option<Vec<ExecutionHeader<'source>>> {
             let control_text = |node: tree_sitter::Node<'_>| {
-                let end = python_control_header_end(node, deadline)?.ok_or(OutlineUnavailable)?;
-                source.get(node.start_byte()..end).ok_or(OutlineUnavailable)
+                let end = python_control_header_end(node, deadline)??;
+                source.get(node.start_byte()..end)
             };
             let mut headers = Vec::new();
             while let Some(node) = ancestor {
                 if Instant::now() >= deadline {
-                    return Err(SharedBudgetExhausted);
+                    return None;
                 }
                 ancestor = node.parent();
                 match node.kind() {
                     "module" | "block" | "decorated_definition" => {}
                     "class_definition" | "function_definition" => {
-                        let body = node.child_by_field_name("body").ok_or(OutlineUnavailable)?;
+                        let body = node.child_by_field_name("body")?;
                         let start = ancestor
                             .filter(|parent| parent.kind() == "decorated_definition")
                             .map_or(node.start_byte(), |parent| parent.start_byte());
-                        let text = source.get(start..body.start_byte()).ok_or(OutlineUnavailable)?;
+                        let text = source.get(start..body.start_byte())?;
                         headers.push(ExecutionHeader::Declaration(text));
                     }
                     kind => {
@@ -256,7 +232,7 @@ pub fn existing_tests_changed(
                                 let mut found = false;
                                 for sibling in parent.named_children(&mut cursor) {
                                     if Instant::now() >= deadline {
-                                        return Err(SharedBudgetExhausted);
+                                        return None;
                                     }
                                     if sibling == node {
                                         found = true;
@@ -267,7 +243,7 @@ pub fn existing_tests_changed(
                                     }
                                 }
                                 if !found {
-                                    return Err(OutlineUnavailable);
+                                    return None;
                                 }
                             }
                         }
@@ -276,27 +252,20 @@ pub fn existing_tests_changed(
                 }
             }
             headers.reverse();
-            Ok(headers)
+            Some(headers)
         }
 
         let python = has_extension(path, "py");
         if !has_extension(path, "rs") && !python {
-            return Err(UnsupportedOutline);
+            return None;
         }
-        let unavailable = || {
-            if Instant::now() >= deadline {
-                SharedBudgetExhausted
-            } else {
-                OutlineUnavailable
-            }
-        };
-        let tree = parse_source(path, source, deadline).ok_or_else(unavailable)?;
+        let tree = parse_source(path, source, deadline)?;
         let mut items = Vec::new();
         let complete = index_tree(path, source, "", deadline, &tree, |item, node, body| {
             items.push((item, node, body));
-        }).ok_or_else(unavailable)?;
+        })?;
         if !complete {
-            return Err(SyntaxRecovery);
+            return None;
         }
         let mut evidence = TestEvidence::default();
         let mut root = Scope {
@@ -315,22 +284,22 @@ pub fn existing_tests_changed(
         let mut owners = vec![root];
         for (item, node, body) in items {
             if Instant::now() >= deadline {
-                return Err(SharedBudgetExhausted);
+                return None;
             }
             if item.syntax_error {
-                return Err(SyntaxRecovery);
+                return None;
             }
-            while owners.len() > 1 && owners.last().ok_or(OutlineUnavailable)?.end <= item.start {
-                let owner = owners.pop().ok_or(OutlineUnavailable)?;
+            while owners.len() > 1 && owners.last()?.end <= item.start {
+                let owner = owners.pop()?;
                 owner.record(&owners, source, deadline, &mut evidence.occurrences)?;
             }
-            let owner = owners.last_mut().ok_or(OutlineUnavailable)?;
+            let owner = owners.last_mut()?;
             // A leaf is fingerprinted in full; do not separately traverse its
             // nested declarations or use their offsets as occurrence identity.
             if item.start < owner.cursor {
                 continue;
             }
-            owner.collect(source, item.start, deadline).ok_or(SharedBudgetExhausted)?;
+            owner.collect(source, item.start, deadline)?;
             owner.cursor = item.end;
             let active = whole_file_is_test || item.in_test_context;
             if python {
@@ -342,12 +311,11 @@ pub fn existing_tests_changed(
                     // other class declaration defines no tests of its own.
                     for scope in owners.iter().skip(1) {
                         if Instant::now() >= deadline {
-                            return Err(SharedBudgetExhausted);
+                            return None;
                         }
                         evidence
                             .python_definitions
-                            .get_mut(&scope.name)
-                            .ok_or(OutlineUnavailable)?
+                            .get_mut(&scope.name)?
                             .relevant_to_test = true;
                     }
                 }
@@ -384,25 +352,25 @@ pub fn existing_tests_changed(
         while let Some(owner) = owners.pop() {
             owner.record(&owners, source, deadline, &mut evidence.occurrences)?;
         }
-        Ok(evidence)
+        Some(evidence)
     }
     if after == Some(before) {
-        return Ok(false);
+        return Some(false);
     }
     let before = tests(path, before, whole_file_is_test, deadline)?;
     if before.occurrences.is_empty() {
-        return Ok(false);
+        return Some(false);
     }
     let after = match after {
         Some(after) => tests(path, after, whole_file_is_test, deadline)?,
-        None => return Ok(true),
+        None => return Some(true),
     };
     for (fingerprint, count) in &before.occurrences {
         if Instant::now() >= deadline {
-            return Err(SharedBudgetExhausted);
+            return None;
         }
         if after.occurrences.get(fingerprint).copied().unwrap_or(0) < *count {
-            return Ok(true);
+            return Some(true);
         }
     }
     // Equal counts are not evidence of preservation when execution order
@@ -410,14 +378,14 @@ pub fn existing_tests_changed(
     // existing tests (including new independent tests) do not affect this.
     for (name, definitions) in &before.python_definitions {
         if Instant::now() >= deadline {
-            return Err(SharedBudgetExhausted);
+            return None;
         }
         if definitions.relevant_to_test
             && (definitions.count > 1
                 || after.python_definitions.get(name).is_some_and(|next| next.count > 1))
         {
-            return Err(AmbiguousPythonDefinitions);
+            return None;
         }
     }
-    Ok(false)
+    Some(false)
 }

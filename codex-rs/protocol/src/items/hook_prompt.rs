@@ -7,7 +7,7 @@ use quick_xml::se::to_string as to_xml_string;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::{HookPromptFragment, HookPromptItem};
+use super::HookPromptFragment;
 use crate::ResponseItemId;
 use crate::models::ContentItem;
 use crate::models::ResponseItem;
@@ -102,27 +102,6 @@ pub(super) fn hook_run_id_attribute(text: &str) -> Option<std::ops::Range<usize>
     const ATTR: &str = "<hook_prompt hook_run_id=\"";
     let (value, _) = text.strip_prefix(ATTR)?.split_once("\">")?;
     Some(OPEN.len()..ATTR.len() + value.len() + 1)
-}
-
-pub fn parse_hook_prompt_message(
-    id: Option<&str>,
-    content: &[ContentItem],
-) -> Option<HookPromptItem> {
-    let fragments = content
-        .iter()
-        .map(|content_item| {
-            let ContentItem::InputText { text } = content_item else {
-                return None;
-            };
-            parse_hook_prompt_fragment(text)
-        })
-        .collect::<Option<Vec<_>>>()?;
-
-    if fragments.is_empty() {
-        return None;
-    }
-
-    Some(HookPromptItem::from_fragments(id, fragments))
 }
 
 pub fn parse_hook_prompt_fragment(text: &str) -> Option<HookPromptFragment> {

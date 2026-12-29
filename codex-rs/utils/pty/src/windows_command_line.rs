@@ -3,7 +3,6 @@
 /// Adds Windows process arguments without applying MSVCRT escaping to a
 /// `cmd.exe /c` or `cmd.exe /k` script. CMD uses its own quoting rules, so
 /// a single final script argument is appended as one raw, outer-quoted tail.
-#[cfg(windows)]
 pub fn configure_windows_command_args<S>(
     command: &mut std::process::Command,
     program: &std::ffi::OsStr,
@@ -28,7 +27,6 @@ pub fn configure_windows_command_args<S>(
 /// Returns the script index for a standalone CMD command switch followed by
 /// exactly one final argument. Other shapes use normal argument handling; a
 /// later switch-shaped script token cannot start another command boundary.
-#[cfg(windows)]
 pub fn windows_cmd_payload_index<S>(program: &std::ffi::OsStr, args: &[S]) -> Option<usize>
 where
     S: AsRef<std::ffi::OsStr>,

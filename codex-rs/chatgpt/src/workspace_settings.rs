@@ -5,7 +5,6 @@ use std::time::Duration;
 use codex_backend_client::backend_request_url;
 use codex_backend_client::get_json_with_recovery;
 use codex_core::config::Config;
-use codex_http_client::ClientRouteClass;
 use codex_login::CodexAuth;
 use codex_login::default_client::create_client_pool;
 use serde::Deserialize;
@@ -52,7 +51,7 @@ async fn fetch_codex_plugins_enabled(
     account_id: &str,
 ) -> anyhow::Result<bool> {
     let encoded_account_id = encode_path_segment(account_id);
-    let http_clients = create_client_pool(config.http_client_factory(), ClientRouteClass::Api);
+    let http_clients = create_client_pool();
     let url = backend_request_url(
         &config.chatgpt_base_url,
         &format!("/accounts/{encoded_account_id}/settings"),

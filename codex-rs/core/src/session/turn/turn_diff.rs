@@ -16,25 +16,16 @@ use crate::tools::context::SharedTurnDiffTracker;
 const TURN_DIFF_NOTICE: &str = "turn_diff_notice";
 
 #[instrument(target = "codex_core::session::turn", level = "trace", skip_all)]
-pub(super) async fn turn_diff_display_roots(
+pub(super) async fn turn_diff_display_root(
     sess: &Session,
     turn_context: &TurnContext,
-) -> Vec<(String, PathBuf)> {
-    let mut roots = sess
-        .services
+) -> Option<PathBuf> {
+    sess.services
         .git_workspace
         .snapshot(&turn_context.environments)
         .await
-        .display_roots();
-    if roots.is_empty()
-        && let Some(cwd) = turn_context.environments.cwd()
-    {
-        roots.push((
-            codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
-            cwd.to_path_buf(),
-        ));
-    }
-    roots
+        .display_root()
+        .or_else(|| turn_context.environments.cwd().map(|cwd| cwd.to_path_buf()))
 }
 
 pub(super) async fn publish_turn_diff(

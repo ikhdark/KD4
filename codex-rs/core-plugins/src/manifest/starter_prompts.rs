@@ -103,7 +103,7 @@ pub(super) fn resolve_default_prompts(
                 InvalidDefaultPrompt::Empty => "prompt must not be empty".to_string(),
                 InvalidDefaultPrompt::TooLong => format!("prompt must be at most {MAX_DEFAULT_PROMPT_LEN} characters"),
             };
-            warn_invalid_default_prompt(manifest_path, "interface.defaultPrompt", &message);
+            warn_invalid_default_prompt(manifest_path, &message);
             None
         }
         RawPluginManifestDefaultPrompt::List { prompts, invalid, overflow } => {
@@ -113,7 +113,6 @@ pub(super) fn resolve_default_prompts(
             if *overflow {
                 warn_invalid_default_prompt(
                     manifest_path,
-                    "interface.defaultPrompt",
                     &format!("maximum of {MAX_DEFAULT_PROMPT_COUNT} prompts is supported"),
                 );
             }
@@ -122,7 +121,6 @@ pub(super) fn resolve_default_prompts(
         RawPluginManifestDefaultPrompt::Invalid(kind) => {
             warn_invalid_default_prompt(
                 manifest_path,
-                "interface.defaultPrompt",
                 &format!("expected a string or array of strings, found {kind}"),
             );
             None
@@ -162,6 +160,6 @@ pub(crate) fn normalize_default_prompt(raw: &str) -> Result<String, InvalidDefau
     Ok(prompt)
 }
 
-fn warn_invalid_default_prompt(manifest_path: &str, field: &str, message: &str) {
-    tracing::warn!(target: super::LOG_TARGET, path = %manifest_path, "ignoring {field}: {message}");
+fn warn_invalid_default_prompt(manifest_path: &str, message: &str) {
+    tracing::warn!(target: super::LOG_TARGET, path = %manifest_path, "ignoring interface.defaultPrompt: {message}");
 }

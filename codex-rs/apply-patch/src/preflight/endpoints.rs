@@ -15,23 +15,18 @@ use crate::ParseError;
 /// Unicode lowercasing (AΣ and aσ) or multi-character expansions. Preserve
 /// the ASCII spelling used by existing patch locks. Never use for continuity.
 pub(crate) fn windows_name_key(name: &str) -> String {
-    #[cfg(windows)]
-    {
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn RtlUpcaseUnicodeChar(source: u16) -> u16;
-        }
-        name.chars().map(|ch| {
-            if ch.is_ascii() || ch.len_utf16() != 1 {
-                return ch.to_ascii_lowercase();
-            }
-            // SAFETY: this pure NT mapping takes and returns one WCHAR by value.
-            let upper = unsafe { RtlUpcaseUnicodeChar(ch as u16) };
-            char::from_u32(u32::from(upper)).unwrap_or(ch).to_ascii_lowercase()
-        }).collect()
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn RtlUpcaseUnicodeChar(source: u16) -> u16;
     }
-    #[cfg(not(windows))]
-    name.to_lowercase()
+    name.chars().map(|ch| {
+        if ch.is_ascii() || ch.len_utf16() != 1 {
+            return ch.to_ascii_lowercase();
+        }
+        // SAFETY: this pure NT mapping takes and returns one WCHAR by value.
+        let upper = unsafe { RtlUpcaseUnicodeChar(ch as u16) };
+        char::from_u32(u32::from(upper)).unwrap_or(ch).to_ascii_lowercase()
+    }).collect()
 }
 
 /// Alias chains and all mutation and guard endpoints belong to the approval.
@@ -83,7 +78,7 @@ impl MutationEndpoints {
             .map_err(|error| lookup_error(path, self.bound.contains_key(path), error))?;
         let current = continuity_path(&ancestor, &missing)?;
         if current != approved.continuity
-            && !(self.bound.is_empty() && fs.uses_host_native_paths()
+            && !(self.bound.is_empty()
                 && approved.matches_created_parents(&current, created, fs).await)
         {
             return Err(stale_endpoint(path));
@@ -140,10 +135,6 @@ impl ResolvedEndpoint {
     }
 }
 
-pub(crate) fn has_binding(guards: &[crate::FileRevisionGuard]) -> bool {
-    guards.iter().any(|guard| guard.endpoint.is_some())
-}
-
 pub(crate) fn is_path_conflict(source: &std::io::Error) -> bool {
     // Win32 canonicalization can report a cycle (1921) or a reparse
     // failure before the pinned open has a chance to tag the mismatch.
@@ -157,11 +148,11 @@ pub(crate) fn is_path_conflict(source: &std::io::Error) -> bool {
     const ERROR_REPARSE_POINT_ENCOUNTERED: i32 = 4395;
     matches!(source.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
         || codex_exec_server::is_guarded_path_mismatch(source)
-        || (cfg!(windows) && matches!(source.raw_os_error(), Some(
+        || matches!(source.raw_os_error(), Some(
             ERROR_STOPPED_ON_SYMLINK | ERROR_SYMLINK_CLASS_DISABLED | ERROR_SYMLINK_NOT_SUPPORTED
             | ERROR_CANT_RESOLVE_FILENAME | ERROR_INVALID_REPARSE_DATA | ERROR_REPARSE_TAG_INVALID
             | ERROR_REPARSE_TAG_MISMATCH | ERROR_REPARSE_POINT_ENCOUNTERED
-        )))
+        ))
 }
 
 fn lookup_error(path: &PathUri, bound: bool, error: ApplyPatchError) -> ApplyPatchError {
@@ -235,15 +226,14 @@ pub(crate) async fn checked_continuity_identity(
     let identity = mutation_continuity_identity(fs, path).await
         .map_err(|error| lookup_error(path, expected.is_some(), error))?;
     if let Some(expected) = expected
-        && (!fs.uses_host_native_paths() || identity != expected.as_str())
+        && identity != expected.as_str()
     {
         return Err(stale_endpoint(path));
     }
     Ok(identity)
 }
 
-const EXACT_ANCHOR_NEEDS_LOCAL_LEASES: &str =
-    "codex-anchor-exact requires an in-place update on a local filesystem with patch endpoint leases";
+const EXACT_ANCHOR_NEEDS_IN_PLACE_UPDATE: &str = "codex-anchor-exact requires an in-place update";
 const INVERSION_NEEDS_ENDPOINT_GUARDS: &str =
     "workspace inversion requires an endpoint guard for each in-place edit";
 const SAME_MOVE_ENDPOINT: &str = "move source and destination identify the same path; ";
@@ -263,7 +253,6 @@ pub(crate) async fn resolve_mutation_endpoints(
     guards: &[crate::FileRevisionGuard],
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
-    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(MutationEndpoints, crate::PreflightConflicts), ApplyPatchError> {
     let mut conflicts = crate::PreflightConflicts::default();
     let mut bound = HashMap::new();
@@ -285,13 +274,9 @@ pub(crate) async fn resolve_mutation_endpoints(
     let mut mutation_endpoints = HashMap::new();
     let mut previous_updates = vec![None; hunks.len()];
     for (hunk_index, hunk) in hunks.iter().enumerate() {
-        crate::check_patch_cancelled(is_cancelled)?;
-        if hunk.has_exact_anchor()
-            && (!fs.uses_host_native_paths()
-                || matches!(hunk, Hunk::UpdateFile { move_path: Some(_), .. }))
-        {
+        if hunk.has_exact_anchor() && matches!(hunk, Hunk::UpdateFile { move_path: Some(_), .. }) {
             return Err(ParseError::InvalidPatchError(
-                EXACT_ANCHOR_NEEDS_LOCAL_LEASES.into(),
+                EXACT_ANCHOR_NEEDS_IN_PLACE_UPDATE.into(),
             ).into());
         }
         let source_path = hunk.resolve_path(cwd)?;
@@ -315,14 +300,13 @@ pub(crate) async fn resolve_mutation_endpoints(
                 .is_some_and(|context| crate::parser::form_arguments(context, crate::parser::COUNTED_REPLACE_FORM).is_some())));
         for (position, path) in std::iter::once(source_path).chain(move_path).enumerate() {
             let destination = position != 0;
-            crate::check_patch_cancelled(is_cancelled)?;
             let identity = match resolved.get(&path) {
                 Some(endpoint) => endpoint.lease.clone(),
                 None => {
                     let endpoint = resolve_endpoint_identity(fs, &path, /*mutated*/ true).await
                         .map_err(|error| lookup_error(&path, bound.contains_key(&path), error))?;
                     if let Some(expected) = bound.get(&path)
-                        && (!fs.uses_host_native_paths() || endpoint.continuity != *expected)
+                        && endpoint.continuity != *expected
                     {
                         return Err(stale_endpoint(&path));
                     }
@@ -367,7 +351,6 @@ pub(crate) async fn resolve_mutation_endpoints(
     // Visit guard-only paths last so that shared leases never downgrade
     // mutations. Even a hash-only guard must stay on its approved endpoint.
     for guard in guards {
-        crate::check_patch_cancelled(is_cancelled)?;
         let path = cwd.join(&guard.path.to_string_lossy())?;
         let endpoint = match resolved.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -377,7 +360,7 @@ pub(crate) async fn resolve_mutation_endpoints(
             ),
         };
         if let Some(expected) = &guard.endpoint
-            && (!fs.uses_host_native_paths() || endpoint.continuity != *expected)
+            && endpoint.continuity != *expected
         {
             return Err(stale_endpoint(&path));
         }
@@ -489,7 +472,7 @@ async fn resolve_endpoint_identity(
     for (index, segment) in missing_segments.iter().rev().enumerate() {
         // Only the existing directory can prove its child-name policy. A
         // further missing directory has no observed policy yet; keep the
-        // conservative duplicate-write guard there and for legacy providers.
+        // conservative duplicate-write guard there.
         if windows && !(index == 0 && sensitive) {
             resolved = resolved.join(&windows_name_key(segment))?;
         } else {

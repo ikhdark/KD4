@@ -5,8 +5,6 @@ use crate::tools::hook_names::HookToolName;
 use crate::tools::sandboxing::PermissionRequestPayload;
 use codex_config::types::AppToolApproval;
 use codex_hooks::PermissionRequestDecision;
-use codex_mcp::McpPermissionPromptAutoApproveContext;
-use codex_mcp::mcp_permission_prompt_is_auto_approved;
 use codex_protocol::approvals::ElicitationReplyFailure;
 use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_TOOL_APPROVAL_KIND_KEY;
@@ -17,6 +15,7 @@ use codex_protocol::mcp_approval_meta::TOOL_DESCRIPTION_KEY as MCP_TOOL_APPROVAL
 use codex_protocol::mcp_approval_meta::TOOL_PARAMS_DISPLAY_KEY as MCP_TOOL_APPROVAL_TOOL_PARAMS_DISPLAY_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_PARAMS_KEY as MCP_TOOL_APPROVAL_TOOL_PARAMS_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_TITLE_KEY as MCP_TOOL_APPROVAL_TOOL_TITLE_KEY;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::McpInvocation;
 use codex_protocol::protocol::ReviewDecision;
 use codex_rmcp_client::ElicitationAction;
@@ -69,13 +68,9 @@ pub(super) async fn maybe_request_mcp_tool_approval(
 ) -> Option<McpToolApprovalDecision> {
     let turn_context = &step_context.turn;
 
-    if mcp_permission_prompt_is_auto_approved(
-        turn_context.approval_policy.value(),
-        &turn_context.permission_profile(),
-        McpPermissionPromptAutoApproveContext {
-            tool_approval_mode: Some(approval_mode),
-        },
-    ) {
+    if approval_mode == AppToolApproval::Approve
+        || turn_context.approval_policy.value() == AskForApproval::Never
+    {
         return None;
     }
 
@@ -128,7 +123,6 @@ pub(super) async fn maybe_request_mcp_tool_approval(
         .request_mcp_server_elicitation(
             turn_context.as_ref(),
             invocation.server.clone(),
-            rmcp::model::RequestId::String(call_id.to_owned().into()),
             request,
         )
         .await;

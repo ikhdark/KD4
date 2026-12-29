@@ -23,9 +23,6 @@ pub use web_search::WebSearchToolConfig;
 pub use web_search::WebSearchUserLocation;
 pub use web_search::WebSearchUserLocationType;
 
-/// Terminal-title items used when no custom selection is configured.
-pub const DEFAULT_TERMINAL_TITLE_ITEMS: &[&str] = &["activity", "project-name"];
-
 /// HTTP payload encoding used by OTLP/HTTP exporters.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -119,25 +116,6 @@ pub enum SandboxMode {
 }
 
 #[derive(
-    Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Display, JsonSchema, TS,
-)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
-pub enum WindowsSandboxLevel {
-    #[default]
-    Disabled,
-    RestrictedToken,
-    Elevated,
-}
-
-/// Windows sandbox implementation selected for an explicit setup request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowsSandboxSetupMode {
-    Elevated,
-    Unelevated,
-}
-
-#[derive(
     Debug,
     Serialize,
     Deserialize,
@@ -199,26 +177,4 @@ impl ServiceTier {
 pub enum TrustLevel {
     Trusted,
     Untrusted,
-}
-
-/// Controls whether the TUI uses the terminal's alternate screen buffer.
-///
-/// - `auto` (default): Use alternate screen mode.
-/// - `always`: Always use alternate screen mode.
-/// - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.
-///
-/// This compatibility preference has no KD4 CLI override.
-#[derive(
-    Debug, Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS,
-)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum AltScreenMode {
-    /// Use alternate screen mode.
-    #[default]
-    Auto,
-    /// Always use alternate screen mode.
-    Always,
-    /// Never use alternate screen (inline mode only).
-    Never,
 }

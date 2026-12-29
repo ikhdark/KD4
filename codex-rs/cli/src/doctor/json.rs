@@ -72,7 +72,7 @@ pub(super) fn redacted_json_report(report: &DoctorReport) -> JsonDoctorReport {
         })
         .collect();
     JsonDoctorReport {
-        schema_version: report.schema_version,
+        schema_version: 1,
         generated_at: report.generated_at.clone(),
         overall_status: report.overall_status,
         codex_version: report.codex_version.clone(),

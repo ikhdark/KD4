@@ -5,7 +5,6 @@ use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
-use codex_config::ThreadConfigLoader;
 use codex_config::config_toml::ConfigToml;
 use codex_config::loader::load_config_layers_state;
 use codex_exec_server::LOCAL_FS;
@@ -15,7 +14,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 use toml::Value as TomlValue;
 
 use super::Config;
@@ -23,10 +21,6 @@ use super::ConfigLoadOptions;
 use super::LoaderOverrides;
 use super::PermissionProfileSnapshot;
 use super::find_codex_home_async;
-use crate::config_lock::ConfigLockFlags;
-use crate::config_lock::config_without_lock_controls;
-use crate::config_lock::lock_layer_from_config;
-use crate::config_lock::read_config_lock_from_path;
 
 /// Optional overrides for user configuration (e.g., from CLI flags).
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -38,13 +32,12 @@ pub struct ConfigOverrides {
     pub headless_approval_policy: Option<AskForApproval>,
     pub default_permissions: Option<String>,
     pub service_tier: Option<Option<String>>,
-    pub codex_self_exe: Option<PathBuf>,
     pub base_instructions: Option<String>,
     pub developer_instructions: Option<String>,
     pub personality: Option<Personality>,
     pub show_raw_agent_reasoning: Option<bool>,
     pub bypass_hook_trust: Option<bool>,
-    /// Additional directories that should be treated as writable roots for this session.
+    /// Additional workspace roots for this session.
     pub additional_writable_roots: Vec<PathBuf>,
     /// Explicit absolute runtime workspace roots for this session. When set,
     /// this is the full runtime root list rather than an additive override.
@@ -60,7 +53,6 @@ pub struct ConfigBuilder {
     loader_overrides: Option<LoaderOverrides>,
     strict_config: bool,
     cloud_config_bundle: CloudConfigBundleLoader,
-    thread_config_loader: Option<Arc<dyn ThreadConfigLoader>>,
     fallback_cwd: Option<PathBuf>,
     ignore_project_config: bool,
 }
@@ -104,14 +96,6 @@ impl ConfigBuilder {
         self
     }
 
-    pub fn thread_config_loader(
-        mut self,
-        thread_config_loader: Arc<dyn ThreadConfigLoader>,
-    ) -> Self {
-        self.thread_config_loader = Some(thread_config_loader);
-        self
-    }
-
     pub fn fallback_cwd(mut self, fallback_cwd: Option<PathBuf>) -> Self {
         self.fallback_cwd = fallback_cwd;
         self
@@ -145,7 +129,6 @@ impl ConfigBuilder {
             loader_overrides,
             strict_config,
             cloud_config_bundle,
-            thread_config_loader,
             fallback_cwd,
             ignore_project_config,
         } = self;
@@ -172,52 +155,10 @@ impl ConfigBuilder {
                 strict_config,
                 cloud_config_bundle,
             },
-            thread_config_loader
-                .as_deref()
-                .unwrap_or(&codex_config::NoopThreadConfigLoader),
         )
         .await?;
         // Each layer has resolved paths relative to its own configuration source.
         let config_toml: ConfigToml = config_layer_stack.deserialize_effective_config()?;
-        let config_lock_settings = config_toml
-            .debug
-            .as_ref()
-            .and_then(|debug| debug.config_lockfile.as_ref());
-        if let Some(config_lock_load_path) =
-            config_lock_settings.and_then(|config_lock| config_lock.load_path.as_ref())
-        {
-            let ConfigLockFlags {
-                allow_codex_version_mismatch,
-                save_fields_resolved_from_model_catalog,
-            } = ConfigLockFlags::resolve(config_lock_settings);
-            let lockfile_toml = read_config_lock_from_path(config_lock_load_path).await?;
-            let expected_lock_config = lockfile_toml.clone();
-            let lock_layer = lock_layer_from_config(config_lock_load_path, &lockfile_toml)?;
-            let lock_config_toml = config_without_lock_controls(&lockfile_toml.config);
-            let lock_config_layer_stack = ConfigLayerStack::new(
-                vec![lock_layer],
-                config_layer_stack.requirements().clone(),
-                config_layer_stack.requirements_toml().clone(),
-            )?
-            .with_project_discovery_from(&config_layer_stack)
-            .with_startup_warnings_from(&config_layer_stack);
-            let mut config = Config::load_config_with_layer_stack(
-                LOCAL_FS.as_ref(),
-                lock_config_toml,
-                harness_overrides,
-                persisted_permission_profile,
-                codex_home,
-                lock_config_layer_stack,
-                ignore_project_config,
-            )
-            .await?;
-            config.config_lock_user_config_file = config_layer_stack.get_user_config_file().cloned();
-            config.config_lock_toml = Some(Arc::new(expected_lock_config));
-            config.config_lock_allow_codex_version_mismatch = allow_codex_version_mismatch;
-            config.config_lock_save_fields_resolved_from_model_catalog =
-                save_fields_resolved_from_model_catalog;
-            return Ok(config);
-        }
         Config::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
             config_toml,
@@ -233,17 +174,10 @@ impl ConfigBuilder {
 }
 
 impl Config {
-    pub(crate) fn writable_user_config_file(&self) -> Option<&AbsolutePathBuf> {
-        if self.config_lock_toml.is_some() {
-            self.config_lock_user_config_file.as_ref()
-        } else {
-            self.config_layer_stack.get_user_config_file()
-        }
-    }
-
     /// The file that receives edits of the user's settings.
     pub fn user_config_file_to_edit(&self) -> AbsolutePathBuf {
-        self.writable_user_config_file()
+        self.config_layer_stack
+            .get_user_config_file()
             .cloned()
             .unwrap_or_else(|| self.codex_home.join(CONFIG_TOML_FILE))
     }
@@ -297,71 +231,37 @@ impl Config {
         )
         .await
     }
-    /// This is a secondary way of creating [Config], which is appropriate when
-    /// the harness is meant to be used with a specific configuration that
-    /// ignores user settings. For example, the `codex exec` subcommand is
-    /// designed to use [AskForApproval::Never] exclusively.
-    ///
-    /// Further, [ConfigOverrides] contains some options that are not supported
-    /// in [ConfigToml], such as `cwd` and `codex_self_exe`.
-    pub async fn load_with_cli_overrides_and_harness_overrides(
-        cli_overrides: Vec<(String, TomlValue)>,
-        harness_overrides: ConfigOverrides,
-    ) -> std::io::Result<Self> {
-        ConfigBuilder::default()
-            .cli_overrides(cli_overrides)
-            .harness_overrides(harness_overrides)
-            .build()
-            .await
-    }
 }
 
-/// Partially loaded config plus the layer stack used to derive it.
-///
-/// This is intended for startup paths that must inspect raw config before a
-/// full [`Config`] can be constructed, but still need access to managed
-/// requirements loaded with the config layers.
-pub struct ConfigTomlLoadResult {
-    pub config_toml: ConfigToml,
-    pub config_layer_stack: ConfigLayerStack,
-}
-
-/// Loads the partially merged config together with the layer stack used to
-/// derive it, before constructing a full [`Config`].
-pub async fn load_config_toml_with_layer_stack(
+/// Loads the merged raw config for startup steps that come before the cloud
+/// config bundle and thus before a full [`Config`].
+pub async fn load_bootstrap_config_toml(
     codex_home: &Path,
-    cwd: Option<&AbsolutePathBuf>,
-    cli_overrides: Vec<(String, TomlValue)>,
-    options: impl Into<ConfigLoadOptions>,
-) -> std::io::Result<ConfigTomlLoadResult> {
-    let mut options = options.into();
-    let candidate = options.cloud_config_bundle.for_load();
-    options.cloud_config_bundle = candidate.clone();
+    cwd: AbsolutePathBuf,
+    cli_overrides: &[(String, TomlValue)],
+    loader_overrides: LoaderOverrides,
+    strict_config: bool,
+) -> std::io::Result<ConfigToml> {
     let config_layer_stack = load_config_layers_state(
         LOCAL_FS.as_ref(),
         codex_home,
-        cwd.cloned(),
-        &cli_overrides,
-        options,
-        &codex_config::NoopThreadConfigLoader,
+        Some(cwd),
+        cli_overrides,
+        ConfigLoadOptions {
+            loader_overrides,
+            strict_config,
+            cloud_config_bundle: CloudConfigBundleLoader::default(),
+        },
     )
-    .await
-    .inspect_err(|_| candidate.reject_loaded_candidate())?;
+    .await?;
 
-    let cfg = {
-        // Keep the startup base for any relative path not resolved by its layer.
-        let _guard = AbsolutePathBufGuard::new(codex_home);
-        config_layer_stack.deserialize_effective_config()
-    }
-    .inspect_err(|err| {
-        candidate.reject_loaded_candidate();
-        tracing::error!(target: "codex_core::config", "Failed to deserialize overridden config: {err}");
-    })?;
-
-    Ok(ConfigTomlLoadResult {
-        config_toml: cfg,
-        config_layer_stack,
-    })
+    // Keep the startup base for any relative path not resolved by its layer.
+    let _guard = AbsolutePathBufGuard::new(codex_home);
+    config_layer_stack
+        .deserialize_effective_config()
+        .inspect_err(|err| {
+            tracing::error!(target: "codex_core::config", "Failed to deserialize overridden config: {err}");
+        })
 }
 
 pub fn deserialize_config_toml_with_base(

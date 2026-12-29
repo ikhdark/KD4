@@ -17,7 +17,6 @@ pub use sqlite_errors::sqlite_error_detail_is_lock;
 pub(crate) use sqlite_errors::RuntimeDbInitError;
 pub(super) use initialization_lock::lock_runtime_initialization;
 use initialization_lock::lock_initializer_file;
-use initialization_lock::lock_initializers;
 
 const BACKUP_DIR_NAME: &str = "db-backups";
 
@@ -74,14 +73,13 @@ pub(super) async fn repair_obstructed_sqlite_home(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     }
-    let legacy_owners = lock_initializers(home, None, false).await?;
     let home = home.to_path_buf();
     let backup_root = obstructed_home_backup_parent(&home)?;
     tokio::fs::create_dir_all(&backup_root).await?;
     let obstruction_owner =
         lock_initializer_file(backup_root.join(".initialize-home.lock")).await?;
     tokio::spawn(async move {
-        let _owners = (legacy_owners, obstruction_owner);
+        let _owner = obstruction_owner;
         match tokio::fs::metadata(&home).await {
             Ok(metadata) if !metadata.is_dir() => backup_blocking_sqlite_home(&home).await.map(Some),
             Ok(_) => Ok(Some(Vec::new())),

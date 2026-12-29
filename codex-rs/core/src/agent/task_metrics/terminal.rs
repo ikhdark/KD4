@@ -14,8 +14,6 @@ const TASK_CONCURRENCY_UTILIZATION_METRIC: &str =
 const TASK_ACCEPTANCE_CLOSURE_METRIC: &str =
     "codex.multi_agent.task.acceptance_closure.basis_points";
 const TASK_READ_SCOPE_OVERLAP_METRIC: &str = "codex.multi_agent.task.read_scope_overlap";
-const TASK_CONFLICT_METRIC: &str = "codex.multi_agent.task.conflict";
-const TASK_DRIFT_METRIC: &str = "codex.multi_agent.task.drift";
 const TASK_REVIEW_GATE_METRIC: &str = "codex.multi_agent.task.review_gate";
 const TASK_CORRECTION_METRIC: &str = "codex.multi_agent.task.correction";
 const TASK_WAIVER_METRIC: &str = "codex.multi_agent.task.waiver";
@@ -83,8 +81,6 @@ impl TaskMetrics {
                 u128::from(terminal.acceptance_total),
             ),
             read_scope_overlap: terminal.read_scope_overlap,
-            conflicts: terminal.conflicts,
-            drift: terminal.drift,
             review_gate_status: terminal.review_gate_status,
             corrections: terminal.corrections,
             waivers: terminal.waivers,
@@ -201,8 +197,6 @@ impl TaskMetrics {
                 &[],
             );
         }
-        session_telemetry.histogram(TASK_CONFLICT_METRIC, i64::from(self.conflicts), &[]);
-        session_telemetry.histogram(TASK_DRIFT_METRIC, i64::from(self.drift), &[]);
         if let Some(status) = self.review_gate_status {
             session_telemetry.counter(
                 TASK_REVIEW_GATE_METRIC,

@@ -23,6 +23,7 @@ pub use tool_deadlines::DEFAULT_TOOL_TIMEOUT_MS;
 pub use tool_deadlines::MAX_TOOL_TIMEOUT_MS;
 pub use tool_deadlines::NESTED_TOOL_TIMEOUT_GRACE_MS;
 pub use tool_deadlines::WORKSPACE_HANDOFF_MS;
+pub use tool_deadlines::explicit_tool_timeout;
 pub use tool_deadlines::tool_owned_timeout_with_grace;
 pub use tool_deadlines::workspace_read_admission_ms;
 
@@ -41,6 +42,9 @@ pub struct ExecuteRequest {
     /// Host-selected, thread-scoped named-value snapshot. Never a script-selected path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_path: Option<std::path::PathBuf>,
+    /// Helper base only. The native patch owner independently enforces the assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_scratch: Option<String>,
     pub tool_call_id: String,
     pub enabled_tools: std::sync::Arc<[ToolDefinition]>,
     pub source: String,

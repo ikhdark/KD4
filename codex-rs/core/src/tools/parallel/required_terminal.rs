@@ -2,7 +2,6 @@
 
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
-use codex_tools::ToolOutputSkipDisposition;
 
 use crate::FunctionCallError;
 use crate::tools::router::ToolCall;
@@ -49,10 +48,7 @@ pub(crate) fn required_tool_terminal_cause(
         return Some(RequiredToolTerminalCause::Blocked);
     }
     match outcome_context.outcome {
-        ToolOutputOutcome::Skipped
-            if outcome_context.skip_disposition
-                == Some(ToolOutputSkipDisposition::BlockingRequiredOperation) =>
-        {
+        ToolOutputOutcome::Skipped if outcome_context.blocks_required_operation => {
             Some(RequiredToolTerminalCause::Blocked)
         }
         ToolOutputOutcome::Success
@@ -74,8 +70,7 @@ pub(crate) fn required_tool_error_terminal_cause(
         {
             Some(RequiredToolTerminalCause::Blocked)
         }
-        FunctionCallError::Structured(_) | FunctionCallError::DeniedToModel(_)
-        | FunctionCallError::RespondToModel(_) => None,
+        FunctionCallError::Structured(_) | FunctionCallError::RespondToModel(_) => None,
         FunctionCallError::RequiredOperationBlocked(_) => Some(RequiredToolTerminalCause::Blocked),
         FunctionCallError::Fatal(_) => Some(RequiredToolTerminalCause::Failure),
     }

@@ -38,8 +38,6 @@ const GROUPS: &[OutputGroup] = &[
             "code-mode",
             "search",
             "git",
-            "terminal",
-            "title",
             "state",
             "threads",
             "local-publish",
@@ -48,7 +46,7 @@ const GROUPS: &[OutputGroup] = &[
     },
     OutputGroup {
         title: "Configuration",
-        keys: &["config", "auth", "mcp", "sandbox"],
+        keys: &["config", "auth", "mcp", "permissions"],
     },
     OutputGroup {
         title: "Updates",

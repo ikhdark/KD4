@@ -1,12 +1,9 @@
 //! Validate dependency admissions and their transitive authority in one snapshot.
 use super::*;
 use crate::DependencyState;
-use crate::local::gates::DependencyGates;
-use crate::local::gates::load_dependency_gates_tx;
 
 #[derive(Default)]
 struct DependencyGraphCache {
-    access: RecordAccess,
     adjacency: HashMap<AssignmentId, Vec<AssignmentId>>,
     acyclic_subtrees: HashSet<AssignmentId>,
 }
@@ -19,18 +16,10 @@ type DependencyReceipt = (Attempt, Option<(AgentReceipt, String)>);
 /// observation or another transaction. Source files are hashed every time.
 #[derive(Default)]
 pub(super) struct DependencyObservation {
-    access: RecordAccess,
     assignments: HashMap<AssignmentId, Arc<Assignment>>,
     bound_repositories: HashMap<AssignmentId, Option<String>>,
     receipts: HashMap<AssignmentId, Arc<DependencyReceipt>>,
-    gates: HashMap<AssignmentId, Arc<DependencyGates>>,
     pub(super) sources: source_inspection::SourceObservation,
-}
-
-impl DependencyObservation {
-    pub(super) fn settlement() -> Self {
-        Self { access: RecordAccess::Settlement, ..Self::default() }
-    }
 }
 
 async fn dependency_reaches_tx(
@@ -69,7 +58,7 @@ async fn dependency_reaches_tx(
                 .fetch_optional(&mut **transaction)
                 .await?;
                 let dependencies = match json {
-                    Some(json) => decode_assignment_for(cache.access, &json)?.dependencies,
+                    Some(json) => decode_assignment(&json)?.dependencies,
                     None => Vec::new(),
                 };
                 entry.insert(dependencies)
@@ -88,7 +77,7 @@ async fn dependency_reaches_tx(
 }
 
 // A live check may be needed even when it passed. Only *failed*
-// restorable checks belong here; keep traversing gates and pinned edges
+// restorable checks belong here; keep traversing pinned edges
 // so they cannot conceal an immutable failure on the same or another edge.
 #[derive(Default)]
 pub(super) struct DependencyRechecks {
@@ -129,7 +118,7 @@ async fn validate_dependencies_observed_tx(
     rechecks: &mut DependencyRechecks,
     observation: &mut DependencyObservation,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
-    let mut graph = DependencyGraphCache { access: observation.access, ..Default::default() };
+    let mut graph = DependencyGraphCache::default();
     let admitted = validate_direct_dependencies_tx(
         transaction, candidate_id, repository_id, dependencies, &mut graph,
         observation, rechecks,
@@ -145,7 +134,7 @@ async fn validate_dependencies_observed_tx(
         }
         let dependency = match observation.assignments.get(&dependency_id) {
             Some(dependency) => dependency.clone(),
-            None => Arc::new(load_assignment_for_tx(transaction, dependency_id, observation.access).await?),
+            None => Arc::new(load_assignment_tx(transaction, dependency_id).await?),
         };
         let current = validate_direct_dependencies_tx(
             transaction, dependency_id, Some(&dependency.repository_id), &dependency.dependencies,
@@ -214,23 +203,9 @@ pub(super) async fn observe_dependency_authority_tx(
     captured: &[crate::DependencyAdmission],
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<DependencyBlocker>> {
-    observe_dependency_authority_observed_tx(
-        transaction, assignment, captured, observes_live_source,
-        &mut DependencyObservation::default(),
-    ).await
-}
-
-/// `observation` belongs to the caller's one read-only operation in `transaction`.
-pub(super) async fn observe_dependency_authority_observed_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    captured: &[crate::DependencyAdmission],
-    observes_live_source: &mut bool,
-    observation: &mut DependencyObservation,
-) -> StoreResult<Vec<DependencyBlocker>> {
     let mut rechecks = DependencyRechecks::default();
     let mut blockers = pinned_dependency_failures_tx(
-        transaction, assignment, captured, &mut rechecks, observation,
+        transaction, assignment, captured, &mut rechecks, &mut DependencyObservation::default(),
     ).await?;
     *observes_live_source |= rechecks.observes_live_source;
     blockers.extend(rechecks.deferred);
@@ -297,7 +272,7 @@ async fn validate_direct_dependencies_tx(
         let dependency_assignment = match known {
             Some(assignment) => assignment,
             None => {
-                let assignment = Arc::new(load_assignment_for_tx(transaction, *dependency, observation.access).await?);
+                let assignment = Arc::new(load_assignment_tx(transaction, *dependency).await?);
                 observation.assignments.insert(*dependency, assignment.clone());
                 assignment
             }
@@ -324,8 +299,7 @@ async fn validate_direct_dependencies_tx(
                 blockers.push(DependencyBlocker {
                     assignment_id: *dependency,
                     state: DependencyState::Unknown,
-                    detail: "dependency belongs to a different or legacy-unbound repository"
-                        .to_string(),
+                    detail: "dependency belongs to a different repository".to_string(),
                 });
                 continue;
             }
@@ -341,7 +315,7 @@ async fn validate_direct_dependencies_tx(
         let sealed = match observation.receipts.get(dependency) {
             Some(sealed) => sealed.clone(),
             None => {
-                let attempt = load_current_attempt_for_tx(transaction, *dependency, observation.access).await?;
+                let attempt = load_current_attempt_tx(transaction, *dependency).await?;
                 let receipt = load_receipt_tx(transaction, &attempt).await?;
                 let sealed = Arc::new((attempt, receipt));
                 observation.receipts.insert(*dependency, sealed.clone());
@@ -364,9 +338,8 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        if dependency_attempt.state == AttemptState::NeedsMain
-            || gates::has_negative_verdict_tx(transaction, dependency_attempt.attempt_id).await?
-        {
+        // A rejecting verdict moved the completed attempt to this state.
+        if dependency_attempt.state == AttemptState::NeedsMain {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Blocked,
@@ -382,10 +355,9 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        let (assessments, observed) = source_inspection::assess_observed_tx(
+        let (assessments, observed) = source_inspection::assess_tx(
             transaction, &dependency_assignment, dependency_attempt,
-            &receipt.criterion_results, &receipt.validation_call_ids, false,
-            &mut observation.sources,
+            &receipt.criterion_results, &mut observation.sources,
         ).await?;
         rechecks.observes_live_source |= observed.live;
         if let Some(assessment) = assessments.iter().find(|assessment| !assessment.satisfied) {
@@ -399,48 +371,11 @@ async fn validate_direct_dependencies_tx(
             }
             rechecks.deferred.push(blocker);
         }
-        let gates = match observation.gates.get(dependency) {
-            Some(gates) => gates.clone(),
-            None => {
-                let gates = Arc::new(
-                    load_dependency_gates_tx(transaction, *dependency, dependency_attempt.attempt_id).await?,
-                );
-                observation.gates.insert(*dependency, gates.clone());
-                gates
-            }
-        };
-        let (accepted_gates, blocking_gates) = &*gates;
         admitted.push(crate::DependencyAdmission {
             assignment_id: *dependency,
             attempt_id: receipt.attempt_id,
             receipt_sha256: hash_bytes(receipt_json.as_bytes()),
-            gates: accepted_gates.clone(),
         });
-        if !blocking_gates.is_empty() {
-            let state = if blocking_gates
-                .iter()
-                .all(|(_, status)| *status == GateStatus::Pending)
-            {
-                DependencyState::Incomplete
-            } else {
-                DependencyState::Blocked
-            };
-            let detail = blocking_gates
-                .iter()
-                .map(|(kind, status)| format!("{kind:?}={status:?}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let blocker = DependencyBlocker {
-                assignment_id: *dependency,
-                state,
-                detail: format!("dependency gates are not cleared: {detail}"),
-            };
-            if state == DependencyState::Incomplete {
-                rechecks.deferred.push(blocker);
-            } else {
-                blockers.push(blocker);
-            }
-        }
     }
     if blockers.is_empty() {
         Ok(admitted)

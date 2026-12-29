@@ -10,14 +10,16 @@ use codex_code_mode::command_outcome::ENVIRONMENT_CRASH_PREFIX;
 use codex_code_mode::command_outcome::ExecObservationReason;
 use codex_code_mode::command_outcome::ExecShutdownStatus;
 use codex_code_mode::command_outcome::ExecutionState;
+use codex_command_analysis::checks::CommandChecks;
+use codex_utils_output_truncation::OutputDiagnosticClass;
 use codex_utils_output_truncation::TruncationPolicy;
+use codex_utils_output_truncation::classify_diagnostic;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use super::mixed_search::BoundSearch;
 use super::mixed_search::CommandExitEvidence;
-use super::semantic_evidence::*;
 
 const OUTPUT_NOT_UTF8: &str =
     "Output contained invalid UTF-8 bytes, which were replaced with U+FFFD. The displayed text is not byte-exact.";
@@ -57,8 +59,8 @@ pub struct ExecCommandToolOutput {
     /// Bounded process-owned streams, separate from the display projection.
     pub(crate) process_output: Option<Arc<crate::unified_exec::ProcessOutputSnapshot>>,
     pub(crate) error: Option<String>,
-    /// Model-declared attribution only; it does not establish successful coverage.
-    pub validation: Option<crate::validation::CommandValidation>,
+    /// The checks that the launch makes. They say nothing about its success.
+    pub checks: Option<CommandChecks>,
     pub event_call_id: String,
     pub chunk_id: String,
     pub wall_time: Duration,
@@ -74,8 +76,8 @@ pub struct ExecCommandToolOutput {
     pub(crate) stream_chunks: Option<[String; 2]>,
     pub truncation_policy: TruncationPolicy,
     pub max_output_tokens: Option<usize>,
-    /// Per-receipt presentation opt-in; never inferred from an empty output.
-    pub quiet_on_success: bool,
+    /// Presentation is per call, not a setting on the running process.
+    pub(crate) quiet_on_success: bool,
     pub process_id: Option<u32>,
     pub session_capabilities: Option<ExecSessionCapabilities>,
     pub exit_code: Option<i32>,
@@ -92,8 +94,6 @@ pub struct ExecCommandToolOutput {
     pub raw_output_artifact: Option<RawOutputArtifact>,
     pub repair_notice: Option<String>,
     pub(crate) end_publication: Option<crate::tools::command_execution::EndPublication>,
-    pub(crate) validation_receipt_id: Option<String>,
-    pub(crate) criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
     /// Deferred results already in history that no request has carried yet.
     ///
     /// Carried on every poll while they are pending so an agent waiting on an
@@ -103,6 +103,19 @@ pub struct ExecCommandToolOutput {
 }
 
 impl ExecCommandToolOutput {
+    pub(crate) fn is_check(&self) -> bool {
+        self.checks.as_ref().is_some_and(CommandChecks::has_checks)
+    }
+
+    /// All output of a check is a diagnosis.
+    pub(super) fn diagnostic_class(&self, raw_output: &str) -> OutputDiagnosticClass {
+        if self.is_check() {
+            OutputDiagnosticClass::HighSignal
+        } else {
+            classify_diagnostic(raw_output)
+        }
+    }
+
     pub(super) fn completion_provenance(&self) -> Option<JsonValue> {
         self.end_publication.map(|status| serde_json::json!({
             "source": "direct_command_end",
@@ -162,13 +175,6 @@ impl ExecCommandToolOutput {
             OUTPUT_NOT_UTF8
         })
     }
-
-    pub(super) fn declared_validation_metadata(&self) -> Option<JsonValue> {
-        self.validation
-            .as_ref()
-            .and_then(|validation| validation.declared.as_ref())
-            .map(declared_validation_metadata)
-    }
 }
 
 /// Windows reports an abnormal termination as an NTSTATUS exit code, which reads
@@ -194,6 +200,3 @@ pub(crate) fn windows_abnormal_exit_notice(exit_code: i32) -> Option<String> {
         "{ENVIRONMENT_CRASH_PREFIX}exit code {exit_code} is Windows status 0x{status:08X} {name} ({meaning}): the process crashed rather than reporting a failure."
     ))
 }
-
-pub(crate) const QUIET_SUCCESS_SUMMARY: &str =
-    "Command completed successfully (exit code 0); output retained for recovery.";

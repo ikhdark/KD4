@@ -78,7 +78,7 @@ impl InFlightToolCall {
         let result = self.future.await;
         self.timing.mark_relay_enqueue();
         if let Some(turn_timing_state) = self.timing.turn_timing_state() {
-            reconcile_turn_progress_event(&turn_timing_state, 1, "relay enqueue");
+            reconcile_turn_progress_event(&turn_timing_state, "relay enqueue");
         }
         InFlightToolResult {
             call: self.call,
@@ -160,10 +160,7 @@ pub(crate) async fn handle_output_item_done(
             if ctx
                 .turn_context
                 .turn_timing_state
-                .reject_duplicate_tool_call_id_if_accepted(
-                    &call_id,
-                    TurnTimingToolCallSource::Direct,
-                )
+                .reject_duplicate_tool_call_id_if_accepted(&call_id)
             {
                 return Err(CodexErr::Fatal(format!(
                     "refusing tool call `{call_id}` because the same call ID was already accepted in this model generation"
@@ -321,7 +318,7 @@ pub(crate) async fn handle_output_item_done(
             }
         }
         // Preserve the tool-search response shape and call ID when argument parsing fails.
-        Err(ToolCallBuildError::ToolSearchArguments { call_id, message }) => {
+        Err(ToolCallBuildError { call_id, message }) => {
             if let ResponseItem::ToolSearchCall { arguments, .. } = &item {
                 {
                     let mut state = ctx.response_item_recorder.state.lock().await;

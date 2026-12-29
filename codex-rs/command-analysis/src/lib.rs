@@ -1,17 +1,19 @@
 //! Shell command analysis for codex-core's command tools: invocation shapes,
-//! rg exit classification, preflight checks, validation and mutation
-//! classification, and model-facing output summaries.
+//! rg exit classification, preflight checks, what a launch starts, checks and
+//! changes, and model-facing output summaries.
 
+pub mod checks;
 pub mod command_mutation;
 pub mod command_preflight;
 pub mod command_search;
 pub mod command_shape;
 mod command_syntax;
-mod full_suite;
 pub mod git_dirs;
+pub mod launch;
 mod managed_cargo_lane;
+mod project_file;
 pub mod shell_output_summary;
-pub mod validation;
+pub mod test_creation;
 
 pub async fn run_blocking_command_analysis<T, F>(operation: F) -> Result<T, tokio::task::JoinError>
 where

@@ -82,7 +82,7 @@ impl TurnRequestProcessor {
                             })?;
                         }
                         // Wait only for the installation fence, not for unbounded cleanup.
-                        // Older preparations carry the revoked token even if not yet in core.
+                        // Earlier preparations carry the revoked token even if not yet in core.
                         thread.wait_for_startup_cancellation().await.map_err(|error| {
                             internal_error(format!("failed to fence startup interrupt: {error}"))
                         })?;

@@ -54,11 +54,8 @@ pub(super) fn developer_guidance(
     if sess.features.enabled(Feature::Personality) {
         let rendered_personality = turn_context
             .personality
-            .and_then(|personality| {
-                crate::context_manager::updates::render_personality(turn_context, personality)
-            });
-        // Catalog text can change under the same model slug and personality.
-        // Track effective text, not a one-time reset, in the accepted receipt.
+            .and_then(crate::context_manager::updates::render_personality);
+        // Track the effective text, not a one-time reset, in the accepted receipt.
         stable_developer_sections.extend(rendered_personality.iter().cloned());
         if let Some(personality_message) = rendered_personality.or_else(|| {
             crate::context_manager::updates::build_personality_update_item(

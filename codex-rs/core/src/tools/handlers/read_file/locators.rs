@@ -1,23 +1,30 @@
-//! Resolve host-owned context locators before ordinary environment reads.
+//! Resolve host-owned context locators before ordinary file reads.
 
 use codex_tool_artifacts::source::structure::FileSelector;
 
 use super::MAX_FILE_BYTES;
 use super::ReadFileArgs;
+use super::acquisition::SourceOwner;
+use super::acquisition::SourceSnapshot;
 use crate::FunctionCallError;
 use crate::tool_history::UNSETTLED_TOOLS_LOCATOR_PREFIX;
 use crate::tools::command_output_artifact::ToolOutputSelector;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_tool_environment;
 
-pub(super) fn context_snapshot(path: &str, contents: String) -> (String, String, String, String) {
-    (contents, path.to_owned(), "host-context".to_owned(), path.to_owned())
+fn context_snapshot(path: &str, contents: String) -> SourceSnapshot {
+    SourceSnapshot {
+        contents,
+        resolved_path: path.to_owned(),
+        owner: SourceOwner::HostContext,
+        canonical_uri: path.to_owned(),
+    }
 }
 
 pub(super) async fn read_host_locator(
     invocation: &ToolInvocation,
     args: &mut ReadFileArgs,
-) -> Result<Option<(String, String, String, String)>, FunctionCallError> {
+) -> Result<Option<SourceSnapshot>, FunctionCallError> {
     let turn = &invocation.step_context.turn;
     let snapshot = if args.path == crate::session::resume_inventory::LOCATOR {
         if args.selectors.is_none() {
@@ -69,8 +76,7 @@ pub(super) async fn read_host_locator(
         context_snapshot(&args.path, contents)
     } else if args.path == codex_conversation::context::IMAGE_WORKFLOW_LOCATOR {
         let home = turn.config.codex_home.to_path_buf();
-        let isolated = turn.config.isolated_exec_inputs();
-        let assets = tokio::task::spawn_blocking(move || super::image_assets::resolve(&home, isolated))
+        let assets = tokio::task::spawn_blocking(move || super::image_assets::resolve(&home))
             .await
             .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?
             .map_err(|err| FunctionCallError::RespondToModel(format!("image workflow: {err}")))?;
@@ -80,12 +86,7 @@ pub(super) async fn read_host_locator(
         )
     } else if args.path == crate::session::multi_agents::USAGE_HINT_LOCATOR {
         let contents =
-            crate::session::multi_agents::full_usage_hint_text(turn, &turn.session_source)
-                .ok_or_else(|| {
-                    FunctionCallError::RespondToModel(
-                        "no agent team guidance is configured for this turn".to_string(),
-                    )
-                })?;
+            crate::session::multi_agents::full_usage_hint_text(turn, &turn.session_source);
         context_snapshot(&args.path, contents)
     } else if args.path == codex_code_mode::EXEC_REFERENCE_LOCATOR {
         context_snapshot(&args.path, codex_code_mode::exec_helper_index())
@@ -111,20 +112,20 @@ const WORKFLOW_EVIDENCE: &str = concat!(
     "Correlation is not a cause: name the observation that tells it from the alternatives, and leave unexplained changes unexplained.\n",
 );
 
-/// The patch history this turn's tools produced in the selected environment.
+/// The patch history this turn's tools produced.
 pub(super) async fn read_turn_diff(
     invocation: &ToolInvocation,
     args: &ReadFileArgs,
-) -> Result<(String, String, String, String), FunctionCallError> {
-    let environment = wait_for_tool_environment(
+) -> Result<SourceSnapshot, FunctionCallError> {
+    wait_for_tool_environment(
         &invocation.step_context.environments,
         &invocation.cancellation_token,
     ).await?.ok_or_else(|| FunctionCallError::RespondToModel(
-        "Tracked patch history requires a selected environment.".into(),
+        "Tracked patch history requires an execution environment.".into(),
     ))?;
     let contents = {
         let tracker = invocation.tracker.lock().await;
-        tracker.review_snapshot(&environment.environment_id, MAX_FILE_BYTES)
+        tracker.review_snapshot(MAX_FILE_BYTES)
             .map_err(FunctionCallError::RespondToModel)?
     };
     Ok(context_snapshot(&args.path, contents))

@@ -32,15 +32,12 @@ impl ActiveLogin {
         match self {
             ActiveLogin::Browser {
                 shutdown_handle, ..
-            } => shutdown_handle.shutdown(),
+            } => {
+                let _ = shutdown_handle.try_cancel();
+            }
             ActiveLogin::DeviceCode { cancel, .. } => cancel.cancel(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum CancelLoginError {
-    NotFound,
 }
 
 impl Drop for ActiveLogin {

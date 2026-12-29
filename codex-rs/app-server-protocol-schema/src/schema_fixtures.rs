@@ -1,3 +1,5 @@
+//! Replaces the checked-in schema folder with a newly generated one.
+
 use anyhow::Context;
 use anyhow::Result;
 use sha2::Digest;
@@ -6,25 +8,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 
 const PUBLICATION_LOCK_FAILED: &str = "failed to lock schema publication root";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SchemaFixtureOptions {
-    pub experimental_api: bool,
-}
-
-/// Regenerates schema fixtures with configurable options.
-pub fn write_schema_fixtures_with_options(
-    schema_root: &Path,
-    prettier: Option<&Path>,
-    options: SchemaFixtureOptions,
-) -> Result<()> {
+/// Regenerates the `typescript/` and `json/` folders under `schema_root`.
+pub fn write_schema_fixtures(schema_root: &Path) -> Result<()> {
     std::fs::create_dir_all(schema_root)?;
     // Snapshot both destinations under the publication lock. Do not keep
-    // other writers waiting on generation or an external formatter.
+    // other writers waiting on generation.
     let publication_lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -43,24 +38,14 @@ pub fn write_schema_fixtures_with_options(
     let staging = tempfile::Builder::new()
         .prefix(".schema-staging-")
         .tempdir_in(schema_root)?;
-    let typescript_out_dir = staging.path().join("typescript");
-    let json_out_dir = staging.path().join("json");
-
-    crate::export::generate_ts_in_fixture_stage(
-        &typescript_out_dir,
-        prettier,
-        crate::GenerateTsOptions {
-            experimental_api: options.experimental_api,
-            ..crate::GenerateTsOptions::default()
-        },
-    )?;
-    crate::generate_json_with_experimental(&json_out_dir, options.experimental_api)?;
+    crate::export::write_ts_tree(&staging.path().join("typescript"))?;
+    crate::export::write_json_tree(&staging.path().join("json"))?;
 
     publication_lock
         .lock()
         .context(PUBLICATION_LOCK_FAILED)?;
 
-    // Publish only after both generators (including the formatter) succeed.
+    // Publish only after both generators succeed.
     // Readers can observe the rename boundary, but successful writers cannot
     // interleave generations and failures restore already-published siblings.
     // An equivalent concurrent publication is already complete. A different
@@ -150,10 +135,7 @@ fn fixture_snapshot(root: &Path) -> io::Result<BTreeMap<PathBuf, FixtureEntry>> 
             }
             Err(error) => return Err(error),
         };
-        #[cfg(windows)]
-        let link = std::os::windows::fs::MetadataExt::file_attributes(&info) & 0x400 != 0;
-        #[cfg(not(windows))]
-        let link = info.is_symlink();
+        let link = info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         let entry = if link {
             FixtureEntry::Link(fs::read_link(&path)?)
         } else if info.is_dir() {
@@ -184,13 +166,8 @@ fn fixture_snapshot(root: &Path) -> io::Result<BTreeMap<PathBuf, FixtureEntry>> 
 fn same_fixture_tree(new: &Path, existing: &Path) -> io::Result<bool> {
     let new_info = fs::symlink_metadata(new)?;
     let old_info = fs::symlink_metadata(existing)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if old_info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(false);
-        }
+    if old_info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
     }
 
     if new_info.is_dir() && old_info.is_dir() {

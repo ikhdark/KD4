@@ -2,7 +2,7 @@
 //! thread histories or failure rankings merely to show a coverage summary.
 use super::*;
 
-pub(crate) fn analysis(population: &Value) -> (Value, serde_json::Map<String, Value>) {
+fn analysis(population: &Value) -> (Value, serde_json::Map<String, Value>) {
     let mut analysis = crate::attribution::analyze(population);
     let mut pages = serde_json::Map::new();
     for section in ["performance", "failures"] {
@@ -17,9 +17,6 @@ pub(crate) fn analysis(population: &Value) -> (Value, serde_json::Map<String, Va
             }
         }
     }
-    let (summary, workloads) = super::workloads::derive(population);
-    analysis["replay"] = summary;
-    pages.insert("workloads".to_owned(), workloads);
     (analysis, pages)
 }
 

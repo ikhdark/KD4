@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use super::COMPLETE_SUCCESS_MAX_LINES;
 use super::FOCUS_CONTEXT_LINES;
 use super::MAX_DIAGNOSTIC_GROUPS;
+use super::first_diagnosis::first_diagnosis;
 use crate::shell_output_summary::ascii_case::starts_with_ascii_case;
 use crate::shell_output_summary::ascii_case::contains_ascii_case;
 use crate::shell_output_summary::ascii_case::contains_word_ascii_case;
@@ -43,14 +44,12 @@ pub fn is_critical_output_line(line: &str) -> bool {
 fn critical_line(line: &str, trimmed: &str) -> bool {
     starts_with_ascii_case(trimmed, "Traceback (most recent call last):")
             || is_python_exception_line(trimmed)
+            || names_failed_test(trimmed)
             || starts_with_diagnostic_label_ascii_case(trimmed, "error")
-            || starts_with_diagnostic_label_ascii_case(trimmed, "failed")
             || starts_with_diagnostic_label_ascii_case(trimmed, "failure")
             || starts_with_diagnostic_label_ascii_case(trimmed, "panic")
             || starts_with_diagnostic_label_ascii_case(trimmed, "fatal")
             || compiler_location_error(trimmed)
-            || starts_with_ascii_case(trimmed, "fail [")
-            || starts_with_ascii_case(trimmed, "--- fail:")
             || strip_prefix_ascii_case(trimmed, "try ").is_some_and(|retry| {
                 find_ascii_case(retry, " fail [").is_some_and(|separator| {
                     let attempt = &retry[..separator];
@@ -58,9 +57,6 @@ fn critical_line(line: &str, trimmed: &str) -> bool {
                 })
             })
             || starts_with_ascii_case(trimmed, "failures:")
-            // Failed suites must survive later passing status lines in a
-            // multi-package run, even when their detailed errors were omitted.
-            || contains_ascii_case(line, "test result: failed")
             || starts_with_ascii_case(trimmed, "panicked at ")
             || contains_ascii_case(line, " panicked at ")
             || find_ascii_case(line, " error:").is_some_and(|start| {
@@ -74,6 +70,45 @@ fn critical_line(line: &str, trimmed: &str) -> bool {
                 })
             })
             || contains_ascii_case(line, "npm err!")
+            // Jest heads the reason of a failure with the path of the test.
+            || trimmed.starts_with("● ") && trimmed.contains(" › ")
+            || eslint_error(trimmed)
+            || go_compiler_error(trimmed)
+            || trimmed.starts_with("Diff in ") && trimmed.trim_end().ends_with(':')
+}
+
+/// The line names what failed; the reason is given elsewhere.
+pub(super) fn names_failed_test(trimmed: &str) -> bool {
+    starts_with_diagnostic_label_ascii_case(trimmed, "failed")
+        || starts_with_ascii_case(trimmed, "fail [")
+        || starts_with_ascii_case(trimmed, "--- fail:")
+        // Failed suites must survive later passing status lines in a
+        // multi-package run, even when their detailed errors were omitted.
+        || contains_ascii_case(trimmed, "test result: failed")
+        || ["✕ ", "✖ ", "× ", "✗ "].iter().any(|mark| trimmed.starts_with(mark))
+        // Not a count of failures.
+        || trimmed.strip_prefix("FAIL")
+            .filter(|rest| rest.starts_with([' ', '\t', ':']))
+            .is_some_and(|rest| {
+                rest.trim_start_matches([' ', '\t', ':']).starts_with(|c: char| !c.is_ascii_digit())
+            })
+}
+
+/// 3:5  error  message  rule, below the path of the file.
+fn eslint_error(line: &str) -> bool {
+    let mut words = line.split_ascii_whitespace();
+    words.next().is_some_and(is_line_and_column) && words.next() == Some("error")
+}
+
+fn go_compiler_error(line: &str) -> bool {
+    line.split_once(".go:")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .is_some_and(|(position, _)| is_line_and_column(position))
+}
+
+fn is_line_and_column(position: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    position.split_once(':').is_some_and(|(line, column)| is_number(line) && is_number(column))
 }
 
 pub(super) fn classify_line(line: &str) -> LineClassification {
@@ -184,6 +219,11 @@ fn is_python_exception_line(line: &str) -> bool {
     let Some((name, _)) = line.split_once(':') else {
         return false;
     };
+    // Node adds the code of an error to its name.
+    let name = match name.split_once(" [") {
+        Some((name, code)) if code.ends_with(']') => name,
+        _ => name,
+    };
     (name.ends_with("Error")
         || name.ends_with("Exception")
         || matches!(name, "KeyboardInterrupt" | "SystemExit"))
@@ -202,6 +242,8 @@ fn starts_with_diagnostic_label_ascii_case(line: &str, label: &str) -> bool {
 }
 
 pub(super) struct LineSelection {
+    /// Zero-based lines of the first diagnosis of a failed output.
+    pub(super) first_diagnosis: Vec<usize>,
     pub(super) indexes: BTreeSet<usize>,
     pub(super) omitted_groups: usize,
     /// Zero-based headline of the first diagnostic group left out of `indexes`.
@@ -354,6 +396,8 @@ pub(super) fn select_lines(
     {
         indexes.extend(*start..*end);
     }
+    let first_diagnosis = if failed { first_diagnosis(output) } else { Vec::new() };
+    indexes.extend(&first_diagnosis);
     let mut advisory_slots = MAX_FOCUS_MATCHES - critical.len();
     let mut statuses = VecDeque::new();
     for (index, line) in output.lines().enumerate() {
@@ -410,6 +454,7 @@ pub(super) fn select_lines(
         .filter(|index| !indexes.contains(index))
         .min();
     LineSelection {
+        first_diagnosis,
         indexes,
         omitted_groups,
         first_omitted_group,

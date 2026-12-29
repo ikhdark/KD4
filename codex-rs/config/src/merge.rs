@@ -35,7 +35,7 @@ pub fn merge_owned_toml_values(base: &mut TomlValue, overlay: TomlValue) {
     }
 }
 
-/// The supported structured feature path in both base and profile-v2 files.
+/// The supported structured feature path in both base and profile files.
 pub fn is_multi_agent_v2_feature_path<S: AsRef<str>>(path: &[S]) -> bool {
     match path {
         [features, feature] => {

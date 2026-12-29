@@ -155,7 +155,7 @@ impl TurnTimingState {
         );
     }
 
-    pub fn record_tool_output_recovery(&self, in_cell: bool, retruncation_count: u32) {
+    pub fn record_tool_output_recovery(&self, in_cell: bool) {
         let mut state = self.state();
         if in_cell {
             state.counters.tool_output_in_cell_recovery_call_count = state
@@ -169,15 +169,11 @@ impl TurnTimingState {
                 .saturating_add(1);
             state.tool_output_recovery_read_pending_continuation = true;
         }
-        state.counters.tool_output_recovery_retruncation_count = state
-            .counters
-            .tool_output_recovery_retruncation_count
-            .saturating_add(retruncation_count);
     }
 
     /// A cell delivery carrying recovered evidence exceeded its visible output
     /// budget, so that evidence was truncated again. Direct recovery is exempt
-    /// from generic re-projection and records its exact zero at the read.
+    /// from generic re-projection.
     pub fn record_tool_output_recovery_retruncation(&self) {
         let mut state = self.state();
         state.counters.tool_output_recovery_retruncation_count = state

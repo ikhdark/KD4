@@ -120,8 +120,8 @@ impl TurnTimingStateInner {
                 .deterministic_continuation_receipt_overflow,
             pre_first_model_output: self.pre_first_model_output.clone(),
         };
-        let legacy_profile = self
-            .legacy
+        let sampling_profile = self
+            .sampling_profile
             .complete(self.last_monotonic_ns.unwrap_or(sample.time.monotonic_ns));
         let snapshot = TurnTimingSnapshot {
             activity_timeline: codex_protocol::timing::TurnTimingTimeline {
@@ -143,7 +143,7 @@ impl TurnTimingStateInner {
             completed_at_unix_secs: started_sample.map(|_| sample.time.wall_unix_ms / 1_000),
             duration_ms: started_sample.map(|_| u128_to_i64_ms(inclusive_duration_ns)),
             time_to_first_token_ms: self.milestones.first_model_content_ns.map(u128_to_i64_ms),
-            legacy_profile,
+            sampling_profile,
             profile,
         };
         self.completed_snapshot = Some(snapshot.clone());

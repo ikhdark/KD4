@@ -89,7 +89,6 @@ fn is_dangerous_to_call_with_exec(mut command: &[String]) -> bool {
 
 // The lexical PowerShell fallback considers several possible command starts.
 // Compute each suffix once, including bare inner commands reached via sudo.
-#[cfg(any(windows, test))]
 pub(super) fn any_force_remove_suffix(
     args: &[String],
     is_explicit_executable: impl Fn(&str) -> bool,

@@ -34,28 +34,24 @@ impl ProgressScan {
     }
 }
 
-/// An explicit cursor is the caller's own; otherwise use the durable automatic one.
+/// The caller's durable automatic cursor, or none without durable coordination.
 pub(super) async fn acquire_cursor(
     open: &mut OpenWait<'_>,
     consumer: &WaitConsumer<'_>,
-    explicit_cursor: bool,
-    parsed_cursor: Option<WakeEventId>,
 ) -> Result<Option<WakeEventId>, EndedWait> {
-    match (explicit_cursor, consumer.store.as_ref(), consumer.root_session_id.as_deref()) {
-        (false, Some(store), Some(root_session_id)) => {
-            let acquisition_error = |error| task_store_context_error(
-                "wait_agent",
-                "wait_agent could not initialize its automatic cursor",
-                error,
-            );
-            let prepared = open.before_delivery(store.prepare_automatic_wake_cursor(
-                root_session_id.to_string(), consumer.agent_path.clone(),
-            ), parsed_cursor).await?.map_err(acquisition_error)?;
-            let (cursor, previous_delivery) = prepared.commit().await.map_err(acquisition_error)?;
-            open.previous_delivery = decode_previous_delivery(previous_delivery)?;
-            open.checkpoint(cursor)?;
-            Ok(cursor)
-        }
-        _ => Ok(parsed_cursor),
-    }
+    let (Some(store), Some(root_session_id)) = (consumer.store.as_ref(), consumer.root_session_id.as_deref()) else {
+        return Ok(None);
+    };
+    let acquisition_error = |error| task_store_context_error(
+        "wait_agent",
+        "agent_team/wait could not initialize its automatic cursor",
+        error,
+    );
+    let prepared = open.before_delivery(store.prepare_automatic_wake_cursor(
+        root_session_id.to_string(), consumer.agent_path.clone(),
+    ), None).await?.map_err(acquisition_error)?;
+    let (cursor, previous_delivery) = prepared.commit().await.map_err(acquisition_error)?;
+    open.previous_delivery = decode_previous_delivery(previous_delivery)?;
+    open.checkpoint(cursor)?;
+    Ok(cursor)
 }

@@ -63,7 +63,6 @@ pub fn default_filter() -> Targets {
     Targets::new()
         .with_default(LevelFilter::TRACE)
         .with_targets(SQLX_LOG_TARGETS.map(|target| (format!("{target}::"), LevelFilter::OFF)))
-        .with_target("codex_http_client::transport", LevelFilter::OFF)
         .with_target("hyper_util", LevelFilter::WARN)
         // Per-frame HTTP/2 traces would fill the per-process row budget and
         // evict every other row; h2's protocol anomalies are WARN.
@@ -73,39 +72,6 @@ pub fn default_filter() -> Targets {
         .with_target("codex_otel.trace_safe", LevelFilter::OFF)
         .with_target("rmcp::service", LevelFilter::INFO)
         .with_target("codex_core::post_sampling_token_estimate", LevelFilter::OFF)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LogSinkQueueConfig {
-    pub queue_capacity: usize,
-    pub batch_size: usize,
-    pub flush_interval: Duration,
-}
-
-impl Default for LogSinkQueueConfig {
-    fn default() -> Self {
-        Self {
-            queue_capacity: LOG_QUEUE_CAPACITY,
-            batch_size: LOG_BATCH_SIZE,
-            flush_interval: LOG_FLUSH_INTERVAL,
-        }
-    }
-}
-
-impl LogSinkQueueConfig {
-    fn normalized(self) -> Self {
-        Self {
-            queue_capacity: self.queue_capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
-            batch_size: self.batch_size.max(1),
-            flush_interval: if self.flush_interval.is_zero()
-                || tokio::time::Instant::now().checked_add(self.flush_interval).is_none()
-            {
-                LOG_FLUSH_INTERVAL
-            } else {
-                self.flush_interval
-            },
-        }
-    }
 }
 
 pub struct LogDbLayer {
@@ -128,16 +94,8 @@ impl Clone for LogDbLayer {
 
 impl LogDbLayer {
     pub fn start(state_db: std::sync::Arc<StateRuntime>) -> Self {
-        Self::start_with_config(state_db, LogSinkQueueConfig::default())
-    }
-
-    pub fn start_with_config(
-        state_db: std::sync::Arc<StateRuntime>,
-        config: LogSinkQueueConfig,
-    ) -> Self {
-        let config = config.normalized();
-        let (sender, receiver) = mpsc::channel(config.queue_capacity);
-        tokio::spawn(run_inserter(state_db, receiver, config));
+        let (sender, receiver) = mpsc::channel(LOG_QUEUE_CAPACITY);
+        tokio::spawn(run_inserter(state_db, receiver));
         Self {
             sender,
             process_uuid: current_process_log_uuid().to_string(),
@@ -274,10 +232,9 @@ where
             ts_nanos: now.subsec_nanos() as i64,
             level: metadata.level().as_str().to_string(),
             target: metadata.target().to_string(),
-            message: None,
-            feedback_log_body: Some(feedback_log_body),
+            feedback_log_body,
             thread_id,
-            process_uuid: Some(self.process_uuid.clone()),
+            process_uuid: self.process_uuid.clone(),
             module_path: metadata.module_path().map(ToString::to_string),
             file: metadata.file().map(ToString::to_string),
             line: metadata.line().map(|line| line as i64),

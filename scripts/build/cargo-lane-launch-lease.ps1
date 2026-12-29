@@ -19,18 +19,15 @@ function Invoke-CargoMaintenanceLaunchLease {
         $wait = if ($WaitForGuard -and $ReleaseToken) { [Diagnostics.Stopwatch]::StartNew() }
         $guardPath = Join-Path $LanesRoot ".maintenance-launch.lock"
         Assert-CargoMaintenanceFile $guardPath
-        $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
         while ($null -eq $guard) {
             try {
                 $guard = [IO.File]::Open($guardPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
             } catch {
                 $cause = $_.Exception
                 while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
-                # Windows exposes sharing/lock violations as Win32 codes.
-                # On other hosts .NET can report file-share contention as a
-                # generic IOException; bound that retry rather than guess.
+                # Only a sharing or lock violation (Win32 32/33) is worth a retry.
                 if ($null -eq $wait -or $cause -isnot [IO.IOException] -or
-                    ($windows -and ($cause.HResult -band 0xffff) -notin @(32, 33)) -or
+                    ($cause.HResult -band 0xffff) -notin @(32, 33) -or
                     $wait.ElapsedMilliseconds -ge 5000) { throw }
                 Start-Sleep -Milliseconds 50
             }

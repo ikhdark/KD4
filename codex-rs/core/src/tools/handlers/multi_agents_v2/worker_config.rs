@@ -8,7 +8,7 @@ use crate::session::turn_context::TurnContext;
 ///
 /// The returned config starts from the parent's effective config and then refreshes the
 /// runtime-owned fields carried on `turn`, including the active base prompt, model selection,
-/// reasoning settings, approval policy, sandbox, and cwd. Cloning stale config state directly
+/// reasoning settings, approval policy, and cwd. Cloning stale config state directly
 /// can send the child agent out with the wrong provider or runtime policy.
 pub(crate) fn build_agent_spawn_config(turn: &TurnContext) -> Result<Config, FunctionCallError> {
     let mut config = build_agent_shared_config(turn)?;
@@ -59,7 +59,7 @@ fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, FunctionCallE
 /// Copies runtime-only turn state onto a child config before it is handed to `AgentControl`.
 ///
 /// These values are chosen by the live turn rather than persisted config, so leaving them stale
-/// can make a child agent disagree with its parent about approval policy, cwd, or sandboxing.
+/// can make a child agent disagree with its parent about approval policy or cwd.
 pub(crate) fn apply_spawn_agent_runtime_overrides(
     config: &mut Config,
     turn: &TurnContext,
@@ -75,6 +75,5 @@ pub(crate) fn apply_spawn_agent_runtime_overrides(
         })?;
     let turn_cwd = turn.cwd().clone();
     config.cwd = turn_cwd;
-    config.validation_mode = turn.validation_mode;
     Ok(())
 }

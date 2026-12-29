@@ -29,7 +29,7 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
     let mut failures = Vec::new();
     for (label, path) in [
         (CODEX_HOME_LABEL, config.codex_home.as_path()),
-        (LOG_DIR_LABEL, config.log_dir.as_path()),
+        (LOG_DIR_LABEL, config.log_dir().as_path()),
         (SQLITE_HOME_LABEL, config.sqlite_home.as_path()),
     ] {
         if !path_readiness(&mut details, label, path).await {
@@ -316,7 +316,7 @@ async fn path_readiness(details: &mut Vec<String>, label: &str, path: &Path) -> 
 
 fn standalone_release_cache_details(details: &mut Vec<String>) {
     let context = InstallContext::current();
-    let InstallMethod::Standalone { release_dir, .. } = &context.method else {
+    let InstallMethod::Standalone { release_dir } = &context.method else {
         return;
     };
     let Some(releases_dir) = release_dir.parent() else {

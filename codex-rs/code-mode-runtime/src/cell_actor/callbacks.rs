@@ -1,3 +1,5 @@
+//! Owns the tasks of the nested calls of a cell, and how they end with it.
+
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
@@ -8,7 +10,6 @@ use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use futures::FutureExt;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 
@@ -20,87 +21,12 @@ use crate::runtime::RuntimeCommand;
 const COMPLETED_AFTER_TIMEOUT: &str =
     "; completed evidence is in error.results.completed.value; do not replay its effects";
 
+const OUTCOME_FOLLOWS: &str =
+    "Only this wait ended. What became of the call follows in this cell's output: read that before you repeat it.";
+const STILL_RUNNING: &str =
+    "The wait ended, not the process: it may still run. Resume the live operation instead of starting it again.";
+
 const CALLBACK_CANCELLATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-const NOTIFICATION_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-#[derive(Clone, Copy)]
-pub(super) enum CallbackCompletion {
-    DrainNotifications,
-    Cancel,
-}
-
-pub(super) struct NotificationInvocation {
-    pub(super) id: Option<String>,
-    pub(super) call_id: String,
-    pub(super) text: String,
-}
-
-pub(super) fn spawn_notification<H: CellHost>(
-    tasks: &mut JoinSet<()>,
-    host: Arc<H>,
-    invocation: NotificationInvocation,
-    runtime_tx: std::sync::mpsc::Sender<RuntimeCommand>,
-    cancellation_token: CancellationToken,
-    task_failure_handler: TaskFailureHandler,
-) {
-    let NotificationInvocation { id, call_id, text } = invocation;
-    tasks.spawn(async move {
-        let timeout_token = cancellation_token.clone();
-        // Issued notifications get the same bounded delivery grace as callback
-        // cleanup. A child of the cell token would cancel delivery immediately,
-        // before finish_callbacks can drain it. Dropping/aborting this owner
-        // still cancels the delegate; no delivery task is detached.
-        let delivery_token = CancellationToken::new();
-        let _delivery_guard = delivery_token.clone().drop_guard();
-        let callback = AssertUnwindSafe(async move {
-            tokio::select! {
-                response = host.notify(call_id, text, delivery_token) => response,
-                _ = async {
-                    cancellation_token.cancelled().await;
-                    tokio::time::sleep(CALLBACK_CANCELLATION_GRACE).await;
-                } => Err("code mode notification cancelled after delivery grace".to_string()),
-                _ = tokio::time::sleep(NOTIFICATION_DELIVERY_TIMEOUT) => {
-                    timeout_token.cancel();
-                    Err(format!(
-                        "code mode notification exceeded its {}ms timeout",
-                        NOTIFICATION_DELIVERY_TIMEOUT.as_millis()
-                    ))
-                }
-            }
-        })
-        .catch_unwind()
-        .await;
-        let (command, failure_reason) = match callback {
-            Ok(Ok(())) => (
-                id.map(|id| RuntimeCommand::NotificationResponse { id }),
-                None,
-            ),
-            Ok(Err(error_text)) => {
-                warn!("failed to deliver code mode notification: {error_text}");
-                (
-                    id.map(|id| RuntimeCommand::NotificationError { id, error_text }),
-                    None,
-                )
-            }
-            Err(_) => {
-                let failure_reason = "code mode notification task panicked".to_string();
-                (
-                    id.map(|id| RuntimeCommand::NotificationError {
-                        id,
-                        error_text: failure_reason.clone(),
-                    }),
-                    Some(failure_reason),
-                )
-            }
-        };
-        if let Some(command) = command {
-            let _ = runtime_tx.send(command);
-        }
-        if let Some(failure_reason) = failure_reason {
-            report_task_failure(&task_failure_handler, failure_reason);
-        }
-    });
-}
 
 // The first recorded cause decides the failure, even when a timeout races
 // cancellation. Only a late owner receipt establishes completed execution.
@@ -120,11 +46,14 @@ fn deadline_failure(
             other.map(|cause| cause.describe()).unwrap_or_else(|| "nested tool cancelled".into()),
         ),
     };
+    let timed_out = failure.code == ToolFailureCode::TimedOut;
     if completed {
-        if failure.code == ToolFailureCode::TimedOut {
+        if timed_out {
             failure.message.push_str(COMPLETED_AFTER_TIMEOUT);
         }
         failure = failure.with_completed_execution();
+    } else if timed_out {
+        failure.safe_next_actions.push(OUTCOME_FOLLOWS.into());
     }
     failure.model_message()
 }
@@ -238,9 +167,9 @@ pub(super) fn spawn_tool<H: CellHost>(
                             && receipt_cancellation.cause() == Some(CancellationCause::NestedDeadline)
                         {
                             failure.code = ToolFailureCode::TimedOut;
-                            failure.safe_next_actions.extend(ToolFailure::new(
-                                ToolFailureCode::TimedOut, "",
-                            ).safe_next_actions);
+                            if !failure.live_operations.is_empty() {
+                                failure.safe_next_actions.push(STILL_RUNNING.into());
+                            }
                         }
                         failure.model_message()
                     } else {
@@ -278,45 +207,19 @@ pub(super) fn spawn_tool<H: CellHost>(
 }
 
 pub(super) async fn finish_callbacks(
-    notification_cancellation_token: &CancellationToken,
     tool_cancellation: &NestedCancellation,
-    notification_tasks: &mut JoinSet<()>,
     tool_tasks: &mut JoinSet<()>,
-    completion: CallbackCompletion,
     task_failure_handler: &TaskFailureHandler,
 ) {
     // The cell is going away, so every call still running under it is stopped
     // by the runtime rather than by the user. A call that already recorded its
     // own cause keeps it.
     tool_cancellation.cancel_with(CancellationCause::RuntimeShutdown);
-    // Completion abandons tools immediately, even while accepted notification
-    // delivery is held. Ordinary completion preserves each notification's
-    // delivery deadline; explicit cancellation retains its shorter grace.
-    tokio::join!(
-        async {
-            match completion {
-                CallbackCompletion::DrainNotifications => {
-                    tokio::select! {
-                        _ = drain_tasks(notification_tasks, "notification", task_failure_handler) => {}
-                        _ = notification_cancellation_token.cancelled() => {
-                            drain_tasks_bounded(notification_tasks, "notification", task_failure_handler).await;
-                        }
-                    }
-                }
-                CallbackCompletion::Cancel => {
-                    drain_tasks_bounded(notification_tasks, "notification", task_failure_handler)
-                        .await;
-                }
-            }
-            notification_cancellation_token.cancel();
-        },
-        drain_tasks_bounded(tool_tasks, "tool", task_failure_handler),
-    );
+    drain_tasks_bounded(tool_tasks, task_failure_handler).await;
 }
 
 pub(super) fn report_task_result(
     task_result: Option<Result<(), tokio::task::JoinError>>,
-    description: &str,
     task_failure_handler: &TaskFailureHandler,
 ) {
     if let Some(Err(err)) = task_result
@@ -324,7 +227,7 @@ pub(super) fn report_task_result(
     {
         report_task_failure(
             task_failure_handler,
-            format!("code mode {description} task failed: {err}"),
+            format!("code mode tool task failed: {err}"),
         );
     }
 }
@@ -336,17 +239,15 @@ fn report_task_failure(task_failure_handler: &TaskFailureHandler, failure_reason
 
 async fn drain_tasks(
     tasks: &mut JoinSet<()>,
-    description: &str,
     task_failure_handler: &TaskFailureHandler,
 ) {
     while let Some(result) = tasks.join_next().await {
-        report_task_result(Some(result), description, task_failure_handler);
+        report_task_result(Some(result), task_failure_handler);
     }
 }
 
 async fn drain_tasks_bounded(
     tasks: &mut JoinSet<()>,
-    description: &str,
     task_failure_handler: &TaskFailureHandler,
 ) {
     if tasks.is_empty() {
@@ -354,7 +255,7 @@ async fn drain_tasks_bounded(
     }
     if tokio::time::timeout(
         CALLBACK_CANCELLATION_GRACE,
-        drain_tasks(tasks, description, task_failure_handler),
+        drain_tasks(tasks, task_failure_handler),
     )
     .await
     .is_ok()
@@ -367,9 +268,9 @@ async fn drain_tasks_bounded(
     // treat reported failures as fatal (a host drops every session on its
     // connection), so this bounded cleanup is not reported to them.
     warn!(
-        "code mode {description} callback cleanup exceeded {}ms; aborting remaining callbacks",
+        "code mode tool callback cleanup exceeded {}ms; aborting remaining callbacks",
         CALLBACK_CANCELLATION_GRACE.as_millis(),
     );
     tasks.abort_all();
-    drain_tasks(tasks, description, task_failure_handler).await;
+    drain_tasks(tasks, task_failure_handler).await;
 }

@@ -84,13 +84,7 @@ async fn try_init_with_roots(
     let binding = async {
         tokio::fs::create_dir_all(&codex_home).await?;
         let root = tokio::fs::canonicalize(&codex_home).await?;
-        let supported_roots = [
-            codex_home.join(crate::SESSIONS_SUBDIR),
-            codex_home.join(crate::ARCHIVED_SESSIONS_SUBDIR),
-            root.join(crate::SESSIONS_SUBDIR),
-            root.join(crate::ARCHIVED_SESSIONS_SUBDIR),
-        ];
-        runtime.bind_thread_index_rollout_root(&root, &supported_roots).await
+        runtime.bind_thread_index_rollout_root(&root).await
     }.await;
     if let Err(error) = binding {
         runtime.close().await;

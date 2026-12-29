@@ -74,10 +74,8 @@ impl SendEntryRecorder {
             timing.mark_model_attempt_dispatched(
                 &identity.sampling_request_id,
                 &identity.physical_attempt_id,
-                false,
             );
             timing.record_startup_dial_transport_attempt(
-                "websocket",
                 self.used_startup_dial,
                 self.diagnostic_connection_id.as_deref(),
                 &identity.physical_attempt_id,
@@ -94,8 +92,8 @@ impl SendEntryRecorder {
         );
         if let Some(timing) = &self.startup_timing {
             timing.freeze_at_first_transport_attempt(
-                self.startup_connection_id.as_deref(), "websocket",
-                Some(identity.physical_attempt_id.as_str()),
+                self.startup_connection_id.as_deref(),
+                identity.physical_attempt_id.as_str(),
             );
         }
     }

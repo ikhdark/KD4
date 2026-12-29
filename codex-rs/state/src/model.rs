@@ -8,6 +8,7 @@ pub use backfill_state::BackfillState;
 pub use backfill_state::BackfillClaim;
 pub use backfill_state::BackfillStats;
 pub use backfill_state::BackfillStatus;
+pub use backfill_state::UnreadableRollout;
 pub use graph::DirectionalThreadSpawnEdgeStatus;
 pub use log::LogEntry;
 pub use log::LogQuery;

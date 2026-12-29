@@ -13,7 +13,6 @@ const STABLE_CONTEXT_MANIFEST_HASH_DOMAIN: &[u8] = b"codex.stable-context.manife
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StableContextIdentity {
-    pub contract_version: u16,
     pub semantic_id: String,
     pub content_hash: [u8; 32],
     pub serialized_bytes: u64,
@@ -92,8 +91,6 @@ pub struct StableContextManifest {
     // Keep it separate so retired slots cannot overwrite active-tail identities.
     filtering_receipts: Arc<[StableContextComponent]>,
     fingerprint: [u8; 32],
-    projection_enabled: bool,
-    fail_open: bool,
 }
 
 impl StableContextManifest {
@@ -120,23 +117,6 @@ impl StableContextManifest {
         self.fingerprint
     }
 
-    pub fn projection_enabled(&self) -> bool {
-        self.projection_enabled
-    }
-
-    pub fn fail_open(&self) -> bool {
-        self.fail_open
-    }
-
-    pub fn active_content_hash(&self, kind: StableContextKind) -> Option<[u8; 32]> {
-        let mut matches = self
-            .components
-            .iter()
-            .filter(|component| component.active && component.kind == kind);
-        let hash = matches.next()?.identity.content_hash;
-        matches.next().is_none().then_some(hash)
-    }
-
     pub fn projected_bytes(&self) -> u64 {
         self.components
             .iter()
@@ -153,24 +133,22 @@ impl StableContextManifest {
             .fold(0_i64, i64::saturating_add)
     }
 
-    pub fn with_local_reused(&self, local_reused: bool) -> Self {
+    pub fn with_local_reused(&self) -> Self {
         if self
             .components
             .iter()
-            .all(|component| component.local_reused == local_reused)
+            .all(|component| component.local_reused)
         {
             return self.clone();
         }
         let mut components = self.components.to_vec();
         for component in &mut components {
-            component.local_reused = local_reused;
+            component.local_reused = true;
         }
         Self {
             components: components.into(),
             fingerprint: self.fingerprint,
             filtering_receipts: Arc::clone(&self.filtering_receipts),
-            projection_enabled: self.projection_enabled,
-            fail_open: self.fail_open,
         }
     }
 
@@ -212,13 +190,13 @@ impl StableContextManifest {
             component
         }));
         (
-            Self::from_components(components, self.projection_enabled, self.fail_open),
+            Self::from_components(components),
             history_bytes,
             history_tokens,
         )
     }
 
-    pub fn with_repository_identity(
+    fn with_repository_identity(
         &self,
         repository: Option<([u8; 32], bool, bool)>,
     ) -> Self {
@@ -227,7 +205,7 @@ impl StableContextManifest {
         };
         let mut components = self.components.to_vec();
         apply_repository_identity(&mut components, repository);
-        Self::from_components(components, self.projection_enabled, self.fail_open)
+        Self::from_components(components)
             .with_filtering_receipts(Arc::clone(&self.filtering_receipts))
     }
 
@@ -263,19 +241,13 @@ impl StableContextManifest {
             components: components.into(),
             fingerprint: self.fingerprint,
             filtering_receipts: Arc::clone(&self.filtering_receipts),
-            projection_enabled: self.projection_enabled,
-            fail_open: self.fail_open,
         }
     }
 
-    pub(super) fn from_components(
-        mut components: Vec<StableContextComponent>,
-        projection_enabled: bool,
-        fail_open: bool,
-    ) -> Self {
+    pub(super) fn from_components(mut components: Vec<StableContextComponent>) -> Self {
         // Preserve message order in the fingerprint; the component listing
         // remains sorted for stable diagnostics.
-        let fingerprint = manifest_fingerprint(&components, projection_enabled, fail_open);
+        let fingerprint = manifest_fingerprint(&components);
         components.sort_by(|left, right| {
             left.kind
                 .cmp(&right.kind)
@@ -287,8 +259,6 @@ impl StableContextManifest {
             components: components.into(),
             fingerprint,
             filtering_receipts: Arc::from([]),
-            projection_enabled,
-            fail_open,
         }
     }
 }
@@ -313,14 +283,13 @@ pub(super) fn component_from_text(
     kind: StableContextKind,
     semantic_key: &str,
     text: &str,
-    active: bool,
     disposition: StableContextDisposition,
 ) -> StableContextComponent {
     component_from_bytes(
         kind,
         semantic_key,
         text.as_bytes(),
-        active,
+        /*active*/ true,
         disposition,
         None,
     )
@@ -331,7 +300,6 @@ fn base_component(model_slug: &str, base_instructions: &str) -> StableContextCom
         StableContextKind::BaseModel,
         "base_model",
         base_instructions,
-        true,
         StableContextDisposition::Unchanged,
     );
     component.identity.semantic_id = semantic_id(
@@ -362,7 +330,6 @@ fn component_from_bytes(
     StableContextComponent {
         kind,
         identity: StableContextIdentity {
-            contract_version: STABLE_CONTEXT_CONTRACT_VERSION,
             semantic_id: semantic_id(kind, &[semantic_key.as_bytes(), &content_hash]),
             content_hash,
             serialized_bytes,
@@ -387,14 +354,9 @@ pub(super) fn semantic_id(kind: StableContextKind, parts: &[&[u8]]) -> String {
     format!("{}:v1:{}", kind.as_str(), short_hash(&digest))
 }
 
-fn manifest_fingerprint(
-    components: &[StableContextComponent],
-    projection_enabled: bool,
-    fail_open: bool,
-) -> [u8; 32] {
+fn manifest_fingerprint(components: &[StableContextComponent]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(STABLE_CONTEXT_MANIFEST_HASH_DOMAIN);
-    hasher.update([u8::from(projection_enabled), u8::from(fail_open)]);
     for component in components {
         if component.kind == StableContextKind::DynamicHistory {
             continue;

@@ -62,9 +62,6 @@
 pub mod client;
 mod common;
 pub mod rt;
-/// KD4's content-free transport observations; no scheduler or retry policy.
-#[cfg(feature = "tokio")]
-pub mod kd4_timing;
 #[cfg(feature = "server")]
 pub mod server;
 #[cfg(any(feature = "service", feature = "client-legacy"))]

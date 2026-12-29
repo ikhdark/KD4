@@ -10,6 +10,11 @@ use crate::tools::context::boxed_tool_output;
 use super::WriteStdinArgs;
 use super::argument_refusal;
 
+/// The advertised contract omits this field; only `await_command` sends it.
+pub(crate) fn is_build_wait_acknowledgement(arguments: &serde_json::Value) -> bool {
+    arguments["__codex_record_build_wait_timeout"] == true
+}
+
 pub(super) async fn acknowledge_build_wait(
     session: &Session,
     turn: &TurnContext,

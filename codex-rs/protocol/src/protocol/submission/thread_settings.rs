@@ -8,7 +8,6 @@ use ts_rs::TS;
 
 use crate::config_types::Personality;
 use crate::config_types::ReasoningSummary as ReasoningSummaryConfig;
-use crate::config_types::WindowsSandboxLevel;
 use crate::models::ActivePermissionProfile;
 use crate::models::PermissionProfile;
 use crate::openai_models::ReasoningEffort as ReasoningEffortConfig;
@@ -26,26 +25,14 @@ pub struct ThreadSettingsOverrides {
     /// Updated host-native working directory for this thread.
     pub cwd: Option<AbsolutePathBuf>,
 
-    /// Updated runtime workspace roots used to materialize symbolic
-    /// `:workspace_roots` filesystem permissions.
+    /// Updated workspace roots.
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
-
-    /// Updated profile-defined workspace roots for status summaries and
-    /// per-turn config reconstruction.
-    pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
 
     /// Updated command approval policy.
     pub approval_policy: Option<AskForApproval>,
 
-    /// Updated permissions profile for tool calls.
-    pub permission_profile: Option<PermissionProfile>,
-
-    /// Named or built-in profile that produced `permission_profile`, if the
-    /// update selected a profile rather than supplying raw permissions.
+    /// Name of the updated permission profile.
     pub active_permission_profile: Option<ActivePermissionProfile>,
-
-    /// Legacy Windows sandbox setting; does not enable isolation in KD4.
-    pub windows_sandbox_level: Option<WindowsSandboxLevel>,
 
     /// Updated model slug. When set, the model info is derived automatically.
     pub model: Option<String>,
@@ -75,21 +62,12 @@ pub struct ThreadSettingsAppliedEvent {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
 pub struct ThreadSettingsSnapshot {
     pub model: String,
     pub model_provider_id: String,
-    /// Outer `None` means an older snapshot did not supply this field; an
-    /// inner `None` records an explicit effective clear.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub service_tier: Option<Option<String>>,
-    /// Outer `None` means an older snapshot did not supply this field; an
-    /// inner `None` records an explicit effective clear.
+    pub service_tier: Option<String>,
+    /// Outer `None` means that the snapshot does not say; an inner `None`
+    /// records an explicit effective clear.
     #[serde(
         default,
         deserialize_with = "deserialize_present_option",
@@ -99,47 +77,12 @@ pub struct ThreadSettingsSnapshot {
     pub developer_instructions: Option<Option<String>>,
     pub approval_policy: AskForApproval,
     pub permission_profile: PermissionProfile,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub active_permission_profile: Option<Option<ActivePermissionProfile>>,
-    /// Runtime workspace roots used to materialize symbolic workspace permissions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    /// Workspace roots declared by the active permission profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    /// Compatibility Windows sandbox setting, not an isolation guarantee.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub windows_sandbox_level: Option<WindowsSandboxLevel>,
+    pub active_permission_profile: Option<ActivePermissionProfile>,
+    pub workspace_roots: Vec<AbsolutePathBuf>,
     /// Host-native working directory used for future turns.
     #[serde(deserialize_with = "deserialize_native_cwd")]
     pub cwd: AbsolutePathBuf,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub reasoning_effort: Option<Option<ReasoningEffortConfig>>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub reasoning_summary: Option<Option<ReasoningSummaryConfig>>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub personality: Option<Option<Personality>>,
+    pub reasoning_effort: Option<ReasoningEffortConfig>,
+    pub reasoning_summary: Option<ReasoningSummaryConfig>,
+    pub personality: Option<Personality>,
 }

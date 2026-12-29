@@ -113,10 +113,8 @@ async fn sync_remote_installed_plugin_bundles_inner(
 ) -> Result<(), RemoteInstalledPluginBundleSyncError> {
     let auth = ensure_chatgpt_auth(auth)?;
     let fetch = |scope| async move {
-        let items = fetch_installed_plugins_for_scope_with_download_url(
-            config, auth, scope, /*include_download_urls*/ true,
-        )
-        .await?;
+        let items =
+            fetch_installed_plugins_for_scope_with_download_url(config, auth, scope).await?;
         let projected = items
             .iter()
             .map(remote_installed_plugin_to_cache_entry)
@@ -155,7 +153,7 @@ async fn sync_remote_installed_plugin_bundles_inner(
             installed_names
                 .entry(marketplace.clone())
                 .or_default()
-                .insert(installed_cache_entry_name(&plugin.name).into_owned());
+                .insert(plugin.name.to_ascii_lowercase());
             match PluginId::new(plugin.name.clone(), marketplace.clone()) {
                 Ok(local_id) => {
                     // A group keeps catalog order for colliding destinations,
@@ -364,14 +362,6 @@ async fn install_bundle_group(
     (installed, failed, None)
 }
 
-fn installed_cache_entry_name(name: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(windows) {
-        std::borrow::Cow::Owned(name.to_ascii_lowercase())
-    } else {
-        std::borrow::Cow::Borrowed(name)
-    }
-}
-
 fn retire_stale_remote_plugin_caches(
     codex_home: &Path,
     installed_plugin_names_by_marketplace: &BTreeMap<String, BTreeSet<String>>,
@@ -429,7 +419,7 @@ fn retire_stale_remote_plugin_caches(
                     plugin_name
                 };
             if installed_plugin_names.is_some_and(|names|
-                names.contains(installed_cache_entry_name(&plugin_name).as_ref())
+                names.contains(&plugin_name.to_ascii_lowercase())
             ) {
                 continue;
             }

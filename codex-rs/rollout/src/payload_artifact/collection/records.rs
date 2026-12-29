@@ -107,13 +107,14 @@ pub(super) fn mark(
             .ok_or_else(|| io::Error::other("invalid payload reference; sweep skipped"))?;
         let mut digest = [0; 32];
         hex::decode_to_slice(hash, &mut digest).map_err(io::Error::other)?;
-        // A legacy plain body may shadow a chunk manifest. Retain both.
-        retained.retain(Key::Plain(digest))?;
-        if let Some(blocks) = replay_chunks::manifest(payload)? {
-            for (hash, _, _) in blocks {
-                hex::decode_to_slice(hash, &mut digest).map_err(io::Error::other)?;
-                retained.retain(Key::Chunk(digest))?;
+        match replay_chunks::manifest(payload)? {
+            Some(blocks) => {
+                for (hash, _, _) in blocks {
+                    hex::decode_to_slice(hash, &mut digest).map_err(io::Error::other)?;
+                    retained.retain(Key::Chunk(digest))?;
+                }
             }
+            None => retained.retain(Key::Plain(digest))?,
         }
     }
 }

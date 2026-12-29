@@ -18,7 +18,6 @@ use tracing::warn;
 pub(crate) struct RolloutRecordDecoder {
     pub(super) thread_id: Option<ThreadId>,
     pub(super) parse_errors: usize,
-    pub(super) last_record_partial: bool,
     pub(super) saw_non_empty_line: bool,
     pub(super) record_number: usize,
     pub(super) capture_origins: bool,
@@ -70,7 +69,6 @@ fn is_plain_replay_json(value: &Value) -> bool {
 impl RolloutRecordDecoder {
     pub(super) fn begin_record(&mut self) {
         self.saw_non_empty_line = true;
-        self.last_record_partial = false;
         self.record_number = self.record_number.saturating_add(1);
     }
 
@@ -89,11 +87,7 @@ impl RolloutRecordDecoder {
         self.parse_errors
     }
 
-    pub(crate) fn decode(
-        &mut self,
-        line: &str,
-        terminated: bool,
-    ) -> std::io::Result<Option<RolloutItem>> {
+    pub(crate) fn decode(&mut self, line: &str) -> std::io::Result<Option<RolloutItem>> {
         self.begin_record();
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -104,7 +98,6 @@ impl RolloutRecordDecoder {
                     "failed to parse rollout record as JSON: {e}"
                 );
                 self.parse_errors = self.parse_errors.saturating_add(1);
-                self.last_record_partial = !terminated && e.is_eof();
                 return Ok(None);
             }
         };

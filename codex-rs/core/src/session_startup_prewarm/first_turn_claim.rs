@@ -35,7 +35,7 @@ pub(crate) async fn claim_startup_prewarm(
         turn_context.session_telemetry.record_startup_phase(
             "startup_prewarm_claim",
             claim_started_at.elapsed(),
-            Some(timing_status.claim_label()),
+            Some(timing_status.as_str()),
         );
     }
     Ok(())

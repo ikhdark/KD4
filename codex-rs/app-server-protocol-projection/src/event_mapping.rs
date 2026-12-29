@@ -158,8 +158,8 @@ pub fn item_event_to_server_notification(
                     turn_id,
                     item_id,
                     delta,
-                    stream: Some(exec_command_output_delta_event.stream),
-                    decoding_lossy: Some(decoding_lossy),
+                    stream: exec_command_output_delta_event.stream,
+                    decoding_lossy,
                 },
             )
         }

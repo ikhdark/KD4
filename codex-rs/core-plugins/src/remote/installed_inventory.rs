@@ -7,6 +7,7 @@ use codex_http_client::RouteAwareClientPool;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 
+use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use crate::remote::REMOTE_WORKSPACE_MARKETPLACE_NAME;
 use crate::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME;
 use crate::remote::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME;
@@ -98,7 +99,7 @@ pub(crate) async fn fetch_remote_installed_plugins_partial(
     let mut plugins = Vec::new();
     let mut failures = Vec::new();
     for (marketplace_names, result) in [
-        (RemoteMarketplaceSource::Global.marketplace_names(), global),
+        (&[REMOTE_GLOBAL_MARKETPLACE_NAME] as &'static [_], global),
         (
             &[
                 REMOTE_WORKSPACE_MARKETPLACE_NAME,
@@ -124,14 +125,10 @@ pub(crate) async fn fetch_remote_installed_plugins_partial(
 
 pub fn group_remote_installed_plugins_by_marketplaces(
     plugins: &[RemoteInstalledPlugin],
-    visible_marketplaces: &[&str],
 ) -> Vec<RemoteMarketplace> {
     let mut plugins_by_marketplace = BTreeMap::<String, Vec<RemotePluginSummary>>::new();
 
     for plugin in plugins {
-        if !visible_marketplaces.contains(&plugin.marketplace_name.as_str()) {
-            continue;
-        }
         let Ok(plugin_id) = PluginId::new(plugin.name.clone(), plugin.marketplace_name.clone())
         else {
             continue;

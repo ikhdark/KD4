@@ -261,7 +261,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
     pub(crate) async fn recovered_terminal_observation(
         &self,
         cell_id: &CellId,
-        release: Option<CancellationToken>,
+        release: CancellationToken,
     ) -> Result<PendingEvent, Error> {
         // Only IDs restored from this snapshot may cross a host generation.
         // An absent snapshot must not alias a freshly executed, non-durable ID.
@@ -271,7 +271,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
         {
             return Err(Error::MissingCell(cell_id.clone()));
         }
-        self.cached_terminal_observation(cell_id, release, true).await
+        self.cached_terminal_observation(cell_id, Some(release), true).await
     }
 
     pub(super) async fn cached_terminal_observation(

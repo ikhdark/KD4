@@ -4,8 +4,10 @@
 mod process_resources;
 
 use super::*;
-use super::labels::ConnectorIntervalPhase;
+use codex_api::DialInterval;
 use codex_protocol::timing::observations;
+use codex_protocol::timing::process_clock_domain_id;
+use codex_protocol::timing::process_monotonic_ns_at;
 use serde_json::{Value, json};
 use process_resources::ResourceSample;
 use process_resources::sample_resources;
@@ -26,42 +28,11 @@ pub(super) struct Capture {
     connections: Vec<Value>,
     transport_phases: Vec<Value>,
     transport_intervals: Vec<Value>,
-    actual_transport_intervals: u64,
     dropped_transport_intervals: u64,
-    transport_observers: Vec<TransportObserverWindow>,
-    sealed_transport_observers: Vec<Value>,
-    dropped_transport_observers: u64,
     startup_dial: Option<Value>,
     dropped_connections: u64,
     dropped_transport_phases: u64,
     execution: Option<Value>,
-}
-
-#[derive(Clone, Debug)]
-struct TransportObserverWindow {
-    sampling_request_id: String,
-    physical_attempt_id: String,
-    health: Arc<codex_api::TransportObserverHealth>,
-}
-
-impl PartialEq for TransportObserverWindow {
-    fn eq(&self, other: &Self) -> bool {
-        self.sampling_request_id == other.sampling_request_id
-            && self.physical_attempt_id == other.physical_attempt_id
-            && Arc::ptr_eq(&self.health, &other.health)
-    }
-}
-
-impl Eq for TransportObserverWindow {}
-
-impl TransportObserverWindow {
-    fn snapshot(&self) -> Value {
-        json!({
-            "samplingRequestId": self.sampling_request_id,
-            "physicalAttemptId": self.physical_attempt_id,
-            "delivery": codex_api::transport_observer_health_diagnostics(&self.health),
-        })
-    }
 }
 
 impl Capture {
@@ -78,26 +49,20 @@ impl Capture {
 
     pub(super) fn finish(&mut self) {
         self.latest = sample_resources();
-        self.sealed_transport_observers.extend(
-            self.transport_observers.drain(..).map(|window| window.snapshot()),
-        );
     }
 
     /// The live view needs the retained transport observations, not process
-    /// samples, observer windows or the final wall-clock profile.
+    /// samples or the final wall-clock profile.
     pub(super) fn live_transport(&self) -> Value {
         json!({
             "schemaVersion": 1,
             "transportPhases": self.transport_phases,
             "transportIntervals": self.transport_intervals,
-            "transportIntervalCapture": {"retentionComplete": self.intervals_retained()},
+            "transportIntervalCapture": {"retentionComplete": self.dropped_transport_intervals == 0},
             "capture": {"droppedTransportPhases": self.dropped_transport_phases}
         })
     }
 
-    fn intervals_retained(&self) -> bool {
-        self.dropped_transport_intervals == 0 && self.actual_transport_intervals != u64::MAX
-    }
     pub(super) fn snapshot(&self, timeline: &codex_protocol::timing::TurnTimingTimeline) -> Value {
         let origin = u128::from(timeline.started_at_ns);
         let mut resources = Vec::new();
@@ -122,22 +87,14 @@ impl Capture {
                 "cpuPercent":cpu as f64 * 100.0 * 100.0 / interval as f64 / f64::from(a.processors),
                 "privateBytes":b.private_bytes, "readBytes":read, "writeBytes":write}));
         }
-        let transport_observer_health = if self.transport_observers.is_empty() {
-            self.sealed_transport_observers.clone()
-        } else {
-            self.transport_observers.iter().map(TransportObserverWindow::snapshot).collect()
-        };
         json!({"schemaVersion":1, "clockDomainId":timeline.clock_domain_id,
             "observedThroughMs":timeline.duration_ns as f64 / 1e6,
             "connections":self.connections, "transportPhases":self.transport_phases,
             "transportIntervals":self.transport_intervals,
-            "transportObserverHealth":{"windows":transport_observer_health,
-                "droppedWindows":self.dropped_transport_observers,
-                "scope":"registered_native_connector_windows_only"},
-            "transportIntervalCapture":{"available":self.transport_intervals.iter().any(|row| row["available"].as_bool() == Some(true)),
-                "actualCount":self.actual_transport_intervals,
-                "retentionComplete":self.intervals_retained(),
-                "scope":"explicit_connector_callbacks_only; no opaque-driver or provider inference"},
+            "transportIntervalCapture":{
+                "actualCount":(self.transport_intervals.len() as u64).saturating_add(self.dropped_transport_intervals),
+                "retentionComplete":self.dropped_transport_intervals == 0,
+                "scope":"websocket_dials_a_request_waited_for"},
             "startupDial":self.startup_dial,
             "resources":resources, "execution":self.execution,
             "capture":{"droppedConnections":self.dropped_connections,
@@ -150,89 +107,37 @@ impl Capture {
 }
 
 impl TurnTimingState {
-    pub fn record_transport_observer_health(
-        &self,
-        identity: (&str, &str),
-        health: Arc<codex_api::TransportObserverHealth>,
-    ) {
-        let mut state = self.state();
-        if state.completed_snapshot.is_some() {
-            return;
-        }
-        let capture = &mut state.measurements.performance;
-        if capture.transport_observers.len() >= LIMIT {
-            capture.dropped_transport_observers = capture.dropped_transport_observers.saturating_add(1);
-            return;
-        }
-        capture.transport_observers.push(TransportObserverWindow {
-            sampling_request_id: identity.0.to_owned(),
-            physical_attempt_id: identity.1.to_owned(),
-            health,
-        });
-    }
-
-    pub fn record_transport_interval(&self, identity: (&str, &str), phase: &str,
-        interval: (std::time::Instant, std::time::Instant), wire_bytes: Option<u64>,
-        (provenance, outcome): (&str, &str),
-        (connection_id, connection_scoped): (Option<u64>, bool)) {
-        let duration = interval.1.checked_duration_since(interval.0);
-        let duration_ns = duration.and_then(|value| u64::try_from(value.as_nanos()).ok());
-        let phase = ConnectorIntervalPhase::from_wire(phase).unwrap_or(ConnectorIntervalPhase::Unsupported);
-        let started = codex_protocol::timing::process_monotonic_ns_at(interval.0)
-            .and_then(|value| u64::try_from(value).ok());
-        let completed = codex_protocol::timing::process_monotonic_ns_at(interval.1)
-            .and_then(|value| u64::try_from(value).ok());
-        let same_clock = self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id());
-        let valid = same_clock && duration_ns.is_some() && interval.1 <= std::time::Instant::now()
-            && phase != ConnectorIntervalPhase::Unsupported
-            && completed.zip(started).and_then(|(end, start)| end.checked_sub(start)) == duration_ns
-            && !provenance.is_empty() && provenance.len() <= 256;
-        let make_row = || json!({"samplingRequestId":identity.0, "physicalAttemptId":identity.1,
-            "connectionId":connection_id, "connectionScoped":connection_scoped,
-            "outcome":outcome,
-            "phase":phase.as_str(),
-            "clockDomainId":codex_protocol::timing::process_clock_domain_id(),
-            "startedAtNs":started.filter(|_| valid), "completedAtNs":completed.filter(|_| valid),
-            "durationNs":duration_ns.filter(|_| valid),
-            "wireBytes":wire_bytes, "provenance":if provenance.len() <= 256 {provenance} else {"invalid_source_label"},
-            "available":valid, "unavailableReason":(!valid).then_some(if same_clock {
-                "invalid_connector_interval"
-            } else {
-                "turn_clock_not_process_monotonic"
-            })});
-        let journal_enabled = observations::enabled();
+    /// One phase of the dial that an attempt waited for. The phase belongs to
+    /// the connection, which later requests share.
+    pub fn record_dial_interval(&self, (request, attempt): (&str, &str), interval: &DialInterval) {
+        let at_ns = |at| process_monotonic_ns_at(at).and_then(|at| u64::try_from(at).ok());
+        let duration = interval.completed_at.saturating_duration_since(interval.started_at);
+        let row = json!({"samplingRequestId":request, "physicalAttemptId":attempt,
+            "connectionScoped":true, "outcome":interval.outcome.as_str(),
+            "phase":interval.phase.as_str(), "clockDomainId":process_clock_domain_id(),
+            "startedAtNs":at_ns(interval.started_at), "completedAtNs":at_ns(interval.completed_at),
+            "durationNs":u64::try_from(duration.as_nanos()).ok(),
+            "provenance":interval.phase.provenance()});
         let mut archive = detail_archive::ArchiveProducer::default();
         let mut state = self.state();
         let after_terminal = state.completed_snapshot.is_some();
-        let scope = if journal_enabled { self.observation_scope.get() } else { None };
-        let mut journal_row = None;
         if !after_terminal {
             let capture = &mut state.measurements.performance;
-            capture.actual_transport_intervals = capture.actual_transport_intervals.saturating_add(1);
             if capture.transport_intervals.len() < LIMIT {
-                let row = make_row();
-                if scope.is_some() {
-                    journal_row = Some(row.clone());
-                }
-                capture.transport_intervals.push(row);
+                capture.transport_intervals.push(row.clone());
             } else {
                 capture.dropped_transport_intervals = capture.dropped_transport_intervals.saturating_add(1);
                 state.archive_model_record(&mut archive, || {
-                    let observation = make_row();
-                    if scope.is_some() {
-                        journal_row = Some(observation.clone());
-                    }
                     detail_archive::ArchiveEvent::ModelTransportObservation {
                         observation_kind: "transport_interval",
-                        observation,
+                        observation: row.clone(),
                     }
                 });
             }
         }
         drop(state);
-        if let Some(scope) = scope {
-            let row = journal_row.unwrap_or_else(make_row);
-            let _ = observations::record("transport_interval", "", scope, identity.1,
+        if observations::enabled() && let Some(scope) = self.observation_scope.get() {
+            let _ = observations::record("transport_interval", "", scope, attempt,
                 json!({"interval":row, "after_terminal":after_terminal}));
         }
     }
@@ -256,7 +161,6 @@ impl TurnTimingState {
     /// local attempt evidence, not proof of successful send or provider receipt.
     pub fn record_startup_dial_transport_attempt(
         &self,
-        transport: &str,
         used_startup_dial: bool,
         connection: Option<&str>,
         attempt: &str,
@@ -269,22 +173,19 @@ impl TurnTimingState {
             return;
         };
         if observation["firstTransportAttempt"].is_null() {
-            observation["firstTransportAttempt"] = json!({"transport":transport,
-                "usedStartupDial":used_startup_dial, "connectionId":connection,
-                "physicalAttemptId":attempt});
+            observation["firstTransportAttempt"] = json!({"usedStartupDial":used_startup_dial,
+                "connectionId":connection, "physicalAttemptId":attempt});
         }
     }
 
     /// The physical attempt identity comes from the same transport callback as
-    /// dispatch. Preserve unavailable phases too; never fill them by residuals.
+    /// dispatch. Missing phases stay missing; never fill them by residuals.
     pub fn record_transport_phase(
         &self,
         (request, attempt): (&str, &str),
         phase: &str,
-        duration: Option<Duration>,
-        wire_bytes: Option<u64>,
+        duration: Duration,
         provenance: &str,
-        unavailable: Option<&str>,
     ) {
         let mut archive = detail_archive::ArchiveProducer::default();
         let mut state = self.state();
@@ -293,18 +194,16 @@ impl TurnTimingState {
         }
         let capture = &mut state.measurements.performance;
         let make_row = || json!({"samplingRequestId":request, "physicalAttemptId":attempt,
-            "phase":phase, "durationNs":duration.and_then(|duration| u64::try_from(duration.as_nanos()).ok()),
-            "wireBytes":wire_bytes, "provenance":provenance, "unavailableReason":unavailable});
+            "phase":phase, "durationNs":u64::try_from(duration.as_nanos()).ok(), "provenance":provenance});
         if capture.transport_phases.len() < LIMIT {
             capture.transport_phases.push(make_row());
         } else {
             capture.dropped_transport_phases = capture.dropped_transport_phases.saturating_add(1);
-            let observed_at_ns = codex_protocol::timing::process_monotonic_ns_at(std::time::Instant::now())
-                .and_then(|at| u64::try_from(at).ok());
+            let observed_at_ns = u64::try_from(codex_protocol::timing::process_monotonic_ns()).ok();
             state.archive_model_record(&mut archive, || {
                 let mut observation = make_row();
                 observation["observedAtNs"] = json!(observed_at_ns);
-                observation["clockDomainId"] = json!(codex_protocol::timing::process_clock_domain_id());
+                observation["clockDomainId"] = json!(process_clock_domain_id());
                 detail_archive::ArchiveEvent::ModelTransportObservation {
                     observation_kind: "transport_phase",
                     observation,
@@ -327,10 +226,7 @@ impl TurnTimingState {
         if state.completed_snapshot.is_some() {
             return;
         }
-        let start = codex_protocol::timing::process_monotonic_ns_at(started)
-            .filter(|_| {
-                self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id())
-            })
+        let start = process_monotonic_ns_at(started)
             .and_then(|at| at.checked_sub(state.started_sample?.time.monotonic_ns));
         let end = state.started_sample.and_then(|start| {
             self.clock

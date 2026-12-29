@@ -78,14 +78,11 @@ impl Session {
             environments,
             current_date: Some(current_date),
             timezone: Some(timezone),
-            app_server_client_name: session_configuration.app_server_client_name.clone(),
+            client_can_answer: session_configuration.supports_interactive_user_input(),
             developer_instructions: session_configuration.developer_instructions.clone(),
-            validation_mode: session_configuration.validation_mode,
             validation_root_turn,
             personality: session_configuration.personality,
             approval_policy: session_configuration.approval_policy.clone(),
-            permission_profile: session_configuration.permission_profile(),
-            windows_sandbox_level: session_configuration.windows_sandbox_level,
             available_models,
             final_output_json_schema: None,
             dynamic_tools: session_configuration.dynamic_tools.clone(),
@@ -99,7 +96,6 @@ impl Session {
             interventions: Default::default(),
             turn_timing_state: Arc::new(TurnTimingState::default()),
             tool_call_acceptance: Arc::new(crate::state::ToolCallAcceptanceGate::default()),
-            full_suite_budget: Arc::default(),
             durable_history_completed_commits: Arc::new(Mutex::new(HashSet::new())),
             terminal_error: Arc::new(Mutex::new(None)),
             post_tool_stop_reason: Arc::new(OnceLock::new()),
@@ -144,9 +140,8 @@ impl Session {
         }
     }
 
-    /// Context for a regular turn start, retaining the exact root budget when
-    /// already in the same scope. A different scope needs selected startup
-    /// input and is resolved at task installation, not here.
+    /// Context for a regular turn start. Task installation, which knows the selected
+    /// startup input, moves a worker's turn to the root turn that sent that input.
     pub(crate) async fn new_turn_from_configuration(
         &self,
         sub_id: String,
@@ -165,7 +160,6 @@ impl Session {
             session_configuration,
             final_output_json_schema,
             /*enrich_git_metadata*/ true,
-            /*admitted_turn_start*/ true,
         )
         .await
     }
@@ -180,7 +174,6 @@ impl Session {
             session_configuration,
             /*final_output_json_schema*/ None,
             /*enrich_git_metadata*/ false,
-            /*admitted_turn_start*/ false,
         )
         .await
     }
@@ -192,23 +185,8 @@ impl Session {
         session_configuration: SessionConfiguration,
         final_output_json_schema: Option<Option<Arc<PreparedOutputSchema>>>,
         enrich_git_metadata: bool,
-        admitted_turn_start: bool,
     ) -> CodexResult<Arc<TurnContext>> {
-        // A reattached child already in the current scope uses the root's
-        // exact budget even if it has a fresh control handle.
-        let root_validation = if admitted_turn_start
-            && session_configuration.session_source.is_non_root_agent()
-            && let Some(captured) = session_configuration.validation_root_turn.as_ref()
-        {
-            self.services
-                .agent_control
-                .current_root_validation_context(captured)
-                .await
-                .filter(|current| &current.scope == captured)
-        } else {
-            None
-        };
-        let turn_environments = self.services.turn_environments.snapshot().await;
+        let turn_environments = self.services.turn_environments.snapshot_for_turn();
         let git_metadata_source = self
             .services
             .git_workspace
@@ -226,13 +204,9 @@ impl Session {
         let selection = self.services.models_manager.get_model_info_and_available_models(
                 session_configuration.model.as_str(),
                 &models_config,
-                per_turn_config.http_client_factory(),
         ).await?;
         let model_info = selection.model_info;
         let available_models = selection.available_models;
-        self.services
-            .thread_extension_data
-            .insert(model_info.clone());
 
         let resolved_service_tier = get_service_tier(
             per_turn_config.service_tier.clone(),
@@ -284,23 +258,14 @@ impl Session {
             sub_id,
         );
         turn_context.inherited_service_tier = inherited_service_tier;
+        // The question of a worker reaches the user through the client of its root.
+        if let Some(root) = self.services.agent_control.root_session_for_permissions(self.thread_id()).await {
+            turn_context.client_can_answer =
+                root.state.lock().await.session_configuration.supports_interactive_user_input();
+        }
         if let Some(final_schema) = final_output_json_schema {
             turn_context.final_output_json_schema = final_schema;
         }
-        turn_context.full_suite_budget = self.services.agent_control.task_coordinator()
-            .validation_budget_for_turn(
-                &turn_context.validation_root_turn,
-            );
-        if let Some(inherited) = self.services.agent_control.inherited_validation_context.as_ref()
-            && inherited.scope == turn_context.validation_root_turn
-        {
-            turn_context.full_suite_budget = Arc::clone(&inherited.budget);
-        }
-        if let Some(current) = root_validation {
-            turn_context.full_suite_budget = current.budget;
-        }
-        turn_context.full_suite_budget
-            .restore_policy_attempts(&session_configuration.validation_attempts);
         turn_context.turn_timing_state.bind_detail_archive(
             &turn_context.config.codex_home, &self.thread_id.to_string(), &turn_context.sub_id,
         );
@@ -314,10 +279,10 @@ impl Session {
         Ok(turn_context)
     }
 
-    /// Resolve a different scope from the authenticated origin selected for this
-    /// reservation. Do not carry old attempts into the new root budget, or
-    /// publish anything to the session while startup is still taskless.
-    pub(crate) async fn rebind_selected_start_validation(
+    /// Move a start to its root's current turn when the input selected for this
+    /// reservation was sent under that turn. Publishes nothing to the session
+    /// while startup is still taskless.
+    pub(crate) async fn rebind_selected_root_turn(
         &self,
         context: &mut Arc<TurnContext>,
         origin: Option<&(String, String)>,
@@ -328,34 +293,27 @@ impl Session {
         let Some(current) = self
             .services
             .agent_control
-            .current_root_validation_context(&context.validation_root_turn)
+            .current_root_turn(&context.validation_root_turn)
             .await
-            .filter(|current| &current.scope == origin)
+            .filter(|current| current == origin)
         else {
             return Ok(false);
         };
         let context = Arc::get_mut(context).ok_or_else(|| {
             CodexErr::Fatal("regular turn context was shared before task installation".into())
         })?;
-        context.validation_root_turn = current.scope;
-        context.validation_mode = current.mode;
-        context.full_suite_budget = current.budget;
-        Arc::make_mut(&mut context.config).validation_mode = current.mode;
+        context.validation_root_turn = current;
         context.runtime_identity_cache = Default::default();
         Ok(true)
     }
 
     /// Acquire the last lock in startup order. Dropping the returned commit
-    /// without applying it leaves session validation unchanged.
-    pub(crate) async fn lock_turn_start_validation(&self) -> impl FnOnce(&TurnContext) + '_ {
+    /// without applying it leaves the session's root turn unchanged.
+    pub(crate) async fn lock_turn_start_root(&self) -> impl FnOnce(&TurnContext) + '_ {
         let mut state = self.state.lock().await;
         move |context| {
-            let config = &mut state.session_configuration;
-            config.validation_root_turn = Some(context.validation_root_turn.clone());
-            if context.session_source.is_non_root_agent() {
-                config.validation_mode = context.validation_mode;
-            }
-            config.validation_attempts.clear();
+            state.session_configuration.validation_root_turn =
+                Some(context.validation_root_turn.clone());
         }
     }
 
@@ -384,7 +342,6 @@ impl Session {
             session_configuration,
             /*final_output_json_schema*/ None,
             /*enrich_git_metadata*/ true,
-            /*admitted_turn_start*/ false,
         )
         .await
     }

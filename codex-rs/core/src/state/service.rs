@@ -26,7 +26,6 @@ use arc_swap::ArcSwapOption;
 use codex_analytics::AnalyticsEventsClient;
 use codex_core_plugins::PluginsManager;
 use codex_extension_api::ExtensionData;
-use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionRegistry;
 use codex_hooks::Hooks;
 use codex_login::AuthManager;
@@ -35,7 +34,6 @@ use codex_mcp::McpConnectionManager;
 use codex_mcp::McpRuntimeContext;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_otel::SessionTelemetry;
-use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_rollout::state_integration::StateDbHandle;
 use codex_thread_store::LiveThread;
 use codex_thread_store::LocalThreadStore;
@@ -80,10 +78,6 @@ pub(crate) struct SessionServices {
     pub(crate) session_extension_data: ExtensionData,
     pub(crate) thread_extension_data: ExtensionData,
     pub(crate) supports_openai_form_elicitation: AtomicBool,
-    /// Raw capability selections for this thread. Each model step resolves them against its
-    /// current executor environments before using them.
-    pub(crate) selected_capability_roots: Vec<SelectedCapabilityRoot>,
-    pub(crate) mcp_thread_init: ExtensionDataInit,
     pub(crate) agent_control: AgentControl,
     pub(crate) state_db: Option<StateDbHandle>,
     pub(crate) live_thread: LiveThread,

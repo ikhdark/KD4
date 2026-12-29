@@ -124,7 +124,7 @@ pub fn structural_observer_for_source(
 impl super::Capture {
     pub(in crate::turn_timing) fn structural_snapshot(&self) -> Value {
         // On measured turns, an observed empty inventory must remain distinct
-        // from a legacy or unmeasured turn without structural instrumentation.
+        // from an unmeasured turn without structural instrumentation.
         let inventory = &self.structural;
         let dropped = inventory
             .actual

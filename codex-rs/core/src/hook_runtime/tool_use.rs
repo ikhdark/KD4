@@ -128,10 +128,7 @@ pub(crate) async fn run_pre_tool_use_hooks(
 
     let reason = hook_reason_or_default(block_reason.as_deref());
 
-    let message = format!(
-        "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",
-        tool_name.name()
-    );
+    let message = format!("Tool call blocked by PreToolUse hook: {reason}");
     // An optional context failure must not mask the hook's policy decision.
     let message = match context_error {
         Some(error) => format!("{message}\n{CONTEXT_ERROR}: {error}"),

@@ -5,7 +5,6 @@ use serde_json::json;
 
 use crate::turn_timing::CausalAgentKind;
 use crate::turn_timing::NestedParentGap;
-use crate::turn_timing::labels::ParentJoinBasis;
 use crate::turn_timing::measurements::LIMIT;
 use crate::turn_timing::measurements::TurnTimingState;
 use crate::turn_timing::measurements::u128_to_u64_ms;
@@ -90,7 +89,6 @@ impl TurnTimingState {
         };
         capture.enabled = true;
         capture.nested_parent_joins.record(key, json!({
-            "basis":ParentJoinBasis::ResumedByNestedResult.as_str(),
             "cellId":cell, "runtimeCallId":runtime_call,
             "suspendedAtNs":start, "resumedAtNs":end,
         }));

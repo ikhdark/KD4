@@ -26,6 +26,8 @@ use super::RequestId;
 use super::Result;
 use super::ServerNotification;
 use super::invalid_request;
+use codex_rollout::StateDbHandle;
+use crate::unreadable_rollout_notice::unreadable_rollout_notice;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_app_server_rpc::connection_session::InitializedConnectionSessionState;
 
@@ -47,6 +49,7 @@ pub(crate) struct InitializeRequestProcessor {
     config: Arc<Config>,
     config_manager: crate::config_manager::ConfigManager,
     config_warnings: Arc<Vec<ConfigWarningNotification>>,
+    state_db: Option<StateDbHandle>,
     rpc_transport: AppServerRpcTransport,
 }
 
@@ -57,6 +60,7 @@ impl InitializeRequestProcessor {
         config: Arc<Config>,
         config_manager: crate::config_manager::ConfigManager,
         config_warnings: Vec<ConfigWarningNotification>,
+        state_db: Option<StateDbHandle>,
         rpc_transport: AppServerRpcTransport,
     ) -> Self {
         Self {
@@ -65,6 +69,7 @@ impl InitializeRequestProcessor {
             config,
             config_manager,
             config_warnings: Arc::new(config_warnings),
+            state_db,
             rpc_transport,
         }
     }
@@ -285,22 +290,29 @@ impl InitializeRequestProcessor {
         &self,
         connection_id: ConnectionId,
     ) {
-        for notification in self.config_warnings.iter().cloned() {
+        for notification in self.initialize_notifications() {
             self.outgoing
-                .send_server_notification_to_connections(
-                    &[connection_id],
-                    ServerNotification::ConfigWarning(notification),
-                )
+                .send_server_notification_to_connections(&[connection_id], notification)
                 .await;
         }
     }
 
     pub(crate) async fn send_initialize_notifications(&self) {
-        for notification in self.config_warnings.iter().cloned() {
-            self.outgoing
-                .send_server_notification(ServerNotification::ConfigWarning(notification))
-                .await;
+        for notification in self.initialize_notifications() {
+            self.outgoing.send_server_notification(notification).await;
         }
+    }
+
+    fn initialize_notifications(&self) -> Vec<ServerNotification> {
+        let unreadable = self.state_db.as_ref().and_then(|state_db| {
+            unreadable_rollout_notice(&state_db.unreadable_rollouts().borrow())
+        });
+        self.config_warnings
+            .iter()
+            .cloned()
+            .map(ServerNotification::ConfigWarning)
+            .chain(unreadable)
+            .collect()
     }
 
     pub(crate) fn track_initialized_request(

@@ -24,7 +24,6 @@ use crate::tools::spec_plan::build_tool_router;
 use crate::tools::tool_dispatch_trace::record_authorization_state_coordination;
 use codex_mcp::ToolInfo;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_tools::DiscoverablePluginInfo;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
@@ -68,7 +67,7 @@ const TOOL_SCHEMA_WARNING_BYTES: usize = 128 * 1024;
 fn tool_schema_size_warning(schemas: &ToolSchemaArtifact) -> Option<String> {
     let bytes = schemas.serialized().len();
     (bytes > TOOL_SCHEMA_WARNING_BYTES).then(|| format!(
-        "The model-visible tool schemas use {bytes} bytes (advisory budget: {TOOL_SCHEMA_WARNING_BYTES}). Disable unused tools or enable deferred tool discovery to reduce request overhead."
+        "The model-visible tool schemas use {bytes} bytes (advisory budget: {TOOL_SCHEMA_WARNING_BYTES}). Turn off MCP servers, apps or plugins that you do not use to make every request smaller."
     ))
 }
 
@@ -77,7 +76,6 @@ pub struct ToolRouter {
     planning_warnings: Vec<String>,
     exposure_identity: ToolExposureIdentity,
     resolved_planning_identity: Option<ResolvedToolPlanningIdentity>,
-    pub(crate) tool_suggest_candidates: Option<Vec<DiscoverablePluginInfo>>,
     pub(crate) tool_search_sources: String,
     tool_search_handler: Option<Arc<super::handlers::ToolSearchHandler>>,
     manifest_cache: Mutex<ToolManifestCache>,
@@ -87,7 +85,6 @@ pub struct ToolRouter {
 pub(crate) struct ToolRouterParams<'a> {
     pub(crate) mcp_tools: Option<Vec<ToolInfo>>,
     pub(crate) deferred_mcp_tools: Option<Vec<ToolInfo>>,
-    pub(crate) tool_suggest_candidates: Option<Vec<DiscoverablePluginInfo>>,
     pub(crate) extension_tool_executors: Vec<Arc<dyn ToolExecutor<ExtensionToolCall>>>,
     pub(crate) dynamic_tools: &'a [DynamicToolSpec],
     pub(crate) exposure_identity: ToolExposureIdentity,
@@ -155,7 +152,6 @@ impl ToolRouter {
             planning_warnings,
             exposure_identity,
             resolved_planning_identity: None,
-            tool_suggest_candidates: None,
             tool_search_sources,
             tool_search_handler,
             manifest_cache: Mutex::new(ToolManifestCache::default()),
@@ -207,7 +203,6 @@ impl ToolRouter {
 
     pub(crate) fn classify_tool_name(
         &self,
-        _turn: &crate::session::turn_context::TurnContext,
         tool_name: &ToolName,
     ) -> TypedToolClass {
         self.registry
@@ -287,13 +282,8 @@ impl ToolRouter {
         self.registry.cancellation_cleanup_deadline(&call.tool_name)
     }
 
-    pub(crate) fn cancellation_recovery(
-        &self,
-        name: &ToolName,
-        result: Option<&serde_json::Value>,
-        error: Option<&str>,
-    ) -> crate::tools::context::ToolEffectRecovery {
-        self.registry.cancellation_recovery(name, result, error)
+    pub(crate) fn reported_effects_action(&self, name: &ToolName, result: &serde_json::Value) -> Option<&'static str> {
+        self.registry.reported_effects_action(name, result)
     }
 
     pub(crate) fn semantic_tool_name(&self, name: &ToolName) -> ToolName {
@@ -317,6 +307,10 @@ impl ToolRouter {
     pub(crate) fn permits_shared_workspace_observation(&self, call: &ToolCall) -> bool {
         self.registry
             .permits_shared_workspace_observation(&call.tool_name, &call.payload)
+    }
+
+    pub(crate) fn only_observes(&self, call: &ToolCall) -> bool {
+        self.registry.only_observes(&call.tool_name, &call.payload)
     }
 
     pub(crate) fn prepares_during_workspace_baseline(&self, call: &ToolCall) -> bool {
@@ -393,7 +387,7 @@ impl ToolRouter {
             }
         }
         let authorization_state_started = Instant::now();
-        let class = self.classify_tool_name(&step_context.turn, &call.tool_name);
+        let class = self.classify_tool_name(&call.tool_name);
         let authorization_result = authorize_bound_typed_tool_call(
             session.as_ref(),
             step_context.as_ref(),

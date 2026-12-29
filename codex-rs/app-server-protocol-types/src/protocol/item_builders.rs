@@ -16,22 +16,12 @@ use crate::protocol::v2::UserInput;
 use codex_extension_items::ExtensionItem;
 use codex_protocol::items::AgentMessageContent as CoreAgentMessageContent;
 use codex_protocol::items::TurnItem as CoreTurnItem;
-use codex_protocol::protocol::ReviewOutputEvent;
-use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
-use codex_protocol::review_format::render_review_output_text;
 pub use command_display::command_actions_for_path_uri;
 pub use command_display::command_display_string_for_path_uri;
 pub use file_changes::convert_patch_changes;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
-
-#[doc(hidden)]
-pub fn review_output_text(output: Option<&ReviewOutputEvent>) -> String {
-    output
-        .map(render_review_output_text)
-        .unwrap_or_else(|| REVIEW_FALLBACK_MESSAGE.to_string())
-}
 
 #[doc(hidden)]
 impl From<CoreTurnItem> for ThreadItem {
@@ -127,9 +117,7 @@ impl From<CoreTurnItem> for ThreadItem {
                         .into_iter()
                         .map(String::from)
                         .collect(),
-                    prompt: call.prompt,
-                    model: call.model,
-                    reasoning_effort: call.reasoning_effort,
+                    prompt: None,
                     agents_states: call
                         .agents_states
                         .into_iter()
@@ -147,10 +135,6 @@ impl From<CoreTurnItem> for ThreadItem {
                 id: image.id,
                 path: image.path.into(),
             },
-            CoreTurnItem::Sleep(sleep) => ThreadItem::Sleep {
-                id: sleep.id,
-                duration_ms: sleep.duration_ms,
-            },
             CoreTurnItem::Extension(extension) => match extension {
                 ExtensionItem::ImageGeneration(item) => ThreadItem::ImageGeneration(item),
                 ExtensionItem::WebSearch(item) => ThreadItem::WebSearch(item),
@@ -166,14 +150,6 @@ impl From<CoreTurnItem> for ThreadItem {
                     provider_usage: image.provider_usage,
                 })
             }
-            CoreTurnItem::EnteredReviewMode(review) => ThreadItem::EnteredReviewMode {
-                id: review.id,
-                review: review.user_facing_hint,
-            },
-            CoreTurnItem::ExitedReviewMode(review) => ThreadItem::ExitedReviewMode {
-                id: review.id,
-                review: review_output_text(review.review_output.as_ref()),
-            },
             CoreTurnItem::FileChange(file_change) => ThreadItem::FileChange {
                 id: file_change.id,
                 effects: file_change.effects,

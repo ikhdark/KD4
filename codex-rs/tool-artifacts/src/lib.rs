@@ -15,13 +15,10 @@ pub use thread_reclaim::spawn_unresumable_thread_artifact_reclaim;
 pub mod recovery;
 pub mod source;
 pub mod capture;
-pub mod comparison;
-pub mod line_mapping;
 pub mod structured;
 pub mod structured_query;
 pub mod pressure;
 
-#[cfg(windows)]
 mod immutable_snapshot_cache;
 
 mod artifact_family;
@@ -40,7 +37,6 @@ mod selector;
 mod snapshot;
 mod status;
 mod artifact_id;
-mod directory_sync;
 mod logical_metadata;
 mod protection_marker;
 mod read_error;
@@ -59,9 +55,7 @@ pub use canonical::create::{
 };
 pub use canonical::retention::{PendingCanonicalRetention, reserve_canonical_retention};
 pub use durable_receipts::{
-    DurableReceiptLoadError, create_durable_receipt_artifact, create_durable_recovery_artifact,
-    load_durable_receipt_checked,
-    release_unpublished_durable_receipt_artifact,
+    create_durable_recovery_artifact, release_unpublished_durable_receipt_artifact,
 };
 pub use history_protection::{
     created_source_snapshot_is_protected, protect_retrievable_tool_history_artifacts,
@@ -70,7 +64,7 @@ pub use history_protection::{
 pub use history_remint::remint_tool_history_artifact_for_thread;
 pub use json_pointers::raw_json_pointer_index;
 pub use raw_output::{CommandLogCeilingGap, RawOutputArtifact};
-pub use raw_write::{create_raw_output_artifact, replace_raw_output_artifact};
+pub use raw_write::create_raw_output_artifact;
 pub use recovery_recipe::READ_TOOL_OUTPUT_TOOL_NAME;
 pub use recovery_recipe::byte_recovery_recipe;
 pub use recovery_recipe::command_log_recovery_recipe;
@@ -143,8 +137,6 @@ use crate::retention::registry::RetentionRegistry;
 use crate::retention::registry::lock_retention_registry;
 use crate::retention::slow_commit::record_slow_artifact_commit_phase;
 use crate::selector::ranges::retained_byte_range_message;
-use directory_sync::sync_directory;
-use directory_sync::sync_parent_directory;
 use json_pointers::RawJsonPointerIndex;
 use logical_metadata::LOGICAL_ARTIFACT_METADATA_VERSION;
 use logical_metadata::LOGICAL_ARTIFACT_TRANSACTION_EXTENSION;
@@ -157,9 +149,8 @@ use protection_marker::ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION;
 use protection_marker::ACTIVE_TOOL_HISTORY_PROTECTION_MARKER_BYTES;
 use protection_marker::ArtifactProtection;
 use protection_marker::DURABLE_RECEIPT_PROTECTION_EXTENSION;
-use protection_marker::DURABLE_RECEIPT_PROTECTION_MARKER_BYTES;
 use raw_output::COMMAND_LOG_CEILING_RECOVERY_HINT;
-use raw_write::RawCaptureMetadata;
+use raw_write::{RAW_CAPTURE_METADATA_VERSION, RawCaptureMetadata};
 use raw_write::artifact_creation_error;
 use regular_file::configure_no_follow_open;
 use regular_file::metadata_is_reparse_point;

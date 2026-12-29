@@ -11,11 +11,22 @@ function cleanCommandExit(receipt) {
   return receipt.exit_code === 0 && receipt.success !== false && canCheckCommandExit(receipt);
 }
 
-// Private bridge to the batch installer's bounded, indexed settlement.
-let collectCommandGroup;
+// What to do after a process that ended by itself with an exit code the caller does not
+// accept. Undefined while a shutdown, a native failure or unread output leaves that open.
+function afterRejectedExit(receipt) {
+  return closedCommand(receipt) && Number.isInteger(receipt.exit_code) && canCheckCommandExit(receipt)
+    ? `The command has finished with exit code ${receipt.exit_code}; there is nothing to resume. Fix the cause before you run it again.`
+    : undefined;
+}
+
+// The workspace gate refused the launch, so there is no process to resume.
+function neverLaunched(receipt) {
+  return receipt?.did_run === false && receipt.execution_state === ExecutionState.NotStarted &&
+    receipt.session_id == null;
+}
 
 function installCommandCollection({
-  integer, capped, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
+  integer, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
   defineProperty, nativeStringify,
 }, {bigintToString, stableCommandJSON, copyCommandPacket}) {
   const processInteraction = () => {
@@ -26,6 +37,7 @@ function installCommandCollection({
   const noStdinReplay = "Do not repeat finish_stdin, resend input or relaunch the command.";
   const resumeExisting = "Pass the matching live_operations entry's arguments unchanged to its tool; do not relaunch the command.";
   const retainWithoutReplay = "Retain the last observation and the failure; do not relaunch the command.";
+  const launchAgain = "Nothing was launched. Start the command again after the calls that hold the workspace have finished.";
   const lookupAfterWait = "Pass details.passive_poll.arguments unchanged to manage_process to look for the outcome. This is not a confirmed live operation; do not relaunch the command.";
   // Send once, then EOF on that same pipe. On uncertainty stop with every
   // observed effect; never replay input, substitute a handle or relaunch.
@@ -62,7 +74,8 @@ function installCommandCollection({
         const message = closedCommand(terminal)
           ? "command exited during stdin exchange: " + cause.message
           : "stdin exchange incomplete: " + cause.message;
-        const error = new Error(message + ". " + noStdinReplay, { cause });
+        const next = (terminal?.exit_code !== 0 && afterRejectedExit(terminal)) || noStdinReplay;
+        const error = new Error(message + ". " + next, { cause });
         const nativeFailure = cause.tool_failure;
         // Even a retry-safe native write concerns only that write. This helper
         // may already have sent input or EOF; never authorize repeating it.
@@ -72,7 +85,7 @@ function installCommandCollection({
             : (nativeFailure.safe_next_actions ?? []);
           error.tool_failure = {
             ...nativeFailure, message: error.message, retry_safe: false,
-            safe_next_actions: [...actions, noStdinReplay],
+            safe_next_actions: [...new Set([...actions, next])],
           };
         }
         error.evidence = { ...evidence, failure: cause.evidence ?? nativeFailure ?? cause,
@@ -96,39 +109,12 @@ function installCommandCollection({
     }
   };
 
-  collectCommandGroup = (receipts, options, settle) => {
-    // Snapshot every input before any progress callback or poll. Reject every
-    // occurrence of an ambiguous live owner, but still drain unrelated owners.
-    const owners = new Map();
-    const inputs = arrayMap(receipts, initial => {
-      try {
-        const packet = snapshotInput(initial);
-        if (!packet || typeof packet !== "object" || nativeIsArray(packet))
-          throw retainInput(new TypeError("expected an original command receipt"), packet);
-        if (packet.session_id == null) return { packet };
-        const owner = packet.session_capabilities?.incarnation;
-        if (typeof owner !== "string" || !owner || owner.includes("\0"))
-          throw retainInput(new TypeError("missing command incarnation"), packet);
-        owners.set(owner, (owners.get(owner) ?? 0) + 1);
-        return { packet, owner };
-      } catch (reason) {
-        return { reason };
-      }
-    });
-    return settle(inputs, input => {
-      if (Object.hasOwn(input, "reason")) throw input.reason;
-      const { packet, owner } = input;
-      if (owner !== undefined && owners.get(owner) !== 1)
-        throw retainInput(new TypeError("duplicate command incarnation; no poll issued for this owner"), packet);
-      return collectCommand(packet, options, [], [packet]);
-    });
-  };
-
   const closedRecovery = "; retain these observations, do not restart the command";
   // Keep native observations short enough to renew before the cell idle
   // handoff. Only an unattended collector owns the longer wall-clock budget.
   const commandWindowMs = 300_000;
   const maxEvidenceBytes = 4 * 1024 * 1024;
+  const maxObservations = 256;
   const unattendedCollectionMs = 60 * 60 * 1000;
   // One exit code, or every code that answers the question. Windows DWORDs
   // surface as signed i32, so compare in that form.
@@ -141,30 +127,13 @@ function installCommandCollection({
       return code | 0;
     });
   }
-  async function collectCommand(initial, options = {}, prior = [], snapshots, launch) {
-      let max_observations, max_wait_ms, max_bytes, on_progress, expected_exit_code, recover_streams, expectedCodes;
+  async function collectCommand(initial, options = {}, prior = [], launch) {
+      let expected_exit_code, recover_streams, expectedCodes;
       try {
-        ({ max_observations = 256, max_wait_ms, max_bytes = maxEvidenceBytes,
-          on_progress, expected_exit_code, recover_streams } = options);
-      } catch (cause) {
-        // An option getter can throw the same object for multiple siblings.
-        // Never replace its evidence or alias one sibling's receipt to another.
-        throw retainInput(new TypeError("could not read command collection options", { cause }), initial);
-      }
-      try {
-        integer(max_observations, 1, 1024, "max_observations");
-        if (max_wait_ms !== undefined)
-          integer(max_wait_ms, 5_000, commandWindowMs, "max_wait_ms");
-        max_bytes = capped(max_bytes, maxEvidenceBytes);
-        integer(max_bytes, 1, maxEvidenceBytes, "max_bytes");
+        ({ expected_exit_code, recover_streams } = options);
         if (recover_streams !== undefined && typeof recover_streams !== "boolean")
           throw new TypeError("recover_streams must be a boolean");
         expectedCodes = expectedExitCodes(expected_exit_code);
-        // This is an evidence-collection bound, not a display budget. Keep room
-        // for one native receipt when callers request a smaller positive limit.
-        max_bytes = Math.max(65536, max_bytes);
-        if (on_progress !== undefined && typeof on_progress !== "function")
-          throw new TypeError("on_progress must be a function");
       } catch (error) {
         // The producer may already be running. A bad collection option must
         // not erase the caller's only receipt or invite a second launch.
@@ -174,14 +143,14 @@ function installCommandCollection({
       // corrections must not lengthen the budget or invalidate a live handle.
       const now = globalThis.__codex_monotonic_now;
       const started = now();
-      const deadline = started + (max_wait_ms ?? commandWindowMs);
+      const deadline = started + commandWindowMs;
       const unattendedDeadline = started + unattendedCollectionMs;
-      let unattended = max_wait_ms === undefined;
+      let unattended = true;
       const observations = [];
       const streamParts = [[], []], streamEnds = [0, 0];
       let streamsExact = true;
-      let autoRecover = recover_streams === undefined && launch?.artifact_only_on_success !== true &&
-        launch?.quiet_on_success !== true && launch?.output_encoding == null;
+      const autoRecover = recover_streams === undefined && launch?.artifact_only_on_success !== true &&
+        launch?.quiet_on_success !== true;
       let observedStreamBytes = 0;
       let displayReduced = false;
       // The evidence budget counts the unique observation representation.
@@ -189,13 +158,12 @@ function installCommandCollection({
       // fields can be larger than this explicitly scoped retained-byte budget.
       let observationBytes = 0;
       const evidenceFramingBytes = bytes('{"observations":[]}');
-      // A group has already captured these exact packets for owner preflight.
-      const queued = snapshots ?? arrayMap([...prior, initial], snapshotInput);
+      const queued = arrayMap([...prior, initial], snapshotInput);
       let nextPrior = 1;
       let current = queued[0];
       let session;
       let incarnation;
-      const reject = (message, evidence, code = ToolFailureCode.Failed, cause) => {
+      const reject = (message, evidence, code = ToolFailureCode.Failed, cause, nextAction = retainWithoutReplay) => {
         const error = new Error(message);
         // Collection failed, not necessarily the process. Keep the handle and
         // terminal facts but never admit this wrapper as a successful dependency.
@@ -227,18 +195,19 @@ function installCommandCollection({
             passiveLookup = continuation;
           }
         }
+        const refused = inherited == null && neverLaunched(current);
         error.tool_failure = {
           ...inherited,
           code: inherited?.code ?? code,
           message,
-          execution_state: inherited?.execution_state ?? (
+          execution_state: inherited?.execution_state ?? (refused ? ToolExecutionState.NotStarted :
             !cause && current?.execution_state === ExecutionState.Exited && current?.process_exited === true
               ? ToolExecutionState.Completed : ToolExecutionState.Unknown),
-          effects: inherited?.effects ?? ToolEffectsState.Unknown,
-          retry_safe: false,
+          effects: inherited?.effects ?? (refused ? ToolEffectsState.None : ToolEffectsState.Unknown),
+          retry_safe: refused,
           live_operations: handles,
           safe_next_actions: [...(inherited?.safe_next_actions ?? []),
-            handles.length ? resumeExisting : passiveLookup ? lookupAfterWait : retainWithoutReplay],
+            refused ? launchAgain : handles.length ? resumeExisting : passiveLookup ? lookupAfterWait : nextAction],
           details: { ...inherited?.details,
             ...(passiveLookup ? { passive_poll: passiveLookup } : {}),
             last_observation: { execution_state: current?.execution_state ?? ExecutionState.Unknown,
@@ -253,9 +222,10 @@ function installCommandCollection({
         const evidence = { terminal: current, observations };
         // A complete last chunk cannot undo a clipped earlier observation.
         // This flag describes the rendered deltas, never exact stream custody.
+        // The owner's complete transcript stands in for every delta.
         displayReduced ||= current?.output_reduced === true ||
           current?.current_chunk_display_complete === false;
-        if (displayReduced) evidence.output_reduced = true;
+        if (displayReduced && current?.retained_output_complete !== true) evidence.output_reduced = true;
         // Keep the exact exit-code alias. The command evidence owner attaches
         // the lazy joined display output when settling or rejecting collection.
         defineProperty(evidence, "exit_code", {
@@ -264,7 +234,7 @@ function installCommandCollection({
         // Concatenate only attributed, contiguous producer bytes. Equal text
         // at later offsets is new output; gaps/unknown slices never certify a
         // complete stream. A recovered terminal snapshot replaces these deltas.
-        const hasChunks = current?.output_encoding == null && current?.stream_chunks_complete === true &&
+        const hasChunks = current?.stream_chunks_complete === true &&
           Array.isArray(current.stream_ranges) && current.stream_ranges.length === 2;
         if (hasChunks) {
           for (const [index, field] of ["stdout", "stderr"].entries()) {
@@ -285,7 +255,6 @@ function installCommandCollection({
         // A resumed receipt can start beyond zero even when its delta is empty.
         // Only producer coordinates bound the missing prefix; display clipping
         // alone says nothing about the separate streams.
-        autoRecover &&= current?.output_encoding == null && current?.quiet_success !== true;
         if (autoRecover && nativeIsArray(current?.stream_ranges) && current.stream_ranges.length === 2 &&
             arrayEvery(current.stream_ranges, range => Number.isSafeInteger(range?.end) && range.end >= 0))
           observedStreamBytes = current.stream_ranges[0].end + current.stream_ranges[1].end;
@@ -310,14 +279,6 @@ function installCommandCollection({
             evidence.streams_complete = true;
             evidence.stream_chunks_complete = true;
             evidence.stream_ranges = streamEnds.map(end => ({ start: 0, end }));
-          } else if (current.output_drained !== false && current.streams_complete === true &&
-              (current.output_encoding != null || current.stream_ranges == null || current.output_drained == null) &&
-              typeof current.stdout === "string" && typeof current.stderr === "string") {
-            // Explicitly decoded text and older whole-stream receipts are
-            // usable as text, never as original UTF-8 byte ranges.
-            evidence.stdout = current.stdout;
-            evidence.stderr = current.stderr;
-            evidence.streams_complete = true;
           }
         }
         let retainedBytes;
@@ -333,29 +294,13 @@ function installCommandCollection({
             evidence, ToolFailureCode.Failed, cause);
         }
         if (commandNeedsDecision(current)) reject(decisionRequired, evidence);
-        // Reuse is settled evidence, not a process observation. Preserve the
-        // native receipt and do not register it as a completed command.
-        if (prior.length === 0 && observations.length === 1 &&
-            current.compilation_evidence_reused === true && current.status === ValidationReceiptStatus.Reused &&
-            current.dependency_coverage === DependencyCoverage.Complete && current.did_run === false &&
-            current.execution_state === ExecutionState.NotStarted && current.process_exited === false &&
-            current.exit_code === null && current.session_id == null &&
-            current.tool_failure == null && current.success !== false &&
-            current.original_evidence?.exit_code === 0 &&
-            typeof current.original_evidence.call_id === "string" &&
-            current.original_evidence.call_id.length > 0) {
-          if (expectedCodes !== undefined)
-            reject("reused compilation evidence cannot satisfy an expected exit code; no command ran", evidence);
-          if (recover_streams)
-            reject("reused compilation evidence cannot recover command streams; no command ran", evidence);
-          if (retainedBytes > max_bytes)
-            reject("reused compilation evidence exceeded the byte limit; retain the original receipt", evidence);
-          return current;
-        }
+        if (observations.length === 1 && neverLaunched(current))
+          reject(current.output || "command did not start", evidence, ToolFailureCode.TimedOut);
         if (current.completion_recovered === true && current.success !== true &&
             !(shutdownConfirmed(current) && current.success == null && current.tool_failure == null)) {
           reject("retained command outcome is failed or unresolved; reuse its provenance and output reference, not a dead handle", evidence,
-            current.success === false ? ToolFailureCode.Failed : ToolFailureCode.UncertainEffects);
+            current.success === false ? ToolFailureCode.Failed : ToolFailureCode.UncertainEffects, undefined,
+            afterRejectedExit(current));
         }
         const exited =
           current.process_exited === true ||
@@ -383,7 +328,7 @@ function installCommandCollection({
               if (recover_streams && (current.status_only === true ||
                   cancelled || current.output_drained !== true || evidence.streams_complete !== true))
                 reject("exact separate command streams are unavailable from the closed owner" + closedRecovery, evidence);
-              if (retainedBytes > max_bytes)
+              if (retainedBytes > maxEvidenceBytes)
                 reject("command settled but its completed evidence exceeded the byte limit" + closedRecovery, evidence);
               evidence.ok = cleanCommandExit(current);
               evidence.success = current.success ?? evidence.ok;
@@ -396,7 +341,7 @@ function installCommandCollection({
                 ` (exit_code=${current.exit_code ?? "unknown"}, ` +
                 `execution_state=${current.execution_state ?? ExecutionState.Unknown}, ` +
                 `process_exited=${current.process_exited ?? "unknown"})`,
-              evidence,
+              evidence, ToolFailureCode.Failed, undefined, afterRejectedExit(current),
             );
           }
         }
@@ -413,11 +358,11 @@ function installCommandCollection({
         ) {
           reject("missing or changed live command handle", evidence);
         }
-        if (retainedBytes >= max_bytes)
+        if (retainedBytes >= maxEvidenceBytes)
           reject("command evidence byte limit reached; retain these observations and resume only the retained handle", evidence);
         // A writable pipe, TTY, ambiguous capability or shutdown is not an
-        // unattended wait. Never extend a short or explicit collection later,
-        // even if a subsequent receipt reports closed input.
+        // unattended wait. Never extend a short collection later, even if a
+        // subsequent receipt reports closed input.
         const caps = current.session_capabilities;
         if (!exited && current.tool_failure != null)
           reject(decisionRequired, evidence);
@@ -438,15 +383,13 @@ function installCommandCollection({
         const silent =
           !exited &&
           current.session_capabilities.observation?.reason === ExecObservationReason.NoOutputObserved;
-        if (observations.length >= max_observations)
+        if (observations.length >= maxObservations)
           reject("command observation limit reached", evidence);
         try {
           if (nextPrior < queued.length) {
             current = queued[nextPrior++];
             continue;
           }
-          if (on_progress && (await on_progress(copyCommandPacket(current))) !== true)
-            reject("command progress needs review", evidence);
           // Renew only the observation window. The monotonic deadline, byte
           // and observation limits, owner, and exact stream cursors span them all.
           const remaining = Math.min(commandWindowMs,
@@ -476,24 +419,22 @@ function installCommandCollection({
             );
           }
           // The nested deadline caps observation even when the native interact operation
-          // floors the requested yield at five seconds. Reserve both the
-          // manager's OUTPUT_FINALIZATION_RESERVE and NESTED_POLL_MARGIN;
-          // otherwise the last part of the window repeatedly issues zero-duration polls.
+          // floors the requested yield at five seconds.
           // Keep the owner attached; a passive wait or a race could lose it.
           // A background completion can consume the tail between handoff and
           // the first poll, even when the caller supplied a contiguous prefix.
-          // Don't speculate for a smaller budget or an uninterrupted launch.
+          // Don't speculate for an uninterrupted launch.
           const resumed = launch === undefined && prior.length === 0 && observations.length === 1;
           const recover = recover_streams || (autoRecover && caps.close_stdin === true &&
-            caps.shutdown == null && observedStreamBytes < max_bytes - retainedBytes &&
-            ((!streamsExact && observedStreamBytes > 0) || (resumed && max_bytes === maxEvidenceBytes)));
+            caps.shutdown == null && observedStreamBytes < maxEvidenceBytes - retainedBytes &&
+            ((!streamsExact && observedStreamBytes > 0) || resumed));
           current = await processInteraction()({
             session_id: session,
             incarnation,
             wait_for_output: false,
             yield_time_ms: remaining,
             ...(recover ? { recover_streams: true } : {}),
-          }, { timeout_ms: remaining + returnMarginMs });
+          }, { timeout_ms: remaining });
         } catch (cause) {
           if (cause?.evidence === evidence) throw cause;
           evidence.cause = cause;
@@ -522,7 +463,7 @@ function installCommandCollection({
         throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
       // Refuse a malformed expectation before the command exists.
       expectedExitCodes(options?.expected_exit_code);
-      return collectCommand(await capability("exec_command")(launch), options, [], undefined, launch);
+      return collectCommand(await capability("exec_command")(launch), options, [], launch);
     },
   });
 

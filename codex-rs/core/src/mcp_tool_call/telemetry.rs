@@ -144,7 +144,7 @@ pub(super) fn record_mcp_result_span_telemetry(
     {
         span.record(
             MCP_RESULT_TELEMETRY_TARGET_ID_SPAN_ATTR,
-            truncate_str_to_char_boundary(target_id, MCP_RESULT_TELEMETRY_TARGET_ID_MAX_CHARS),
+            truncate_target_id(target_id),
         );
     }
 
@@ -159,8 +159,8 @@ pub(super) fn record_mcp_result_span_telemetry(
     }
 }
 
-fn truncate_str_to_char_boundary(value: &str, max_chars: usize) -> &str {
-    match value.char_indices().nth(max_chars) {
+fn truncate_target_id(value: &str) -> &str {
+    match value.char_indices().nth(MCP_RESULT_TELEMETRY_TARGET_ID_MAX_CHARS) {
         Some((index, _)) => &value[..index],
         None => value,
     }

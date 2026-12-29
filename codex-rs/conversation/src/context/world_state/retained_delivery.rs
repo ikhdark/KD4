@@ -52,7 +52,7 @@ pub(super) fn resolve_previous<'a, T>(
         SectionHistory::Retained { snapshot, items } => (snapshot, items),
     };
     let Some(snapshot) = snapshot else {
-        let previous = if message_texts(items).any(|(role, text)| section.matches_legacy_fragment(role, text)) {
+        let previous = if message_texts(items).any(|(role, text)| section.matches_fragment(role, text)) {
             PreviousSectionState::Unknown
         } else {
             PreviousSectionState::Absent
@@ -63,7 +63,7 @@ pub(super) fn resolve_previous<'a, T>(
     if section.records_delivery() {
         let expected = snapshot.get("_retained_delivery");
         let latest = message_texts(items).rev().find_map(|(role, text)| {
-            section.matches_legacy_fragment(role, text).then_some(text)
+            section.matches_fragment(role, text).then_some(text)
         });
         if expected.is_none() && latest.is_none() {
             // Empty sections can advance without ever delivering a fragment.

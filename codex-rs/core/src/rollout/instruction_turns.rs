@@ -158,9 +158,9 @@ impl InstructionTurnTracker {
                 self.start = Some(idx);
                 self.pending_user_projections.clear();
             }
-            RolloutItem::EventMsg(
-                EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event),
-            ) if active_id == Some(event.turn_id.as_str()) => {
+            RolloutItem::EventMsg(EventMsg::TurnComplete(event))
+                if active_id == Some(event.turn_id.as_str()) =>
+            {
                 self.start = None;
                 self.pending_user_projections.clear();
             }

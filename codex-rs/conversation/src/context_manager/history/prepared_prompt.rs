@@ -6,12 +6,9 @@ use codex_protocol::models::ResponseItem;
 
 use crate::context::PromptProvenanceSidecar;
 use crate::stable_context::StableContextManifest;
-use crate::tool_history::ToolHistorySubstitution;
 use super::SamplingHistoryExtent;
 use super::SamplingReplaySnapshot;
 use super::prepared_cache::PreparedHistoryProjection;
-
-pub type SharedPromptProjections = [Arc<[ResponseItem]>; 4];
 
 #[derive(Clone, Debug)]
 pub struct PreparedPromptInput {
@@ -34,25 +31,13 @@ impl PreparedPromptInput {
     }
 
     pub fn items(&self) -> &[ResponseItem] {
-        self.projection.item_set.items.as_slice()
+        self.projection.items.as_slice()
     }
 
+    /// The prompt input. Every caller shares one flattened copy, which is also
+    /// the one retry bookkeeping holds.
     pub fn shared_items(&self) -> Arc<[ResponseItem]> {
-        self.projection.item_set.items.shared()
-    }
-
-    pub fn shared_fallback_items(&self) -> Arc<[ResponseItem]> {
-        self.projection.item_set.fallback_items.shared()
-    }
-
-
-
-    pub fn tool_history_substitutions(&self) -> Arc<[ToolHistorySubstitution]> {
-        Arc::clone(&self.projection.tool_history_substitutions)
-    }
-
-    pub fn fallback_tool_history_substitutions(&self) -> Arc<[ToolHistorySubstitution]> {
-        Arc::clone(&self.projection.fallback_tool_history_substitutions)
+        self.projection.items.shared()
     }
 
     pub fn stable_context_manifest(&self) -> &StableContextManifest {
@@ -61,21 +46,5 @@ impl PreparedPromptInput {
 
     pub fn prompt_provenance(&self) -> &PromptProvenanceSidecar {
         &self.projection.prompt_provenance
-    }
-
-    pub fn fingerprint(&self) -> Option<[u8; 32]> {
-        self.projection
-            .fingerprint
-            .as_ref()
-            .map(|fingerprint| fingerprint.digest)
-    }
-
-    /// The four representations in `Prompt` input order: items, stable-context
-    /// fallback, tool-history fallback, and both fallbacks. Acknowledged
-    /// tool-search schemas keep their bytes because they are part of the cached
-    /// prefix. Projections sharing storage share one flattened copy, which is
-    /// also the one retry bookkeeping holds.
-    pub fn shared_prompt_projections(&self) -> SharedPromptProjections {
-        self.projection.item_set.shared_projections()
     }
 }

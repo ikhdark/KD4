@@ -80,8 +80,8 @@ impl LoadedAgentsMd {
     }
 
     /// Versioned identity for repository instructions used by model-input
-    /// projection. This includes scope and ordered provenance so a move or
-    /// environment change remains semantic even when rendered bytes match.
+    /// projection. This includes scope and ordered provenance so a move remains
+    /// semantic even when rendered bytes match.
     pub(crate) fn stable_context_bundle(
         &self,
         active_cwd: &PathUri,
@@ -116,7 +116,6 @@ impl LoadedAgentsMd {
 
         let mut hasher = Sha256::new();
         hasher.update(b"codex.repository-context-structure.v1");
-        hasher.update([u8::from(self.environment_labels_required)]);
         update_part(
             &mut hasher,
             active_cwd.inferred_native_path_string().as_bytes(),
@@ -136,13 +135,8 @@ impl LoadedAgentsMd {
         }
         for (entry, entry_hash) in self.entries.iter().zip(entry_hashes) {
             match &entry.provenance {
-                InstructionProvenance::Project {
-                    source_path,
-                    environment_id,
-                    cwd,
-                } => {
+                InstructionProvenance::Project { source_path, cwd } => {
                     update_part(&mut hasher, b"project");
-                    update_part(&mut hasher, environment_id.as_bytes());
                     update_part(&mut hasher, cwd.inferred_native_path_string().as_bytes());
                     update_part(
                         &mut hasher,
@@ -157,20 +151,18 @@ impl LoadedAgentsMd {
     }
 
     fn render_stable_context(&self) -> RenderedStableContext {
-        let labeled = self.has_multiple_project_environments();
         let mut output = StableContextRenderer::new(self.entries.len());
         let mut has_previous = false;
-        let mut previous_environment: Option<(&str, &PathUri)> = None;
+        let mut previous_is_project = false;
         if let Some(instructions) = &self.user_instructions {
             output.push_user_instructions(&instructions.text);
             has_previous = true;
         }
         for entry in &self.entries {
             if has_previous {
-                // Only the unlabeled format marks transitions from user or internal
-                // guidance to project instructions with the project-doc separator.
-                let starts_project = !labeled
-                    && previous_environment.is_none()
+                // Mark transitions from user or internal guidance to project
+                // instructions with the project-doc separator.
+                let starts_project = !previous_is_project
                     && matches!(entry.provenance, InstructionProvenance::Project { .. });
                 let separator = if starts_project {
                     AGENTS_MD_SEPARATOR
@@ -180,26 +172,11 @@ impl LoadedAgentsMd {
                 output.push_str(separator);
             }
             match &entry.provenance {
-                InstructionProvenance::Project {
-                    source_path,
-                    environment_id,
-                    cwd,
-                } => {
-                    // One environment can contribute several hierarchical AGENTS.md files from
-                    // its project root through its cwd. Label that environment once for the
-                    // complete group rather than repeating the label before every file.
-                    let environment = (environment_id.as_str(), cwd);
-                    if labeled && previous_environment != Some(environment) {
-                        output.push_str(&format!(
-                            "for `{}` with cwd {}\n\n",
-                            environment_id,
-                            cwd.inferred_native_path_string()
-                        ));
-                    }
+                InstructionProvenance::Project { source_path, .. } => {
                     output.push_str(&project_instruction_source_header(source_path));
-                    previous_environment = Some(environment);
+                    previous_is_project = true;
                 }
-                InstructionProvenance::Internal => previous_environment = None,
+                InstructionProvenance::Internal => previous_is_project = false,
             }
             output.push_entry(&entry.contents);
             has_previous = true;
@@ -211,36 +188,11 @@ impl LoadedAgentsMd {
         &self,
         text: String,
     ) -> ContextUserInstructions {
-        // Multiple selected environments need labels even for a sole contributor.
-        let directory = if self.has_multiple_project_environments() {
-            None
-        } else {
-            self.single_project_cwd()
-                .map(PathUri::inferred_native_path_string)
-        };
+        let directory = self.project_cwd().map(PathUri::inferred_native_path_string);
         ContextUserInstructions { directory, text }
     }
 
-    fn has_multiple_project_environments(&self) -> bool {
-        if self.environment_labels_required {
-            return true;
-        }
-        let mut first_environment_id = None;
-        self.entries.iter().any(|entry| {
-            let InstructionProvenance::Project { environment_id, .. } = &entry.provenance else {
-                return false;
-            };
-            match first_environment_id {
-                Some(first_environment_id) => first_environment_id != environment_id,
-                None => {
-                    first_environment_id = Some(environment_id);
-                    false
-                }
-            }
-        })
-    }
-
-    fn single_project_cwd(&self) -> Option<&PathUri> {
+    fn project_cwd(&self) -> Option<&PathUri> {
         self.entries
             .iter()
             .find_map(|entry| match &entry.provenance {

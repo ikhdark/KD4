@@ -119,16 +119,30 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     }
 }
 
+/// How the script learns that a call failed.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::tools::code_mode) enum FailureDelivery {
+    Thrown,
+    /// The owner returns its failures as data, so a script can overlook one.
+    Returned,
+}
+
+impl FailureDelivery {
+    /// Nothing for a call that did not fail.
+    pub(in crate::tools::code_mode) fn of(outcome: ToolOutputOutcome, failure_is_error: bool) -> Option<Self> {
+        matches!(outcome, ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut)
+            .then_some(if failure_is_error { Self::Thrown } else { Self::Returned })
+    }
+}
+
 pub(in crate::tools::code_mode) fn deliver_result(
     tool_name: &ToolName,
-    outcome: ToolOutputOutcome,
-    failure_is_error: bool,
+    failure: Option<FailureDelivery>,
     oversized: bool,
     result_value: &JsonValue,
     script_result: JsonValue,
 ) -> Result<JsonValue, FunctionCallError> {
-    let failed = matches!(outcome, ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut);
-    if failed && failure_is_error {
+    if failure == Some(FailureDelivery::Thrown) {
         let failure = result_value.get("tool_failure").and_then(|value| {
             use serde::Deserialize;
             if oversized {
@@ -164,10 +178,10 @@ pub(in crate::tools::code_mode) fn deliver_result(
     }
     // Promise fulfillment means the result was delivered, not that the tool
     // succeeded. For failures deliberately returned as data, expose the
-    // owner's verdict to JS (including run_graph) without changing the
+    // owner's verdict to JS without changing the
     // canonical payload, its retention, or the model projection.
     let mut script_result = script_result;
-    if failed
+    if failure == Some(FailureDelivery::Returned)
         && let Some(fields) = script_result.as_object_mut()
     {
         fields.insert("success".into(), JsonValue::Bool(false));
@@ -206,7 +220,7 @@ pub(in crate::tools::code_mode) fn settled_script_value(
 
 /// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
 /// The unprojected result has already been retained for session diagnostics.
-fn script_visible_nested_result(
+pub(in crate::tools::code_mode) fn script_visible_nested_result(
     mut value: JsonValue,
     call_id: &str,
     position: usize,

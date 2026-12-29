@@ -187,7 +187,7 @@ pub(super) fn final_message_candidate_from_output(
         origin: if output.phase == Some(MessagePhase::FinalAnswer) {
             AcceptedFinalMessageOrigin::AssistantFinal
         } else {
-            AcceptedFinalMessageOrigin::LegacyUnphased
+            AcceptedFinalMessageOrigin::Unphased
         },
         completion_attempt_id: String::new(),
     })
@@ -200,8 +200,7 @@ pub(super) fn update_final_message_candidate(
     use codex_protocol::protocol::AcceptedFinalMessageOrigin;
     let rank = |origin| match origin {
         AcceptedFinalMessageOrigin::AssistantFinal => 2,
-        AcceptedFinalMessageOrigin::LegacyUnphased => 1,
-        AcceptedFinalMessageOrigin::Plan => 0,
+        AcceptedFinalMessageOrigin::Unphased => 1,
     };
     if current
         .as_ref()
@@ -230,7 +229,6 @@ pub(super) async fn accept_completion(
     hold_final_at_dispatch: bool,
     turn_execution: &TurnExecutionControl,
     logical_generation_budget: &LogicalGenerationBudget,
-    authored_receipt_sealed: impl Fn() -> bool,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<CompletionAcceptance> {
     match completion_pending_input_disposition(
@@ -255,17 +253,12 @@ pub(super) async fn accept_completion(
     {
         tracing::debug!(target: LOG_TARGET, %diagnostic, "managed-patch evidence left open at completion");
     }
-    // Native handoffs and carried deliveries must retain the
+    // Sealed receipts and carried deliveries must retain the
     // original input's eligibility through the history append.
     if (gate_plan_final && turn_execution.plan_snapshot().is_some())
         || hold_final_at_dispatch || reused_final
-        || turn_execution.plan_snapshot().is_some_and(|plan| {
-            !authored_receipt_sealed()
-                && !plan.validation_receipts.is_empty()
-        })
         || candidate.as_ref().is_some_and(|result| {
-            result.adapter == WaitOwnerAdapter::ArtifactHandoff.as_str()
-                || result.adapter == WaitOwnerAdapter::AgentReceipt.as_str()
+            result.adapter == WaitOwnerAdapter::AgentReceipt.as_str()
         })
     {
         state.reconciled_final_epoch = Some(step_context.user_intent_epoch);

@@ -24,16 +24,10 @@ use tracing::Span;
 use super::CommandShell;
 use super::ConfiguredHandler;
 use super::HookExecution;
-use super::dispatcher::hook_execution_mode_label;
-use super::dispatcher::hook_handler_type_label;
 use super::dispatcher::hook_scope_label;
 use super::dispatcher::scope_for_event;
 use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookExecutionMode;
-use codex_protocol::protocol::HookHandlerType;
-#[cfg(windows)]
 use codex_utils_pty::WINDOWS_CREATE_SUSPENDED;
-#[cfg(windows)]
 use codex_utils_pty::process_observation::ProcessObservationContext;
 
 use capture::CapturedOutput;
@@ -89,8 +83,8 @@ impl CommandOutputFailure {
     skip_all,
     fields(
         hook.event_name = handler.event_name.as_pascal_case_label(),
-        hook.handler_type = hook_handler_type_label(HookHandlerType::Command),
-        hook.execution_mode = hook_execution_mode_label(HookExecutionMode::Sync),
+        hook.handler_type = "command",
+        hook.execution_mode = "sync",
         hook.scope = hook_scope_label(scope_for_event(handler.event_name)),
         hook.source = handler.source.as_snake_case_label(),
         hook.display_order = handler.display_order,
@@ -147,7 +141,6 @@ async fn run_owned_command(
         }
         Err(_) => return finish_timeout(started_at, started, timeout_sec),
     };
-    #[cfg(windows)]
     let plugin_snapshot = if let Some(trust) = plugin_trust {
         // Literal install paths would reopen the mutable bundle. The supported
         // plugin-root variables instead resolve to the exact approved copy.
@@ -184,22 +177,11 @@ async fn run_owned_command(
     } else {
         None
     };
-    #[cfg(not(windows))]
-    if let Some(trust) = plugin_trust {
-        match timeout_at(timeout_deadline, trust.verify()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                return finish_command_error(started_at, started, err.to_string(), "trust_error");
-            }
-            Err(_) => return finish_timeout(started_at, started, timeout_sec),
-        }
-    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
     command.creation_flags(WINDOWS_CREATE_SUSPENDED);
 
     let managed = match timeout_at(timeout_deadline, reservation).await {
@@ -222,13 +204,11 @@ async fn run_owned_command(
     let fence = HookLaunchFence::new(execution);
     let launch_state = Arc::clone(&fence.state);
     let runtime = tokio::runtime::Handle::current();
-    #[cfg(windows)]
     let observation = ProcessObservationContext::current();
     let access = handler.workspace_access.clone();
     let mut launch = tokio::task::spawn_blocking(move || {
         let spawn = || {
             // The process stays suspended until the launch fence permits execution.
-            #[cfg(windows)]
             if TokioInstant::now() >= timeout_deadline
                 || launch_state.load(Ordering::Acquire) != HOOK_LAUNCH_PENDING
             {
@@ -239,31 +219,27 @@ async fn run_owned_command(
                 child,
                 managed,
                 runtime,
-                #[cfg(windows)]
                 plugin_snapshot,
             );
-            #[cfg(windows)]
-            {
-                let owned = process.running();
-                let Some(pid) = owned.child.id() else {
-                    return Err(HookLaunchError::Containment(
-                        io::Error::other("spawned hook process has no process id"),
-                        Box::new(process),
-                    ));
-                };
-                // Dropping a process starts retained cleanup, including
-                // for a suspended child received after caller timeout.
-                let policy = access.as_ref().map(|access| access.borrow());
-                if policy.as_ref().is_some_and(|state| !state.enabled) {
-                    return Err(HookLaunchError::Containment(
-                        io::Error::new(io::ErrorKind::PermissionDenied, super::PLUGIN_HOOK_DISABLED),
-                        Box::new(process),
-                    ));
-                }
-                begin_hook_launch(&launch_state, timeout_deadline)?;
-                if let Err(err) = owned.managed.root.attach_and_resume(pid) {
-                    return Err(HookLaunchError::Containment(err, Box::new(process)));
-                }
+            let owned = process.running();
+            let Some(pid) = owned.child.id() else {
+                return Err(HookLaunchError::Containment(
+                    io::Error::other("spawned hook process has no process id"),
+                    Box::new(process),
+                ));
+            };
+            // Dropping a process starts retained cleanup, including
+            // for a suspended child received after caller timeout.
+            let policy = access.as_ref().map(|access| access.borrow());
+            if policy.as_ref().is_some_and(|state| !state.enabled) {
+                return Err(HookLaunchError::Containment(
+                    io::Error::new(io::ErrorKind::PermissionDenied, super::PLUGIN_HOOK_DISABLED),
+                    Box::new(process),
+                ));
+            }
+            begin_hook_launch(&launch_state, timeout_deadline)?;
+            if let Err(err) = owned.managed.root.attach_and_resume(pid) {
+                return Err(HookLaunchError::Containment(err, Box::new(process)));
             }
             Ok(process)
         };
@@ -281,7 +257,6 @@ async fn run_owned_command(
             launch.abort();
             return finish_timeout(started_at, started, timeout_sec);
         }
-        #[cfg(windows)]
         Ok(Ok(Err(HookLaunchError::Containment(err, process)))) => {
             let _ = process.cleanup().await;
             return finish_command_error(

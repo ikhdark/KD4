@@ -1,3 +1,5 @@
+//! Owns one running cell: its events, output, nested calls and end.
+
 mod callbacks;
 mod conversions;
 mod finalization;
@@ -13,11 +15,8 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use self::callbacks::CallbackCompletion;
-use self::callbacks::NotificationInvocation;
 use self::callbacks::finish_callbacks;
 use self::callbacks::report_task_result;
-use self::callbacks::spawn_notification;
 use self::callbacks::spawn_tool;
 use self::conversions::output_item;
 use self::conversions::runtime_request;
@@ -39,7 +38,6 @@ use self::lifecycle::CompletionDelivery;
 use self::lifecycle::ObservationSender;
 pub(crate) use self::lifecycle::prepend_initial_yield;
 use crate::TaskFailureHandler;
-use crate::runtime::MAX_BUFFERED_OUTPUT_BYTES;
 use crate::runtime::OutputAdmission;
 use crate::runtime::RuntimeCommand;
 use crate::runtime::RuntimeEvent;
@@ -83,7 +81,7 @@ impl CellActor {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::channel(OBSERVATION_COMMAND_CAPACITY);
         let (initial_response_tx, initial_response_rx) = oneshot::channel();
-        let output_admission = Arc::new(OutputAdmission::new(MAX_BUFFERED_OUTPUT_BYTES));
+        let output_admission = Arc::new(OutputAdmission::new());
         let (runtime_tx, runtime_terminate_handle, start_gate) = crate::runtime::spawn_runtime_with_catalog(
             stored_values,
             preimages,
@@ -148,7 +146,6 @@ async fn run_cell<H: CellHost>(
     } = context;
     let cancellation_token = cell_state.cancellation_token();
     let tool_cancellation = cell_state.tool_cancellation();
-    let notification_cancellation_token = cancellation_token.child_token();
     let mut content_items = Vec::new();
     let mut admitted_output_bytes = 0usize;
     let mut observer = Some(initial_observer);
@@ -158,37 +155,18 @@ async fn run_cell<H: CellHost>(
     // Keep the item and byte boundary while no observer owns an explicit yield.
     // Output produced afterward belongs to the subsequent observation.
     let mut pending_explicit_yield: Option<(usize, usize)> = None;
-    let mut notification_tasks = JoinSet::new();
     let mut tool_tasks = JoinSet::new();
     let mut command_rx = Some(command_rx);
     let mut command_streak = 0;
     let mut queued_event = None;
     let mut finalization: Option<Finalization> = None;
-    let drain = |completion, mut notifications: JoinSet<()>, mut tools: JoinSet<()>| -> Finalization {
-        let notification_cancellation_token = notification_cancellation_token.clone();
+    let drain = |completion, mut tools: JoinSet<()>| -> Finalization {
         let tool_cancellation = tool_cancellation.clone();
         let task_failure_handler = task_failure_handler.clone();
         Box::pin(async move {
-            finish_callbacks(
-                &notification_cancellation_token,
-                &tool_cancellation,
-                &mut notifications,
-                &mut tools,
-                CallbackCompletion::DrainNotifications,
-                &task_failure_handler,
-            ).await;
+            finish_callbacks(&tool_cancellation, &mut tools, &task_failure_handler).await;
             FinalizationStep::CallbacksDrained(completion)
         })
-    };
-    let cancel_callbacks = async |notifications: &mut JoinSet<()>, tools: &mut JoinSet<()>| {
-        finish_callbacks(
-            &notification_cancellation_token,
-            &tool_cancellation,
-            notifications,
-            tools,
-            CallbackCompletion::Cancel,
-            &task_failure_handler,
-        ).await;
     };
     loop {
         let finalizing = finalization.is_some();
@@ -212,7 +190,6 @@ async fn run_cell<H: CellHost>(
                 yield_timer = None;
                 drop(command_rx.take());
                 begin_termination(&runtime_terminate_handle, &tool_cancellation);
-                notification_cancellation_token.cancel();
             }
             _ = async {
                 if let Some(yield_timer) = yield_timer.as_mut() {
@@ -285,7 +262,7 @@ async fn run_cell<H: CellHost>(
                 }
             }, if !event_is_queued => {
                 command_streak = command_streak.saturating_add(1);
-                let Some(CellCommand::Observe { mode, response_tx }) = maybe_command else {
+                let Some(CellCommand { mode, response_tx }) = maybe_command else {
                     tool_cancellation.cancel_with(codex_code_mode_protocol::CancellationCause::RuntimeShutdown);
                     continue;
                 };
@@ -347,7 +324,7 @@ async fn run_cell<H: CellHost>(
                 command_streak = 0;
                 let Some(event) = maybe_event else {
                     if cancellation_token.is_cancelled() {
-                        cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
+                        finish_callbacks(&tool_cancellation, &mut tool_tasks, &task_failure_handler).await;
                         finish_termination(
                             &cell_state,
                             observer.take().map(|observer| observer.response_tx),
@@ -366,7 +343,6 @@ async fn run_cell<H: CellHost>(
                             error_text: Some(codex_code_mode_protocol::RUNTIME_ENDED.to_string()),
                             output_loss: None,
                         },
-                        std::mem::take(&mut notification_tasks),
                         std::mem::take(&mut tool_tasks),
                     ));
                     continue;
@@ -377,8 +353,7 @@ async fn run_cell<H: CellHost>(
                             .as_ref()
                             .and_then(|observer| observer_timer(observer, !content_items.is_empty()));
                     }
-                    RuntimeEvent::ContentItem { leading_item, item, admitted_bytes } => {
-                        content_items.extend(leading_item.into_iter().map(output_item));
+                    RuntimeEvent::ContentItem { item, admitted_bytes } => {
                         content_items.push(output_item(item));
                         admitted_output_bytes =
                             admitted_output_bytes.saturating_add(admitted_bytes);
@@ -416,16 +391,6 @@ async fn run_cell<H: CellHost>(
                         }
                         finish_yield_delivery(delivery, &mut content_items, &mut admitted_output_bytes, output_admission.as_ref());
                     }
-                    RuntimeEvent::Notify { id, call_id, text } => {
-                        spawn_notification(
-                            &mut notification_tasks,
-                            Arc::clone(&host),
-                            NotificationInvocation { id, call_id, text },
-                            runtime_tx.clone(),
-                            notification_cancellation_token.child_token(),
-                            task_failure_handler.clone(),
-                        );
-                    }
                     RuntimeEvent::ToolCall { id, causal_predecessors, name, kind, input, timeout_ms } => {
                         spawn_tool(
                             &mut tool_tasks,
@@ -454,7 +419,6 @@ async fn run_cell<H: CellHost>(
                     RuntimeEvent::Result { stored_value_writes, error_text, output_loss } => {
                         finalization = Some(drain(
                             RuntimeCompletion { writes: stored_value_writes, error_text, output_loss },
-                            std::mem::take(&mut notification_tasks),
                             std::mem::take(&mut tool_tasks),
                         ));
                     }
@@ -463,21 +427,11 @@ async fn run_cell<H: CellHost>(
                     }
                 }
             }
-            task_result = notification_tasks.join_next(), if !notification_tasks.is_empty() => {
-                if matches!(observer.as_ref().map(|observer| observer.mode), Some(ObserveMode::Decision)) {
-                    reset_decision_timer(&mut yield_timer);
-                }
-                report_task_result(
-                    task_result,
-                    "notification",
-                    &task_failure_handler,
-                );
-            }
             task_result = tool_tasks.join_next(), if !tool_tasks.is_empty() => {
                 if matches!(observer.as_ref().map(|observer| observer.mode), Some(ObserveMode::Decision)) {
                     reset_decision_timer(&mut yield_timer);
                 }
-                report_task_result(task_result, "tool", &task_failure_handler);
+                report_task_result(task_result, &task_failure_handler);
             }
         }
     }
@@ -485,7 +439,7 @@ async fn run_cell<H: CellHost>(
     cell_state.tombstone();
     drop(command_rx.take());
     begin_termination(&runtime_terminate_handle, &tool_cancellation);
-    cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
+    finish_callbacks(&tool_cancellation, &mut tool_tasks, &task_failure_handler).await;
     let finalized = host.closed(&cell_state).await;
     cell_state.finalize_termination_receipt(finalized);
     cell_state.mark_closed();

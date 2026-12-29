@@ -230,7 +230,6 @@ impl McpHandler {
         let jobs = session_deferred_jobs(&session);
         let logical_call_id = mcp_owner_call_id(&turn, &call_id);
         let job_key = McpDeferredJobs::job_key(&self.tool_info, &tool_input_value, &logical_call_id);
-        // TODO(sayan): Use StepContext for MCP file arguments when MCP follows dynamic environments.
         let call = {
             let session = Arc::clone(&session);
             let step_context = Arc::clone(&step_context);
@@ -265,6 +264,10 @@ impl McpHandler {
                 shared.failure.clone(),
             ),
         };
+        if failure.is_none() && result.is_error != Some(true) {
+            let name = format!("{}/{}", self.tool_info.server_name, self.tool_info.tool.name);
+            crate::tools::runs::used_by_tool(&session, &name, &payload, &result.content).await;
+        }
         let output = McpToolOutput::new(
             result,
             tool_input,

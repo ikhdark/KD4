@@ -21,6 +21,7 @@ mod curated_refresh;
 mod hooks;
 mod materialize;
 mod mcp_servers;
+pub use crate::loader::mcp_servers::DEFAULT_MCP_CONFIG_FILE;
 mod remote_projection;
 mod tree_comparison;
 
@@ -32,9 +33,7 @@ pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_if_contents_chang
 pub(crate) use crate::loader::apps::discover_plugin_apps_from_manifest;
 use crate::loader::hooks::discover_plugin_hooks;
 pub(crate) use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
-pub(crate) use crate::loader::apps::load_plugin_apps_from_manifest;
 pub use crate::loader::hooks::load_plugin_hooks;
-pub(crate) use crate::loader::mcp_servers::load_plugin_mcp_servers_from_manifest;
 pub use crate::loader::apps::plugin_app_declarations_from_value;
 pub use capabilities::plugin_capability_summary_from_root;
 pub use materialize::MaterializedMarketplacePluginSource;
@@ -213,7 +212,6 @@ async fn load_plugin(
     let mut loaded_plugin = LoadedPlugin {
         config_name,
         manifest_name: None,
-        plugin_namespace: None,
         manifest_description: None,
         root,
         installation_id: installation.as_ref().ok().and_then(|installation| installation.installation_id.clone()),
@@ -295,7 +293,6 @@ async fn load_plugin(
     };
 
     let manifest_paths = &manifest.paths;
-    loaded_plugin.plugin_namespace = Some(manifest.name.clone());
     let hooks = async {
         let plugin_root = plugin_root.clone();
         let plugin_id = loaded_plugin_id.clone();

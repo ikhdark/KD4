@@ -4,7 +4,6 @@ use codex_app_server_transport::AppServerTransport;
 use codex_app_server_transport::RemoteControlPolicy;
 use codex_app_server_transport::RemoteControlStartupMode;
 use codex_core::config::Config;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::timing::observations;
 use codex_protocol::timing::process_monotonic_ns;
 use serde_json::json;
@@ -13,16 +12,14 @@ use sha2::Sha256;
 
 // Domain-separate the digest from other projections and bump this version if
 // the included facts or their canonical encoding change.
-const NATIVE_STARTUP_POLICY_SCHEMA: &str = "app_server_startup_policy.v1";
+const NATIVE_STARTUP_POLICY_SCHEMA: &str = "app_server_startup_policy.v2";
 
 pub struct NativeCaptureAdmission<'a> {
     pub transport: &'a AppServerTransport,
     pub remote_control_mode: RemoteControlStartupMode,
     pub remote_control_policy: RemoteControlPolicy,
     pub config_resolved: bool,
-    pub state_db_available: bool,
     pub ignore_user_config: bool,
-    pub start_plugins: bool,
     pub default_analytics_enabled: bool,
 }
 
@@ -40,11 +37,6 @@ impl NativeCaptureAdmission<'_> {
             AppServerTransport::WebSocket { .. } => "websocket",
             AppServerTransport::Off => "off",
         };
-        let permission_kind = match config.permissions.permission_profile() {
-            PermissionProfile::Managed { .. } => "managed",
-            PermissionProfile::Disabled => "disabled",
-            PermissionProfile::External { .. } => "external",
-        };
         let mut features: Vec<_> = config
             .features
             .enabled_features()
@@ -54,8 +46,8 @@ impl NativeCaptureAdmission<'_> {
         features.sort_unstable();
 
         // Only typed effective policy values and code-defined labels enter the
-        // digest. Never serialize a config layer, provider, permission profile,
-        // filesystem rules or other settings containing host/user-supplied text.
+        // digest. Never serialize a config layer, provider or other settings
+        // containing host/user-supplied text.
         // The array fixes encoding order even if JSON map features change.
         let projection = json!([
             NATIVE_STARTUP_POLICY_SCHEMA,
@@ -64,13 +56,9 @@ impl NativeCaptureAdmission<'_> {
             // The caller already enforced the merged allow_remote_control requirement.
             format!("{:?}", self.remote_control_policy),
             self.ignore_user_config,
-            self.start_plugins,
             config.analytics_enabled.unwrap_or(self.default_analytics_enabled),
-            config.validation_mode,
             config.enforce_residency.value().is_some(),
             config.permissions.approval_policy.value(),
-            permission_kind,
-            config.permissions.network_sandbox_policy(),
             config.permissions.allow_login_shell,
             features,
         ]);
@@ -122,7 +110,8 @@ pub async fn record_native_capture_admission(
             "startup_policy_schema": NATIVE_STARTUP_POLICY_SCHEMA,
             "startup_policy_sha256": startup_policy_sha256,
             "startup_config_resolved": admission.config_resolved,
-            "state_db_available": admission.state_db_available,
+            // Startup stops without a state database, but the app's reader requires the field.
+            "state_db_available": true,
             "unix_ns": unix_ns,
             "monotonic_before_ns": monotonic_before_ns,
             "monotonic_after_ns": monotonic_after_ns,

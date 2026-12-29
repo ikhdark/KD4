@@ -1,65 +1,133 @@
-//! Runtime obligations come from published changes, not a checklist or a launch timestamp.
+//! Which changed files still need a run. This comes from published changes, not from a checklist.
 
 use super::Paths;
 use super::RuntimeGap;
+use super::Session;
 use super::TurnContext;
+use super::Uncovered;
 use super::WorkerPaths;
-use super::harness::runs;
+use super::deletions::without_unused_deletions;
+use super::project::Project;
+use super::project::without_ignored;
+use super::unfinished_work::Contents;
+use crate::turn_diff_tracker::LastEdit;
 use codex_utils_absolute_path::normalize_for_native_workdir;
 use codex_verification::adapter::FileChanges;
-use codex_verification::changes::eligible_code;
-use codex_verification::ledger::Ledger;
-use std::collections::BTreeSet;
+use codex_verification::changes::can_run;
+use codex_verification::runs::Edit;
+use codex_verification::runs::Layout;
+use codex_verification::runs::Miss;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct Evidence {
+    local: Option<LastEdit>,
+    workers: Vec<Option<Layout>>,
+}
+
+impl Evidence {
+    fn observe(self, path: PathBuf, source: Option<&[u8]>, digest: Option<&str>) -> Option<Edit> {
+        let mut segments = self.workers;
+        let edit = match self.local {
+            Some(mut last) => {
+                segments.push(last.take_layout());
+                last.as_observed(path, source)?
+            }
+            None if source.is_some() => Edit::of_file(path, None),
+            None => return Some(Edit::of_deletion(path, None)),
+        };
+        // A run remains necessary for the last code change, even when a different
+        // writer added the comment. A missing link falls back to the physical edit.
+        if let Some(layout) = digest.and_then(|sha| Layout::ending_at(sha, segments)) {
+            return edit.after_layout(layout.last_code_edit, layout.original_sha256);
+        }
+        Some(edit)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Required {
-    files: FileChanges,
+    /// With the last edit, where the session recorded it.
+    files: BTreeMap<PathBuf, Evidence>,
+    /// What some worker changed is not known.
     unknown: bool,
 }
 
+/// What the runs so far say about the changed files.
+#[derive(Default)]
+pub(super) struct Assessed {
+    pub(super) gap: Option<RuntimeGap>,
+    pub(super) failed_last: Option<(String, Miss)>,
+}
+
 impl Required {
-    pub(super) fn observe(
-        tracker: &crate::turn_diff_tracker::TurnDiffTracker,
-        turn: &TurnContext,
-    ) -> Self {
-        let harness = super::harness(turn);
-        if !harness.active() {
-            return Self::default();
-        }
-        let (Some(mut changed), Some(mut removed)) =
-            (tracker.behavior_endpoints(), tracker.behavior_deletions())
-        else {
-            return Self {
-                unknown: true,
-                ..Self::default()
-            };
-        };
-        changed.retain(|p| harness.owns(p));
-        removed.retain(|p| harness.owns(p));
-        Self {
-            files: FileChanges { changed, removed },
-            unknown: false,
-        }
+    pub(super) fn observe(tracker: &crate::turn_diff_tracker::TurnDiffTracker) -> Self {
+        Self::of_edits(tracker.behavior_edits())
     }
 
-    /// The files that a run can cover, without those that a program never contains.
-    pub(super) fn into_files(self) -> FileChanges {
-        let FileChanges { mut changed, mut removed } = self.files;
-        changed.retain(|path| runs(path));
-        removed.retain(|path| runs(path));
-        FileChanges { changed, removed }
+    pub(super) fn of_edits(edits: BTreeMap<PathBuf, LastEdit>) -> Self {
+        let edits = edits.into_iter();
+        let files = edits.map(|(path, last)| (path, Evidence { local: Some(last), ..Default::default() }));
+        Self { files: files.collect(), unknown: false }
     }
 
-    pub(super) async fn include_worker(&mut self, worker: &WorkerPaths, turn: &TurnContext) {
-        if worker.scopes.is_empty() || !super::harness(turn).owns(&worker.root) {
+    pub(super) fn add_worker_file(&mut self, root: &Path, name: &str, layouts: &codex_agent_task_store::HostLayouts) {
+        if !can_run(Path::new(name)) {
             return;
         }
-        if !turn
-            .file_system_sandbox_policy()
-            .has_full_disk_read_access()
-        {
-            self.unknown = true;
+        self.files.entry(root.join(name)).or_default().workers.push(layouts.get(name).cloned());
+    }
+
+    /// The files that have to run, as they are now, and whether all of them are known.
+    async fn edits(self, project: &Arc<Project>) -> (Vec<Edit>, Contents, bool) {
+        let Self { files, unknown } = self;
+        let project = Arc::clone(project);
+        let edits = tokio::task::spawn_blocking(move || {
+            let mut complete = !unknown;
+            let mut edits = Vec::new();
+            let mut contents = Contents::new();
+            for (path, last) in files {
+                if !project.has_to_run(&path) {
+                    continue;
+                }
+                // The edit timestamp and the saved run must refer to the same bytes.
+                // A failed read is not a deletion.
+                let source = match std::fs::read(&path) {
+                    Ok(source) => Some(source),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                if source.as_deref().is_some_and(|bytes| codex_tool_artifacts::source::code_sections::typescript_only_types(&path, bytes)) {
+                    continue;
+                }
+                let digest = source.as_deref().map(crate::tool_history::sha256);
+                let edit = last.observe(path, source.as_deref(), digest.as_deref());
+                if let Some(edit) = edit {
+                    contents.insert(edit.path.clone(), digest);
+                    edits.push(edit);
+                }
+            }
+            (edits, contents, complete)
+        });
+        edits.await.unwrap_or_default()
+    }
+
+    /// The files that a run can cover.
+    pub(super) async fn into_files(self, project: &Arc<Project>) -> FileChanges {
+        let (edits, _, _) = self.edits(project).await;
+        let (removed, changed): (Vec<_>, Vec<_>) = edits.into_iter().partition(|edit| edit.deleted);
+        let paths = |edits: Vec<Edit>| edits.into_iter().map(|edit| edit.path).collect();
+        FileChanges { changed: paths(changed), removed: paths(removed) }
+    }
+    pub(super) async fn include_worker(&mut self, worker: &WorkerPaths) {
+        self.unknown |= worker.unsealed;
+        if worker.scopes.is_empty() {
             return;
         }
         let root = worker.root.clone();
@@ -69,7 +137,7 @@ impl Required {
         let baseline = worker.baseline.clone();
         // Recheck the original scope for a correction or failed writer.
         // A sealed first handoff supplies the complete observed scoped delta.
-        let Ok(Ok((changed, removed))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok(changed)) = tokio::task::spawn_blocking(move || {
             let now = super::capture_source_manifest(&root, &scopes)?;
             if !now.matches_source_scope(&repository_id, &workspace_id, &scopes) {
                 return Err(codex_agent_task_store::StoreError::InvalidScope(
@@ -84,66 +152,63 @@ impl Required {
                     .collect::<Vec<_>>(),
                 None => scopes.into_iter().map(|s| s.path).collect(),
             };
-            let live = now
-                .entries
-                .iter()
-                .filter(|e| e.existed)
-                .map(|e| &e.path)
-                .collect::<BTreeSet<_>>();
-            let (present, absent): (Vec<_>, Vec<_>) = paths
-                .into_iter()
-                .filter(|p| eligible_code(Path::new(p)))
-                .partition(|p| live.contains(p));
             // The assignment stores a canonical root. Name its files the way the edit
             // tracker does, or a file that both changed would be listed twice.
-            let root = normalize_for_native_workdir(&root);
-            Ok::<_, codex_agent_task_store::StoreError>((
-                present
-                    .into_iter()
-                    .map(|p| root.join(p))
-                    .collect::<Vec<_>>(),
-                absent.into_iter().map(|p| root.join(p)).collect::<Vec<_>>(),
-            ))
+            Ok::<_, codex_agent_task_store::StoreError>((normalize_for_native_workdir(&root), paths))
         })
         .await
         else {
             self.unknown = true;
             return;
         };
-        self.files.changed.extend(changed);
-        self.files.removed.extend(removed);
+        let (root, names) = changed;
+        for name in names {
+            self.add_worker_file(&root, &name, &worker.layouts);
+        }
     }
 
     pub(super) fn include_workers(&mut self, workers: &mut Paths) {
         self.unknown |= workers.unavailable || workers.runtime.unknown;
-        self.files.changed.append(&mut workers.runtime.files.changed);
-        self.files.removed.append(&mut workers.runtime.files.removed);
+        for (path, evidence) in std::mem::take(&mut workers.runtime.files) {
+            self.files.entry(path).or_default().workers.extend(evidence.workers);
+        }
     }
 
-    pub(super) async fn gap(self, turn: &TurnContext) -> Option<RuntimeGap> {
-        if self.unknown {
-            return Some(RuntimeGap::UnknownEndpoints);
+    /// `is_beside`: the turn has nothing to do with these files, so it is not asked for them.
+    pub(super) async fn assess(self, session: &Session, turn: &TurnContext, is_beside: bool) -> Assessed {
+        let project = super::project(turn);
+        let work = super::work(turn);
+        let (edits, mut contents, is_complete) = self.edits(&project).await;
+        let mut assessed = Assessed::default();
+        if !edits.is_empty() {
+            // A saved success survives a restart, but must not hide a more recent failure.
+            let origins = edits.iter().filter_map(|edit| {
+                Some((edit.path.clone(), edit.before_layout.clone()?))
+            }).collect();
+            let ran = work.ran(&contents, &origins);
+            let mut judgement = crate::tools::runs::judge(session, edits).await;
+            assessed.failed_last = judgement.failed_last;
+            judgement.not_run.retain(|open| {
+                contents.remove(&open.edit.path);
+                if !ran.contains(&open.edit.path) {
+                    return true;
+                }
+                if let Some((text, miss @ (Miss::Failed(_) | Miss::Crashed | Miss::Refused))) = &open.nearest {
+                    assessed.failed_last.get_or_insert_with(|| (text.clone(), *miss));
+                }
+                false
+            });
+            work.record_runs(contents, origins);
+            let open = without_unused_deletions(without_ignored(&project, judgement.not_run).await).await;
+            if !open.is_empty() {
+                let paths = open.iter().map(|file| file.edit.path.clone());
+                let may_ask = !is_beside && !work.asked_for(paths).await;
+                assessed.gap = Some(RuntimeGap::Uncovered(Uncovered::new(&project, open, may_ask)));
+            }
         }
-        let files = self.into_files();
-        if files.is_empty() {
-            return None;
+        if assessed.gap.is_none() && !is_complete {
+            assessed.gap = Some(RuntimeGap::UnknownEndpoints);
         }
-        let Some(environment) = turn.environments.primary() else {
-            return Some(RuntimeGap::MissingPrimaryEnvironment);
-        };
-        if environment.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID {
-            return Some(RuntimeGap::NonLocalEnvironment);
-        }
-        let fs = environment.environment.get_filesystem();
-        let fs = &fs;
-        let ledger = turn.extension_data.get_or_init(Ledger::default);
-        let mut open = super::harness(turn)
-            .uncovered(&ledger, files, |name| async move {
-                let path = environment.cwd().join(&name).ok()?;
-                Some(fs.checksum_file(&path, false).await.ok()??.sha256)
-            })
-            .await?;
-        open.asked_before = super::work(turn).asked_for(&open.open).await;
-        Some(RuntimeGap::Uncovered(open))
+        assessed
     }
 }

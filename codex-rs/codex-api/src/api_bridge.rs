@@ -13,7 +13,6 @@ use chrono::Utc;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::ConnectionFailedError;
 use codex_protocol::error::ResponseStreamFailed;
-use codex_protocol::error::RetryLimitReachedError;
 use codex_protocol::error::UnexpectedResponseError;
 use codex_protocol::error::UsageLimitReachedError;
 use http::HeaderMap;
@@ -83,8 +82,6 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                 let reconnectable_close = matches!(code, Some(1000 | 1001 | 1012 | 1013));
                 CodexErr::ResponseStreamFailed(ResponseStreamFailed {
                     message,
-                    status: None,
-                    request_id: None,
                     idle_timeout: false,
                     reconnectable_close,
                     connection_interrupted: reconnectable_close,
@@ -95,22 +92,10 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         }
         ApiError::Stream(message) => map_stream_error(message, false),
         ApiError::WebsocketStreamInterrupted(message) => map_stream_error(message, true),
-        ApiError::ServerOverloaded { retry_after } => CodexErr::ServerOverloaded { retry_after },
-        ApiError::Api { status, message } => {
-            let user_message = api_error_user_message(status, &message);
-            map_unexpected_response(UnexpectedResponseError {
-                retry_after: None,
-                status,
-                body: message,
-                user_message,
-                url: None,
-                cf_ray: None,
-                request_id: None,
-                identity_authorization_error: None,
-                identity_error_code: None,
-                refused_before_acceptance: false,
-            })
-        }
+        ApiError::ServerOverloaded { retry_after } => CodexErr::ServerOverloaded {
+            retry_after,
+            refused_before_output: false,
+        },
         ApiError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
         ApiError::CyberPolicy { message } => CodexErr::CyberPolicy { message },
         ApiError::Transport(transport) => match transport {
@@ -154,6 +139,14 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     // a stream retry. Preserve upgrade/capacity status and
                     // still honor specific provider rejections.
                     match classified {
+                        // An error frame on the open stream refuses the request
+                        // the same way as `response.failed`; the stream owner
+                        // knows whether it may be repeated.
+                        refusal @ ApiError::ServerOverloaded { .. }
+                            if url.is_none() && status == http::StatusCode::SERVICE_UNAVAILABLE =>
+                        {
+                            return map_api_error(refusal).with_retry_after(retry_after);
+                        }
                         ApiError::ServerOverloaded { retry_after: advice }
                         | ApiError::Retryable { delay: advice, .. }
                             if retain_status =>
@@ -238,11 +231,6 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     })
                 }
             }
-            TransportError::RetryLimit => CodexErr::RetryLimit(RetryLimitReachedError {
-                retry_after: None,
-                status: http::StatusCode::INTERNAL_SERVER_ERROR,
-                request_id: None,
-            }),
             TransportError::Timeout => CodexErr::RequestTimeout,
             TransportError::ConnectionTimeout => {
                 CodexErr::ConnectionFailed(ConnectionFailedError {
@@ -261,8 +249,6 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             TransportError::Network(message) => {
                 CodexErr::ResponseStreamFailed(ResponseStreamFailed {
                     message,
-                    status: None,
-                    request_id: None,
                     // A transport-level network failure, not provider silence.
                     // `TransportError::Connection` above is the recoverable
                     // case and already maps to `ConnectionFailed`.
@@ -286,23 +272,18 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
 }
 
 const ACTIVE_LIMIT_HEADER: &str = "x-codex-active-limit";
-const CF_RAY_HEADER: &str = "cf-ray";
+pub(crate) const CF_RAY_HEADER: &str = "cf-ray";
 const CLOUDFLARE_BLOCKED_MESSAGE: &str = "Access blocked by Cloudflare";
 
 
 fn map_stream_error(message: String, connection_interrupted: bool) -> CodexErr {
     // Preserve the existing retry diagnostics independently of continuation evidence.
     let idle_timeout = crate::error::is_stream_idle_timeout_message(&message);
-    let reconnectable_close = crate::error::is_reconnectable_close_message(&message);
-    let message = crate::error::strip_reconnectable_close_marker(message);
     CodexErr::ResponseStreamFailed(ResponseStreamFailed {
         message,
-        status: None,
-        request_id: None,
         idle_timeout,
-        reconnectable_close,
+        reconnectable_close: false,
         connection_interrupted,
-        // The marker keeps only the reconnect decision, not the code.
         close_code: None,
     })
 }

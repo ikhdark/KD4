@@ -9,20 +9,42 @@ use crate::tools::context::ToolInvocation;
 
 use super::arguments::ReadFileArgs;
 use super::environment::read_environment_file;
-use super::fixture;
 use super::historical;
 use super::locators;
 
+/// Who holds the bytes of a source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceOwner {
+    Workspace,
+    HostContext,
+}
+
+impl SourceOwner {
+    /// Recorded with each read as its environment.
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Workspace => codex_protocol::items::LOCAL_ENVIRONMENT_ID,
+            Self::HostContext => "host-context",
+        }
+    }
+}
+
+pub(super) struct SourceSnapshot {
+    pub(super) contents: String,
+    pub(super) resolved_path: String,
+    pub(super) owner: SourceOwner,
+    pub(super) canonical_uri: String,
+}
+
 pub(super) enum EnvironmentFileRead {
-    Snapshot((String, String, String, String)),
+    Snapshot(SourceSnapshot),
     Ranges(JsonToolOutput),
 }
 
 /// Where the bytes of one read came from and how they were reached.
 pub(super) struct ReadOrigin {
-    pub(super) from_fixture: bool,
     pub(super) resolved_path: String,
-    pub(super) environment_id: String,
+    pub(super) owner: SourceOwner,
     pub(super) canonical_uri: String,
     pub(super) git_source: Option<serde_json::Value>,
     pub(super) decoded_source: Option<DecodedSource>,
@@ -46,15 +68,12 @@ pub(super) async fn acquire_source(
     invocation: &ToolInvocation,
     args: &mut ReadFileArgs,
 ) -> Result<Acquisition, FunctionCallError> {
-    let fixture = codex_sandboxing::retrieval_fixture();
     let mut source_inspection = None;
     let mut inspection_proof_error = None;
     let mut git_source = None;
     let mut decoded_source = None;
     let mut module_resolution = None;
-    let (contents, resolved_path, environment_id, canonical_uri) = if let Some(fixture) = fixture {
-        fixture::read_fixture_file(fixture, args)?
-    } else if let Some(revision) = &args.revision {
+    let snapshot = if let Some(revision) = &args.revision {
         let (snapshot, source) = historical::read_revision(invocation, args, revision).await?;
         git_source = Some(source);
         snapshot
@@ -70,12 +89,12 @@ pub(super) async fn acquire_source(
             EnvironmentFileRead::Ranges(output) => return Ok(Acquisition::Ranges(Box::new(output))),
         }
     };
+    let SourceSnapshot { contents, resolved_path, owner, canonical_uri } = snapshot;
     Ok(Acquisition::Source(Box::new(AcquiredSource {
         contents,
         origin: ReadOrigin {
-            from_fixture: fixture.is_some(),
             resolved_path,
-            environment_id,
+            owner,
             canonical_uri,
             git_source,
             decoded_source,

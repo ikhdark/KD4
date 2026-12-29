@@ -1,4 +1,5 @@
-function project(value, original, projected, sourceFragments) {
+// Chooses what a printed value looks like.
+return function project(value, original, projected, sourceFragments) {
     if (arguments.length === 0) return registerCommandEvidence;
     if (arguments.length === 4 && original === 'search_display') {
       attributionRealmIntact();
@@ -92,7 +93,6 @@ function project(value, original, projected, sourceFragments) {
             nativeOwner: source.nativeOwner});
         const entry = get(item);
         const unchanged = entry && same(item, entry.original) && (!entry.root || same(entry.root, entry.rootOriginal));
-        if (unchanged && entry.windowDisplay) return;
         if (unchanged && hasOwn(entry, 'searchContext')) {
           // Restore this recipe after its children. Storing the whole projected
           // envelope here would lose the identities of its native sources.

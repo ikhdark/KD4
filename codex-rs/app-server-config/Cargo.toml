@@ -16,7 +16,6 @@ workspace = true
 anyhow = { workspace = true }
 codex-app-server-protocol-types = { workspace = true }
 codex-app-server-transport = { workspace = true }
-codex-arg0 = { workspace = true }
 codex-cloud-config = { workspace = true }
 codex-config = { workspace = true }
 codex-core = { workspace = true }

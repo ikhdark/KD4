@@ -21,10 +21,6 @@ pub use artifact_pins::PreparedArtifactPins;
 pub use checkpoint_pins::AUTHORIZED_REQUEST_PREFIX;
 pub use checkpoint_pins::PressureRetirementReason;
 pub use checkpoint_pins::projection::SamplingProjectionAnchor;
-pub use checkpoint_pins::projection::ToolHistoryProjection;
-pub use checkpoint_pins::projection::ToolHistorySubstitution;
-pub use checkpoint_pins::projection::substitutions_match_items;
-pub use checkpoint_pins::projection::substitutions_overlap_items;
 pub use mutations::ToolHistoryMutation;
 
 pub use persistence::ToolHistoryJournalWriter;
@@ -35,8 +31,6 @@ pub use persistence::persist_tool_history_mutations_with_writer;
 pub use persistence::persist_tool_history_state;
 pub use persistence::persist_tool_history_state_with_writer;
 pub use phase_checkpoint::PressureRetirementTrigger;
-pub use phase_checkpoint::is_pressure_retirement_checkpoint_text;
-pub(crate) use phase_checkpoint::CHECKPOINT_TAG;
 pub(crate) use phase_checkpoint::is_index_of_checkpoint;
 pub use phase_checkpoint::phase_checkpoint_body;
 pub use phase_checkpoint::phase_checkpoint_ids;
@@ -44,7 +38,7 @@ pub use phase_checkpoint::phase_checkpoint_text;
 pub(crate) use phase_checkpoint::pressure_reasoning_receipts;
 pub use phase_checkpoint::pressure_retirement_checkpoint;
 pub use read_evidence::EvidenceAttribution;
-pub use read_evidence::ReadStatusQuery;
+pub use read_evidence::RecordedRead;
 pub use read_evidence::compact_read_evidence;
 pub use receipts::*;
 pub use recovery::CHILD_REPORT_ORIGIN_PREFIX;
@@ -81,7 +75,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use codex_utils_string::is_sha256_hex;
-use crate::workspace::WorkspaceEvidenceIdentity;
 pub use output_text::canonical_textual_output_identity;
 pub use output_text::replace_model_visible_output_text;
 use output_text::canonical_model_visible_output_text;
@@ -89,7 +82,6 @@ use output_text::has_non_text_output;
 use output_text::response_item_output_success;
 use output_text::textual_output_body;
 use output_text::textual_output_body_mut;
-use output_text::textual_output_identity;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelGenerationId {
@@ -126,26 +118,21 @@ pub struct ToolHistoryCandidate {
     pub call_id: String,
     pub tool_identity: String,
     pub semantic_class: String,
-    #[serde(default = "default_true")]
     pub successful: bool,
-    #[serde(default)]
     pub source_dependencies: BTreeSet<SourceDependencyV1>,
-    #[serde(default = "default_true")]
     pub source_dependencies_current: bool,
     pub artifact_id: String,
     pub artifact_bytes: u64,
     pub artifact_sha256: String,
     pub original_output_sha256: String,
     pub original_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preserved_non_text_tokens: Option<u64>,
+    pub preserved_non_text_tokens: u64,
     // Snapshots share the output bytes; a new representation replaces the
     // pointer without changing snapshots already in preparation.
     #[serde(rename = "bounded_digest")]
     pub bounded_model_output: Arc<String>,
     pub complete: bool,
     pub projection_eligible: bool,
-    pub proof_identity: Option<String>,
     pub supersession_identity: Option<String>,
     pub consumed_by_generation: Option<ModelGenerationId>,
     #[serde(skip)]
@@ -154,22 +141,16 @@ pub struct ToolHistoryCandidate {
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolHistoryCandidateDerived {
-    receipt_id: String,
     bounded_model_output_sha256: String,
     bounded_model_output_tokens: u64,
-    receipt: Option<Arc<str>>,
-    receipt_tokens: u64,
     checkpoint_pin: std::sync::OnceLock<Option<Arc<CheckpointPins>>>,
 }
 
 impl PartialEq for ToolHistoryCandidateDerived {
     fn eq(&self, other: &Self) -> bool {
         // Lazy acquisition state is not part of evidence or candidate identity.
-        self.receipt_id == other.receipt_id
-            && self.bounded_model_output_sha256 == other.bounded_model_output_sha256
+        self.bounded_model_output_sha256 == other.bounded_model_output_sha256
             && self.bounded_model_output_tokens == other.bounded_model_output_tokens
-            && self.receipt == other.receipt
-            && self.receipt_tokens == other.receipt_tokens
     }
 }
 
@@ -181,8 +162,7 @@ impl ToolHistoryCandidate {
     }
 }
 
-/// Optional typed acquisition provenance extends the existing immutable origin;
-/// legacy three-element origins remain readable and never acquire typed proof.
+/// Only a native source read adds typed acquisition provenance to the origin.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ArtifactOrigin(
     String,
@@ -203,12 +183,8 @@ struct RecoveredArtifactCoverage {
     bytes: u64,
     sha256: String,
     selectors: Vec<serde_json::Value>,
-    // Older ledgers may have truncated an unmarked directory at capacity.
-    // An explicit false distinguishes new, exactly-full directories.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_selectors_saturated: Option<bool>,
-    // Exact native acquisition only; hydrated searches and legacy coverage do
-    // not become inspection proof when this history is resumed.
+    // Exact native acquisition only; hydrated searches do not become
+    // inspection proof when this history is resumed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     source_inspection_selectors: Vec<serde_json::Value>,
 }
@@ -242,15 +218,13 @@ pub struct ToolHistoryState {
     /// their originating thread/call across compaction and fork reminting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     operation_attempts: BTreeMap<String, crate::operation_history::OperationAttempts>,
-    #[serde(default)]
     candidates: BTreeMap<String, ToolHistoryCandidate>,
     /// Observation order replayed by existing registration mutations. Opaque
-    /// call IDs and content hashes are not chronology; legacy order is unknown.
+    /// call IDs and content hashes are not chronology.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     observation_order: Vec<String>,
     /// Exposure is independent of artifact retention. Otherwise old results
     /// without artifacts keep unread priority and evict newer source evidence.
-    #[serde(default)]
     untracked_consumption: BTreeMap<String, ModelGenerationId>,
     /// First observed consumption order, replayed by the existing consumption
     /// journal. Turn IDs themselves are opaque and must not be sorted as time.
@@ -263,22 +237,15 @@ pub struct ToolHistoryState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired_failure_pins: BTreeMap<String, RetiredFailurePin>,
     /// Successful artifact recovery proves reuse of the originating observation.
-    /// Call IDs survive fork reminting; legacy ledgers start without reuse hints.
+    /// Call IDs survive fork reminting.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     recovered_call_ids: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    recovered_ranges: BTreeMap<String, Vec<serde_json::Value>>,
-    // Legacy call-keyed ranges above have no coordinate identity and cannot
-    // certify source coverage. New coverage belongs to immutable artifact bytes.
+    // Coverage belongs to immutable artifact bytes, not to a call.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     recovered_artifacts: BTreeMap<String, RecoveredArtifactCoverage>,
-    #[serde(default)]
     workspace_evidence: BTreeMap<String, WorkspaceEvidenceObservation>,
     /// Exact, bounded nested results can survive invalidation of their carrier.
-    /// Legacy ledgers have no such provenance and continue to fail closed.
-    #[serde(default)]
     code_mode_nested_evidence: BTreeMap<String, BTreeMap<String, NestedWorkspaceEvidence>>,
-    #[serde(default)]
     internal_artifact_origins: BTreeMap<String, ArtifactOrigin>,
     /// Exact transitive ownership of compact overflow directories, in the
     /// existing history checkpoint/journal rather than a separate ledger.
@@ -290,7 +257,6 @@ pub struct ToolHistoryState {
     interrupted_steer_artifacts: BTreeSet<String>,
     #[serde(skip)]
     artifact_call_ids: BTreeMap<String, String>,
-
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -303,19 +269,10 @@ struct NestedWorkspaceEvidence {
 pub struct WorkspaceEvidenceObservation {
     call_id: String,
     output_sha256: String,
-    #[serde(default = "default_true")]
     successful: bool,
-    #[serde(default)]
-    revision: Option<WorkspaceEvidenceIdentity>,
-    #[serde(default)]
     source_dependencies: BTreeSet<SourceDependencyV1>,
     // Recorded paths are attribution, not necessarily an exhaustive input set.
-    #[serde(default)]
     source_scope_complete: bool,
-    // Older argv parsers could omit grep inputs while claiming complete scope.
-    #[serde(default)]
-    source_scope_version: u8,
-    #[serde(default = "default_true")]
     source_dependencies_current: bool,
 }
 
@@ -335,13 +292,6 @@ impl ToolHistoryState {
         )
     }
 
-    /// Shortens the large operation attempts that an older build left complete.
-    fn shorten_operation_attempts(&mut self) {
-        for (operation, attempts) in &mut self.operation_attempts {
-            attempts.shorten(operation);
-        }
-    }
-
     fn is_persisted_empty(&self) -> bool {
         // No `..`: a new ledger field must say here whether it alone is worth a file.
         let Self {
@@ -353,7 +303,6 @@ impl ToolHistoryState {
             exposed_representations,
             retired_failure_pins,
             recovered_call_ids,
-            recovered_ranges,
             recovered_artifacts,
             workspace_evidence,
             code_mode_nested_evidence,
@@ -371,12 +320,7 @@ impl ToolHistoryState {
             && exposed_representations.is_empty()
             && retired_failure_pins.is_empty()
             && recovered_call_ids.is_empty()
-            && recovered_ranges.is_empty()
             && recovered_artifacts.is_empty()
-    }
-
-    pub fn register(&mut self, candidate: ToolHistoryCandidate) {
-        self.register_candidate(candidate, true);
     }
 
     fn register_candidate(&mut self, mut candidate: ToolHistoryCandidate, derive: bool) -> bool {
@@ -507,16 +451,12 @@ impl ToolHistoryState {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 pub(crate) fn item_call_id(item: &ResponseItem) -> Option<&str> {
-    crate::tool_occurrence::history_identity(item).map(|(_, _, id)| id)
+    crate::tool_occurrence::identity(item).map(|(_, _, id)| id)
 }
 
 fn output_call_id(item: &ResponseItem) -> Option<&str> {
-    let (_, is_call, id) = crate::tool_occurrence::history_identity(item)?;
+    let (_, is_call, id) = crate::tool_occurrence::identity(item)?;
     (!is_call).then_some(id)
 }
 

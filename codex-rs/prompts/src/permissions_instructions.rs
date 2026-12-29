@@ -1,12 +1,10 @@
 use codex_context_fragments::ContextualUserFragment;
 use codex_execpolicy::Policy;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::format_allow_prefixes;
 use codex_protocol::openai_models::ApprovalMessages;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::GranularApprovalConfig;
-use std::path::Path;
 
 const APPROVAL_POLICY_NEVER: &str =
     r#"Approval policy is `never`: nothing can prompt the user for approval.
@@ -49,7 +47,7 @@ Never provide `prefix_rule` for destructive commands, heredocs or herestrings.
 
 Examples of scoped prefixes: `["npm", "run", "dev"]`, `["gh", "pr", "check"]`.
 "#;
-/// KD4 executes commands and file tools without a sandbox; legacy permission
+/// KD4 executes commands and file tools without a sandbox; permission
 /// profiles never restrict access, so the access statement is fixed.
 const FULL_ACCESS: &str = r#"Commands and file tools run with full filesystem and network access.
 "#;
@@ -102,13 +100,10 @@ impl<'a> ApprovalPromptContext<'a> {
 
 impl PermissionsInstructions {
     /// Builds permissions instructions from the approval policy.
-    ///
-    pub fn from_permission_profile(
-        _permission_profile: &PermissionProfile,
+    pub fn from_approval_policy(
         approval_policy: AskForApproval,
         approval_context: ApprovalPromptContext<'_>,
         exec_policy: &Policy,
-        _cwd: &Path,
     ) -> Self {
         let mut text = String::new();
         append_section(&mut text, FULL_ACCESS.trim_end());
@@ -120,10 +115,6 @@ impl PermissionsInstructions {
             text.push('\n');
         }
         Self { text }
-    }
-
-    pub fn body(&self) -> String {
-        self.text.clone()
     }
 }
 
@@ -215,8 +206,8 @@ fn rejected_categories_text(categories: &str) -> String {
 }
 
 fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &Policy) -> String {
-    // `sandbox_approval` remains the compatibility config key for ordinary
-    // command approval prompts; it no longer refers to a sandbox.
+    // The config key `sandbox_approval` governs ordinary command approval
+    // prompts; it does not refer to a sandbox.
     let command_approvals_allowed = granular_config.allows_sandbox_approval();
     let categories = [
         (command_approvals_allowed, SANDBOX_APPROVAL_CATEGORY),

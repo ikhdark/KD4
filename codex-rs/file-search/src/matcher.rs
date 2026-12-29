@@ -22,7 +22,7 @@ use std::time::Instant;
 /// Rewrites Windows path separators to the slash used by the index.
 /// Keep backslashes only where the nucleo atom grammar treats them as escapes.
 fn match_query(query: &str) -> Cow<'_, str> {
-    if !cfg!(windows) || !query.contains('\\') {
+    if !query.contains('\\') {
         return Cow::Borrowed(query);
     }
     let mut normalized = String::with_capacity(query.len());
@@ -78,7 +78,7 @@ pub(super) fn matcher_worker(
     const RANK_COOLDOWN_FACTOR: u32 = 4;
     const MAX_RANK_COOLDOWN: Duration = Duration::from_millis(200);
     let mut last_rank: Option<(Instant, Duration)> = None;
-    let mut ranker = Ranker::new(inner.compute_indices);
+    let mut ranker = Ranker::new();
 
     let mut last_query: Option<QuerySubmission> = None;
     let mut last_snapshot = FileSearchSnapshot::default();
@@ -229,7 +229,7 @@ pub(super) fn matcher_worker(
                         inner.reporter.on_update(&last_snapshot);
                     }
                     completed_generation = Some(query.generation);
-                    inner.reporter.on_complete_snapshot(&last_snapshot);
+                    inner.reporter.on_complete(&last_snapshot);
                 }
             }
             default(Duration::from_millis(100)) => {
@@ -261,7 +261,7 @@ pub(super) fn matcher_worker(
         last_snapshot.incompleteness_reasons = diagnostics.reasons;
         last_snapshot.incompleteness_details = diagnostics.details;
         inner.reporter.on_update(&last_snapshot);
-        inner.reporter.on_complete_snapshot(&last_snapshot);
+        inner.reporter.on_complete(&last_snapshot);
     }
 
     Ok(())

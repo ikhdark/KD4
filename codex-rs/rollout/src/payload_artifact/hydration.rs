@@ -87,34 +87,15 @@ fn read_payload_bytes(directory: &Path, sha256: &str, bytes: u64) -> io::Result<
 }
 
 pub(crate) fn hydrate_line(path: &Path, line: String) -> io::Result<String> {
-    hydrate_line_with_limit(path, line, false, u64::MAX)
+    match hydrate_record(path, line, false, false, None)? {
+        HydratedRecord::Text(line) => Ok(line),
+        HydratedRecord::Parsed(_) => unreachable!("text-only hydration"),
+    }
 }
 
 pub(crate) enum HydratedRecord {
     Text(String),
     Parsed(serde_json::Value),
-}
-
-pub(crate) fn hydrate_record(
-    path: &Path,
-    line: String,
-    enroll: bool,
-    decode_value: bool,
-    timing: Option<&mut AppendPayloadTiming>,
-) -> io::Result<HydratedRecord> {
-    hydrate_record_with_limit(path, line, enroll, decode_value, u64::MAX, timing)
-}
-
-fn hydrate_line_with_limit(
-    path: &Path,
-    line: String,
-    enroll: bool,
-    max_bytes: u64,
-) -> io::Result<String> {
-    match hydrate_record_with_limit(path, line, enroll, false, max_bytes, None)? {
-        HydratedRecord::Text(line) => Ok(line),
-        HydratedRecord::Parsed(_) => unreachable!("text-only hydration"),
-    }
 }
 
 pub(super) struct AuthenticatedPayload {
@@ -146,13 +127,7 @@ pub(super) fn read_authenticated_payload(
             "stored rollout payload exceeds byte limit",
         ));
     }
-    let payload = if objects[0]
-        .0
-        .extension()
-        .is_some_and(|e| e == replay_chunks::SUFFIX)
-    {
-        let blocks = replay_chunks::manifest(&reference["payload"])?
-            .ok_or_else(|| io::Error::other("missing chunk representation"))?;
+    let payload = if let Some(blocks) = replay_chunks::manifest(&reference["payload"])? {
         let data = time_append_stage(timing.as_deref_mut().map(|t| &mut t.read), || {
             replay_chunks::read(&directory, &blocks, bytes)
         })?;
@@ -172,12 +147,11 @@ pub(super) fn read_authenticated_payload(
     Ok(AuthenticatedPayload { payload, objects })
 }
 
-fn hydrate_record_with_limit(
+pub(crate) fn hydrate_record(
     path: &Path,
     line: String,
     enroll: bool,
     decode_value: bool,
-    max_bytes: u64,
     mut timing: Option<&mut AppendPayloadTiming>,
 ) -> io::Result<HydratedRecord> {
     if !may_be_reference(&line) {
@@ -197,7 +171,7 @@ fn hydrate_record_with_limit(
         return Ok(HydratedRecord::Text(line));
     }
     let AuthenticatedPayload { payload, objects } =
-        read_authenticated_payload(path, &reference, max_bytes, timing.as_deref_mut())?;
+        read_authenticated_payload(path, &reference, u64::MAX, timing.as_deref_mut())?;
     // Keep large nested bodies as borrowed JSON. Materializing a diagnostic
     // snapshot here only to serialize it for the canonical decoder duplicates
     // its entire object tree on every history read and cold resume.
@@ -207,19 +181,13 @@ fn hydrate_record_with_limit(
         let mut item: serde_json::Value = serde_json::from_slice(&payload)?;
         if item.pointer("/payload/capture/transport_request_splice_v1").is_some() {
             check_payload_type(&item["type"], &reference["payload"]["item_type"])?;
-            replay_wire_splice::expand(&mut item, max_bytes)?;
+            replay_wire_splice::expand(&mut item, u64::MAX)?;
             item["timestamp"] = reference["timestamp"].take();
             item["format_version"] = reference["format_version"].take();
             if decode_value {
                 return Ok(HydratedRecord::Parsed(item));
             }
-            let line = serde_json::to_string(&item)?;
-            if line.len() as u64 > max_bytes {
-                return Err(io::Error::other(format!(
-                    "hydrated rollout payload exceeds the remaining {max_bytes}-byte export budget"
-                )));
-            }
-            return Ok(HydratedRecord::Text(line));
+            return Ok(HydratedRecord::Text(serde_json::to_string(&item)?));
         }
     }
     let mut projected_plain_replay = false;

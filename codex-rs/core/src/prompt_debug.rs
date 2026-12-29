@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use codex_exec_server::EnvironmentManager;
-use codex_exec_server::ExecServerRuntimePaths;
 use codex_extension_api::UserInstructionsProvider;
 use codex_login::AuthManager;
 use codex_protocol::error::CodexErr;
@@ -10,7 +9,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::user_input::UserInput;
 
-use crate::StateDbHandle;
 use crate::config::Config;
 use crate::resolve_installation_id;
 use crate::session::session::Session;
@@ -30,19 +28,12 @@ use codex_extension_api::empty_extension_registry;
 pub async fn build_prompt_input(
     config: Config,
     input: Vec<UserInput>,
-    state_db: Option<StateDbHandle>,
     user_instructions_provider: Arc<dyn UserInstructionsProvider>,
 ) -> CodexResult<Vec<ResponseItem>> {
     let auth_manager =
         AuthManager::shared_from_config(&config).await;
 
-    let local_runtime_paths =
-        ExecServerRuntimePaths::from_optional_path(config.codex_self_exe.clone())?;
-
-    let state_db = match state_db {
-        Some(state_db) => Some(state_db),
-        None => crate::init_state_db(&config).await,
-    };
+    let state_db = crate::init_state_db(&config).await;
 
     // The synchronous constructor reads the local retention policy.
     let (config, state_db, thread_store) = tokio::task::spawn_blocking(move || {
@@ -52,7 +43,7 @@ pub async fn build_prompt_input(
     .await
     .map_err(|err| CodexErr::Fatal(format!("prompt debug store construction failed: {err}")))?;
     let installation_id = resolve_installation_id(&config.codex_home).await?;
-    let environment_manager = Arc::new(EnvironmentManager::local(local_runtime_paths));
+    let environment_manager = Arc::new(EnvironmentManager::local());
     let (thread_manager, config) = tokio::task::spawn_blocking(move || {
         let thread_manager = ThreadManager::new(
             &config,
@@ -109,6 +100,8 @@ pub(crate) async fn build_prompt_input_from_session(
     let prompt_input = sess
         .clone_history()
         .await
-        .for_prompt(&turn_context.model_info.input_modalities);
+        .prepare_for_sampling_prompt(&turn_context.model_info.input_modalities)
+        .items()
+        .to_vec();
     Ok(prompt_input)
 }

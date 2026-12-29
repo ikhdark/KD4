@@ -1,11 +1,10 @@
-//! Coordinate patch admission, retry ownership and execution in the selected environment.
+//! Coordinate patch admission, retry ownership and execution.
 mod conflict;
 pub(super) mod execution;
 mod literal_review;
 pub(crate) mod operations;
 pub(super) mod policy;
 mod preview;
-mod pinned_upstream;
 mod publication;
 pub(crate) mod retries;
 mod workspace_admission;
@@ -23,8 +22,7 @@ fn reused_preflight_failure(call_id: impl std::fmt::Display) -> String {
 }
 
 use execution::run_owned_patch;
-use policy::effective_patch_permissions;
-use crate::tools::handlers::apply_patch::publication::refuse_test_creation;
+use policy::local_file_paths;
 pub(crate) use crate::tools::handlers::apply_patch::publication::publication_refusal;
 
 use std::collections::BTreeSet;
@@ -39,7 +37,7 @@ use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use crate::tools::events::ToolEmitter;
+use crate::tools::events::PatchEvents;
 use codex_tools::builtin_specs::create_apply_patch_freeform_tool;
 use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::updated_hook_command;
@@ -66,8 +64,7 @@ use workspace_admission::acquire_patch_workspace;
 use workspace_admission::native_addition_paths;
 use workspace_admission::patch_workspace_cancelled;
 
-/// Handles freeform `apply_patch` requests and routes verified patches to the
-/// selected environment filesystem.
+/// Handles freeform `apply_patch` requests and applies verified patches.
 #[derive(Default)]
 pub struct ApplyPatchHandler;
 
@@ -83,14 +80,13 @@ fn unsupported_patch_payload() -> FunctionCallError {
     FunctionCallError::RespondToModel(unsupported_payload("apply_patch"))
 }
 
-// Before parsing there is no manifest. After environment selection use the
+// Before parsing there is no manifest. Once the environment is ready use the
 // unattempted endpoints. Cancellation and fatal errors stay with their owners.
 fn project_patch_error(
     error: FunctionCallError,
     cancellation: &tokio_util::sync::CancellationToken,
     delta: &codex_apply_patch::AppliedPatchDelta,
     operation_id: String,
-    environment_id: Option<String>,
 ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
     let (text, failure) = match error {
         FunctionCallError::Structured(failure) if !cancellation.is_cancelled() => {
@@ -99,7 +95,7 @@ fn project_patch_error(
         FunctionCallError::RespondToModel(text) if !cancellation.is_cancelled() => (text, None),
         error => return Err(error),
     };
-    let output = ApplyPatchToolOutput::from_delta(text, false, delta, operation_id, environment_id);
+    let output = ApplyPatchToolOutput::from_delta(text, false, delta, operation_id);
     Ok(match failure {
         Some(failure) => output.with_failure(failure),
         None => output,
@@ -157,7 +153,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                     .handle_call(invocation, &mut cancelled_waiting_for_workspace, checkpoint)
                     .await
                     .or_else(|error| {
-                        project_patch_error(error, &cancellation, &Default::default(), operation_id.clone(), None)
+                        project_patch_error(error, &cancellation, &Default::default(), operation_id.clone())
                     });
                 let receipt = match &mut result {
                     Ok(output) => {
@@ -172,7 +168,6 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                             false,
                             &Default::default(),
                             operation_id,
-                            None,
                         ).with_failure(patch_workspace_cancelled());
                         Some(no_effect.structured_result())
                     }
@@ -223,12 +218,8 @@ impl ApplyPatchHandler {
         } else {
             None
         };
-        let (retry_id, retry_scope, parsed) = match retry {
-            Some(retry) => (
-                Some(retry.id),
-                Some((retry.environment_id, retry.environment_instance, retry.cwd)),
-                Ok(retry.args),
-            ),
+        let (retry_id, retry_cwd, parsed) = match retry {
+            Some(retry) => (Some(retry.id), Some(retry.cwd), Ok(retry.args)),
             None => (None, None, codex_apply_patch::parse_patch(&patch_input)),
         };
         let args = match parsed {
@@ -264,9 +255,7 @@ impl ApplyPatchHandler {
 
         let cancellation = cancellation_token.clone();
         let mut unattempted = codex_apply_patch::AppliedPatchDelta::default();
-        let mut response_environment_id = None;
         let result = async {
-            // Verify the parsed patch against the selected environment filesystem.
             let turn_environment = crate::tools::handlers::wait_for_observed_tool_environment(
                 &step_context.environments,
                 &cancellation_token,
@@ -274,15 +263,14 @@ impl ApplyPatchHandler {
             let Some(turn_environment) = turn_environment.as_ref()
             else {
                 return Err(FunctionCallError::RespondToModel(
-                    "apply_patch requires a selected execution environment.".to_string(),
+                    "apply_patch requires an execution environment.".to_string(),
                 ));
             };
             unattempted = codex_apply_patch::AppliedPatchDelta::unattempted(&requested_hunks, turn_environment.cwd());
-            response_environment_id = Some(turn_environment.environment_id.clone());
             // The router's gate refuses an unauthorized apply_patch before this
-            // handler but cannot see the selected environment. Ask the patch owner
-            // once it is known, before the workspace wait, verification, safety
-            // assessment or approval can decide the call first.
+            // handler but cannot see the environment. Ask the patch owner once it
+            // is ready, before the workspace wait, verification, safety assessment
+            // or approval can decide the call first.
             let refusal_ctx = ToolCtx {
                 session: session.clone(),
                 turn: turn.clone(),
@@ -294,14 +282,10 @@ impl ApplyPatchHandler {
             {
                 return Err(FunctionCallError::structured(refusal));
             }
-            tracker.lock().await.observe_environment_scope(turn_environment);
-            if retry_scope.as_ref().is_some_and(|(id, instance, cwd)| {
-                id != &turn_environment.environment_id
-                    || instance != &turn_environment.owner_id()
-                    || cwd != turn_environment.cwd()
-            }) {
+            tracker.lock().await.observe_patch_cwd(turn_environment.native_cwd());
+            if retry_cwd.as_ref().is_some_and(|cwd| cwd != turn_environment.cwd()) {
                 return Err(FunctionCallError::RespondToModel(
-                    "retained patch belongs to a different execution environment or working directory".into(),
+                    "retained patch belongs to a different working directory".into(),
                 ));
             }
             // Code Mode provides the complete native argument after evaluation.
@@ -325,17 +309,17 @@ impl ApplyPatchHandler {
             let fs = turn_environment.environment.get_filesystem();
             // Dependency tracking is advisory. A patch that no single checkout
             // owns is still an ordinary patch under the normal permission checks.
-            let (checkout, untracked) = match crate::tools::source_path_repair::checkout_for_admission(
-                &args.hunks, turn_environment.cwd(), &refusal_ctx, &cancellation_token,
+            let checkout = match crate::tools::source_path_repair::checkout_for_admission(
+                &args.hunks, turn_environment.cwd(), &cancellation_token,
             ).await {
-                Ok(checkout) => (checkout, false),
+                Ok(checkout) => checkout,
                 Err(_) if cancellation_token.is_cancelled() => {
                     *cancelled_waiting_for_workspace = true;
                     return Err(FunctionCallError::from(PatchWorkspaceWaitError::Cancelled));
                 }
                 Err(reason) => {
                     tracing::debug!(reason, "patch is not tracked for dependency reconciliation");
-                    (None, true)
+                    None
                 }
             };
             let owner = checkout.as_ref().and_then(|checkout| checkout.workspace_override());
@@ -366,10 +350,7 @@ impl ApplyPatchHandler {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .consume(id).map_err(FunctionCallError::RespondToModel)?;
             }
-            let failure_context = || serde_json::json!([
-                turn_environment.environment_id, turn_environment.owner_id(),
-                turn_environment.cwd(),
-            ]).to_string();
+            let failure_context = || turn_environment.cwd().to_string();
             // Ordinary cold successful patches do not render/hash a second
             // copy of their payload merely to populate a failure-only cache.
             let has_failures = retry_id.is_none() && session.services.retained_patches.lock()
@@ -390,7 +371,7 @@ impl ApplyPatchHandler {
                     .is_some_and(|path| path.to_string() == prior.mismatch.canonical_path)
                 && fs.get_metadata(&path).await.ok()
                     .is_some_and(|metadata| metadata.is_file && metadata.size <= 8 * 1024 * 1024)
-                && let Ok(Some(digest)) = fs.checksum_file(&path, false).await
+                && let Ok(Some(digest)) = fs.checksum_file(&path).await
                 && digest.file_bytes <= 8 * 1024 * 1024
                 && digest.sha256 == prior.mismatch.current_content_sha256
             {
@@ -408,25 +389,18 @@ impl ApplyPatchHandler {
             match verified {
                 Ok(changes) => {
                     let (changes, reconciliation) = crate::tools::source_path_repair::prepare(
-                        changes, &refusal_ctx, turn_environment, &cancellation_token, checkout, untracked,
+                        changes, &refusal_ctx, turn_environment, &cancellation_token, checkout,
                     ).await.map_err(FunctionCallError::structured)?;
-                    refuse_test_creation(&changes, fs.as_ref()).await?;
-                    let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
-                        effective_patch_permissions(
-                            session.as_ref(),
-                            turn.as_ref(),
-                            turn_environment.environment.approval_scope_id(),
-                            &changes,
-                            turn_environment.cwd(),
-                        )
-                        .await
+                    changes.check_publications(publication_refusal).await
+                        .map_err(publication::refused_publication)?;
+                    let file_paths =
+                        local_file_paths(&changes, turn_environment.cwd())
                         .map_err(|error| {
-                            FunctionCallError::RespondToModel(format!(
-                                "apply_patch cannot enforce filesystem permissions for the selected environment: {error}"
-                            ))
+                            crate::tools::handlers::argument_refusal(
+                                format!("apply_patch changes local files only: {error}"), "apply_patch_path",
+                            )
                         })?;
-                    let apply =
-                        apply_patch::assess_apply_patch(&turn, &file_system_sandbox_policy, changes)?;
+                    let apply = apply_patch::assess_apply_patch(&turn, changes)?;
                     session.services.agents_md_manager.check_nested_patch(
                         &turn.config,
                         turn_environment,
@@ -435,11 +409,11 @@ impl ApplyPatchHandler {
                         &cancellation_token,
                     ).await?;
                     let changes = convert_apply_patch_to_protocol(&apply.action);
-                    let emitter = ToolEmitter::apply_patch_for_environment(
-                        changes.clone(),
-                        apply.auto_approved,
-                        turn_environment.environment_id.clone(),
-                    ).with_captured_environment(turn_environment);
+                    let events = PatchEvents {
+                        changes: changes.clone(),
+                        auto_approved: apply.auto_approved,
+                        environment: turn_environment.clone(),
+                    };
                     let req = ApplyPatchRequest {
                         native_checkpoint: checkpoint,
                         workspace_lease: Arc::new(workspace_operation_permit),
@@ -449,10 +423,8 @@ impl ApplyPatchHandler {
                         file_paths,
                         changes,
                         exec_approval_requirement: apply.exec_approval_requirement,
-                        permissions_preapproved: effective_additional_permissions
-                            .permissions_preapproved,
                     };
-                    run_owned_patch(req, refusal_ctx, Some(tracker), emitter, reconciliation, preview).await
+                    run_owned_patch(req, refusal_ctx, Some(tracker), events, reconciliation, preview).await
                 }
                 Err(parse_error) => {
                     if !failure_was_reused
@@ -498,19 +470,17 @@ impl ApplyPatchHandler {
                     let retry = retries::can_offer_retry(&requested_hunks, parse_error.is_revision_guard_mismatch()).then(|| {
                         session.services.retained_patches.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .retain(&retained_input, &turn_environment.environment_id,
-                                &turn_environment.owner_id(),
-                                turn_environment.cwd(), &Default::default(), observed_source)
+                            .retain(&retained_input, turn_environment.cwd(), &Default::default(), observed_source)
                     }).flatten();
 
                     let read_note =
-                        read_snapshot_note(&session, turn_environment, mismatches).await;
+                        read_snapshot_note(&session, mismatches).await;
                     let rejected = codex_apply_patch::AppliedPatchDelta::rejected(
                         &requested_hunks, turn_environment.cwd(), &parse_error,
                     );
                     Ok(ApplyPatchToolOutput::from_delta(
                         format!("{PATCH_VERIFICATION_FAILED}{parse_error}{read_note}{repeated_note}"), false,
-                        &rejected, call_id.clone(), Some(turn_environment.environment_id.clone()),
+                        &rejected, call_id.clone(),
                     ).with_retry(retry).with_patch_mismatch(mismatch)
                         .with_failure(crate::tools::runtimes::apply_patch::patch_failure(&parse_error))
                     )
@@ -538,21 +508,15 @@ impl ApplyPatchHandler {
                 .histogram(name, value, &[("outcome", outcome)]);
         }
         result.or_else(|error| {
-            project_patch_error(error, &cancellation, &unattempted, call_id, response_environment_id)
+            project_patch_error(error, &cancellation, &unattempted, call_id)
         })
     }
 }
 
 impl CoreToolRuntime for ApplyPatchHandler {
-    fn cancellation_recovery(
-        &self,
-        result: Option<&serde_json::Value>,
-        error: Option<&str>,
-    ) -> crate::tools::context::ToolEffectRecovery {
-        match result.filter(|value| value["changes_exact"] == true && value["changes"].is_array()) {
-            Some(result) => crate::tools::context::ToolEffectRecovery::committed(result.clone()),
-            None => crate::tools::context::ToolEffectRecovery::unknown(result, error),
-        }
+    fn reported_effects_action(&self, result: &serde_json::Value) -> Option<&'static str> {
+        (result["changes_exact"] == true && result["changes"].is_array())
+            .then_some(crate::tools::parallel::REUSE_COMMITTED_RESULT)
     }
 
     fn native_addition_paths(&self, payload: &ToolPayload) -> Option<Vec<PathBuf>> {
@@ -678,12 +642,9 @@ impl CoreToolRuntime for ApplyPatchHandler {
             .ok_or_else(|| {
                 FunctionCallError::RespondToModel("retained patch environment is not ready".into())
             })?;
-            if environment.environment_id != retry.environment_id
-                || environment.cwd() != &retry.cwd
-                || environment.owner_id() != retry.environment_instance
-            {
+            if environment.cwd() != &retry.cwd {
                 return Err(FunctionCallError::RespondToModel(
-                    "retained patch environment owner or working directory changed".into(),
+                    "retained patch working directory changed".into(),
                 ));
             }
             let receipt = retained

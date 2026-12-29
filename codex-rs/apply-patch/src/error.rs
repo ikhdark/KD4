@@ -245,10 +245,6 @@ impl ApplyPatchFailure {
         Self::new(error, AppliedPatchDelta::empty())
     }
 
-    pub fn delta(&self) -> &AppliedPatchDelta {
-        &self.delta
-    }
-
     pub fn into_parts(self) -> (ApplyPatchError, AppliedPatchDelta) {
         (self.error, *self.delta)
     }

@@ -6,13 +6,12 @@ import type { QueuedSubmission } from "./QueuedSubmission";
 export type ThreadQueueReplaceResponse = {
 /**
  * Acknowledges the replacement. With `operationId`, both the initial reply
- * and retries omit inherited `additionalContext`. With `omitEchoedInput`
- * supported and requested, `input` is empty in the reply only. Use the
+ * and retries omit inherited `additionalContext`. With `omitEchoedInput`,
+ * `input` is empty in the reply only. Use the
  * queue list for the authoritative pending submission.
  */
 queuedSubmission: QueuedSubmission,
 /**
  * One pending submission superseded if its effective input changed, otherwise zero.
- * Absent only when reading a response from a legacy server.
  */
-pendingSubmissionsSuperseded?: number, };
+pendingSubmissionsSuperseded: number, };

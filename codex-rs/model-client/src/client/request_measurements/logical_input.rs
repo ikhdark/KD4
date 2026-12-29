@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use codex_api::ResponsesApiRequest;
 use codex_conversation::context::PromptContextBreakdown;
-use codex_conversation::context::PromptContextCategory;
 use codex_conversation::context::PromptProvenanceSidecar;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ProviderItem;
@@ -321,11 +320,7 @@ fn logical_request_len(
     request: &ResponsesApiRequest,
     input_bytes: usize,
     cancellation: Option<&CancellationToken>,
-    known_len: Option<u64>,
 ) -> serde_json::Result<u64> {
-    if let Some(bytes) = known_len {
-        return Ok(bytes);
-    }
     let envelope = ResponsesApiRequest {
         input: codex_api::ResponsesInput::default(),
         ..request.clone()
@@ -341,7 +336,6 @@ impl ModelRequestMeasurements {
         provenance: &PromptProvenanceSidecar,
         base_instructions: &str,
         cancellation: Option<&CancellationToken>,
-        logical_request_bytes: Option<u64>,
         logical_input_measurements: &LogicalInputMeasurementTicket,
     ) -> serde_json::Result<Self> {
         ensure_measurement_not_cancelled(cancellation)?;
@@ -354,8 +348,7 @@ impl ModelRequestMeasurements {
             .fold(2usize.saturating_add(item_measurements.len().saturating_sub(1)), |bytes, item| {
                 bytes.saturating_add(item.bytes)
             });
-        let logical_request_bytes =
-            logical_request_len(request, input_bytes, cancellation, logical_request_bytes)?;
+        let logical_request_bytes = logical_request_len(request, input_bytes, cancellation)?;
         ensure_measurement_not_cancelled(cancellation)?;
         let items = request.input.iter().collect::<Vec<_>>();
         let mut context = PromptContextBreakdown::from_response_items_with_checkpoint(
@@ -367,7 +360,7 @@ impl ModelRequestMeasurements {
         ensure_measurement_not_cancelled(cancellation)?;
         let tool_schema_breakdown = measure_input_tool_schemas(&request.input, None, cancellation)?;
         if request.text.is_some() {
-            context.record_serialized(PromptContextCategory::OtherInjected, &text);
+            context.record_other_injected(&text);
         }
         Self::from_context(
             logical_request_bytes,
@@ -391,7 +384,6 @@ impl ModelRequestMeasurements {
         cancellation: Option<&CancellationToken>,
         fields: &EncodedRequestFields<'_>,
         input: &[&[u8]],
-        logical_request_bytes: Option<u64>,
     ) -> serde_json::Result<Self> {
         fn field_bytes<'a>(fields: &EncodedRequestFields<'a>, field: &str) -> Option<&'a [u8]> {
             fields.get(field).copied()
@@ -425,10 +417,7 @@ impl ModelRequestMeasurements {
             measure_input_tool_schemas(&request.input, Some(input), cancellation)?;
         let text = field_bytes(fields, "text");
         if request.text.is_some() {
-            context.record_serialized(
-                PromptContextCategory::OtherInjected,
-                text.ok_or_else(|| missing_field("text"))?,
-            );
+            context.record_other_injected(text.ok_or_else(|| missing_field("text"))?);
         }
         let full_prompt_estimated_tokens = independent_encoded_prompt_estimate(
             input_bytes,
@@ -440,7 +429,7 @@ impl ModelRequestMeasurements {
             .map(|item| serialized_digest(item, cancellation))
             .collect::<serde_json::Result<Vec<_>>>()?;
         Self::from_context(
-            logical_request_len(request, input_bytes.len(), cancellation, logical_request_bytes)?,
+            logical_request_len(request, input_bytes.len(), cancellation)?,
             full_prompt_estimated_tokens,
             context,
             tool_schema_breakdown,

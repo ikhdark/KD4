@@ -13,7 +13,6 @@ mod tokenizer;
 
 pub use diagnostics::PYTHON_TRACEBACK_HEADER;
 pub use diagnostics::classify_diagnostic;
-pub use diagnostics::looks_like_validation_command;
 pub use display::DisplayedSourceSpans;
 pub use display::LineMarkedTruncation;
 pub use display::OMITTED_LINES_START;
@@ -31,7 +30,6 @@ pub use tokenizer::SourceFrame;
 pub use tokenizer::model_token_count;
 pub use tokenizer::model_token_count_capped;
 pub use tokenizer::truncate_model_text_at_lines_with_limits;
-pub use tokenizer::truncate_model_text_at_lines_with_recovery;
 pub use tokenizer::truncate_model_text_with_attribution;
 pub use tokenizer::warm_model_tokenizer;
 
@@ -113,7 +111,6 @@ pub fn adaptive_output_budget_description() -> String {
 pub fn resolve_output_limits(
     requested_limit: Option<usize>,
     outcome: OutputOutcome,
-    command_text: Option<&str>,
     output_text: &str,
     hard_limit: usize,
 ) -> OutputLimitResolution {
@@ -129,7 +126,7 @@ pub fn resolve_output_limits(
         normal
     } else {
         resolve_projected_output_limits(
-            requested_limit, outcome, classify_diagnostic(command_text, output_text), hard_limit,
+            requested_limit, outcome, classify_diagnostic(output_text), hard_limit,
         )
     }
 }

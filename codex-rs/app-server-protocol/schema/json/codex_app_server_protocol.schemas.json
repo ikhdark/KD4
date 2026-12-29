@@ -5,63 +5,6 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
-    "AdditionalFileSystemPermissions": {
-      "additionalProperties": false,
-      "properties": {
-        "entries": {
-          "description": "A non-null array replaces legacy `read` and `write`, even when empty. Omission and explicit null both fall back to the legacy fields.",
-          "items": {
-            "$ref": "#/definitions/V2FileSystemSandboxEntry"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "globScanMaxDepth": {
-          "format": "uint",
-          "maximum": 18446744073709551615,
-          "minimum": 1.0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "read": {
-          "description": "This will be removed in favor of `entries`.",
-          "items": {
-            "$ref": "#/definitions/v2/LegacyAppPathString"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "write": {
-          "description": "This will be removed in favor of `entries`.",
-          "items": {
-            "$ref": "#/definitions/v2/LegacyAppPathString"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "AdditionalNetworkPermissions": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
     "AttestationGenerateParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "AttestationGenerateParams",
@@ -214,7 +157,6 @@
           "type": "object"
         },
         {
-          "description": "NEW APIs",
           "properties": {
             "id": {
               "$ref": "#/definitions/v2/RequestId"
@@ -356,56 +298,6 @@
             "params"
           ],
           "title": "Thread/unsubscribeRequest",
-          "type": "object"
-        },
-        {
-          "description": "Acquire a connection-owned out-of-band elicitation lease for the thread.\n\nThis is used by external helpers to pause timeout accounting while a user approval or other elicitation is pending outside the app-server request flow. The response token can only be released by this connection.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "thread/incrementElicitation"
-              ],
-              "title": "Thread/incrementElicitationRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ThreadIncrementElicitationParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Thread/incrementElicitationRequest",
-          "type": "object"
-        },
-        {
-          "description": "Idempotently release a connection-owned out-of-band elicitation lease.\n\nThe caller must provide the server-issued lease token. When the count reaches zero, timeout accounting resumes for the thread.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "thread/decrementElicitation"
-              ],
-              "title": "Thread/decrementElicitationRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ThreadDecrementElicitationParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Thread/decrementElicitationRequest",
           "type": "object"
         },
         {
@@ -1424,30 +1316,6 @@
             },
             "method": {
               "enum": [
-                "plugin/share/checkout"
-              ],
-              "title": "Plugin/share/checkoutRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/PluginShareCheckoutParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Plugin/share/checkoutRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
                 "plugin/share/delete"
               ],
               "title": "Plugin/share/deleteRequestMethod",
@@ -2365,61 +2233,6 @@
           "type": "object"
         },
         {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "account/workspaceMessages/read"
-              ],
-              "title": "Account/workspaceMessages/readRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "anyOf": [
-                {
-                  "type": "null"
-                },
-                {
-                  "maxProperties": 0,
-                  "type": "object"
-                }
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "method"
-          ],
-          "title": "Account/workspaceMessages/readRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "account/sendAddCreditsNudgeEmail"
-              ],
-              "title": "Account/sendAddCreditsNudgeEmailRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/SendAddCreditsNudgeEmailParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Account/sendAddCreditsNudgeEmailRequest",
-          "type": "object"
-        },
-        {
           "description": "Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.",
           "properties": {
             "id": {
@@ -2492,31 +2305,6 @@
             "params"
           ],
           "title": "Command/exec/terminateRequest",
-          "type": "object"
-        },
-        {
-          "description": "Resize a running PTY-backed `command/exec` session by client-supplied `processId`.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "command/exec/resize"
-              ],
-              "title": "Command/exec/resizeRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/CommandExecResizeParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Command/exec/resizeRequest",
           "type": "object"
         },
         {
@@ -2797,28 +2585,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
-          "description": "User chose a persistent network policy rule (allow/deny) for this host.",
-          "properties": {
-            "applyNetworkPolicyAmendment": {
-              "properties": {
-                "network_policy_amendment": {
-                  "$ref": "#/definitions/NetworkPolicyAmendment"
-                }
-              },
-              "required": [
-                "network_policy_amendment"
-              ],
-              "type": "object"
-            }
-          },
-          "required": [
-            "applyNetworkPolicyAmendment"
-          ],
-          "title": "ApplyNetworkPolicyAmendmentCommandExecutionApprovalDecision",
-          "type": "object"
-        },
-        {
           "description": "User denied the command. The agent will continue the turn.",
           "enum": [
             "decline"
@@ -2837,65 +2603,35 @@
     "CommandExecutionRequestApprovalParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
-        "approvalId": {
-          "description": "Unique identifier for this specific approval callback.\n\nOmitted for approval of the command itself. When several callbacks share an `itemId`, use this opaque ID to distinguish them.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "availableDecisions": {
-          "description": "Ordered list of decisions the client may present for this prompt. If supplied, it must contain at least one decision. Omission or null retains legacy defaults; an empty list must never imply approval.",
+          "description": "Ordered list of decisions the client may present for this prompt.",
           "items": {
             "$ref": "#/definitions/CommandExecutionApprovalDecision"
           },
           "minItems": 1,
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "command": {
           "description": "The command to be executed.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "commandActions": {
           "description": "Best-effort parsed command actions for friendly display.",
           "items": {
             "$ref": "#/definitions/v2/CommandAction"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "cwd": {
-          "anyOf": [
+          "allOf": [
             {
               "$ref": "#/definitions/v2/LegacyAppPathString"
-            },
-            {
-              "type": "null"
             }
           ],
           "description": "The command's working directory."
         },
         "itemId": {
           "type": "string"
-        },
-        "networkApprovalContext": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/NetworkApprovalContext"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Optional context for a managed-network approval prompt."
         },
         "proposedExecpolicyAmendment": {
           "anyOf": [
@@ -2908,18 +2644,8 @@
           ],
           "description": "Optional proposed execpolicy amendment to allow similar commands without prompting."
         },
-        "proposedNetworkPolicyAmendments": {
-          "description": "Optional proposed network policy amendments (allow/deny host) for future requests.",
-          "items": {
-            "$ref": "#/definitions/NetworkPolicyAmendment"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
         "reason": {
-          "description": "Optional explanatory reason (e.g. request for network access).",
+          "description": "Optional explanatory reason (e.g. a rule that requires a prompt).",
           "type": [
             "string",
             "null"
@@ -2940,6 +2666,10 @@
         }
       },
       "required": [
+        "availableDecisions",
+        "command",
+        "commandActions",
+        "cwd",
         "itemId",
         "startedAtMs",
         "threadId",
@@ -3056,13 +2786,6 @@
     "FileChangeRequestApprovalParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
-        "grantRoot": {
-          "description": "Legacy root hint. Current patch approvals do not grant directory-wide writes; `acceptForSession` applies only to the approved files.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "itemId": {
           "type": "string"
         },
@@ -3284,29 +3007,29 @@
           ]
         },
         "scannedFileCount": {
-          "default": 0,
-          "description": "Number of indexed files and directories, including entries that did not match. If sent, this count must be at least the number of returned files.",
+          "description": "Number of indexed files and directories, including entries that did not match.",
           "format": "uint",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "totalMatchCount": {
-          "default": 0,
-          "description": "Matches found among scanned entries, before the result limit is applied. If sent, this count must be at least the number of returned files.",
+          "description": "Matches found among scanned entries, before the result limit is applied.",
           "format": "uint",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "walkComplete": {
-          "default": false,
           "description": "False if scanning was skipped or paths were omitted due to limits, cancellation, or errors.",
           "type": "boolean"
         }
       },
       "required": [
-        "files"
+        "files",
+        "scannedFileCount",
+        "totalMatchCount",
+        "walkComplete"
       ],
       "type": "object"
     },
@@ -3371,15 +3094,12 @@
           ]
         },
         "results": {
-          "anyOf": [
+          "allOf": [
             {
               "$ref": "#/definitions/FuzzyFileSearchResponse"
-            },
-            {
-              "type": "null"
             }
           ],
-          "description": "Terminal results are delivered even if best-effort progress updates were lost. Absent only in legacy server payloads; absence does not prove completeness."
+          "description": "Terminal results are delivered even if best-effort progress updates were lost."
         },
         "sessionId": {
           "type": "string"
@@ -3387,6 +3107,7 @@
       },
       "required": [
         "query",
+        "results",
         "sessionId"
       ],
       "title": "FuzzyFileSearchSessionCompletedNotification",
@@ -3486,7 +3207,6 @@
           ]
         },
         "scannedFileCount": {
-          "default": 0,
           "description": "Number of indexed files and directories, including entries that did not match.",
           "format": "uint",
           "maximum": 18446744073709551615,
@@ -3497,7 +3217,6 @@
           "type": "string"
         },
         "totalMatchCount": {
-          "default": 0,
           "description": "Matches found among scanned entries, before the result limit is applied. Zero when the query is empty and results are suppressed.",
           "format": "uint",
           "maximum": 18446744073709551615,
@@ -3505,7 +3224,6 @@
           "type": "integer"
         },
         "walkComplete": {
-          "default": false,
           "description": "True only after scanning and current-query matching finish without omissions. False during matching, or when limits, cancellation or errors interrupt search.",
           "type": "boolean"
         }
@@ -3513,7 +3231,10 @@
       "required": [
         "files",
         "query",
-        "sessionId"
+        "scannedFileCount",
+        "sessionId",
+        "totalMatchCount",
+        "walkComplete"
       ],
       "title": "FuzzyFileSearchSessionUpdatedNotification",
       "type": "object"
@@ -3526,32 +3247,6 @@
         "rawEntries"
       ],
       "type": "string"
-    },
-    "GrantedPermissionProfile": {
-      "additionalProperties": false,
-      "properties": {
-        "fileSystem": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalFileSystemPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "network": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalNetworkPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "type": "object"
     },
     "InitializeCapabilities": {
       "description": "Client-declared capabilities negotiated during initialize.",
@@ -3641,20 +3336,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -4591,52 +4279,6 @@
       "title": "McpServerElicitationRequestResponse",
       "type": "object"
     },
-    "NetworkApprovalContext": {
-      "properties": {
-        "host": {
-          "type": "string"
-        },
-        "protocol": {
-          "$ref": "#/definitions/NetworkApprovalProtocol"
-        }
-      },
-      "required": [
-        "host",
-        "protocol"
-      ],
-      "type": "object"
-    },
-    "NetworkApprovalProtocol": {
-      "enum": [
-        "http",
-        "https",
-        "socks5Tcp",
-        "socks5Udp"
-      ],
-      "type": "string"
-    },
-    "NetworkPolicyAmendment": {
-      "properties": {
-        "action": {
-          "$ref": "#/definitions/NetworkPolicyRuleAction"
-        },
-        "host": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "action",
-        "host"
-      ],
-      "type": "object"
-    },
-    "NetworkPolicyRuleAction": {
-      "enum": [
-        "allow",
-        "deny"
-      ],
-      "type": "string"
-    },
     "OverloadErrorData": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -4662,127 +4304,9 @@
         "serializedRequestQueue",
         "inProcessRequestQueue",
         "inProcessServerRequestQueue",
-        "remoteAppServerEventQueue",
-        "inProcessAppServerEventQueue",
         "inFlightTaskCapacity"
       ],
       "type": "string"
-    },
-    "PermissionGrantScope": {
-      "enum": [
-        "turn",
-        "session"
-      ],
-      "type": "string"
-    },
-    "PermissionsRequestApprovalParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "cwd": {
-          "allOf": [
-            {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/v2/AbsolutePathBuf"
-                }
-              ],
-              "description": "Absolute local working directory for this permission request."
-            },
-            {
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-            }
-          ]
-        },
-        "cwdUri": {
-          "allOf": [
-            {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/v2/PathUri"
-                }
-              ],
-              "description": "The same local working directory as a file URI."
-            },
-            {
-              "format": "uri",
-              "pattern": "^[Ff][Ii][Ll][Ee]:"
-            }
-          ]
-        },
-        "itemId": {
-          "type": "string"
-        },
-        "permissions": {
-          "$ref": "#/definitions/RequestPermissionProfile"
-        },
-        "reason": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "startedAtMs": {
-          "description": "Unix timestamp (in milliseconds) when this approval request started.",
-          "format": "int64",
-          "maximum": 9223372036854775807,
-          "minimum": -9223372036854775808,
-          "type": "integer"
-        },
-        "threadId": {
-          "type": "string"
-        },
-        "turnId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "cwd",
-        "cwdUri",
-        "itemId",
-        "permissions",
-        "startedAtMs",
-        "threadId",
-        "turnId"
-      ],
-      "title": "PermissionsRequestApprovalParams",
-      "type": "object"
-    },
-    "PermissionsRequestApprovalResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "additionalProperties": false,
-      "properties": {
-        "permissions": {
-          "$ref": "#/definitions/GrantedPermissionProfile"
-        },
-        "scope": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/PermissionGrantScope"
-            }
-          ],
-          "default": "turn",
-          "description": "Omission grants permissions for this turn only."
-        }
-      },
-      "required": [
-        "permissions"
-      ],
-      "title": "PermissionsRequestApprovalResponse",
-      "type": "object"
     },
     "RequestId": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -4799,32 +4323,6 @@
       ],
       "description": "A request identifier. Numeric IDs must be integers in the inclusive range -9007199254740991 to 9007199254740991 (JavaScript safe integers). Use a string ID outside this range to preserve identity in JavaScript clients.",
       "title": "RequestId"
-    },
-    "RequestPermissionProfile": {
-      "additionalProperties": false,
-      "properties": {
-        "fileSystem": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalFileSystemPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "network": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalNetworkPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "type": "object"
     },
     "RequestUserInputDisposition": {
       "enum": [
@@ -5662,26 +5160,6 @@
           "properties": {
             "method": {
               "enum": [
-                "model/rerouted"
-              ],
-              "title": "Model/reroutedNotificationMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ModelReroutedNotification"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "title": "Model/reroutedNotification",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "method": {
-              "enum": [
                 "model/verification"
               ],
               "title": "Model/verificationNotificationMethod",
@@ -5736,26 +5214,6 @@
             "params"
           ],
           "title": "WarningNotification",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "method": {
-              "enum": [
-                "deprecationNotice"
-              ],
-              "title": "DeprecationNoticeNotificationMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/DeprecationNoticeNotification"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "title": "DeprecationNoticeNotification",
           "type": "object"
         },
         {
@@ -5850,20 +5308,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -5874,20 +5325,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -5905,20 +5349,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -5936,20 +5373,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         }
@@ -5981,7 +5411,7 @@
       },
       "oneOf": [
         {
-          "description": "NEW APIs Sent when approval is requested for a specific command execution. This request is used for Turns started via turn/start.",
+          "description": "Sent when approval is requested for a specific command execution. This request is used for Turns started via turn/start.",
           "properties": {
             "id": {
               "$ref": "#/definitions/v2/RequestId"
@@ -6081,31 +5511,6 @@
           "type": "object"
         },
         {
-          "description": "Request approval for additional permissions from the user.",
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "item/permissions/requestApproval"
-              ],
-              "title": "Item/permissions/requestApprovalRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/PermissionsRequestApprovalParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Item/permissions/requestApprovalRequest",
-          "type": "object"
-        },
-        {
           "description": "Execute a dynamic tool call on the client.",
           "properties": {
             "id": {
@@ -6187,20 +5592,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -6218,20 +5616,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -6338,16 +5729,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "selectedOptionIndex": {
-          "description": "Zero-based index of an actual displayed choice, never of typed Other text.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "required": [
@@ -6472,11 +5853,11 @@
               "type": "null"
             }
           ],
-          "description": "Absent or null for legacy clients. An interrupted or transport-error disposition is treated as an interruption even if the flag is false. An answered disposition with the flag set is treated as interrupted, not accepted. Timeout, skip and transport failure never imply approval."
+          "description": "Optional; the answers alone decide without it. An interrupted or transport-error disposition is treated as an interruption even if the flag is false. An answered disposition with the flag set is treated as interrupted, not accepted. Timeout, skip and transport failure never imply approval."
         },
         "interrupted": {
           "default": false,
-          "description": "Legacy interruption flag, also a veto on accepting a modern answer.",
+          "description": "Whether the prompt was interrupted; also a veto on accepting an answer.",
           "type": "boolean"
         }
       },
@@ -6485,244 +5866,6 @@
       ],
       "title": "ToolRequestUserInputResponse",
       "type": "object"
-    },
-    "V2FileSystemAccessMode": {
-      "enum": [
-        "read",
-        "write",
-        "deny"
-      ],
-      "type": "string"
-    },
-    "V2FileSystemPath": {
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "properties": {
-            "path": {
-              "$ref": "#/definitions/v2/LegacyAppPathString"
-            },
-            "type": {
-              "enum": [
-                "path"
-              ],
-              "title": "PathV2FileSystemPathType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "path",
-            "type"
-          ],
-          "title": "PathV2FileSystemPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "pattern": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "glob_pattern"
-              ],
-              "title": "GlobPatternV2FileSystemPathType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "pattern",
-            "type"
-          ],
-          "title": "GlobPatternV2FileSystemPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "type": {
-              "enum": [
-                "special"
-              ],
-              "title": "SpecialV2FileSystemPathType",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/definitions/V2FileSystemSpecialPath"
-            }
-          },
-          "required": [
-            "type",
-            "value"
-          ],
-          "title": "SpecialV2FileSystemPath",
-          "type": "object"
-        }
-      ]
-    },
-    "V2FileSystemSandboxEntry": {
-      "additionalProperties": false,
-      "if": {
-        "properties": {
-          "path": {
-            "properties": {
-              "type": {
-                "const": "glob_pattern"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          }
-        },
-        "required": [
-          "path"
-        ]
-      },
-      "properties": {
-        "access": {
-          "$ref": "#/definitions/V2FileSystemAccessMode"
-        },
-        "path": {
-          "$ref": "#/definitions/V2FileSystemPath"
-        }
-      },
-      "required": [
-        "access",
-        "path"
-      ],
-      "then": {
-        "properties": {
-          "access": {
-            "const": "deny"
-          }
-        }
-      },
-      "type": "object"
-    },
-    "V2FileSystemSpecialPath": {
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
-                "root"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "RootV2FileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
-                "minimal"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "MinimalV2FileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
-                "project_roots"
-              ],
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "ProjectRootsV2FileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
-                "tmpdir"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "TmpdirV2FileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
-                "unknown"
-              ],
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "path"
-          ],
-          "title": "UnknownV2FileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "enum": [
-                "current_working_directory"
-              ],
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "CurrentWorkingDirectoryV2FileSystemSpecialPath",
-          "type": "object"
-        }
-      ]
     },
     "W3cTraceContext": {
       "properties": {
@@ -6770,12 +5913,21 @@
         "type": "object"
       },
       "AcceptedFinalMessageOrigin": {
-        "enum": [
-          "assistant_final",
-          "legacy_unphased",
-          "plan"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "assistant_final"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Text of a model that names no message phase.",
+            "enum": [
+              "legacy_unphased"
+            ],
+            "type": "string"
+          }
+        ]
       },
       "Account": {
         "oneOf": [
@@ -6955,14 +6107,14 @@
         "properties": {
           "extends": {
             "default": null,
-            "description": "Parent profile identifier from the selected permissions profile's `extends` setting, when present.",
+            "description": "Always null.",
             "type": [
               "string",
               "null"
             ]
           },
           "id": {
-            "description": "Identifier from `default_permissions` or the implicit built-in default, such as `:workspace` or a user-defined `[permissions.<id>]` profile.",
+            "description": "Name of the built-in profile.",
             "type": "string"
           }
         },
@@ -6970,20 +6122,6 @@
           "id"
         ],
         "type": "object"
-      },
-      "AddCreditsNudgeCreditType": {
-        "enum": [
-          "credits",
-          "usage_limit"
-        ],
-        "type": "string"
-      },
-      "AddCreditsNudgeEmailStatus": {
-        "enum": [
-          "sent",
-          "cooldown_active"
-        ],
-        "type": "string"
       },
       "AdditionalContextEntry": {
         "properties": {
@@ -7621,7 +6759,6 @@
               "unauthorized",
               "badRequest",
               "threadRollbackFailed",
-              "sandboxError",
               "other"
             ],
             "type": "string"
@@ -7758,7 +6895,6 @@
                 "unauthorized",
                 "badRequest",
                 "threadRollbackFailed",
-                "sandboxError",
                 "other",
                 "httpConnectionFailed",
                 "responseStreamConnectionFailed",
@@ -7783,7 +6919,6 @@
                   "unauthorized",
                   "badRequest",
                   "threadRollbackFailed",
-                  "sandboxError",
                   "other",
                   "httpConnectionFailed",
                   "responseStreamConnectionFailed",
@@ -7856,11 +6991,7 @@
       },
       "CollabAgentTool": {
         "enum": [
-          "spawnAgent",
-          "sendInput",
-          "resumeAgent",
-          "wait",
-          "closeAgent"
+          "wait"
         ],
         "type": "string"
       },
@@ -8305,7 +7436,7 @@
           "processId": {
             "allOf": [
               {
-                "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+                "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write` and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
                 "type": [
                   "string",
                   "null"
@@ -8356,36 +7487,6 @@
         "title": "CommandExecParams",
         "type": "object"
       },
-      "CommandExecResizeParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Resize a running PTY-backed `command/exec` session.",
-        "properties": {
-          "processId": {
-            "description": "Client-supplied, connection-scoped `processId` from the original `command/exec` request.",
-            "type": "string"
-          },
-          "size": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/PtyTerminalSize"
-              }
-            ],
-            "description": "New PTY size in character cells."
-          }
-        },
-        "required": [
-          "processId",
-          "size"
-        ],
-        "title": "CommandExecResizeParams",
-        "type": "object"
-      },
-      "CommandExecResizeResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Empty success response for `command/exec/resize`.",
-        "title": "CommandExecResizeResponse",
-        "type": "object"
-      },
       "CommandExecResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "description": "Final buffered result for `command/exec`. Capture describes the process streams, not client receipt. Deltas filtered by `optOutNotificationMethods` are not included in the buffered suffix.",
@@ -8428,7 +7529,7 @@
             "type": "string"
           },
           "stdoutBase64": {
-            "description": "Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy legacy `stdout` projection.",
+            "description": "Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy `stdout`.",
             "not": {
               "pattern": "[^A-Za-z0-9+/=]",
               "type": "string"
@@ -8555,10 +7656,7 @@
         "properties": {
           "decodingLossy": {
             "description": "Whether invalid UTF-8 was replaced while decoding this delta.",
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "delta": {
             "type": "string"
@@ -8567,15 +7665,12 @@
             "type": "string"
           },
           "stream": {
-            "anyOf": [
+            "allOf": [
               {
                 "$ref": "#/definitions/v2/ExecOutputStream"
-              },
-              {
-                "type": "null"
               }
             ],
-            "description": "Origin of this delta; absent only for legacy producers."
+            "description": "Origin of this delta."
           },
           "threadId": {
             "type": "string"
@@ -8585,8 +7680,10 @@
           }
         },
         "required": [
+          "decodingLossy",
           "delta",
           "itemId",
+          "stream",
           "threadId",
           "turnId"
         ],
@@ -8612,7 +7709,7 @@
             ]
           },
           "incarnation": {
-            "description": "Identity of the process owner that observed these facts; absent in legacy records.",
+            "description": "Identity of the process owner that observed these facts; absent when nobody owned the process.",
             "type": [
               "string",
               "null"
@@ -8636,13 +7733,6 @@
             "description": "Existing retained-output locator, when available at delivery time.",
             "type": [
               "string",
-              "null"
-            ]
-          },
-          "sandbox_denied": {
-            "description": "Explicit post-launch denial from the executor, not inferred from exit or text.",
-            "type": [
-              "boolean",
               "null"
             ]
           },
@@ -8678,10 +7768,8 @@
       },
       "CommandExecutionSource": {
         "enum": [
-          "agent",
           "userShell",
-          "unifiedExecStartup",
-          "unifiedExecInteraction"
+          "unifiedExecStartup"
         ],
         "type": "string"
       },
@@ -8810,12 +7898,6 @@
               }
             ]
           },
-          "review_model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "service_tier": {
             "type": [
               "string",
@@ -8922,7 +8004,7 @@
       "ConfigLayerSource": {
         "oneOf": [
           {
-            "description": "Managed config layer from a file (usually `managed_config.toml`).",
+            "description": "Machine-wide config layer. User and project config override it.",
             "properties": {
               "file": {
                 "allOf": [
@@ -9046,7 +8128,7 @@
             "type": "object"
           },
           {
-            "description": "`managed_config.toml` was designed to be a config that was loaded as the last layer on top of everything else. This scheme did not quite work out as intended, but we keep this variant as a \"best effort\" while we phase out `managed_config.toml` in favor of `requirements.toml`.",
+            "description": "Config layer from `managed_config.toml`. It overrides every other layer.",
             "properties": {
               "file": {
                 "$ref": "#/definitions/v2/AbsolutePathBuf"
@@ -9078,18 +8160,6 @@
               "null"
             ]
           },
-          "explainPaths": {
-            "description": "Explain 1–16 dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
-            "items": {
-              "type": "string"
-            },
-            "maxItems": 16,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "includeLayers": {
             "type": "boolean"
           }
@@ -9116,16 +8186,8 @@
             "additionalProperties": {
               "$ref": "#/definitions/v2/ConfigLayerMetadata"
             },
-            "description": "Origin metadata for each effective configuration path. Entries can share the same layer. For selected-path diagnostics, request `explainPaths` instead.",
+            "description": "Origin metadata for each effective configuration path. Entries can share the same layer.",
             "type": "object"
-          },
-          "provenance": {
-            "additionalProperties": true,
-            "description": "Present only for an explainPaths request. Keys are the requested paths.",
-            "type": [
-              "object",
-              "null"
-            ]
           }
         },
         "required": [
@@ -9174,19 +8236,9 @@
             ]
           },
           "allowedSandboxModes": {
-            "description": "Legacy requirements field. KD4 rejects requirements that mandate sandbox modes.",
+            "description": "Contains full access whenever it is present: KD4 refuses other requirements.",
             "items": {
               "$ref": "#/definitions/v2/SandboxMode"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "allowedWindowsSandboxImplementations": {
-            "description": "Legacy field. KD4 rejects Windows sandbox implementation requirements.",
-            "items": {
-              "$ref": "#/definitions/v2/WindowsSandboxSetupMode"
             },
             "type": [
               "array",
@@ -9345,20 +8397,13 @@
               },
               {
                 "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
+                  "not": {
+                    "pattern": "^\\\\\\\\\\?\\\\"
+                  },
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                   "type": "string"
                 },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             ]
           },
@@ -9669,27 +8714,6 @@
         ],
         "type": "string"
       },
-      "DeprecationNoticeNotification": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "details": {
-            "description": "Optional extra guidance, such as migration steps or rationale.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "summary": {
-            "description": "Concise summary of what is deprecated.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "summary"
-        ],
-        "title": "DeprecationNoticeNotification",
-        "type": "object"
-      },
       "DeterministicContinuationClass": {
         "enum": [
           "unchanged_wait",
@@ -9801,54 +8825,18 @@
         "type": "string"
       },
       "ExperimentalFeature": {
-        "if": {
-          "properties": {
-            "stage": {
-              "not": {
-                "const": "beta"
-              }
-            }
-          },
-          "required": [
-            "stage"
-          ]
-        },
         "properties": {
-          "announcement": {
-            "description": "Announcement copy shown to users when the feature is introduced. Null when this feature is not in beta.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "consumer": {
-            "anyOf": [
+            "allOf": [
               {
                 "$ref": "#/definitions/v2/ExperimentalFeatureConsumer"
-              },
-              {
-                "type": "null"
               }
             ],
-            "description": "Which side of the app-server boundary consumes this flag. Optional for clients generated before consumer metadata existed."
+            "description": "Which side of the app-server boundary consumes this flag."
           },
           "defaultEnabled": {
             "description": "Whether this feature is enabled by default.",
             "type": "boolean"
-          },
-          "description": {
-            "description": "Short summary describing what the feature does. Null when this feature is not in beta.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "displayName": {
-            "description": "User-facing display name shown in the experimental features UI. Null when this feature is not in beta.",
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "enabled": {
             "description": "Whether this feature is currently enabled in the loaded config.",
@@ -9868,24 +8856,12 @@
           }
         },
         "required": [
+          "consumer",
           "defaultEnabled",
           "enabled",
           "name",
           "stage"
         ],
-        "then": {
-          "properties": {
-            "announcement": {
-              "type": "null"
-            },
-            "description": {
-              "type": "null"
-            },
-            "displayName": {
-              "type": "null"
-            }
-          }
-        },
         "type": "object"
       },
       "ExperimentalFeatureConsumer": {
@@ -9987,30 +8963,9 @@
       "ExperimentalFeatureStage": {
         "oneOf": [
           {
-            "description": "Feature is available for user testing and feedback.",
-            "enum": [
-              "beta"
-            ],
-            "type": "string"
-          },
-          {
-            "description": "Feature is still being built and not ready for broad use.",
-            "enum": [
-              "underDevelopment"
-            ],
-            "type": "string"
-          },
-          {
             "description": "Feature is production-ready.",
             "enum": [
               "stable"
-            ],
-            "type": "string"
-          },
-          {
-            "description": "Feature is deprecated and should be avoided.",
-            "enum": [
-              "deprecated"
             ],
             "type": "string"
           }
@@ -10087,215 +9042,6 @@
         "title": "FileChangePatchUpdatedNotification",
         "type": "object"
       },
-      "FileSystemAccessMode": {
-        "description": "Access mode for a filesystem entry.\n\nWhen two equally specific entries target the same path, we compare these by conflict precedence rather than by capability breadth: `deny` beats `write`, and `write` beats `read`.",
-        "enum": [
-          "read",
-          "write",
-          "deny"
-        ],
-        "type": "string"
-      },
-      "FileSystemPath_for_AbsolutePathBuf": {
-        "oneOf": [
-          {
-            "properties": {
-              "path": {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
-              },
-              "type": {
-                "enum": [
-                  "path"
-                ],
-                "title": "PathFileSystemPath_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "path",
-              "type"
-            ],
-            "title": "PathFileSystemPath_for_AbsolutePathBuf",
-            "type": "object"
-          },
-          {
-            "description": "A git-style glob pattern. Pattern entries currently support FileSystemAccessMode::Deny only.",
-            "properties": {
-              "pattern": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "glob_pattern"
-                ],
-                "title": "GlobPatternFileSystemPath_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "pattern",
-              "type"
-            ],
-            "title": "GlobPatternFileSystemPath_for_AbsolutePathBuf",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "type": {
-                "enum": [
-                  "special"
-                ],
-                "title": "SpecialFileSystemPath_for_AbsolutePathBufType",
-                "type": "string"
-              },
-              "value": {
-                "$ref": "#/definitions/v2/FileSystemSpecialPath"
-              }
-            },
-            "required": [
-              "type",
-              "value"
-            ],
-            "title": "SpecialFileSystemPath_for_AbsolutePathBuf",
-            "type": "object"
-          }
-        ]
-      },
-      "FileSystemSandboxEntry_for_AbsolutePathBuf": {
-        "if": {
-          "properties": {
-            "path": {
-              "properties": {
-                "type": {
-                  "const": "glob_pattern"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            }
-          },
-          "required": [
-            "path"
-          ]
-        },
-        "properties": {
-          "access": {
-            "$ref": "#/definitions/v2/FileSystemAccessMode"
-          },
-          "path": {
-            "$ref": "#/definitions/v2/FileSystemPath_for_AbsolutePathBuf"
-          }
-        },
-        "required": [
-          "access",
-          "path"
-        ],
-        "then": {
-          "properties": {
-            "access": {
-              "const": "deny"
-            }
-          }
-        },
-        "type": "object"
-      },
-      "FileSystemSpecialPath": {
-        "oneOf": [
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "root"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "title": "RootFileSystemSpecialPath",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "minimal"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "title": "MinimalFileSystemSpecialPath",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "project_roots"
-                ],
-                "type": "string"
-              },
-              "subpath": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "title": "KindFileSystemSpecialPath",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "tmpdir"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "title": "TmpdirFileSystemSpecialPath",
-            "type": "object"
-          },
-          {
-            "description": "WARNING: `:special_path` tokens are part of config compatibility. Do not make older runtimes reject newly introduced tokens. New parser support should be additive, while unknown values must stay representable so config from a newer Codex degrades to warn-and-ignore instead of failing to load. Codex 0.112.0 rejected unknown values here, which broke forward compatibility for newer config. Preserves future special-path tokens so older runtimes can ignore them without rejecting config authored by a newer release.",
-            "properties": {
-              "kind": {
-                "enum": [
-                  "unknown"
-                ],
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              },
-              "subpath": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "path"
-            ],
-            "type": "object"
-          }
-        ]
-      },
       "FileUpdateChange": {
         "properties": {
           "diff": {
@@ -10305,7 +9051,7 @@
             "$ref": "#/definitions/v2/PatchChangeKind"
           },
           "path": {
-            "description": "Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.",
+            "description": "Display spelling. Prefer `pathUri` for non-Unicode native paths.",
             "type": "string"
           },
           "pathUri": {
@@ -10339,7 +9085,7 @@
             "type": "array"
           }
         ],
-        "description": "Backward-compatible API shape for ChatGPT workspace login restrictions."
+        "description": "The ChatGPT workspaces that may log in: one workspace ID, or a list of them."
       },
       "FsChangedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -10383,7 +9129,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10409,7 +9155,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10450,7 +9196,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10497,7 +9243,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10566,14 +9312,14 @@
         "description": "A directory entry returned by `fs/readDirectory`.",
         "properties": {
           "fileName": {
-            "description": "Direct child entry name only, not an absolute or relative path. Names follow the server filesystem's rules (for example, on POSIX a backslash is a literal character, not a separator).",
+            "description": "Direct child entry name only, not an absolute or relative path.",
             "not": {
               "enum": [
                 ".",
                 ".."
               ]
             },
-            "pattern": "^[^/\\u0000]+$",
+            "pattern": "^[^/\\\\\\u0000]+$",
             "type": "string"
           },
           "isDirectory": {
@@ -10661,7 +9407,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10735,7 +9481,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10783,7 +9529,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10902,7 +9648,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -10971,7 +9717,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -11047,7 +9793,7 @@
               {
                 "anyOf": [
                   {
-                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                   },
                   {
                     "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -11188,7 +9934,7 @@
                 "$ref": "#/definitions/v2/RateLimitSnapshot"
               }
             ],
-            "description": "Backward-compatible single-bucket view; mirrors the historical payload."
+            "description": "The bucket the account is charged in first."
           },
           "rateLimitsByLimitId": {
             "additionalProperties": {
@@ -11267,28 +10013,6 @@
           "summary"
         ],
         "title": "GetAccountTokenUsageResponse",
-        "type": "object"
-      },
-      "GetWorkspaceMessagesResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "featureEnabled": {
-            "description": "Whether the workspace-message backend route is available for this client.",
-            "type": "boolean"
-          },
-          "messages": {
-            "description": "Active workspace messages returned by the backend.",
-            "items": {
-              "$ref": "#/definitions/v2/WorkspaceMessage"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "featureEnabled",
-          "messages"
-        ],
-        "title": "GetWorkspaceMessagesResponse",
         "type": "object"
       },
       "GitInfo": {
@@ -11410,20 +10134,13 @@
               "sourcePath": {
                 "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
                 "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
+                  "not": {
+                    "pattern": "^\\\\\\\\\\?\\\\"
+                  },
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                   "type": "string"
                 },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           }
@@ -11616,20 +10333,13 @@
               "sourcePath": {
                 "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
                 "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
+                  "not": {
+                    "pattern": "^\\\\\\\\\\?\\\\"
+                  },
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                   "type": "string"
                 },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           }
@@ -11771,20 +10481,13 @@
               "sourcePath": {
                 "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
                 "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
+                  "not": {
+                    "pattern": "^\\\\\\\\\\?\\\\"
+                  },
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                   "type": "string"
                 },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           }
@@ -12347,7 +11050,7 @@
         "type": "string"
       },
       "LegacySandboxPolicy": {
-        "description": "Output-only compatibility view. The permission profile remains authoritative.",
+        "description": "What clients show of the permission profile.",
         "oneOf": [
           {
             "properties": {
@@ -12363,77 +11066,6 @@
               "type"
             ],
             "title": "DangerFullAccessLegacySandboxPolicy",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "networkAccess": {
-                "type": "boolean"
-              },
-              "type": {
-                "enum": [
-                  "readOnly"
-                ],
-                "title": "ReadOnlyLegacySandboxPolicyType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "networkAccess",
-              "type"
-            ],
-            "title": "ReadOnlyLegacySandboxPolicy",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "networkAccess": {
-                "$ref": "#/definitions/v2/NetworkAccess"
-              },
-              "type": {
-                "enum": [
-                  "externalSandbox"
-                ],
-                "title": "ExternalSandboxLegacySandboxPolicyType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "networkAccess",
-              "type"
-            ],
-            "title": "ExternalSandboxLegacySandboxPolicy",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "excludeTmpdirEnvVar": {
-                "type": "boolean"
-              },
-              "networkAccess": {
-                "type": "boolean"
-              },
-              "type": {
-                "enum": [
-                  "workspaceWrite"
-                ],
-                "title": "WorkspaceWriteLegacySandboxPolicyType",
-                "type": "string"
-              },
-              "writableRoots": {
-                "items": {
-                  "$ref": "#/definitions/v2/AbsolutePathBuf"
-                },
-                "type": "array"
-              }
-            },
-            "required": [
-              "excludeTmpdirEnvVar",
-              "networkAccess",
-              "type",
-              "writableRoots"
-            ],
-            "title": "WorkspaceWriteLegacySandboxPolicy",
             "type": "object"
           }
         ]
@@ -12457,7 +11089,7 @@
                 "type": "null"
               }
             ],
-            "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full` for compatibility. Use `toolsOnly` if resources and resource templates are not needed."
+            "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full`. Use `toolsOnly` if resources and resource templates are not needed."
           },
           "limit": {
             "description": "Maximum servers per page, from 0 to 100. Omission or null means 100; zero is accepted as a one-server page so pagination still makes progress.",
@@ -12594,15 +11226,7 @@
             "type": "array"
           },
           "requestDiagnosticsStatus": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/TurnTimingRequestDiagnosticsStatus"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Older live snapshots omitted this status; absence is not pending."
+            "$ref": "#/definitions/v2/TurnTimingRequestDiagnosticsStatus"
           },
           "responseQueueTimingByAttempt": {
             "additionalProperties": {
@@ -12636,7 +11260,7 @@
                 "type": "null"
               }
             ],
-            "description": "One compatibility receipt, never an additional contribution to the attempt map."
+            "description": "One receipt, never an additional contribution to the attempt map."
           },
           "tokenUsageByAttempt": {
             "additionalProperties": {
@@ -12659,7 +11283,8 @@
           "inFlight",
           "modelEmittedToolCallCount",
           "modelStreamWaitNs",
-          "physicalAttemptIds"
+          "physicalAttemptIds",
+          "requestDiagnosticsStatus"
         ],
         "type": "object"
       },
@@ -12947,61 +11572,6 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "LogoutAccountResponse",
         "type": "object"
-      },
-      "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
-        "description": "Managed filesystem policy. KD4 does not provide sandbox isolation.",
-        "oneOf": [
-          {
-            "description": "Restrict filesystem access to the listed entries. Requires an isolating backend.",
-            "properties": {
-              "entries": {
-                "items": {
-                  "$ref": "#/definitions/v2/FileSystemSandboxEntry_for_AbsolutePathBuf"
-                },
-                "type": "array"
-              },
-              "glob_scan_max_depth": {
-                "format": "uint",
-                "maximum": 18446744073709551615,
-                "minimum": 1.0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "type": {
-                "enum": [
-                  "restricted"
-                ],
-                "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "entries",
-              "type"
-            ],
-            "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
-            "type": "object"
-          },
-          {
-            "description": "Allow all filesystem access.",
-            "properties": {
-              "type": {
-                "enum": [
-                  "unrestricted"
-                ],
-                "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
-            "type": "object"
-          }
-        ]
       },
       "MarketplaceAddParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -13352,13 +11922,13 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "refreshId": {
-            "description": "Identifies this queued batch, not a completed startup. A pending batch may be replaced before a thread applies it. Absent on older servers.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Identifies this queued batch, not a completed startup. A pending batch may be replaced before a thread applies it.",
+            "type": "string"
           }
         },
+        "required": [
+          "refreshId"
+        ],
         "title": "McpServerRefreshResponse",
         "type": "object"
       },
@@ -13392,11 +11962,8 @@
             ]
           },
           "startupAttemptId": {
-            "description": "Matches the initial statuses for this attempt; absent on older servers.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Matches the initial statuses for this attempt.",
+            "type": "string"
           },
           "threadId": {
             "type": [
@@ -13408,7 +11975,8 @@
         "required": [
           "cancelled",
           "failed",
-          "ready"
+          "ready",
+          "startupAttemptId"
         ],
         "title": "McpServerStartupCompletedNotification",
         "type": "object"
@@ -13540,11 +12108,8 @@
             ]
           },
           "startupAttemptId": {
-            "description": "Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID. Absent on older servers.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID.",
+            "type": "string"
           },
           "status": {
             "$ref": "#/definitions/v2/McpServerStartupState"
@@ -13558,6 +12123,7 @@
         },
         "required": [
           "name",
+          "startupAttemptId",
           "status"
         ],
         "title": "McpServerStatusUpdatedNotification",
@@ -13760,7 +12326,7 @@
         "properties": {
           "_meta": true,
           "content": {
-            "description": "Thread items may be reconstructed from older rollout records whose MCP result content was stored as arbitrary JSON. Preserve those records; the direct tool-call response has a separate live content-block contract.",
+            "description": "Arbitrary JSON, as the server returned and the rollout recorded it. The direct tool-call response has a separate content-block contract.",
             "items": true,
             "type": "array"
           },
@@ -14190,7 +12756,7 @@
         "type": "string"
       },
       "MessagePhase": {
-        "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models.",
+        "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and judge by position in the turn.",
         "oneOf": [
           {
             "description": "Mid-turn assistant text (for example preamble/progress narration).\n\nAdditional tool calls or assistant output may follow before turn completion.",
@@ -14224,14 +12790,6 @@
       },
       "Model": {
         "properties": {
-          "additionalSpeedTiers": {
-            "default": [],
-            "description": "Deprecated: use `serviceTiers` instead.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "availabilityNux": {
             "anyOf": [
               {
@@ -14465,41 +13023,6 @@
         "title": "ModelProviderCapabilitiesReadResponse",
         "type": "object"
       },
-      "ModelRerouteReason": {
-        "enum": [
-          "highRiskCyberActivity"
-        ],
-        "type": "string"
-      },
-      "ModelReroutedNotification": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "fromModel": {
-            "type": "string"
-          },
-          "reason": {
-            "$ref": "#/definitions/v2/ModelRerouteReason"
-          },
-          "threadId": {
-            "type": "string"
-          },
-          "toModel": {
-            "type": "string"
-          },
-          "turnId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "fromModel",
-          "reason",
-          "threadId",
-          "toModel",
-          "turnId"
-        ],
-        "title": "ModelReroutedNotification",
-        "type": "object"
-      },
       "ModelSafetyBufferingUpdatedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -14567,19 +13090,10 @@
       "ModelUpgradeInfo": {
         "properties": {
           "migrationMarkdown": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "model": {
             "type": "string"
-          },
-          "modelLink": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "retirementAt": {
             "default": null,
@@ -14591,15 +13105,10 @@
               "integer",
               "null"
             ]
-          },
-          "upgradeCopy": {
-            "type": [
-              "string",
-              "null"
-            ]
           }
         },
         "required": [
+          "migrationMarkdown",
           "model"
         ],
         "type": "object"
@@ -14657,21 +13166,6 @@
         ],
         "type": "string"
       },
-      "NetworkAccess": {
-        "description": "Represents whether outbound network access is available to the agent.",
-        "enum": [
-          "restricted",
-          "enabled"
-        ],
-        "type": "string"
-      },
-      "NetworkSandboxPolicy": {
-        "enum": [
-          "restricted",
-          "enabled"
-        ],
-        "type": "string"
-      },
       "NewThreadModelDefaults": {
         "properties": {
           "model": {
@@ -14711,7 +13205,6 @@
       },
       "NonSteerableTurnKind": {
         "enum": [
-          "review",
           "compact"
         ],
         "type": "string"
@@ -14802,7 +13295,7 @@
                 "description": "Lossless destination identity when `move_path` does not round-trip."
               },
               "move_path": {
-                "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
+                "description": "Display spelling of the rename destination, or null for an in-place update.",
                 "type": [
                   "string",
                   "null"
@@ -14826,6 +13319,28 @@
       },
       "PathUri": {
         "type": "string"
+      },
+      "PermissionProfile": {
+        "description": "Canonical active runtime permissions for a conversation, turn, or command.",
+        "oneOf": [
+          {
+            "description": "Do not apply an outer sandbox.",
+            "properties": {
+              "type": {
+                "enum": [
+                  "disabled"
+                ],
+                "title": "DisabledPermissionProfileType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "DisabledPermissionProfile",
+            "type": "object"
+          }
+        ]
       },
       "PermissionProfileListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -14888,7 +13403,7 @@
             "type": "boolean"
           },
           "description": {
-            "description": "Optional user-facing description for display in clients.",
+            "description": "Always null.",
             "type": [
               "string",
               "null"
@@ -14904,74 +13419,6 @@
           "id"
         ],
         "type": "object"
-      },
-      "PermissionProfile_for_AbsolutePathBuf": {
-        "description": "Canonical active runtime permissions for a conversation, turn, or command.",
-        "oneOf": [
-          {
-            "description": "Managed policy. KD4 rejects profiles that require isolation.",
-            "properties": {
-              "file_system": {
-                "$ref": "#/definitions/v2/ManagedFileSystemPermissions_for_AbsolutePathBuf"
-              },
-              "network": {
-                "$ref": "#/definitions/v2/NetworkSandboxPolicy"
-              },
-              "type": {
-                "enum": [
-                  "managed"
-                ],
-                "title": "ManagedPermissionProfile_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "file_system",
-              "network",
-              "type"
-            ],
-            "title": "ManagedPermissionProfile_for_AbsolutePathBuf",
-            "type": "object"
-          },
-          {
-            "description": "Do not apply an outer sandbox.",
-            "properties": {
-              "type": {
-                "enum": [
-                  "disabled"
-                ],
-                "title": "DisabledPermissionProfile_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "title": "DisabledPermissionProfile_for_AbsolutePathBuf",
-            "type": "object"
-          },
-          {
-            "description": "Filesystem isolation is enforced by an external caller.",
-            "properties": {
-              "network": {
-                "$ref": "#/definitions/v2/NetworkSandboxPolicy"
-              },
-              "type": {
-                "enum": [
-                  "external"
-                ],
-                "title": "ExternalPermissionProfile_for_AbsolutePathBufType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "network",
-              "type"
-            ],
-            "title": "ExternalPermissionProfile_for_AbsolutePathBuf",
-            "type": "object"
-          }
-        ]
       },
       "Personality": {
         "enum": [
@@ -15177,7 +13624,7 @@
                 ]
               },
               {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             ]
           },
@@ -15256,19 +13703,9 @@
               },
               {
                 "items": {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 }
               }
-            ]
-          },
-          "installSuggestionPluginNames": {
-            "description": "Additional uninstalled plugin names that should be returned when present locally. This is used by mention surfaces that intentionally expose install entrypoints.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
             ]
           }
         },
@@ -15483,20 +13920,13 @@
               },
               {
                 "items": {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 }
               }
             ]
           },
-          "forceRefetch": {
-            "description": "Refresh the global remote directory rather than serving a cached snapshot.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "marketplaceKinds": {
-            "description": "Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus the default remote catalog when backend authentication is available.",
+            "description": "Optional marketplace kind filter. When omitted, only local marketplaces are queried.",
             "items": {
               "$ref": "#/definitions/v2/PluginListMarketplaceKind"
             },
@@ -15626,7 +14056,7 @@
                 ]
               },
               {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             ]
           },
@@ -15704,60 +14134,6 @@
           "internal"
         ],
         "type": "string"
-      },
-      "PluginShareCheckoutParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "remotePluginId": {
-            "minLength": 1,
-            "pattern": "^[A-Za-z0-9_~-]+$",
-            "type": "string"
-          }
-        },
-        "required": [
-          "remotePluginId"
-        ],
-        "title": "PluginShareCheckoutParams",
-        "type": "object"
-      },
-      "PluginShareCheckoutResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "marketplaceName": {
-            "type": "string"
-          },
-          "marketplacePath": {
-            "$ref": "#/definitions/v2/AbsolutePathBuf"
-          },
-          "pluginId": {
-            "type": "string"
-          },
-          "pluginName": {
-            "type": "string"
-          },
-          "pluginPath": {
-            "$ref": "#/definitions/v2/AbsolutePathBuf"
-          },
-          "remotePluginId": {
-            "type": "string"
-          },
-          "remoteVersion": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "marketplaceName",
-          "marketplacePath",
-          "pluginId",
-          "pluginName",
-          "pluginPath",
-          "remotePluginId"
-        ],
-        "title": "PluginShareCheckoutResponse",
-        "type": "object"
       },
       "PluginShareContext": {
         "properties": {
@@ -15988,7 +14364,7 @@
                 "$ref": "#/definitions/v2/AbsolutePathBuf"
               },
               {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             ]
           },
@@ -16742,20 +15118,13 @@
               },
               {
                 "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
+                  "not": {
+                    "pattern": "^\\\\\\\\\\?\\\\"
+                  },
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                   "type": "string"
                 },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             ]
           }
@@ -18256,76 +16625,6 @@
         ],
         "type": "string"
       },
-      "SelectedCapabilityRoot": {
-        "additionalProperties": false,
-        "description": "A user-selected local root that can expose one or more runtime capabilities.",
-        "properties": {
-          "id": {
-            "description": "Stable identifier supplied by the capability selection platform.",
-            "type": "string"
-          },
-          "path": {
-            "allOf": [
-              {
-                "allOf": [
-                  {
-                    "$ref": "#/definitions/v2/AbsolutePathBuf"
-                  }
-                ],
-                "description": "Absolute path on the Windows host."
-              },
-              {
-                "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
-                  "type": "string"
-                },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-              }
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "path"
-        ],
-        "type": "object"
-      },
-      "SendAddCreditsNudgeEmailParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "creditType": {
-            "$ref": "#/definitions/v2/AddCreditsNudgeCreditType"
-          }
-        },
-        "required": [
-          "creditType"
-        ],
-        "title": "SendAddCreditsNudgeEmailParams",
-        "type": "object"
-      },
-      "SendAddCreditsNudgeEmailResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "status": {
-            "$ref": "#/definitions/v2/AddCreditsNudgeEmailStatus"
-          }
-        },
-        "required": [
-          "status"
-        ],
-        "title": "SendAddCreditsNudgeEmailResponse",
-        "type": "object"
-      },
       "ServerRequestResolvedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -18431,12 +16730,6 @@
       "SubAgentSource": {
         "oneOf": [
           {
-            "enum": [
-              "compact"
-            ],
-            "type": "string"
-          },
-          {
             "additionalProperties": false,
             "properties": {
               "thread_spawn": {
@@ -18488,24 +16781,11 @@
             ],
             "title": "ThreadSpawnSubAgentSource",
             "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "other": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "other"
-            ],
-            "title": "OtherSubAgentSource",
-            "type": "object"
           }
         ]
       },
       "SurfacedToolResult": {
-        "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
+        "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged to readers of the last message. `value` is never rendered into synthetic assistant prose by the host.",
         "properties": {
           "adapter": {
             "type": "string"
@@ -18884,24 +17164,17 @@
                     "type": "null"
                   }
                 ],
-                "description": "Legacy host-native cwd, present when the terminal cwd can be represented on the app-server host."
+                "description": "Host-native cwd, present when the terminal cwd can be represented on the app-server host."
               },
               {
                 "not": {
-                  "anyOf": [
-                    {
-                      "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                    },
-                    {
-                      "not": {
-                        "pattern": "^\\\\\\\\\\?\\\\"
-                      },
-                      "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                    }
-                  ],
+                  "not": {
+                    "pattern": "^\\\\\\\\\\?\\\\"
+                  },
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                   "type": "string"
                 },
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             ]
           },
@@ -19192,57 +17465,14 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "turnId": {
-            "description": "Accepted compaction turn ID, also used by its lifecycle notifications. Older servers can omit it.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "description": "Accepted compaction turn ID, also used by its lifecycle notifications.",
+            "type": "string"
           }
         },
+        "required": [
+          "turnId"
+        ],
         "title": "ThreadCompactStartResponse",
-        "type": "object"
-      },
-      "ThreadDecrementElicitationParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Parameters for `thread/decrementElicitation`.",
-        "properties": {
-          "leaseId": {
-            "description": "`leaseId` returned by the successful increment on this same connection.",
-            "type": "string"
-          },
-          "threadId": {
-            "description": "Thread on which the lease was acquired.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "leaseId",
-          "threadId"
-        ],
-        "title": "ThreadDecrementElicitationParams",
-        "type": "object"
-      },
-      "ThreadDecrementElicitationResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Response for `thread/decrementElicitation`.",
-        "properties": {
-          "count": {
-            "description": "Current active out-of-band elicitation lease count after the idempotent release.",
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": "integer"
-          },
-          "paused": {
-            "description": "Whether timeout accounting remains paused after releasing the lease.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "count",
-          "paused"
-        ],
-        "title": "ThreadDecrementElicitationResponse",
         "type": "object"
       },
       "ThreadDeleteParams": {
@@ -19402,7 +17632,7 @@
               },
               {
                 "items": {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 }
               }
             ]
@@ -19495,7 +17725,7 @@
           "permissionProfile": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/PermissionProfile_for_AbsolutePathBuf"
+                "$ref": "#/definitions/v2/PermissionProfile"
               }
             ],
             "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
@@ -19542,63 +17772,14 @@
         "type": "object"
       },
       "ThreadHistoryMode": {
-        "description": "History contract reported to clients that predate the single durable store.",
+        "description": "How the history of a thread is stored. KD4 has one way; the frontend compares this value with others that only its own servers use.",
         "enum": [
-          "legacy",
-          "paginated"
+          "legacy"
         ],
         "type": "string"
       },
       "ThreadId": {
         "type": "string"
-      },
-      "ThreadIncrementElicitationParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Parameters for `thread/incrementElicitation`.",
-        "properties": {
-          "holdDispatch": {
-            "default": false,
-            "description": "Also hold new tool handler admissions until this lease is released.",
-            "type": "boolean"
-          },
-          "threadId": {
-            "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired. A new request acquires a distinct lease. If the result cannot be recovered, close the logical connection to release its leases before trying again.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "threadId"
-        ],
-        "title": "ThreadIncrementElicitationParams",
-        "type": "object"
-      },
-      "ThreadIncrementElicitationResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Response for `thread/incrementElicitation`.",
-        "properties": {
-          "count": {
-            "description": "Active out-of-band elicitation lease count at acquisition, including the new lease.",
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 1.0,
-            "type": "integer"
-          },
-          "leaseId": {
-            "description": "Server-issued token that uniquely identifies this lease within the connection.",
-            "type": "string"
-          },
-          "paused": {
-            "description": "Whether timeout accounting is paused after acquiring the lease.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "count",
-          "leaseId",
-          "paused"
-        ],
-        "title": "ThreadIncrementElicitationResponse",
-        "type": "object"
       },
       "ThreadInjectItemsParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -19751,7 +17932,7 @@
                 "type": "string"
               },
               "isTurnStart": {
-                "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+                "description": "True for a receipted turn start, false for a steer, absent for input without a receipt.",
                 "type": [
                   "boolean",
                   "null"
@@ -19993,12 +18174,7 @@
                 ]
               },
               "source": {
-                "allOf": [
-                  {
-                    "$ref": "#/definitions/v2/CommandExecutionSource"
-                  }
-                ],
-                "default": "agent"
+                "$ref": "#/definitions/v2/CommandExecutionSource"
               },
               "status": {
                 "$ref": "#/definitions/v2/CommandExecutionStatus"
@@ -20028,6 +18204,7 @@
               "commandActions",
               "cwd",
               "id",
+              "source",
               "status",
               "type"
             ],
@@ -20242,33 +18419,15 @@
                 "description": "Unique identifier for this collab tool call.",
                 "type": "string"
               },
-              "model": {
-                "description": "Model requested for the spawned agent, when applicable.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "prompt": {
-                "description": "Prompt text sent as part of the collab tool call, when available.",
+                "description": "Always null: waiting sends no text. Clients require the key.",
                 "type": [
                   "string",
                   "null"
                 ]
-              },
-              "reasoningEffort": {
-                "anyOf": [
-                  {
-                    "$ref": "#/definitions/v2/ReasoningEffort"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Reasoning effort requested for the spawned agent, when applicable."
               },
               "receiverThreadIds": {
-                "description": "Thread ID of the receiving agent, when applicable. In case of spawn operation, this corresponds to the newly spawned agent.",
+                "description": "Thread IDs of the agents whose results the call received.",
                 "items": {
                   "type": "string"
                 },
@@ -20419,33 +18578,6 @@
           },
           {
             "properties": {
-              "durationMs": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 0,
-                "type": "integer"
-              },
-              "id": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "sleep"
-                ],
-                "title": "SleepThreadItemType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "durationMs",
-              "id",
-              "type"
-            ],
-            "title": "SleepThreadItem",
-            "type": "object"
-          },
-          {
-            "properties": {
               "error": true,
               "id": {
                 "type": "string"
@@ -20515,54 +18647,6 @@
               "type"
             ],
             "title": "ImageGenerationThreadItem",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "review": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "enteredReviewMode"
-                ],
-                "title": "EnteredReviewModeThreadItemType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "review",
-              "type"
-            ],
-            "title": "EnteredReviewModeThreadItem",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "review": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "exitedReviewMode"
-                ],
-                "title": "ExitedReviewModeThreadItemType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "review",
-              "type"
-            ],
-            "title": "ExitedReviewModeThreadItem",
             "type": "object"
           },
           {
@@ -21486,7 +19570,7 @@
             ]
           },
           "omitEchoedInput": {
-            "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",
+            "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Omitted, null or false echoes the input.",
             "type": [
               "boolean",
               "null"
@@ -21525,25 +19609,18 @@
       "ThreadQueueReplaceReceipt": {
         "properties": {
           "pendingSubmissionsSuperseded": {
-            "description": "Original pending-submission supersession count; absent on legacy servers.",
-            "enum": [
-              0,
-              1,
-              null
-            ],
+            "description": "Original pending-submission supersession count.",
             "format": "uint8",
-            "maximum": 255,
+            "maximum": 1.0,
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "queuedSubmissionId": {
             "type": "string"
           }
         },
         "required": [
+          "pendingSubmissionsSuperseded",
           "queuedSubmissionId"
         ],
         "type": "object"
@@ -21552,19 +19629,11 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "pendingSubmissionsSuperseded": {
-            "description": "One pending submission superseded if its effective input changed, otherwise zero. Absent only when reading a response from a legacy server.",
-            "enum": [
-              0,
-              1,
-              null
-            ],
+            "description": "One pending submission superseded if its effective input changed, otherwise zero.",
             "format": "uint8",
-            "maximum": 255,
+            "maximum": 1.0,
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "queuedSubmission": {
             "allOf": [
@@ -21572,10 +19641,11 @@
                 "$ref": "#/definitions/v2/QueuedSubmission"
               }
             ],
-            "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput` supported and requested, `input` is empty in the reply only. Use the queue list for the authoritative pending submission."
+            "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput`, `input` is empty in the reply only. Use the queue list for the authoritative pending submission."
           }
         },
         "required": [
+          "pendingSubmissionsSuperseded",
           "queuedSubmission"
         ],
         "title": "ThreadQueueReplaceResponse",
@@ -22020,7 +20090,7 @@
               },
               {
                 "items": {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 }
               }
             ]
@@ -22114,7 +20184,7 @@
           "permissionProfile": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/PermissionProfile_for_AbsolutePathBuf"
+                "$ref": "#/definitions/v2/PermissionProfile"
               }
             ],
             "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
@@ -22162,7 +20232,7 @@
       },
       "ThreadRollbackParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Deprecated: `thread/rollback`.",
+        "description": "Drops the newest instruction turns of a thread.",
         "properties": {
           "expectedTurnId": {
             "allOf": [
@@ -22442,9 +20512,7 @@
           "appServer",
           "custom",
           "subAgent",
-          "subAgentCompact",
           "subAgentThreadSpawn",
-          "subAgentOther",
           "unknown"
         ],
         "type": "string"
@@ -22549,7 +20617,7 @@
               },
               {
                 "items": {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 }
               }
             ]
@@ -22566,16 +20634,6 @@
                 "type": "dangerFullAccess"
               },
               null
-            ]
-          },
-          "selectedCapabilityRoots": {
-            "description": "Capability roots selected for this thread by the hosting platform.",
-            "items": {
-              "$ref": "#/definitions/v2/SelectedCapabilityRoot"
-            },
-            "type": [
-              "array",
-              "null"
             ]
           },
           "serviceName": {
@@ -22662,7 +20720,7 @@
           "permissionProfile": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/PermissionProfile_for_AbsolutePathBuf"
+                "$ref": "#/definitions/v2/PermissionProfile"
               }
             ],
             "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
@@ -23227,7 +21285,7 @@
             "type": "integer"
           },
           "reported_receipts": {
-            "description": "Whole usage objects received. None preserves legacy coverage uncertainty.",
+            "description": "Whole usage objects received. None means their number is unknown.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -23839,7 +21897,7 @@
                 "type": "null"
               }
             ],
-            "description": "Versioned declared-scope verdict, independent of diagnostic severity. Missing on older records means unavailable, never inferred complete."
+            "description": "Versioned declared-scope verdict, independent of diagnostic severity. Missing means unavailable, never inferred complete."
           },
           "validationUncertainty": {
             "anyOf": [
@@ -23944,35 +22002,9 @@
                 "type": "null"
               }
             ],
-            "description": "Absent in older records. Final-specific observations, not task acceptance."
+            "description": "Final-specific observations, not task acceptance."
           }
         },
-        "type": "object"
-      },
-      "TurnFinalRenderAck": {
-        "properties": {
-          "canonicalSha256": {
-            "type": "string"
-          },
-          "clientId": {
-            "type": "string"
-          },
-          "clockDomain": {
-            "type": "string"
-          },
-          "renderedAtMs": {
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "canonicalSha256",
-          "clientId",
-          "clockDomain",
-          "renderedAtMs"
-        ],
         "type": "object"
       },
       "TurnFinalTail": {
@@ -24026,17 +22058,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "nativeRenderAck": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/TurnFinalRenderAck"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Requires a capable native client. Server writer receipts are NOT render acknowledgments and cannot populate this field."
-          },
           "reconciledHostMs": {
             "description": "Host observation of the admitted final candidate, not proof that every user obligation or external evidence source was reconciled.",
             "format": "uint64",
@@ -24046,17 +22067,6 @@
               "integer",
               "null"
             ]
-          },
-          "requiredEvidence": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/TurnRequiredEvidenceFrontier"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Unknown unless an authoritative task oracle supplies required evidence; never substitute the most recent tool, status call, or plan completion."
           },
           "sourceCallId": {
             "type": [
@@ -24201,36 +22211,6 @@
           "turnId"
         ],
         "title": "TurnPlanUpdatedNotification",
-        "type": "object"
-      },
-      "TurnRequiredEvidenceFrontier": {
-        "properties": {
-          "availableHostMs": {
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "provenance": {
-            "type": "string"
-          },
-          "resultIds": {
-            "description": "Oracle-owned references; not final-answer prose.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "sourceSnapshot": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "availableHostMs",
-          "provenance",
-          "resultIds",
-          "sourceSnapshot"
-        ],
         "type": "object"
       },
       "TurnStartCancelParams": {
@@ -24526,7 +22506,7 @@
               },
               {
                 "items": {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 }
               }
             ]
@@ -24912,7 +22892,7 @@
                 "type": "null"
               }
             ],
-            "description": "Accepted answer identity frozen after completion hooks and pending-input admission. Some with no message explicitly means no accepted answer; absence is legacy unknown. This is not the last visible/partial message."
+            "description": "Accepted answer identity frozen after completion hooks and pending-input admission. Some with no message explicitly means no accepted answer; absence means unknown. This is not the last visible/partial message."
           },
           "inclusiveDurationMs": {
             "format": "uint64",
@@ -24945,19 +22925,19 @@
           "measurementEvidence": {
             "anyOf": [
               {
-                "$ref": "#/definitions/v2/TurnTimingMeasurementEvidenceSchema"
+                "$ref": "#/definitions/v2/TurnTimingMeasurementEvidenceV1Schema"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Versioned identity-backed output/context evidence and explicit request classifications. Absence is legacy unknown, never a measured zero."
+            "description": "Versioned identity-backed output/context evidence and explicit request classifications. Absence means unknown, never a measured zero."
           },
           "milestones": {
             "$ref": "#/definitions/v2/TurnTimingMilestones"
           },
           "modelRequestHistoryTruncated": {
-            "description": "True qualifies all history-derived purpose, failure, wait-signature and nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.",
+            "description": "True qualifies all history-derived purpose, failure, wait-signature and nonprogress aggregates as retained-tail lower bounds. None means unknown.",
             "type": [
               "boolean",
               "null"
@@ -24999,8 +22979,7 @@
               "inputTokens": 0,
               "logicalGenerations": 0,
               "reasoningTokens": 0,
-              "totalTokens": 0,
-              "visibleOutputTokens": 0
+              "totalTokens": 0
             },
             "description": "Provider usage observed on generations with no recorded progress kinds and unchanged relevant state. A changed next action alone is not progress under this predicate; useful inference or diagnosis may still occur. Final-answer publication is excluded. This observational diagnostic is neither measured avoidable savings nor authority to stop a turn."
           },
@@ -25064,7 +23043,7 @@
                 "type": "null"
               }
             ],
-            "description": "Scheduling cause, not an acceptance verdict. Absent on older records."
+            "description": "Scheduling cause, not an acceptance verdict."
           },
           "terminalPublicationDurationExcluded": {
             "description": "Frozen-core duration excludes subsequent detail export and event enqueue; it is not a client-delivery or terminal-publication latency measurement.",
@@ -25422,13 +23401,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "batchingAdviceCount": {
-            "default": 0,
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
           "clockRegressionCount": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -25533,7 +23505,7 @@
           },
           "logicalGenerationCount": {
             "default": 0,
-            "description": "Logical workflow generations. `model_request_count` remains the authoritative physical transport-attempt aggregate in timing schema 34+: each identity is counted once at transport entry, including internal auth retries. This does not prove provider receipt. Older schemas may count only the first dispatch/readiness in a sampling row.",
+            "description": "Logical workflow generations. `model_request_count` remains the authoritative physical transport-attempt aggregate: each identity is counted once at transport entry, including internal auth retries. This does not prove provider receipt.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -25576,12 +23548,6 @@
           "ownerDrainedContinuationCount": {
             "default": 0,
             "description": "Continuations drained and recorded by their code-mode owner.",
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "permissionWaitCount": {
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -25868,7 +23834,6 @@
           "mcpElicitationWaitCount",
           "modelRequestCount",
           "modelRetryCount",
-          "permissionWaitCount",
           "saturationCount",
           "toolCallCount",
           "userInputWaitCount"
@@ -25986,33 +23951,8 @@
           "id": {
             "type": "string"
           },
-          "inputIdentity": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "kind": {
             "$ref": "#/definitions/v2/TurnTimingDependencyNodeKind"
-          },
-          "necessity": {
-            "description": "Explicit referenced assessment, never inferred from equal identities.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "necessityEvidence": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "repeatOf": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "samplingRequestId": {
             "type": [
@@ -26026,12 +23966,6 @@
             "minimum": 0,
             "type": [
               "integer",
-              "null"
-            ]
-          },
-          "workIdentity": {
-            "type": [
-              "string",
               "null"
             ]
           }
@@ -26161,7 +24095,7 @@
             ]
           },
           "expectedUsageCount": {
-            "description": "Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
+            "description": "Expected physical usage reports. Absent when model request history is truncated; token totals then cover retained history only, not the whole turn.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -26213,13 +24147,6 @@
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
-          },
-          "visibleOutputTokens": {
-            "description": "Deprecated compatibility remainder; never add it to the canonical field.",
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": "integer"
           }
         },
         "required": [
@@ -26227,8 +24154,7 @@
           "inputTokens",
           "logicalGenerations",
           "reasoningTokens",
-          "totalTokens",
-          "visibleOutputTokens"
+          "totalTokens"
         ],
         "type": "object"
       },
@@ -26473,7 +24399,7 @@
             "type": "integer"
           },
           "expectedUsageCount": {
-            "description": "Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
+            "description": "Expected physical usage reports. Absent when model request history is truncated; token totals then cover retained history only, not the whole turn.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -26552,14 +24478,6 @@
           },
           "totalTokens": {
             "default": 0,
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "visibleOutputTokens": {
-            "default": 0,
-            "description": "Deprecated compatibility remainder; never add it to the canonical field.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -26705,36 +24623,6 @@
         ],
         "type": "object"
       },
-      "TurnTimingLegacyArchiveEvidenceSchema": {
-        "properties": {
-          "schemaVersion": {
-            "type": "null"
-          },
-          "toolTimingOverflow": {
-            "additionalProperties": true,
-            "type": "object"
-          }
-        },
-        "required": [
-          "toolTimingOverflow"
-        ],
-        "type": "object"
-      },
-      "TurnTimingLegacyProcessWaitEvidenceSchema": {
-        "properties": {
-          "processWaitAttribution": {
-            "additionalProperties": true,
-            "type": "object"
-          },
-          "schemaVersion": {
-            "type": "null"
-          }
-        },
-        "required": [
-          "processWaitAttribution"
-        ],
-        "type": "object"
-      },
       "TurnTimingLocal": {
         "properties": {
           "compactionUnionNs": {
@@ -26814,19 +24702,6 @@
           "startupPrewarmWaitUnionNs"
         ],
         "type": "object"
-      },
-      "TurnTimingMeasurementEvidenceSchema": {
-        "anyOf": [
-          {
-            "$ref": "#/definitions/v2/TurnTimingMeasurementEvidenceV1Schema"
-          },
-          {
-            "$ref": "#/definitions/v2/TurnTimingLegacyArchiveEvidenceSchema"
-          },
-          {
-            "$ref": "#/definitions/v2/TurnTimingLegacyProcessWaitEvidenceSchema"
-          }
-        ]
       },
       "TurnTimingMeasurementEvidenceV1Schema": {
         "properties": {
@@ -27383,7 +25258,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "description": "Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for older records or attempts that never dispatched.",
+            "description": "Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for attempts that never dispatched.",
             "type": "object"
           },
           "streamDeliveryByAttempt": {
@@ -27402,17 +25277,17 @@
                 "type": "null"
               }
             ],
-            "description": "Compatibility view of one receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`."
+            "description": "One receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`."
           },
           "tokenUsageByAttempt": {
             "additionalProperties": {
               "$ref": "#/definitions/v2/TurnTimingProviderTokenUsage"
             },
-            "description": "Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the compatibility receipt below.",
+            "description": "Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the single `tokenUsage` receipt below.",
             "type": "object"
           },
           "tokenUsagePhysicalAttemptId": {
-            "description": "Owner of the compatibility `tokenUsage` receipt when observed. Absent for legacy or unattributed usage.",
+            "description": "Owner of the `tokenUsage` receipt when observed. Absent for unattributed usage.",
             "type": [
               "string",
               "null"
@@ -27666,21 +25541,13 @@
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
-          },
-          "visibleOutputTokens": {
-            "description": "Deprecated compatibility remainder. Not a final-answer text count; consult coverage and the canonical optional field before interpreting it.",
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": "integer"
           }
         },
         "required": [
           "cachedInputTokens",
           "inputTokens",
           "reasoningTokens",
-          "totalTokens",
-          "visibleOutputTokens"
+          "totalTokens"
         ],
         "type": "object"
       },
@@ -27995,10 +25862,10 @@
                 "type": "null"
               }
             ],
-            "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence is legacy unknown; idle time is never a blocking wait."
+            "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence means unknown; idle time is never a blocking wait."
           },
           "clockDomainId": {
-            "description": "Absent for clocks without proven alignment (including legacy records).",
+            "description": "Absent for clocks without proven alignment.",
             "type": [
               "string",
               "null"
@@ -28015,7 +25882,7 @@
             "type": "boolean"
           },
           "coverageIncludingCoarseComplete": {
-            "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent for legacy records; independent of exact `coverage_complete`.",
+            "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent when not recorded; independent of exact `coverage_complete`.",
             "type": [
               "boolean",
               "null"
@@ -28116,7 +25983,7 @@
           },
           "deliveredAtMs": {
             "default": null,
-            "description": "Historical relay-completion boundary. This predates persistence timing and therefore does not prove that the output reached conversation history or the rollout recorder.",
+            "description": "The relay finished with the output. This does not prove that the output reached conversation history or the rollout recorder.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -28218,7 +26085,7 @@
           },
           "lifecycleEvents": {
             "default": [],
-            "description": "Exact event-site lifecycle records. Older timestamp fields remain as compatibility projections of these boundaries.",
+            "description": "Exact event-site lifecycle records. The timestamp fields above are the same boundaries, one value each.",
             "items": {
               "$ref": "#/definitions/v2/TurnTimingToolLifecycleEvent"
             },
@@ -28456,32 +26323,6 @@
               "integer",
               "null"
             ]
-          },
-          "workspaceEvidenceBeforeCacheHit": {
-            "default": null,
-            "description": "Whether the pre-handler workspace identity came from the latest authoritative capture instead of running a fresh capture.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "workspaceEvidenceBeforeMs": {
-            "default": null,
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "workspaceEvidenceBeforeTimedOutGitDependencies": {
-            "default": [],
-            "description": "Git dependencies that crossed the bounded capture deadline during a fresh pre-handler workspace capture.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           }
         },
         "required": [
@@ -28657,7 +26498,7 @@
           },
           "measurementAvailable": {
             "default": true,
-            "description": "False when a legacy record omitted the entire closure ledger. Its zero counts and incomplete verdict are unavailable evidence, not observations.",
+            "description": "False when a record has no closure ledger at all. Its zero counts and incomplete verdict are unavailable evidence, not observations.",
             "type": "boolean"
           },
           "orphanCalls": {
@@ -28718,7 +26559,7 @@
         "type": "object"
       },
       "TurnTimingToolDurationsNs": {
-        "description": "Native-precision durations, alongside legacy millisecond projections.",
+        "description": "Native-precision durations, next to the same durations in milliseconds.",
         "properties": {
           "authorizationStateCoordination": {
             "format": "uint64",
@@ -28872,15 +26713,6 @@
               "integer",
               "null"
             ]
-          },
-          "workspaceEvidenceBefore": {
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
           }
         },
         "type": "object"
@@ -28906,12 +26738,6 @@
             "default": {}
           },
           "reentryCount": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "retryCount": {
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -28993,12 +26819,6 @@
             "description": "True only for observed capture loss; false is not proof of full capture.",
             "type": "boolean"
           },
-          "failedChecks": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
           "pendingChecks": {
             "description": "Checks with no terminal observation at settlement, not live operations.",
             "items": {
@@ -29015,7 +26835,6 @@
         },
         "required": [
           "captureIncomplete",
-          "failedChecks",
           "pendingChecks",
           "version"
         ],
@@ -29414,60 +27233,6 @@
           }
         },
         "type": "object"
-      },
-      "WindowsSandboxSetupMode": {
-        "enum": [
-          "elevated",
-          "unelevated"
-        ],
-        "type": "string"
-      },
-      "WorkspaceMessage": {
-        "properties": {
-          "archivedAt": {
-            "description": "Unix timestamp (in seconds) when the message was archived.",
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": -9223372036854775808,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "createdAt": {
-            "description": "Unix timestamp (in seconds) when the message was created.",
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": -9223372036854775808,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "messageBody": {
-            "type": "string"
-          },
-          "messageId": {
-            "type": "string"
-          },
-          "messageType": {
-            "$ref": "#/definitions/v2/WorkspaceMessageType"
-          }
-        },
-        "required": [
-          "messageBody",
-          "messageId",
-          "messageType"
-        ],
-        "type": "object"
-      },
-      "WorkspaceMessageType": {
-        "enum": [
-          "headline",
-          "announcement",
-          "unknown"
-        ],
-        "type": "string"
       },
       "WorkspaceRouting": {
         "properties": {

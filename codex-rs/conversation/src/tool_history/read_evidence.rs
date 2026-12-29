@@ -1,6 +1,6 @@
 //! Project recorded read coverage without opening or refreshing the source.
 
-mod status_page;
+mod recorded_reads;
 mod worker;
 
 use codex_tool_artifacts::ToolOutputSelectorResult;
@@ -8,7 +8,7 @@ use codex_tool_artifacts::ToolOutputSelectorStatus;
 use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use serde_json::Value;
 
-pub use status_page::ReadStatusQuery;
+pub use recorded_reads::RecordedRead;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceAttribution {
@@ -185,7 +185,7 @@ pub(super) fn insert_selector_evidence(
     }
 }
 
-pub(super) const FORGOTTEN_COVERAGE: &str = "forgotten_coverage";
+const FORGOTTEN_COVERAGE: &str = "forgotten_coverage";
 
 pub(super) fn recovered_byte_range(selector: &Value) -> Option<(u64, u64)> {
     if selector["kind"] != "bytes" {

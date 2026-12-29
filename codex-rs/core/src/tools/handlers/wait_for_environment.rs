@@ -74,25 +74,25 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
                 &step_context.environments,
                 &cancellation_token,
             ).await;
-            let environment = match ready {
-                Ok(Some(environment)) => environment,
-                Ok(None) => return Err(super::read_tool_output::settled_recovery_failure(
+            match ready {
+                Ok(Some(_)) => Ok(boxed_tool_output(JsonToolOutput::new(json!({"status": "ready"})))),
+                Ok(None) => Err(super::read_tool_output::settled_recovery_failure(
                     FunctionCallError::RespondToModel("No local execution environment is available.".into()),
                 )),
-                Err(error) => return Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                Err(error) => Ok(boxed_tool_output(FunctionToolOutput::from_text(
                     format!("The local execution environment is unavailable: {error}"),
                     Some(false),
                 ))),
-            };
-            Ok(boxed_tool_output(JsonToolOutput::new(json!({
-                "environment_id": environment.environment_id,
-                "status": "ready",
-            }))))
+            }
         })
     }
 }
 
 impl CoreToolRuntime for WaitForEnvironmentHandler {
+    fn only_observes(&self, _payload: &ToolPayload) -> bool {
+        true
+    }
+
     fn delegates_workspace_admission(&self) -> bool {
         // The already-started environment owns readiness and startup admission.
         // Do not retain a checkout lease while only observing that owner.

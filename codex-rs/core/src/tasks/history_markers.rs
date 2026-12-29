@@ -3,7 +3,6 @@
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 
-use crate::config::Config;
 use crate::context::ContextualUserFragment;
 use codex_protocol::protocol::TurnAbortReason;
 use crate::session::turn_context::TurnContext;
@@ -11,30 +10,9 @@ use crate::tasks::Session;
 use std::sync::Arc;
 use tracing::warn;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InterruptedTurnHistoryMarker {
-    Disabled,
-    Developer,
-}
-
-impl InterruptedTurnHistoryMarker {
-    pub(crate) fn from_config(config: &Config) -> Self {
-        if config.agent_interrupt_message_enabled {
-            Self::Developer
-        } else {
-            Self::Disabled
-        }
-    }
-}
-
 /// Synthetic boundary for a snapshot copied mid-turn.
-pub(crate) fn interrupted_turn_history_marker(
-    marker: InterruptedTurnHistoryMarker,
-) -> Option<ResponseItem> {
-    turn_boundary_history_marker(
-        marker,
-        FORKED_MID_TURN,
-    )
+pub(crate) fn interrupted_turn_history_marker() -> ResponseItem {
+    turn_boundary_history_marker(FORKED_MID_TURN)
 }
 
 const FORKED_MID_TURN: &str = "This fork copied a turn in progress. The boundary does not mean the source stopped or the user interrupted it. Reconcile uncertain effects with the owner before continuing; do not duplicate live work or reuse source process handles.";
@@ -42,32 +20,20 @@ const FORKED_MID_TURN: &str = "This fork copied a turn in progress. The boundary
 /// Marker for a resumed rollout whose last turn recorded neither a completion
 /// nor an interruption. Preserve the recorded evidence without inventing a
 /// user interruption or claiming that no work occurred.
-pub(crate) fn unfinished_turn_history_marker(
-    marker: InterruptedTurnHistoryMarker,
-    without_result: &[&str],
-) -> Option<ResponseItem> {
+pub(crate) fn unfinished_turn_history_marker(without_result: &[&str]) -> ResponseItem {
     let guidance = crate::context::TurnAborted::unfinished_guidance(without_result);
-    turn_boundary_history_marker(marker, &guidance)
+    turn_boundary_history_marker(&guidance)
 }
 
-pub(super) fn turn_boundary_history_marker(
-    marker: InterruptedTurnHistoryMarker,
-    developer_guidance: &str,
-) -> Option<ResponseItem> {
-    match marker {
-        InterruptedTurnHistoryMarker::Disabled => None,
-        InterruptedTurnHistoryMarker::Developer => {
-            let marker = crate::context::TurnAborted::new(developer_guidance);
-            Some(ResponseItem::Message {
-                id: None,
-                role: "developer".to_string(),
-                content: vec![ContentItem::InputText {
-                    text: marker.render(),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
+pub(super) fn turn_boundary_history_marker(developer_guidance: &str) -> ResponseItem {
+    ResponseItem::Message {
+        id: None,
+        role: "developer".to_string(),
+        content: vec![ContentItem::InputText {
+            text: crate::context::TurnAborted::new(developer_guidance).render(),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
     }
 }
 
@@ -77,31 +43,28 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         unsaved_records: &mut Vec<String>,
         abort_reason: &Option<TurnAbortReason>,
+        stopped_agents: &[String],
     ) {
         let history_marker = if matches!(
             *abort_reason,
             Some(TurnAbortReason::Interrupted | TurnAbortReason::SessionShutdown)
         ) {
-            let mode = InterruptedTurnHistoryMarker::from_config(turn_context.config.as_ref());
-            if matches!(mode, InterruptedTurnHistoryMarker::Disabled) {
-                None
+            let history = self.clone_history().await;
+            let plan = self.services.plan_store.snapshot().await;
+            let mut pending = history.tool_history_state_ref().pending_operation_calls();
+            pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
+            let guidance = if *abort_reason == Some(TurnAbortReason::SessionShutdown) {
+                crate::context::TurnAborted::shutdown_guidance(
+                    history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending,
+                )
             } else {
-                let history = self.clone_history().await;
-                let plan = self.services.plan_store.snapshot().await;
-                let mut pending = history.tool_history_state_ref().pending_operation_calls();
-                pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
-                let guidance = if *abort_reason == Some(TurnAbortReason::SessionShutdown) {
-                    crate::context::TurnAborted::shutdown_guidance(
-                        history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending,
-                    )
-                } else {
-                    let running = self.services.unified_exec_manager.running_handles().await;
-                    crate::context::TurnAborted::interrupted_guidance(
-                        history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
-                    )
-                };
-                turn_boundary_history_marker(mode, &guidance)
-            }
+                let running = self.services.unified_exec_manager.running_handles().await;
+                crate::context::TurnAborted::interrupted_guidance(
+                    history.raw_items(), plan.as_ref(), &turn_context.sub_id, &pending, &running,
+                    &crate::session::turn_execution::bounded_path_list(stopped_agents),
+                )
+            };
+            Some(turn_boundary_history_marker(&guidance))
         } else {
             None
         };

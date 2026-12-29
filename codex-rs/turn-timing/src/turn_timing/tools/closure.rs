@@ -141,9 +141,8 @@ impl ToolClosureLedger {
         &mut self,
         call_id: &str,
         sampling_generation_id: &SamplingGenerationId,
-        source: TurnTimingToolCallSource,
     ) -> bool {
-        let duplicate = self.has_accepted_call(call_id, sampling_generation_id, source);
+        let duplicate = self.has_accepted_call(call_id, sampling_generation_id, TurnTimingToolCallSource::Direct);
         if duplicate {
             self.duplicate_call_id_count = self.duplicate_call_id_count.saturating_add(1);
         }
@@ -447,17 +446,13 @@ impl TurnTimingState {
         accepted
     }
 
-    pub fn reject_duplicate_tool_call_id_if_accepted(
-        &self,
-        call_id: &str,
-        source: TurnTimingToolCallSource,
-    ) -> bool {
+    pub fn reject_duplicate_tool_call_id_if_accepted(&self, call_id: &str) -> bool {
         let mut state = self.state();
         let sampling_generation_id = state.current_generation_id();
         let duplicate =
             state
                 .tool_closure
-                .reject_duplicate_call_id(call_id, &sampling_generation_id, source);
+                .reject_duplicate_call_id(call_id, &sampling_generation_id);
         drop(state);
         if duplicate {
             self.signal_tool_closure_changed();

@@ -27,6 +27,8 @@ use super::retained_receipt::durable_evidence_note;
 
 const RETRY_UNSENT_INPUT_ONLY: &str =
     "Only this unsent input can be retried on the same handle if stdin remains available. Do not relaunch the command.";
+const CORRECT_REFUSED_INPUT: &str =
+    "The process was not touched. Correct this call on the same handle, or pass live_operations[0].arguments to manage_process to collect output. Do not start the command again while this one runs.";
 const COLLECT_EXISTING_OPERATION: &str =
     "Pass live_operations[0].arguments unchanged to manage_process to collect the existing operation. Do not resend input or launch a replacement command. A retired handle is not proof of rollback.";
 
@@ -34,7 +36,7 @@ const RECOVER_PROCESS_RECEIPT: &str =
     "Pass details.passive_poll.arguments unchanged to manage_process to look for the receipt. A live owner was not confirmed. Do not resend input or restart the command.";
 
 fn write_stdin_failed(err: impl std::fmt::Display) -> String {
-    format!("write_stdin failed: {err}")
+    format!("manage_process failed: {err}")
 }
 
 pub(super) async fn stdin_failure(
@@ -46,14 +48,11 @@ pub(super) async fn stdin_failure(
     bound: Option<tokio::time::Instant>,
 ) -> FunctionCallError {
     let mut failure = match code {
-        ToolFailureCode::RetryableFailure | ToolFailureCode::StaleInput => {
+        ToolFailureCode::RetryableFailure | ToolFailureCode::StaleInput | ToolFailureCode::InvalidInput => {
             ToolFailure::no_effects(code, message)
         }
         _ => ToolFailure::new(code, message),
     };
-    if code == ToolFailureCode::InvalidInput {
-        failure.effects = codex_protocol::tool_failure::ToolEffectsState::None;
-    }
     use crate::tools::command_output_artifact::RawOutputArtifact;
 
     let observed = bounded_failure_read(
@@ -78,7 +77,11 @@ pub(super) async fn stdin_failure(
     let mut details = serde_json::json!({"output_reference": reference});
     let next_action = if let Some(operation) = live_operation {
         failure.live_operations.push(operation);
-        if failure.retry_safe { RETRY_UNSENT_INPUT_ONLY } else { COLLECT_EXISTING_OPERATION }
+        match code {
+            _ if failure.retry_safe => RETRY_UNSENT_INPUT_ONLY,
+            ToolFailureCode::InvalidInput => CORRECT_REFUSED_INPUT,
+            _ => COLLECT_EXISTING_OPERATION,
+        }
     } else {
         // Passive receipt lookup can still use the exact identity. It is not
         // a live operation or authority to retry an effect-bearing request.
@@ -104,7 +107,6 @@ pub(super) struct DispatchedInteraction<'a> {
     /// Whether this call was meant to change the process's input.
     pub(super) input_operation: bool,
     pub(super) input_dispatched: bool,
-    pub(super) quiet_on_success: bool,
     pub(super) failure_bound: Option<tokio::time::Instant>,
 }
 
@@ -219,7 +221,6 @@ async fn failed_process_receipt(
     // The manager returned the original observation, possibly
     // after acknowledging bytes. Its registered watcher owns
     // terminal ledger and cumulative artifact publication.
-    output.quiet_on_success = interaction.quiet_on_success;
     if interaction.wait_for_output {
         output.wall_time = interaction.passive_wait_started.elapsed();
     }
@@ -228,7 +229,7 @@ async fn failed_process_receipt(
             if let Some(cwd) = session.services.command_execution
                 .process_local_cwd(args.session_id, incarnation).await
             {
-                attach_search_advisories(&mut output, &cwd, turn, /*workspace*/ None).await;
+                attach_search_advisories(&mut output, &cwd, /*workspace*/ None).await;
             }
         }).await;
     } else {

@@ -2,7 +2,6 @@ use crate::decision::Decision;
 use crate::error::Error;
 use crate::error::Result;
 use crate::executable_name::executable_lookup_key;
-use crate::network_rule::NetworkRule;
 use crate::rule::PatternToken;
 use crate::rule::PrefixPattern;
 use crate::rule::PrefixRule;
@@ -18,17 +17,9 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-type HeuristicsFallback<'a> = Option<&'a dyn Fn(&[String]) -> Decision>;
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MatchOptions {
-    pub resolve_host_executables: bool,
-}
-
 #[derive(Clone)]
 pub struct Policy {
     rules_by_program: MultiMap<String, RuleRef>,
-    network_rules: Vec<NetworkRule>,
     basename_rules: MultiMap<String, RuleRef>,
     host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
     // Identities are valid while the corresponding Arcs are retained by the indexes.
@@ -47,7 +38,6 @@ impl fmt::Debug for Policy {
         formatter
             .debug_struct("Policy")
             .field("rules_by_program", &self.rules_by_program)
-            .field("network_rules", &self.network_rules)
             .field("basename_rules", &self.basename_rules)
             .field("host_executables_by_name", &self.host_executables_by_name)
             .field("managed_basename_rules", &managed_rules)
@@ -57,31 +47,17 @@ impl fmt::Debug for Policy {
 
 impl Policy {
     pub fn new(rules_by_program: MultiMap<String, RuleRef>) -> Self {
-        Self::from_parts(rules_by_program, Vec::new(), HashMap::new())
+        Self::from_shared_parts(rules_by_program, Arc::new(HashMap::new()))
     }
 
     /// `host_executables_by_name` keys must use native executable identity: on Windows,
     /// lowercase names without .exe/.cmd/.bat/.com; elsewhere, exact basenames.
-    pub fn from_parts(
-        rules_by_program: MultiMap<String, RuleRef>,
-        network_rules: Vec<NetworkRule>,
-        host_executables_by_name: HashMap<String, Arc<[AbsolutePathBuf]>>,
-    ) -> Self {
-        Self::from_shared_parts(
-            rules_by_program,
-            network_rules,
-            Arc::new(host_executables_by_name),
-        )
-    }
-
     pub(crate) fn from_shared_parts(
         rules_by_program: MultiMap<String, RuleRef>,
-        network_rules: Vec<NetworkRule>,
         host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
     ) -> Self {
         Self::from_parts_with_authority(
             rules_by_program,
-            network_rules,
             host_executables_by_name,
             &HashSet::new(),
         )
@@ -89,7 +65,6 @@ impl Policy {
 
     fn from_parts_with_authority(
         mut rules_by_program: MultiMap<String, RuleRef>,
-        network_rules: Vec<NetworkRule>,
         host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
         managed: &HashSet<usize>,
     ) -> Self {
@@ -116,15 +91,12 @@ impl Policy {
                 }
             }
         }
-        if cfg!(windows) {
-            for (_, rules) in basename_rules.iter_all_mut() {
-                // Stable sort: preserve declaration order within an exact spelling.
-                rules.sort_by(|first, second| first.program().cmp(second.program()));
-            }
+        for (_, rules) in basename_rules.iter_all_mut() {
+            // Stable sort: preserve declaration order within an exact spelling.
+            rules.sort_by(|first, second| first.program().cmp(second.program()));
         }
         Self {
             rules_by_program,
-            network_rules,
             basename_rules,
             host_executables_by_name,
             managed_basename_rules,
@@ -137,10 +109,6 @@ impl Policy {
 
     pub fn rules(&self) -> &MultiMap<String, RuleRef> {
         &self.rules_by_program
-    }
-
-    pub fn network_rules(&self) -> &[NetworkRule] {
-        &self.network_rules
     }
 
     pub fn get_allowed_prefixes(&self) -> Vec<Vec<String>> {
@@ -164,7 +132,7 @@ impl Policy {
         prefixes
     }
 
-    pub fn add_prefix_rule(&mut self, prefix: &[String], decision: Decision) -> Result<()> {
+    pub fn add_allow_prefix_rule(&mut self, prefix: &[String]) -> Result<()> {
         let (first_token, rest) = prefix
             .split_first()
             .ok_or_else(|| Error::InvalidPattern("prefix cannot be empty".to_string()))?;
@@ -180,7 +148,7 @@ impl Policy {
                 first: Arc::from(first_token.as_str()),
                 rest: rest.into(),
             },
-            decision,
+            decision: Decision::Allow,
             justification: None,
         });
 
@@ -214,9 +182,6 @@ impl Policy {
             }
         }
 
-        let mut combined_network_rules = self.network_rules.clone();
-        combined_network_rules.extend(overlay.network_rules.iter().cloned());
-
         let mut host_executables_by_name = self.host_executables_by_name.clone();
         if !overlay.host_executables_by_name.is_empty() {
             Arc::make_mut(&mut host_executables_by_name).extend(
@@ -239,35 +204,30 @@ impl Policy {
         );
         Self::from_parts_with_authority(
             combined_rules,
-            combined_network_rules,
             host_executables_by_name,
             &managed,
         )
     }
 
-    pub fn check_with_options<F>(
+    pub fn check<F>(
         &self,
         cmd: &[String],
         heuristics_fallback: &F,
-        options: &MatchOptions,
     ) -> Evaluation
     where
         F: Fn(&[String]) -> Decision,
     {
-        let matched_rules =
-            self.matches_for_command_with_options(cmd, Some(heuristics_fallback), options);
-        Evaluation::from_matches(matched_rules)
+        Evaluation::from_matches(self.matches_for_command(cmd, heuristics_fallback))
     }
 
-    /// Checks a nonempty command collection with executable resolution options.
+    /// Checks a nonempty command collection.
     ///
     /// # Panics
     /// Panics if `commands` is empty.
-    pub fn check_multiple_with_options<Commands, F>(
+    pub fn check_multiple<Commands, F>(
         &self,
         commands: Commands,
         heuristics_fallback: &F,
-        options: &MatchOptions,
     ) -> Evaluation
     where
         Commands: IntoIterator,
@@ -276,42 +236,52 @@ impl Policy {
     {
         let matched_rules: Vec<RuleMatch> = commands
             .into_iter()
-            .flat_map(|command| {
-                self.matches_for_command_with_options(
-                    command.as_ref(),
-                    Some(heuristics_fallback),
-                    options,
-                )
-            })
+            .flat_map(|command| self.matches_for_command(command.as_ref(), heuristics_fallback))
             .collect();
 
         Evaluation::from_matches(matched_rules)
     }
 
-    /// Returns matching rules for the given command. If no rules match and
-    /// `heuristics_fallback` is provided, returns a single
-    /// `HeuristicsRuleMatch` with the decision rendered by
-    /// `heuristics_fallback`.
-    ///
-    /// If `heuristics_fallback.is_some()`, then the returned vector is
-    /// guaranteed to be non-empty.
-    pub fn matches_for_command_with_options(
+    /// Whether any rule asks or forbids, so that [`Self::hold_back`] can change an evaluation.
+    pub fn can_hold_back(&self) -> bool {
+        self.rules_by_program
+            .iter_all()
+            .flat_map(|(_, rules)| rules)
+            .any(|rule| rule.decision != Decision::Allow)
+    }
+
+    /// Adds the rules that ask about or forbid one of `recognized`, the commands that a script
+    /// seems to start. That is enough to hold the script back, but not to allow it.
+    pub fn hold_back(&self, evaluation: Evaluation, recognized: &[Vec<String>]) -> Evaluation {
+        let mut matched_rules = evaluation.matched_rules;
+        for command in recognized {
+            self.visit_matches(command, |rule, resolved| {
+                if rule.decision != Decision::Allow {
+                    matched_rules.push(rule.materialize_match(command, resolved));
+                }
+                false
+            });
+        }
+        Evaluation::from_matches(matched_rules)
+    }
+
+    /// Returns matching rules for the given command. If no rules match, returns
+    /// a single `HeuristicsRuleMatch` with the decision rendered by
+    /// `heuristics_fallback`, so the returned vector is never empty.
+    fn matches_for_command(
         &self,
         cmd: &[String],
-        heuristics_fallback: HeuristicsFallback<'_>,
-        options: &MatchOptions,
+        heuristics_fallback: &impl Fn(&[String]) -> Decision,
     ) -> Vec<RuleMatch> {
         let mut matched_rules = Vec::new();
-        self.visit_matches(cmd, options, |rule, resolved| {
+        self.visit_matches(cmd, |rule, resolved| {
             matched_rules.push(rule.materialize_match(cmd, resolved));
             false
         });
-        if matched_rules.is_empty()
-            && let Some(fallback) = heuristics_fallback
-        {
+        if matched_rules.is_empty() {
             matched_rules.push(RuleMatch::HeuristicsRuleMatch {
                 command: cmd.to_vec(),
-                decision: fallback(cmd),
+                decision: heuristics_fallback(cmd),
             });
         }
         matched_rules
@@ -321,7 +291,6 @@ impl Policy {
     pub(crate) fn visit_matches(
         &self,
         cmd: &[String],
-        options: &MatchOptions,
         mut visit: impl FnMut(&PrefixRule, Option<&AbsolutePathBuf>) -> bool,
     ) -> bool {
         let Some(first) = cmd.first() else {
@@ -337,9 +306,6 @@ impl Policy {
                     }
                 }
             }
-        }
-        if !options.resolve_host_executables {
-            return matched;
         }
         // Rules for the resolved executable apply alongside exact-spelling rules,
         // so an allow rule for one spelling cannot shadow a stricter rule for the
@@ -376,12 +342,7 @@ impl Policy {
             // Extensionless aliases keep their existing behavior. Explicit suffixes
             // only match that suffix, even though the host-path gate shares an alias.
             let name = rule.program();
-            let applicable = if cfg!(windows) {
-                name.eq_ignore_ascii_case(filename) || name.eq_ignore_ascii_case(&basename)
-            } else {
-                name == filename
-            };
-            if applicable
+            if (name.eq_ignore_ascii_case(filename) || name.eq_ignore_ascii_case(&basename))
                 && (host_matches || self.managed_basename_rules.contains(&rule_id(rule)))
                 && rule.pattern.matches_args(&cmd[1..])
             {

@@ -1,4 +1,4 @@
-//! Authenticate logical and legacy payloads under read limits and writer locks.
+//! Authenticate logical and raw payloads under read limits and writer locks.
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     LOGICAL_ARTIFACT_METADATA_VERSION, LogicalArtifactMetadata, LogicalArtifactSegment,
     MAX_RAW_OUTPUT_ARTIFACT_BYTES, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
-    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, RawCaptureMetadata, ReadToolOutputError,
+    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, RAW_CAPTURE_METADATA_VERSION, RawCaptureMetadata, ReadToolOutputError,
     STREAMING_ARTIFACT_BUFFER_BYTES, ToolOutputArtifactId, logical_metadata_path,
     logical_segment_path, logical_transaction_path, open_regular_artifact,
 };
@@ -162,7 +162,7 @@ pub(crate) fn load_logical_metadata_with_observation(
     let raw_capture = match metadata_bytes {
         Ok(bytes) => {
             if let Ok(raw) = serde_json::from_slice::<RawCaptureMetadata>(&bytes) {
-                if !matches!(raw.raw_capture_version, 1 | 2) {
+                if raw.raw_capture_version != RAW_CAPTURE_METADATA_VERSION {
                     return Err(ReadToolOutputError::Io(
                         "unsupported raw capture metadata version".to_string(),
                     ));
@@ -234,8 +234,7 @@ pub(crate) fn load_logical_metadata_with_observation(
     }
     let sha256 = hex::encode(Sha256::digest(&contents));
     if let Some(raw) = &raw_capture
-        && raw.raw_capture_version == 2
-        && raw.retained_sha256.as_deref() != Some(sha256.as_str())
+        && raw.retained_sha256 != sha256
     {
         return Err(ReadToolOutputError::Corrupt(
             "raw capture SHA identity does not match metadata".into(),
@@ -243,16 +242,9 @@ pub(crate) fn load_logical_metadata_with_observation(
     }
     let metadata = LogicalArtifactMetadata {
         // Zero is an internal-only marker, never a persisted logical format.
-        // A legacy raw receipt can be checked against an independent expected
-        // digest, but cannot authenticate original bytes by ID alone.
-        version: if raw_capture
-            .as_ref()
-            .is_some_and(|raw| raw.raw_capture_version == 2)
-        {
-            LOGICAL_ARTIFACT_METADATA_VERSION
-        } else {
-            0
-        },
+        // A log without its producer's digest can be checked against an
+        // independent expected digest, but its ID alone authenticates nothing.
+        version: if raw_capture.is_some() { LOGICAL_ARTIFACT_METADATA_VERSION } else { 0 },
         artifact_id: id.to_string(),
         canonical_kind: CanonicalToolResultKind::Bytes,
         canonical_sha256: sha256.clone(),
@@ -311,9 +303,8 @@ pub(crate) fn visit_logical_range(
         if let Some(limit) = read_limit {
             limit.check_cancelled()?;
         }
-        // Validate size and read bytes through the same opened regular file.
-        // Snapshot recovery used to open every segment once for validation and
-        // again for delivery, including for a one-byte requested selection.
+        // Validate size and read bytes through the same opened regular file, so
+        // that a selection of one byte does not open every segment twice.
         let segment_path = logical_segment_path(path, segment.index);
         let (mut file, actual_bytes) = open_regular_artifact(&segment_path)?;
         file.try_lock_shared()

@@ -205,7 +205,6 @@ impl PluginsManager {
         if let Some(analytics_events_client) = analytics_events_client {
             analytics_events_client.track_plugin_install_failed(
                 self.telemetry_metadata_for_plugin_id_async(plugin_id).await,
-                codex_analytics::PluginInstallSource::Manual,
                 error_type.to_string(),
             );
         }

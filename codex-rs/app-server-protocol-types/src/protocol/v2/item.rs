@@ -20,8 +20,7 @@ pub use codex_extension_items::web_search::WebSearchItem;
 pub use codex_protocol::items::ContextCompactionSource;
 pub use codex_protocol::items::ContextCompactionStatus;
 use codex_protocol::models::MessagePhase;
-use codex_protocol::openai_models::ReasoningEffort;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -44,16 +43,6 @@ pub use file_change::FileUpdateChange;
 pub use file_change::PatchApplyStatus;
 pub use file_change::PatchChangeKind;
 
-// Historical messages from older peers can include retired selections.
-// Keep this compatibility confined to returned items, never submitted input.
-fn deserialize_message_content<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<UserInput>, D::Error> {
-    let mut content = JsonValue::deserialize(deserializer)?;
-    codex_protocol::user_input::discard_retired_selections(Some(&mut content));
-    serde_json::from_value(content).map_err(serde::de::Error::custom)
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[ts(tag = "type")]
@@ -64,11 +53,10 @@ pub enum ThreadItem {
     UserMessage {
         id: String,
         client_id: Option<String>,
-        /// True for a receipted turn start, false for a steer, absent for legacy input.
+        /// True for a receipted turn start, false for a steer, absent for input without a receipt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         is_turn_start: Option<bool>,
-        #[serde(deserialize_with = "deserialize_message_content")]
         content: Vec<UserInput>,
     },
     #[serde(rename_all = "camelCase")]
@@ -119,7 +107,7 @@ pub enum ThreadItem {
         /// The command to be executed.
         command: String,
         /// The command's working directory.
-        cwd: LegacyAppPathString,
+        cwd: ApiPathString,
         /// Identifier for the underlying PTY process (when available).
         process_id: Option<String>,
         /// Model-visible exec call that owns a nested code-mode command.
@@ -138,7 +126,6 @@ pub enum ThreadItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         execution_id: Option<String>,
-        #[serde(default)]
         source: CommandExecutionSource,
         status: CommandExecutionStatus,
         /// A best-effort parsing of the command to understand the action(s) it will perform.
@@ -213,15 +200,10 @@ pub enum ThreadItem {
         status: CollabAgentToolCallStatus,
         /// Thread ID of the agent issuing the collab request.
         sender_thread_id: String,
-        /// Thread ID of the receiving agent, when applicable. In case of spawn operation,
-        /// this corresponds to the newly spawned agent.
+        /// Thread IDs of the agents whose results the call received.
         receiver_thread_ids: Vec<String>,
-        /// Prompt text sent as part of the collab tool call, when available.
+        /// Always null: waiting sends no text. Clients require the key.
         prompt: Option<String>,
-        /// Model requested for the spawned agent, when applicable.
-        model: Option<String>,
-        /// Reasoning effort requested for the spawned agent, when applicable.
-        reasoning_effort: Option<ReasoningEffort>,
         /// Last known status of the target agents, when available.
         agents_states: HashMap<String, CollabAgentState>,
     },
@@ -238,29 +220,10 @@ pub enum ThreadItem {
     #[ts(rename_all = "camelCase")]
     ImageView {
         id: String,
-        path: LegacyAppPathString,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    Sleep {
-        id: String,
-        #[ts(type = "number")]
-        duration_ms: u64,
+        path: ApiPathString,
     },
     #[schemars(schema_with = "image_generation_item_schema")]
     ImageGeneration(ImageGenerationItem),
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    EnteredReviewMode {
-        id: String,
-        review: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    ExitedReviewMode {
-        id: String,
-        review: String,
-    },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     ContextCompaction {
@@ -336,9 +299,6 @@ impl ThreadItem {
             | ThreadItem::CollabAgentToolCall { id, .. }
             | ThreadItem::SubAgentActivity { id, .. }
             | ThreadItem::ImageView { id, .. }
-            | ThreadItem::Sleep { id, .. }
-            | ThreadItem::EnteredReviewMode { id, .. }
-            | ThreadItem::ExitedReviewMode { id, .. }
             | ThreadItem::ContextCompaction { id, .. } => id,
             ThreadItem::WebSearch(item) => &item.id,
             ThreadItem::ImageGeneration(item) => &item.id,

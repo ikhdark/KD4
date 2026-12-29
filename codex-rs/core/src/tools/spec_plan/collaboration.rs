@@ -1,18 +1,13 @@
 use crate::agent::task_capabilities::TypedToolClass;
-use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolInvocation;
 use crate::tools::exposure::AgentSurfaceStage;
 use codex_tools::builtin_specs::SpawnAgentToolOptions;
-use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_v2::AbandonAgentTaskHandler;
-use crate::tools::handlers::multi_agents_v2::AgentLockHandler;
 use crate::tools::handlers::multi_agents_v2::AmendAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::GetAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::GetAgentPartialResultHandler;
-use crate::tools::handlers::multi_agents_v2::GroupAgentFindingsHandler;
 use crate::tools::handlers::multi_agents_v2::PublishAgentPartialResultHandler;
-use crate::tools::handlers::multi_agents_v2::DeclareEditIntentsHandler;
 use crate::tools::handlers::multi_agents_v2::InterruptAgentHandler;
 use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
@@ -36,15 +31,8 @@ use super::CoreToolPlanContext;
 use super::PlannedTools;
 use tracing::warn;
 
+const MULTI_AGENT_V2_NAMESPACE: &str = "agents";
 const MULTI_AGENT_V2_NAMESPACE_DESCRIPTION: &str = "Coordinate agents and their tasks.";
-
-pub(super) fn wait_agent_timeout_options(turn_context: &TurnContext) -> WaitAgentTimeoutOptions {
-    WaitAgentTimeoutOptions {
-        default_timeout_ms: turn_context.config.multi_agent_v2.default_wait_timeout_ms,
-        min_timeout_ms: turn_context.config.multi_agent_v2.min_wait_timeout_ms,
-        max_timeout_ms: turn_context.config.multi_agent_v2.max_wait_timeout_ms,
-    }
-}
 
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]
 pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
@@ -56,114 +44,86 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
         // Agent coordination is a core-owned top-level control: the model
         // spawns, messages and waits for agents directly, never from a cell.
         let exposure = ToolExposure::DirectModelOnly;
-        let tool_namespace = active_collaboration_namespace(turn_context, agent_surface_stage);
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(AgentLockHandler { worker }, tool_namespace),
-            exposure,
-            TypedToolClass::AgentCommunication,
-        );
         if can_spawn {
             planned_tools.add_arc_with_exposure_and_authorization_class(
                 multi_agent_v2_handler(
                     SpawnAgentHandlerV2::new(SpawnAgentToolOptions {
-                        hide_agent_metadata: turn_context
-                            .config
-                            .multi_agent_v2
-                            .hide_spawn_agent_metadata,
-                        usage_hint_text: turn_context
-                            .config
-                            .multi_agent_v2
-                            .usage_hint_text
-                            .clone(),
                         single_assignment_only: !context.exposure_identity.spawn_batch_available,
                     }),
-                    tool_namespace,
                 ),
                 exposure,
                 TypedToolClass::RootTaskControl,
             );
         }
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(SendMessageHandlerV2, tool_namespace),
+            multi_agent_v2_handler(SendMessageHandlerV2),
             exposure,
             TypedToolClass::AgentCommunication,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(FollowupTaskHandlerV2, tool_namespace),
+            multi_agent_v2_handler(FollowupTaskHandlerV2),
             exposure,
             TypedToolClass::RootTaskControl,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(
-                WaitAgentHandlerV2::new(context.wait_agent_timeouts, worker),
-                tool_namespace,
+                WaitAgentHandlerV2::new(worker),
             ),
             exposure,
             TypedToolClass::AgentCommunication,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(InterruptAgentHandler, tool_namespace),
+            multi_agent_v2_handler(InterruptAgentHandler),
             exposure,
             TypedToolClass::RootTaskControl,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(ListAgentsHandlerV2, tool_namespace),
+            multi_agent_v2_handler(ListAgentsHandlerV2),
             exposure,
             TypedToolClass::AgentCommunication,
         );
         if agent_surface_stage != AgentSurfaceStage::TypedAdministration {
             return;
         }
-        // Accepted from older threads, not offered (`native_tools::ACCEPTED_ONLY`).
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(DeclareEditIntentsHandler, tool_namespace),
+            multi_agent_v2_handler(GetAgentTaskHandler { worker }),
             exposure,
             TypedToolClass::OwnTask,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(GetAgentTaskHandler { worker }, tool_namespace),
+            multi_agent_v2_handler(GetAgentPartialResultHandler),
             exposure,
             TypedToolClass::OwnTask,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(GetAgentPartialResultHandler, tool_namespace),
-            exposure,
-            TypedToolClass::OwnTask,
-        );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(GroupAgentFindingsHandler, tool_namespace),
-            exposure,
-            TypedToolClass::OwnTask,
-        );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(SetAgentGateHandler, tool_namespace),
+            multi_agent_v2_handler(SetAgentGateHandler),
             exposure,
             TypedToolClass::OwnTask,
         );
         if worker {
             planned_tools.add_arc_with_exposure_and_authorization_class(
-                multi_agent_v2_handler(PublishAgentPartialResultHandler, tool_namespace),
+                multi_agent_v2_handler(PublishAgentPartialResultHandler),
                 exposure,
                 TypedToolClass::OwnTask,
             );
             planned_tools.add_arc_with_exposure_and_authorization_class(
-                multi_agent_v2_handler(SubmitAgentReceiptHandler, tool_namespace),
+                multi_agent_v2_handler(SubmitAgentReceiptHandler),
                 exposure,
                 TypedToolClass::OwnTask,
             );
         }
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(AmendAgentTaskHandler, tool_namespace),
+            multi_agent_v2_handler(AmendAgentTaskHandler),
             exposure,
             TypedToolClass::RootTaskControl,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(WaiveAgentGateHandler, tool_namespace),
+            multi_agent_v2_handler(WaiveAgentGateHandler),
             exposure,
             TypedToolClass::RootTaskControl,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(AbandonAgentTaskHandler, tool_namespace),
+            multi_agent_v2_handler(AbandonAgentTaskHandler),
             exposure,
             TypedToolClass::RootTaskControl,
         );
@@ -172,31 +132,23 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
 
 fn multi_agent_v2_handler(
     handler: impl CoreToolRuntime + 'static,
-    namespace: Option<&str>,
 ) -> Arc<dyn CoreToolRuntime> {
-    match namespace {
-        Some(namespace) => Arc::new(MultiAgentV2NamespaceOverride {
-            handler: Arc::new(handler),
-            namespace: namespace.to_string(),
-        }),
-        None => Arc::new(handler),
-    }
+    Arc::new(AgentsNamespace { handler: Arc::new(handler) })
 }
 
-struct MultiAgentV2NamespaceOverride {
+struct AgentsNamespace {
     handler: Arc<dyn CoreToolRuntime>,
-    namespace: String,
 }
 
-impl ToolExecutor<ToolInvocation> for MultiAgentV2NamespaceOverride {
+impl ToolExecutor<ToolInvocation> for AgentsNamespace {
     fn tool_name(&self) -> ToolName {
-        ToolName::namespaced(self.namespace.clone(), self.handler.tool_name().name)
+        ToolName::namespaced(MULTI_AGENT_V2_NAMESPACE, self.handler.tool_name().name)
     }
 
     fn spec(&self) -> ToolSpec {
         match self.handler.spec() {
             ToolSpec::Function(tool) => ToolSpec::Namespace(ResponsesApiNamespace {
-                name: self.namespace.clone(),
+                name: MULTI_AGENT_V2_NAMESPACE.to_string(),
                 description: MULTI_AGENT_V2_NAMESPACE_DESCRIPTION.to_string(),
                 tools: vec![ResponsesApiNamespaceTool::Function(tool)],
             }),
@@ -225,7 +177,7 @@ impl ToolExecutor<ToolInvocation> for MultiAgentV2NamespaceOverride {
     }
 }
 
-impl CoreToolRuntime for MultiAgentV2NamespaceOverride {
+impl CoreToolRuntime for AgentsNamespace {
     fn terminal_failure_reuse(&self) -> crate::tools::registry::TerminalFailureReuse {
         self.handler.terminal_failure_reuse()
     }
@@ -259,6 +211,10 @@ impl CoreToolRuntime for MultiAgentV2NamespaceOverride {
         self.handler.delegates_workspace_admission()
     }
 
+    fn only_observes(&self, payload: &crate::tools::context::ToolPayload) -> bool {
+        self.handler.only_observes(payload)
+    }
+
     fn waits_for_runtime_cancellation(&self) -> bool {
         self.handler.waits_for_runtime_cancellation()
     }
@@ -270,14 +226,4 @@ impl CoreToolRuntime for MultiAgentV2NamespaceOverride {
     fn matches_kind(&self, payload: &crate::tools::context::ToolPayload) -> bool {
         self.handler.matches_kind(payload)
     }
-}
-
-pub(crate) fn active_collaboration_namespace(
-    turn_context: &TurnContext,
-    agent_surface_stage: AgentSurfaceStage,
-) -> Option<&str> {
-    if agent_surface_stage == AgentSurfaceStage::Prohibited {
-        return None;
-    }
-    turn_context.config.multi_agent_v2.tool_namespace.as_deref()
 }

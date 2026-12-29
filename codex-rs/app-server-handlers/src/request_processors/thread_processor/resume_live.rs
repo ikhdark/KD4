@@ -1,8 +1,8 @@
 use super::ParsedThreadId;
 use super::ThreadRequestProcessor;
+use super::projection::thread_from_stored_thread;
 use super::verify_prepared_thread_identity;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
-use codex_protocol::models::PermissionProfile;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
 use crate::request_processors::AskForApproval;
@@ -62,15 +62,13 @@ fn collect_resume_override_mismatches(
             ));
         }
     }
-    // Only this fixed built-in can be recognized without reloading policy.
-    // A custom profile can keep its name while its effective permissions change.
+    // Another name has to be refused with its reason, which only loading does.
     if let Some(requested_permissions) = request.permissions.as_deref()
         && !(requested_permissions == BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
-            && config_snapshot.permission_profile == PermissionProfile::Disabled
             && config_snapshot
                 .active_permission_profile
                 .as_ref()
-                .is_some_and(|active| active.id == requested_permissions && active.extends.is_none()))
+                .is_some_and(|active| active.id == requested_permissions))
     {
         mismatch_details.push(format!(
             "permissions override {requested_permissions:?} requires a cold resume; active={:?}",
@@ -95,7 +93,7 @@ fn collect_resume_ignored_overrides(
     base_instructions_match: bool,
 ) -> Vec<&'static str> {
     let mut ignored = Vec::new();
-    // Desktop can resend legacy approval defaults when attaching to a live
+    // Desktop can resend approval defaults when attaching to a live
     // runtime. Only mismatches belong here: matching hints must not retire an idle cache.
     if let Some(requested_approval) = request.approval_policy.as_ref() {
         let active_approval: AskForApproval = config_snapshot.approval_policy.into();
@@ -278,14 +276,14 @@ impl ThreadRequestProcessor {
                         mismatch_details.join("; ")
                     )));
                 }
-                // Desktop can resend legacy approval hints, config and instructions
+                // Desktop can resend approval hints, config and instructions
                 // when attaching. These do not replace the live configuration.
                 // Rejoin without mutating or interrupting the loaded session; cold
                 // resume above still applies them when it is safe to replace it.
                 warn!(target: "codex_app_server_handlers::request_processors::thread_processor",
                     thread_id = %existing_thread_id,
                     ignored_overrides = ?ignored_overrides,
-                    "rejoining loaded thread without applying legacy approval, config or instruction overrides"
+                    "rejoining loaded thread without applying approval, config or instruction overrides"
                 );
             }
             let thread_state = self
@@ -305,10 +303,7 @@ impl ThreadRequestProcessor {
             )
             .await?;
 
-            let thread_summary = self.stored_thread_to_api_thread(
-                source_thread,
-                /*include_turns*/ false,
-            );
+            let (thread_summary, _) = thread_from_stored_thread(source_thread, &self.config.cwd);
 
             let (
                 listener_command_tx,

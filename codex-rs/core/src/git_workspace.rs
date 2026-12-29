@@ -1,6 +1,5 @@
-//! Git roots and ordinary display metadata.
-//! Historical evidence types remain deserializable, but no filesystem
-//! generations, tree hashes, source watches, or freshness attestations are captured.
+//! Git roots and ordinary display metadata. No filesystem generations, tree
+//! hashes, source watches or freshness attestations are captured.
 mod metadata;
 mod root_lookup;
 
@@ -10,7 +9,6 @@ use std::sync::Arc;
 use codex_config::ProjectDiscoveryContext;
 use codex_file_system::ExecutorFileSystem;
 use codex_git_utils::get_git_repo_root_with_fs;
-use codex_otel::MetricsClient;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use tokio::sync::Mutex;
@@ -23,20 +21,13 @@ use root_lookup::DependencyFingerprint;
 use root_lookup::snapshot_root_dependencies;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct EnvironmentWorkspaceKey {
-    environment_id: String,
-    cwd: AbsolutePathBuf,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 struct RootCacheKey {
     environment_generation: u64,
-    workspace: EnvironmentWorkspaceKey,
+    cwd: AbsolutePathBuf,
 }
 
 #[derive(Clone, Debug)]
 struct GitWorkspaceEntry {
-    environment_id: String,
     cwd: AbsolutePathBuf,
     repo_root: Option<AbsolutePathBuf>,
 }
@@ -63,16 +54,10 @@ impl std::fmt::Debug for GitWorkspaceSnapshot {
 }
 
 impl GitWorkspaceSnapshot {
-    pub(crate) fn display_roots(&self) -> Vec<(String, PathBuf)> {
+    pub(crate) fn display_root(&self) -> Option<PathBuf> {
         self.entry
-            .iter()
-            .map(|entry| {
-                (
-                    entry.environment_id.clone(),
-                    entry.repo_root.as_ref().unwrap_or(&entry.cwd).to_path_buf(),
-                )
-            })
-            .collect()
+            .as_ref()
+            .map(|entry| entry.repo_root.as_ref().unwrap_or(&entry.cwd).to_path_buf())
     }
 
     pub(crate) fn primary_is_git(&self) -> Option<bool> {
@@ -91,8 +76,6 @@ impl GitWorkspaceSnapshot {
 }
 
 pub(crate) use codex_git_utils::GitWorkspaceMetadata;
-
-pub(crate) use codex_conversation::workspace::WorkspaceEvidenceIdentity;
 
 #[derive(Default)]
 pub(crate) struct GitWorkspaceCache {
@@ -123,16 +106,7 @@ impl GitWorkspaceCache {
 
     pub(crate) async fn snapshot_with_project_discovery(
         self: &Arc<Self>, environments: &TurnEnvironmentSnapshot,
-        discovery: Option<&ProjectDiscoveryContext>,
-    ) -> GitWorkspaceSnapshot {
-        self.snapshot_with_project_discovery_and_metrics(environments, discovery, codex_otel::global().as_ref()).await
-    }
-
-    async fn snapshot_with_project_discovery_and_metrics(
-        self: &Arc<Self>,
-        environments: &TurnEnvironmentSnapshot,
         project_discovery: Option<&ProjectDiscoveryContext>,
-        metrics: Option<&MetricsClient>,
     ) -> GitWorkspaceSnapshot {
         let generation = environments.generation;
         let Some(environment) = environments.primary() else {
@@ -144,12 +118,9 @@ impl GitWorkspaceCache {
         let fs = environment.environment.get_filesystem();
         let key = RootCacheKey {
             environment_generation: generation,
-            workspace: EnvironmentWorkspaceKey {
-                environment_id: environment.environment_id.clone(),
-                cwd: environment.native_cwd().clone(),
-            },
+            cwd: environment.native_cwd().clone(),
         };
-        let dependencies = snapshot_root_dependencies(key.workspace.cwd.clone()).await;
+        let dependencies = snapshot_root_dependencies(key.cwd.clone()).await;
         if let Some(dependencies) = dependencies.as_ref() {
             let state = self.state.lock().await;
             if let Some(cached) = state.root.as_ref()
@@ -163,14 +134,13 @@ impl GitWorkspaceCache {
             }
         }
 
-        let cwd = &key.workspace.cwd;
+        let cwd = &key.cwd;
         let repo_root =
-            match matching_checkout_root(project_discovery, cwd, fs.as_ref(), metrics).await {
+            match matching_checkout_root(project_discovery, cwd, fs.as_ref()).await {
                 Some(root) => Some(root),
                 None => get_git_repo_root_with_fs(fs.as_ref(), cwd).await,
             };
         let entry = GitWorkspaceEntry {
-            environment_id: key.workspace.environment_id.clone(),
             cwd: cwd.clone(),
             repo_root,
         };
@@ -191,35 +161,22 @@ impl GitWorkspaceCache {
         }
     }
 
-    /// Workspace root identity for native command attempt keys, not source
-    /// freshness or authority to reuse execution results.
-    pub(crate) async fn command_receipt_workspace_identity(&self, cwd: &Path) -> Option<WorkspaceEvidenceIdentity> {
-        let root = self.resolve_workspace_root(cwd).await.ok()?;
-        Some(WorkspaceEvidenceIdentity {
-            unavailable: false,
-            repository_root: root.map(|path| path.to_string_lossy().into_owned()),
-            head_identity: None,
-            index_identity: None,
-            worktree_identity: None,
-        })
-    }
 }
 async fn matching_checkout_root(
     project_discovery: Option<&ProjectDiscoveryContext>,
     cwd: &AbsolutePathBuf,
     fs: &dyn ExecutorFileSystem,
-    metrics: Option<&MetricsClient>,
 ) -> Option<AbsolutePathBuf> {
     let Some(discovery) = project_discovery else {
-        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::ContextUnavailable);
+        DiscoveryConsumer::Git.record(DiscoveryOutcome::ContextUnavailable);
         return None;
     };
     if !discovery.matches_cwd(cwd) {
-        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::CwdMismatch);
+        DiscoveryConsumer::Git.record(DiscoveryOutcome::CwdMismatch);
         return None;
     }
     let Some(checkout_root) = discovery.git_checkout_root() else {
-        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::CheckoutRootUnavailable);
+        DiscoveryConsumer::Git.record(DiscoveryOutcome::CheckoutRootUnavailable);
         return None;
     };
     if !cwd.as_path().starts_with(checkout_root.as_path()) {
@@ -236,21 +193,21 @@ async fn matching_checkout_root(
         {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             _ => {
-                DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::NearerMarkerOrUnavailable);
+                DiscoveryConsumer::Git.record(DiscoveryOutcome::NearerMarkerOrUnavailable);
                 return None;
             }
         }
     }
     let marker = PathUri::from_abs_path(&checkout_root.join(".git"));
     let Ok(metadata) = fs.get_metadata(&marker).await else {
-        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::GitMarkerUnavailable);
+        DiscoveryConsumer::Git.record(DiscoveryOutcome::GitMarkerUnavailable);
         return None;
     };
     if metadata.is_directory || metadata.is_file {
-        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::Matched);
+        DiscoveryConsumer::Git.record(DiscoveryOutcome::Matched);
         Some(checkout_root.clone())
     } else {
-        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::GitMarkerInvalid);
+        DiscoveryConsumer::Git.record(DiscoveryOutcome::GitMarkerInvalid);
         None
     }
 }

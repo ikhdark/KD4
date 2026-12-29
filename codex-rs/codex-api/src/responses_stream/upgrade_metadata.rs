@@ -13,7 +13,6 @@ use crate::responses::ResponseEvent;
 use crate::responses::SafetyBufferingTreatment;
 use crate::safety_buffering::treatment_from_headers;
 use super::MODEL_HEADERS;
-use crate::requests::headers::REQUEST_ID_HEADER;
 use super::ScopedTokenReceiptLimit;
 use super::X_CODEX_TURN_STATE_HEADER;
 use super::X_REASONING_INCLUDED_HEADER;
@@ -28,7 +27,6 @@ pub(crate) struct ResponsesStreamMetadata {
     pub(crate) catalog_hint: Option<ModelCatalogHint>,
     pub(super) server_model: Option<String>,
     reasoning_included: bool,
-    upstream_request_id: Option<String>,
     pub(super) safety_buffering_treatment: SafetyBufferingTreatment,
     upgrade_owner: Weak<OnceLock<String>>,
 }
@@ -46,10 +44,10 @@ impl ResponsesStreamMetadata {
     ) -> Self {
         // Never retain a turn's upgrade token in reusable connection metadata.
         if let Some(state) = turn_state
-            && let Some(value) = header_string(headers, X_CODEX_TURN_STATE_HEADER)
+            && let Some(value) = headers.get(X_CODEX_TURN_STATE_HEADER).and_then(|value| value.to_str().ok())
             && !value.trim().is_empty()
         {
-            let _ = state.set(value);
+            let _ = state.set(value.to_string());
         }
         Self {
             scoped_receipt_limit: ScopedTokenReceiptLimit::default(),
@@ -62,7 +60,6 @@ impl ResponsesStreamMetadata {
                 .get(X_REASONING_INCLUDED_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
-            upstream_request_id: header_string(headers, REQUEST_ID_HEADER),
             safety_buffering_treatment: treatment_from_headers(headers).unwrap_or_default(),
             upgrade_owner: turn_state.map(Arc::downgrade).unwrap_or_default(),
         }
@@ -102,10 +99,6 @@ impl ResponsesStreamMetadata {
         self.upgrade_owner.ptr_eq(&Arc::downgrade(state))
     }
 
-    pub(crate) fn upstream_request_id(&self) -> Option<&str> {
-        self.upstream_request_id.as_deref()
-    }
-
     pub(crate) fn reasoning_included(&self) -> bool {
         self.reasoning_included
     }
@@ -117,11 +110,4 @@ impl ResponsesStreamMetadata {
     pub(crate) fn server_model_present(&self) -> bool {
         self.server_model.is_some()
     }
-}
-
-fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
 }

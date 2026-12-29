@@ -171,7 +171,6 @@ pub(super) async fn enroll_remote_control_server_with_client(
         &request,
         "enroll",
         "server enrollment",
-        REMOTE_CONTROL_ENROLL_TIMEOUT,
     )
     .await?;
     let mut enrollment = RemoteControlEnrollment {
@@ -228,7 +227,6 @@ pub(super) async fn refresh_remote_control_server_with_client(
         &request,
         "refresh",
         "server refresh",
-        REMOTE_CONTROL_ENROLL_TIMEOUT,
     )
     .await
     {
@@ -291,7 +289,7 @@ pub(super) async fn refresh_remote_control_server_with_client(
     )
 }
 
-// Request construction keeps the transport, auth, diagnostics, and timeout inputs explicit.
+// Request construction keeps the transport, auth, and diagnostics inputs explicit.
 #[allow(clippy::too_many_arguments)]
 async fn send_remote_control_server_request<Request, Response>(
     client: &RouteAwareClientPool,
@@ -302,7 +300,6 @@ async fn send_remote_control_server_request<Request, Response>(
     request: &Request,
     action: &str,
     response_kind: &str,
-    timeout: Duration,
 ) -> io::Result<Response>
 where
     Request: Serialize,
@@ -313,7 +310,7 @@ where
     request_state.admit_request()?;
     let request = client
         .post(url)
-        .timeout(timeout)
+        .timeout(REMOTE_CONTROL_ENROLL_TIMEOUT)
         .headers(auth_headers)
         .header(REMOTE_CONTROL_INSTALLATION_ID_HEADER, installation_id)
         .header("user-agent", remote_control_user_agent())

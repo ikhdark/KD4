@@ -1,6 +1,16 @@
 //! Owns detecting that a turn edited tests which already existed.
 
+use std::path::Path;
+use std::time::Instant;
+
+use codex_tool_artifacts::source::code_sections::existing_tests_changed;
 use tokio_util::sync::CancellationToken;
+
+use crate::bounded_path_list::bounded_path_list;
+
+const TESTS_CHANGED: &str = "Existing tests were changed or deleted in:";
+const TEST_FILES_CHANGED: &str = "Files that look like tests were changed or deleted:";
+const TESTS_NOT_COMPARED: &str = "Not checked for changed tests:";
 
 /// Test files by common convention: a test directory or a test-named file.
 /// This only selects paths for the advisory below; it discovers no tests.
@@ -33,91 +43,81 @@ fn conventional_test_path(path: &str, include_spec_dirs: bool) -> bool {
         || name.contains(".spec.")
 }
 
-/// Display paths of existing files whose existing tests this turn edited or
-/// removed: test items in Rust and Python outlines, including inline
-/// `#[cfg(test)]` modules, or conventional test files. Adding a test changes
-/// no existing assertion and is not reported.
+/// What a turn did to tests that were there before it, by display path. A new test
+/// changes no existing assertion and is not reported.
 #[derive(Default)]
 pub(super) struct ExistingTestChanges {
-    pub(super) changed: Vec<String>,
-    pub(super) possible: Vec<String>,
-    pub(super) incomplete: Vec<(String, &'static str)>,
+    /// Test items in Rust and Python files, including inline `#[cfg(test)]` modules.
+    changed: Vec<String>,
+    /// Test files by name that lost an original line, where the tests themselves are not known.
+    possible: Vec<String>,
+    /// Files that may hold tests and were not compared, which proves nothing about them.
+    not_compared: Vec<String>,
+}
+
+enum Finding {
+    Unchanged,
+    Changed,
+    Possible,
+    NotCompared,
 }
 
 pub(super) fn changed_existing_tests(
     files: Vec<(String, String, Option<String>)>,
     cancellation: &CancellationToken,
-    deadline: std::time::Instant,
+    deadline: Instant,
 ) -> ExistingTestChanges {
-    let check = || {
-        if cancellation.is_cancelled() {
-            Err("analysis_cancelled")
-        } else if std::time::Instant::now() >= deadline {
-            Err("shared_analysis_budget_exhausted")
-        } else {
-            Ok(())
-        }
-    };
-    let analyze_file = |path: &str, before: &str, after: Option<&str>| {
-        check()?;
-        // A spec directory can contain production schemas. For supported
-        // languages use actual test scopes; keep the path fallback on errors.
-        let conventional = conventional_test_path(path, false);
-        check()?;
-        // The outline API observes the deadline inside the parser; check turn
-        // cancellation again before using its result or starting the fallback.
-        let outline =
-            codex_tool_artifacts::source::code_sections::existing_tests_changed(path, before, after, conventional, deadline);
-        check()?;
-        match outline {
-            Ok(changed) => Ok((changed, false, None)),
-            Err(gap) => {
-                // A failed/unsupported outline is not evidence of unchanged
-                // tests. Keep the conventional-file fallback and expose its
-                // uncertainty separately, without blaming an unproven edit.
-                let conventional = conventional || conventional_test_path(path, true);
-                let possible = conventional && rewrites_original_lines(before, after, check)?;
-                let incomplete =
-                    (conventional || path.rsplit_once('.').is_some_and(|(_, ext)|
-                        ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("py")))
-                        .then(|| gap.label());
-                Ok((false, possible, incomplete))
-            }
-        }
-    };
-
+    let stopped = || cancellation.is_cancelled() || Instant::now() >= deadline;
     let mut result = ExistingTestChanges::default();
-    let mut files = files.into_iter();
-    while let Some((path, before, after)) = files.next() {
-        match analyze_file(&path, &before, after.as_deref()) {
-            Ok((changed, possible, incomplete)) => {
-                if changed {
-                    result.changed.push(path.clone());
-                } else if possible {
-                    result.possible.push(path.clone());
-                }
-                if let Some(gap) = incomplete {
-                    result.incomplete.push((path, gap));
-                }
-            }
-            Err(cutoff) => {
-                // These paths were not fully analyzed, not proved unchanged.
-                result.incomplete.push((path, cutoff));
-                result
-                    .incomplete
-                    .extend(files.map(|(path, ..)| (path, cutoff)));
-                break;
-            }
-        }
+    for (path, before, after) in files {
+        let list = match compare(&path, &before, after.as_deref(), deadline, &stopped) {
+            Finding::Unchanged => continue,
+            Finding::Changed => &mut result.changed,
+            Finding::Possible => &mut result.possible,
+            Finding::NotCompared => &mut result.not_compared,
+        };
+        list.push(path);
     }
     result
 }
 
+fn compare(
+    path: &str,
+    before: &str,
+    after: Option<&str>,
+    deadline: Instant,
+    stopped: &impl Fn() -> bool,
+) -> Finding {
+    let named_as_test = conventional_test_path(path, true);
+    let has_outline = Path::new(path).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("rs") || extension.eq_ignore_ascii_case("py")
+    });
+    if !named_as_test && !has_outline {
+        return Finding::Unchanged;
+    }
+    if stopped() {
+        return Finding::NotCompared;
+    }
+    // A spec directory can contain production schemas. For supported languages use
+    // actual test scopes; the path decides only where there is no outline.
+    match existing_tests_changed(path, before, after, conventional_test_path(path, false), deadline) {
+        Some(true) => Finding::Changed,
+        Some(false) => Finding::Unchanged,
+        None if !named_as_test => Finding::NotCompared,
+        None => match rewrites_original_lines(before, after, stopped) {
+            Some(true) => Finding::Possible,
+            Some(false) => Finding::Unchanged,
+            None => Finding::NotCompared,
+        },
+    }
+}
+
+/// Whether an original line is missing or out of order. `None` if it was stopped before.
 fn rewrites_original_lines(
     mut before: &str,
     after: Option<&str>,
-    check: impl Fn() -> Result<(), &'static str>,
-) -> Result<bool, &'static str> {
+    stopped: &impl Fn() -> bool,
+) -> Option<bool> {
     // Match similar's line tokens (LF, CRLF and lone CR, retaining the
     // terminator), but walk lazily so we can stop between comparisons.
     fn next_line<'a>(remaining: &mut &'a str) -> Option<&'a str> {
@@ -136,48 +136,40 @@ fn rewrites_original_lines(
         Some(line)
     }
 
-    check()?;
     let Some(mut remaining) = after else {
-        return Ok(true);
+        return Some(true);
     };
     // Each original line must survive in order, including repeat occurrences.
     while let Some(line) = next_line(&mut before) {
-        check()?;
         loop {
-            let candidate = next_line(&mut remaining);
-            check()?;
-            match candidate {
+            if stopped() {
+                return None;
+            }
+            match next_line(&mut remaining) {
                 Some(candidate) if candidate == line => break,
-                Some(_) => check()?,
-                None => return Ok(true),
+                Some(_) => {}
+                None => return Some(true),
             }
         }
-        check()?;
     }
-    Ok(false)
+    Some(false)
 }
 
-/// An edited or removed existing test can change what the suite asserts, and
-/// a final answer need not mention it, so completion names those files.
-pub(super) fn changed_tests_advisory(paths: &[String]) -> Option<String> {
-    (!paths.is_empty()).then(|| {
-        format!(
-            "This turn modified or deleted existing test files; review any changed expectations or execution policy: {}.",
-            serde_json::to_string(paths).unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
-        )
-    })
-}
+impl ExistingTestChanges {
+    pub(super) fn not_compared(paths: Vec<String>) -> Self {
+        Self { not_compared: paths, ..Self::default() }
+    }
 
-pub(super) fn incomplete_test_evidence_advisory(paths: &[(String, &'static str)]) -> Option<String> {
-    if paths.is_empty() {
-        return None;
+    /// An edited or removed existing test can change what the suite asserts, and a
+    /// final answer need not mention it, so completion names those files.
+    pub(super) fn advisories(&self) -> impl Iterator<Item = String> {
+        [
+            (TESTS_CHANGED, &self.changed),
+            (TEST_FILES_CHANGED, &self.possible),
+            (TESTS_NOT_COMPARED, &self.not_compared),
+        ]
+        .into_iter()
+        .filter(|(_, paths)| !paths.is_empty())
+        .map(|(label, paths)| format!("{label} {}.", bounded_path_list(paths)))
     }
-    let mut by_reason = std::collections::BTreeMap::<_, Vec<&str>>::new();
-    for (path, reason) in paths {
-        by_reason.entry(*reason).or_default().push(path.as_str());
-    }
-    Some(format!(
-        "Existing-test evidence could not be fully assessed; paths by analysis gap: {}. Do not treat this as proof that tests were unchanged or attribute uncertain edits to this turn.",
-        serde_json::to_string(&by_reason).unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
-    ))
 }

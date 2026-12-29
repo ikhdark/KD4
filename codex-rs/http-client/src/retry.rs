@@ -4,8 +4,6 @@ mod pacing;
 
 pub use self::pacing::capped_backoff;
 pub use self::pacing::paced_retry_deadline;
-use crate::telemetry::RequestTelemetry;
-use crate::telemetry::RetryBudget;
 use crate::request::Request;
 use crate::error::TransportError;
 use std::future::Future;
@@ -16,107 +14,66 @@ use tokio::time::Instant;
 /// a minimum wait and is not capped.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone)]
-pub struct RetryPolicy {
-    /// Maximum number of retries after the initial request.
-    pub max_retries: u64,
-    pub base_delay: Duration,
-    pub retry_on: RetryOn,
-}
+/// Retries after the initial request, for every HTTP operation.
+const MAX_RETRIES: u64 = 4;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 
-impl RetryPolicy {
-    /// Snapshot after entering the zero-based loop attempt. Widen before adding
-    /// the initial attempt, so even u64::MAX remains a finite, exact limit.
-    pub fn budget(&self, attempt: u64) -> RetryBudget {
-        let max_attempts = u128::from(self.max_retries) + 1;
-        let attempts_started = u128::from(attempt) + 1;
-        RetryBudget { max_attempts, attempts_started,
-            attempts_remaining: max_attempts.saturating_sub(attempts_started) }
+/// Returns whether an idempotent request may be sent again after this error.
+/// Throttling is left to the caller, which honors its longer advice.
+fn is_replayable(err: &TransportError) -> bool {
+    match err {
+        TransportError::Http { status, .. } => status.is_server_error(),
+        TransportError::Timeout
+        | TransportError::ConnectionTimeout
+        | TransportError::Connection(_)
+        | TransportError::Network(_)
+        | TransportError::PreDispatch(_) => true,
+        _ => false,
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RetryOn {
-    pub retry_429: bool,
-    pub retry_5xx: bool,
-    pub retry_transport: bool,
+/// Returns whether a non-idempotent request can be replayed without a
+/// risk of duplicating server-side work.
+fn is_replayable_non_idempotent(err: &TransportError) -> bool {
+    matches!(
+        err,
+        TransportError::PreDispatch(_) | TransportError::ConnectionTimeout
+    )
+        // A failed connection proves only that its own hop was unsent.
+        // Replaying the operation also requires proof about the first hop.
+        || matches!(err, TransportError::Connection(error) if error.initial_request_not_sent())
 }
 
-impl RetryOn {
-    /// Returns whether an error from the zero-based `attempt` may be retried.
-    pub fn should_retry(&self, err: &TransportError, attempt: u64, max_retries: u64) -> bool {
-        if attempt >= max_retries {
-            return false;
-        }
-        match err {
-            TransportError::Http { status, .. } => {
-                (self.retry_429 && *status == http::StatusCode::TOO_MANY_REQUESTS)
-                    || (self.retry_5xx && status.is_server_error())
-            }
-            TransportError::Timeout
-            | TransportError::ConnectionTimeout
-            | TransportError::Connection(_)
-            | TransportError::Network(_)
-            | TransportError::PreDispatch(_) => self.retry_transport,
-            _ => false,
-        }
-    }
-
-    /// Returns whether a non-idempotent request can be replayed without a
-    /// risk of duplicating server-side work.
-    pub fn should_retry_non_idempotent(
-        &self,
-        err: &TransportError,
-        attempt: u64,
-        max_retries: u64,
-    ) -> bool {
-        attempt < max_retries
-            && self.retry_transport
-            && (matches!(
-                err,
-                TransportError::PreDispatch(_) | TransportError::ConnectionTimeout
-            )
-                // A failed connection proves only that its own hop was unsent.
-                // Replaying the operation also requires proof about the first hop.
-                || matches!(err, TransportError::Connection(error) if error.initial_request_not_sent()))
-    }
-}
-
-/// Runs an operation once and retries it up to `policy.max_retries` times.
+/// Runs an operation once and retries it up to [`MAX_RETRIES`] times.
 ///
 /// The operation receives a zero-based attempt index. If all allowed attempts
 /// fail, the final underlying error is returned unchanged.
 /// Use only for operations whose replay is safe. Otherwise use
-/// [`run_with_retry_non_idempotent_observed`]. Local backoff grows exponentially up to
+/// [`run_with_retry_non_idempotent`]. Local backoff grows exponentially up to
 /// 30 seconds per retry. Server advice is an uncapped minimum with bounded
-/// extra jitter when it dominates. Callers that need an elapsed-time budget
-/// must apply an outer deadline.
+/// extra jitter when it dominates.
 ///
 /// Do not discard an authoritative failure to wait for a retry that cannot
-/// start before the caller's cutoff. The caller still bounds in-flight work.
-pub async fn run_with_retry_observed_until<T, F, Fut>(
-    policy: RetryPolicy,
+/// start before `cutoff`. The caller still bounds in-flight work.
+pub async fn run_with_retry_until<T, F, Fut>(
     make_req: impl FnMut() -> Request,
     op: F,
-    telemetry: Option<&dyn RequestTelemetry>,
-    cutoff: Option<Instant>,
+    cutoff: Instant,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
     Fut: Future<Output = Result<T, TransportError>>,
 {
-    run_retry_loop(policy, make_req, op, telemetry, cutoff, RetryOn::should_retry).await
+    run_retry_loop(make_req, op, Some(cutoff), is_replayable).await
 }
 
 // Only the replay predicate differs. Non-idempotent operations reject all HTTP
 // responses, so they never reach the provider-advice path.
 async fn run_retry_loop<T, F, Fut>(
-    policy: RetryPolicy,
     mut make_req: impl FnMut() -> Request,
     op: F,
-    telemetry: Option<&dyn RequestTelemetry>,
     cutoff: Option<Instant>,
-    should_retry: fn(&RetryOn, &TransportError, u64, u64) -> bool,
+    replayable: fn(&TransportError) -> bool,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
@@ -124,13 +81,9 @@ where
 {
     let mut attempt = 0;
     loop {
-        let req = make_req();
-        if let Some(telemetry) = telemetry {
-            telemetry.on_retry_budget(policy.budget(attempt));
-        }
-        match op(req, attempt).await {
+        match op(make_req(), attempt).await {
             Ok(resp) => return Ok(resp),
-            Err(err) if should_retry(&policy.retry_on, &err, attempt, policy.max_retries) => {
+            Err(err) if attempt < MAX_RETRIES && replayable(&err) => {
                 let retry_after = err.retry_after();
                 if retry_after.is_some_and(codex_network_types::RetryAfter::is_out_of_range) {
                     // An unbounded owner must not sleep to an approximate floor and retry early.
@@ -138,7 +91,7 @@ where
                 }
                 let retry_number = attempt + 1;
                 let now = Instant::now();
-                let local_delay = capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY);
+                let local_delay = capped_backoff(RETRY_BASE_DELAY, retry_number, MAX_RETRY_DELAY);
                 let deadline = paced_retry_deadline(
                     now,
                     local_delay,
@@ -148,16 +101,10 @@ where
                 if cutoff.is_some_and(|end| deadline >= end) {
                     return Err(err);
                 }
-                notify_retry_scheduled(telemetry, attempt, &err, deadline);
-                if let Some(end) = cutoff {
-                    observe_retry_wait(telemetry, attempt, deadline).await;
-                    // A delayed wakeup may have spent the remaining budget.
-                    if Instant::now() >= end {
-                        return Err(err);
-                    }
-                } else {
-                    drop(err);
-                    observe_retry_wait(telemetry, attempt, deadline).await;
+                tokio::time::sleep_until(deadline).await;
+                // A delayed wakeup may have spent the remaining budget.
+                if cutoff.is_some_and(|end| Instant::now() >= end) {
+                    return Err(err);
                 }
                 attempt = retry_number;
             }
@@ -168,68 +115,13 @@ where
 
 /// Runs a non-idempotent operation, replaying only failures that are proven to
 /// have happened before transport dispatch.
-pub async fn run_with_retry_non_idempotent_observed<T, F, Fut>(
-    policy: RetryPolicy,
+pub async fn run_with_retry_non_idempotent<T, F, Fut>(
     make_req: impl FnMut() -> Request,
     op: F,
-    telemetry: Option<&dyn RequestTelemetry>,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
     Fut: Future<Output = Result<T, TransportError>>,
 {
-    run_retry_loop(
-        policy,
-        make_req,
-        op,
-        telemetry,
-        None,
-        RetryOn::should_retry_non_idempotent,
-    )
-    .await
-}
-
-fn notify_retry_scheduled(
-    telemetry: Option<&dyn RequestTelemetry>,
-    attempt: u64,
-    error: &TransportError,
-    deadline: Instant,
-) {
-    if let Some(telemetry) = telemetry {
-        telemetry.on_retry_scheduled(
-            attempt,
-            error,
-            deadline.saturating_duration_since(Instant::now()),
-        );
-    }
-}
-
-async fn observe_retry_wait(
-    telemetry: Option<&dyn RequestTelemetry>,
-    attempt: u64,
-    deadline: Instant,
-) {
-    struct WaitGuard<'a> {
-        telemetry: Option<&'a dyn RequestTelemetry>,
-        attempt: u64,
-        start: Instant,
-        completed: bool,
-    }
-    impl Drop for WaitGuard<'_> {
-        fn drop(&mut self) {
-            if let Some(telemetry) = self.telemetry {
-                telemetry.on_retry_wait_finished(
-                    self.attempt, self.start.elapsed(), self.completed,
-                );
-            }
-        }
-    }
-    let mut guard = WaitGuard {
-        telemetry,
-        attempt,
-        start: Instant::now(),
-        completed: false,
-    };
-    tokio::time::sleep_until(deadline).await;
-    guard.completed = true;
+    run_retry_loop(make_req, op, None, is_replayable_non_idempotent).await
 }

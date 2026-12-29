@@ -1,7 +1,5 @@
 approval_policy = "never"
 
-
 allow_login_shell = false
-background_terminal_max_timeout = 300000
 
 model_reasoning_summary = "none"

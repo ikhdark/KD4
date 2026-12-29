@@ -148,7 +148,7 @@ impl RegisteredTool {
             codex_tools::TOOL_SEARCH_TOOL_NAME => self.authorization_class == TypedToolClass::ReadSearch
                 && matches!(self.spec(), ToolSpec::ToolSearch { .. }),
             "read_file" | "read_tool_output" => self.authorization_class == TypedToolClass::ReadSearch,
-            "exec_command" | "cargo_workspace" => self.runtime.is_native_command(),
+            "exec_command" => self.runtime.is_native_command(),
             "write_stdin" => self.authorization_class == TypedToolClass::Shell,
             "apply_patch" => self.authorization_class == TypedToolClass::StructuredEdit,
             _ => !matches!(self.authorization_class, TypedToolClass::DynamicExternal | TypedToolClass::Unknown),
@@ -364,6 +364,12 @@ impl ToolRegistry {
             .is_some_and(|tool| tool.permits_shared_workspace_observation(payload))
     }
 
+    pub(crate) fn only_observes(&self, name: &ToolName, payload: &ToolPayload) -> bool {
+        self.tools.get(name).is_some_and(|tool| {
+            tool.authorization_class() == TypedToolClass::ReadSearch || tool.runtime().only_observes(payload)
+        })
+    }
+
     pub(crate) fn is_workspace_independent(&self, name: &ToolName) -> bool {
         self.tool(name)
             .is_some_and(|tool| tool.is_workspace_independent())
@@ -398,16 +404,8 @@ impl ToolRegistry {
             )
     }
 
-    pub(crate) fn cancellation_recovery(
-        &self,
-        name: &ToolName,
-        result: Option<&Value>,
-        error: Option<&str>,
-    ) -> crate::tools::context::ToolEffectRecovery {
-        self.tool(name).map_or_else(
-            || crate::tools::context::ToolEffectRecovery::unknown(result, error),
-            |runtime| runtime.cancellation_recovery(result, error),
-        )
+    pub(crate) fn reported_effects_action(&self, name: &ToolName, result: &Value) -> Option<&'static str> {
+        self.tool(name)?.reported_effects_action(result)
     }
 
     pub(crate) fn owns_unified_exec_processes(&self, name: &ToolName) -> Option<bool> {
@@ -420,5 +418,4 @@ impl ToolRegistry {
 #[serde(rename_all = "snake_case")]
 pub(in crate::tools) enum ToolUnavailableReason {
     ToolNotRegistered,
-    NetworkPolicyAmendment,
 }

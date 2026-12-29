@@ -96,13 +96,12 @@ impl StateRuntime {
         &self,
         connection: &mut sqlx::SqliteConnection,
         metadata: &crate::ThreadMetadata,
-        allocate_timestamps: bool,
     ) -> anyhow::Result<()> {
         self.write_thread_on_connection(
             connection,
             metadata,
-            allocate_timestamps,
-            /*allocate_insert_recency*/ allocate_timestamps,
+            /*allocate_timestamps*/ false,
+            /*allocate_insert_recency*/ false,
             None,
         )
             .await
@@ -172,11 +171,10 @@ INSERT INTO threads (
     project_id,
     git_explicit_clear_mask,
     forked_from_id,
-    rollout_parent_thread_id,
-    legacy_name
+    rollout_parent_thread_id
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?38, ?39, ?40
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?38, ?39
 )
 ON CONFLICT(id) DO UPDATE SET
     session_id = COALESCE(threads.session_id, excluded.session_id),
@@ -270,7 +268,6 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(allocate_timestamps)
         .bind(metadata.forked_from_id.map(|id| id.to_string()))
         .bind(metadata.rollout_parent_thread_id.map(|id| id.to_string()))
-        .bind(metadata.legacy_name.as_deref())
         .execute(connection)
         .await?;
         Ok(())

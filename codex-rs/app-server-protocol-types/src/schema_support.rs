@@ -2,9 +2,6 @@ pub use crate::protocol::common::CLIENT_METHOD_PARAM_TYPES;
 pub use crate::protocol::common::EXPERIMENTAL_CLIENT_METHOD_PARAM_TYPES;
 pub use crate::protocol::common::EXPERIMENTAL_CLIENT_METHOD_RESPONSE_TYPES;
 pub use crate::protocol::common::EXPERIMENTAL_CLIENT_METHODS;
-pub use crate::protocol::common::EXPERIMENTAL_SERVER_METHOD_PARAM_TYPES;
-pub use crate::protocol::common::EXPERIMENTAL_SERVER_METHOD_RESPONSE_TYPES;
-pub use crate::protocol::common::EXPERIMENTAL_SERVER_METHODS;
 pub use crate::protocol::common::EXPERIMENTAL_SERVER_NOTIFICATION_METHODS;
 pub use crate::protocol::common::EXPERIMENTAL_SERVER_NOTIFICATION_PAYLOAD_TYPES;
 pub use crate::protocol::common::HarmlessValues;
@@ -29,7 +26,7 @@ pub struct RawSchemaEntry {
     pub schema: serde_json::Value,
 }
 
-/// Parameterless methods accept omission/null and the legacy empty-object form.
+/// Parameterless methods accept no params, null or an empty object.
 pub fn no_params_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
     let object = schemars::schema::SchemaObject {
         instance_type: Some(schemars::schema::InstanceType::Object.into()),

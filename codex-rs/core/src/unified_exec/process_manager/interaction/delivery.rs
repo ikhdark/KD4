@@ -15,14 +15,13 @@ use super::poll_stdin_before;
 
 const PIPE_DRAIN_TIMED_OUT: &str =
     "close requested but pipe drain exceeded the yield deadline; the process remains available";
-const INTERRUPT_UNCONFIRMED: &str =
-    "interrupt delivery was not confirmed before the yield deadline; the signal was not retried and the session remains available";
 const STDIN_UNCONFIRMED: &str =
     "stdin delivery was not confirmed before the yield deadline; do not resend automatically";
 const STDIN_CLOSED: &str =
     "Input was not delivered because stdin closed. The process exit does not acknowledge this interaction.";
 
-const INTERRUPT: &str = "\u{3}";
+/// Ctrl-C as terminal input. A pipe carries it as an ordinary byte.
+pub(super) const INTERRUPT: &str = "\u{3}";
 
 pub(super) struct StdinMutation<'a> {
     pub(super) cancellation: &'a CancellationToken,
@@ -52,7 +51,6 @@ impl UnifiedExecProcessManager {
         let mut status_after_write = None;
         let mut input_error = None;
         let process = &prepared_handles.process;
-        let interrupt = !prepared_handles.tty && request.input == INTERRUPT;
         // Prevent first dispatch after cancellation, but keep the existing bounded
         // delivery path once an operation has been polled.
         let mut started = false;
@@ -63,8 +61,6 @@ impl UnifiedExecProcessManager {
             started = true;
             Some(if request.close_stdin {
                 process.close_stdin().await
-            } else if interrupt {
-                process.interrupt().await
             } else {
                 process.write(request.input.as_bytes()).await
             })
@@ -81,16 +77,11 @@ impl UnifiedExecProcessManager {
             write.ok_or_else(|| UnifiedExecError::CloseStdin {
                 message: PIPE_DRAIN_TIMED_OUT.into(),
             })??;
-        } else if interrupt {
-            write.ok_or_else(|| UnifiedExecError::process_failed(
-                INTERRUPT_UNCONFIRMED.to_string(),
-            ))??;
         } else {
             let write = match write {
                 Some(write) => write,
-                // Only terminal input interprets embedded ETX. The lone
-                // pipe interrupt was handled above; every other pipe write
-                // is data. A timed-out send has not acquired admission.
+                // Only a terminal acts on an embedded Ctrl-C; a pipe write is
+                // data. A timed-out send has not acquired admission.
                 None if !prepared_handles.tty || !request.input.contains(INTERRUPT) => {
                     return Err(UnifiedExecError::StdinQueueTimeout);
                 }

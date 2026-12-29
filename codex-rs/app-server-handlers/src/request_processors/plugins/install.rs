@@ -2,7 +2,6 @@ use super::PluginRequestProcessor;
 use super::plugin_app_category_by_id_from_value;
 use super::plugin_service_config;
 use super::remote_plugin_catalog_error_to_jsonrpc;
-use codex_analytics::PluginInstallSource;
 use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
@@ -192,7 +191,6 @@ impl PluginRequestProcessor {
             codex_core_plugins::remote::fetch_remote_plugin_detail_with_download_urls(
                 &remote_plugin_service_config,
                 auth.as_ref(),
-                &remote_marketplace_name,
                 &remote_plugin_id,
             )
             .await
@@ -278,7 +276,6 @@ impl PluginRequestProcessor {
         let install_result = codex_core_plugins::remote::install_remote_plugin(
             &remote_plugin_service_config,
             auth.as_ref(),
-            &actual_remote_marketplace_name,
             &remote_plugin_id,
             install_attempt_id.as_deref(),
         )
@@ -331,7 +328,7 @@ impl PluginRequestProcessor {
                     .as_ref()
                     .map(plugin_app_category_by_id_from_value)
                     .unwrap_or_default();
-                let all_connectors = connectors::list_cached_connector_directory(&config, &[])
+                let all_connectors = connectors::list_cached_connector_directory(&config)
                     .await
                     .unwrap_or_default();
                 // This helper already supplies summaries (including install URLs)
@@ -393,7 +390,6 @@ impl PluginRequestProcessor {
         };
         self.analytics_events_client.track_plugin_install_failed(
             plugin,
-            PluginInstallSource::Manual,
             error_type.to_string(),
         );
     }

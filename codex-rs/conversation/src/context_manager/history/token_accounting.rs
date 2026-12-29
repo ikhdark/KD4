@@ -11,7 +11,6 @@ use codex_protocol::protocol::TokenUsageInfo;
 use codex_utils_output_truncation::approx_token_count;
 use crate::context_manager::estimates::estimate_item_token_count;
 use crate::context_manager::normalize;
-use crate::stable_context::StableContextTarget;
 use crate::tool_history::item_call_id;
 use crate::tool_history::ToolHistoryState;
 use std::collections::HashMap;
@@ -56,7 +55,7 @@ impl ContextManager {
         &self,
         input_modalities: &[InputModality],
     ) -> (Arc<[ResponseItem]>, ItemTokenEstimateProjection) {
-        let policy = self.prepared_history_policy(input_modalities, StableContextTarget::Sampling);
+        let policy = self.prepared_history_policy(input_modalities);
         let hypothetical_items = self.hypothetical_sampling_estimate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -81,7 +80,7 @@ impl ContextManager {
         }
         // Estimates need only the projected items. Do not pin a second
         // reference to the scratch history and force normalization to copy it.
-        let items = source.prepare_history_projection(policy).item_set.items.shared();
+        let items = source.prepare_history_projection(policy).items.shared();
         if hypothetical {
             *self.hypothetical_sampling_estimate
                 .lock()
@@ -114,7 +113,7 @@ impl ContextManager {
             .map(|entry| {
                 (
                     Arc::clone(&entry.anchor.prepared_items),
-                    Arc::clone(&entry.anchor.projection.items),
+                    Arc::clone(&entry.anchor.projected_items),
                 )
             });
         // A checkpoint after the anchor makes sampling re-project (see
@@ -252,19 +251,12 @@ impl ContextManager {
             ItemTokenEstimateProjection::Prepared(policy) => (1, Some(policy)),
             ItemTokenEstimateProjection::Hypothetical(policy) => (2, Some(policy)),
         };
-        let policy_version = policy.map_or(0, |policy| policy.version);
         let supports_images = policy.is_some_and(|policy| policy.supports_images);
-        let stable_context_target =
-            u8::from(policy.is_some_and(|policy| {
-                policy.stable_context_target == StableContextTarget::Sampling
-            }));
         let namespace = ItemTokenEstimateCacheNamespace {
             history_version: self.history_version,
             projection_revision: self.projection_revision,
             projection_kind,
-            policy_version,
             supports_images,
-            stable_context_target,
             pressure_reasoning_retirement: policy
                 .is_some_and(|policy| policy.pressure_reasoning_retirement),
         };
@@ -360,7 +352,6 @@ impl ContextManager {
     /// absent from outgoing prompts and must not be restored to server usage.
     pub fn get_total_token_usage(
         &self,
-        _server_reasoning_included: bool,
         base_instructions: &BaseInstructions,
     ) -> i64 {
         self.get_total_token_usage_for_modalities(
@@ -431,7 +422,7 @@ impl ContextManager {
         )
     }
 
-    /// Preview the same sampling and fallback representations as dispatch.
+    /// Preview the same input as dispatch.
     /// An uncommitted plan must not advance the real continuation anchor.
     pub fn preview_sampling_prompt(mut self, modalities: &[InputModality]) -> super::PreparedPromptInput {
         let anchor = self.sampling_projection_anchor.lock()
@@ -447,7 +438,6 @@ impl ContextManager {
         &self,
         base_instructions: &BaseInstructions,
         input_modalities: &[InputModality],
-        _pending_user_boundary: bool,
     ) -> (i64, Option<i64>) {
         let (source, projection) = self.prepare_for_sampling_estimate(input_modalities);
         let (projected, tail) = self.sampling_items_for_estimate(&source);
@@ -497,10 +487,7 @@ impl ContextManager {
                 }
             } else if !preserved_policy.is_some_and(|policy| {
                 namespace.projection_kind == 1
-                    && namespace.policy_version == policy.version
                     && namespace.supports_images == policy.supports_images
-                    && namespace.stable_context_target
-                        == u8::from(policy.stable_context_target == StableContextTarget::Sampling)
                     && namespace.pressure_reasoning_retirement == policy.pressure_reasoning_retirement
             }) {
                 continue;
@@ -560,9 +547,7 @@ pub(super) struct ItemTokenEstimateCacheNamespace {
     history_version: u64,
     projection_revision: u64,
     projection_kind: u8,
-    policy_version: u16,
     supports_images: bool,
-    stable_context_target: u8,
     pressure_reasoning_retirement: bool,
 }
 

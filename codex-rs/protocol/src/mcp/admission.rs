@@ -12,7 +12,6 @@ use super::McpIcon;
 use super::McpResourceAnnotations;
 use super::McpToolAnnotations;
 use super::Resource;
-use super::ResourceSerde;
 use super::ResourceTemplate;
 use super::Tool;
 use super::URI_FORMAT;
@@ -103,12 +102,6 @@ fn validate_identifier(
 }
 
 impl Tool {
-    pub fn from_mcp_value(value: Value) -> Result<Self, serde_json::Error> {
-        let tool: Self = serde_json::from_value(value)?;
-        tool.validate_mcp()?;
-        Ok(tool)
-    }
-
     pub fn validate_mcp(&self) -> Result<(), serde_json::Error> {
         validate_tool_schema(
             "inputSchema",
@@ -128,18 +121,6 @@ impl Tool {
 }
 
 impl Resource {
-    pub fn from_mcp_value(value: Value) -> Result<Self, serde_json::Error> {
-        let resource: Self = serde_json::from_value::<ResourceSerde>(value)?.into();
-        Self::validate_uri(&resource.uri)?;
-        validate_optional_mcp_object::<McpResourceAnnotations>(
-            "annotations",
-            resource.annotations.as_ref(),
-        )?;
-        validate_meta(resource.meta.as_ref())?;
-        validate_icons(resource.icons.as_deref())?;
-        Ok(resource)
-    }
-
     /// Check an MCP resource identifier without normalizing its spelling or restricting its scheme.
     pub fn validate_uri(uri: &str) -> Result<(), serde_json::Error> {
         static VALIDATOR: LazyLock<jsonschema::Validator> =
@@ -149,12 +130,6 @@ impl Resource {
 }
 
 impl ResourceTemplate {
-    pub fn from_mcp_value(value: Value) -> Result<Self, serde_json::Error> {
-        let template: Self = serde_json::from_value(value)?;
-        template.validate_mcp()?;
-        Ok(template)
-    }
-
     pub fn validate_mcp(&self) -> Result<(), serde_json::Error> {
         static VALIDATOR: LazyLock<jsonschema::Validator> =
             LazyLock::new(|| identifier_validator(URI_TEMPLATE_FORMAT));

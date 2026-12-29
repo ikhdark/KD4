@@ -1,4 +1,4 @@
-//! Registering workspace evidence from a settled call, with its baseline marker.
+//! Registering workspace evidence from a settled call.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -26,18 +26,14 @@ pub(super) fn workspace_evidence_baseline_is_compatible(
     original == executed
 }
 
-/// Records baseline admission without claiming a Git/source snapshot.
-/// Presence remains distinct from no baseline for dependency selection.
-#[derive(Clone)]
-pub(crate) struct WorkspaceEvidenceBaseline;
-
-pub(crate) type WorkspaceEvidenceBaselineSlot =
-    Arc<Mutex<Option<(WorkspaceEvidenceBaseline, u64)>>>;
+/// The mutation revision of an admitted baseline.
+pub(crate) type WorkspaceEvidenceBaselineSlot = Arc<Mutex<Option<u64>>>;
 
 pub(super) struct WorkspaceEvidenceAfterCall<'a> {
     pub(super) response: &'a ResponseInputItem,
     pub(super) captured_current: bool,
-    pub(super) baseline: Option<WorkspaceEvidenceBaseline>,
+    /// Whether a baseline was admitted, without claiming a Git/source snapshot.
+    pub(super) baseline: bool,
     pub(super) source_dependencies_override:
         Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
     pub(super) classification: &'a crate::tool_history::WorkspaceCallClassification,
@@ -55,7 +51,7 @@ impl ToolCallRuntime {
         }
         // Preserve admission ordering without a compatible baseline or after
         // an instrumented mutation.
-        if input.workspace_gate_guard.is_none() && (input.baseline.is_none() || mutation_advanced) {
+        if input.workspace_gate_guard.is_none() && (!input.baseline || mutation_advanced) {
             input.workspace_gate_guard = Some(
                 WorkspaceGateGuard::Shared {
                     _guard: acquire_non_cohort_workspace_gate(
@@ -93,7 +89,7 @@ impl ToolCallRuntime {
         // With a compatible admission baseline only the projected dependencies
         // are authoritative. An explicit empty set remains unknown, not a fallback.
         let source_dependencies = source_dependencies_override.unwrap_or_else(|| {
-            baseline.map_or_else(|| classification.source_dependencies.clone(), |_| Default::default())
+            if baseline { Default::default() } else { classification.source_dependencies.clone() }
         });
         let workspace_gate_guard =
             workspace_gate_guard.map(WorkspaceGateGuard::downgrade_for_observation);
@@ -107,7 +103,7 @@ impl ToolCallRuntime {
             turn.model_info.truncation_policy.into(),
         ).await;
         if let Some(observation) = crate::tool_history::WorkspaceEvidenceObservation::from_response_item_with_freshness(
-            None, &response, source_dependencies, captured_current,
+            &response, source_dependencies, captured_current,
         ) {
             session.register_workspace_evidence(
                 observation.with_source_scope_complete(classification.source_scope_complete),
@@ -124,7 +120,7 @@ impl DispatchTask {
         &self,
         input: &SettledDispatchInput,
         result: &mut Result<AnyToolResult, FunctionCallError>,
-        evidence_revision_before: Option<WorkspaceEvidenceBaseline>,
+        baseline_admitted: bool,
         passive_poll: bool,
         gate_guard: &mut Option<WorkspaceGateGuard>,
         history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
@@ -172,13 +168,12 @@ impl DispatchTask {
             .ok()
             .and_then(|result| result.projected_source_dependencies().cloned());
         let captured_current = result.as_ref().is_ok_and(|result| !result.workspace_source_invalidated);
-        let evidence_revision_before = evidence_revision_before.filter(|_| {
-            workspace_call_classification
+        let baseline = baseline_admitted
+            && workspace_call_classification
                 .zip(evidence_classification.as_ref())
                 .is_some_and(|(original, executed)| {
                     workspace_evidence_baseline_is_compatible(original, executed)
-                })
-        });
+                });
         if self.dispatch_state.handler_started()
             && let Some(classification) = evidence_classification
                 .as_ref()
@@ -206,7 +201,7 @@ impl DispatchTask {
                     WorkspaceEvidenceAfterCall {
                         response,
                         captured_current,
-                        baseline: evidence_revision_before,
+                        baseline,
                         source_dependencies_override,
                         classification,
                         workspace_gate_guard: gate_guard.take(),
@@ -231,12 +226,10 @@ pub(super) type DirectWorkspaceClassifications = Arc<Mutex<Option<(
     Option<crate::tool_history::WorkspaceCallClassification>,
 )>>>;
 
-#[derive(Default)]
 pub(super) struct ToolCallWorkspaceEvidenceContext {
     pub(super) workspace_admission_hint: Option<WorkspaceAdmission>,
     pub(super) direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
     pub(super) baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
     pub(super) history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
-    pub(super) admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
-    pub(super) dispatch_state: Option<Arc<ToolDispatchState>>,
+    pub(super) dispatch_state: Arc<ToolDispatchState>,
 }

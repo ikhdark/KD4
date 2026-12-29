@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwapOption;
-use codex_hooks::{HookMcpCall, HookMcpExecutor};
+use codex_hooks::{HookMcpCall, HookMcpExecutor, MAX_MCP_HOOK_OUTPUT_BYTES};
 use codex_protocol::ThreadId;
 use futures::{FutureExt, future::BoxFuture};
 use serde_json::Value;
@@ -43,9 +43,9 @@ impl HookMcpExecutor for CoreHookMcpExecutor {
                 {
                     let separator = usize::from(!text.is_empty());
                     if text.len().saturating_add(part.len()).saturating_add(separator)
-                        > call.max_output_bytes
+                        > MAX_MCP_HOOK_OUTPUT_BYTES
                     {
-                        return Err(HookMcpCall::output_limit_error(call.max_output_bytes));
+                        return Err(HookMcpCall::output_limit_error());
                     }
                     if separator != 0 {
                         text.push('\n');

@@ -9,7 +9,7 @@ use super::check_file_system_cancelled;
 use super::run_cancellable_file_system_task;
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
-use crate::FileSystemResult;
+use codex_file_system::FileSystemResult;
 use crate::RemoveOptions;
 use std::path::PathBuf;
 

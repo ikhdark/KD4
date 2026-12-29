@@ -7,7 +7,6 @@ use codex_code_mode_protocol::REGEX_ESCAPES_CORRECTED_NOTICE;
 
 use super::RuntimeState;
 use super::value::value_to_error_text;
-pub(super) use crate::runtime::host_response::resolve_notification_response;
 pub(super) use crate::runtime::host_response::resolve_tool_response;
 use compile_errors::compile_error_hint;
 use compile_errors::compile_error_location;
@@ -31,7 +30,7 @@ pub(super) fn evaluate_main_module(
     let mut tc = tc.init();
     let source = v8::String::new(&tc, source_text)
         .ok_or_else(|| "failed to allocate exec source".to_string())?;
-    let origin = script_origin(&mut tc, MAIN_MODULE, 0)?;
+    let origin = script_origin(&mut tc, 0)?;
     let mut source = v8::script_compiler::Source::new(source, Some(&origin));
     let mut module = v8::script_compiler::compile_module(&tc, &mut source);
     if module.is_none() {
@@ -83,9 +82,6 @@ pub(super) fn evaluate_main_module(
     let result = match module.evaluate(&tc) {
         Some(result) => result,
         None => {
-            if exit_requested(&tc) {
-                return Ok(None);
-            }
             if let Some(exception) = tc.exception() {
                 return Err(value_to_error_text(&mut tc, exception));
             }
@@ -122,7 +118,7 @@ fn compile_with_single_escapes<'s>(
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();
         let candidate = v8::String::new_from_two_byte(&tc, &source, v8::NewStringType::Normal)?;
-        let origin = script_origin(&mut tc, MAIN_MODULE, 0).ok()?;
+        let origin = script_origin(&mut tc, 0).ok()?;
         let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
         if let Some(module) = v8::script_compiler::compile_module(&tc, &mut candidate) {
             let state = tc.get_slot_mut::<RuntimeState>()?;
@@ -171,26 +167,18 @@ fn compile_as_function_body<'s>(
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
     let wrapped = v8::String::new(&tc, &format!("{OPEN}{source_text}{CLOSE}"))?;
-    let origin = script_origin(&mut tc, MAIN_MODULE, -(OPEN.len() as i32)).ok()?;
+    let origin = script_origin(&mut tc, -(OPEN.len() as i32)).ok()?;
     let mut wrapped = v8::script_compiler::Source::new(wrapped, Some(&origin));
     v8::script_compiler::compile_module(&tc, &mut wrapped)
 }
 
-pub(super) fn exit_requested(scope: &v8::PinScope<'_, '_>) -> bool {
-    scope
-        .get_slot::<RuntimeState>()
-        .map(|state| state.exit_requested)
-        .unwrap_or(false)
-}
-
 fn script_origin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    resource_name_: &str,
     first_line_column: i32,
 ) -> Result<v8::ScriptOrigin<'s>, String> {
-    let resource_name = v8::String::new(scope, resource_name_)
+    let resource_name = v8::String::new(scope, MAIN_MODULE)
         .ok_or_else(|| "failed to allocate script origin".to_string())?;
-    let source_map_url = v8::String::new(scope, resource_name_)
+    let source_map_url = v8::String::new(scope, MAIN_MODULE)
         .ok_or_else(|| "failed to allocate source map url".to_string())?;
     Ok(v8::ScriptOrigin::new(
         scope,

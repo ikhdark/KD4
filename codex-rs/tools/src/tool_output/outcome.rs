@@ -43,37 +43,19 @@ impl ToolOutputOutcome {
     }
 }
 
-/// Why a tool result could not exercise the requested capability.
-///
-/// A skipped result is non-success, but only `BlockingRequiredOperation`
-/// constitutes failure evidence for the sampling governor.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolOutputSkipDisposition {
-    Deferred,
-    Suppressed,
-    NotApplicable,
-    BlockingRequiredOperation,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ToolOutputOutcomeContext {
     pub outcome: ToolOutputOutcome,
-    pub skip_disposition: Option<ToolOutputSkipDisposition>,
+    /// A skipped result is non-success, but it is failure evidence for the
+    /// sampling governor only when it blocks a required operation.
+    pub blocks_required_operation: bool,
 }
 
 impl ToolOutputOutcomeContext {
     pub const fn new(outcome: ToolOutputOutcome) -> Self {
         Self {
             outcome,
-            skip_disposition: None,
-        }
-    }
-
-    pub const fn skipped(disposition: Option<ToolOutputSkipDisposition>) -> Self {
-        Self {
-            outcome: ToolOutputOutcome::Skipped,
-            skip_disposition: disposition,
+            blocks_required_operation: false,
         }
     }
 }

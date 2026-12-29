@@ -8,37 +8,31 @@ const ASSIGNMENT: &str = "The worker's complete contract. \
     Changes are checked against write_scope at handoff, but commands and external effects are not confined by it. \
     Root owns integration and acceptance.";
 const SCOPE_PATH: &str = "Path in the repository of cwd. Select another repository with cwd.";
-const SCOPE_RECURSIVE: &str = "Include descendants. Default false.";
+const SCOPE_RECURSIVE: &str = "Omit it: a folder, and a path that does not exist yet, includes everything below it. \
+    false names only the path itself and is refused for a folder in write_scope.";
 const INSPECTION_EVIDENCE: &str = "Exact owned-source obligation: inspect:<normalized repository-relative file>, \
     for example inspect:src/lib.rs; not prose, an absolute path, a directory, or a glob.";
 const CORRECTION_EVIDENCE: &str = "Exact evidence string that an original criterion already requires; \
-    required for source_inspection or retained validation_execution, omitted or null for report_only.";
-const CORRECTION_FRESHNESS: &str = "Defaults to current, which validation_execution requires. \
-    Historical evidence cannot establish current correctness.";
-const EVIDENCE_POLICY_KIND: &str =
-    "Explicit assurance policy for this criterion, not inferred coverage. Use validation_execution only when repeating an unchanged original criterion.";
-const INSPECTION_FRESHNESS: &str = "Defaults to current; current source acquisition is rehashed.";
-const REPORT_ONLY_EVIDENCE: &str = "Report-only criteria do not bind native evidence.";
+    required for source_inspection, omitted or null for report_only.";
+const REPORT_ONLY_EVIDENCE: &str = "Report-only criteria do not specify a separate inspect: requirement.";
 const CRITERION_EVIDENCE_POLICY: &str =
-    "Writable assignments must retain owned source_inspection. Full .5 does not allow new validation_execution criteria. Report observed behavior separately with evidence; acceptance is root-owned.";
+    "Omit it when the worker reports the result with its evidence (report_only). source_inspection also binds a complete current read of one owned file; reading shows what it says, never that it works.";
+const STOP_CONDITION: &str = "Only when the objective and criteria do not already say when to stop.";
 const ASSIGNMENT_READ_SCOPE: &str =
-    "Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.";
+    "Primary inputs and overlap identity, not a read restriction. On read-only reports name files to inspect or directories to search; the host checks reads of individual files and cited source lines, not entire directories.";
 const ASSIGNMENT_WRITE_SCOPE: &str =
-    "Required array. Empty means read-only. Declare the entire authorized write scope for edits. Scope and deliverable determine the contract; they cannot expand permissions.";
-const PROHIBITED_CHANGES: &str =
-    "Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.";
-const RELEVANT_HANDLES: &str =
-    "File and symbol hints within scope supplement automatic exact file and inspection locators when space permits. They grant no authority.";
-const RISK_HINTS: &str = "Concrete hazards that scopes and automatic overlap warnings cannot describe.";
-const CONTRACT_CLAIMS: &str = "Unique nonblank names of shared contracts. Exact matches flag overlaps, not authority.";
+    "Every path the worker may edit. It cannot expand permissions. Only throwaway files under .local/scratch/<assignment_id>/ are implicit; scope shared scratch deliverables explicitly.";
+const PROHIBITED_CHANGES: &str = "Paths inside write_scope that this worker must not change.";
 const DEPENDENCIES: &str = "Prerequisite assignment UUIDs with admissible completed receipts, never inferred from overlaps.";
 
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
-    JsonSchema::object(BTreeMap::from([
-        ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some(EVIDENCE_POLICY_KIND.into()))),
-        ("required_evidence".into(), JsonSchema::string(Some(CORRECTION_EVIDENCE.into())).allow_null()),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some(CORRECTION_FRESHNESS.into()))),
-    ]), Some(vec!["kind".into()]), Some(false.into()))
+    JsonSchema {
+        description: Some(CRITERION_EVIDENCE_POLICY.into()),
+        ..JsonSchema::object(BTreeMap::from([
+            ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection")], None)),
+            ("required_evidence".into(), JsonSchema::string(Some(CORRECTION_EVIDENCE.into())).allow_null()),
+        ]), Some(vec!["kind".into()]), Some(false.into()))
+    }
 }
 
 fn assignment_scope_constraints() -> Vec<JsonSchema> {
@@ -57,7 +51,8 @@ fn assignment_scope_constraints() -> Vec<JsonSchema> {
                 ..JsonSchema::default()
             });
         }
-        JsonSchema::object(properties, None, None)
+        let deciding = if writable { "write_scope" } else { "read_scope" };
+        JsonSchema::object(properties, Some(vec![deciding.into()]), None)
     })
     .collect()
 }
@@ -80,28 +75,21 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
     let source_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("source_inspection")], None)),
         ("required_evidence".into(), inspection),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")],
-            Some(INSPECTION_FRESHNESS.into()))),
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let report_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only")], None)),
         ("required_evidence".into(), JsonSchema::null(Some(REPORT_ONLY_EVIDENCE.into()))),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], None)),
     ]), Some(vec!["kind".into()]), Some(false.into()));
     let policy = JsonSchema::one_of(vec![source_policy, report_policy], Some(CRITERION_EVIDENCE_POLICY.into()));
     let criterion = JsonSchema::object(BTreeMap::from([
         ("id".into(), nonblank_text_schema()),
         ("text".into(), nonblank_text_schema()),
         ("evidence_policy".into(), policy),
-    ]), Some(vec!["id".into(), "text".into(), "evidence_policy".into()]), Some(false.into()));
+    ]), Some(vec!["id".into(), "text".into()]), Some(false.into()));
     let paths = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("paths")], None)),
         ("scopes".into(), nonempty_scopes),
     ]), Some(vec!["kind".into(), "scopes".into()]), Some(false.into()));
-    let operations = JsonSchema::object(BTreeMap::from([
-        ("kind".into(), JsonSchema::string_enum(vec![json!("create"), json!("delete"), json!("move")], None)),
-    ]), Some(vec!["kind".into()]), Some(false.into()));
-    let strings = JsonSchema::array(JsonSchema::string(None), None);
     JsonSchema {
         one_of: Some(assignment_scope_constraints()),
         description: Some(ASSIGNMENT.into()),
@@ -116,30 +104,17 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
                 ..scopes.clone()
             }),
             ("write_scope".into(), JsonSchema { description: Some(ASSIGNMENT_WRITE_SCOPE.into()), ..scopes }),
-            ("stop_condition".into(), nonblank_text_schema()),
-            ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some(PROHIBITED_CHANGES.into()))),
-            ("risk_hints".into(), JsonSchema { description: Some(RISK_HINTS.into()), ..strings.clone() }),
-            ("contract_claims".into(), JsonSchema { description: Some(CONTRACT_CLAIMS.into()), ..strings.clone() }),
-            ("relevant_handles".into(), JsonSchema::array(JsonSchema::one_of(vec![
-                JsonSchema::object(BTreeMap::from([
-                    ("kind".into(), JsonSchema::string_enum(vec!["file".into()], None)),
-                    ("path".into(), JsonSchema::string(None)),
-                ]), Some(vec!["kind".into(), "path".into()]), Some(false.into())),
-                JsonSchema::object(BTreeMap::from([
-                    ("kind".into(), JsonSchema::string_enum(vec!["symbol".into()], None)),
-                    ("path".into(), JsonSchema::string(None)),
-                    ("symbol".into(), JsonSchema::string(None)),
-                ]), Some(vec!["kind".into(), "path".into(), "symbol".into()]), Some(false.into())),
-            ], None), Some(RELEVANT_HANDLES.into()))),
-            ("dependencies".into(), JsonSchema { description: Some(DEPENDENCIES.into()), ..strings }),
-        ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "read_scope".into(), "write_scope".into(), "stop_condition".into()]), Some(false.into()))
+            ("stop_condition".into(), JsonSchema { description: Some(STOP_CONDITION.into()), ..nonblank_text_schema() }),
+            ("prohibited_changes".into(), JsonSchema::array(paths, Some(PROHIBITED_CHANGES.into()))),
+            ("dependencies".into(), JsonSchema::array(JsonSchema::string(None), Some(DEPENDENCIES.into()))),
+        ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "write_scope".into()]), Some(false.into()))
     }
 }
 
 pub(super) fn nonblank_text_schema() -> JsonSchema {
     JsonSchema {
         min_length: Some(1),
-        pattern: Some(codex_protocol::validation::nonblank_text_schema_pattern()),
+        pattern: Some(codex_protocol::nonblank_text::nonblank_text_schema_pattern()),
         ..JsonSchema::string(None)
     }
 }

@@ -1,5 +1,5 @@
 //! Owns how saved instruction sources are written: as text, and as byte numbers
-//! only when a source is not UTF-8. Records from before this have byte numbers.
+//! only when a source is not UTF-8.
 
 use serde::Deserialize;
 use serde::Deserializer;

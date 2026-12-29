@@ -19,7 +19,6 @@ pub struct TcpPathState {
     pub rtt_us: u64,
 }
 
-#[cfg(windows)]
 pub(crate) fn read(stream: &TcpStream, proxied: bool) -> Option<TcpPathState> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::SIO_TCP_INFO;
@@ -55,13 +54,7 @@ pub(crate) fn read(stream: &TcpStream, proxied: bool) -> Option<TcpPathState> {
     })
 }
 
-#[cfg(not(windows))]
-pub(crate) fn read(_stream: &TcpStream, _proxied: bool) -> Option<TcpPathState> {
-    None
-}
-
 /// Windows fails a connection after about 20 seconds without an acknowledgement.
-#[cfg(windows)]
 pub(crate) fn set_resend_limit(stream: &TcpStream, limit: Option<Duration>) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::IPPROTO_TCP;
@@ -84,7 +77,3 @@ pub(crate) fn set_resend_limit(stream: &TcpStream, limit: Option<Duration>) {
         );
     }
 }
-
-/// Other systems resend for longer than a quiet response is allowed to last.
-#[cfg(not(windows))]
-pub(crate) fn set_resend_limit(_stream: &TcpStream, _limit: Option<Duration>) {}

@@ -261,8 +261,8 @@ impl ResponseLifecycle {
     }
 
     pub(super) fn into_connection_history(mut self) -> ConnectionResponseHistory {
-        // Legacy streams remain usable for a single request, but cannot prove
-        // ownership across a reuse boundary without Created and item identities.
+        // Without Created and item identities a stream serves a single request, but
+        // cannot prove ownership across a reuse boundary.
         self.connection.ambiguous |= self.response_id.is_none() || self.saw_unidentified_item;
         if let Some(id) = self.completed_id {
             self.connection.identity_bytes += id.len();
@@ -515,9 +515,9 @@ impl ResponseLifecycle {
             && active.matches(done)
             && !done.keys().any(|key| self.identities.contains_key(&key))
         {
-            // Core used to fill an omitted done ID after client history had
-            // already captured it. Null is also an absent optional ID in the
-            // protocol schema; other JSON types were rejected above.
+            // Fill an omitted done ID here, before client history captures the
+            // item. Null is also an absent optional ID in the protocol schema;
+            // other JSON types were rejected above.
             if done.id.is_none()
                 && let Some(id) = &active.id
             {

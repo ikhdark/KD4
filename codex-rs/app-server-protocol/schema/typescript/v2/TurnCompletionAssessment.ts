@@ -7,7 +7,7 @@ import type { TurnValidationUncertainty } from "./TurnValidationUncertainty";
 export type TurnCompletionAssessment = {
 /**
  * Versioned declared-scope verdict, independent of diagnostic severity.
- * Missing on older records means unavailable, never inferred complete.
+ * Missing means unavailable, never inferred complete.
  */
 taskDisposition?: TurnTaskDisposition,
 /**

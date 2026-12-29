@@ -15,7 +15,7 @@ impl ModelInfo {
                 // The scaled result fits in i64, but the intermediate product may not.
                 ((i128::from(window) * i128::from(percent)) / 100) as i64
             } else {
-                // Preserve the legacy result for callers that bypass capability validation.
+                // Callers can get here without capability validation.
                 window.saturating_mul(percent) / 100
             }
         })

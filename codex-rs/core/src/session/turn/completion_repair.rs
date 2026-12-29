@@ -30,17 +30,14 @@ use super::request_context::record_developer_steering;
 // The first words name the notice in recorded sessions.
 const ANSWER_DEFERRED: &str = "Final answer deferred: a check you started has no result yet";
 const COLLECT_PENDING_CHECK: &str = concat!(
-    "Pass each listed live_operations entry's arguments unchanged to its tool. ",
-    "For every unavailable session, use its read-only inspect_owner route; resume only an owner-issued handle if one is returned. ",
-    "If no owner handle or terminal receipt can be recovered, keep the check unresolved. Do not relaunch.",
+    "Collect its result with the listed live_operations call, arguments unchanged. ",
+    "Do not start a check again while it may still run. If its result cannot be recovered, run it again or say that it has no result.",
 );
-const VALIDATION_SETTLED_AFTER_DRAFT: &str = concat!(
-    "A check settled after this draft. ",
-    "Use the exact recorded terminal call and any retained output selector, or inspect the original session's owner records. ",
-    "A validation_receipt_id appears only when the owner admitted one; settlement, a process exit, and an output reference do not by themselves prove success or supply missing proof. ",
-    "Do not restart the check.",
+const INSPECT_UNAVAILABLE_CHECK: &str = "For an unavailable session, make its read-only inspect_owner call and resume only a handle that it returns.";
+const CHECK_ENDED_AFTER_DRAFT: &str = concat!(
+    "A check ended after this draft. Its result is in the background_completion above. ",
+    "Take it into account and answer again. It need not run again unless its inputs changed.",
 );
-const VALIDATION_STILL_PENDING: &str = "Completion withheld: an already-started validation has no terminal receipt";
 
 const RETURN_CORRECTED_JSON: &str = concat!(
     "For this delivery-only attempt, return only the corrected JSON. Keep the schema's types and constraints; do not coerce values. ",
@@ -91,34 +88,28 @@ pub(super) async fn recover_pending_validation(
 ) -> CodexResult<AnswerRepair> {
     // A process can exit independently of the final response. Consume its
     // owner receipt before treating it as live debt; never relaunch or wait here.
-    let mut settled_receipts = std::collections::BTreeMap::new();
-    if ordinary_root && turn_execution.has_pending_validation_for_stop() {
+    let mut check_ended = false;
+    if ordinary_root {
+        // One sweep collects a limited number of results.
         loop {
-            let pending = turn_execution.pending_validation_process_ids();
+            let running = turn_execution.running_check_ids();
             let receipts = super::background_completions::collect_ready_commands_before_history(
-                sess, turn_context, pending.clone(),
+                sess, turn_context, running.clone(),
             ).await?;
             if turn_execution.settle_pre_capture_commands(&receipts) {
                 turn_diff_tracker.lock().await.settle_edit_audit(true);
             }
-            let remaining = turn_execution.pending_validation_process_ids();
-            if remaining.len() >= pending.len() {
+            if turn_execution.running_check_ids().len() == running.len() {
                 break;
             }
-            for id in pending.into_iter().filter(|id| !remaining.contains(id)) {
-                let receipt = receipts.iter().find_map(|(session, receipt)| (*session == id).then_some(receipt));
-                settled_receipts.insert(id, settled_validation_route(id, receipt));
-            }
-            if remaining.is_empty() {
-                break;
-            }
+            check_ended = true;
         }
     }
     // Terminal budgets, user Stop, and sealed receipts keep their authority.
     let ordinary_final_reconciliation = allows_ordinary_final_reconciliation();
     let recover_pending_validation = ordinary_root
         && ordinary_final_reconciliation
-        && (!settled_receipts.is_empty() || turn_execution.has_pending_validation_for_stop())
+        && (check_ended || turn_execution.has_running_checks())
         && !sess.input_queue.has_pending_input(&sess.active_turn).await
         && turn_context.extension_data
             .get::<crate::output_item_completion::DeferredFinalOutput>()
@@ -128,23 +119,20 @@ pub(super) async fn recover_pending_validation(
     // One nudge per proven launch, not per final, check name or turn.
     // An unfinished poll does not mint a new launch or authorize a replay.
     if recover_pending_validation {
-        let launches = turn_execution.pending_validation_launches();
-        let unnudged = launches.iter().any(|launch| !state.nudged_validations.contains(launch));
-        if settled_receipts.is_empty() && !unnudged {
+        let running = turn_execution.running_check_ids();
+        let unnudged = running.iter().any(|id| !state.nudged_checks.contains(id));
+        if !check_ended && !unnudged {
             return Ok(AnswerRepair::Proceed);
         }
         let mut notices = Vec::new();
-        if !settled_receipts.is_empty() {
-            let locators = serde_json::json!({
-                "settled": settled_receipts.into_values().collect::<Vec<_>>(),
-            });
-            notices.push(format!("{VALIDATION_SETTLED_AFTER_DRAFT}\n{locators}"));
+        if check_ended {
+            notices.push(CHECK_ENDED_AFTER_DRAFT.to_owned());
         }
-        if !launches.is_empty() {
-            notices.push(pending_validation_notice(sess, turn_execution, ANSWER_DEFERRED).await);
+        if !running.is_empty() {
+            notices.push(pending_validation_notice(sess, turn_execution).await);
         }
         record_developer_steering(sess, turn_context, "final_answer_deferred", notices.join("\n")).await?;
-        state.nudged_validations.extend(launches);
+        state.nudged_checks.extend(running);
         state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
         request_repair_generation(state, Some(GenerationRequestDisposition::repair(
             turn_execution,
@@ -156,44 +144,11 @@ pub(super) async fn recover_pending_validation(
     Ok(AnswerRepair::Proceed)
 }
 
-fn settled_validation_route(
-    id: u32,
-    receipt: Option<&crate::tools::context::ExecCommandToolOutput>,
-) -> serde_json::Value {
-    use serde_json::json;
-    let mut route = json!({
-        "session_id": id,
-        "inspect_owner": crate::session::resume_inventory::inspection(json!({"session_id": id})),
-    });
-    if let Some(receipt) = receipt {
-        if !receipt.event_call_id.is_empty() {
-            route["call_id"] = json!(receipt.event_call_id);
-        }
-        if let Some(id) = &receipt.validation_receipt_id {
-            route["validation_receipt_id"] = json!(id);
-        }
-        let output = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
-            receipt.raw_output_artifact.as_ref(),
-        );
-        if output["retrieval_availability"] == codex_tool_artifacts::RetrievalAvailability::Available.as_str()
-            && output["retained_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
-            && let Some(recovery) = output.get("recovery")
-        {
-            route["retained_output"] = recovery.clone();
-        }
-    }
-    route
-}
-
-async fn pending_validation_notice(
-    session: &Session,
-    execution: &TurnExecutionControl,
-    heading: &str,
-) -> String {
+async fn pending_validation_notice(session: &Session, execution: &TurnExecutionControl) -> String {
     let owner = &session.services.unified_exec_manager;
     let mut live_operations = Vec::new();
     let mut unavailable_sessions = Vec::new();
-    for id in execution.pending_validation_process_ids() {
+    for id in execution.running_check_ids() {
         // IDs are never reissued by this owner. Its issued incarnation also
         // addresses a retained terminal receipt if the process exits meanwhile.
         if let Some(incarnation) = owner.receipt_incarnation(id).await {
@@ -205,26 +160,14 @@ async fn pending_validation_notice(
             }));
         }
     }
-    let routes = serde_json::json!({
-        "live_operations": live_operations,
-        "unavailable_sessions": unavailable_sessions,
-    });
-    format!("{heading}. {COLLECT_PENDING_CHECK}\n{routes}")
-}
-
-async fn reject_unfinished(
-    state: &mut TurnLoopState,
-    sess: &Session,
-    turn: &TurnContext,
-    code: &'static str,
-    reason: String,
-) -> StopHookRepair {
-    state.output_state.discard_held_answer(turn, &mut state.last_agent_message);
-    state.surfaced_result = None;
-    emit_status_affecting_turn_error(sess, turn, code, reason).await;
-    let mut result = rejected_completion_result(state.defer_pending_input);
-    result.completion_assessment.clone_from(&state.completion_assessment);
-    StopHookRepair::Rejected(result)
+    let names = execution.running_check_names().join("; ");
+    let mut notice = format!("{ANSWER_DEFERRED}: {names}. {COLLECT_PENDING_CHECK}");
+    let mut routes = serde_json::json!({ "live_operations": live_operations });
+    if !unavailable_sessions.is_empty() {
+        notice = format!("{notice} {INSPECT_UNAVAILABLE_CHECK}");
+        routes["unavailable_sessions"] = unavailable_sessions.into();
+    }
+    format!("{notice}\n{routes}")
 }
 
 /// Whether an answer that violates the requested output schema earns its single repair.
@@ -280,6 +223,8 @@ pub(super) enum MissingAnswerRepair {
 const MISSING_ANSWER_OPEN_WORK: &str =
     "The response ended without a completed final answer, and the listed plan obligations are open.";
 const DEFERRED_ANSWER_OPEN_WORK: &str = "Final answer deferred: declared work is still open.";
+/// Behind a request for a run.
+const OPEN_WORK_AS_WELL: &str = "Declared work is still open as well.";
 
 /// Whether a turn that ended without an answer earns its single repair.
 #[allow(clippy::too_many_arguments)]
@@ -305,9 +250,7 @@ pub(super) async fn repair_answer(
         && allows_ordinary_final_reconciliation()
         && turn_context.post_tool_stop_reason.get().is_none()
         && logical_generation_budget.has_regular_generation_capacity()
-        && open_plan.is_some_and(|plan| {
-            plan.completion_work_ids().next().is_none() || state.open_work_repair.admit(plan)
-        });
+        && open_plan.is_some_and(|plan| state.open_work_repair.admit(plan));
     if !resume_open_work
         && let AnswerRepair::Repair = repair_rejected_schema(
             state,
@@ -426,7 +369,7 @@ pub(super) async fn repair_after_stop_hook(
                 })
                 .collect::<Vec<_>>(),
             turn_execution.settled_revision_key(&repair_state),
-            state.completion_evidence.clone(),
+            [state.completion_evidence.clone(), crate::tools::runs::last_passed(sess).await],
         );
         if state.seen_stop_repairs.contains(&repair) {
             emit_status_affecting_turn_error(
@@ -479,48 +422,48 @@ pub(super) async fn repair_after_stop_hook(
         .await;
         return Ok(StopHookRepair::EndTurn);
     }
+    if authored_receipt_sealed() || !logical_generation_budget.has_regular_generation_capacity() {
+        return Ok(StopHookRepair::Proceed);
+    }
     // Ask for the missing run once. An answer after that is delivered. Its gap is
     // already on record, and losing finished work would not close it.
-    if let Some(gap) = state.runtime_gap.take()
-        && gap.holds_answer(turn_context)
-        && !authored_receipt_sealed()
-        && logical_generation_budget.has_regular_generation_capacity()
-        && turn_context.post_tool_stop_reason.get().is_none()
-    {
-        let request = gap.ask(sess, turn_context).await;
-        record_developer_steering(sess, turn_context, "runtime_verification", request).await?;
-        state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
-        state.surfaced_result = None;
-        request_repair_generation(state, None);
-        return Ok(StopHookRepair::Repair);
-    }
-    if ordinary_root && !authored_receipt_sealed()
-        && (turn_execution.has_pending_validation_for_stop() || turn_execution.unresolved_plan().is_some())
-        && !sess.input_queue.has_pending_input(&sess.active_turn).await
-    {
-        if turn_execution.has_pending_validation_for_stop() {
-            return Ok(reject_unfinished(
-                state, sess, turn_context, "validation_still_pending",
-                pending_validation_notice(sess, turn_execution, VALIDATION_STILL_PENDING).await,
-            ).await);
+    let gap = state.runtime_gap.take()
+        .filter(|gap| gap.holds_answer(turn_context) && turn_context.post_tool_stop_reason.get().is_none());
+    // An unrelated question does not wait for the open plan. The assessment keeps that
+    // work on record, and the turn that continues it is asked.
+    let open_plan = turn_execution.unresolved_plan().filter(|_| {
+        ordinary_root && allows_ordinary_final_reconciliation() && !state.generation_budget_error_reported
+    });
+    let asks_for_plan = match open_plan {
+        Some(plan) => !crate::session::candidate::is_beside(sess, turn_context).await
+            && !sess.input_queue.has_pending_input(&sess.active_turn).await
+            && state.open_work_repair.admit(plan),
+        None => false,
+    };
+    let open_plan = open_plan.filter(|_| asks_for_plan);
+    // One request names everything that is open.
+    let (kind, notice, disposition) = match (gap, open_plan) {
+        (Some(gap), plan) => {
+            let mut request = gap.ask(sess, turn_context).await;
+            if let Some(plan) = plan {
+                request = format!("{request}\n{}", open_work::notice(sess, plan, OPEN_WORK_AS_WELL).await);
+            }
+            ("runtime_verification", request, None)
         }
-        if allows_ordinary_final_reconciliation()
-            && !state.generation_budget_error_reported
-            && logical_generation_budget.has_regular_generation_capacity()
-            && let Some(plan) = turn_execution.unresolved_plan()
-            && state.open_work_repair.admit(plan)
-        {
-            let notice = open_work::notice(sess, plan, DEFERRED_ANSWER_OPEN_WORK).await;
-            record_developer_steering(sess, turn_context, "open_work_repair", notice).await?;
-            state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
-            state.surfaced_result = None;
-            request_repair_generation(state, Some(GenerationRequestDisposition::repair(
+        (None, Some(plan)) => (
+            "open_work_repair",
+            open_work::notice(sess, plan, DEFERRED_ANSWER_OPEN_WORK).await,
+            Some(GenerationRequestDisposition::repair(
                 turn_execution,
                 settled_state.mutation_revision,
                 settled_state.tool_exposure_revision,
-            )));
-            return Ok(StopHookRepair::Repair);
-        }
-    }
-    Ok(StopHookRepair::Proceed)
+            )),
+        ),
+        (None, None) => return Ok(StopHookRepair::Proceed),
+    };
+    record_developer_steering(sess, turn_context, kind, notice).await?;
+    state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
+    state.surfaced_result = None;
+    request_repair_generation(state, disposition);
+    Ok(StopHookRepair::Repair)
 }

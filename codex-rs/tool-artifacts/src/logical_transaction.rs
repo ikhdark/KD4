@@ -8,12 +8,11 @@ use std::path::Path;
 use crate::{
     LOGICAL_ARTIFACT_METADATA_VERSION, LogicalArtifactMetadata, RawCaptureMetadata,
     configure_no_follow_open, logical_metadata_path, logical_segment_path, logical_transaction_path,
-    metadata_is_reparse_point, sync_parent_directory,
+    metadata_is_reparse_point,
 };
 use crate::artifact_family::FamilyMember;
 use crate::artifact_family::remove_logical_artifact_files;
 use crate::canonical::metadata::{MAX_CANONICAL_METADATA_BYTES, METADATA_TOO_LARGE};
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 
 const LOGICAL_ARTIFACT_CREATE_TRANSACTION_BYTES: &[u8] =
@@ -37,12 +36,10 @@ pub(super) fn begin_logical_artifact_transaction(
         } else {
             LOGICAL_ARTIFACT_CREATE_TRANSACTION_BYTES
         })
-        .and_then(|()| transaction.sync_all())
-        .and_then(|()| sync_parent_directory(&transaction_path));
+        .and_then(|()| transaction.sync_all());
     if let Err(err) = write {
         drop(transaction);
         let _ = std::fs::remove_file(&transaction_path);
-        let _ = sync_parent_directory(&transaction_path);
         return Err(err);
     }
     Ok(())
@@ -51,7 +48,7 @@ pub(super) fn begin_logical_artifact_transaction(
 pub(super) fn finish_logical_artifact_transaction(path: &Path) -> std::io::Result<()> {
     let transaction_path = logical_transaction_path(path);
     match std::fs::remove_file(&transaction_path) {
-        Ok(()) => sync_parent_directory(&transaction_path),
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
@@ -145,7 +142,6 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
                 let is_segment =
                     matches!(FamilyMember::of(stem, &name), Some(FamilyMember::Log | FamilyMember::Segment));
                 if is_segment && !retained.contains(&candidate) {
-                    #[cfg(windows)]
                     let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&candidate);
                     match std::fs::remove_file(candidate) {
                         Ok(()) => {}
@@ -168,7 +164,6 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
                 let name = name.to_string_lossy();
                 if FamilyMember::of(stem, &name) == Some(FamilyMember::Segment) {
                     let candidate = entry.path();
-                    #[cfg(windows)]
                     let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&candidate);
                     match std::fs::remove_file(candidate) {
                         Ok(()) => {}

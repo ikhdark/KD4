@@ -50,7 +50,7 @@ pub(super) async fn apply_hunks_with_verified_action(
     fs: &dyn ExecutorFileSystem,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     action: &ApplyPatchAction,
-    policy: Option<crate::PublicationPolicy>,
+    policy: crate::PublicationPolicy,
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     let mut delta = AppliedPatchDelta::unattempted(hunks, cwd);
     let mut retained_deletions = RetainedDeletions::new();
@@ -64,7 +64,7 @@ pub(super) async fn apply_hunks_with_verified_action(
             anyhow::bail!("No files were modified.");
         }
         let endpoints::MutationEndpoints { previous_updates, bound, .. } = &action.endpoints;
-        _transaction = transaction::acquire(&action.endpoints, fs, is_cancelled).await?;
+        _transaction = Some(transaction::acquire(&action.endpoints, is_cancelled).await?);
         action.endpoints.revalidate(fs, is_cancelled).await?;
         validate_revision_guards_interruptible(revision_guards, bound, cwd, fs, is_cancelled).await?;
         let destinations = capture_destination_preimages_interruptible(hunks, bound, cwd, fs, is_cancelled, None).await?;
@@ -91,8 +91,9 @@ pub(super) async fn apply_hunks_with_verified_action(
             }
         }
         ensure_rebased_updates_keep_their_sites(hunks, cwd, previous_updates, &prepared, action)?;
-        if let Some(policy) = policy {
-            action.check_candidates(&prepared, policy, true).map_err(anyhow::Error::msg)?;
+        // Verification already judged these files unless one of them changed since.
+        if prepared != action.prepared {
+            action.check_candidates(&prepared, policy).await.map_err(anyhow::Error::msg)?;
         }
         apply_hunks_to_files(
             hunks, revision_guards, cwd, fs, &mut delta, &mut retained_deletions,
@@ -116,11 +117,7 @@ pub(super) async fn apply_hunks_with_verified_action(
             for (path, files) in retained_deletions {
                 // Use the same endpoint that the native publisher bound to
                 // the opened object. A final link may now point elsewhere.
-                let endpoint = if fs.uses_host_native_paths() {
-                    delta.endpoint_uri(&path.to_path_buf())
-                } else {
-                    Some(path.clone())
-                };
+                let endpoint = delta.endpoint_uri(&path.to_path_buf());
                 for (ordinal, (file, content)) in files.into_iter().enumerate() {
                     use codex_exec_server::FileMutationOutcome;
                     // Discard mutates the recovery object, not the published endpoint.
@@ -199,10 +196,7 @@ pub(super) async fn apply_hunks_with_verified_action(
                 .downcast_ref::<PatchRecoveryRequired>()
                 .map(|recovery| &recovery.path);
             let mut rollback_errors =
-                rollback_committed_changes(
-                    &mut delta, &mut retained_deletions, fs, recovery_path,
-                    endpoints::has_binding(revision_guards),
-                ).await;
+                rollback_committed_changes(&mut delta, &mut retained_deletions, fs, recovery_path).await;
             delta.manifest.finish_rollback();
             let parent_rollback_errors = created_parents.rollback().await;
             if !parent_rollback_errors.is_empty()

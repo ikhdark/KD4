@@ -1,42 +1,26 @@
 //! Asks the user a question and returns the accepted answer.
 
 mod arguments;
-mod artifact_handoff;
 
 use crate::FunctionCallError;
-use crate::state::UserInputOutcome;
-use crate::tools::context::ToolCallSource;
+use crate::state::AcceptedUserInput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use codex_tools::builtin_specs::ArtifactHandoffStatus;
 use codex_tools::builtin_specs::REQUEST_USER_INPUT_TOOL_NAME;
-use codex_tools::builtin_specs::create_request_user_input_tool_for_role;
+use codex_tools::builtin_specs::create_request_user_input_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::handlers::unsupported_payload;
-use codex_protocol::request_user_input::RequestUserInputArgs;
-use codex_protocol::request_user_input::RequestUserInputDisposition;
-use codex_protocol::request_user_input::RequestUserInputQuestion;
-use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use arguments::InputRequest;
 use arguments::parse_tool_args;
-use arguments::scope_reduction_error;
-use artifact_handoff::ARTIFACT_PICKER_TIMEOUT_MS;
-use artifact_handoff::handoff_error;
-use artifact_handoff::observe_artifacts;
-use artifact_handoff::same_artifacts;
-use artifact_handoff::offer_artifacts;
 
-pub struct RequestUserInputHandler {
-    is_worker: bool,
-}
+pub struct RequestUserInputHandler;
 
 impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     fn tool_name(&self) -> ToolName {
@@ -44,7 +28,7 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_user_input_tool_for_role(self.is_worker)
+        create_request_user_input_tool()
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -53,10 +37,6 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
 }
 
 impl RequestUserInputHandler {
-    pub fn for_role(is_worker: bool) -> Self {
-        Self { is_worker }
-    }
-
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
@@ -77,42 +57,10 @@ impl RequestUserInputHandler {
             }
         };
 
-        let direct_root = !turn.session_source.is_non_root_agent()
-            && invocation.source == ToolCallSource::Direct;
-        let (mut args, handoff, reduction) = match parse_tool_args(arguments)? {
-            InputRequest::Questions(args) => (args, None, None),
-            InputRequest::ArtifactHandoff(args, artifacts) => {
-                if !direct_root {
-                    return Err(handoff_error("artifact handoff requires the ordinary root turn"));
-                }
-                (args, Some(artifacts), None)
-            }
-            InputRequest::ScopeReduction { binding, legacy_question_id } => {
-                if !direct_root {
-                    return Err(scope_reduction_error("requires a direct root tool call"));
-                }
-                let question = session.services.plan_store.scope_reduction_question(
-                    &binding.expected_revision, binding.target_ids,
-                ).await.map_err(|error| scope_reduction_error(&error))?;
-                let args = RequestUserInputArgs {
-                    questions: vec![question.clone()],
-                    auto_resolution_ms: None,
-                };
-                (args, None, Some((question, legacy_question_id)))
-            }
-        };
-        let offered = offer_artifacts(&invocation, &mut args, &handoff).await?;
-        // A user-owned decision stays pending even if no plan has been
-        // recorded. Keep the dedicated artifact picker's lifecycle separate.
-        let auto_resolution_ms = offered.as_ref().map(|_| ARTIFACT_PICKER_TIMEOUT_MS);
-        let response = session
-            .request_user_input_with_optional_dismissal(
-                turn.as_ref(),
-                invocation.call_id.clone(),
-                args,
-                auto_resolution_ms,
-                /*allow_dismissal*/ offered.is_some(),
-            )
+        let args = parse_tool_args(arguments)?;
+        // A user-owned decision stays pending even if no plan has been recorded.
+        let AcceptedUserInput { response, decision_id } = session
+            .request_user_input(turn.as_ref(), invocation.call_id.clone(), args)
             .await
             .map_err(|_| {
                 FunctionCallError::RespondToModel(format!(
@@ -125,83 +73,12 @@ impl RequestUserInputHandler {
                 ))
             })?;
 
-        let (response, decision_id) = match response {
-            UserInputOutcome::Response(response, decision_id) => (response, decision_id),
-            UserInputOutcome::Dismissed => {
-                let receipt = serde_json::json!({"status": ArtifactHandoffStatus::Dismissed});
-                let content = serde_json::json!({
-                    "answers": {},
-                    "interrupted": false,
-                    "disposition": RequestUserInputDisposition::Skipped,
-                });
-                return Ok(input_output(content, None, Some(receipt)));
-            }
-        };
-
-        let mut content = serde_json::to_value(&response).map_err(|err| FunctionCallError::response_not_serialized(REQUEST_USER_INPUT_TOOL_NAME, err))?;
-
-        if !response.interrupted {
-            let (_guard, inputs) = session.plan_scope_inputs().await.map_err(|error| {
-                FunctionCallError::Fatal(format!("failed to reconcile native input provenance: {error}"))
-            })?;
-            // Offer the approval only if this proposal produced the latest
-            // structured decision still recognized by the history owner.
-            let proposed_decision_id = reduction.as_ref().and(decision_id.as_deref());
-            content["scope_input_provenance"] = inputs.reconciliation_value(proposed_decision_id);
-        }
-
-        // The native index is for dispatch only; preserve the ordinary provider
-        // response shape and the accepted-input provenance for legacy callers.
-        if let Some(answers) = content["answers"].as_object_mut() {
-            if let Some((question, Some(legacy_question_id))) = reduction
-                && let Some(answer) = answers.remove(&question.id)
-            {
-                answers.insert(legacy_question_id, answer);
-            }
-            for answer in answers.values_mut().filter_map(serde_json::Value::as_object_mut) {
-                answer.remove("selectedOptionIndex");
-            }
-        }
-        if let (Some(artifacts), Some((question, offered))) = (handoff, offered) {
-            if let Some(index) = selected_option(&question, &response) {
-                let verified = observe_artifacts(&invocation, &artifacts).await;
-                if let Some(verified) = verified.filter(|current| same_artifacts(&offered, current)) {
-                    let artifact = &verified[index];
-                    let receipt = serde_json::json!({
-                        "status":ArtifactHandoffStatus::Selected,
-                        "path":artifact.path,
-                        "sha256":artifact.sha256,
-                        "size":artifact.bytes_hashed,
-                    });
-                    return Ok(input_output(content, decision_id, Some(receipt)));
-                }
-                content["artifact_handoff"] = serde_json::json!({"status":ArtifactHandoffStatus::ArtifactStateChanged});
-            } else {
-                content["artifact_handoff"] = serde_json::json!({"status":ArtifactHandoffStatus::NoStructuredSelection});
-            }
-        }
-        Ok(input_output(content, decision_id, None))
-    }
-}
-
-fn input_output(
-    mut content: serde_json::Value,
-    decision_id: Option<String>,
-    receipt: Option<serde_json::Value>,
-) -> Box<dyn crate::tools::context::ToolOutput> {
-    let mut signal = serde_json::Map::new();
-    if let Some(id) = decision_id {
-        signal.insert("accepted_decision_id".into(), id.into());
-    }
-    if let Some(receipt) = receipt {
-        signal.insert("artifact_handoff_completion".into(), receipt.to_string().into());
-        content["artifact_handoff"] = receipt;
-    }
-    let output = JsonToolOutput::new(content);
-    if signal.is_empty() {
-        boxed_tool_output(output)
-    } else {
-        boxed_tool_output(output.with_sampling_request_signal(signal.into()))
+        let content = serde_json::to_value(&response).map_err(|err| FunctionCallError::Fatal(format!("failed to serialize {REQUEST_USER_INPUT_TOOL_NAME} response: {err}")))?;
+        let output = JsonToolOutput::new(content);
+        Ok(boxed_tool_output(match decision_id {
+            Some(id) => output.with_sampling_request_signal(serde_json::json!({"accepted_decision_id": id})),
+            None => output,
+        }))
     }
 }
 
@@ -211,26 +88,6 @@ fn user_input_not_started(
     kind: &str,
 ) -> FunctionCallError {
     FunctionCallError::structured(ToolFailure::handler_refusal(code, message, kind))
-}
-
-fn selected_option(
-    question: &RequestUserInputQuestion,
-    response: &RequestUserInputResponse,
-) -> Option<usize> {
-    if response.interrupted || response.answers.len() != 1
-        || response.disposition.as_ref().is_some_and(|disposition| {
-            *disposition != RequestUserInputDisposition::Answered
-        })
-    {
-        return None;
-    }
-    let answer = response.answers.get(&question.id)?;
-    let index = usize::try_from(answer.selected_option_index?).ok()?;
-    let option = question.options.as_ref()?.get(index)?;
-    let [label] = answer.answers.as_slice() else {
-        return None;
-    };
-    (label == &option.label).then_some(index)
 }
 
 impl CoreToolRuntime for RequestUserInputHandler {

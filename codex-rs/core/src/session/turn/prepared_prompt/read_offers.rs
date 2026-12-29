@@ -233,49 +233,45 @@ fn unique_read_output<'a>(input: &'a [ResponseItem], id: &str) -> Option<(usize,
 pub(in crate::session::turn) type ReadOutputIndex<'a> =
     std::collections::HashMap<&'a str, Option<(usize, &'a str)>>;
 
-pub(in crate::session::turn) fn provider_read_indexes(prompt: &Prompt) -> [Arc<ReadOutputIndex<'_>>; 4] {
+pub(in crate::session::turn) fn provider_read_index(prompt: &Prompt) -> ReadOutputIndex<'_> {
     use codex_protocol::models::FunctionCallOutputBody;
-    prompt.map_input_sources(|input| {
-        let mut index_map = ReadOutputIndex::new();
-        for (index, item) in input.iter().enumerate() {
-            if let ResponseItem::FunctionCallOutput { call_id, output, .. } = item {
-                let position = match &output.body {
-                    FunctionCallOutputBody::Text(text) => Some((index, text.as_str())),
-                    _ => None,
-                };
-                index_map.entry(call_id.as_str()).and_modify(|entry| *entry = None).or_insert(position);
-            }
+    let mut index_map = ReadOutputIndex::new();
+    for (index, item) in prompt.input.iter().enumerate() {
+        if let ResponseItem::FunctionCallOutput { call_id, output, .. } = item {
+            let position = match &output.body {
+                FunctionCallOutputBody::Text(text) => Some((index, text.as_str())),
+                _ => None,
+            };
+            index_map.entry(call_id.as_str()).and_modify(|entry| *entry = None).or_insert(position);
         }
-        Arc::new(index_map)
-    })
+    }
+    index_map
 }
 
 pub(in crate::session::turn) fn project_provider_read_outputs(
     prompt: &Prompt,
-    indexes: &[Arc<ReadOutputIndex<'_>>; 4],
+    index: &ReadOutputIndex<'_>,
     replacements: &[(&str, &str, &str)],
 ) -> Prompt {
     let mut result = prompt.clone();
-    apply_provider_read_outputs(&mut result, indexes, replacements);
+    apply_provider_read_outputs(&mut result, index, replacements);
     result
 }
 
 fn apply_provider_read_outputs(
     prompt: &mut Prompt,
-    indexes: &[Arc<ReadOutputIndex<'_>>; 4],
+    index: &ReadOutputIndex<'_>,
     replacements: &[(&str, &str, &str)],
 ) {
     use codex_protocol::models::FunctionCallOutputBody;
-    prompt.update_input_sources(|i, input| {
-        for &(call_id, original, replacement) in replacements {
-            if let Some((index, text)) = indexes[i].get(call_id).copied().flatten()
-                && text == original
-                && let ResponseItem::FunctionCallOutput { output, .. } = &mut Arc::make_mut(input)[index]
-            {
-                output.body = FunctionCallOutputBody::Text(replacement.to_owned());
-            }
+    for &(call_id, original, replacement) in replacements {
+        if let Some((position, text)) = index.get(call_id).copied().flatten()
+            && text == original
+            && let ResponseItem::FunctionCallOutput { output, .. } = &mut Arc::make_mut(&mut prompt.input)[position]
+        {
+            output.body = FunctionCallOutputBody::Text(replacement.to_owned());
         }
-    });
+    }
 }
 
 fn read_offer_replacement(entry: &ProviderReadOffer) -> (&str, &str, &str) {
@@ -296,10 +292,10 @@ pub(in crate::session::turn) async fn choose_provider_read_prompt(
         return (None, None);
     };
     let offers = offers.snapshot();
-    let indexes = provider_read_indexes(prompt);
+    let index = provider_read_index(prompt);
     let (mut selected, mut candidates) = (Vec::new(), Vec::new());
     for (entry, pinned) in &offers {
-        if !indexes[0].get(entry.call_id.as_str()).copied().flatten()
+        if !index.get(entry.call_id.as_str()).copied().flatten()
             .is_some_and(|(_, text)| text == entry.full)
         {
             continue;
@@ -315,7 +311,7 @@ pub(in crate::session::turn) async fn choose_provider_read_prompt(
     }
     let baseline = (!selected.is_empty()).then(|| {
         let replacements = selected.into_iter().map(read_offer_replacement).collect::<Vec<_>>();
-        project_provider_read_outputs(prompt, &indexes, &replacements)
+        project_provider_read_outputs(prompt, &index, &replacements)
     });
     if candidates.is_empty() {
         return (baseline, None);
@@ -336,7 +332,7 @@ pub(in crate::session::turn) async fn choose_provider_read_prompt(
         // verified offers instead of rejecting a potentially fitting prompt.
         let end = if next + 1 == MAX_PROMPT_OFFER_TRIALS { eligible_count } else { next + 1 };
         let replacements = candidates[next..end].iter().map(|entry| read_offer_replacement(entry)).collect::<Vec<_>>();
-        apply_provider_read_outputs(&mut trial, &indexes, &replacements);
+        apply_provider_read_outputs(&mut trial, &index, &replacements);
         next = end;
         let admission = prepared_prompt_admission(sess, turn, &trial).await;
         if admission.fits {
@@ -345,16 +341,10 @@ pub(in crate::session::turn) async fn choose_provider_read_prompt(
         if next == eligible_count && tracing::enabled!(target: super::LOG_TARGET, tracing::Level::TRACE) {
             // This trial includes every verified offer. Fixed sibling results,
             // failure details and notices remain part of the measured input.
-            let mandatory_effective_bytes = trial
-                .get_formatted_admission_views()
-                .iter()
-                .filter_map(|input| serde_json::to_vec(input).ok())
-                .map(|bytes| bytes.len())
-                .max();
-            if let Some(mandatory_effective_bytes) = mandatory_effective_bytes {
+            if let Ok(input) = serde_json::to_vec(&trial.formatted_admission_view()) {
                 trace!(target: "codex_core::session::turn",
                     reason = "mandatory_envelope_does_not_fit",
-                    mandatory_effective_bytes,
+                    mandatory_effective_bytes = input.len(),
                     mandatory_total_tokens = admission.calibrated.total_tokens,
                     mandatory_scope_tokens = admission.calibrated.auto_compact_scope_tokens,
                     eligible_count,

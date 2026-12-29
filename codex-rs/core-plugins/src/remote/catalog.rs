@@ -1,6 +1,5 @@
 //! Listing remote marketplaces with their installed state.
 
-use super::GlobalRemotePluginCatalogObservation;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_DISPLAY_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_DISPLAY_NAME;
@@ -16,10 +15,8 @@ use super::RemotePluginScope;
 use super::RemotePluginServiceConfig;
 use super::RemotePluginShareDiscoverability;
 use super::build_remote_plugin_summary;
-use super::catalog_cache;
 use super::transport::ensure_chatgpt_auth;
 use super::transport::fetch_directory_plugins_for_scope_with_client;
-use super::transport::fetch_directory_plugins_for_scope_with_optional_collection_with_client;
 use super::transport::fetch_installed_plugins_for_scope_with_client;
 use super::transport::fetch_shared_workspace_plugins_with_client;
 use super::workspace_plugin_discoverability;
@@ -27,17 +24,12 @@ use codex_login::CodexAuth;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 
-const OPENAI_CURATED_REMOTE_COLLECTION_KEY: &str = "vertical";
-
-pub async fn fetch_remote_marketplaces_with_global_cache_observation(
+pub async fn fetch_remote_marketplaces(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
     sources: &[RemoteMarketplaceSource],
-    global_catalog_cache_path: Option<&Path>,
-    global_observation: Option<&mut GlobalRemotePluginCatalogObservation>,
 ) -> Result<RemoteMarketplaceListOutcome, RemotePluginCatalogError> {
     let auth = ensure_chatgpt_auth(auth)?;
     let client = &config.http_clients;
@@ -45,15 +37,9 @@ pub async fn fetch_remote_marketplaces_with_global_cache_observation(
     let workspace_directory = requested(RemoteMarketplaceSource::WorkspaceDirectory);
     let shared_with_me = requested(RemoteMarketplaceSource::SharedWithMe);
 
-    // Four source lanes and one shared workspace inventory, independent of the caller's
+    // Three source lanes and one shared workspace inventory, independent of the caller's
     // source order or repetitions. Each paginated request still follows tokens serially.
-    let (global, created, workspace, shared, workspace_installed) = tokio::join!(
-        fetch_requested_remote_component(
-            requested(RemoteMarketplaceSource::Global),
-            fetch_global_remote_marketplace(
-                config, auth, global_catalog_cache_path, global_observation,
-            ),
-        ),
+    let (created, workspace, shared, workspace_installed) = tokio::join!(
         fetch_requested_remote_component(
             requested(RemoteMarketplaceSource::CreatedByMeRemote),
             async {
@@ -114,14 +100,11 @@ pub async fn fetch_remote_marketplaces_with_global_cache_observation(
             .map_err(Arc::new)
     });
 
-    let one_marketplace = |result: Result<Option<Option<RemoteMarketplace>>, _>| {
-        result
-            .map(|marketplace| marketplace.flatten().into_iter().collect::<Vec<_>>())
-            .map_err(Arc::new)
-    };
+    let created = created
+        .map(|marketplace| marketplace.flatten().into_iter().collect::<Vec<_>>())
+        .map_err(Arc::new);
     let mut lanes = [
-        (RemoteMarketplaceSource::Global, Some(one_marketplace(global))),
-        (RemoteMarketplaceSource::CreatedByMeRemote, Some(one_marketplace(created))),
+        (RemoteMarketplaceSource::CreatedByMeRemote, Some(created)),
         (RemoteMarketplaceSource::WorkspaceDirectory, Some(workspace)),
         (RemoteMarketplaceSource::SharedWithMe, Some(shared)),
     ];
@@ -157,70 +140,6 @@ async fn fetch_requested_remote_component<T>(
     } else {
         Ok(None)
     }
-}
-
-async fn fetch_global_remote_marketplace(
-    config: &RemotePluginServiceConfig,
-    auth: &CodexAuth,
-    global_catalog_cache_path: Option<&Path>,
-    global_observation: Option<&mut GlobalRemotePluginCatalogObservation>,
-) -> Result<Option<RemoteMarketplace>, RemotePluginCatalogError> {
-    let client = &config.http_clients;
-    let scope = RemotePluginScope::Global;
-    if let Some(codex_home) = global_catalog_cache_path {
-        let mut owned_observation;
-        let observed = if let Some(observed) = global_observation {
-            if !observed.matches(codex_home, config, auth) {
-                *observed = catalog_cache::observe_cached_global_directory_plugins_async(
-                    codex_home, config, auth,
-                )
-                .await;
-            }
-            observed
-        } else {
-            owned_observation =
-                catalog_cache::observe_cached_global_directory_plugins_async(codex_home, config, auth)
-                    .await;
-            &mut owned_observation
-        };
-        observed.prepare_listing();
-        if observed.is_cached_for(codex_home, config, Some(auth)) {
-            let installed_plugins =
-                fetch_installed_plugins_for_scope_with_client(client, config, auth, scope).await?;
-            // Auth storage may refresh across either await. Never combine a previous
-            // partition's directory with the current account.
-            if observed.matches(codex_home, config, auth)
-                && let Some(directory_plugins) = observed.take_plugins()
-            {
-                return build_remote_marketplace(
-                    scope.marketplace_name(),
-                    scope.marketplace_display_name(),
-                    &directory_plugins,
-                    &installed_plugins,
-                    /*include_installed_only*/ true,
-                );
-            }
-        }
-    }
-
-    let (directory_plugins, installed_plugins) = tokio::try_join!(
-        fetch_directory_plugins_for_scope_with_client(client, config, auth, scope),
-        fetch_installed_plugins_for_scope_with_client(client, config, auth, scope),
-    )?;
-    let marketplace = build_remote_marketplace(
-        scope.marketplace_name(),
-        scope.marketplace_display_name(),
-        &directory_plugins,
-        &installed_plugins,
-        /*include_installed_only*/ true,
-    )?;
-    if let Some(codex_home) = global_catalog_cache_path {
-        catalog_cache::write_cached_global_directory_plugins(
-            codex_home, config, auth, directory_plugins,
-        )
-        .await;
-    }
-    Ok(marketplace)
 }
 
 fn build_shared_workspace_marketplaces(
@@ -276,33 +195,6 @@ fn build_shared_workspace_marketplaces(
         /*include_installed_only*/ true,
     )?;
     Ok(directly_shared.into_iter().chain(unlisted).collect())
-}
-
-pub async fn fetch_openai_curated_remote_collection_marketplace(
-    config: &RemotePluginServiceConfig,
-    auth: Option<&CodexAuth>,
-) -> Result<Option<RemoteMarketplace>, RemotePluginCatalogError> {
-    let auth = ensure_chatgpt_auth(auth)?;
-    let client = &config.http_clients;
-    let scope = RemotePluginScope::Global;
-    let (directory_plugins, installed_plugins) = tokio::try_join!(
-        fetch_directory_plugins_for_scope_with_optional_collection_with_client(
-            client,
-            config,
-            auth,
-            scope,
-            Some(OPENAI_CURATED_REMOTE_COLLECTION_KEY),
-        ),
-        fetch_installed_plugins_for_scope_with_client(client, config, auth, scope),
-    )?;
-
-    build_remote_marketplace(
-        scope.marketplace_name(),
-        scope.marketplace_display_name(),
-        &directory_plugins,
-        &installed_plugins,
-        /*include_installed_only*/ false,
-    )
 }
 
 fn build_remote_marketplace<'a>(

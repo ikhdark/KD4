@@ -7,7 +7,6 @@ mod thread_shapes;
 mod timing;
 
 use super::string_literal;
-use codex_app_server_protocol_types as types;
 use serde_json::Map;
 use serde_json::Value;
 use absolute_paths::constrain_path_contract;
@@ -193,20 +192,6 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
             }));
             return;
         }
-        "ExperimentalFeature" => {
-            object.insert("if".into(), serde_json::json!({
-                "required": ["stage"],
-                "properties": { "stage": { "not": { "const": types::ExperimentalFeatureStage::Beta } } }
-            }));
-            object.insert("then".into(), serde_json::json!({
-                "properties": {
-                    "announcement": { "type": "null" },
-                    "description": { "type": "null" },
-                    "displayName": { "type": "null" }
-                }
-            }));
-            return;
-        }
         "ByteRange" => {
             if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
                 for (field, description) in [
@@ -228,22 +213,6 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
             {
                 assertions.push(serde_json::json!({ "properties": { "sourcePath": hook_source_path() } }));
             }
-            return;
-        }
-        "FileSystemSandboxEntry_for_AbsolutePathBuf"
-        | "FileSystemSandboxEntry_for_PathUri"
-        | "V2FileSystemSandboxEntry" => {
-            object.insert("if".into(), serde_json::json!({
-                "required": ["path"],
-                "properties": { "path": {
-                    "type": "object",
-                    "required": ["type"],
-                    "properties": { "type": { "const": "glob_pattern" } }
-                } }
-            }));
-            object.insert("then".into(), serde_json::json!({
-                "properties": { "access": { "const": types::FileSystemAccessMode::Deny } }
-            }));
             return;
         }
         _ => return,

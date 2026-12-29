@@ -4,7 +4,6 @@ use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::EventMsg;
 
 const TURN_REPLACED: &str = "The turn was replaced by another turn.";
-const REVIEW_ENDED: &str = "The review ended before the agent completed.";
 const TURN_INTERNAL_ERROR: &str = "The turn was aborted because of an internal error.";
 const TURN_PROCESS_LOST: &str = "The process was lost before the turn completed.";
 
@@ -35,12 +34,10 @@ pub(crate) fn agent_status_from_event(msg: &EventMsg) -> Option<AgentStatus> {
         }
         EventMsg::TurnAborted(ev) => match ev.reason {
             codex_protocol::protocol::TurnAbortReason::Interrupted
-            | codex_protocol::protocol::TurnAbortReason::BudgetLimited
             | codex_protocol::protocol::TurnAbortReason::SessionShutdown => {
                 Some(AgentStatus::Interrupted)
             }
             codex_protocol::protocol::TurnAbortReason::Replaced => Some(AgentStatus::Errored(TURN_REPLACED.to_string())),
-            codex_protocol::protocol::TurnAbortReason::ReviewEnded => Some(AgentStatus::Errored(REVIEW_ENDED.to_string())),
             codex_protocol::protocol::TurnAbortReason::InternalError => Some(AgentStatus::Errored(TURN_INTERNAL_ERROR.to_string())),
             codex_protocol::protocol::TurnAbortReason::ProcessLost => Some(AgentStatus::Errored(TURN_PROCESS_LOST.to_string())),
         },

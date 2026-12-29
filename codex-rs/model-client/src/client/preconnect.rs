@@ -3,8 +3,6 @@
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
-use std::time::Instant;
-
 use codex_login::AuthManager;
 use codex_model_provider_info::WEBSOCKET_CONNECT_TIMEOUT;
 use codex_otel::SessionTelemetry;
@@ -45,7 +43,7 @@ pub enum WebsocketPreconnectOutcome {
 impl WebsocketSession {
     fn has_usable_preconnect(&self) -> bool {
         self.connection.as_ref().is_some_and(|connection| connection.closure_reason().is_none())
-            && !websocket_connection_expiring(self.connected_at, Instant::now())
+            && !websocket_connection_expiring(self.connected_at)
     }
 }
 
@@ -359,10 +357,7 @@ impl ModelClientSession {
                 if let Some(routing) = routing {
                     self.turn_state = routing;
                 }
-                // The adopted socket replaces the transport, not the conversation.
-                let history_seed = self.websocket_session.history_seed.take();
                 self.websocket_session = transport;
-                self.websocket_session.history_seed = history_seed;
             }
             Ok(Err(error)) => {
                 // Count this connection attempt under the ordinary retry owner.

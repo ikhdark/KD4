@@ -4,25 +4,18 @@
     "ThreadQueueReplaceReceipt": {
       "properties": {
         "pendingSubmissionsSuperseded": {
-          "description": "Original pending-submission supersession count; absent on legacy servers.",
-          "enum": [
-            0,
-            1,
-            null
-          ],
+          "description": "Original pending-submission supersession count.",
           "format": "uint8",
-          "maximum": 255,
+          "maximum": 1.0,
           "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "queuedSubmissionId": {
           "type": "string"
         }
       },
       "required": [
+        "pendingSubmissionsSuperseded",
         "queuedSubmissionId"
       ],
       "type": "object"

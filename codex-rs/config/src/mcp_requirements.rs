@@ -17,8 +17,8 @@ impl<'de> Deserialize<'de> for McpServerIdentity {
     where
         D: serde::Deserializer<'de>,
     {
-        // Keep legacy extra-field tolerance, but never reinterpret a retired
-        // URL identity as a command requirement.
+        // Extra fields are ignored, except a URL: a requirement for a URL must
+        // not pass as one for a command.
         #[derive(Deserialize)]
         struct RawIdentity {
             command: String,
@@ -56,13 +56,6 @@ pub struct McpServerRegex {
 }
 
 impl McpServerRegex {
-    pub fn new(expression: impl Into<String>) -> Self {
-        Self {
-            expression: expression.into(),
-            compiled: Arc::default(),
-        }
-    }
-
     pub fn as_str(&self) -> &str {
         &self.expression
     }

@@ -29,7 +29,6 @@ pub enum ModelAttemptProviderBaseline {
     FreshFullReplay,
     #[default]
     StatelessFull,
-    FailOpenStaleRetained,
 }
 
 impl ModelAttemptProviderBaseline {
@@ -38,7 +37,6 @@ impl ModelAttemptProviderBaseline {
             Self::ExactPrefixInherited => "exact_prefix_inherited",
             Self::FreshFullReplay => "fresh_full_replay",
             Self::StatelessFull => "stateless_full",
-            Self::FailOpenStaleRetained => "fail_open_stale_retained",
         }
     }
 }
@@ -47,9 +45,7 @@ impl ModelAttemptProviderBaseline {
 pub struct ModelContextComponentTelemetry {
     pub sampling_request_id: String,
     pub attempt_id: String,
-    pub retry_index: u32,
     pub kind: String,
-    pub contract_version: u16,
     pub semantic_id: String,
     pub content_hash: String,
     pub serialized_bytes: u64,
@@ -57,10 +53,8 @@ pub struct ModelContextComponentTelemetry {
     pub active: bool,
     pub disposition: String,
     pub local_reused: bool,
-    pub baseline_generation: Option<u64>,
     pub provider_baseline: ModelAttemptProviderBaseline,
     pub previous_response_id_present: bool,
-    pub local_projection_policy_active: bool,
     pub fresh_response_id_established: bool,
 }
 
@@ -121,16 +115,11 @@ pub struct ModelAttemptTelemetry {
     pub relevant_state_fingerprint: Option<String>,
     pub sampling_request_id: String,
     pub attempt_id: String,
-    /// Transport/auth retry ordinal only. Outer sampling recovery is a separate
-    /// episode, not a continuation inferred from this counter.
-    pub retry_index: u32,
     pub outcome: ModelAttemptOutcome,
     pub request_kind: ModelAttemptRequestKind,
     pub connection_reused: Option<bool>,
-    pub baseline_generation: Option<u64>,
     pub provider_baseline: ModelAttemptProviderBaseline,
     pub previous_response_id_present: bool,
-    pub local_projection_policy_active: bool,
     pub fresh_response_id_established: bool,
     pub input_tokens: Option<i64>,
     pub cached_input_tokens: Option<i64>,
@@ -281,9 +270,7 @@ impl SessionTelemetry {
             event.name = "codex.model_context_component",
             sampling_request_id = %record.sampling_request_id,
             attempt_id = %record.attempt_id,
-            retry_index = record.retry_index,
             component_kind = kind,
-            contract_version = record.contract_version,
             semantic_id = semantic_id,
             content_hash = content_hash,
             serialized_bytes = record.serialized_bytes,
@@ -291,10 +278,8 @@ impl SessionTelemetry {
             active = record.active,
             disposition = disposition,
             local_reused = record.local_reused,
-            baseline_generation = record.baseline_generation,
             provider_baseline = record.provider_baseline.as_str(),
             previous_response_id_present = record.previous_response_id_present,
-            local_projection_policy_active = record.local_projection_policy_active,
             fresh_response_id_established = record.fresh_response_id_established,
         );
     }

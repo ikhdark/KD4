@@ -14,9 +14,6 @@ const INSTRUCTIONS_INCOMPLETE_READ: &str =
     "Result provenance: direct_file_read; freshness: incomplete_read_may_omit_instructions.";
 const INSTRUCTIONS_CACHED: &str =
     "Result provenance: cached_observation; freshness: cached_may_be_stale.";
-/// Frozen: the former session-snapshot claim that saved sessions carry.
-const SAVED_SESSION_SNAPSHOT: &str =
-    "Result provenance: active_instruction_snapshot; freshness: complete_session_snapshot_for_current_scope; project_files_not_rechecked_each_sampling_step.";
 
 /// Freshness of the AGENTS.md observation attached to one sampling request.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,15 +40,9 @@ impl AgentsMdFreshness {
         }
     }
 
-    /// Strip only known persisted provenance prefixes, including the former
-    /// session-snapshot claim. Older rollouts must not turn that metadata into rules.
+    /// Strip only the persisted provenance prefix; that metadata is not a rule.
     pub fn strip_model_visible_description(self, text: &str) -> Option<&str> {
         text.strip_prefix(self.model_visible_description())
-            .or_else(|| {
-                (self == Self::Refreshed)
-                    .then(|| text.strip_prefix(SAVED_SESSION_SNAPSHOT))
-                    .flatten()
-            })
             .and_then(|text| text.strip_prefix("\n\n"))
     }
 }

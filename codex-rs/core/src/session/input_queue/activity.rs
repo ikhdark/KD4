@@ -83,15 +83,12 @@ impl InputQueue {
     pub(crate) async fn subscribe_code_mode_activity(
         &self,
         turn_state: Option<&Mutex<TurnState>>,
-        has_internal_completion: bool,
     ) -> (
         watch::Receiver<InputQueueActivity>,
         Option<InputQueueActivity>,
     ) {
         let activity_rx = self.activity_tx.subscribe();
-        let pending_activity = self
-            .pending_activity(turn_state, has_internal_completion)
-            .await;
+        let pending_activity = self.pending_activity(turn_state).await;
         (activity_rx, pending_activity)
     }
 
@@ -112,7 +109,7 @@ impl InputQueue {
         &self,
         turn_state: Option<&Mutex<TurnState>>,
     ) -> Option<InputQueueActivity> {
-        let mut pending = self.pending_activity(turn_state, false).await;
+        let mut pending = self.pending_activity(turn_state).await;
         if pending != Some(InputQueueActivity::Steer) && self.has_pending_mailbox_items().await {
             pending = Some(InputQueueActivity::Mailbox);
         }
@@ -144,7 +141,6 @@ impl InputQueue {
     pub(crate) async fn pending_activity(
         &self,
         turn_state: Option<&Mutex<TurnState>>,
-        has_internal_completion: bool,
     ) -> Option<InputQueueActivity> {
         let has_recovered_steer = self
             .startup_recovery_items
@@ -161,8 +157,6 @@ impl InputQueue {
             Some(InputQueueActivity::Steer)
         } else if self.has_trigger_turn_mailbox_items().await {
             Some(InputQueueActivity::Mailbox)
-        } else if has_internal_completion {
-            Some(InputQueueActivity::InternalCompletion)
         } else {
             None
         }
@@ -234,7 +228,7 @@ impl InputQueue {
                     TurnInput::InterAgentCommunication(mail) => Some(mail),
                     _ => None,
                 }).chain(mailbox.pending_mails.iter().map(|(mail, _)| mail))
-                    .filter(|mail| !mail.trigger_turn && mail.progress.is_none() && !mail.is_recorded())
+                    .filter(|mail| !mail.trigger_turn && !mail.is_recorded())
                     .map(|mail| mail.communication.clone()).collect()
             },
         ).await

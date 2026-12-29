@@ -12,12 +12,9 @@ use std::sync::Arc;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 
-use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyRoute;
-use codex_http_client::TransportIntervalObserver;
-use codex_http_client::TransportIntervalOutcome;
 use codex_http_client::build_rustls_client_config_with_custom_ca;
-use codex_http_client::current_transport_interval_observer;
+use codex_http_client::resolve_proxy_route_with_deadline;
 use rustls::ClientConfig;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
@@ -43,8 +40,14 @@ use tcp::connect_tcp;
 use warm_pool::schedule_warm_refill;
 use warm_pool::take_warm_stream;
 use warm_pool::warm_stream_key;
-use phase_timing::DialPhase;
-use phase_timing::observe_dial_interval;
+pub use phase_timing::DialInterval;
+pub use phase_timing::DialObserver;
+pub use phase_timing::DialOutcome;
+pub use phase_timing::DialPhase;
+pub use phase_timing::observe_dial;
+use phase_timing::current_observer;
+use phase_timing::observe_phase;
+use phase_timing::report;
 use proxy_endpoint::ProxyEndpoint;
 use proxy_endpoint::proxy_server_name;
 use proxy_endpoint::redact_proxy_config_error;
@@ -86,7 +89,7 @@ async fn connect_route(
         return Err(dial_timeout(TRANSPORT_SETUP_TIMED_OUT));
     }
 
-    let observer = current_transport_interval_observer();
+    let observer = current_observer();
     let runtime = Handle::current();
     let warm_key = warm_stream_key(runtime.id(), &request, &tls_config, &proxy_route, tcp_nodelay);
     let warm_acquire = observer
@@ -95,7 +98,7 @@ async fn connect_route(
         .map(|(observer, _)| (observer, std::time::Instant::now()));
     let stream = if let Some(stream) = warm_key.as_ref().and_then(take_warm_stream) {
         if let Some((observer, started_at)) = warm_acquire {
-            DialPhase::WarmAcquire.report(observer, started_at, TransportIntervalOutcome::Success);
+            report(observer, DialPhase::WarmAcquire, started_at, DialOutcome::Success);
         }
         stream
     } else {
@@ -112,7 +115,7 @@ async fn connect_route(
         return Err(dial_timeout(UPGRADE_TIMED_OUT));
     }
     let refill = warm_key.map(|key| (key, request.uri().clone()));
-    let (stream, response) = observe_dial_interval(
+    let (stream, response) = observe_phase(
         observer.as_ref(),
         DialPhase::Upgrade,
         async {
@@ -137,7 +140,7 @@ async fn connect_routed_stream(
     tls_config: &Arc<ClientConfig>,
     route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
-    observer: Option<&TransportIntervalObserver>,
+    observer: Option<&DialObserver>,
 ) -> Result<Box<dyn AsyncIo>, WebSocketError> {
     let host = websocket_host(request)?;
     let port = websocket_port(request)?;
@@ -154,7 +157,7 @@ async fn connect_routed_stream(
 
     if matches!(mode, Mode::Tls) {
         let server_name = proxy_server_name(host)?;
-        let stream = observe_dial_interval(
+        let stream = observe_phase(
             observer,
             DialPhase::DestinationTls,
             TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
@@ -172,7 +175,6 @@ async fn connect_routed_stream(
 /// The destination protocol owns its own TLS handshake after CONNECT. An HTTPS
 /// proxy uses shared system/custom roots and receives no destination identity or metadata.
 pub async fn connect_http_transport(
-    factory: HttpClientFactory,
     uri: Uri,
     deadline: Option<Instant>,
 ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin, WebSocketError> {
@@ -193,8 +195,7 @@ pub async fn connect_http_transport(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid explicit HTTP port"))?
     };
 
-    let route = factory
-        .resolve_proxy_route_with_deadline(uri.to_string(), deadline)
+    let route = resolve_proxy_route_with_deadline(uri.to_string(), deadline)
         .await?;
     let connect = connect_route_transport(
         host,
@@ -223,7 +224,7 @@ async fn connect_route_transport(
     route: OutboundProxyRoute,
     proxy_tls_config: impl FnOnce() -> Result<Arc<ClientConfig>, WebSocketError>,
     tcp_nodelay: TcpNodelay,
-    observer: Option<&TransportIntervalObserver>,
+    observer: Option<&DialObserver>,
 ) -> Result<Box<dyn AsyncIo>, WebSocketError> {
     let proxy_url = match route {
         OutboundProxyRoute::Direct => None,
@@ -240,21 +241,21 @@ async fn connect_route_transport(
                 .map_err(WebSocketError::Io)?;
             let tunnel: Box<dyn AsyncIo> = if proxy.tls {
                 let server_name = proxy_server_name(&proxy.config.host)?;
-                let stream = observe_dial_interval(
+                let stream = observe_phase(
                     observer,
                     DialPhase::ProxyTls,
                     TlsConnector::from(proxy_tls_config()?).connect(server_name, stream),
                 )
                 .await
                 .map_err(WebSocketError::Io)?;
-                Box::new(observe_dial_interval(
+                Box::new(observe_phase(
                     observer,
                     DialPhase::ProxyTunnel,
                     connect_via_proxy(stream, &proxy.config, host, port),
                 )
                 .await?)
             } else {
-                Box::new(observe_dial_interval(
+                Box::new(observe_phase(
                     observer,
                     DialPhase::ProxyTunnel,
                     connect_tcp_via_proxy_with(stream, &proxy.config, host, port, || {

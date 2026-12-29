@@ -162,7 +162,7 @@ impl ToolCallRuntime {
         }
         if let Some(collector) = &self.sampling_request_signals {
             // Key the rejected envelope separately from executable arguments.
-            // An invalid top-level field (including `force_fresh`) is part of
+            // An invalid top-level field is part of
             // the rejection, not a dispatch instruction. Preserve raw syntax
             // errors while canonically comparing JSON envelopes.
             let rejected_payload = match &call.payload {

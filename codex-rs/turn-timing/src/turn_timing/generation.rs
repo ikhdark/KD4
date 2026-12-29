@@ -6,7 +6,6 @@ mod planning_counts;
 use std::time::Duration;
 
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnTimingAttemptKind;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_protocol::protocol::TurnTimingGenerationDisposition;
@@ -74,11 +73,11 @@ impl TurnTimingState {
         let truncation_count_before = state.counters.truncation_induced_continuation_count;
         let recovery_count_before = state.counters.attributable_recovery_generation_count;
         // Without a new cause, a replacement for an undone generation keeps the
-        // cause that generation consumed. The legacy profile counted it then.
+        // cause that generation consumed. The sampling profile counted it then.
         let released_cause = state.undispatched_continuation_cause.take();
         let cause = match pending.take() {
             Some(cause) => {
-                state.legacy.record_continuation(cause);
+                state.sampling_profile.record_continuation(cause);
                 Some(cause)
             }
             None => released_cause,
@@ -102,9 +101,6 @@ impl TurnTimingState {
         }
         let reason = match (cause, session_source) {
             (Some(ContinuationCause::Compaction), _) => TurnTimingGenerationReason::Compaction,
-            (_, SessionSource::SubAgent(SubAgentSource::Compact)) => {
-                TurnTimingGenerationReason::Compaction
-            }
             (_, SessionSource::SubAgent(_)) => TurnTimingGenerationReason::Subagent,
             (Some(ContinuationCause::ToolResult), _) => {
                 TurnTimingGenerationReason::ToolContinuation
@@ -135,7 +131,6 @@ impl TurnTimingState {
         pending: &mut Option<ContinuationCause>,
         session_source: &SessionSource,
         purpose: Option<TurnTimingGenerationPurpose>,
-        disposition: TurnTimingGenerationDisposition,
         relevant_state_fingerprint: Option<String>,
         failure_fingerprint: Option<String>,
     ) {
@@ -143,7 +138,7 @@ impl TurnTimingState {
             pending,
             session_source,
             purpose,
-            disposition,
+            TurnTimingGenerationDisposition::DecisionBearing,
             relevant_state_fingerprint,
         );
         self.state().current_failure_fingerprint = failure_fingerprint;
@@ -250,7 +245,7 @@ impl TurnTimingState {
                 .into_iter()
                 .take(MAX_MODEL_REQUEST_PROGRESS_KINDS)
                 .collect();
-            // Older providers omit phase. A visible, text-only generation is
+            // A provider can omit phase. A visible, text-only generation is
             // communication progress, but a preamble before an action is not
             // sufficient to classify that action as final publication.
             request.final_answer_emitted |= request.unphased_message_emitted
@@ -482,7 +477,7 @@ impl TurnTimingStateInner {
     /// Undo the current generation's start when it never recorded a model
     /// request. Before its index is reused, close its pending retry as not
     /// executed so a replacement cannot inherit it. A generation with a
-    /// request row (any attempt kind) is kept. The legacy profile still counts
+    /// request row (any attempt kind) is kept. The sampling profile still counts
     /// the continuation decision, and the consumed cause is kept for the replacement.
     pub(super) fn release_undispatched_generation(&mut self, now_ns: u128, emit_retry_transition: bool) {
         let Some(undo) = self.undispatched_generation.take() else {

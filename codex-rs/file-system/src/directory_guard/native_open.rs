@@ -89,9 +89,8 @@ pub(crate) fn create_pinned_new(
     parent: &File,
     name: &OsStr,
     desired_access: u32,
-    share_mode: u32,
 ) -> io::Result<File> {
-    open_pinned(parent, name, desired_access, share_mode,
+    open_pinned(parent, name, desired_access, FILE_SHARE_READ,
         FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE, FILE_CREATE)
 }
 

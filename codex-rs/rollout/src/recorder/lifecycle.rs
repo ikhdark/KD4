@@ -386,20 +386,6 @@ impl RolloutRecorder {
         })?
     }
 
-    /// Stop without materializing buffered records or deleting already-written data.
-    /// A queued discard remains owned by the writer if the caller is cancelled.
-    /// Earlier commands may be blocked on storage; do not wait indefinitely for them.
-    pub async fn discard(&self) -> std::io::Result<()> {
-        tokio::time::timeout(std::time::Duration::from_secs(30), self.discard_owned())
-            .await
-            .map_err(|_| {
-                IoError::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out waiting for rollout discard",
-                )
-            })?
-    }
-
     /// Await actual terminal settlement from an independently owned lifecycle
     /// task. Its observer may time out, but must not cancel registry cleanup.
     pub async fn discard_owned(&self) -> std::io::Result<()> {

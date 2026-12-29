@@ -36,21 +36,6 @@ pub struct TurnTimingDependencyNode {
     pub sampling_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub repeat_of: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub work_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub input_identity: Option<String>,
-    /// Explicit referenced assessment, never inferred from equal identities.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub necessity: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub necessity_evidence: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub evidence_ref: Option<String>,
 }
 

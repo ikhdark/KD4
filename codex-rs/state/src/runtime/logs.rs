@@ -39,7 +39,6 @@ impl StateRuntime {
         let started = Instant::now();
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Insert,
             LogPhase::PoolAcquire,
             started.elapsed(),
@@ -53,7 +52,6 @@ impl StateRuntime {
             let started = Instant::now();
             let result = self.pool.acquire().await.map_err(anyhow::Error::from);
             crate::telemetry::record_log_phase(
-                self.db_telemetry.as_deref(),
                 LogOperation::Insert,
                 LogPhase::FencePoolAcquire,
                 started.elapsed(),
@@ -70,7 +68,6 @@ impl StateRuntime {
         let transaction_result = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE")
             .await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Insert,
             LogPhase::TransactionBegin,
             started.elapsed(),
@@ -98,12 +95,8 @@ impl StateRuntime {
                 "INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id, process_uuid, module_path, file, line, estimated_bytes) ",
             );
             builder.push_values(entries, |mut row, entry| {
-                let feedback_log_body = entry.feedback_log_body.as_ref().or(entry.message.as_ref());
                 // Keep about 10 MiB of reader-visible log content per partition.
-                // `query_logs` reads the persisted
-                // `feedback_log_body`, while `LogEntry.message` is only a write-time
-                // fallback for callers that still populate the old field.
-                let estimated_bytes = feedback_log_body.map_or(0, String::len) as i64
+                let estimated_bytes = entry.feedback_log_body.len() as i64
                     + entry.level.len() as i64
                     + entry.target.len() as i64
                     + entry.module_path.as_ref().map_or(0, String::len) as i64
@@ -112,7 +105,7 @@ impl StateRuntime {
                     .push_bind(entry.ts_nanos)
                     .push_bind(&entry.level)
                     .push_bind(&entry.target)
-                    .push_bind(feedback_log_body)
+                    .push_bind(&entry.feedback_log_body)
                     .push_bind(&entry.thread_id)
                     .push_bind(&entry.process_uuid)
                     .push_bind(&entry.module_path)
@@ -127,7 +120,6 @@ impl StateRuntime {
                 .await
                 .map_err(anyhow::Error::from);
             crate::telemetry::record_log_phase(
-                self.db_telemetry.as_deref(),
                 LogOperation::Insert,
                 LogPhase::Execute,
                 started.elapsed(),
@@ -138,7 +130,6 @@ impl StateRuntime {
         let started = Instant::now();
         let commit_result = tx.commit().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
-            self.db_telemetry.as_deref(),
             LogOperation::Insert,
             LogPhase::Commit,
             started.elapsed(),

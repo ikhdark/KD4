@@ -1,6 +1,5 @@
 use crate::ContextualUserFragment;
 use codex_protocol::models::ContentItem;
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 
 /// An already-rendered fragment used after aggregate budget enforcement.
@@ -45,13 +44,5 @@ impl ContextualUserFragment for RenderedContextFragment {
 
     fn into_boxed_response_item(self: Box<Self>) -> ResponseItem {
         ContextualUserFragment::into(*self)
-    }
-
-    fn into_response_input_item(self) -> ResponseInputItem {
-        ResponseInputItem::Message {
-            role: self.role.to_string(),
-            content: vec![ContentItem::InputText { text: self.text }],
-            phase: None,
-        }
     }
 }

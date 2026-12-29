@@ -81,7 +81,7 @@ impl ThreadScopedOutgoingMessageSender {
             .as_ref()
             .and_then(|timing| timing.activity_timeline.as_ref())
             .and_then(codex_protocol::timing::TurnTimingTimeline::local_end_instant);
-        // Legacy/coarse wall epochs cannot prove same-domain elapsed. Keep
+        // Coarse wall epochs cannot prove same-domain elapsed. Keep
         // that latency unknown; writer-relative elapsed remains observable.
 
         let mut target_connection_ids = self.connection_ids.as_ref().clone();

@@ -92,8 +92,6 @@ pub(crate) async fn run_fuzzy_file_search(
             file_search::FileSearchOptions {
                 limit,
                 threads,
-                compute_indices: true,
-                ..Default::default()
             },
             Some(cancellation_flag),
         )
@@ -184,8 +182,6 @@ pub(crate) fn start_fuzzy_file_search_session(
         file_search::FileSearchOptions {
             limit,
             threads,
-            compute_indices: true,
-            ..Default::default()
         },
         reporter,
         Some(canceled),
@@ -466,7 +462,7 @@ impl SessionReporterImpl {
                 session_id: self.shared.session_id.clone(),
                 query: query.clone(),
                 query_id: id,
-                results: Some(FuzzyFileSearchResponse {
+                results: FuzzyFileSearchResponse {
                     files: if query.is_empty() {
                         Vec::new()
                     } else {
@@ -487,7 +483,7 @@ impl SessionReporterImpl {
                     incompleteness_details: collect_incompleteness_details(
                         &snapshot.incompleteness_details,
                     ),
-                }),
+                },
                 cancelled: snapshot.cancelled,
             },
         );
@@ -501,9 +497,7 @@ impl file_search::SessionReporter for SessionReporterImpl {
         self.send_snapshot(snapshot);
     }
 
-    fn on_complete(&self, _query: &str) {}
-
-    fn on_complete_snapshot(&self, snapshot: &file_search::FileSearchSnapshot) {
+    fn on_complete(&self, snapshot: &file_search::FileSearchSnapshot) {
         self.send_complete(snapshot);
     }
 }
@@ -565,7 +559,7 @@ fn collect_files(matches: &[file_search::FileMatch]) -> Vec<FuzzyFileSearchResul
                 },
                 file_name: file_name.to_string_lossy().to_string(),
                 score: m.score,
-                indices: m.indices.clone(),
+                indices: Some(m.indices.clone()),
             }
         })
         .collect()

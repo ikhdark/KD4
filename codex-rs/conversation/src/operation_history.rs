@@ -1,37 +1,34 @@
 //! Persisted operation-attempt records and pure retry advice; capture remains in core.
 mod delivery;
 mod journal;
+pub(crate) mod worker_read;
 
 pub(crate) use journal::OperationAttempts;
 
 use std::sync::Arc;
+use codex_protocol::tool_failure::{ToolDispatchState, ToolEffectsState, ToolExecutionState};
 use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
 use codex_tools::ToolOutputOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use delivery::annotate_failure;
-pub use delivery::retry_advice_for_delivery;
+pub use delivery::retry_advice;
 use delivery::bounded_owner_failure;
 
 const RETRY_NOT_STARTED: &str =
     "Retry was not started: recover the originating invocation's uncertain effects or live operation first.";
 
-/// Older and future journal labels round-trip without counting as a known outcome.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(untagged, from = "String")]
+#[serde(untagged)]
 enum AttemptOutcome {
     Known(ToolOutputOutcome),
-    Other(String),
+    Unsettled(UnsettledOutcome),
 }
 
-impl From<String> for AttemptOutcome {
-    fn from(label: String) -> Self {
-        let wire = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&label);
-        match ToolOutputOutcome::deserialize(wire) {
-            Ok(outcome) => Self::Known(outcome),
-            Err(_) => Self::Other(label),
-        }
-    }
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UnsettledOutcome {
+    Unknown,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,10 +40,8 @@ pub struct OperationAttempt {
     strategy: codex_tools::ToolName,
     pub operation: String,
     input_revision: Option<String>,
-    #[serde(default)]
     effective_input_known: bool,
     parameters: Option<Value>,
-    backend: Value,
     configuration_revision: String,
     observed_state_revision: String,
     outcome: AttemptOutcome,
@@ -55,9 +50,6 @@ pub struct OperationAttempt {
     original_failure: Option<ToolFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_failure_preview: Option<Value>,
-    /// Only in records of older builds. See [`ArchivedOperationAttempt`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    archived_original: Option<ArchivedOperationAttempt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     handler_not_started: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -68,8 +60,8 @@ pub struct OperationAttempt {
     process_collection: Option<ProcessCollection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_resolution: Option<ProcessResolution>,
-    #[serde(skip)]
-    persistence_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_observation: Option<Arc<worker_read::WorkerObservation>>,
     #[serde(skip)]
     pub recovery_deferred: bool,
 }
@@ -86,38 +78,24 @@ struct ProcessResolution {
     exit_code: i32,
 }
 
-/// Where an older build kept the full form of a shortened record, in a file of its own
-/// that nothing reads. The value must survive a round trip unchanged, because the
-/// checksum of a journal record covers it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ArchivedOperationAttempt {
-    offset: u64,
-    bytes: u64,
-    sha256: String,
-}
-
 impl OperationAttempt {
     pub(crate) fn model_call_id(&self) -> &str {
         self.source["parent_call_id"].as_str().unwrap_or(&self.call_id)
     }
 
-    /// A shortened record that had a failure keeps its preview. The locator of an older
-    /// build marks a shortened record as well.
+    /// A shortened record that had a failure keeps its preview.
     fn is_shortened(&self) -> bool {
-        self.owner_failure_preview.is_some() || self.archived_original.is_some()
-    }
-
-    fn needs_shortening(&self) -> bool {
-        const INLINE_OPERATION_ATTEMPT_BYTES: usize = 1024;
-        !self.is_shortened()
-            && (self.parameters.is_some() || self.original_failure.is_some())
-            && serde_json::to_writer(Remaining(INLINE_OPERATION_ATTEMPT_BYTES), self).is_err()
+        self.owner_failure_preview.is_some()
     }
 
     /// Reduces a large record to what retry advice needs. The rollout has the exact call
     /// and its output.
     pub fn shorten_if_large(&mut self) {
-        if !self.needs_shortening() {
+        const INLINE_OPERATION_ATTEMPT_BYTES: usize = 1024;
+        if self.is_shortened()
+            || (self.parameters.is_none() && self.original_failure.is_none())
+            || serde_json::to_writer(Remaining(INLINE_OPERATION_ATTEMPT_BYTES), &*self).is_ok()
+        {
             return;
         }
         self.parameters = None;
@@ -147,7 +125,6 @@ pub struct OperationAttemptInput {
     pub input_revision: Option<String>,
     pub effective_input_known: bool,
     pub parameters: Option<Value>,
-    pub backend: Value,
     pub configuration_revision: String,
     pub observed_state_revision: String,
 }
@@ -166,18 +143,17 @@ impl OperationAttempt {
             thread_id: input.thread_id, turn_id: input.turn_id, call_id: input.call_id,
             source: input.source, strategy: input.strategy, operation: input.operation,
             input_revision: input.input_revision, effective_input_known: input.effective_input_known,
-            parameters: input.parameters, backend: input.backend,
+            parameters: input.parameters,
             configuration_revision: input.configuration_revision, observed_state_revision: input.observed_state_revision,
-            outcome: AttemptOutcome::Other("unknown".into()), failure_code: None, fingerprint: None,
+            outcome: AttemptOutcome::Unsettled(UnsettledOutcome::Unknown), failure_code: None, fingerprint: None,
             original_failure: None,
             owner_failure_preview: None,
-            archived_original: None,
             handler_not_started: false,
             observation_only: false,
             native_spawn: false,
             process_collection: None,
             owner_resolution: None,
-            persistence_unavailable: false,
+            worker_observation: None,
             recovery_deferred: false,
         }
     }
@@ -190,7 +166,7 @@ impl OperationAttempt {
         match self.outcome {
             AttemptOutcome::Known(ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut) => true,
             AttemptOutcome::Known(ToolOutputOutcome::Success | ToolOutputOutcome::Skipped | ToolOutputOutcome::Yielded)
-            | AttemptOutcome::Other(_) => false,
+            | AttemptOutcome::Unsettled(_) => false,
         }
     }
 
@@ -202,6 +178,7 @@ impl OperationAttempt {
         self.handler_not_started = true;
     }
 
+    /// The call only reads or checks, as its owner proved. It can always be repeated.
     pub fn mark_observation_only(&mut self) {
         self.observation_only = true;
     }
@@ -221,11 +198,7 @@ impl OperationAttempt {
         self.process_collection.is_some()
     }
 
-    pub fn mark_persistence_unavailable(&mut self) {
-        self.persistence_unavailable = true;
-    }
-
-    pub fn owner_effects(&self) -> Option<codex_protocol::tool_failure::ToolEffectsState> {
+    pub fn owner_effects(&self) -> Option<ToolEffectsState> {
         self.original_failure.as_ref().map(|failure| failure.effects).or_else(|| {
             // Shortening a settled failure releases its full diagnostic, not
             // the owner's effect classification retained in the preview.
@@ -238,10 +211,9 @@ impl OperationAttempt {
         self.original_failure.as_ref().map_or(0, |failure| failure.live_operations.len())
     }
 
-
     fn record_failure(&mut self, failure: ToolFailure) {
         self.failure_code = Some(failure.code);
-        // These coarse/legacy categories do not establish a cause. Keep
+        // These coarse categories do not establish a cause. Keep
         // each instance distinct rather than hashing its diagnostic prose.
         if self.effective_input_known
             && self.input_revision.is_some()
@@ -260,41 +232,24 @@ impl OperationAttempt {
         self.original_failure = Some(failure);
     }
 
+    /// Whether this attempt may have left something behind that only its owner can settle.
     fn requires_owner_recovery(&self) -> bool {
-        !self.handler_not_started && self.owner_resolution.is_none()
+        !self.handler_not_started && !self.observation_only && self.owner_resolution.is_none()
             && self.unsuccessful() && self.original_failure.as_ref().is_some_and(|failure| {
+            // The live operations of a call that never started are other calls. Their
+            // owner decides again on every attempt; a permanent fence here would mask
+            // that the handle has been collected or the input can be sent now.
+            let left_nothing = failure.effects == ToolEffectsState::None
+                && (failure.execution_state == ToolExecutionState::NotStarted || failure.live_operations.is_empty());
+            // A spawn that its owner did not admit is no launch either.
             let admission_refused = self.native_spawn
-                && failure.dispatch_state
-                    == Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted)
-                && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Completed
+                && failure.dispatch_state == Some(ToolDispatchState::NotAdmitted)
+                && failure.execution_state == ToolExecutionState::Completed
                 && failure.code == ToolFailureCode::Failed
                 && failure.live_operations.is_empty();
-            // Earlier builds refused a stale validation root before launch, and
-            // a resumed session can carry that record. Checkpoint housekeeping
-            // may be uncertain but there is no command owner to recover. A
-            // later submission still needs fresh admission.
-            let validation_refused = self.strategy.namespace.is_none()
-                && self.strategy.name == "exec_command"
-                && failure.code == ToolFailureCode::StaleInput
-                && failure.dispatch_state == Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted)
-                && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::NotStarted
-                && failure.live_operations.is_empty();
-            // The native process owner already refuses a replacement while
-            // a matching managed build is pending. This result did not launch
-            // anything. A permanent generic fence would mask that owner's
-            // release once collection retires the handle.
-            let managed_build_refused = self.strategy.namespace.is_none()
-                && self.strategy.name == "exec_command"
-                && failure.code == ToolFailureCode::RequiredOperationBlocked
-                && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::NotStarted
-                && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None
-                && !failure.live_operations.is_empty()
-                && failure.live_operations.iter().all(|handle| handle.process_interaction_arguments().is_some());
-            // These admission refusals do not duplicate a launch. This is not
-            // permission to skip current gates.
-            !admission_refused && !validation_refused && !managed_build_refused
-                && (failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown
-                || failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Unknown
+            !left_nothing && !admission_refused
+                && (failure.effects == ToolEffectsState::Unknown
+                || failure.execution_state == ToolExecutionState::Unknown
                 || !failure.live_operations.is_empty())
         })
     }
@@ -321,20 +276,17 @@ impl OperationAttempt {
             RETRY_NOT_STARTED);
         failure.safe_next_actions.clone_from(&owner.safe_next_actions);
         failure.live_operations.clone_from(&owner.live_operations);
-        failure.details = Some(serde_json::json!({
-            "retry_path_preflight": true,
-            "prior_effects": owner.effects,
-            "operation_history": advisory.delivery,
-        }));
+        annotate_failure(&mut failure, &advisory.record);
         self.recovery_deferred = true;
         Some(failure)
     }
 }
 
 /// The dispatch owner keeps exact continuation arguments separate from the
-/// bounded model-facing view. Only the rollout keeps the complete original failure.
+/// bounded record. Only the rollout keeps the complete original failure.
 pub struct OperationAttemptAdvisory {
-    pub delivery: Value,
+    /// The attempt and what came before it. A model reads `retry_advice` of it.
+    pub record: Value,
     pending_recovery: Option<Arc<OperationAttempt>>,
 }
 

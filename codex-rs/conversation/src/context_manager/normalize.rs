@@ -163,8 +163,8 @@ fn collect_missing_call_outputs_with_pairs(
 ///
 /// Prompt normalization can run repeatedly without persisting its synthetic
 /// outputs, so the namespace and name format must remain stable across retries
-/// and resumes to preserve prompt-cache reuse. Returning `None` when the source
-/// call has no ID preserves the legacy behavior for older history items.
+/// and resumes to preserve prompt-cache reuse. A source call without an ID gives
+/// its output none.
 fn synthetic_output_id(prefix: &str, item_id: Option<&str>) -> Option<ResponseItemId> {
     let source_id = item_id.filter(|id| !id.is_empty())?;
     let name = format!("{prefix}:{source_id}");

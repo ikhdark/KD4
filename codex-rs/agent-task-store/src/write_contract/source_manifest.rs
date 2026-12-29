@@ -230,7 +230,8 @@ fn capture_entries(
             return Err(StoreError::InvalidScope(format!("source manifests require non-symlink paths: {path}")));
         }
         if metadata.is_dir() {
-            if !recursive { return Err(StoreError::InvalidScope(format!("directory source scope must be recursive: {path}"))); }
+            if !recursive { return Err(StoreError::InvalidScope(super::folder_without_content(&path))); }
+            let scratch = crate::scope::is_scratch(&path);
             scanned.insert(path);
             for child in std::fs::read_dir(&target)? {
                 let child = child?;
@@ -246,6 +247,9 @@ fn capture_entries(
                     .map_err(|error| StoreError::InvalidScope(error.to_string()))?;
                 let child = crate::scope::native_relative_path(relative)?;
                 let child = crate::normalize_repo_path(root, &child)?;
+                if !scratch && crate::scope::is_scratch(&child) {
+                    continue;
+                }
                 pending.push((child, true, depth + 1));
                 if pending.len() + entries.len() + diagnostic_entries.len() > FILE_LIMIT {
                     return Err(manifest_file_limit_exceeded());
@@ -296,26 +300,13 @@ fn capture_entries(
     Ok(entries)
 }
 
-pub fn dispatch_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
-    -> StoreResult<SourceManifest>
-{
-    bound_manifest(assignment, amendment, false)
-}
-
-/// Diagnostic handles can supply advisory coordinates, never write authority.
-pub(crate) fn intent_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
-    -> StoreResult<SourceManifest>
-{
-    bound_manifest(assignment, amendment, assignment.write_scope.is_empty() && amendment.is_none())
-}
-
 const CORRECTION_HAS_NO_BASELINE: &str =
     "correction attempt has no host source baseline; delegating this work again requires a root-admitted replacement assignment";
 const DISPATCH_NEEDS_SOURCE_CAPSULE: &str = "writable dispatch requires its immutable source capsule";
 const DISPATCH_HAS_NO_MANIFEST: &str =
-    "historical dispatch has no source manifest; delegating this work again requires a root-admitted replacement typed assignment";
+    "dispatch has no source manifest; delegating this work again requires a root-admitted replacement typed assignment";
 
-fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>, diagnostic: bool)
+pub fn dispatch_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
     -> StoreResult<SourceManifest>
 {
     let manifest = if let Some(amendment) = amendment {
@@ -326,14 +317,13 @@ fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>,
             .ok_or_else(|| StoreError::InvalidTaskCapsule(DISPATCH_NEEDS_SOURCE_CAPSULE.into()))?)?;
         let manifest = capsule.source_manifest.ok_or_else(||
             StoreError::InvalidTaskCapsule(DISPATCH_HAS_NO_MANIFEST.into()))?;
-        if capsule.assignment_id != assignment.assignment_id || capsule.workspace_manifest_hash != manifest.sha256
-            || capsule.source_manifest_error.is_some() {
+        if capsule.assignment_id != assignment.assignment_id || capsule.workspace_manifest_hash != manifest.sha256 {
             return Err(StoreError::InvalidTaskCapsule("dispatch capsule identity mismatch".into()));
         }
         manifest
     };
     manifest.verify()?;
-    if !manifest.matches_assignment_binding(assignment, diagnostic) {
+    if !manifest.matches_assignment_binding(assignment, false) {
         return Err(StoreError::InvalidTaskCapsule("dispatch source manifest is not bound to this assignment".into()));
     }
     Ok(manifest)

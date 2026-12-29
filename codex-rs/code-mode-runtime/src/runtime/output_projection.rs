@@ -17,7 +17,7 @@ pub(super) use bounded_json::bounded_helper_evidence_json_codec;
 pub(super) use bounded_json::bounded_json_codec;
 pub(super) use bounded_json::json_codec;
 pub(super) use bounded_json::stringify;
-pub(super) use bounded_json::stringify_attributed_with_limit;
+pub(super) use bounded_json::stringify_attributed;
 pub(super) use bounded_json::stringify_with_limit;
 pub(super) use stored_presentation::capture_stored_presentation;
 pub(super) use stored_presentation::restore_stored_presentation;
@@ -36,7 +36,7 @@ const PROJECTOR: &str = concat!(
     include_str!("output_projection/source_frames.js"),
     include_str!("output_projection/canonical.js"),
     include_str!("output_projection/search.js"),
-    "  return ", include_str!("output_projection/project.js"),
+    include_str!("output_projection/project.js"),
     "})",
 );
 

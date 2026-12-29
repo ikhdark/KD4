@@ -91,7 +91,7 @@ fn make_progress_sender(
                     total: params.total,
                 }),
             };
-            record_mcp_diagnostic(diagnostics.as_ref(), &event, None, SystemTime::now()).await;
+            record_mcp_diagnostic(diagnostics.as_ref(), &event, SystemTime::now()).await;
             crate::event_queue::offer_optional_event(&tx_event, event);
         }
         .boxed()
@@ -324,7 +324,7 @@ async fn start_server_task(
         .await
         .map_err(StartupOutcomeError::from)?;
 
-    let mut next = negotiated_catalog(peer, discover_tools, Vec::new());
+    let mut next = negotiated_catalog(peer, discover_tools);
     // Drain earlier notifications; only changes during discovery need a refresh.
     let _ = tool_list_changed_rx.try_recv();
     if next.server_supports_tools_capability {

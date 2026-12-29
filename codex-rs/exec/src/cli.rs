@@ -9,17 +9,6 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     version = codex_utils_build_info::CODEX_VERSION,
-    after_long_help = "Prompt cache routing:\n\
-        Eligible GPT-5.6 and later ChatGPT requests automatically share routing across \
-        sessions for the same managed account, user, route, credential epoch, model and \
-        policy/tool prefix. A valid installation ID is required but does not partition \
-        default keys. Other default requests use their session key.\n\
-        CODEX_EXEC_CACHE_GROUP, when nonblank, selects an opaque installation-scoped routing \
-        key for root exec jobs; blank or unset uses default routing. Interactive clients, \
-        spawned agents and auxiliary requests do not use named groups. On OpenAI Responses \
-        Lite, named groups change routing, not prefix order: base policy precedes tool \
-        declarations, and changing either can invalidate cached content. Shared keys \
-        do not merge sessions or histories or guarantee a cache hit; concurrent jobs can contend.",
     override_usage = "codex exec [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 pub struct Cli {
@@ -91,23 +80,6 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Don't silently send a retired command as a paid prompt. An explicit
-    /// delimiter still lets callers use the word as ordinary prompt text.
-    pub fn validate_command(
-        matches: &clap::ArgMatches,
-        args: &[std::ffi::OsString],
-    ) -> Result<(), clap::Error> {
-        let literal_prompt = matches.subcommand().is_none()
-            && args.windows(2).any(|pair| pair[0] == "--" && pair[1] == "review");
-        if !literal_prompt && matches.get_one::<String>("prompt").is_some_and(|s| s == "review") {
-            return Err(clap::Error::raw(
-                clap::error::ErrorKind::InvalidSubcommand,
-                "The review command was removed. Use `-- review` to send it as a prompt.",
-            ));
-        }
-        Ok(())
-    }
-
     /// Normalize this command level before merging any ancestor image options.
     pub fn apply_cli_image_order(&mut self, matches: &clap::ArgMatches) {
         SharedCliOptions::merge_image_paths_in_arg_order(
@@ -185,24 +157,6 @@ fn mark_exec_global_args(cmd: clap::Command) -> clap::Command {
 pub enum Command {
     /// Resume a previous session by id or pick the most recent with --last.
     Resume(ResumeArgs),
-
-    /// Run a verification task with the built-in final schema unless --output-schema is supplied.
-    ///
-    /// Use this for one known verification phase. Give the caller's check code and
-    /// required evidence in the prompt. The schema controls response shape; it neither
-    /// runs checks nor verifies their results.
-    ///
-    /// The built-in result has a check code, a next step, and a provider effect.
-    /// A missing provider observation is null; "none" means no effect was explicitly
-    /// observed. Compilation and Git checks do not verify consumer behavior.
-    ///
-    /// Use plain exec for narrative or --output-schema for a different contract.
-    /// Use `codex exec -- verify` to send "verify" as a prose prompt.
-    Verify {
-        /// Initial instructions; if omitted or set to "-", read them from stdin.
-        #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
-        prompt: Option<String>,
-    },
 }
 
 #[derive(Args, Debug)]

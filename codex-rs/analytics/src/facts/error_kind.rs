@@ -35,7 +35,6 @@ pub enum CodexErrKind {
     SessionConfiguredNotFirstEvent,
     Timeout,
     RequestTimeout,
-    Spawn,
     Interrupted,
     UnexpectedStatus,
     InvalidRequest,
@@ -49,14 +48,12 @@ pub enum CodexErrKind {
     QuotaExceeded,
     UsageNotIncluded,
     InternalServerError,
-    RetryLimit,
     InternalAgentDied,
     UnsupportedOperation,
     RefreshTokenFailed,
     Fatal,
     Io,
     Json,
-    TokioJoin,
     EnvVar,
 }
 
@@ -94,7 +91,6 @@ impl From<&CodexErr> for CodexErrKind {
             }
             CodexErr::Timeout => CodexErrKind::Timeout,
             CodexErr::RequestTimeout => CodexErrKind::RequestTimeout,
-            CodexErr::Spawn => CodexErrKind::Spawn,
             CodexErr::Interrupted => CodexErrKind::Interrupted,
             CodexErr::UnexpectedStatus(_) | CodexErr::RegionRestricted(_) => {
                 CodexErrKind::UnexpectedStatus
@@ -112,7 +108,6 @@ impl From<&CodexErr> for CodexErrKind {
             CodexErr::QuotaExceeded => CodexErrKind::QuotaExceeded,
             CodexErr::UsageNotIncluded => CodexErrKind::UsageNotIncluded,
             CodexErr::InternalServerError { .. } => CodexErrKind::InternalServerError,
-            CodexErr::RetryLimit(_) => CodexErrKind::RetryLimit,
             CodexErr::InternalAgentDied | CodexErr::AgentDeliveryIncomplete { .. } => {
                 CodexErrKind::InternalAgentDied
             }
@@ -121,7 +116,6 @@ impl From<&CodexErr> for CodexErrKind {
             CodexErr::Fatal(_) | CodexErr::GitCompatibilityPending { .. } => CodexErrKind::Fatal,
             CodexErr::Io(_) => CodexErrKind::Io,
             CodexErr::Json(_) => CodexErrKind::Json,
-            CodexErr::TokioJoin(_) => CodexErrKind::TokioJoin,
             CodexErr::EnvVar(_) => CodexErrKind::EnvVar,
         }
     }

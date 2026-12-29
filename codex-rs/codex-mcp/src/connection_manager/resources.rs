@@ -30,7 +30,6 @@ const COLLECTION_ERROR_META_KEY: &str = "codex/collectionError";
 const COLLECTION_DEADLINE_EXPIRED: &str = "collection deadline expired";
 const COLLECTION_ITEM_LIMIT_REACHED: &str = "collection item limit reached; retry the unconsumed page";
 
-const MAX_MCP_SERVER_COLLECTION_ERROR_CHARS: usize = 240;
 const MAX_MCP_COLLECTION_PAGES: usize = 100;
 const MAX_MCP_COLLECTION_ITEMS: usize = 10_000;
 
@@ -164,7 +163,7 @@ impl<T> Default for McpServerCollection<T> {
 fn sanitize_server_collection_error(message: impl Display) -> String {
     use std::fmt::Write;
 
-    const MAX: usize = MAX_MCP_SERVER_COLLECTION_ERROR_CHARS;
+    const MAX: usize = 240;
     const MARKER: &str = " … ";
     const HEAD: usize = (MAX - 3) / 2;
     const TAIL: usize = MAX - 3 - HEAD;
@@ -222,11 +221,6 @@ fn sanitize_server_collection_error(message: impl Display) -> String {
 }
 
 impl McpConnectionManager {
-    /// Returns the coarse resources capability from the same catalog as the tools.
-    pub async fn has_ready_server_with_resources(&self) -> bool {
-        self.tool_catalog_snapshot().await.resources_available
-    }
-
     pub async fn list_all_resources(
         &self,
         include_server: impl Fn(&str) -> bool,

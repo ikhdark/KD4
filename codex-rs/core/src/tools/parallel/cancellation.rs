@@ -8,10 +8,15 @@ use tokio::time::Instant as TokioInstant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use crate::FunctionCallError;
+use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolExecutionState;
+use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolOperationHandle;
 use serde::Deserialize;
 use serde_json::Value;
+use crate::tools::context::CancellationRecovery;
+use crate::tools::context::HandlerDisposition;
 use crate::tools::context::ToolInvocation;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
@@ -23,18 +28,17 @@ use live_operations::observe_cancelled_process_before_deadline;
 use live_operations::outstanding_operations;
 
 const HOOK_EFFECTS_UNPROVEN: &str =
-    "A tool hook entered and its effects are not proven absent; inspect owned completion before considering a retry.";
-const REISSUE_READ: &str = "Reissue this read if its result is still needed.";
+    "A hook of this call ran and may have changed something: check the current state before repeating the call.";
 const READ_CANCELLED: &str =
-    "This read-only call was cancelled before it returned and changed nothing. Reissue it if its result is still needed.";
-const NOTHING_LAUNCHED: &str =
-    "Nothing was launched; reissue the command if its result is still needed.";
-const EFFECTS_REPORTED_ACTION: &str =
-    "The handler finished; its details state the committed effects. Retry only work those details show was not committed.";
-const NOT_LAUNCHED_ACTION: &str =
-    "This command was cancelled before launch and did not run; preserve effects of earlier calls and reissue it only if still needed and authorized.";
-const EFFECTS_UNKNOWN_ACTION: &str =
-    "Inspect committed effects and retained process state before retrying.";
+    "This read-only call changed nothing. Repeat it if its result is still needed and is not in details.";
+const CHECK_CANCELLED: &str =
+    "This call only reads, builds, tests or checks. It did not finish, so it proves nothing: run it again if its result is still needed.";
+pub(super) const NEVER_STARTED: &str =
+    "This call never started. Calls before it keep their effects; repeat this one only if it is still needed.";
+pub(crate) const REUSE_COMMITTED_RESULT: &str =
+    "The result in details states what was committed. Use it; repeat only work it shows as not committed.";
+const EFFECTS_UNKNOWN: &str =
+    "It may have taken effect: check the current state and the retained results before anything else; do not replay the request.";
 
 /// Freeze handler capabilities before admission. The same policy reserves
 /// the commit guard and determines which cleanup the abort owner must join.
@@ -44,7 +48,6 @@ pub(super) struct CancelledDispatchCleanupPolicy {
     pub(super) owns_unified_exec_processes: bool,
     pub(super) requires_commit_barrier: bool,
     pub(super) cleanup_deadline: Duration,
-    pub(super) observational_call: bool,
     retains_cancelled_cell_output: bool,
 }
 
@@ -54,12 +57,6 @@ impl CancelledDispatchCleanupPolicy {
         let cleanup_deadline = router.tool_cancellation_cleanup_deadline(call);
         let owns_unified_exec_processes = router.tool_owns_unified_exec_processes(call);
         let requires_commit_barrier = router.tool_cancellation_requires_commit_barrier(call);
-        // A runtime that guarantees this payload observational leaves nothing to
-        // roll back when cancelled. Process owners and state commits keep their
-        // own recovery facts.
-        let observational_call = router.permits_shared_workspace_observation(call)
-            && !owns_unified_exec_processes
-            && !requires_commit_barrier;
         // Native command sinks must finalize before publishing cancellation,
         // just like resumable exec and cells. Reuse the registered identity and
         // existing bounded cleanup owner; do not start another waiter/process.
@@ -73,7 +70,6 @@ impl CancelledDispatchCleanupPolicy {
             owns_unified_exec_processes,
             requires_commit_barrier,
             cleanup_deadline,
-            observational_call,
             retains_cancelled_cell_output,
         }
     }
@@ -84,59 +80,52 @@ impl CancelledDispatchCleanupPolicy {
             || self.retains_cancelled_cell_output
     }
 
-    pub(super) fn reconcile_effects(
-        &self,
-        cancellation_recovery: &mut Option<serde_json::Value>,
-        hook_entered: bool,
-        cancelled_before_admission: bool,
-    ) {
-        // A hook can have effects even before admission. Without one, an
-        // admitted observational call with no live handles can report its
-        // read-only guarantee instead of generic cleanup uncertainty.
-        if hook_entered {
-            let recovery = cancellation_recovery.get_or_insert_with(|| serde_json::json!({}));
-            recovery["effects_state"] = serde_json::json!(ToolEffectsState::Unknown);
-            recovery["retry_safe"] = false.into();
-            recovery["required_action"] = HOOK_EFFECTS_UNPROVEN.into();
-        } else if !cancelled_before_admission
-            && self.observational_call
-            && let Some(recovery) = cancellation_recovery.as_mut()
-            && recovery["live_operations"].as_array().is_none_or(Vec::is_empty)
-        {
-            recovery["effects_state"] = serde_json::json!(ToolEffectsState::None);
-            recovery["retry_safe"] = true.into();
-            recovery["effects"] = serde_json::json!({"safe_next_actions": [
-                REISSUE_READ]});
-            recovery["required_action"] = READ_CANCELLED.into();
+}
+
+/// Adds what the cleanup cannot know: whether a hook ran, and what the call could change at all.
+pub(super) fn reconcile_effects(
+    recovery: &mut CancellationRecovery,
+    access: CommandWorkspaceAccess,
+    hook_entered: bool,
+) {
+    // A hook can have effects even before admission.
+    if hook_entered {
+        recovery.effects = ToolEffectsState::Unknown;
+        recovery.next_action = HOOK_EFFECTS_UNPROVEN;
+        return;
+    }
+    if recovery.effects != ToolEffectsState::Unknown || !recovery.live_operations.is_empty() {
+        return;
+    }
+    match access {
+        CommandWorkspaceAccess::ReadOnly => {
+            recovery.effects = ToolEffectsState::None;
+            recovery.next_action = READ_CANCELLED;
         }
+        CommandWorkspaceAccess::Observes => {
+            recovery.repeatable = true;
+            recovery.next_action = CHECK_CANCELLED;
+        }
+        CommandWorkspaceAccess::Unproven => {}
     }
 }
 
-// Handler settlement and external-effect certainty are independent facts.
-// Keep values/recovery references native even when cancellation owns the call.
+/// What the handler still answered after the cancellation. It does not settle its effects.
 #[derive(serde::Serialize)]
-#[serde(tag = "disposition", rename_all = "snake_case")]
-enum CancelledHandlerSettlement {
-    SettledSuccess { call_id: String, result: serde_json::Value },
-    SettledFailure { call_id: String, result: Option<serde_json::Value>, error: Option<String> },
-    Unresolved { call_id: String },
+struct HandlerSettlement {
+    disposition: HandlerDisposition,
+    result: Value,
 }
 
+/// What the cleanup of the cancelled call left open.
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum CleanupDetail<'a> {
-    HandlerRecovery { tool_failure: Box<codex_protocol::tool_failure::ToolFailure>, detail: String },
-    HandlerResult { result_pointer: &'static str },
-    CleanupJoinFailed { detail: String },
-    CleanupDeadlineExceeded { deadline_ms: u128 },
-    ProcessCleanupAccountingFailed { detail: String, call_id: &'a str },
-    ProcessCleanupAccountingPending { confirmed_terminations: usize, call_id: &'a str },
-    ProcessCleanupFailed {
-        detail: String,
-        processes_may_be_running: bool,
-        potentially_surviving_process_ids: Option<Vec<String>>,
-        call_id: &'a str,
-    },
+enum CleanupProblem {
+    JoinFailed { detail: String },
+    DeadlineExceeded { deadline_ms: u128 },
+    ProcessAccountingFailed { detail: String },
+    ProcessAccountingPending { confirmed_terminations: usize },
+    ProcessTerminationFailed { detail: String, potentially_surviving_process_ids: Option<Vec<String>> },
 }
 
 pub(super) async fn supervise_cancelled_dispatch_cleanup(
@@ -144,11 +133,10 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
     policy: CancelledDispatchCleanupPolicy,
     invocation: ToolInvocation,
     timing: Arc<ToolDispatchTiming>,
-) -> Option<serde_json::Value> {
+) -> CancellationRecovery {
     let CancelledDispatchCleanupPolicy {
         wait_for_runtime_cancellation,
         owns_unified_exec_processes,
-        requires_commit_barrier,
         cleanup_deadline,
         ..
     } = policy;
@@ -159,19 +147,14 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
         step_context,
         ..
     } = invocation;
-    let mut recovery = Vec::new();
+    let mut problems = Vec::new();
     let mut live_operations = Vec::new();
     let mut output_reference = None;
-    let mut settlement = CancelledHandlerSettlement::Unresolved { call_id: call_id.clone() };
-    let mut effects = crate::tools::context::ToolEffectRecovery::unknown(None, None);
-    let mut launch_refused_by_owner = false;
+    let mut settlement = None;
+    let mut execution_state = ToolExecutionState::Unknown;
+    let mut reported_effects = None;
+    let mut refused_before_start = false;
     let mut unpublished_process_seen = false;
-    let recovery_for = |result: Option<&serde_json::Value>, error: Option<&str>| {
-        step_context.tool_router().map_or_else(
-            || crate::tools::context::ToolEffectRecovery::unknown(result, error),
-            |router| router.cancellation_recovery(&tool_name, result, error),
-        )
-    };
     let cleanup_until = tokio::time::Instant::now() + cleanup_deadline;
     if wait_for_runtime_cancellation {
         match tokio::time::timeout_at(cleanup_until, &mut dispatch_handle).await {
@@ -179,26 +162,13 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                 let failure = error.failure();
                 output_reference = failure.details.as_ref().and_then(|details| details.get("output_reference")).cloned();
                 live_operations.extend_from_slice(&failure.live_operations);
-                settlement = CancelledHandlerSettlement::SettledFailure {
-                    call_id: call_id.clone(), result: Some(serde_json::json!({"tool_failure":failure})), error: Some(error.to_string()),
-                };
-                effects = recovery_for(None, Some(&error.to_string()));
-                // Only the process owner's typed settlement establishes that
-                // nothing was launched; elapsed time does not.
-                let file_search_cancelled_before_launch = step_context.tool_router().is_some_and(|router| {
-                    router.semantic_tool_name(&tool_name) == codex_tools::ToolName::plain("file_search")
-                }) && crate::tools::handlers::FileSearchHandler::cancelled_before_launch_for(&failure, &call_id);
-                launch_refused_by_owner = (owns_unified_exec_processes || file_search_cancelled_before_launch)
-                    && failure.execution_state
-                        == codex_protocol::tool_failure::ToolExecutionState::NotStarted
-                    && failure.effects == ToolEffectsState::None
-                    && failure.live_operations.is_empty();
-                if launch_refused_by_owner {
-                    effects.uncertain_effects.clear();
-                }
-                recovery.push(CleanupDetail::HandlerRecovery {
-                    tool_failure: Box::new(failure),
-                    detail: error.to_string(),
+                execution_state = failure.execution_state;
+                // Only the owner's typed refusal establishes that nothing ran; elapsed time does not.
+                refused_before_start = failure.execution_state == ToolExecutionState::NotStarted
+                    && failure.effects == ToolEffectsState::None;
+                settlement = Some(HandlerSettlement {
+                    disposition: HandlerDisposition::SettledFailure,
+                    result: serde_json::json!({"tool_failure": failure}),
                 });
             }
             Ok(Ok(Ok(result))) => {
@@ -262,19 +232,21 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                         &session.services.unified_exec_manager, cleanup_until, live_operations,
                     ).await;
                 }
-                effects = recovery_for(Some(&value), None);
-                settlement = if result.success_for_logging() {
-                    CancelledHandlerSettlement::SettledSuccess { call_id: result.call_id, result: value }
+                reported_effects = router.and_then(|router| router.reported_effects_action(&tool_name, &value));
+                let disposition = if result.success_for_logging() {
+                    execution_state = ToolExecutionState::Completed;
+                    HandlerDisposition::SettledSuccess
                 } else {
-                    CancelledHandlerSettlement::SettledFailure { call_id: result.call_id, result: Some(value), error: None }
+                    execution_state = value.get("tool_failure")
+                        .and_then(|failure| ToolFailure::deserialize(failure).ok())
+                        .map_or(ToolExecutionState::Completed, |failure| failure.execution_state);
+                    HandlerDisposition::SettledFailure
                 };
-                recovery.push(CleanupDetail::HandlerResult {
-                    result_pointer: "/handler_settlement/result",
-                });
+                settlement = Some(HandlerSettlement { disposition, result: value });
             }
             Ok(Err(err)) if err.is_cancelled() => {}
             Ok(Err(err)) => {
-                recovery.push(CleanupDetail::CleanupJoinFailed { detail: err.to_string() });
+                problems.push(CleanupProblem::JoinFailed { detail: err.to_string() });
                 warn!(target: "codex_core::tools::parallel",
                     tool_name = %tool_name,
                     call_id,
@@ -283,7 +255,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                 );
             }
             Err(_) => {
-                recovery.push(CleanupDetail::CleanupDeadlineExceeded { deadline_ms: cleanup_deadline.as_millis() });
+                problems.push(CleanupProblem::DeadlineExceeded { deadline_ms: cleanup_deadline.as_millis() });
                 warn!(target: "codex_core::tools::parallel",
                     tool_name = %tool_name,
                     call_id,
@@ -308,7 +280,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
         if let Err(err) = dispatch_handle.await
             && !err.is_cancelled()
         {
-            recovery.push(CleanupDetail::CleanupJoinFailed { detail: err.to_string() });
+            problems.push(CleanupProblem::JoinFailed { detail: err.to_string() });
             warn!(target: "codex_core::tools::parallel",
                 tool_name = %tool_name,
                 call_id,
@@ -342,16 +314,11 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                     // out here cannot drop their retirement or accounting.
                     match tokio::time::timeout_at(cleanup_until, accounting).await {
                         Ok(Ok(_)) => {}
-                        Ok(Err(error)) => {
-                            let detail = format!("{UNPUBLISHED_ACCOUNTING_FAILED}: {error}");
-                            effects.uncertain_effects.push(detail.clone());
-                            recovery.push(CleanupDetail::ProcessCleanupAccountingFailed {
-                                detail, call_id: &call_id,
-                            });
-                        }
-                        Err(_) => recovery.push(CleanupDetail::ProcessCleanupAccountingPending {
+                        Ok(Err(error)) => problems.push(CleanupProblem::ProcessAccountingFailed {
+                            detail: format!("{UNPUBLISHED_ACCOUNTING_FAILED}: {error}"),
+                        }),
+                        Err(_) => problems.push(CleanupProblem::ProcessAccountingPending {
                             confirmed_terminations: confirmed,
-                            call_id: &call_id,
                         }),
                     }
                 }
@@ -362,7 +329,6 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
             }
             Err(error) => {
                 timing.record_exec_cleanup_state(false, true);
-                effects.uncertain_effects.push(error.clone());
                 // Distinguish an unavailable snapshot from an observed empty one.
                 let surviving =
                     observe_cancelled_process_before_deadline(cleanup_until, manager.list_processes())
@@ -393,18 +359,16 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                         }
                     }
                 }
-                recovery.push(CleanupDetail::ProcessCleanupFailed {
-                    detail: error.clone(),
-                    processes_may_be_running: true,
-                    potentially_surviving_process_ids: surviving,
-                    call_id: &call_id,
-                });
                 warn!(target: "codex_core::tools::parallel",
                     tool_name = %tool_name,
                     call_id,
                     %error,
                     "failed to terminate unpublished retained process for cancelled tool"
                 );
+                problems.push(CleanupProblem::ProcessTerminationFailed {
+                    detail: error,
+                    potentially_surviving_process_ids: surviving,
+                });
             }
         }
     }
@@ -420,61 +384,23 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
     // disposition so a confirmed ProcessExit remains ordered before HandlerReturn.
     timing.mark_handler_exit_if_entered();
     // The handler has joined and required cleanup has either settled or reached its observation cutoff.
-    // Commit-barrier handlers finish their state commit before answering, so a
-    // joined result or error states the committed effects. Processes and
-    // external calls can still have unreported effects.
-    let effects_reported = effects.uncertain_effects.is_empty()
-        && requires_commit_barrier
-        && !owns_unified_exec_processes
-        && recovery.iter().all(|entry| {
-            matches!(entry, CleanupDetail::HandlerResult { .. } | CleanupDetail::HandlerRecovery { .. })
-        });
-    // A process owner that settled before its launch boundary, with no
-    // unpublished process to retire and no cleanup doubt, ran nothing. Like a
-    // call refused before admission, it is not an effect to recover first.
-    let not_launched = launch_refused_by_owner
-        && !unpublished_process_seen
-        && effects.uncertain_effects.is_empty()
-        && live_operations.is_empty()
-        && recovery.iter().all(|entry| matches!(entry, CleanupDetail::HandlerRecovery { .. }));
-    if not_launched {
-        effects.safe_next_actions =
-            vec![NOTHING_LAUNCHED.into()];
-    }
-    // The settlement below carries this exact value. Point to it, as `details`
-    // does, instead of delivering a second copy of the whole result.
-    let settled_result = match &settlement {
-        CancelledHandlerSettlement::SettledSuccess { result, .. } => Some(result),
-        CancelledHandlerSettlement::SettledFailure { result, .. } => result.as_ref(),
-        CancelledHandlerSettlement::Unresolved { .. } => None,
+    let (effects, next_action) = match reported_effects {
+        // Its owner refused the call before the start, and no process or cleanup says otherwise.
+        _ if refused_before_start && !unpublished_process_seen
+            && live_operations.is_empty() && problems.is_empty() => (ToolEffectsState::None, NEVER_STARTED),
+        Some(action) if problems.is_empty() => (ToolEffectsState::Reported, action),
+        _ => (ToolEffectsState::Unknown, EFFECTS_UNKNOWN),
     };
-    if settled_result.is_some() && effects.observed_result.as_ref() == settled_result {
-        effects.observed_result =
-            Some(serde_json::json!({"result_pointer": "/handler_settlement/result"}));
+    let mut details = serde_json::Map::new();
+    if let Some(reference) = output_reference.filter(|reference| !reference.is_null()) {
+        details.insert("output_reference".into(), reference);
     }
-    let effects_state = if effects_reported {
-        ToolEffectsState::Reported
-    } else if not_launched {
-        ToolEffectsState::None
-    } else {
-        ToolEffectsState::Unknown
-    };
-    Some(serde_json::json!({
-        "kind": "cancellation_recovery",
-        "output_reference": output_reference,
-        "call_id": call_id,
-        "effects_state": effects_state,
-        "retry_safe": false,
-        "effects": effects,
-        "live_operations":live_operations,
-        "handler_settlement": settlement,
-        "required_action": match effects_state {
-            ToolEffectsState::Reported =>
-                EFFECTS_REPORTED_ACTION,
-            ToolEffectsState::None =>
-                NOT_LAUNCHED_ACTION,
-            ToolEffectsState::Unknown => EFFECTS_UNKNOWN_ACTION,
-        },
-        "details": recovery,
-    }))
+    // A refusal before the start adds nothing to the state beside it.
+    if let Some(settlement) = settlement.filter(|_| effects != ToolEffectsState::None) {
+        details.insert("handler_settlement".into(), serde_json::json!(settlement));
+    }
+    if !problems.is_empty() {
+        details.insert("cleanup_problems".into(), serde_json::json!(problems));
+    }
+    CancellationRecovery { execution_state, effects, repeatable: false, next_action, live_operations, details }
 }

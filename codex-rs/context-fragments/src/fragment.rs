@@ -1,37 +1,4 @@
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
-
-/// Type-erased registration for a contextual user fragment.
-///
-/// Implementations are used by context filtering code to recognize injected
-/// fragments without constructing the concrete context payload.
-pub trait FragmentRegistration: Sync {
-    fn matches_text(&self, text: &str) -> bool;
-}
-
-pub struct FragmentRegistrationProxy<T> {
-    _marker: std::marker::PhantomData<fn() -> T>,
-}
-
-impl<T> FragmentRegistrationProxy<T> {
-    pub const fn new() -> Self {
-        Self {
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<T> Default for FragmentRegistrationProxy<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T: ContextualUserFragment> FragmentRegistration for FragmentRegistrationProxy<T> {
-    fn matches_text(&self, text: &str) -> bool {
-        T::matches_text(text)
-    }
-}
 
 /// Context payload that is injected as a message fragment.
 ///
@@ -82,13 +49,6 @@ pub trait ContextualUserFragment {
     fn into_boxed_response_item(self: Box<Self>) -> ResponseItem {
         ContextualUserFragment::into(crate::RenderedContextFragment::new(self.role(), self.render()))
     }
-
-    fn into_response_input_item(self) -> ResponseInputItem
-    where
-        Self: Sized,
-    {
-        crate::RenderedContextFragment::new(self.role(), self.render()).into_response_input_item()
-    }
 }
 
 pub(crate) fn render_body(
@@ -125,14 +85,11 @@ pub(crate) fn matches_marked_text(start_marker: &str, end_marker: &str, text: &s
         return false;
     }
 
-    // Only a single complete wrapper is a legacy context fragment; a closing
+    // Only a single complete wrapper is a context fragment; a closing
     // marker before the final one may be followed by actual user instructions.
     let body = &trimmed[start_marker.len()..end];
     let end_marker = end_marker.as_bytes();
-    use crate::user_context::{SUBAGENT_NOTIFICATION, TASK_CAPSULE, TASK_STATE};
-    if [TASK_CAPSULE.0, SUBAGENT_NOTIFICATION.0, TASK_STATE.0].contains(&start_marker)
-        && body.trim_start().starts_with('{')
-    {
+    if start_marker == crate::user_context::TASK_CAPSULE.0 && body.trim_start().starts_with('{') {
         // Only valid JSON can make an internal marker part of a string.
         return serde_json::from_str::<serde::de::IgnoredAny>(body.trim()).is_ok();
     }

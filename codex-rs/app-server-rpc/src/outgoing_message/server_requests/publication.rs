@@ -12,7 +12,6 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerRequestResolvedNotification;
 use codex_app_server_protocol_types::ServerRequestPayload;
-use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use codex_protocol::ThreadId;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -68,28 +67,6 @@ impl ThreadScopedOutgoingMessageSender {
         &self,
         payload: ServerRequestPayload,
     ) -> (Option<RequestId>, PendingClientRequest) {
-        self.send_thread_request(payload, None).await
-    }
-
-    /// Keep this thread-scoped picker eligible for replay until the caller's
-    /// deadline, while granting no reply authority to the disconnected client.
-    pub async fn send_artifact_picker(
-        &self,
-        params: ToolRequestUserInputParams,
-        deadline: tokio::time::Instant,
-    ) -> (Option<RequestId>, PendingClientRequest) {
-        self.send_thread_request(
-            ServerRequestPayload::ToolRequestUserInput(params),
-            Some(deadline),
-        )
-        .await
-    }
-
-    async fn send_thread_request(
-        &self,
-        payload: ServerRequestPayload,
-        artifact_picker_deadline: Option<tokio::time::Instant>,
-    ) -> (Option<RequestId>, PendingClientRequest) {
         let (connection_ids, resolution) = match &payload {
             ServerRequestPayload::DynamicToolCall(_) => (
                 self.experimental_api_connection_ids.as_slice(),
@@ -99,11 +76,10 @@ impl ThreadScopedOutgoingMessageSender {
         };
         match self
             .outgoing
-            .send_request_with_picker_deadline(
+            .send_request_with_resolution(
                 Some(connection_ids),
                 payload,
                 Some(self.thread_id),
-                artifact_picker_deadline,
                 resolution,
             )
             .await
@@ -187,16 +163,15 @@ impl OutgoingMessageSender {
             }
             _ => RequestResolution::Caller,
         };
-        self.send_request_with_picker_deadline(connection_ids, request, thread_id, None, resolution)
+        self.send_request_with_resolution(connection_ids, request, thread_id, resolution)
             .await
     }
 
-    async fn send_request_with_picker_deadline(
+    async fn send_request_with_resolution(
         &self,
         connection_ids: Option<&[ConnectionId]>,
         request: ServerRequestPayload,
         thread_id: Option<ThreadId>,
-        artifact_picker_deadline: Option<tokio::time::Instant>,
         resolution: RequestResolution,
     ) -> std::result::Result<(RequestId, PendingClientRequest), JSONRPCErrorError> {
         if let ServerRequestPayload::ToolRequestUserInput(params) = &request {
@@ -253,7 +228,7 @@ impl OutgoingMessageSender {
             if let Some(owner) = dynamic_owner {
                 target_connection_ids.retain(|id| *id == owner);
             } else if target_connection_ids.len() != 1 {
-                // Legacy/resumed registrations can use a sole eligible client,
+                // A registration without an owner can use a sole eligible client,
                 // but subscription alone cannot choose among several executors.
                 target_connection_ids.clear();
             }
@@ -264,7 +239,7 @@ impl OutgoingMessageSender {
         }).collect::<Vec<_>>();
 
         let (tx_approve, rx_approve) = oneshot::channel();
-        if target_connection_ids.is_empty() && artifact_picker_deadline.is_none() {
+        if target_connection_ids.is_empty() {
             let message = if explicit_recipients {
                 NO_ACTIVE_AUTHORIZED_CONNECTIONS_ERROR
             } else {
@@ -291,7 +266,6 @@ impl OutgoingMessageSender {
                     resolution,
                     thread_id,
                     request: Arc::clone(&request),
-                    artifact_picker_deadline,
                     connection_ids: authorized_connection_ids,
                     delivered_connection_ids: HashSet::new(),
                     publication_fences: Default::default(),
@@ -308,7 +282,7 @@ impl OutgoingMessageSender {
         drop(active_connections);
 
         let mut send_error = None;
-        let mut analytics_connection_id = None;
+        let mut sent = false;
         let delivery_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         for (connection_id, route) in targets {
             let permit = tokio::select! {
@@ -364,7 +338,7 @@ impl OutgoingMessageSender {
             let Some(entry) = callbacks.entries.get_mut(&outgoing_message_id) else {
                 break;
             };
-            if !entry.connection_ids.contains(&connection_id) || entry.artifact_picker_expired() {
+            if !entry.connection_ids.contains(&connection_id) {
                 continue;
             }
             if self.delivery_shutdown.is_cancelled() {
@@ -379,37 +353,32 @@ impl OutgoingMessageSender {
                 let write_complete_tx = self.track_request_resolution(entry, connection_id, &route);
                 entry.delivered_connection_ids.insert(connection_id);
                 permit.send(OutgoingEnvelope::ToConnection { connection_id, message, write_complete_tx });
-                analytics_connection_id.get_or_insert(connection_id);
+                sent = true;
             }
         }
-        if let Some(connection_id) = analytics_connection_id {
-            self.analytics_events_client
-                .track_server_request(connection_id.0, &request);
+        if sent {
+            self.analytics_events_client.track_server_request(&request);
         }
         if let Some(err) = send_error {
             warn!(target: "codex_app_server_rpc::outgoing_message", "failed to send request {outgoing_message_id:?} to client: {err:?}");
         }
 
         // Eligibility can also disappear without a channel error. Reconcile
-        // ordinary requests even when every initial target was merely skipped.
-        // A picker with no current recipient can wait for replay until expiry,
-        // but an actual delivery failure retains its existing terminal path.
-        if artifact_picker_deadline.is_none() || send_error.is_some() {
+        // the request even when every initial target was merely skipped.
+        let undelivered_entry = {
             let mut request_id_to_callback = self
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let no_remaining_recipient =
-                request_id_to_callback.retain_published_recipients(&outgoing_message_id);
-            let undelivered_entry = no_remaining_recipient
+            request_id_to_callback
+                .retain_published_recipients(&outgoing_message_id)
                 .then(|| request_id_to_callback.remove(&outgoing_message_id))
-                .flatten();
-            drop(request_id_to_callback);
-            if let Some(entry) = undelivered_entry {
-                let _ = entry.callback.send(Err(internal_error(
-                    ALL_AUTHORIZED_CONNECTION_SENDS_FAILED_ERROR,
-                )));
-            }
+                .flatten()
+        };
+        if let Some(entry) = undelivered_entry {
+            let _ = entry.callback.send(Err(internal_error(
+                ALL_AUTHORIZED_CONNECTION_SENDS_FAILED_ERROR,
+            )));
         }
         Ok((outgoing_message_id, PendingClientRequest {
             _registration: Some(pending_registration),
@@ -496,7 +465,6 @@ impl OutgoingMessageSender {
         &self,
         connection_id: ConnectionId,
         thread_id: ThreadId,
-        _experimental_api_enabled: bool,
     ) -> bool {
         enum ReplayStop {
             PublicationStopped,
@@ -528,9 +496,6 @@ impl OutgoingMessageSender {
             let requests = callbacks.requests_by_thread.get(&thread_id).into_iter().flatten()
                 .filter_map(|request_id| {
                 let entry = callbacks.get(request_id)?;
-                if entry.artifact_picker_expired() {
-                    return None;
-                }
                 // Execution may already have produced effects. Subscription
                 // replay supplies no deduplication or result-reuse contract.
                 if matches!(entry.request.as_ref(), ServerRequest::DynamicToolCall { .. })
@@ -599,7 +564,7 @@ impl OutgoingMessageSender {
                 let Some(entry) = callbacks.entries.get_mut(&request_id) else {
                     continue;
                 };
-                if entry.artifact_picker_expired() || !connection.accepts_request(&entry.request) {
+                if !connection.accepts_request(&entry.request) {
                     continue;
                 }
                 if tokio::time::Instant::now() >= delivery_deadline {

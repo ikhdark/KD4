@@ -7,9 +7,11 @@ use crate::tools::code_mode::command_state::nested_command_state;
 use crate::tools::code_mode::delivery::DeliveryObservation;
 use crate::tools::code_mode::delivery::collected_delivery_streams;
 use crate::tools::code_mode::nested_results::nested_output_fingerprints;
+use crate::tools::code_mode::nested_results::script::FailureDelivery;
 use crate::tools::code_mode::operation_evidence::CallIdentity;
 use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
 use crate::tools::code_mode::patch_review::patch_review_notice;
+use crate::tools::code_mode::runtime_response::silent_failures::ReturnedFailure;
 use crate::tools::context::ToolPayload;
 
 use super::AdmittedCall;
@@ -21,6 +23,7 @@ pub(super) struct SettledCall<'a> {
     pub(super) result_value: &'a JsonValue,
     pub(super) script_result: &'a JsonValue,
     pub(super) nested_failed: bool,
+    pub(super) failure_delivery: Option<FailureDelivery>,
     pub(super) cancelled_wait: Option<DeliveryObservation>,
     pub(super) scoped_artifact_recovery: bool,
 }
@@ -39,12 +42,15 @@ pub(super) fn describe(
     } = identity;
     let SelectedTool { no_dispatch_hooks, native_command, native_read, .. } = tool;
     let SettledCall {
-        payload, result_value, script_result, nested_failed, cancelled_wait, scoped_artifact_recovery,
+        payload, result_value, script_result, nested_failed, failure_delivery, cancelled_wait,
+        scoped_artifact_recovery,
     } = settled;
     CodeModeNestedResultEvidence {
         patch_advisory: (native_name == Some("apply_patch"))
             .then(|| patch_review_notice(result_value))
             .flatten(),
+        returned_failure: (failure_delivery == Some(FailureDelivery::Returned) && !native_command && !native_read)
+            .then(|| ReturnedFailure::new(nested_call_id, tool_name, result_value)),
         failed: nested_failed,
         command_state: nested_command_state(
             native_command.then_some(tool_name),
@@ -99,7 +105,6 @@ pub(super) fn unobserved_settlement(
             "failed": nested_result.failed,
             "output": nested_result.output,
             "output_truncated": nested_result.output_truncated,
-            "retry_safe": false,
             "notice": UNOBSERVED_SETTLEMENT,
         }});
         if let Some(controls) = overflow_controls {

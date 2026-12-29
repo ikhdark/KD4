@@ -17,7 +17,7 @@ impl CodeModeService {
         let draft = source.filter(|code| {
             (2048..=128 * 1024).contains(&code.len())
                 && (code.contains("apply_patch_plan") || code.contains("tools.apply_patch"))
-                && (code.contains("load(") || code.contains("read_files(") || code.contains("read_sources("))
+                && (code.contains("load(") || code.contains("read_files("))
                 && code.split("if").skip(1).any(|tail| tail.trim_start().starts_with('('))
         }).map(str::to_owned);
         // A fast cell can already have been sealed by a concurrent observer.
@@ -130,7 +130,7 @@ impl CodeModeService {
                 let observation = pending.dispatch.execution_observation();
                 let mut entry = pending.identity.clone();
                 entry["execution"] = observation.clone();
-                if pending.native_read_without_hooks && !pending.dispatch.tool_hook_may_run() {
+                if pending.dispatch.changes_nothing() {
                     entry["effects"] = serde_json::json!(codex_protocol::tool_failure::ToolEffectsState::None);
                 }
                 if pending.last_observation.as_ref() != Some(&observation) {
@@ -238,6 +238,7 @@ impl CodeModeService {
             nested_call_transitions,
             unobserved_settlements: metrics.unobserved_settlements,
             omitted_unobserved_settlement_count: metrics.omitted_unobserved_settlement_count,
+            returned_failures: metrics.returned_failures,
             nested_calls_admitted: metrics.next_nested_ordinal,
             settled_calls: metrics.settled_calls,
         }

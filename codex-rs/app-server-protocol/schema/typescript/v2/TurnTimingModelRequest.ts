@@ -33,7 +33,7 @@ responseQueueTimingByAttempt?: { [key in string]: { [key in string]: ResponseQue
  * Named setup-phase union durations in nanoseconds, frozen at dispatch.
  * Measured from request preparation (or attempt start for retries), not
  * cumulative across the turn. Phases can overlap and must not be summed.
- * Empty for older records or attempts that never dispatched.
+ * Empty for attempts that never dispatched.
  */
 setupPhaseNs?: { [key in string]: number },
 /**
@@ -116,17 +116,16 @@ toolActiveUnionNs: number, outputTokens: number, reasoningOutputTokens: number,
 /**
  * Provider-reported receipts keyed by retained physical attempt ID.
  * A missing key is unknown, not zero. Sum this map only with appropriate
- * receipt and attempt-retention coverage; never add the compatibility
- * receipt below.
+ * receipt and attempt-retention coverage; never add the single
+ * `tokenUsage` receipt below.
  */
 tokenUsageByAttempt?: { [key in string]: TurnTimingProviderTokenUsage },
 /**
- * Owner of the compatibility `tokenUsage` receipt when observed.
- * Absent for legacy or unattributed usage.
+ * Owner of the `tokenUsage` receipt when observed. Absent for unattributed usage.
  */
 tokenUsagePhysicalAttemptId?: string,
 /**
- * Compatibility view of one receipt, never a logical-request total.
+ * One receipt, never a logical-request total.
  * For attributed usage, this is the last retained attempt in dispatch
  * order with a receipt and duplicates its entry in `tokenUsageByAttempt`.
  */

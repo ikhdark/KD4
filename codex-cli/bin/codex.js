@@ -220,9 +220,9 @@ async function main() {
   // its exit event which will in turn terminate the parent (see below).
   const forwardSignal = (signal) => {
     // Console Ctrl-C is delivered to every process attached to the console,
-    // including the child. On Windows child.kill() is TerminateProcess, which
-    // would pre-empt Codex's own Ctrl-C handling, so wait for its exit instead.
-    if (platform === "win32" && signal === "SIGINT") {
+    // including the child. child.kill() is TerminateProcess, which would
+    // pre-empt Codex's own Ctrl-C handling, so wait for its exit instead.
+    if (signal === "SIGINT") {
       return;
     }
     let detail = "the child process may still be running";
@@ -256,12 +256,9 @@ async function main() {
 
   const exitForSignal = (signal) => {
     removeSignalHandlers();
-    // Windows does not preserve POSIX signal exit status when signaling self.
-    if (platform === "win32") {
-      const signalNumber = constants.signals[signal];
-      process.exit(signalNumber === undefined ? 1 : 128 + signalNumber);
-    }
-    process.kill(process.pid, signal);
+    // Windows does not preserve a signal exit status when signaling self.
+    const signalNumber = constants.signals[signal];
+    process.exit(signalNumber === undefined ? 1 : 128 + signalNumber);
   };
 
   // When the child exits, mirror its termination reason in the parent so that

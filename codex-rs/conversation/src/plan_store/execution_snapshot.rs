@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use codex_agent_task_store::PlanWorkerProofTarget;
-use codex_agent_task_store::VerifiedPlanWorkerProof;
 use sha2::Digest;
 use sha2::Sha256;
 use codex_protocol::plan_tool::StepStatus;
@@ -14,32 +12,57 @@ use super::PlanDelegationObservations;
 use super::PlanStore;
 use super::digest_plan_wire;
 use super::APPROVED_PLAN_ID_PREFIX;
-use super::lineage::PLAN_LINEAGE_GAP_ID;
-use super::lineage::PLAN_LINEAGE_GAP_TEXT;
 use super::lineage::PlanLineage;
 use super::lineage::PlanObligationSummary;
 use super::scope::PlanInputReference;
 
 const STATUS_AND_RESOLUTION: &str = concat!(
-    "For fulfilled resolve rows, use the obligation ID in update_plan.resolve with plan_revision as expected_revision. ",
-    "Finish mapped unfinished steps first or in the same update; use their step IDs in set[].step_id. ",
-    "When no step status changes are needed, use only resolve and expected_revision. ",
-    "For plan.continues, carry the exact orphan obligation into replacement coverage; do not resolve it directly. ",
-    "Use the qualified obligation ID for inventory.dispositions, in a separate update and only with the required evidence. ",
+    "Finish unfinished_steps, then set them completed: set[].step_id with plan_revision as expected_revision. ",
+    "open_obligations are what completed steps alone do not close; next_operation says how. ",
+    "resolve: name the ID in update_plan.resolve, at the earliest in the call that completes its unfinished_step_ids. ",
+    "plan.continues: carry the exact ID in a new or replacement step; do not resolve it. ",
+    "inventory.dispositions: use the qualified ID, in a separate update and only with the required evidence. ",
+    "What the user no longer wants: name its IDs in withdrawn (root only), with the user's own words. ",
     "Recover missing lineage from the plan owner; if unavailable, report the gap. No route grants permission or proves closure.",
 );
-const STALE_COMMAND: &str = concat!(
-    "Do not cite the stale receipt. Recover a matching current successful native validation_receipt_id first. ",
-    "Only if none is available, the original check is still eligible, and current authorization permits execution, ",
-    "repeat exactly the original check in its authorized environment. Record only a matching current receipt as succeeded; otherwise leave open.",
-);
-const STALE_WORKER: &str = concat!(
-    "Do not cite the stale worker proof or rerun a command for this row. ",
-    "Only the authorized root can reconcile this assignment and cite a qualifying current sealed source-inspection proof for the same criterion. ",
-    "If the original attempt is superseded, inspect the current assignment before selecting proof. Recover or request correction only through the owning root; this row grants no authority.",
-);
-const INVALID_BINDING: &str =
-    "The historical claim is incompatible with the inventory policy. Do not replay or reuse it; inspect the registered policy and obtain admissible evidence if authorized, or leave the row unresolved.";
+
+const LINEAGE_GAP: &str = "Part of the plan's history is missing, so its open work is not fully known.";
+const MAX_SHOWN_CHARS: usize = 320;
+
+/// One plain sentence for the user about each open step, and about each open
+/// obligation that no open step carries.
+fn open_work_sentences(
+    lineage: &PlanLineage,
+    plan: &codex_protocol::plan_tool::UpdatePlanArgs,
+    unresolved: &[String],
+) -> Vec<String> {
+    let named = |kind: &str, text: &str| {
+        let end = text.char_indices().nth(MAX_SHOWN_CHARS).map_or(text.len(), |(offset, _)| offset);
+        let suffix = if end == text.len() { "" } else { " (excerpt)" };
+        format!("{kind}: {:?}{suffix}.", &text[..end])
+    };
+    let steps = plan.plan.iter().filter(|step| step.status != StepStatus::Completed);
+    let mut sentences = steps.clone().map(|step| named("Open plan step", &step.step)).collect::<Vec<_>>();
+    let carried = steps
+        .flat_map(|step| lineage.step_requirements.get(&lineage.step_id(&step.step)).into_iter().flatten())
+        .collect::<BTreeSet<_>>();
+    let mut delegations = 0;
+    for id in unresolved.iter().filter(|id| !carried.contains(id)) {
+        if lineage.is_delegation_row(id) {
+            delegations += 1;
+        } else if let Some(requirement) = lineage.requirements.get(id) {
+            sentences.push(named("Open requirement", &requirement.text));
+        } else {
+            sentences.push(LINEAGE_GAP.to_owned());
+        }
+    }
+    match delegations {
+        0 => {}
+        1 => sentences.push("Open delegated work: one task handed to a worker is not settled.".to_owned()),
+        count => sentences.push(format!("Open delegated work: {count} tasks handed to workers are not settled.")),
+    }
+    sentences
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanExecutionSnapshot {
@@ -47,124 +70,26 @@ pub struct PlanExecutionSnapshot {
     /// Checklist and original obligations, excluding the model's explanation.
     pub progress_revision: String,
     pub obligations: Arc<PlanObligationSummary>,
-    /// Exact owner text for terminal diagnostics, including pinned obligations.
-    pub requirement_texts: Arc<BTreeMap<String, String>>,
+    /// What is still open, in sentences for the user.
+    pub open_work: Arc<[String]>,
     /// Original authenticated inputs (including approved-plan rows), not model paraphrases.
     pub original_input_sources: Arc<BTreeMap<String, PlanInputReference>>,
-    /// IDs explicitly completed by the owner, excluding retired scope.
+    /// IDs explicitly completed by the owner, without what was withdrawn.
     pub completed_requirement_ids: Arc<BTreeSet<String>>,
-    pub retired_requirement_ids: Arc<BTreeSet<String>>,
+    pub withdrawn_requirement_ids: Arc<BTreeSet<String>>,
     pub has_steps: bool,
-    /// Historical claims. The acceptance owner must verify them against the live inputs.
-    pub validation_receipts: std::sync::Arc<[PlanValidationReceipt]>,
-    pub stale_validation_ids: BTreeSet<String>,
-    /// Observed rejection reasons only; not serialized as new plan authority.
-    pub stale_validation_reasons: BTreeMap<String, &'static str>,
-    pub changed_validation_dependencies: BTreeSet<String>,
     repair_lineage: Arc<PlanLineage>,
     repair_steps: Arc<[(String, StepStatus)]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanValidationReceipt {
-    pub obligation_id: String,
-    pub requirement: String,
-    pub evidence: PlanValidationEvidence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanValidationEvidence {
-    Command { argv: Vec<String>, artifact_id: String },
-    Worker(Box<VerifiedPlanWorkerProof>),
-    InvalidBinding,
-}
-
-impl PlanValidationReceipt {
-    pub fn artifact_id(&self) -> Option<&str> {
-        match &self.evidence {
-            PlanValidationEvidence::Command { artifact_id, .. } => Some(artifact_id),
-            _ => None,
-        }
-    }
-
-    pub fn worker_target(&self) -> Option<&PlanWorkerProofTarget> {
-        match &self.evidence {
-            PlanValidationEvidence::Worker(proof) => Some(&proof.target),
-            _ => None,
-        }
-    }
-
-    fn repair_advice(&self, reason: Option<&str>) -> serde_json::Value {
-        use serde_json::json;
-        match &self.evidence {
-            PlanValidationEvidence::Command { argv, artifact_id } => json!({
-                "stale_command_receipt_id": artifact_id,
-                "inspect_retained_receipt_owner": {
-                    "tool": "read_file",
-                    "arguments": {
-                        "path": crate::RESUME_STATE_LOCATOR,
-                        "resume_filter": {"artifact_id": artifact_id},
-                    },
-                },
-                "original_argv": argv,
-                "reason": reason,
-                "next_action": STALE_COMMAND,
-            }),
-            PlanValidationEvidence::Worker(proof) => json!({
-                "stale_worker_proof": proof.target,
-                "reason": reason,
-                "inspect_original_attempt": super::inventory::agent_task_get(json!({
-                    "assignment_id": proof.target.assignment_id,
-                    "attempt_id": proof.target.attempt_id,
-                })),
-                "inspect_current_assignment": super::inventory::agent_task_get(json!({
-                    "assignment_id": proof.target.assignment_id,
-                })),
-                "next_action": STALE_WORKER,
-            }),
-            PlanValidationEvidence::InvalidBinding => json!({
-                "invalid_binding": true,
-                "reason": reason,
-                "next_action": INVALID_BINDING,
-            }),
-        }
-    }
-}
-
 impl PlanExecutionSnapshot {
-    /// A raw input anchor accounts for intent, not an independently actionable task.
-    pub fn is_input_pin(&self, id: &str) -> bool {
-        id.starts_with("pin-") && self.original_input_sources.contains_key(id)
-    }
-
-    pub fn completion_work_ids(&self) -> impl Iterator<Item = &str> {
-        self.obligations.unresolved.iter().map(String::as_str).filter(|id| !self.is_input_pin(id))
-    }
-
-    /// Affect current acceptance only. Do not rewrite the published plan revision or
-    /// erase the original disposition/receipt from the durable plan lineage.
-    pub fn reopen_stale_validation(&mut self, receipt: &PlanValidationReceipt) {
-        // A lineage gap is always reported first, before the ordered requirement IDs.
-        let open = &self.obligations.unresolved;
-        let start = usize::from(open.first().is_some_and(|id| id == PLAN_LINEAGE_GAP_ID));
-        let Err(index) = open[start..].binary_search(&receipt.obligation_id) else {
-            return;
-        };
-        let obligations = Arc::make_mut(&mut self.obligations);
-        obligations.completed -= 1;
-        obligations.unresolved.insert(start + index, receipt.obligation_id.clone());
-        Arc::make_mut(&mut self.requirement_texts)
-            .insert(receipt.obligation_id.clone(), receipt.requirement.clone());
-        Arc::make_mut(&mut self.completed_requirement_ids).remove(&receipt.obligation_id);
-        self.stale_validation_ids.insert(receipt.obligation_id.clone());
-    }
-
     pub fn repair_lineage(&self) -> &PlanLineage {
         &self.repair_lineage
     }
 
-    /// Complete current inventory for a refused answer or seal. This is a
-    /// correction locator, not a request to close every listed row.
+    /// Complete current inventory for a refused answer or seal: the unfinished
+    /// steps, and the obligations that completing them does not close. This is
+    /// a correction locator, not a request to close every listed row.
     pub fn open_work_repair(
         &self,
         delegations: &PlanDelegationObservations,
@@ -178,7 +103,11 @@ impl PlanExecutionSnapshot {
             .filter(|(_, (_, status))| *status != StepStatus::Completed)
             .map(|(index, (id, status))| {
                 for requirement in self.repair_lineage.step_requirements.get(id).into_iter().flatten() {
-                    if let Some(row) = rows.get_mut(requirement) {
+                    if self.repair_lineage.requirements.get(requirement)
+                        .is_some_and(|own| self.repair_lineage.step_id(&own.text) == *id)
+                    {
+                        rows.remove(requirement);
+                    } else if let Some(row) = rows.get_mut(requirement) {
                         if row["unfinished_step_ids"].is_null() {
                             row["unfinished_step_ids"] = json!([]);
                         }
@@ -195,15 +124,6 @@ impl PlanExecutionSnapshot {
             // needed to route any ID and can dwarf its actionable locator.
             row.remove("requirement");
             row.remove("disposition");
-        }
-        for receipt in self.validation_receipts.iter()
-            .filter(|receipt| self.stale_validation_ids.contains(&receipt.obligation_id))
-        {
-            if let Some(row) = rows.get_mut(&receipt.obligation_id) {
-                row["stale_validation"] = receipt.repair_advice(
-                    self.stale_validation_reasons.get(&receipt.obligation_id).copied(),
-                );
-            }
         }
         json!({
             "plan_revision": self.revision,
@@ -232,13 +152,7 @@ impl PlanStore {
                     current.lineage.as_ref()
                 };
                 let obligations = lineage.obligation_summary(plan);
-                let requirement_texts = obligations.unresolved.iter().filter_map(|id| {
-                    if id == PLAN_LINEAGE_GAP_ID {
-                        Some((id.clone(), PLAN_LINEAGE_GAP_TEXT.to_owned()))
-                    } else {
-                        lineage.requirements.get(id).map(|requirement| (id.clone(), requirement.text.clone()))
-                    }
-                }).collect();
+                let open_work = open_work_sentences(lineage, plan, &obligations.unresolved).into();
                 let progress_revision = digest_plan_wire(&(
                     "codex_plan_progress_v2", &plan.plan, current.lineage_digest.0, !lineage.lineage_gap,
                 ));
@@ -246,7 +160,7 @@ impl PlanStore {
                     revision: current.revision().to_string(),
                     progress_revision,
                     obligations: Arc::new(obligations),
-                    requirement_texts: Arc::new(requirement_texts),
+                    open_work,
                     original_input_sources: Arc::new(lineage.requirements.iter()
                         .filter_map(|(id, requirement)| {
                             let source = requirement.source.as_ref()?;
@@ -258,14 +172,8 @@ impl PlanStore {
                     completed_requirement_ids: Arc::new(lineage.requirements.iter()
                         .filter(|(_, requirement)| PlanLineage::requirement_completed(requirement))
                         .map(|(id, _)| id.clone()).collect()),
-                    retired_requirement_ids: Arc::new(lineage.accepted_supersessions.keys()
-                        .filter(|id| lineage.authorized_supersession(id).is_some())
-                        .cloned().collect()),
+                    withdrawn_requirement_ids: Arc::new(lineage.withdrawn.keys().cloned().collect()),
                     has_steps: !plan.plan.is_empty(),
-                    validation_receipts: lineage.completed_validation_receipts().collect(),
-                    stale_validation_ids: BTreeSet::new(),
-                    stale_validation_reasons: BTreeMap::new(),
-                    changed_validation_dependencies: BTreeSet::new(),
                     repair_lineage: if std::ptr::eq(lineage, current.lineage.as_ref()) {
                         Arc::clone(&current.lineage)
                     } else {

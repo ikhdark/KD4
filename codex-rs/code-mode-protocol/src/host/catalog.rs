@@ -1,3 +1,5 @@
+//! The nested tool catalog on the wire.
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -9,7 +11,7 @@ use serde_json::Value as JsonValue;
 use crate::CodeModeToolKind;
 use crate::ToolDefinition;
 
-/// The V1 wire representation of a tool's stable name.
+/// The wire representation of a tool's stable name.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireToolName {
@@ -32,7 +34,7 @@ impl From<WireToolName> for ToolName {
     }
 }
 
-/// The tool invocation shape supported by protocol V1.
+/// The tool invocation shape on the wire.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireToolKind {
@@ -58,25 +60,23 @@ impl From<WireToolKind> for CodeModeToolKind {
     }
 }
 
-/// A V1 tool definition embedded in an execute request.
+/// A tool definition embedded in an execute request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireToolDefinition {
     pub name: String,
     pub tool_name: WireToolName,
-    pub description: std::sync::Arc<str>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace_description: Option<std::sync::Arc<str>>,
+    /// Includes the namespace guidance.
+    pub description: Arc<str>,
     pub kind: WireToolKind,
     pub input_schema: Option<JsonValue>,
     pub output_schema: Option<JsonValue>,
     /// Default for this tool only; an explicit per-call timeout takes precedence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_timeout_ms: Option<u64>,
 }
 
-// V1 hosts reject unknown fields. Keep namespace guidance embedded in the
-// existing description until a capability negotiates the structured field.
+// The runtime reads only one description per tool, so the namespace guidance
+// travels inside it.
 fn embedded_namespace_description<'a>(
     description: &'a str,
     namespace_description: Option<&str>,
@@ -99,7 +99,6 @@ impl From<ToolDefinition> for WireToolDefinition {
             name: value.name,
             tool_name: value.tool_name.into(),
             description,
-            namespace_description: None,
             kind: value.kind.into(),
             input_schema: value.input_schema,
             output_schema: value.output_schema,
@@ -110,18 +109,11 @@ impl From<ToolDefinition> for WireToolDefinition {
 
 impl From<WireToolDefinition> for ToolDefinition {
     fn from(value: WireToolDefinition) -> Self {
-        let description = match embedded_namespace_description(
-            &value.description,
-            value.namespace_description.as_deref(),
-        ) {
-            Cow::Owned(text) => text.into(),
-            Cow::Borrowed(_) => Arc::clone(&value.description),
-        };
         Self {
             name: value.name,
             tool_name: value.tool_name.into(),
-            description,
-            namespace_description: value.namespace_description,
+            description: value.description,
+            namespace_description: None,
             kind: value.kind.into(),
             input_schema: value.input_schema,
             output_schema: value.output_schema,
@@ -141,12 +133,9 @@ struct WireToolDefinitionRef<'a> {
     name: &'a str,
     tool_name: WireToolNameRef<'a>,
     description: Cow<'a, str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    namespace_description: Option<&'a str>,
     kind: WireToolKind,
     input_schema: &'a Option<JsonValue>,
     output_schema: &'a Option<JsonValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     default_timeout_ms: Option<u64>,
 }
 
@@ -162,7 +151,6 @@ impl<'a> From<&'a ToolDefinition> for WireToolDefinitionRef<'a> {
                 &value.description,
                 value.namespace_description.as_deref(),
             ),
-            namespace_description: None,
             kind: value.kind.into(),
             input_schema: &value.input_schema,
             output_schema: &value.output_schema,
@@ -180,7 +168,6 @@ impl<'a> From<&'a WireToolDefinition> for WireToolDefinitionRef<'a> {
                 namespace: value.tool_name.namespace.as_deref(),
             },
             description: Cow::Borrowed(&value.description),
-            namespace_description: value.namespace_description.as_deref(),
             kind: value.kind,
             input_schema: &value.input_schema,
             output_schema: &value.output_schema,
@@ -189,7 +176,7 @@ impl<'a> From<&'a WireToolDefinition> for WireToolDefinitionRef<'a> {
     }
 }
 
-/// Tool definitions carried by a V1 execute request. Incoming frames own their
+/// Tool definitions carried by an execute request. Incoming frames own their
 /// decoded values; outgoing frames serialize a borrowed view of a shared catalog.
 #[derive(Clone, Debug)]
 pub enum WireToolDefinitions {
@@ -211,8 +198,7 @@ impl WireToolDefinitions {
             Self::Shared(tools) if tools.iter().all(|tool| tool.namespace_description.is_none()) => {
                 tools
             }
-            // In-memory round trips (without a frame) must still apply the
-            // same V1 compatibility conversion as real serialization.
+            // Without a frame, apply the same conversion as serialization.
             Self::Shared(tools) => tools
                 .iter()
                 .cloned()
@@ -300,7 +286,7 @@ pub fn retained_tool_catalog_bytes(tools: &[ToolDefinition]) -> usize {
     )
 }
 
-/// Registers or references the tool catalog for a V1 execute request.
+/// Registers or references the tool catalog for an execute request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireToolCatalog {

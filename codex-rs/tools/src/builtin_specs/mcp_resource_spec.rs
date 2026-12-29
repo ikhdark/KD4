@@ -1,7 +1,7 @@
 use crate::JsonSchema;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
-use codex_protocol::validation::nonblank_text_schema_pattern;
+use codex_protocol::nonblank_text::nonblank_text_schema_pattern;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -92,7 +92,7 @@ fn listing_parameters(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
         enum_values: Some(vec![json!(false)]),
         ..JsonSchema::boolean(None)
     };
-    // server and cursor historically accept null as omission in the argument decoder.
+    // The argument decoder takes null for server and cursor as omission.
     let modes = vec![
         mode(
             &[

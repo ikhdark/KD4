@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use super::managed;
 use super::pending_evidence::Pending;
 use super::pending_evidence::Record;
 use super::recovery;
@@ -81,7 +80,6 @@ pub(crate) async fn restore(session: &Session, turn: &TurnContext) {
 }
 
 pub(super) async fn restore_result(session: &Session, turn: &TurnContext) -> io::Result<()> {
-    if !managed(turn) { return Ok(()); }
     let state = session.session_extension_data().get_or_init(State::default);
     turn.extension_data.get_or_init(|| TurnLedger(Arc::clone(&state)));
     state.loaded.get_or_try_init(|| async {
@@ -188,7 +186,7 @@ async fn recover_custody(
         let pending = state.pending();
         if pending.history_error.is_some() { return Ok(()); }
         pending.entries.iter().filter(|entry| {
-            entry.intent.durable_custody && entry.proof.is_none() && entry.diagnostics.is_empty()
+            entry.proof.is_none() && entry.diagnostics.is_empty()
         }).map(|entry| recovery::Custody::new(
             &turn.config.codex_home, session.thread_id.to_string(), entry.id, &entry.intent,
         ).map(|custody| (entry.id, custody))).collect::<io::Result<Vec<_>>>()?

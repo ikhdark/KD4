@@ -70,15 +70,13 @@ fn plan(entry: &Entry, successors: &[Entry]) -> Option<Plan> {
         return None;
     }
     let mut consumers = BTreeSet::new();
-    for (workspace, paths) in op.rust_consumer_groups() {
-        for path in paths {
-            let endpoint = workspace.join(path);
-            let relative = endpoint.strip_prefix(&op.root).ok()?.to_str()?.replace('\\', "/");
-            if !entry.intent.endpoints.contains_key(&relative) {
-                return None;
-            }
-            consumers.insert(relative);
+    for path in &op.rust_consumers {
+        let endpoint = op.root.join(path);
+        let relative = endpoint.strip_prefix(&op.root).ok()?.to_str()?.replace('\\', "/");
+        if !entry.intent.endpoints.contains_key(&relative) {
+            return None;
         }
+        consumers.insert(relative);
     }
     if consumers.is_empty() {
         return None;

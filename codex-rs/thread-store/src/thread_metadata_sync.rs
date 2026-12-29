@@ -150,7 +150,7 @@ impl ThreadMetadataSync {
         let settings = &event.thread_settings;
         self.merge_pending_update(Some(ThreadMetadataPatch {
             model: Some(settings.model.clone()),
-            reasoning_effort: settings.reasoning_effort.clone(),
+            reasoning_effort: Some(settings.reasoning_effort.clone()),
             approval_mode: Some(settings.approval_policy),
             permission_profile: Some(settings.permission_profile.clone()),
             ..Default::default()
@@ -383,31 +383,28 @@ impl ThreadMetadataSync {
                 }
                 let mut previous_settings = self.settings_reducer.settings().clone();
                 let explicit = &mut self.explicit_settings;
-                let (model, effort, cwd, policy) = match item {
-                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => (
-                        true, event.thread_settings.reasoning_effort.is_some(), true, true,
-                    ),
-                    RolloutItem::TurnContext(turn) if self.settings_reducer.accepts_turn_context(turn) => (
-                        true, turn.effort.is_some(),
-                        self.settings_reducer.accepts_turn_context_cwd(), true,
-                    ),
-                    _ => (false, false, false, false),
+                let (settings, cwd) = match item {
+                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_)) => (true, true),
+                    RolloutItem::TurnContext(turn) if self.settings_reducer.accepts_turn_context(turn) => {
+                        (true, self.settings_reducer.accepts_turn_context_cwd())
+                    }
+                    _ => (false, false),
                 };
                 // Force just the fields explicitly changed and then actually
                 // supplied by a new canonical observation to be emitted again.
-                if model && explicit.model.take().is_some() {
+                if settings && explicit.model.take().is_some() {
                     previous_settings.model = None;
                 }
-                if effort && explicit.reasoning_effort.take().is_some() {
+                if settings && explicit.reasoning_effort.take().is_some() {
                     previous_settings.reasoning_effort = None;
                 }
                 if cwd && explicit.cwd.take().is_some() {
                     previous_settings.cwd = None;
                 }
-                if policy && explicit.approval_mode.take().is_some() {
+                if settings && explicit.approval_mode.take().is_some() {
                     previous_settings.approval_policy = None;
                 }
-                if policy && explicit.permission_profile.take().is_some() {
+                if settings && explicit.permission_profile.take().is_some() {
                     previous_settings.permission_profile = None;
                 }
                 self.settings_reducer.apply_item(item);

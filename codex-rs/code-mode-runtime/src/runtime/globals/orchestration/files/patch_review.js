@@ -5,7 +5,7 @@ function refusedReview(patch) {
   const detail = patch.text ?? patch.tool_failure?.message ?? "apply_patch gave no reason";
   const reason = String(detail).split("\n", 1)[0];
   return registerCommandEvidence.reviewView({
-    operation_id:patch.operation_id, outcome:patch.outcome, environment_id:patch.environment_id,
+    operation_id:patch.operation_id, outcome:patch.outcome,
     reason:reason.length > 600 ? reason.slice(0, 600).toWellFormed() + "…" : reason,
     complete:false, changes_complete:false, files:[],
   }, "readbacks", []);
@@ -22,7 +22,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     const s = row.value.initial;
     if (!s.canonical_uri || s.git_source || s.module_resolution || !patchHash(s.source_sha256) ||
         snapshotBytes(full_read_text(row)) !== s.source_sha256) return;
-    const key = fileRevisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
+    const key = fileRevisionKey(s.canonical_uri, s.source_sha256);
     if (!shown.has(key) && shown.size >= 32) shown.delete(shown.keys().next().value);
     shown.set(key, (shown.get(key) ?? []).concat(windows.slice(-128).map(({start,end}) => [start,end])).slice(-128));
   };
@@ -30,7 +30,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     const s = row.value.initial;
     if (s.git_source || s.module_resolution || !s.canonical_uri || !patchHash(s.source_sha256) ||
         !Number.isSafeInteger(s.canonical_bytes) || s.canonical_bytes < 0 || s.canonical_bytes > 8388608) return;
-    const key = fileRevisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
+    const key = fileRevisionKey(s.canonical_uri, s.source_sha256);
     if (hasOriginalUtf8(s, s.source_sha256))
       snapshotBytes(full_read_text(row), key);
     const forget = k => {
@@ -41,7 +41,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     while (originals.size >= 32 || originalBytes + s.canonical_bytes > 8388608)
       forget(originals.keys().next().value);
     originals.set(key, {bytes:s.canonical_bytes, row, relative:s.cwd_relative_path, path:s.path,
-      uri:s.canonical_uri, env:s.environment_id, sha:s.source_sha256});
+      uri:s.canonical_uri, sha:s.source_sha256});
     originalBytes += s.canonical_bytes;
   };
 
@@ -51,11 +51,9 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
       const native = registerCommandEvidence.nativeReceipt;
       try {
         native(patch, "apply_patch", "operation_id");
-        registerCommandEvidence.rememberOwnEdits(patch);
         if (patch.success !== true || patch.historical_receipt === true || patch.changes_exact !== true ||
             !Array.isArray(patch.changes) || patch.changes.length > patchReviewLimit ||
             patch.outcome !== (patch.changes.length ? PatchOutcome.Committed : PatchOutcome.Unchanged) ||
-            typeof patch.environment_id !== "string" || !patch.environment_id ||
             !Array.isArray(patch.manifest) || !Array.isArray(before) || before.length > patchReviewLimit)
           throw new Error("expected an exact successful patch and up to " + patchReviewLimit + " before rows");
         const prior = new Map();
@@ -79,8 +77,8 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
               snapshotBytes(content) !== initial.source_sha256)
             throw new Error("modified before snapshot: " + initial.path);
           const key = publishedPathKey(initial.path);
-          if (initial.module_resolution || !key || prior.has(key) || initial.environment_id !== patch.environment_id)
-            throw new Error("invalid, duplicate or cross-environment before snapshot");
+          if (initial.module_resolution || !key || prior.has(key))
+            throw new Error("invalid or duplicate before snapshot");
           prior.set(key, {initial:{...initial}, content, admission});
         }
         for (const change of patch.changes) {
@@ -89,13 +87,13 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           const entry = patch.manifest.find(e => e.path === change.canonical_uri);
           if (!key || entry?.before?.state !== EndpointState.Present) throw new Error("missing source endpoint");
           const {sha256, bytes} = entry.before;
-          const id = fileRevisionKey(patch.environment_id, entry.path, sha256);
+          const id = fileRevisionKey(entry.path, sha256);
           const found = originals.get(id);
           const content = found ? full_read_text(found.row) : snapshotBytes(id, sha256, true);
           if (typeof content !== "string" || !content.isWellFormed() || snapshotBytes(content) !== sha256)
             throw new Error("missing or changed original; supply full before rows for " + change.path);
           prior.set(key, {content, admission:found ? "cell" : "session", initial:{
-            path:change.path, canonical_uri:entry.path, environment_id:patch.environment_id,
+            path:change.path, canonical_uri:entry.path,
             source_sha256:sha256, canonical_bytes:bytes, readback_sha256:sha256,
           }});
         }
@@ -125,15 +123,15 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           if (moving) destinations.add(dest);
           changes.set(key, change);
         }
-        if (changes.size + destinations.size !== endpoints.size || (absent.length && patch.environment_id !== "local"))
-          throw new Error("incomplete or unsupported native change inventory");
+        if (changes.size + destinations.size !== endpoints.size)
+          throw new Error("incomplete native change inventory");
 
         // Capture expectations before yielding. Never read a proposed path or
         // use a predicted postimage as evidence of what is on disk.
         const targets = Array.from(changes, ([key, change]) => ({
           key, ...change, write_receipt:{...change.write_receipt},
         }));
-        const {operation_id, outcome, environment_id:environment} = patch;
+        const {operation_id, outcome} = patch;
         const live = targets.filter(t => t.kind !== PatchChangeKind.Delete);
         const [reads, removals] = await Promise.allSettled([
           live.length ? read_files(live.map(t => t.move_path ?? t.path), {full:true}) : [],
@@ -156,7 +154,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           const entry = endpoints.get(uri);
           const destination = moving ? endpoints.get(initial.canonical_uri) : entry;
           const matches = (snapshot, identity, key) => identity?.state === EndpointState.Present &&
-            snapshot.environment_id === environment && publishedPathKey(snapshot.path) === key &&
+            publishedPathKey(snapshot.path) === key &&
             snapshot.source_sha256 === identity.sha256 &&
             snapshot.canonical_bytes === identity.bytes && hasOriginalUtf8(snapshot, identity.sha256);
           if (entry?.operation !== (moving ? "move" : change.kind) ||
@@ -192,12 +190,11 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           if (initial?.cwd_relative_path) file.cwd_relative_path = initial.cwd_relative_path;
           file.preservation = changed.preservation ?? (changed.complete
             ? {relocated: []} : {unavailable: changed.reason ?? "incomplete change view"});
-          const ranges = shown.get(fileRevisionKey(environment, uri, file.before_sha256));
+          const ranges = shown.get(fileRevisionKey(uri, file.before_sha256));
           const covered = ranges && file.sections.every(({before}) => before.count > 0 &&
             ranges.some(([start,end]) => start <= before.start && end >= before.start + before.count - 1));
           const showContext = file.complete && (!covered || file.preservation.unavailable ||
             file.preservation.relocated?.length || !changed.complete);
-          file.preferred_view = showContext ? ReviewView.Context : ReviewView.Changes;
           if (updating && !file.complete && file.omitted) file.context_recovery = missingContext;
           if (!file.complete && changed.reason) file.recovery = missingEdits;
           else if (showContext && changed.remaining) file.recovery = omittedChanges;
@@ -215,7 +212,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
         const diagnostics = patch.diagnostics?.filter(d =>
           ["syntax_regression", "javascript_fragment_syntax", "conflict_marker", "syntax_check_skipped",
             "reedit_preflight", "dependency_coverage_incomplete"].includes(d.kind));
-        return registerCommandEvidence.reviewView({operation_id, outcome, environment_id:environment,
+        return registerCommandEvidence.reviewView({operation_id, outcome,
           ...(diagnostics?.length && {diagnostics}),
           ...(absent.length && {absences:removals.value}),
           complete:files.every(file => file.complete),

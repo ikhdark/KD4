@@ -13,7 +13,6 @@ pub(super) async fn read_ranges(
     args: &ReadFileArgs,
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    environment_id: &str,
 ) -> Result<JsonToolOutput, FunctionCallError> {
     let script = matches!(invocation.source, ToolCallSource::CodeMode { .. });
     // Leave room for worst-case JSON escaping and metadata on direct delivery.
@@ -47,47 +46,31 @@ pub(super) async fn read_ranges(
             delivery_fits: (!script).then_some(&fits as &(dyn Fn(&serde_json::Value) -> bool + Sync)),
         },
         &invocation.cancellation_token,
-        fs, path, environment_id,
+        fs, path,
     ).await?;
-    deliver(invocation, args, environment_id, output).await
+    deliver(invocation, output).await
 }
 
 pub(super) async fn deliver(
     invocation: &ToolInvocation,
-    args: &ReadFileArgs,
-    environment_id: &str,
     output: serde_json::Value,
 ) -> Result<JsonToolOutput, FunctionCallError> {
-    let primary = invocation.step_context.environments.primary()
-        .is_some_and(|env|env.environment_id == environment_id);
     let valid_rows = output["results"].as_array().is_some_and(|rows| !rows.is_empty() &&
         rows.iter().all(|row| codex_tool_artifacts::ToolOutputSelectorResult::row_status(row)
             == Some(codex_tool_artifacts::ToolOutputSelectorStatus::Ok)));
-    let coverage = codex_verification::read::coverage(&output, valid_rows, primary);
-    let success = coverage.delivered();
+    let success = valid_rows && codex_verification::read::delivered(&output);
     if success
         && let Some(uri) = output["canonical_uri"].as_str()
         && let Ok(path) = PathUri::parse(uri)
     {
         invocation.session.services.agents_md_manager.note_read(
             &invocation.step_context.turn.config, &invocation.step_context.environments,
-            environment_id, &path.inferred_native_path_string(),
+            &path.inferred_native_path_string(),
         );
     }
     let result = JsonToolOutput::with_success(output.clone(), Some(success))
         .with_code_mode_failure_as_data()
         .with_model_value(output.clone());
     crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
-    if let Some(uri) = result.value()["canonical_uri"].as_str()
-        && !result.value()["unchanged"].as_bool().unwrap_or(false)
-    {
-        crate::session::turn_execution::record_complete_obligation_read(
-            invocation,
-            &args.path,
-            uri,
-            environment_id,
-            coverage.readback(),
-        ).await;
-    }
     Ok(result)
 }

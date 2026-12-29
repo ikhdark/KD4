@@ -119,7 +119,6 @@ impl UnauthorizedRecovery {
     pub async fn next_with_auth_revision(
         &mut self,
         rejected_revision: u64,
-        _rejected_auth: Option<&CodexAuth>,
     ) -> Result<UnauthorizedRecoveryStepResult, RefreshTokenError> {
         self.next_with_rejected_revision(Some(rejected_revision)).await
     }

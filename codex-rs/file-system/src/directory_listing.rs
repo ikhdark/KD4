@@ -16,11 +16,9 @@ pub const DEFAULT_READ_DIRECTORY_PAGE_LIMIT: u32 = 256;
 
 pub const MAX_READ_DIRECTORY_PAGE_CURSOR_BYTES: usize = 6 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadDirectoryPageOptions {
     pub limit: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
 

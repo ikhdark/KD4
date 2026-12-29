@@ -34,8 +34,7 @@ impl ToolCallRuntime {
         let (kind, message) = match error {
             FunctionCallError::Structured(failure) => ("failed", failure.message.as_str()),
             FunctionCallError::RespondToModel(message) => ("failed", message.as_str()),
-            FunctionCallError::DeniedToModel(message)
-            | FunctionCallError::RequiredOperationBlocked(message) => ("denied", message.as_str()),
+            FunctionCallError::RequiredOperationBlocked(message) => ("denied", message.as_str()),
             FunctionCallError::Fatal(_) => (
                 "internal",
                 TOOL_SEARCH_INTERNAL_FAILURE,
@@ -44,7 +43,7 @@ impl ToolCallRuntime {
         let end = message.floor_char_boundary(1_024.min(message.len()));
         let mut failure = error.failure();
         // Preserve discovery's bounded diagnostic and internal-error redaction
-        // in the structured channel as well as in the legacy message field.
+        // in the structured channel as well as in the message field.
         failure.message = message[..end].to_string();
         // Reuse the untrusted contextual envelope so discovery diagnostics do
         // not become a new user turn in history projection or compaction.

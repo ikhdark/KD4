@@ -6,7 +6,6 @@ import type { FileChangeEffects } from "../FileChangeEffects";
 import type { ImageGenerationItem } from "../ImageGenerationItem";
 import type { LegacyAppPathString } from "../LegacyAppPathString";
 import type { MessagePhase } from "../MessagePhase";
-import type { ReasoningEffort } from "../ReasoningEffort";
 import type { WebSearchItem } from "../WebSearchItem";
 import type { JsonValue } from "../serde_json/JsonValue";
 import type { CollabAgentState } from "./CollabAgentState";
@@ -31,7 +30,7 @@ import type { UserInput } from "./UserInput";
 
 export type ThreadItem = { "type": "userMessage", id: string, clientId: string | null,
 /**
- * True for a receipted turn start, false for a steer, absent for legacy input.
+ * True for a receipted turn start, false for a steer, absent for input without a receipt.
  */
 isTurnStart?: boolean, content: Array<UserInput>, } | { "type": "hookPrompt", id: string, fragments: Array<HookPromptFragment>, } | { "type": "agentMessage", id: string, text: string, phase: MessagePhase | null, interruption?: string, } | { "type": "omittedTool", id: string, } | { "type": "reasoning", id: string, summary: Array<string>, content: Array<string>, } | { "type": "commandExecution", id: string, outputMetadata?: CommandExecutionOutputMetadata, stdout?: string, stderr?: string,
 /**
@@ -110,26 +109,17 @@ status: CollabAgentToolCallStatus,
  */
 senderThreadId: string,
 /**
- * Thread ID of the receiving agent, when applicable. In case of spawn operation,
- * this corresponds to the newly spawned agent.
+ * Thread IDs of the agents whose results the call received.
  */
 receiverThreadIds: Array<string>,
 /**
- * Prompt text sent as part of the collab tool call, when available.
+ * Always null: waiting sends no text. Clients require the key.
  */
 prompt: string | null,
 /**
- * Model requested for the spawned agent, when applicable.
- */
-model: string | null,
-/**
- * Reasoning effort requested for the spawned agent, when applicable.
- */
-reasoningEffort: ReasoningEffort | null,
-/**
  * Last known status of the target agents, when available.
  */
-agentsStates: { [key in string]: CollabAgentState }, } | { "type": "subAgentActivity", id: string, kind: SubAgentActivityKind, agentThreadId: string, agentPath: string, } | { "type": "webSearch" } & WebSearchItem | { "type": "imageView", id: string, path: LegacyAppPathString, } | { "type": "sleep", id: string, durationMs: number, } | { "type": "imageGeneration" } & ImageGenerationItem | { "type": "enteredReviewMode", id: string, review: string, } | { "type": "exitedReviewMode", id: string, review: string, } | { "type": "contextCompaction", id: string, status: ContextCompactionStatus, source?: ContextCompactionSource,
+agentsStates: { [key in string]: CollabAgentState }, } | { "type": "subAgentActivity", id: string, kind: SubAgentActivityKind, agentThreadId: string, agentPath: string, } | { "type": "webSearch" } & WebSearchItem | { "type": "imageView", id: string, path: LegacyAppPathString, } | { "type": "imageGeneration" } & ImageGenerationItem | { "type": "contextCompaction", id: string, status: ContextCompactionStatus, source?: ContextCompactionSource,
 /**
  * Active context tokens before the replacement.
  */

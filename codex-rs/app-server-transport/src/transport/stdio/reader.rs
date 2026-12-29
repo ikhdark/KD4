@@ -54,7 +54,7 @@ pub(super) fn spawn_stdin_line_reader() -> IoResult<StdinLines> {
         .name("codex-app-server-stdin".to_string())
         .spawn(move || {
             let stdin = std::io::stdin();
-            read_stdin_lines(stdin.lock(), line_tx, MAX_STDIN_LINE_BYTES, &reader_eof);
+            read_stdin_lines(stdin.lock(), line_tx, &reader_eof);
         })?;
     Ok(StdinLines {
         receiver: line_rx,
@@ -65,7 +65,6 @@ pub(super) fn spawn_stdin_line_reader() -> IoResult<StdinLines> {
 fn read_stdin_lines(
     mut stdin: impl BufRead,
     line_tx: mpsc::Sender<IoResult<String>>,
-    max_line_bytes: usize,
     normal_eof: &AtomicBool,
 ) {
     let mut complete_frames = true;
@@ -74,17 +73,17 @@ fn read_stdin_lines(
         // Read at most one byte beyond the cap, even if the peer never sends a newline.
         match stdin
             .by_ref()
-            .take(max_line_bytes as u64 + 1)
+            .take(MAX_STDIN_LINE_BYTES as u64 + 1)
             .read_until(b'\n', &mut bytes)
         {
             Ok(0) => {
                 normal_eof.store(complete_frames, Ordering::Release);
                 break;
             }
-            Ok(length) if length > max_line_bytes => {
+            Ok(length) if length > MAX_STDIN_LINE_BYTES => {
                 let _ = line_tx.blocking_send(Err(std::io::Error::new(
                     ErrorKind::InvalidInput,
-                    format!("stdin message exceeds the {max_line_bytes}-byte line limit"),
+                    format!("stdin message exceeds the {MAX_STDIN_LINE_BYTES}-byte line limit"),
                 )));
                 break;
             }

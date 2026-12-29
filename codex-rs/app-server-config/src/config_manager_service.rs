@@ -2,12 +2,9 @@
 
 mod key_path;
 mod otel_headers;
-mod provenance;
 mod write;
 
 use self::otel_headers::redact_otel_exporter_headers;
-use self::provenance::explain_config_paths;
-use self::provenance::parse_explain_paths;
 use crate::config_layer::config_layer_metadata_to_api;
 use crate::config_layer::config_layer_to_api;
 use crate::config_manager::ConfigManager;
@@ -22,7 +19,6 @@ use codex_config::config_toml::ConfigToml;
 use codex_core::config::resolve_configured_features;
 use codex_features::Features;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use std::path::Path;
 use std::path::PathBuf;
 use thiserror::Error;
 pub use key_path::parse_key_path;
@@ -32,9 +28,6 @@ const CONFIG_LAYERS_UNREADABLE: &str = "failed to read configuration layers";
 
 #[derive(Debug, Error)]
 pub enum ConfigManagerError {
-    #[error("{0}")]
-    InvalidProvenance(String),
-
     #[error("{message}")]
     Write {
         code: ConfigWriteErrorCode,
@@ -107,12 +100,6 @@ impl ConfigManager {
         &self,
         params: ConfigReadParams,
     ) -> Result<(ConfigReadResponse, Features), ConfigManagerError> {
-        let explain = params
-            .explain_paths
-            .as_deref()
-            .map(parse_explain_paths)
-            .transpose()
-            .map_err(ConfigManagerError::InvalidProvenance)?;
         let cwd = params
             .cwd
             .as_deref()
@@ -130,20 +117,6 @@ impl ConfigManager {
             resolve_read_config(&layers).inspect_err(|_| candidate.reject_loaded_candidate())?;
         self.apply_runtime_feature_enablement_to_features(&mut features, &layers);
 
-        if let Some(explain) = explain {
-            let cwd = params.cwd.as_deref().map(Path::new);
-            let provenance = explain_config_paths(&layers, &explain, cwd);
-            return Ok((
-                ConfigReadResponse {
-                    config: ApiConfig::default(),
-                    origins: Default::default(),
-                    layers: None,
-                    provenance: Some(provenance),
-                },
-                features,
-            ));
-        }
-
         let json_value = serde_json::to_value(&effective_config_toml)
             .map_err(|err| ConfigManagerError::json("failed to serialize configuration", err))?;
         let config: ApiConfig = serde_json::from_value(json_value)
@@ -151,7 +124,6 @@ impl ConfigManager {
 
         let mut response = ConfigReadResponse {
             config,
-            provenance: None,
             origins: layers
                 .origins()
                 .into_iter()

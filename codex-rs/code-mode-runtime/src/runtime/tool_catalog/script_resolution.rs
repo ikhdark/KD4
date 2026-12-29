@@ -15,7 +15,6 @@ pub(in crate::runtime) enum ResolutionStatus {
     NotFound,
     InvalidName,
     OperationUnavailable,
-    ContractChanged,
 }
 
 enum ScriptToolResolution<'a> {

@@ -52,13 +52,11 @@ pub(super) fn admit_request(
     if invocation.cancellation_token.is_cancelled() {
         return Err(read_cancelled());
     }
-    let turn = &invocation.step_context.turn;
     if args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR
-        && (args.revision.is_some() || args.encoding.is_some() || args.if_file_revision.is_some()
-            || !turn.file_system_sandbox_policy().has_full_disk_read_access())
+        && (args.revision.is_some() || args.encoding.is_some() || args.if_file_revision.is_some())
     {
         return Err(FunctionCallError::RespondToModel(
-            "Tracked patch history requires full read access and no file revision or encoding options.".into(),
+            "Tracked patch history takes no file revision or encoding options.".into(),
         ));
     }
     if args.path == crate::session::resume_inventory::LOCATOR

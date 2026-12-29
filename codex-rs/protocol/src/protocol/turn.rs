@@ -13,13 +13,12 @@ use crate::timing::profile::TurnTiming;
 use super::ErrorEvent;
 pub use completion_assessment::TurnCompletionAssessment;
 pub use completion_assessment::TurnTaskDisposition;
+pub use completion_assessment::NOT_VERIFIED_COMPLETION;
 pub use completion_assessment::TurnValidationUncertainty;
 pub use final_answer::AcceptedFinalMessage;
 pub use final_answer::AcceptedFinalMessageOrigin;
 pub use final_answer::TurnFinalAnswer;
-pub use final_answer::TurnFinalRenderAck;
 pub use final_answer::TurnFinalTail;
-pub use final_answer::TurnRequiredEvidenceFrontier;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +47,7 @@ pub struct TurnPhaseChangedEvent {
 
 /// Authoritative typed tool result surfaced as the terminal result of a turn.
 /// `canonicalMessage`, when present, is owner-authored and may be copied
-/// unchanged into legacy last-message consumers. `value` is never rendered into
+/// unchanged to readers of the last message. `value` is never rendered into
 /// synthetic assistant prose by the host.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -86,8 +85,7 @@ pub struct TurnCompleteEvent {
     pub duration_ms: Option<i64>,
     /// Duration until the turn consumer observes nonempty model content (text,
     /// exposed reasoning, or tool input), excluding internal compaction. This is
-    /// not provider-internal token timing. Timing schemas <=32 measured first
-    /// visible output instead; older records must retain that interpretation.
+    /// not provider-internal token timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(type = "number | null", optional)]
     pub time_to_first_token_ms: Option<i64>,
@@ -133,8 +131,6 @@ pub struct TurnAbortedEvent {
 pub enum TurnAbortReason {
     Interrupted,
     Replaced,
-    ReviewEnded,
-    BudgetLimited,
     InternalError,
     /// Recovery found an open turn after its owning process disappeared.
     ProcessLost,

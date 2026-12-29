@@ -41,15 +41,6 @@ wire_status!(GroupWaitStatus {
     Cancelled => "cancelled",
 });
 
-wire_status!(ValidationReceiptStatus {
-    Reused => "reused",
-    Unvalidated => "unvalidated",
-});
-
-wire_status!(DependencyCoverage {
-    Complete => "complete",
-});
-
 wire_status!(CommandResult {
     NoMatch => "no_match",
     Differences => "differences_found",

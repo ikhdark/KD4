@@ -94,8 +94,8 @@ impl CommandOutputDecoder {
             turn_id,
             item_id,
             delta,
-            stream: Some(stream),
-            decoding_lossy: Some(decoding_lossy),
+            stream,
+            decoding_lossy,
         })
     }
 }

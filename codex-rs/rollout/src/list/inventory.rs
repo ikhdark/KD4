@@ -96,6 +96,11 @@ impl ThreadRolloutInventory {
         self.enumeration_error.is_none()
     }
 
+    /// Every file named for this thread, whether or not its records can be read.
+    pub(crate) fn named_paths(&self, thread_id: ThreadId) -> &[PathBuf] {
+        self.paths.get(&thread_id).map_or(&[], Vec::as_slice)
+    }
+
     /// Consume one requested ID in the caller's original first-seen order.
     pub async fn take_paths(&mut self, thread_id: ThreadId) -> io::Result<Vec<PathBuf>> {
         let mut paths = Vec::new();

@@ -80,27 +80,18 @@ fn resolve_loaded_plugins_for_auth_mode(
 }
 
 impl PluginsManager {
-    pub async fn plugins_for_config(&self, config: &PluginsConfigInput) -> PluginLoadOutcome {
-        self.plugins_for_config_with_force_reload(config, /*force_reload*/ false)
-            .await
-    }
-
     #[instrument(
         target = "codex_core_plugins::manager",
         name = "plugins_for_config",
         level = "info",
         skip_all,
-        fields(otel.name = "plugins_for_config", force_reload)
+        fields(otel.name = "plugins_for_config")
     )]
-    pub(crate) async fn plugins_for_config_with_force_reload(
-        &self,
-        config: &PluginsConfigInput,
-        force_reload: bool,
-    ) -> PluginLoadOutcome {
+    pub async fn plugins_for_config(&self, config: &PluginsConfigInput) -> PluginLoadOutcome {
         if !self.workspace_plugins_enabled().await {
             return PluginLoadOutcome::default();
         }
-        self.load_admitted_plugins(config, force_reload).await
+        self.load_admitted_plugins(config).await
     }
 
     /// Selected plugin registrations and discovered plugins share this workspace decision.
@@ -108,20 +99,14 @@ impl PluginsManager {
         if !self.workspace_plugins_enabled().await {
             return None;
         }
-        Some(self.load_admitted_plugins(config, false).await)
+        Some(self.load_admitted_plugins(config).await)
     }
 
-    async fn load_admitted_plugins(
-        &self,
-        config: &PluginsConfigInput,
-        force_reload: bool,
-    ) -> PluginLoadOutcome {
+    async fn load_admitted_plugins(&self, config: &PluginsConfigInput) -> PluginLoadOutcome {
         let remote_global_catalog_active = self.remote_global_catalog_active();
         let cache_key = PluginLoadCacheKey::from_config(config, remote_global_catalog_active);
-        let _read_leases = if !force_reload {
-            self.invalidate_changed_plugin_roots(&cache_key).await
-        } else { Vec::new() };
-        if !force_reload && let Some(outcome) = self.cached_plugin_outcome(&cache_key) {
+        let _read_leases = self.invalidate_changed_plugin_roots(&cache_key).await;
+        if let Some(outcome) = self.cached_plugin_outcome(&cache_key) {
             return outcome;
         }
         drop(_read_leases);
@@ -134,10 +119,8 @@ impl PluginsManager {
             warn!(target: "codex_core_plugins::manager", "plugin load semaphore closed");
             return PluginLoadOutcome::default();
         };
-        let _read_leases = if !force_reload {
-            self.invalidate_changed_plugin_roots(&cache_key).await
-        } else { Vec::new() };
-        if !force_reload && let Some(outcome) = self.cached_plugin_outcome(&cache_key) {
+        let _read_leases = self.invalidate_changed_plugin_roots(&cache_key).await;
+        if let Some(outcome) = self.cached_plugin_outcome(&cache_key) {
             return outcome;
         }
         drop(_read_leases);
@@ -216,10 +199,6 @@ impl PluginsManager {
             cache.generation = cache.generation.wrapping_add(1);
             cache.entries.retain(|entry| !entry.plugins.iter()
                 .any(|plugin| stale.contains(&plugin_publication(entry, plugin))));
-            drop(cache);
-            for (name, root, _, _) in &stale {
-                self.tool_suggest_metadata_cache.invalidate_local_publication(name, root.as_path());
-            }
         }
         leases
     }
@@ -359,7 +338,6 @@ impl PluginLoadCacheKey {
 
 impl PluginsManager {
     pub(super) fn clear_loaded_plugins_cache(&self) {
-        self.tool_suggest_metadata_cache.clear();
         let mut cache = match self.loaded_plugins_cache.write() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),

@@ -7,8 +7,6 @@ pub const RECOVERABLE_DELETE_PREFIX: &str = "thread-delete-v2-";
 /// On-disk batch layout shared by the deletion owner and conservative rollout GC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteStageKind {
-    LegacyIndexed,
-    LegacyUnindexed,
     SqliteBacked,
     SqliteLess,
     Committed,
@@ -16,9 +14,7 @@ pub enum DeleteStageKind {
 
 impl DeleteStageKind {
     pub const OWNER_FILE: &str = ".owner";
-    pub const ALL: [Self; 5] = [
-        Self::LegacyIndexed,
-        Self::LegacyUnindexed,
+    pub const ALL: [Self; 3] = [
         Self::SqliteBacked,
         Self::SqliteLess,
         Self::Committed,
@@ -26,8 +22,6 @@ impl DeleteStageKind {
 
     pub const fn directory_name(self) -> &'static str {
         match self {
-            Self::LegacyIndexed => "indexed",
-            Self::LegacyUnindexed => "unindexed",
             Self::SqliteBacked => "sqlite-backed",
             Self::SqliteLess => "sqlite-less",
             Self::Committed => "committed",
@@ -83,8 +77,8 @@ pub async fn has_recoverable_delete_staging(home: &Path) -> io::Result<bool> {
             if name == DeleteStageKind::Committed.directory_name() && kind.is_dir() {
                 continue;
             }
-            // Indexed stages require a DB witness, which GC deliberately does
-            // not own. Unindexed and unknown stages are recoverable/uncertain.
+            // Uncommitted stages require a DB witness, which GC deliberately
+            // does not own. Unknown stages are uncertain.
             return Ok(true);
         }
     }

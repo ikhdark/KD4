@@ -1,24 +1,15 @@
-KD4 transport diagnostic forks -- upstream production sources
+KD4 transport forks -- upstream production sources
 
-reqwest 0.13.5; hyper-util 0.1.21; hyper-rustls 0.27.10.
-These three were imported from the Cargo registry at the locked releases.
+reqwest 0.13.5; hyper-util 0.1.21.
+These two were imported from the Cargo registry at the locked releases.
 Check the workspace Cargo.toml and Cargo.lock for effective sources
 and versions when upgrading; release numbers alone do not identify these patches.
 Original license files, Cargo manifests and production sources are retained.
-Standalone upstream test, example, and benchmark targets for those three
+Standalone upstream test, example, and benchmark targets for those two
 forks are omitted. Some rustdoc examples and test-gated helpers remain in
 source; KD4 does not run them.
 
 Maintained deltas:
-- hyper-util: optional weak task-local observer; DNS resolution and individual
-  TCP-attempt spans; bounded raw TCP read/write completions; context propagation
-  through the existing executor. No address, URL, header or payload capture.
-- hyper-rustls: exact Rustls handshake future boundaries (including TLS to proxy).
-- reqwest: connector context/identity and destination TLS inside CONNECT/SOCKS;
-  re-export of the callback contract used by codex-http-client.
-- codex-api / codex-http-client: bind the connector callback to the physical
-  HTTP send attempt. Its streaming body can retain that attempt's observer;
-  pooled sockets keep only a weak reference.
 - reqwest / hyper-util: shared establishment budget (warm reuse needs no permit),
   idle-origin retention limit, and connection-acquisition timeouts that cover
   checkout and budget waits for the corresponding transport.
@@ -30,29 +21,9 @@ Maintained deltas:
   body sends, including a stalled producer or send window after an early head.
   The read timeout separately covers each response head and pending body reads.
 
-
-Keep these source-matched diagnostic patches when upgrading those releases. Never label
-connection-scoped setup or raw socket activity as a particular HTTP/2 stream,
-body upload, download, provider computation or TCP RTT. A socket event measures
-an I/O direction's polling episode, including readiness waits and any gaps if an
-outer future was cancelled. It is not the latency of one application operation.
-Wire bytes can include TLS handshakes and HTTP framing. Actual upstream-native
-TLS, QUIC/HTTP3, WASM, local pipes and opaque SOCKS raw I/O are not covered by the
-Rustls/raw-TCP instrumentation. Missing rows are unknown, not zero duration.
-
-Retention: at most 64 socket operation rows, including abandonments, and one
-overflow marker per observed connection, plus existing turn/journal caps. Context and sockets hold weak
-observers; no global callback singleton or request-retaining socket is added.
-A pooled socket keeps its creation observer, not the current request observer;
-neither an absent observer nor a spent capture cap indicates zero activity.
-The turn's transportObserverHealth section separately records callback delivery,
-panics, expiry, suppression during unwind, and unsettled intervals per registered
-physical attempt. A preconnected WebSocket's health remains connection-scoped.
-These counters describe only the observed callback window, not total activity;
-an observation loss does not change a request's result.
-Observer callbacks are synchronous. Keep callbacks short and nonblocking.
-TLS verification, proxy routing, retry policy, scheduling and cancellation stay
-with their existing owners. Abandoned phase futures record censored outcomes.
+Keep these source-matched patches when upgrading those releases. TLS
+verification, proxy routing, retry policy, scheduling and cancellation stay
+with their existing owners.
 
 HTTP/3 lifecycle adapter:
 - h3-quinn 0.0.10 is vendored from the Cargo registry. Reqwest automatically
@@ -62,8 +33,7 @@ HTTP/3 lifecycle adapter:
   notification for each locally opened request stream, so the uploader can
   release its body even when the producer is pending. Registrations are
   removed on take or stream drop; the adapter spawns no tasks.
-- The HTTP/3 lifecycle adapter does not expand diagnostic instrumentation
-  coverage. Reqwest remains responsible for request and response lifetimes.
+  Reqwest remains responsible for request and response lifetimes.
 
 DNS address delivery:
 - Reqwest's Hickory resolver yields A and AAAA answers independently for the
@@ -71,6 +41,3 @@ DNS address delivery:
   connector can start on the first usable family and retain the late family
   for fallback. The existing complete-result path remains available to
   system and custom resolvers and DNS overrides; remote SOCKS DNS is unchanged.
-- Hyper-util's `dns_lookup` ends at the complete result or streamed termination,
-  not at the first address batch. When dialing wins before stream termination
-  is observed, the lookup is abandoned rather than reported as complete.

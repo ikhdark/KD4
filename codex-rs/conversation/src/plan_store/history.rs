@@ -4,6 +4,9 @@ use super::PlanLineage;
 use super::PlanRequirement;
 use super::RestoredPlanLineage;
 use super::StagedPlanUpdate;
+use super::Withdrawal;
+use super::WithdrawalOrder;
+use super::scope::native_input;
 use super::digest_plan_wire;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::UpdatePlanArgs;
@@ -115,24 +118,18 @@ macro_rules! plan_lineage_maps {
             resolved_requirements: BTreeMap<String, bool>,
         }
 
-        impl PlanLineage {
-            /// Destructuring without `..` makes a new lineage field fail to
-            /// compile until this macro lists it for every rule it generates.
-            pub(super) fn is_empty(&self) -> bool {
-                let Self { $($field,)+ resolved_requirements, lineage_gap: _ } = self;
-                $($field.is_empty() &&)+ resolved_requirements.is_empty()
-            }
-        }
-
         impl LineageDigest {
             pub(super) fn from_lineage(lineage: &PlanLineage) -> Self {
+                // Without `..` a new lineage field fails to compile until this
+                // macro lists it for every rule it generates.
+                let PlanLineage { $($field,)+ resolved_requirements, lineage_gap: _ } = lineage;
                 let mut digest = Self::default();
                 $(
-                    for (id, value) in &lineage.$field {
+                    for (id, value) in $field {
                         digest.toggle(stringify!($field), id, value);
                     }
                 )+
-                for id in &lineage.resolved_requirements {
+                for id in resolved_requirements {
                     digest.toggle("resolved_requirements", id, &());
                 }
                 digest
@@ -184,7 +181,7 @@ plan_lineage_maps! {
     step_requirements: Vec<String>,
     step_identities: String,
     step_revisions: u64,
-    accepted_supersessions: serde_json::Value,
+    withdrawn: Withdrawal,
 }
 
 const PLAN_HISTORY_PREFIX: &str = "<codex_plan_state_v2>\n";
@@ -256,6 +253,7 @@ pub struct PlanHistoryReplay {
     saw_record: bool,
     plan: Option<UpdatePlanArgs>,
     validated: Option<ValidatedPlanHistory>,
+    withdrawal_order: WithdrawalOrder,
 }
 
 struct ValidatedPlanHistory {
@@ -270,10 +268,25 @@ impl PlanHistoryReplay {
         plan_snapshot_text(item).is_some_and(|text| text.starts_with(PLAN_HISTORY_PREFIX))
     }
 
-    /// Consume only this owner's surviving records in rollout order. A broken
+    /// Replacement history can preserve a message whose original append was lost.
+    /// Its appearance in a checkpoint does not date the user's words.
+    pub fn observe_checkpoint(&mut self, items: &[ResponseItem]) {
+        for item in items {
+            if let Some((id, _)) = native_input(item) {
+                self.withdrawal_order.observe_copy(id.as_str());
+            }
+        }
+    }
+
+    /// Consume surviving responses in rollout order, including the native inputs
+    /// that establish which words predate each obligation. A broken
     /// link invalidates the lineage, not the visible checklist. No older
     /// checkpoint, projection or review record can bridge the missing bytes.
     pub fn observe(&mut self, item: &ResponseItem) {
+        if let Some((id, _)) = native_input(item) {
+            self.withdrawal_order.observe_input(id.to_string());
+            return;
+        }
         let Some(text) = plan_snapshot_text(item)
             .and_then(|text| text.strip_prefix(PLAN_HISTORY_PREFIX))
         else {
@@ -336,6 +349,7 @@ impl PlanHistoryReplay {
             return;
         }
         lineage.lineage_gap = !record.lineage_complete;
+        self.withdrawal_order.observe_work(&lineage);
         self.validated = Some(ValidatedPlanHistory { head, revision: record.revision, lineage, digest });
     }
 
@@ -350,10 +364,11 @@ impl PlanHistoryReplay {
         }
         let plan = self.plan;
         let lineage = self.validated.map_or_else(
-            || RestoredPlanLineage::with_gap(plan.as_ref(), None),
+            || RestoredPlanLineage::with_gap(plan.as_ref()),
             |state| RestoredPlanLineage {
                 lineage: Arc::new(state.lineage),
                 history_head: Some(state.head),
+                withdrawal_order: Arc::new(self.withdrawal_order),
             },
         );
         Some((plan, lineage))

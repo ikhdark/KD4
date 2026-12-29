@@ -1,3 +1,5 @@
+//! Owns the record of which local folder each shared plugin was uploaded from.
+
 use codex_connectors::bounded_json;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
@@ -21,7 +23,7 @@ static PENDING_UPDATES: Mutex<BTreeMap<PathBuf, VecDeque<LocalPathUpdate>>> =
     Mutex::new(BTreeMap::new());
 
 struct LocalPathUpdate {
-    mutation: Option<LocalPathMutation>,
+    mutation: LocalPathMutation,
     completion: oneshot::Sender<io::Result<()>>,
 }
 
@@ -60,10 +62,10 @@ pub(super) fn enqueue_plugin_share_local_path_update(
         .entry(path.clone())
         .or_default()
         .push_back(LocalPathUpdate {
-            mutation: Some(LocalPathMutation {
+            mutation: LocalPathMutation {
                 remote_plugin_id,
                 local_plugin_path,
-            }),
+            },
             completion,
         });
     drop(all_pending);
@@ -76,24 +78,6 @@ pub(super) fn enqueue_plugin_share_local_path_update(
         tokio::task::spawn_blocking(move || worker.drain());
     }
     wait
-}
-
-// Checkout uses the mapping to select an on-disk destination, rather than
-// just displaying it. Fence any updates that already own this mapping path.
-pub(super) fn fence_pending_plugin_share_local_path_updates(
-    codex_home: &Path,
-) -> Option<oneshot::Receiver<io::Result<()>>> {
-    let path = plugin_share_local_paths_path(codex_home);
-    let mut all_pending = PENDING_UPDATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let queue = all_pending.get_mut(&path)?;
-    let (completion, wait) = oneshot::channel();
-    queue.push_back(LocalPathUpdate {
-        mutation: None,
-        completion,
-    });
-    Some(wait)
 }
 
 struct LocalPathUpdateWorker {
@@ -113,27 +97,17 @@ impl LocalPathUpdateWorker {
                 let Some(queue) = all_pending.get_mut(&self.path) else {
                     unreachable!("registered update worker");
                 };
-                let Some(first) = queue.pop_front() else {
+                if queue.is_empty() {
                     all_pending.remove(&self.path);
                     self.registered = false;
                     return;
-                };
-                if first.mutation.is_none() {
-                    let _ = first.completion.send(Ok(()));
-                    continue;
                 }
-                let mut batch = vec![first];
-                while batch.len() < MAX_UPDATES_PER_COMMIT
-                    && queue.front().is_some_and(|update| update.mutation.is_some())
-                {
-                    if let Some(update) = queue.pop_front() {
-                        batch.push(update);
-                    }
-                }
-                batch
+                queue
+                    .drain(..queue.len().min(MAX_UPDATES_PER_COMMIT))
+                    .collect::<Vec<_>>()
             };
             let (mutations, completions): (Vec<_>, Vec<_>) = batch.into_iter()
-                .map(|update| (update.mutation.unwrap_or_else(|| unreachable!("mutation batch")), update.completion))
+                .map(|update| (update.mutation, update.completion))
                 .unzip();
             match apply_local_path_mutations(&self.path, mutations) {
                 Ok(results) => {

@@ -5,14 +5,15 @@ use crate::command_syntax::argv_commands;
 
 use super::AdmissionConfig;
 use super::Launch;
+use super::Obstacle;
 use super::check;
-use super::rejection::rejected;
-use super::rejection::rejected_build;
-use super::visible_build::shell_visibly_builds;
+use super::reach;
+use super::refusal::Occupied;
+use super::visible_build::possible_commands;
 use super::visible_build::visibly_builds_argv;
 
-const SHELL_STATE_UNRESOLVED: &str =
-    "Cannot resolve Cargo's effective shell state; use standalone literal argv.";
+const LINE_HIDES_DIRECTORY: &str =
+    "This shell line does not show which directory Cargo would build into.";
 
 /// `command` is the whole shell launch and `args` are the shell's arguments.
 pub(super) fn check_shell_launch(
@@ -21,7 +22,7 @@ pub(super) fn check_shell_launch(
     shell: CommandSyntax,
     launch: Launch<'_>,
     config: &mut AdmissionConfig,
-) -> Result<(), String> {
+) -> Result<(), Obstacle> {
     if shell == CommandSyntax::PowerShell
         && let Some(index) = args
             .iter()
@@ -34,14 +35,14 @@ pub(super) fn check_shell_launch(
     {
         use base64::Engine as _;
         let [encoded] = &args[index + 1..] else {
-            return Err(rejected("Cannot resolve PowerShell EncodedCommand arguments."));
+            return Err("PowerShell EncodedCommand has several arguments.".to_owned().into());
         };
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
-            .map_err(|_| rejected("Cannot decode PowerShell EncodedCommand."))?;
+            .map_err(|_| "Cannot decode PowerShell EncodedCommand.".to_owned())?;
         const INVALID_UTF16: &str = "PowerShell EncodedCommand is not UTF-16LE.";
         if bytes.len() % 2 != 0 {
-            return Err(rejected(INVALID_UTF16));
+            return Err(INVALID_UTF16.to_owned().into());
         }
         let units = bytes
             .as_chunks::<2>()
@@ -49,15 +50,12 @@ pub(super) fn check_shell_launch(
             .iter()
             .map(|pair| u16::from_le_bytes(*pair))
             .collect::<Vec<_>>();
-        let script = String::from_utf16(&units).map_err(|_| rejected(INVALID_UTF16))?;
+        let script = String::from_utf16(&units).map_err(|_| INVALID_UTF16.to_owned())?;
         let mut decoded = command[..index + 1].to_vec();
         decoded.extend(["-Command".into(), script]);
-        return check(&decoded, launch.inner(), config);
+        return Ok(check(&decoded, launch.inner(), config)?);
     }
-    let parsed = std::cell::OnceCell::new();
-    let parsed = || parsed.get_or_init(|| argv_commands(command, Some(shell)));
-    // A flattened command list cannot model assignments, cd, functions or
-    // expansion. Only a standalone literal command proves its environment.
+    // A standalone literal command proves its folder and its environment.
     let standalone = match shell {
         CommandSyntax::PowerShell => codex_shell_command::powershell::extract_powershell_command(
             command,
@@ -69,36 +67,27 @@ pub(super) fn check_shell_launch(
         // positional parameter is $0/$1 data, not the command that runs.
         CommandSyntax::Posix => {
             codex_shell_command::bash::extract_bash_command(command).and_then(|(_, script)| {
-                codex_shell_command::validation::standalone_argv(script)
+                codex_shell_command::launch::standalone_argv(script)
             })
         }
-        CommandSyntax::Cmd => parsed()
-            .as_ref()
-            .filter(|stages| stages.len() == 1)
-            .and_then(|stages| stages.first().cloned())
-            .filter(|stage| !stage.iter().any(|arg| arg.contains(['%', '!']))),
+        CommandSyntax::Cmd => None,
     };
     if let Some(argv) = standalone {
-        return check(&argv, launch.inner(), config);
+        return Ok(check(&argv, launch.inner(), config)?);
     }
-    // Flattening cannot prove the effective cwd/environment of a build.
-    // A failed precise lowering must not turn a visible build into admission.
-    if shell_visibly_builds(command, shell, 0)
-        || parsed().as_ref().is_some_and(|stages| {
-            stages.iter().any(|stage| visibly_builds_argv(stage, 0))
-        })
+    // The commands of a literal line, or else what can be seen of them.
+    let stages = argv_commands(command, Some(shell))
+        .or_else(|| possible_commands(command, shell))
+        .ok_or_else(|| LINE_HIDES_DIRECTORY.to_owned())?;
+    for stage in &stages {
+        check(stage, launch.inner(), config)?;
+    }
+    // An earlier command can move a later one to another folder or environment. What it
+    // would change to then stands in the line.
+    if stages.iter().any(|stage| visibly_builds_argv(stage, 0))
+        && let Some(managed) = reach::named(command, launch)
     {
-        return Err(rejected_build(
-            SHELL_STATE_UNRESOLVED,
-            launch.cwd,
-            launch.allow_native_filesystem_reads,
-        ));
-    }
-    // Read-only commands remain admissible.
-    if let Some(stages) = parsed() {
-        for stage in stages {
-            check(stage, launch.inner(), config)?;
-        }
+        return Err(Occupied::possible(LINE_HIDES_DIRECTORY, managed, launch.cwd).into());
     }
     Ok(())
 }

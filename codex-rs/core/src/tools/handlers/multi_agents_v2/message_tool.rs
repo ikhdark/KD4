@@ -18,7 +18,6 @@ use codex_tools::builtin_specs::create_send_message_tool;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_protocol::error::CodexErr;
-use codex_protocol::protocol::AgentProgressSnapshot;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -29,7 +28,7 @@ use ancestor_policy::ancestor_message_refusal;
 use batch_outcome::batch_message_output;
 
 const ONE_RECIPIENT_FORM: &str =
-    "Provide exactly one of `target` (or its alias `task_name`) or a non-empty `targets` list.";
+    "Provide exactly one of `target` or a non-empty `targets` list.";
 const FOLLOWUP_ROOT_ONLY: &str = "Only the root may send a typed follow-up";
 const FOLLOWUP_UNBOUND: &str =
     "no worker was woken; the requested IDs must match an active binding";
@@ -81,12 +80,6 @@ fn unconfirmed_followup(
     FunctionCallError::structured(failure)
 }
 
-fn conflicting_recipients(target: &str, task_name: &str) -> String {
-    format!(
-        "`target` ({target}) and `task_name` ({task_name}) name different recipients; supply one."
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageDeliveryMode {
     QueueOnly,
@@ -98,62 +91,8 @@ pub(crate) enum MessageDeliveryMode {
 /// Input for the MultiAgentV2 `send_message` tool.
 pub(crate) struct SendMessageArgs {
     pub(crate) target: Option<String>,
-    /// Accept task_name forwarded directly from agent_control/spawn.
-    pub(crate) task_name: Option<String>,
     pub(crate) targets: Option<Vec<String>>,
     pub(crate) message: String,
-    pub(crate) message_id: Option<String>,
-    pub(crate) progress: Option<MessageProgress>,
-}
-
-// Only structured progress is replaceable. Never infer its revision from
-// delivery order, or its owner from a recipient or a rebound agent path.
-#[derive(Debug, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub(crate) enum MessageProgress {
-    Explicit(AgentProgressSnapshot),
-    SenderAttempt { revision: u64 },
-}
-
-const PROGRESS_SENDER_UNBOUND: &str =
-    "Only a bound worker can omit both progress identities. Otherwise supply task_id and attempt_id with revision.";
-
-impl MessageProgress {
-    fn resolve(self, invocation: &ToolInvocation) -> Result<AgentProgressSnapshot, FunctionCallError> {
-        match self {
-            Self::Explicit(snapshot) => Ok(snapshot),
-            Self::SenderAttempt { revision } => {
-                let turn = &invocation.step_context.turn;
-                let session = &invocation.session;
-                let binding = session.services.agent_control.task_coordinator()
-                    .binding_for_turn(turn)
-                    .filter(|binding| {
-                        turn.session_source.is_non_root_agent()
-                            && binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str())
-                    })
-                    .ok_or_else(|| message_refusal(ToolFailureCode::InvalidInput, PROGRESS_SENDER_UNBOUND))?;
-                Ok(AgentProgressSnapshot {
-                    task_id: binding.assignment_id.to_string(),
-                    attempt_id: binding.attempt_id.to_string(),
-                    revision,
-                })
-            }
-        }
-    }
-}
-
-// Both entrypoints accept the spawn result's task_name. Never guess between
-// conflicting explicit recipients, even when an attempt also identifies one.
-fn single_target(
-    target: Option<String>,
-    task_name: Option<String>,
-) -> Result<Option<String>, FunctionCallError> {
-    if let (Some(target), Some(task_name)) = (&target, &task_name)
-        && target != task_name
-    {
-        return Err(FunctionCallError::RespondToModel(conflicting_recipients(target, task_name)));
-    }
-    Ok(target.or(task_name))
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,8 +101,6 @@ fn single_target(
 pub(crate) struct FollowupTaskArgs {
     #[serde(default, deserialize_with = "schema::present_string")]
     pub(crate) target: Option<String>,
-    #[serde(default, deserialize_with = "schema::present_string")]
-    pub(crate) task_name: Option<String>,
     pub(crate) assignment_id: AssignmentId,
     pub(crate) attempt_id: AttemptId,
     pub(crate) message: String,
@@ -205,16 +142,12 @@ impl SendMessageHandler {
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let args: SendMessageArgs = parse_message_args(&invocation)?;
-        let target = single_target(args.target, args.task_name)?;
-        let progress = args.progress.map(|input| input.resolve(&invocation)).transpose()?;
-        match (target, args.targets) {
+        match (args.target, args.targets) {
             (Some(target), None) => handle_message_string_tool(
                 invocation,
                 MessageDeliveryMode::QueueOnly,
                 target,
                 message_content(args.message)?,
-                args.message_id,
-                progress,
                 /*fanout_index*/ None,
             )
             .await
@@ -228,16 +161,12 @@ impl SendMessageHandler {
                     |(index, target)| {
                         let recipient_invocation = invocation.clone();
                         let message = message.clone();
-                        let message_id = args.message_id.clone();
-                        let progress = progress.clone();
                         async move {
                             let delivery = handle_message_string_tool(
                                 recipient_invocation,
                                 MessageDeliveryMode::QueueOnly,
                                 target.clone(),
                                 message,
-                                message_id,
-                                progress,
                                 Some(index),
                             )
                             .await;
@@ -292,7 +221,7 @@ impl FollowupTaskHandler {
             assignment_id: args.assignment_id,
             attempt_id: args.attempt_id,
         };
-        let target = match single_target(args.target, args.task_name)? {
+        let target = match args.target {
             Some(target) => target,
             // Pin a concrete ID, never a path that could resolve to a successor.
             // Canonical UUIDs cannot be mistaken for compact task-name aliases.
@@ -309,8 +238,6 @@ impl FollowupTaskHandler {
             MessageDeliveryMode::Followup(attempt),
             target,
             message_content(args.message)?,
-            /*message_id*/ None,
-            /*progress*/ None,
             /*fanout_index*/ None,
         )
         .await
@@ -374,16 +301,8 @@ async fn handle_message_string_tool(
     mode: MessageDeliveryMode,
     target: String,
     message: String,
-    message_id: Option<String>,
-    progress: Option<AgentProgressSnapshot>,
     fanout_index: Option<usize>,
 ) -> Result<JsonValue, MessageDeliveryFailure> {
-    if message_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 256) {
-        return Err(message_refusal(
-            ToolFailureCode::InvalidInput,
-            "message_id must be nonempty and at most 256 bytes",
-        ).into());
-    }
     let ToolInvocation {
         session,
         step_context,
@@ -430,15 +349,11 @@ async fn handle_message_string_tool(
     let mut communication = communication;
     communication.trigger_turn = matches!(mode, MessageDeliveryMode::Followup(_));
     use sha2::Digest;
-    let retry_identity = message_id.as_deref()
-        .map(|id| ("retry", "", id))
-        .unwrap_or(("invocation", turn.sub_id.as_str(), call_id.as_str()));
     let identity = serde_json::to_vec(&(session.thread_id, receiver_thread_id,
-        retry_identity)).map_err(|error|
+        &turn.sub_id, &call_id)).map_err(|error|
         FunctionCallError::RespondToModel(format!("message identity serialization failed: {error}")))?;
     let identity = format!("{TOOL_MESSAGE_ID_PREFIX}{}", hex::encode(sha2::Sha256::digest(identity)));
     communication.id = Some(codex_protocol::ResponseItemId::from_server(identity.clone()));
-    communication.progress = progress;
     let control = &session.services.agent_control;
     control
         .validate_inter_agent_communication(&communication, &context)
@@ -582,7 +497,7 @@ async fn handle_message_string_tool(
     .await;
 
     let mut output = serde_json::json!({
-        "message_id": message_id.unwrap_or(identity),
+        "message_id": identity,
         "status": batch_outcome::RecipientStatus::Queued,
     });
     if let Some(coverage_id) = coverage_id {

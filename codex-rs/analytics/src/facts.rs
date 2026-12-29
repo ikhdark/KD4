@@ -15,7 +15,6 @@ use codex_app_server_protocol_types::ServerResponse;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::HookEventName;
@@ -25,7 +24,6 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnTiming;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
 use serde::Serialize;
 use std::path::PathBuf;
 pub use compaction::CodexCompactionEvent;
@@ -35,28 +33,16 @@ pub use compaction::CompactionStatus;
 pub use compaction::CompactionTrigger;
 pub use error_kind::CodexErrKind;
 pub use error_kind::TurnCodexErrorFact;
-pub use plugins::PluginInstallRequestSource;
-pub use plugins::PluginInstallRequested;
-pub use plugins::PluginInstallRequestedPlugin;
-pub use plugins::PluginInstallSource;
 pub use turn_steer::AnalyticsJsonRpcError;
-pub use turn_steer::CodexTurnSteerEvent;
 pub use turn_steer::InputError;
 pub use turn_steer::TurnSteerRejectionReason;
 pub use turn_steer::TurnSteerRequestError;
 pub use turn_steer::TurnSteerResult;
 pub(crate) use error_kind::TurnCodexError;
 pub(crate) use plugins::PluginInstallFailedInput;
-pub(crate) use plugins::PluginInstallRequestedInput;
 pub(crate) use plugins::PluginState;
 pub(crate) use plugins::PluginStateChangedInput;
 pub(crate) use plugins::PluginUsedInput;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct AcceptedLineFingerprint {
-    pub path_hash: String,
-    pub line_hash: String,
-}
 
 #[derive(Clone)]
 pub struct TrackEventsContext {
@@ -96,13 +82,11 @@ pub struct TurnResolvedConfigFact {
     pub session_source: SessionSource,
     pub model: String,
     pub model_provider: String,
-    pub permission_profile: PermissionProfile,
-    pub permission_profile_cwd: PathBuf,
+    pub cwd: PathBuf,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
     pub service_tier: Option<ServiceTier>,
     pub approval_policy: AskForApproval,
-    pub sandbox_network_access: bool,
     pub personality: Option<Personality>,
     pub workspace_kind: Option<String>,
     pub is_first_turn: bool,
@@ -226,11 +210,6 @@ pub(crate) enum AnalyticsFact {
         completed_at_ms: u64,
         response: Box<ServerResponse>,
     },
-    EffectivePermissionsApprovalResponse {
-        completed_at_ms: u64,
-        request_id: RequestId,
-        response: Box<RequestPermissionsResponse>,
-    },
     ServerRequestAborted {
         completed_at_ms: u64,
         request_id: RequestId,
@@ -286,7 +265,6 @@ pub(crate) enum CustomAnalyticsFact {
     TurnCodexError(Box<TurnCodexErrorFact>),
     HookRun(HookRunInput),
     PluginUsed(PluginUsedInput),
-    PluginInstallRequested(PluginInstallRequestedInput),
     PluginStateChanged(PluginStateChangedInput),
     PluginInstallFailed(PluginInstallFailedInput),
 }

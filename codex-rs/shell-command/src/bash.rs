@@ -2,6 +2,9 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 
+use crate::script_commands::Leaves;
+use crate::script_commands::ScriptCommands;
+use crate::script_commands::Statement;
 use tree_sitter::Node;
 use tree_sitter::Parser;
 use tree_sitter::Tree;
@@ -153,7 +156,21 @@ pub fn possible_command_argvs(script: &str) -> Vec<Vec<String>> {
     possible_command_argvs_from_tree(&tree, script)
 }
 
-pub(crate) fn possible_command_argvs_from_tree(tree: &Tree, script: &str) -> Vec<Vec<String>> {
+/// The commands that a script names.
+pub(crate) fn script_commands(script: &str) -> Option<ScriptCommands> {
+    let tree = try_parse_shell(script)?;
+    let Some((commands, operators)) = try_parse_word_only_commands_with_operators(&tree, script) else {
+        return Some(ScriptCommands::one_statement(possible_command_argvs_from_tree(&tree, script)));
+    };
+    let ends = operators.iter().enumerate().filter(|(_, operator)| *operator == ";").map(|(at, _)| at + 1);
+    let statements = ends
+        .chain(std::iter::once(commands.len()))
+        .map(|commands| Statement { commands, leaves: Leaves::No, keeps_exit: false })
+        .collect();
+    Some(ScriptCommands { commands, statements })
+}
+
+fn possible_command_argvs_from_tree(tree: &Tree, script: &str) -> Vec<Vec<String>> {
     struct CommandSource<'tree> {
         node: Node<'tree>,
         nested: Vec<Range<usize>>,

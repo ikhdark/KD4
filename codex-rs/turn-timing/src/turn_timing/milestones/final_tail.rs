@@ -162,9 +162,6 @@ impl TurnTimingState {
             first_content_host_ms: observed.and_then(|entry| entry.1).or(direct_ms),
             full_content_host_ms: observed.and_then(|entry| entry.2).or(direct_ms),
             reconciled_host_ms,
-            // Neither requiredness nor a native render is observable here.
-            required_evidence: None,
-            native_render_ack: None,
         })
     }
 }

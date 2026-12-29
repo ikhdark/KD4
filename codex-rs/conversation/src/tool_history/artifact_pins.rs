@@ -1,6 +1,5 @@
 //! Find artifact references and render the exact recovery sidecar for compaction.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -14,8 +13,14 @@ use super::canonical_textual_output_identity;
 use super::receipts::json_object_matches_artifact_reference;
 use super::sha256;
 
-const ARTIFACT_PINS_HELP: &str =
-    "Read each required reference_check. Run its audit_only recovery arguments unchanged. Once access and recorded identity are verified, pass the artifact_id, any recovery.arguments.source_thread_id and the missing original selectors to read_tool_output. Follow continuations. Audit and recovered_selectors are not examination. Reject mismatches; never replay producers.";
+/// The recipe of each check depends on what the check found, so this defers to it.
+const ARTIFACT_PINS_HELP: &str = concat!(
+    "Each reference_check is an audit already made; use the recovery it gives. ",
+    "Arguments with selectors: read directly, replacing those selectors with the original ones you still miss. ",
+    "Arguments with audit_only: run them unchanged, then read with that artifact_id, any source_thread_id and the missing selectors. ",
+    "No arguments: follow the instruction. ",
+    "Only identity_match matched confirms the recorded artifact. Follow continuations. Audit and recovered_selectors are not examination. Reject mismatches; never replay producers.",
+);
 const ARTIFACT_DIRECTORY_ORIGIN: &str = "context:artifact_directory";
 
 pub const COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET: usize = 2_000;
@@ -55,45 +60,20 @@ pub struct PreparedArtifactPins {
 type ReverseSourceObservations<'a> = BTreeMap<&'a str, Vec<&'a WorkspaceEvidenceObservation>>;
 
 impl ToolHistoryState {
-    /// Match literal substrings, including overlapping or arbitrary legacy handles.
-    /// Canonical artifact IDs have the UUID display shape, so they can all be
-    /// found in one scan without a per-artifact traversal of the history.
+    /// Artifact IDs have the UUID display shape, so they can all be found in
+    /// one scan without a per-artifact traversal of the history.
     pub(super) fn internal_artifact_references<'a>(
         &self,
         chunks: impl IntoIterator<Item = &'a str>,
     ) -> BTreeSet<String> {
-        let mut chunks = chunks.into_iter();
         if self.internal_artifact_origins.is_empty() {
             return BTreeSet::new();
-        }
-        let Some(first) = chunks.next() else {
-            return self.internal_artifact_origins.keys().filter(|id| id.is_empty()).cloned().collect();
-        };
-        if let Some((id, _)) = self.internal_artifact_origins.first_key_value()
-            && self.internal_artifact_origins.len() == 1
-            && !id.contains('\n')
-        {
-            return std::iter::once(first)
-                .chain(chunks)
-                .any(|chunk| chunk.contains(id.as_str()))
-                .then(|| id.clone())
-                .into_iter()
-                .collect();
         }
         fn uuid_shaped(bytes: &[u8]) -> bool {
             bytes.len() == 36 && [8, 13, 18, 23].into_iter().all(|index| bytes[index] == b'-')
         }
-        let legacy_ids = self
-            .internal_artifact_origins
-            .keys()
-            .filter(|id| id.contains('\n') || !uuid_shaped(id.as_bytes()))
-            .collect::<Vec<_>>();
         let mut references = BTreeSet::new();
-        let mut legacy_chunks = Vec::new();
-        for chunk in std::iter::once(first).chain(chunks) {
-            if !legacy_ids.is_empty() {
-                legacy_chunks.push(chunk);
-            }
+        for chunk in chunks {
             for hyphen in memchr::memchr_iter(b'-', chunk.as_bytes()) {
                 let Some(start) = hyphen.checked_sub(8) else { continue };
                 let Some(candidate) = chunk.get(start..start.saturating_add(36)) else { continue };
@@ -103,15 +83,6 @@ impl ToolHistoryState {
                     references.insert(id.clone());
                 }
             }
-        }
-        // Legacy handles can even span the newline between nested outputs. In
-        // that case preserve the original joined-text matching semantics.
-        if !legacy_ids.is_empty() {
-            let text = match legacy_chunks.as_slice() {
-                [chunk] => Cow::Borrowed(*chunk),
-                chunks => Cow::Owned(chunks.join("\n")),
-            };
-            references.extend(legacy_ids.into_iter().filter(|id| text.contains(id.as_str())).cloned());
         }
         references
     }

@@ -1,6 +1,5 @@
 use super::RemoteControlEnrollmentLease;
 use super::RemoteControlEnrollmentSelection;
-use super::RemoteControlEnrollmentState;
 use super::RemoteControlHandle;
 use super::auth;
 use super::enroll;
@@ -26,33 +25,16 @@ use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
 use codex_app_server_protocol_types::RemoteControlPairingStatusParams;
 use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
 use codex_http_client::RouteAwareClientPool;
-use codex_login::AuthManager;
 use std::io;
-use std::sync::Arc;
-
-#[derive(Clone, Copy)]
-pub(super) enum RemoteControlHttpClientSource<'a> {
-    Pool(&'a RouteAwareClientPool, &'a RemoteControlEnrollmentState),
-}
-
-impl<'a> RemoteControlHttpClientSource<'a> {
-    fn request_state(self) -> &'a RemoteControlEnrollmentState {
-        match self {
-            Self::Pool(_, state) => state,
-        }
-    }
-
-    async fn client_for_url(self, url: &str) -> io::Result<RouteAwareClientPool> {
-        match self {
-            Self::Pool(http_clients, _) => http_clients
-                .client_for_url(url)
-                .await
-                .map_err(io::Error::other),
-        }
-    }
-}
 
 impl RemoteControlHandle {
+    async fn client_for_url(&self, url: &str) -> io::Result<RouteAwareClientPool> {
+        self.http_clients
+            .client_for_url(url)
+            .await
+            .map_err(io::Error::other)
+    }
+
     pub async fn start_pairing(
         &self,
         params: RemoteControlPairingStartParams,
@@ -63,30 +45,14 @@ impl RemoteControlHandle {
             if !self.desired_state_tx.borrow().is_enabled() {
                 return Err(Self::pairing_disabled_error());
             }
-            self.start_pairing_with_source(
-                RemoteControlHttpClientSource::Pool(&self.http_clients, &self.current_enrollment),
-                params,
-                app_server_client_name,
-            )
-            .await
+            let lifecycle = self.current_enrollment.lifecycle();
+            self.run_with_lifecycle(&lifecycle, self.start_pairing_inner(params, app_server_client_name)).await
         })
         .await
     }
 
-
-    async fn start_pairing_with_source(
-        &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
-        params: RemoteControlPairingStartParams,
-        app_server_client_name: Option<&str>,
-    ) -> io::Result<RemoteControlPairingStartResponse> {
-        let lifecycle = self.current_enrollment.lifecycle();
-        self.run_with_lifecycle(&lifecycle, self.start_pairing_inner(http_clients, params, app_server_client_name)).await
-    }
-
     async fn start_pairing_inner(
         &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
         params: RemoteControlPairingStartParams,
         app_server_client_name: Option<&str>,
     ) -> io::Result<RemoteControlPairingStartResponse> {
@@ -98,7 +64,6 @@ impl RemoteControlHandle {
         let mut current_enrollment = self.current_enrollment.lock().await;
         let mut enrollment = self
             .load_or_enroll_pairing_server(
-                http_clients,
                 &mut current_enrollment,
                 &mut auth,
                 &installation_id,
@@ -110,7 +75,6 @@ impl RemoteControlHandle {
         if enrollment.should_refresh_server_token() {
             self
                 .refresh_or_replace_pairing_enrollment(
-                    http_clients,
                     &mut current_enrollment,
                     &mut auth,
                     &installation_id,
@@ -126,7 +90,7 @@ impl RemoteControlHandle {
         // The request does not hold the mutation lease; credential repair reacquires it.
         // A completed response is checked against the committed selection below.
         drop(current_enrollment);
-        let response = start_pairing_request(http_clients, &enrollment, pairing_request()).await;
+        let response = start_pairing_request(self, &enrollment, pairing_request()).await;
         let response = match response {
             Err(err) if enroll::pairing_error_requires_server_token_refresh(&err) => {
                 let (mut current_enrollment, current, token_changed) =
@@ -137,7 +101,6 @@ impl RemoteControlHandle {
                 }
                 if enrollment.should_refresh_server_token() {
                     self.refresh_or_replace_pairing_enrollment(
-                        http_clients,
                         &mut current_enrollment,
                         &mut auth,
                         &installation_id,
@@ -148,7 +111,7 @@ impl RemoteControlHandle {
                     .await?;
                 }
                 drop(current_enrollment);
-                start_pairing_request(http_clients, &enrollment, pairing_request()).await
+                start_pairing_request(self, &enrollment, pairing_request()).await
             }
             Err(err) if enroll::is_missing_remote_app_server(&err) => {
                 let (mut current_enrollment, current, token_changed) =
@@ -158,7 +121,6 @@ impl RemoteControlHandle {
                 if !token_changed {
                     enrollment = self
                         .load_or_enroll_pairing_server(
-                            http_clients,
                             &mut current_enrollment,
                             &mut auth,
                             &installation_id,
@@ -169,7 +131,7 @@ impl RemoteControlHandle {
                         .await?;
                 }
                 drop(current_enrollment);
-                start_pairing_request(http_clients, &enrollment, pairing_request()).await
+                start_pairing_request(self, &enrollment, pairing_request()).await
             }
             response => response,
         };
@@ -200,7 +162,6 @@ impl RemoteControlHandle {
     #[allow(clippy::too_many_arguments)]
     async fn refresh_or_replace_pairing_enrollment(
         &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
         current_enrollment: &mut RemoteControlEnrollmentLease<'_>,
         auth: &mut auth::RemoteControlConnectionAuth,
         installation_id: &str,
@@ -209,9 +170,8 @@ impl RemoteControlHandle {
         enrollment: &mut RemoteControlEnrollment,
     ) -> io::Result<bool> {
         let result = refresh_pairing_enrollment(
-            http_clients,
+            self,
             current_enrollment,
-            &self.auth_manager,
             auth,
             installation_id,
             enrollment,
@@ -223,7 +183,6 @@ impl RemoteControlHandle {
         {
             *enrollment = self
                 .load_or_enroll_pairing_server(
-                    http_clients,
                     current_enrollment,
                     auth,
                     installation_id,
@@ -241,7 +200,6 @@ impl RemoteControlHandle {
     #[allow(clippy::too_many_arguments)]
     async fn load_or_enroll_pairing_server(
         &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
         current_enrollment: &mut RemoteControlEnrollmentLease<'_>,
         auth: &mut auth::RemoteControlConnectionAuth,
         installation_id: &str,
@@ -250,8 +208,7 @@ impl RemoteControlHandle {
         selection: RemoteControlEnrollmentSelection,
     ) -> io::Result<RemoteControlEnrollment> {
         let (enrollment, created) = self
-            .load_or_enroll_server_with_source(
-                http_clients,
+            .load_or_enroll_server(
                 current_enrollment,
                 auth,
                 installation_id,
@@ -296,9 +253,8 @@ impl RemoteControlHandle {
 
     // Server selection must keep all enrollment identity inputs in one atomic decision.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn load_or_enroll_server_with_source(
+    pub(super) async fn load_or_enroll_server(
         &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
         current_enrollment: &Option<RemoteControlEnrollment>,
         auth: &mut auth::RemoteControlConnectionAuth,
         installation_id: &str,
@@ -337,8 +293,7 @@ impl RemoteControlHandle {
         }
 
         let enrollment = enroll_pairing_server(
-            http_clients,
-            &self.auth_manager,
+            self,
             auth,
             &remote_control_target,
             installation_id,
@@ -379,27 +334,14 @@ impl RemoteControlHandle {
             if !self.desired_state_tx.borrow().is_enabled() {
                 return Err(Self::pairing_disabled_error());
             }
-            self.pairing_status_with_source(
-                RemoteControlHttpClientSource::Pool(&self.http_clients, &self.current_enrollment),
-                params,
-            )
-            .await
+            let lifecycle = self.current_enrollment.lifecycle();
+            self.run_with_lifecycle(&lifecycle, self.pairing_status_inner(params)).await
         })
         .await
     }
 
-    async fn pairing_status_with_source(
-        &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
-        params: RemoteControlPairingStatusParams,
-    ) -> io::Result<RemoteControlPairingStatusResponse> {
-        let lifecycle = self.current_enrollment.lifecycle();
-        self.run_with_lifecycle(&lifecycle, self.pairing_status_inner(http_clients, params)).await
-    }
-
     async fn pairing_status_inner(
         &self,
-        http_clients: RemoteControlHttpClientSource<'_>,
         params: RemoteControlPairingStatusParams,
     ) -> io::Result<RemoteControlPairingStatusResponse> {
         let status_code = remote_control_pairing_status_code(&params)?;
@@ -418,7 +360,6 @@ impl RemoteControlHandle {
         if enrollment.should_refresh_server_token()
             && self
                 .refresh_or_replace_pairing_enrollment(
-                    http_clients,
                     &mut current_enrollment,
                     &mut auth,
                     &installation_id,
@@ -433,8 +374,8 @@ impl RemoteControlHandle {
         let pairing_status_request =
             || protocol::RemoteControlPairingStatusRequest::from(status_code.clone());
         drop(current_enrollment);
-        let response = pairing_status_request_with_source(
-            http_clients,
+        let response = request_pairing_status(
+            self,
             &enrollment,
             pairing_status_request(),
         )
@@ -450,7 +391,6 @@ impl RemoteControlHandle {
                 if enrollment.should_refresh_server_token()
                     && self
                         .refresh_or_replace_pairing_enrollment(
-                            http_clients,
                             &mut current_enrollment,
                             &mut auth,
                             &installation_id,
@@ -464,8 +404,8 @@ impl RemoteControlHandle {
                     return Err(pairing_unavailable_error());
                 }
                 drop(current_enrollment);
-                pairing_status_request_with_source(
-                    http_clients,
+                request_pairing_status(
+                    self,
                     &enrollment,
                     pairing_status_request(),
                 )
@@ -479,7 +419,6 @@ impl RemoteControlHandle {
                     self.pairing_response_enrollment(&enrollment).await?;
                 if !token_changed {
                     self.load_or_enroll_pairing_server(
-                        http_clients,
                         &mut current_enrollment,
                         &mut auth,
                         &installation_id,
@@ -554,23 +493,22 @@ impl RemoteControlHandle {
 }
 
 async fn enroll_pairing_server(
-    http_clients: RemoteControlHttpClientSource<'_>,
-    auth_manager: &Arc<AuthManager>,
+    handle: &RemoteControlHandle,
     auth: &mut auth::RemoteControlConnectionAuth,
     remote_control_target: &protocol::RemoteControlTarget,
     installation_id: &str,
     server_name: &str,
 ) -> io::Result<RemoteControlEnrollment> {
-    let client = http_clients
+    let client = handle
         .client_for_url(&remote_control_target.enroll_url)
         .await?;
-    let mut auth_recovery = auth_manager.unauthorized_recovery();
-    let mut auth_change_rx = auth_manager.auth_change_receiver();
+    let mut auth_recovery = handle.auth_manager.unauthorized_recovery();
+    let mut auth_change_rx = handle.auth_manager.auth_change_receiver();
     let mut retries = 1..auth::REMOTE_CONTROL_AUTH_ATTEMPTS;
     loop {
         match enroll_remote_control_server_with_client(
             &client,
-            http_clients.request_state(),
+            &handle.current_enrollment,
             remote_control_target,
             auth,
             installation_id,
@@ -585,7 +523,7 @@ async fn enroll_pairing_server(
                 {
                     return Err(err);
                 }
-                *auth = load_remote_control_auth(auth_manager).await?;
+                *auth = load_remote_control_auth(&handle.auth_manager).await?;
             }
             Err(err) => return Err(err),
         }
@@ -614,26 +552,25 @@ fn remote_control_pairing_status_code(
 }
 
 async fn refresh_pairing_enrollment(
-    http_clients: RemoteControlHttpClientSource<'_>,
+    handle: &RemoteControlHandle,
     current_enrollment: &mut Option<RemoteControlEnrollment>,
-    auth_manager: &Arc<AuthManager>,
     auth: &mut auth::RemoteControlConnectionAuth,
     installation_id: &str,
     enrollment: &mut RemoteControlEnrollment,
 ) -> io::Result<()> {
-    let client = http_clients
+    let client = handle
         .client_for_url(&enrollment.remote_control_target.refresh_url)
         .await?;
     let mut refresh_result = refresh_remote_control_server_with_client(
         &client,
-        http_clients.request_state(),
+        &handle.current_enrollment,
         auth,
         installation_id,
         enrollment,
     )
     .await;
-    let mut auth_recovery = auth_manager.unauthorized_recovery();
-    let mut auth_change_rx = auth_manager.auth_change_receiver();
+    let mut auth_recovery = handle.auth_manager.unauthorized_recovery();
+    let mut auth_change_rx = handle.auth_manager.auth_change_receiver();
     for _ in 1..auth::REMOTE_CONTROL_AUTH_ATTEMPTS {
         if !refresh_result
             .as_ref()
@@ -642,12 +579,12 @@ async fn refresh_pairing_enrollment(
             break;
         }
         if recover_remote_control_auth(&mut auth_recovery, &mut auth_change_rx, auth).await {
-            match load_remote_control_auth(auth_manager).await {
+            match load_remote_control_auth(&handle.auth_manager).await {
                 Ok(recovered_auth) if recovered_auth.account_id == enrollment.account_id => {
                     *auth = recovered_auth;
                     refresh_result = refresh_remote_control_server_with_client(
                         &client,
-                        http_clients.request_state(),
+                        &handle.current_enrollment,
                         auth,
                         installation_id,
                         enrollment,
@@ -686,28 +623,28 @@ async fn refresh_pairing_enrollment(
 }
 
 async fn start_pairing_request(
-    http_clients: RemoteControlHttpClientSource<'_>,
+    handle: &RemoteControlHandle,
     enrollment: &RemoteControlEnrollment,
     request: protocol::StartRemoteControlPairingRequest,
 ) -> io::Result<RemoteControlPairingStartResponse> {
-    let client = http_clients
+    let client = handle
         .client_for_url(&enrollment.remote_control_target.pair_url)
         .await?;
     enrollment
-        .start_pairing_with_client(&client, http_clients.request_state(), request)
+        .start_pairing_with_client(&client, &handle.current_enrollment, request)
         .await
 }
 
-async fn pairing_status_request_with_source(
-    http_clients: RemoteControlHttpClientSource<'_>,
+async fn request_pairing_status(
+    handle: &RemoteControlHandle,
     enrollment: &RemoteControlEnrollment,
     request: protocol::RemoteControlPairingStatusRequest,
 ) -> io::Result<RemoteControlPairingStatusResponse> {
-    let client = http_clients
+    let client = handle
         .client_for_url(&enrollment.remote_control_target.pair_status_url)
         .await?;
     enrollment
-        .pairing_status_with_client(&client, http_clients.request_state(), request)
+        .pairing_status_with_client(&client, &handle.current_enrollment, request)
         .await
 }
 

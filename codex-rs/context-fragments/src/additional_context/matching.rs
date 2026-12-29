@@ -1,10 +1,6 @@
 use super::MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES;
 use super::escaping::Escaping;
 
-const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX: &str = ">";
-const LEGACY_ADDITIONAL_CONTEXT_START_MARKER_PREFIX: &str = "<external_";
-const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX: &str = "</external_";
-
 pub(super) fn matches_explicit_context(
     trimmed: &str,
     opening_prefix: &str,
@@ -37,33 +33,5 @@ pub(super) fn matches_explicit_context(
         .is_some_and(|body| {
             max_body_bytes.is_none_or(|limit| body.len() <= limit)
                 && Escaping::Text.matches_rendered(body)
-        })
-}
-
-pub(super) fn matches_legacy_external_context(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix(LEGACY_ADDITIONAL_CONTEXT_START_MARKER_PREFIX) else {
-        return false;
-    };
-    let Some((key, value_and_close)) = rest.split_once(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-    else {
-        return false;
-    };
-
-    let Some(value) = value_and_close
-        .strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-        .and_then(|text| text.strip_suffix(key))
-        .and_then(|text| text.strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX))
-    else {
-        return false;
-    };
-
-    // Search for an earlier matching close without building a key-sized
-    // temporary tag. A legacy wrapper may not hide text after its own close.
-    !value
-        .split_inclusive(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-        .any(|part| {
-            part.strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-                .and_then(|part| part.strip_suffix(key))
-                .is_some_and(|part| part.ends_with(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX))
         })
 }

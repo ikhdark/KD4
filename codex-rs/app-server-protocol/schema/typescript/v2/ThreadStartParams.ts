@@ -5,7 +5,6 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 import type { Personality } from "../Personality";
 import type { JsonValue } from "../serde_json/JsonValue";
 import type { AskForApproval } from "./AskForApproval";
-import type { SelectedCapabilityRoot } from "./SelectedCapabilityRoot";
 import type { ThreadSource } from "./ThreadSource";
 import type { ThreadStartSource } from "./ThreadStartSource";
 
@@ -21,8 +20,4 @@ permissions?: string | null, config?: { [key in string]: JsonValue } | null, ser
 /**
  * Optional client-supplied analytics source classification for this thread.
  */
-threadSource?: ThreadSource | null,
-/**
- * Capability roots selected for this thread by the hosting platform.
- */
-selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };
+threadSource?: ThreadSource | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

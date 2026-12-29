@@ -14,7 +14,7 @@ use crate::doctor::DoctorCheck;
 use crate::doctor::DoctorIssue;
 use crate::doctor::probe_command::command_output_with_timeout;
 use crate::doctor::probe_command::command_version_lines;
-use crate::doctor::push_path_detail;
+use crate::doctor::push_current_executable_detail;
 use crate::doctor::runtime::CURRENT_EXECUTABLE_LABEL;
 
 pub(super) const PUBLISH_TARGET_MISSING: &str = "local publish target is missing";
@@ -95,7 +95,7 @@ pub(in crate::doctor) async fn local_publish_check(
         format!("current profile: {}", build_info.profile),
         format!("current built: {}", build_info.built),
     ];
-    push_path_detail(&mut details, CURRENT_EXECUTABLE_LABEL, current_exe.as_deref());
+    push_current_executable_detail(&mut details, current_exe.as_deref());
 
     match target_sha256 {
         Ok(hash) => details.push(format!("target sha256: {hash}")),
@@ -157,7 +157,7 @@ pub(in crate::doctor) async fn local_publish_check(
         )
         .details(details)
         .issue(
-            DoctorIssue::new(CheckStatus::Warning, "LOCAL-KD codex.exe is missing")
+            DoctorIssue::new("LOCAL-KD codex.exe is missing")
                 .measured(target_path.display().to_string())
                 .expected("existing local Codex desktop payload")
                 .remedy(PUBLISH_REMEDY)
@@ -175,7 +175,7 @@ pub(in crate::doctor) async fn local_publish_check(
         )
         .details(details)
         .issue(
-            DoctorIssue::new(CheckStatus::Warning, "local target version probe failed")
+            DoctorIssue::new("local target version probe failed")
                 .measured(err)
                 .expected("a bounded, successful codex --version response")
                 .field("target version"),
@@ -193,7 +193,6 @@ pub(in crate::doctor) async fn local_publish_check(
         .details(details)
         .issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "running Codex binary differs from LOCAL-KD target",
             )
             .measured(

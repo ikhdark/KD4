@@ -10,15 +10,11 @@ use crate::command_syntax::is_rg_program;
 use crate::command_syntax::matches_ignore_ascii_case;
 use crate::command_syntax::program_name;
 pub use crate::command_syntax::rg_argv_commands;
-pub use crate::full_suite::FullSuiteBudget;
-pub use crate::full_suite::FullSuitePermit;
-pub use crate::full_suite::LaunchRefusal;
 pub use crate::managed_cargo_lane::CargoAdmissionError;
-pub use crate::managed_cargo_lane::CargoCompilationSources;
-pub use crate::managed_cargo_lane::cargo_operation;
 pub use crate::managed_cargo_lane::cargo_package_scope;
 pub use crate::managed_cargo_lane::check_managed_cargo_admission;
-pub use crate::managed_cargo_lane::compilation_sources;
+pub use crate::managed_cargo_lane::is_cargo_build;
+pub use crate::managed_cargo_lane::is_cargo_program;
 
 mod cargo_registry;
 pub(crate) mod formatter;
@@ -33,7 +29,6 @@ use lints::preflight_command_issue;
 use lints::preflight_command_issues;
 pub use issue::CommandPreflightError;
 pub use issue::CommandPreflightIssueCode;
-pub use issue::CommandPreflightRejected;
 pub use issue::CommandPreflightRetry;
 pub use issue::RG_LITERAL_GLOB_PATH;
 use git_status::git_status_read_only_equivalent;
@@ -52,8 +47,6 @@ const CORRECT_FLAG_IN_PLACE: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPreflightOutcome {
     pub invocation: CommandInvocation,
-    /// Authority keeps each complete invocation, not flattened script stages.
-    pub validation_invocations: Vec<CommandInvocation>,
     pub repair_notice: Option<String>,
     /// Explains a likely mistake in a script that still runs unchanged. It
     /// never admits the command as repaired.
@@ -73,28 +66,26 @@ impl CommandPreflightOutcome {
     }
 }
 
-/// Whether `rg` may load a configuration file. An unknown environment may.
-fn rg_may_load_config(environment: Option<&std::collections::HashMap<String, String>>) -> bool {
-    environment.is_none_or(|env| {
-        codex_utils_pty::environment_receipt::prepared_environment_value(
-            env, "RIPGREP_CONFIG_PATH",
-        )
-        .is_some_and(|value| !value.is_empty())
-    })
+/// Whether `rg` may load a configuration file.
+fn rg_may_load_config(environment: &std::collections::HashMap<String, String>) -> bool {
+    codex_utils_pty::environment_receipt::prepared_environment_value(
+        environment, "RIPGREP_CONFIG_PATH",
+    )
+    .is_some_and(|value| !value.is_empty())
 }
 
 async fn analyze_preflight(
     invocation: &CommandInvocation,
     command: &[String],
-    local_cwd: Option<&Path>,
-    environment: Option<&std::collections::HashMap<String, String>>,
+    cwd: &Path,
+    environment: &std::collections::HashMap<String, String>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
     let rg_configured = rg_may_load_config(environment);
-    let registry = environment.and_then(|env| cargo_registry::candidate(invocation, command, env));
-    let formatter = environment.and_then(|env| formatter::candidate(invocation, env));
+    let registry = cargo_registry::candidate(invocation, command, environment);
+    let formatter = formatter::candidate(invocation, environment);
     let invocation = invocation.clone();
     let command = command.to_vec();
-    let cwd = local_cwd.map(Path::to_path_buf);
+    let cwd = cwd.to_path_buf();
     crate::run_blocking_command_analysis(move || {
         let outcome = preflight_invocation_with_equivalent_repair_detailed(
             &invocation,
@@ -104,16 +95,14 @@ async fn analyze_preflight(
             issue: Some(issue.code),
             message: issue.render_for_model(),
         })?;
-        if cfg!(windows)
-            && let Some(cwd) = cwd.as_deref()
-            && outcome.invocation == invocation
+        if outcome.invocation == invocation
             && !outcome.repaired()
             && let Some(repaired) = (if let Some(registry) = registry {
-                registry.repair(&invocation, cwd)
+                registry.repair(&invocation, &cwd)
             } else if let Some(formatter) = formatter {
-                formatter.select(&invocation, &command, cwd)?
+                formatter.select(&invocation, &command, &cwd)?
             } else {
-                repair_local_read(&invocation, &command, cwd, rg_configured)
+                repair_local_read(&invocation, &command, &cwd, rg_configured)
             })
         {
             return Ok(repaired);
@@ -130,19 +119,17 @@ async fn analyze_preflight(
 pub async fn preflight_invocation_in_environment(
     invocation: &CommandInvocation,
     command: &[String],
-    local_cwd: Option<&Path>,
-    environment: Option<&std::collections::HashMap<String, String>>,
+    cwd: &Path,
+    environment: &std::collections::HashMap<String, String>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
     let mut outcome =
-        match analyze_preflight(invocation, command, local_cwd, environment).await {
+        match analyze_preflight(invocation, command, cwd, environment).await {
             Ok(outcome) => outcome,
             Err(mut error) => {
                 // Windows cannot name a literal '*' file. Expand only a bounded,
                 // single-directory, read-only argv search; scripts retain their
                 // advisory so pipelines, expansion and side effects are untouched.
                 let repaired = if error.issue == Some(CommandPreflightIssueCode::RgLiteralGlobPath)
-                    && cfg!(windows)
-                    && let Some(cwd) = local_cwd
                     && invocation.is_argv()
                 {
                     let invocation = invocation.clone();
@@ -167,10 +154,7 @@ pub async fn preflight_invocation_in_environment(
                 repaired.ok_or(error)?
             }
         };
-    // Never inspect the host filesystem for a remote command.
-    if let Some(cwd) = local_cwd
-        && cfg!(windows)
-        && !outcome.repaired()
+    if !outcome.repaired()
         && outcome
             .advisory
             .as_deref()
@@ -224,10 +208,9 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     ) {
         Ok(_) => {
             if let Some(repaired) = git_status_read_only_equivalent(invocation) {
-                let Some(repaired_command) = repaired.to_direct_argv() else {
+                let Some(repaired_command) = repaired.direct_argv() else {
                     return Ok(CommandPreflightOutcome {
                         invocation: invocation.clone(),
-                        validation_invocations: vec![invocation.clone()],
                         repair_notice: None,
                         advisory: None,
                     });
@@ -238,7 +221,6 @@ fn preflight_invocation_with_equivalent_repair_detailed(
                     // fsmonitor is normalization, not a retry-admission bypass.
                     repair_notice: None,
                     advisory: None,
-                    validation_invocations: vec![repaired.clone()],
                     invocation: repaired,
                 });
             }
@@ -249,7 +231,6 @@ fn preflight_invocation_with_equivalent_repair_detailed(
             let advisory = (!advisories.is_empty()).then(|| advisories.join("\n"));
             return Ok(CommandPreflightOutcome {
                 invocation: invocation.clone(),
-                validation_invocations: vec![invocation.clone()],
                 repair_notice: None,
                 advisory,
             });
@@ -260,10 +241,10 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     // A repair is execution-safe only for direct argv. Rewriting a script could
     // discard pipelines, redirection, variable expansion, or a later mutating
     // command even when the first parsed argv happens to look read-only.
-    let exact_direct_argv = invocation.to_direct_argv();
-    if !matches!(&issue.rejected, CommandPreflightRejected::Argv(argv)
-        if exact_direct_argv.as_ref() == Some(argv) && argv.as_slice() == command
-            && direct_shell_syntax(command).is_none())
+    let exact_direct_argv = invocation.direct_argv();
+    if exact_direct_argv.as_ref() != Some(&issue.rejected)
+        || issue.rejected != command
+        || direct_shell_syntax(command).is_some()
     {
         // The leaf is not a retry for its wrapper, streams or other stages.
         // Issues without a leaf retry (script syntax, glob paths) keep their
@@ -299,7 +280,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         program: program.clone(),
         args: args.clone(),
     };
-    let Some(repaired_command) = repaired.to_direct_argv() else {
+    let Some(repaired_command) = repaired.direct_argv() else {
         return Err(issue);
     };
     // Search executables can also launch helpers (for example rg --pre).
@@ -313,7 +294,6 @@ fn preflight_invocation_with_equivalent_repair_detailed(
 
     let repair_notice = read_only_repair_notice(issue.code, invocation, &repaired);
     Ok(CommandPreflightOutcome {
-        validation_invocations: vec![repaired.clone()],
         invocation: repaired,
         repair_notice: Some(repair_notice),
         advisory: None,

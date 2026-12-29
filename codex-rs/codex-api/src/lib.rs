@@ -24,7 +24,6 @@ pub const X_OPENAI_AUTHORIZATION_ERROR_HEADER: &str = "x-openai-authorization-er
 /// Base64-encoded JSON error details returned by the API identity layer.
 pub const X_ERROR_JSON_HEADER: &str = "x-error-json";
 
-pub use crate::requests::headers::REQUEST_ID_HEADERS;
 pub use crate::requests::headers::X_CODEX_INSTALLATION_ID_HEADER;
 pub use crate::requests::headers::build_session_headers;
 pub use crate::responses_stream::ProviderPhase;
@@ -34,14 +33,15 @@ pub use crate::responses_stream::is_service_tier_label;
 pub use crate::responses_stream::valid_receipt_identity;
 pub use crate::responses_stream::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS;
 pub use crate::responses_stream::X_CODEX_TURN_STATE_HEADER;
+pub use codex_websocket_client::DialInterval;
+pub use codex_websocket_client::DialObserver;
+pub use codex_websocket_client::DialPhase;
 pub use codex_websocket_client::WebSocketConnection;
+pub use codex_websocket_client::observe_dial;
 pub use codex_http_client::RequestTelemetry;
 pub use codex_http_client::ReqwestTransport;
 pub use codex_http_client::TransportError;
-pub use codex_http_client::TransportObserverHealth;
-pub use codex_http_client::transport_observer_health_diagnostics;
 
-pub use crate::api_bridge::extract_x_error_json_code;
 pub use crate::api_bridge::is_http_authentication_failure;
 pub use crate::api_bridge::map_api_error;
 pub use crate::auth::AuthError;
@@ -69,9 +69,7 @@ pub use crate::responses::SafetyBuffering;
 pub use crate::responses::TextControls;
 pub use crate::responses::TextFormat;
 pub use crate::responses::TextFormatType;
-pub use crate::responses::WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY;
-pub use crate::responses::WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY;
-pub use crate::responses::create_text_param_for_request;
+pub use crate::responses::output_schema_text;
 pub use crate::responses::response_create_client_metadata;
 pub use crate::endpoint::ImagesClient;
 pub use crate::endpoint::ModelsClient;
@@ -92,7 +90,6 @@ pub use crate::images::ImageQuality;
 pub use crate::images::ImageResponse;
 pub use crate::images::ImageUrl;
 pub use crate::provider::Provider;
-pub use crate::provider::RetryConfig;
 pub use crate::search::ApproximateLocation;
 pub use crate::search::ClickOperation;
 pub use crate::search::FinanceAssetType;

@@ -14,11 +14,7 @@ export type Model = { id: string, model: string, upgrade: string | null, upgrade
 /**
  * Missing capability metadata advertises text only.
  */
-inputModalities: Array<InputModality>, supportsPersonality: boolean,
-/**
- * Deprecated: use `serviceTiers` instead.
- */
-additionalSpeedTiers: Array<string>, serviceTiers: Array<ModelServiceTier>,
+inputModalities: Array<InputModality>, supportsPersonality: boolean, serviceTiers: Array<ModelServiceTier>,
 /**
  * Catalog default service tier id for this model, when one is configured.
  */

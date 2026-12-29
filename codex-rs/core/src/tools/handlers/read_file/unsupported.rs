@@ -12,13 +12,12 @@ use codex_tool_artifacts::source::encoding;
 use codex_tool_artifacts::source::structure::FileSelector;
 
 use super::acquisition::EnvironmentFileRead;
+use super::acquisition::SourceOwner;
 use super::MAX_FILE_BYTES;
 use super::ReadFileArgs;
 use super::projection::file_projection_fits;
 use super::ranges;
 
-const CONFINED_CONTENT_WITHHELD: &str =
-    "Content was withheld before display. No snapshot was retained. Confined reads do not support live byte recovery; do not reopen without confinement.";
 const UNSUPPORTED_CONTENT_WITHHELD: &str =
     "Content was withheld before display. Classification covers only inspected_bytes (see classification_scope), not definitive format detection. No snapshot was retained. If an original-byte preview is needed, pass one binary_recovery entry's arguments to read_file; this reads current bytes under the same permissions and bounds.";
 const BINARY_BYTES_WITHHELD: &str =
@@ -129,9 +128,7 @@ pub(super) enum ClassificationScope {
 
 pub(super) async fn unsupported_text_output(
     invocation: &ToolInvocation,
-    args: &ReadFileArgs,
     path: &codex_utils_path_uri::PathUri,
-    environment_id: &str,
     (file_bytes, inspected_bytes, revision): (u64, usize, Option<&str>),
     classification: encoding::Classification,
     (snapshot, search): (Option<Vec<u8>>, Option<WithheldSearch>),
@@ -143,20 +140,15 @@ pub(super) async fn unsupported_text_output(
     };
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
-        "environment_id":environment_id, "read_mode":ReadMode::UnsupportedText,
+        "environment_id":SourceOwner::Workspace.id(), "read_mode":ReadMode::UnsupportedText,
         "file_bytes":file_bytes, "classification":classification,
         "classification_scope":scope,
         "inspected_bytes":inspected_bytes,
         "complete":false, "delivered_selection_complete":false, "selection_status":SelectionStatus::Failed,
         "file_complete":false, "retained_bytes":0, "retained_artifact_complete":false, "results":[],
     });
-    if args.confined() {
-        output["intent"] = json!(super::arguments::ReadIntent::Confined);
-        output["delivery_note"] = json!(CONFINED_CONTENT_WITHHELD);
-    } else {
-        output["binary_recovery"] = ranges::binary_recovery(path, 0, file_bytes, revision);
-        output["delivery_note"] = json!(UNSUPPORTED_CONTENT_WITHHELD);
-    }
+    output["binary_recovery"] = ranges::binary_recovery(path, 0, file_bytes, revision);
+    output["delivery_note"] = json!(UNSUPPORTED_CONTENT_WITHHELD);
     if let Some(revision) = revision {
         output["file_revision"] = json!(revision);
     }

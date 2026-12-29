@@ -2,7 +2,6 @@
 
 mod metric_recording;
 mod pending_observation;
-mod plugin_install;
 mod tools;
 mod transport;
 mod user_prompt;
@@ -19,7 +18,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use opentelemetry::KeyValue;
@@ -29,10 +27,13 @@ use std::time::Duration;
 use pending_observation::ABANDONED_OUTCOME;
 use pending_observation::ABANDONED_TAGS;
 use pending_observation::PendingObservation;
-use plugin_install::bool_tag;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
+
+fn bool_tag(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
 
 /// Output dimensions recorded by tool-result events; the body is not retained.
 #[derive(Clone, Copy, Debug)]
@@ -88,10 +89,6 @@ fn session_source_metric_tag(session_source: &SessionSource) -> String {
 }
 
 impl SessionTelemetry {
-    pub fn conversation_id(&self) -> ThreadId {
-        self.metadata.conversation_id
-    }
-
     pub fn with_auth_env(mut self, auth_env: AuthEnvTelemetryMetadata) -> Self {
         self.metadata.auth_env = auth_env;
         self
@@ -204,7 +201,6 @@ impl SessionTelemetry {
         context_window: Option<i64>,
         auto_compact_token_limit: Option<i64>,
         approval_policy: AskForApproval,
-        sandbox_policy: SandboxPolicy,
         mcp_servers: Vec<&str>,
     ) {
         log_and_trace_event!(
@@ -218,7 +214,8 @@ impl SessionTelemetry {
                 context_window = context_window,
                 auto_compact_token_limit = auto_compact_token_limit,
                 approval_policy = %approval_policy,
-                sandbox_policy = %sandbox_policy,
+                // KD4 has no sandbox, so every session has full access.
+                sandbox_policy = "danger-full-access",
             },
             log: {
                 mcp_servers = mcp_servers.join(", "),

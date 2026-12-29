@@ -4,6 +4,6 @@
 
 export type ThreadQueueReplaceReceipt = { queuedSubmissionId: string,
 /**
- * Original pending-submission supersession count; absent on legacy servers.
+ * Original pending-submission supersession count.
  */
-pendingSubmissionsSuperseded?: number, };
+pendingSubmissionsSuperseded: number, };

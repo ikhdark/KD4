@@ -5,8 +5,7 @@ import type { JsonValue } from "../serde_json/JsonValue";
 
 export type McpToolCallResult = {
 /**
- * Thread items may be reconstructed from older rollout records whose MCP
- * result content was stored as arbitrary JSON. Preserve those records;
- * the direct tool-call response has a separate live content-block contract.
+ * Arbitrary JSON, as the server returned and the rollout recorded it. The
+ * direct tool-call response has a separate content-block contract.
  */
 content: Array<JsonValue>, structuredContent: JsonValue | null, isError?: boolean, _meta: JsonValue | null, };

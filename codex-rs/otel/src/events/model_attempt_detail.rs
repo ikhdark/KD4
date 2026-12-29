@@ -33,8 +33,8 @@ pub(super) fn serialize<T: serde::Serialize>(
             items: detail.chunks.map(|_| items.len()),
             ..detail
         },
-        // Previously an errored serialization looked like an empty array.
-        // A zero count explicitly invalidates any parts already emitted.
+        // An empty array would look like a complete, empty detail. A zero
+        // count explicitly invalidates any parts already emitted.
         None => Detail {
             inline: None,
             chunks: Some(0),

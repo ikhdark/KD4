@@ -5,26 +5,18 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use crate::InstallContext;
 use crate::canonical_absolute_path;
 
-#[cfg(windows)]
+const RG_FILE_NAME: &str = "rg.exe";
 const BUNDLED_RG_SHA256: Option<&str> = option_env!("KD4_BUNDLED_RG_SHA256");
 
 impl InstallContext {
-    /// Select the package or legacy command. Use rg_command_for_launch when
-    /// executing it so a flat publisher build keeps its verified helper open.
-    pub fn rg_command(&self) -> PathBuf {
-        let name = default_rg_command();
-        self.bundled_directories()
-            .map(|(_, dir)| dir.join(&name))
-            .find(|path| path.is_file())
-            .map(AbsolutePathBuf::into_path_buf)
-            .unwrap_or(name)
-    }
-
-    /// Preserve package and managed-release precedence. Only unpinned builds
-    /// may fall back to PATH. Hold the returned file through all child launches.
+    /// Select the helper of the package. Only unpinned builds may fall back to
+    /// PATH. Hold the returned file through all child launches.
     pub fn rg_command_for_launch(&self) -> std::io::Result<(PathBuf, Option<std::fs::File>)> {
-        let command = self.rg_command();
-        #[cfg(windows)]
+        let command = self.package_path_dir()
+            .map(|(_, dir)| dir.join(RG_FILE_NAME))
+            .filter(|path| path.is_file())
+            .map(AbsolutePathBuf::into_path_buf)
+            .unwrap_or_else(|| PathBuf::from(RG_FILE_NAME));
         if command.is_relative() && BUNDLED_RG_SHA256.is_some() {
             let (path, lease) = self.open_bundled_rg()?;
             return Ok((path, Some(lease)));
@@ -37,24 +29,19 @@ impl InstallContext {
     pub fn open_bundled_rg(&self) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
         use std::io::Error;
         use std::io::ErrorKind;
+        use std::os::windows::fs::OpenOptionsExt;
 
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1); // No write/delete through process launch.
-        }
+        options.share_mode(1); // No write/delete through process launch.
         if let Some(path) = self.trusted_bundled_rg() {
             let lease = options.open(path.as_path())?;
             return Ok((path.into_path_buf(), lease));
         }
-        #[cfg(windows)]
         if let Some(expected) = BUNDLED_RG_SHA256 {
             use sha2::Digest;
             use std::io::Read;
             use std::os::windows::fs::MetadataExt;
-            use std::os::windows::fs::OpenOptionsExt;
 
             let exe = std::env::current_exe()?.canonicalize()?;
             let path = exe.with_file_name("codex-rg.exe");
@@ -85,26 +72,26 @@ impl InstallContext {
     }
 
     /// Native read-only search must not execute a PATH-resolved program.
-    /// Only the helper inside the running executable's own package or
-    /// managed release is eligible. Resolve links only within that layout.
-    pub fn trusted_bundled_rg(&self) -> Option<AbsolutePathBuf> {
-        self.bundled_directories()
-            .find_map(|(root, dir)| {
-                let dir = canonical_absolute_path(dir.as_path())?;
-                if dir == *root || !dir.as_path().starts_with(root.as_path()) {
-                    return None;
-                }
-                let helper = dir.join(default_rg_command());
-                let metadata = std::fs::symlink_metadata(helper.as_path()).ok()?;
-                if !metadata.is_file() {
-                    return None;
-                }
-                let path = canonical_absolute_path(helper.as_path())?;
-                (path.parent().as_ref() == Some(&dir)).then_some(path)
-            })
+    /// Only the helper inside the running executable's own package is eligible.
+    /// Resolve links only within that layout.
+    fn trusted_bundled_rg(&self) -> Option<AbsolutePathBuf> {
+        let (root, dir) = self.package_path_dir()?;
+        let dir = canonical_absolute_path(dir.as_path())?;
+        if dir == *root || !dir.as_path().starts_with(root.as_path()) {
+            return None;
+        }
+        let helper = dir.join(RG_FILE_NAME);
+        let metadata = std::fs::symlink_metadata(helper.as_path()).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let path = canonical_absolute_path(helper.as_path())?;
+        (path.parent().as_ref() == Some(&dir)).then_some(path)
     }
-}
 
-fn default_rg_command() -> PathBuf {
-    PathBuf::from(if cfg!(windows) { "rg.exe" } else { "rg" })
+    /// The package root and its directory of helpers for the PATH.
+    fn package_path_dir(&self) -> Option<(&AbsolutePathBuf, &AbsolutePathBuf)> {
+        let layout = self.package_layout.as_ref()?;
+        Some((&layout.package_dir, layout.path_dir.as_ref()?))
+    }
 }

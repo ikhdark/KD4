@@ -15,27 +15,20 @@ use crate::events::FinalApprovalOutcome;
 use crate::events::ReviewResolution;
 use crate::events::ReviewStatus;
 use crate::events::ReviewSubjectKind;
-use crate::events::ReviewTrigger;
-use crate::events::Reviewer;
 use crate::events::ToolItemFailureKind;
 use crate::events::TrackEventRequest;
 use crate::option_i64_to_u64;
 use codex_app_server_protocol_types::CommandExecutionApprovalDecision;
 use codex_app_server_protocol_types::FileChangeApprovalDecision;
-use codex_app_server_protocol_types::NetworkPolicyRuleAction;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerResponse;
-use codex_protocol::request_permissions::PermissionGrantScope as CorePermissionGrantScope;
-use codex_protocol::request_permissions::RequestPermissionsResponse as CoreRequestPermissionsResponse;
 
 impl ReviewSubjectKind {
     fn subject_name(self) -> &'static str {
         match self {
             Self::CommandExecution => "command_execution",
-            Self::NetworkAccess => "network_access",
             Self::FileChange => "apply_patch",
-            Self::Permissions => "permissions",
         }
     }
 }
@@ -43,98 +36,38 @@ impl ReviewSubjectKind {
 pub(crate) fn analytics_review_request(request: &ServerRequest) -> Option<(RequestId, PendingReviewState)> {
     let build = |request_id: &RequestId,
                  (thread_id, turn_id, item_id, started_at_ms): (&str, &str, &str, i64),
-                 subject_kind,
-                 requested_additional_permissions,
-                 requested_network_access,
-                 execve_intercept| {
+                 subject_kind| {
         let started_at_ms = option_i64_to_u64(Some(started_at_ms))?;
-        let trigger = if execve_intercept {
-            ReviewTrigger::ExecveIntercept
-        } else if requested_network_access {
-            ReviewTrigger::NetworkPolicyDenial
-        } else if requested_additional_permissions {
-            ReviewTrigger::SandboxDenial
-        } else {
-            ReviewTrigger::Initial
-        };
         Some((request_id.clone(), PendingReviewState {
             thread_id: thread_id.to_owned(),
             turn_id: turn_id.to_owned(),
             item_id: Some(item_id.to_owned()),
             review_id: user_review_id(request_id),
             subject_kind,
-            trigger,
             started_at_ms,
-            requested_additional_permissions,
-            requested_network_access,
         }))
     };
     match request {
-        ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
-            let is_network_access_review = params.network_approval_context.is_some();
-            let requested_network_access = is_network_access_review
-                || params
-                    .proposed_network_policy_amendments
-                    .as_ref()
-                    .is_some_and(|amendments| !amendments.is_empty())
-                || params
-                    .additional_permissions
-                    .as_ref()
-                    .and_then(|permissions| permissions.network.as_ref())
-                    .and_then(|network| network.enabled)
-                    .unwrap_or(false);
-            build(
-                request_id,
-                (&params.thread_id, &params.turn_id, &params.item_id, params.started_at_ms),
-                if is_network_access_review {
-                    ReviewSubjectKind::NetworkAccess
-                } else {
-                    ReviewSubjectKind::CommandExecution
-                },
-                params.additional_permissions.is_some(),
-                requested_network_access,
-                params.approval_id.is_some(),
-            )
-        }
+        ServerRequest::CommandExecutionRequestApproval { request_id, params } => build(
+            request_id,
+            (&params.thread_id, &params.turn_id, &params.item_id, params.started_at_ms),
+            ReviewSubjectKind::CommandExecution,
+        ),
         ServerRequest::FileChangeRequestApproval { request_id, params } => build(
             request_id,
             (&params.thread_id, &params.turn_id, &params.item_id, params.started_at_ms),
             ReviewSubjectKind::FileChange,
-            params.grant_root.is_some(),
-            /*requested_network_access*/ false,
-            /*execve_intercept*/ false,
         ),
-        ServerRequest::PermissionsRequestApproval { request_id, params } => {
-            let requested_network_access = params
-                .permissions
-                .network
-                .as_ref()
-                .and_then(|network| network.enabled)
-                .unwrap_or(false);
-            build(
-                request_id,
-                (&params.thread_id, &params.turn_id, &params.item_id, params.started_at_ms),
-                ReviewSubjectKind::Permissions,
-                requested_network_access || params.permissions.file_system.is_some(),
-                requested_network_access,
-                /*execve_intercept*/ false,
-            )
-        }
         _ => None,
     }
 }
 
 pub(super) fn item_review_summary_key(pending_review: &PendingReviewState) -> Option<ToolItemKey> {
-    match pending_review.subject_kind {
-        ReviewSubjectKind::CommandExecution
-        | ReviewSubjectKind::FileChange
-        | ReviewSubjectKind::NetworkAccess => Some(ToolItemKey {
-            thread_id: pending_review.thread_id.clone(),
-            turn_id: pending_review.turn_id.clone(),
-            item_id: pending_review.item_id.clone()?,
-        }),
-        ReviewSubjectKind::Permissions => None,
-    }
+    Some(ToolItemKey {
+        thread_id: pending_review.thread_id.clone(),
+        turn_id: pending_review.turn_id.clone(),
+        item_id: pending_review.item_id.clone()?,
+    })
 }
 
 fn user_review_id(request_id: &RequestId) -> String {
@@ -155,18 +88,6 @@ pub(super) fn command_execution_review_result(
             ReviewStatus::Approved,
             ReviewResolution::ExecPolicyAmendment,
         ),
-        CommandExecutionApprovalDecision::ApplyNetworkPolicyAmendment {
-            network_policy_amendment,
-        } => match network_policy_amendment.action {
-            NetworkPolicyRuleAction::Allow => (
-                ReviewStatus::Approved,
-                ReviewResolution::NetworkPolicyAmendment,
-            ),
-            NetworkPolicyRuleAction::Deny => (
-                ReviewStatus::Denied,
-                ReviewResolution::NetworkPolicyAmendment,
-            ),
-        },
         CommandExecutionApprovalDecision::Decline => (ReviewStatus::Denied, ReviewResolution::None),
         CommandExecutionApprovalDecision::Cancel => (ReviewStatus::Aborted, ReviewResolution::None),
     }
@@ -185,54 +106,25 @@ pub(super) fn file_change_review_result(
     }
 }
 
-pub(super) fn effective_permissions_review_result(
-    response: &CoreRequestPermissionsResponse,
-) -> (ReviewStatus, ReviewResolution) {
-    if response.permissions.is_empty() {
-        return (ReviewStatus::Denied, ReviewResolution::None);
-    }
-
-    match response.scope {
-        CorePermissionGrantScope::Turn => (ReviewStatus::Approved, ReviewResolution::None),
-        CorePermissionGrantScope::Session => {
-            (ReviewStatus::Approved, ReviewResolution::SessionApproval)
-        }
-    }
-}
-
 pub(super) fn final_approval_outcome(
-    reviewer: Reviewer,
     status: ReviewStatus,
     resolution: ReviewResolution,
 ) -> FinalApprovalOutcome {
-    match (reviewer, status, resolution) {
-        (Reviewer::User, ReviewStatus::Approved, ReviewResolution::SessionApproval) => {
+    match (status, resolution) {
+        (ReviewStatus::Approved, ReviewResolution::SessionApproval) => {
             FinalApprovalOutcome::UserApprovedForSession
         }
-        (Reviewer::User, ReviewStatus::Approved, _) => FinalApprovalOutcome::UserApproved,
-        (Reviewer::User, ReviewStatus::Denied, ReviewResolution::NetworkPolicyAmendment) => {
-            FinalApprovalOutcome::PolicyForbidden
-        }
-        (Reviewer::User, ReviewStatus::Denied, _) => FinalApprovalOutcome::UserDenied,
-        (Reviewer::User, ReviewStatus::Aborted, _) => FinalApprovalOutcome::UserAborted,
+        (ReviewStatus::Approved, _) => FinalApprovalOutcome::UserApproved,
+        (ReviewStatus::Denied, _) => FinalApprovalOutcome::UserDenied,
+        (ReviewStatus::Aborted, _) => FinalApprovalOutcome::UserAborted,
     }
 }
 
-pub(super) fn review_failure_kind(
-    status: ReviewStatus,
-    resolution: ReviewResolution,
-    trigger: ReviewTrigger,
-) -> Option<ToolItemFailureKind> {
-    match (status, resolution, trigger) {
-        (ReviewStatus::Approved, _, _) => None,
-        (ReviewStatus::Aborted, _, _) => Some(ToolItemFailureKind::ApprovalAborted),
-        (ReviewStatus::Denied, ReviewResolution::NetworkPolicyAmendment, _) => {
-            Some(ToolItemFailureKind::PolicyForbidden)
-        }
-        (ReviewStatus::Denied, _, ReviewTrigger::SandboxDenial) => {
-            Some(ToolItemFailureKind::SandboxDenied)
-        }
-        (ReviewStatus::Denied, _, _) => Some(ToolItemFailureKind::ApprovalDenied),
+fn review_failure_kind(status: ReviewStatus) -> Option<ToolItemFailureKind> {
+    match status {
+        ReviewStatus::Approved => None,
+        ReviewStatus::Aborted => Some(ToolItemFailureKind::ApprovalAborted),
+        ReviewStatus::Denied => Some(ToolItemFailureKind::ApprovalDenied),
     }
 }
 
@@ -301,11 +193,11 @@ impl AnalyticsReducer {
     ) -> (Option<ItemReviewSummary>, bool) {
         let mut pending = false;
         for request in self.pending_review_ids_by_item.get(key).into_iter().flatten() {
-            let Some(review) = self.pending_reviews.get(request) else { continue };
+            if !self.pending_reviews.contains_key(request) {
+                continue;
+            }
             pending = true;
-            let summary = summary.get_or_insert_with(ItemReviewSummary::default);
-            summary.requested_additional_permissions |= review.requested_additional_permissions;
-            summary.requested_network_access |= review.requested_network_access;
+            summary.get_or_insert_with(ItemReviewSummary::default);
         }
         (summary, pending)
     }
@@ -326,21 +218,6 @@ impl AnalyticsReducer {
             _ => return,
         };
         self.emit_review_event(&request_id, result, completed_at_ms, out);
-    }
-
-    pub(super) fn ingest_effective_permissions_approval_response(
-        &mut self,
-        completed_at_ms: u64,
-        request_id: RequestId,
-        response: CoreRequestPermissionsResponse,
-        out: &mut DispatchEvents,
-    ) {
-        self.emit_review_event(
-            &request_id,
-            effective_permissions_review_result(&response),
-            completed_at_ms,
-            out,
-        );
     }
 
     pub(super) fn ingest_server_request_aborted(
@@ -367,14 +244,11 @@ impl AnalyticsReducer {
         let Some(pending_review) = self.remove_pending_review(request_id) else {
             return;
         };
-        let reviewer = Reviewer::User;
         if let Some(item_key) = item_review_summary_key(&pending_review) {
             self.record_item_review_summary(
                 item_key,
-                reviewer,
                 status,
                 resolution,
-                &pending_review,
             );
         }
         let Some((connection_state, thread_state, thread_metadata)) =
@@ -396,8 +270,8 @@ impl AnalyticsReducer {
                 parent_thread_id: thread_metadata.parent_thread_id.clone(),
                 subject_kind: pending_review.subject_kind,
                 subject_name: pending_review.subject_kind.subject_name().to_owned(),
-                reviewer,
-                trigger: pending_review.trigger,
+                reviewer: "user",
+                trigger: "initial",
                 status,
                 resolution,
                 started_at_ms: pending_review.started_at_ms,
@@ -410,10 +284,8 @@ impl AnalyticsReducer {
     fn record_item_review_summary(
         &mut self,
         item_key: ToolItemKey,
-        reviewer: Reviewer,
         status: ReviewStatus,
         resolution: ReviewResolution,
-        pending_review: &PendingReviewState,
     ) {
         if self
             .turns
@@ -434,13 +306,7 @@ impl AnalyticsReducer {
             return;
         };
         summary.review_count += 1;
-        match reviewer {
-            Reviewer::User => summary.user_review_count += 1,
-        }
-        summary.final_approval_outcome = Some(final_approval_outcome(reviewer, status, resolution));
-        summary.final_failure_kind =
-            review_failure_kind(status, resolution, pending_review.trigger);
-        summary.requested_additional_permissions |= pending_review.requested_additional_permissions;
-        summary.requested_network_access |= pending_review.requested_network_access;
+        summary.final_approval_outcome = Some(final_approval_outcome(status, resolution));
+        summary.final_failure_kind = review_failure_kind(status);
     }
 }

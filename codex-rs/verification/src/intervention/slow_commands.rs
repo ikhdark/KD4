@@ -5,15 +5,13 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::assurance::tool_name;
+use codex_shell_command::launch::program_name;
 
 pub(super) const REMINDER: &str = concat!(
     "<slow_command>\n",
-    "Recent commands took substantial time. Shorten the next slow operations where practical.\n",
-    "Batch independent work safely without overloading the machine or skewing measurements.\n",
-    "About a minute per diagnostic script is a planning target, not a timeout or verification limit. Keep work intact when reliable evidence requires longer.\n",
-    "Keep all required checks and their frequency, isolation, safety and authorization limits.\n",
-    "Do not restart live work or repeat completed commands just to shorten them.\n",
+    "The commands named below took long. Do not stop, restart or repeat them because of this notice.\n",
+    "While a long command runs, go on with work that does not need its result; its completion arrives by itself. Run independent commands together unless that would distort a measurement.\n",
+    "Before the next long command, check whether a smaller one answers the same question. A run that reliable evidence needs may take as long as it takes.\n",
     "</slow_command>",
 );
 const REUSE_THE_PROGRAM: &str = "The program that a build wrote stays usable while its sources are unchanged: run it directly, and put further cases in it instead of building another one.";
@@ -50,7 +48,7 @@ impl TimedCommand {
         };
         let (program, args) = words
             .split_first()
-            .map_or((String::new(), &[][..]), |(program, args)| (tool_name(program), args));
+            .map_or((String::new(), &[][..]), |(program, args)| (program_name(program), args));
         // An inline script has no subcommand. Every one of them is the same kind.
         let subcommand = args
             .iter()

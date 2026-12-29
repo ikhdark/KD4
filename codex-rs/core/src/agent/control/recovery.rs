@@ -26,12 +26,6 @@ impl AgentControl {
     ) -> CodexResult<()> {
         let state = self.upgrade()?;
         let graph = Self::require_agent_graph(&state)?;
-        let coordinator = self.task_coordinator();
-        let retired = match (coordinator.store(), coordinator.root_session_id()) {
-            (Some(store), Some(root)) => store.retired_thread_ids(&root).await
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?,
-            _ => HashSet::new(),
-        };
         // Coverage is needed to prove absence, not to restore known children.
         // Historical gaps must not prevent recovery of an otherwise readable tree.
         // Check without waiting: resume must not stall on a certification that may never return.
@@ -82,10 +76,6 @@ impl AgentControl {
                     .map_err(|error| CodexErr::Fatal(error.to_string()))?
             };
             for child in children {
-                if retired.contains(&child.to_string()) {
-                    self.resolve_cold_descendant(child);
-                    continue;
-                }
                 if prefix.is_some_and(|prefix| !self.cold_branch_may_match(child, &parent_path, prefix)) {
                     if target.is_none() {
                         // This newly reachable edge was not visited in the
@@ -170,11 +160,7 @@ impl AgentControl {
                     Err(error) => return Err(error),
                 };
                 if !graph
-                    .has_thread_spawn_child(
-                        parent,
-                        child,
-                        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
-                    )
+                    .has_open_thread_spawn_child(parent, child)
                     .await
                     .map_err(|error| CodexErr::Fatal(error.to_string()))?
                 {
@@ -190,7 +176,8 @@ impl AgentControl {
                     .await
                 {
                     Ok(stored) => stored,
-                    Err(CodexErr::ThreadNotFound(_)) => {
+                    // `InvalidRequest` names a rollout that cannot be read.
+                    Err(CodexErr::ThreadNotFound(_) | CodexErr::InvalidRequest(_)) => {
                         // Keep the graph edge and obligation; do not resurrect an
                         // archived worker or block healthy sibling restoration.
                         self.defer_cold_descendant(child, parent, &parent_path, false);
@@ -467,11 +454,7 @@ impl AgentControl {
             .begin_cold_agent_recovery(parent, thread_id)
             .map_err(closing_is_absence)?;
         let open = Self::require_agent_graph(&state)?
-            .has_thread_spawn_child(
-                parent,
-                thread_id,
-                codex_state::DirectionalThreadSpawnEdgeStatus::Open,
-            )
+            .has_open_thread_spawn_child(parent, thread_id)
             .await
             .map_err(|error| CodexErr::Fatal(error.to_string()))?;
         if !open {

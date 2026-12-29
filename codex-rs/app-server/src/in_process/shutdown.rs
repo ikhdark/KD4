@@ -28,7 +28,6 @@ impl EmbeddedRuntime {
             outgoing_message_sender,
             delivery_failure,
             pending,
-            channel_capacity: _,
             tasks:
                 RuntimeTasks {
                     notification: mut notification_handle,

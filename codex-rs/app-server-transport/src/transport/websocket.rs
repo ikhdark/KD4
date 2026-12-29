@@ -166,40 +166,6 @@ pub async fn start_websocket_acceptor(
 ) -> IoResult<JoinHandle<()>> {
     validate_websocket_listener(bind_address, &auth_policy)?;
     let listener = TcpListener::bind(bind_address).await?;
-    start_websocket_acceptor_with_listener(
-        listener,
-        transport_event_tx,
-        shutdown_token,
-        auth_policy,
-    )
-}
-
-/// Start the production acceptor and report the address of its owned listener.
-/// Callers passing port zero can connect without a separate reservation bind.
-pub async fn start_websocket_acceptor_with_local_addr(
-    bind_address: SocketAddr,
-    transport_event_tx: ControlReserveSender<TransportEvent>,
-    shutdown_token: CancellationToken,
-    auth_policy: WebsocketAuthPolicy,
-) -> IoResult<(SocketAddr, JoinHandle<()>)> {
-    validate_websocket_listener(bind_address, &auth_policy)?;
-    let listener = TcpListener::bind(bind_address).await?;
-    let local_addr = listener.local_addr()?;
-    let handle = start_websocket_acceptor_with_listener(
-        listener,
-        transport_event_tx,
-        shutdown_token,
-        auth_policy,
-    )?;
-    Ok((local_addr, handle))
-}
-
-fn start_websocket_acceptor_with_listener(
-    listener: TcpListener,
-    transport_event_tx: ControlReserveSender<TransportEvent>,
-    shutdown_token: CancellationToken,
-    auth_policy: WebsocketAuthPolicy,
-) -> IoResult<JoinHandle<()>> {
     let local_addr = listener.local_addr()?;
     print_websocket_startup_banner(local_addr);
     info!("app-server websocket listening on ws://{local_addr}");

@@ -111,7 +111,7 @@ impl AgentTaskCoordinator {
                 let _update = update;
                 let _guard = guard;
                 let recovered = store.recover_unstarted_assignment(assignment, threshold, owner).await?;
-                if let NonproductiveRecovery::Recovered { receipt, .. } = recovered {
+                if let NonproductiveRecovery::Recovered(receipt) = recovered {
                     coordinator.mark_receipt_sealed(&receipt);
                     coordinator.forget_binding(assignment);
                 }
@@ -458,7 +458,7 @@ impl AgentTaskCoordinator {
         }
     }
 
-    fn live_terminal_dispatch_pending(&self, attempt_id: AttemptId) -> bool {
+    pub(crate) fn live_terminal_dispatch_pending(&self, attempt_id: AttemptId) -> bool {
         let bindings = self.bindings.read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         bindings.pending_terminal_dispatches.contains_key(&attempt_id)
@@ -515,12 +515,11 @@ impl AgentTaskCoordinator {
                 observed.assignment_id, observed.attempt_id, no_progress_before,
             )
             .await?;
-        if let NonproductiveRecovery::Recovered { receipt, .. } = &recovery {
+        if let NonproductiveRecovery::Recovered(receipt) = &recovery {
             self.forget_attempt_writes(receipt.attempt_id);
             self.mark_attempt_abandoned(receipt.assignment_id, receipt.attempt_id);
-        } else if matches!(recovery, NonproductiveRecovery::NotEligible)
-            && (store.has_retained_terminal_outcome(observed.attempt_id).await?
-                || self.live_terminal_dispatch_pending(observed.attempt_id))
+        } else if store.has_retained_terminal_outcome(observed.attempt_id).await?
+            || self.live_terminal_dispatch_pending(observed.attempt_id)
         {
             // SQLite may have seen custody acquired after the initial check.
             // Do not reinterpret that refusal as permission to send a nudge.
@@ -568,7 +567,7 @@ impl AgentTaskCoordinator {
             return Ok(TerminalRecovery::SettledOrPending);
         }
         let store = self.required_store()?;
-        let mut task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
+        let task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
         if self.retire_settled_attempt_writes(&binding, &task) {
             if task.current_attempt.attempt_id == binding.attempt_id
                 && let Some(publication) = host_completion.as_mut()
@@ -587,53 +586,10 @@ impl AgentTaskCoordinator {
         if retained_turn_id.is_none() && task.current_attempt.ordinal != 0 {
             return Ok(TerminalRecovery::Unattributed);
         }
-        if super::super::status::is_final(status)
-            && task
-                .validation_calls
-                .iter()
-                .any(|call| !call.status.is_terminal())
-        {
-            // A running validation lease makes settlement non-immediate. Keep
-            // the host boundary actionable without implying a receipt exists.
-            if let Some(publication) = host_completion.as_mut() {
-                publication.publish().await?;
-            }
-            if let Some(turn_id) = retained_turn_id {
-                // The exact retained outcome must win. Settle only expired
-                // validation leases; do not generate a nonproductive receipt.
-                if !store.settle_retained_terminal_validation_calls(
-                    binding.assignment_id, binding.attempt_id, turn_id,
-                ).await? {
-                    return Err(StoreError::InvalidAssignment(
-                        "retained terminal outcome is waiting for active validation leases".into(),
-                    ));
-                }
-                task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
-                if self.retire_settled_attempt_writes(&binding, &task) {
-                    return Ok(TerminalRecovery::SettledOrPending);
-                }
-            } else {
-                match store.recover_nonproductive_assignment_for_attempt(
-                    binding.assignment_id, binding.attempt_id, Utc::now(),
-                ).await? {
-                    NonproductiveRecovery::Recovered { receipt, .. } => {
-                        self.mark_receipt_sealed(&receipt);
-                        return Ok(TerminalRecovery::Sealed(receipt.assignment_id));
-                    }
-                    NonproductiveRecovery::Suspended(_) => return Ok(TerminalRecovery::SettledOrPending),
-                    NonproductiveRecovery::NotEligible => {
-                        // A durable row may have won since the original check.
-                        if self.terminal_dispatch_pending(store.as_ref(), binding.attempt_id).await? {
-                            return Ok(TerminalRecovery::SettledOrPending);
-                        }
-                    }
-                }
-            }
-        }
         let validation_call_ids = task
             .validation_calls
             .iter()
-            .filter(|call| call.attempt_id == binding.attempt_id && call.status.is_terminal())
+            .filter(|call| call.attempt_id == binding.attempt_id)
             .map(|call| call.call_id.clone())
             .collect();
         let (outcome, summary) = match status {
@@ -672,6 +628,7 @@ impl AgentTaskCoordinator {
             ),
         };
         let receipt = ReceiptDraft {
+            report_reads: None,
             status: AgentStatusClaim::NeedsMain,
             summary: format!(
                 "typed agent {agent_path}, attempt {}, stopped with execution outcome {outcome:?} without submitting a receipt: {summary}", binding.attempt_id
@@ -693,6 +650,7 @@ impl AgentTaskCoordinator {
             risks: Vec::new(),
             next_action: Some(missing_receipt_next_action(&binding)),
             host_written_paths: None,
+            host_layouts: Default::default(),
         };
         let result = if let Some(publication) = host_completion {
             publication.seal_receipt(receipt).await

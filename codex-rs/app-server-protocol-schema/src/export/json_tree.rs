@@ -27,7 +27,6 @@ use super::json_schema::filter_experimental_schema_with_metadata;
 use super::json_schema::json_schema_relative_path;
 use super::json_schema::normalize_json_schema;
 use super::json_schema::normalize_raw_schemas;
-use super::json_schema::pretty_json_value_bytes;
 use super::json_schema::prune_unreachable_local_definitions;
 use super::schema_bundle::build_flat_v2_schema;
 use super::schema_bundle::build_schema_bundle;
@@ -35,16 +34,7 @@ use super::schema_bundle::ensure_referenced_definitions_present;
 
 type JsonSchemaEmitter = fn() -> Result<RawSchemaEntry>;
 
-/// Generate exactly the JSON fixture bytes without materializing a scratch tree.
-#[doc(hidden)]
-pub fn generate_json_schema_tree(experimental_api: bool) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    generate_json_schema_values(experimental_api)?
-        .into_iter()
-        .map(|(path, value)| Ok((path, pretty_json_value_bytes(value)?)))
-        .collect()
-}
-
-pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTreeMap<PathBuf, Value>> {
+pub(super) fn generate_json_schema_values() -> Result<BTreeMap<PathBuf, Value>> {
     let envelope_emitters: Vec<JsonSchemaEmitter> = vec![
         || generate_raw_json_schema::<types::RequestId>("RequestId"),
         || generate_raw_json_schema::<types::JSONRPCMessage>("JSONRPCMessage"),
@@ -69,9 +59,9 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
         schemas.push(normalize_json_schema(entry.name, entry.schema)?);
     }
 
-    // Legacy v1 standalone roots were discarded before bundle assembly. Skip
-    // them before building their graphs, but keep v1 dependencies of the
-    // allowlisted envelopes. Each selection pass emits a standalone root
+    // Only allowlisted v1 types are standalone roots. The others are skipped
+    // here, before their graphs are built, and appear only as dependencies of
+    // the allowlisted envelopes. Each selection pass emits a standalone root
     // once per exact Rust type name, in first-registration order.
     let selected = || {
         let mut emitted = HashSet::new();
@@ -103,50 +93,44 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
     let registered_fields = experimental_fields();
     let method_types = experimental_method_types();
     let methods = experimental_methods();
-    if !experimental_api {
+    filter_experimental_schema_with_metadata(
+        &mut bundle,
+        &registered_fields,
+        &methods,
+        &method_types,
+    );
+    for value in tree.values_mut() {
         filter_experimental_schema_with_metadata(
-            &mut bundle,
+            value,
             &registered_fields,
             &methods,
             &method_types,
         );
-        for value in tree.values_mut() {
-            filter_experimental_schema_with_metadata(
-                value,
-                &registered_fields,
-                &methods,
-                &method_types,
-            );
-        }
-        for schema in tree.values_mut() {
-            prune_unreachable_local_definitions(schema);
-        }
-        for type_name in &method_types {
-            for directory in ["", "v1", "v2"] {
-                tree.remove(&Path::new(directory).join(format!("{type_name}.json")));
-            }
+    }
+    for schema in tree.values_mut() {
+        prune_unreachable_local_definitions(schema);
+    }
+    for type_name in &method_types {
+        for directory in ["", "v1", "v2"] {
+            tree.remove(&Path::new(directory).join(format!("{type_name}.json")));
         }
     }
     // Responses are independent roots, not reachable from the request
     // union. Use all retained documents and their transitive dependencies.
     // Both the mixed and flat bundle must publish the same filtered graph.
-    if !experimental_api {
-        let mut exported = HashSet::new();
-        for (path, schema) in &tree {
-            if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-                exported.insert(name);
-            }
-            for key in ["definitions", "$defs"] {
-                if let Some(defs) = schema.get(key).and_then(Value::as_object) {
-                    exported.extend(defs.keys().map(String::as_str));
-                }
-            }
+    let mut exported = HashSet::new();
+    for (path, schema) in &tree {
+        if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+            exported.insert(name);
         }
-        if let Some(defs) = bundle.get_mut("definitions").and_then(Value::as_object_mut) {
-            defs.retain(|name, _| name == "v2" || exported.contains(name.as_str()));
-            if let Some(v2) = defs.get_mut("v2").and_then(Value::as_object_mut) {
-                v2.retain(|name, _| exported.contains(name.as_str()));
-            }
+        if let Some(defs) = schema.get("definitions").and_then(Value::as_object) {
+            exported.extend(defs.keys().map(String::as_str));
+        }
+    }
+    if let Some(defs) = bundle.get_mut("definitions").and_then(Value::as_object_mut) {
+        defs.retain(|name, _| name == "v2" || exported.contains(name.as_str()));
+        if let Some(v2) = defs.get_mut("v2").and_then(Value::as_object_mut) {
+            v2.retain(|name, _| exported.contains(name.as_str()));
         }
     }
     ensure_referenced_definitions_present(&bundle, "mixed", false)?;

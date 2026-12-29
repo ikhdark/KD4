@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use codex_code_mode_protocol::CellStartError;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::host::HostResponse;
@@ -49,6 +50,13 @@ impl ConnectionDriver {
         false
     }
 
+    /// The host claimed a start that this connection cannot use.
+    fn fail_start<T>(&mut self, tx: oneshot::Sender<Result<T, CellStartError>>, reason: String) -> bool {
+        let _ = tx.send(Err(CellStartError::Unconfirmed(reason.clone())));
+        self.fail(reason);
+        false
+    }
+
     fn resume_deferred_waits(&mut self, session: &RemoteSession, cell_id: &WireCellId) -> bool {
         while let Some(wait) = self.requests.pop_ready_deferred_wait(session, cell_id) {
             if observer_gone(&wait.caller_cancellation, &wait.response_tx) {
@@ -90,8 +98,7 @@ impl ConnectionDriver {
                 runtime_tool_call_id,
                 observation,
             } => {
-                if self.capabilities.nested_parent_join
-                    && !runtime_tool_call_id.is_empty()
+                if !runtime_tool_call_id.is_empty()
                     && runtime_tool_call_id.len() <= 256
                     && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
                     && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -113,8 +120,7 @@ impl ConnectionDriver {
                 true
             }
             HostToClient::NestedParentUnavailable { session_id, cell_id, runtime_tool_call_id, reason } => {
-                if self.capabilities.nested_parent_gap
-                    && !runtime_tool_call_id.is_empty()
+                if !runtime_tool_call_id.is_empty()
                     && runtime_tool_call_id.len() <= 256
                     && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
                     && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -189,8 +195,9 @@ impl ConnectionDriver {
                     ) {
                         Ok(public_id) => public_id,
                         Err(CellAdmissionError::MissingSession) => {
-                            let _ = response_tx
-                                .send(Err("code-mode session closed during execute".to_string()));
+                            let _ = response_tx.send(Err(CellStartError::Unconfirmed(
+                                "code-mode session closed during execute".to_string(),
+                            )));
                             return true;
                         }
                         Err(CellAdmissionError::DuplicateCell) => {
@@ -199,7 +206,7 @@ impl ConnectionDriver {
                                 remote_cell_id.as_str(),
                                 session.id
                             );
-                            return self.fail_response(response_tx, reason);
+                            return self.fail_start(response_tx, reason);
                         }
                     };
                     self.requests.insert_initial_response(
@@ -239,12 +246,12 @@ impl ConnectionDriver {
                 Ok(_) => {
                     let reason = "code-mode host returned an invalid execute response".to_string();
                     on_possible_execution();
-                    return self.fail_response(response_tx, reason);
+                    return self.fail_start(response_tx, reason);
                 }
                 Err(err) => {
                     // Execute errors are pre-start refusals. A missing/invalid
                     // reply uses the conservative possible-execution callback.
-                    let _ = response_tx.send(Err(err));
+                    let _ = response_tx.send(Err(CellStartError::NotStarted(err)));
                 }
             },
             PendingRequest::Wait {
@@ -289,7 +296,7 @@ impl ConnectionDriver {
                     Err(err) => {
                         let _ = response_tx.send(Err(err.clone()));
                         if automatic {
-                            // The V1 host reports this only before admission.
+                            // The host reports this only before admission.
                             // The host's last permit may still be unwinding
                             // after its response reached us, so retry cleanup.
                             if err == REQUEST_CAPACITY {

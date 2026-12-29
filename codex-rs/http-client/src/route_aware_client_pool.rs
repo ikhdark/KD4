@@ -11,9 +11,8 @@ use tokio::time::Instant;
 
 use crate::ClientRouteClass;
 use crate::HttpClientBuilder;
-use crate::HttpClientFactory;
 use crate::OutboundProxyRoute;
-use crate::transport::TransportPreparationPhase;
+use crate::resolve_proxy_route_with_deadline;
 use crate::route_aware_redirect::MAX_REDIRECTS;
 use crate::route_aware_redirect::PreparedRedirect;
 use crate::route_aware_redirect::apply_redirect_headers;
@@ -36,7 +35,6 @@ use request_builder::RedirectFilter;
 /// Cached transports retain their TLS trust settings; recreate the pool after changing CA roots.
 #[derive(Clone)]
 pub struct RouteAwareClientPool {
-    http_client_factory: HttpClientFactory,
     route_class: ClientRouteClass,
     client_builder: HttpClientBuilder,
     clients: RouteClientCache,
@@ -66,38 +64,27 @@ impl fmt::Debug for RouteAwareClientPool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RouteAwareClientPool")
-            .field("http_client_factory", &self.http_client_factory)
             .field("route_class", &self.route_class)
             .finish_non_exhaustive()
     }
 }
 
 impl RouteAwareClientPool {
-    /// Scoped factory shared with non-HTTP transports owned by this pool's component.
-    pub fn http_client_factory(&self) -> &HttpClientFactory {
-        &self.http_client_factory
-    }
-
     pub(crate) fn configured_timeout(&self) -> Option<Duration> {
         self.client_builder.configured_timeout(None)
     }
 
     /// Creates a pool with the shared default HTTP transport settings.
-    pub fn new(http_client_factory: HttpClientFactory, route_class: ClientRouteClass) -> Self {
-        Self::with_builder(http_client_factory, route_class, HttpClientBuilder::new())
+    pub fn new() -> Self {
+        Self::with_builder(ClientRouteClass::Api, HttpClientBuilder::new())
     }
 
     /// Creates a pool whose clients limit only connection establishment.
     ///
     /// The timeout applies to every client built for a resolved route, including redirect hops.
-    pub fn with_connect_timeout(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-        connect_timeout: Duration,
-    ) -> Self {
+    pub fn with_connect_timeout(connect_timeout: Duration) -> Self {
         Self::with_builder(
-            http_client_factory,
-            route_class,
+            ClientRouteClass::Api,
             HttpClientBuilder::new().connect_timeout(connect_timeout),
         )
     }
@@ -107,7 +94,6 @@ impl RouteAwareClientPool {
     /// The builder is cloned for every resolved route, so default headers, cookie stores, custom
     /// CAs, and logging policy remain consistent while transport connections are reused.
     pub fn with_builder(
-        http_client_factory: HttpClientFactory,
         route_class: ClientRouteClass,
         client_builder: HttpClientBuilder,
     ) -> Self {
@@ -116,7 +102,6 @@ impl RouteAwareClientPool {
             client_builder.clone().without_redirects(),
         );
         Self {
-            http_client_factory,
             route_class,
             client_builder,
             clients,
@@ -124,13 +109,9 @@ impl RouteAwareClientPool {
     }
 
     /// Creates a ChatGPT Cloudflare-cookie pool without URL or response-header diagnostics.
-    pub fn with_chatgpt_cloudflare_cookies_without_request_logging(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
+    pub fn with_chatgpt_cloudflare_cookies_without_request_logging() -> Self {
         Self::with_builder(
-            http_client_factory,
-            route_class,
+            ClientRouteClass::Api,
             HttpClientBuilder::new()
                 .with_chatgpt_cloudflare_cookie_store()
                 .without_request_logging(),
@@ -156,13 +137,6 @@ impl RouteAwareClientPool {
         U: IntoUrl,
     {
         self.request(Method::POST, url)
-    }
-
-    pub fn put<U>(&self, url: U) -> RouteAwareRequestBuilder
-    where
-        U: IntoUrl,
-    {
-        self.request(Method::PUT, url)
     }
 
     pub fn delete<U>(&self, url: U) -> RouteAwareRequestBuilder
@@ -192,7 +166,6 @@ impl RouteAwareClientPool {
         mut request: reqwest::Request,
         redirect_filter: Option<RedirectFilter>,
         absolute_deadline: Option<Instant>,
-        header_deadline: Option<Instant>,
         initial_request_not_sent: &mut bool,
     ) -> Result<reqwest::Response, RouteAwareRequestError> {
         let request_method = request.method().clone();
@@ -208,16 +181,13 @@ impl RouteAwareClientPool {
             .into_iter()
             .chain(absolute_deadline)
             .min();
-        // The header budget bounds route preparation without shortening the
-        // request/body deadline set on the concrete reqwest operation.
-        let preparation_deadline = timeout_deadline.into_iter().chain(header_deadline).min();
         let mut redirects = 0;
         loop {
-            check_deadline(preparation_deadline)?;
+            check_deadline(timeout_deadline)?;
             let current_url = request.url().clone();
             validate_request_url(&current_url)?;
-            let current_route = self.resolve_route(current_url.as_str(), preparation_deadline).await?;
-            let client = self.clients.select(&current_route, preparation_deadline).await?;
+            let current_route = self.resolve_route(current_url.as_str(), timeout_deadline).await?;
+            let client = self.clients.select(&current_route, timeout_deadline).await?;
             // Only the transport may inject credentials from the selected proxy
             // authority. Caller headers cannot attest where they would be safe.
             request.headers_mut().remove(PROXY_AUTHORIZATION);
@@ -225,7 +195,7 @@ impl RouteAwareClientPool {
                 .then(|| PreparedRedirect::capture(&request));
             // Only final headers are recorded by the owning transport boundary.
             // Every concrete physical attempt is admitted after preparation.
-            check_deadline(preparation_deadline)?;
+            check_deadline(timeout_deadline)?;
             let response = client.execute_without_request_logging(request, timeout_deadline)
                 .await;
             let response = match response {
@@ -238,9 +208,6 @@ impl RouteAwareClientPool {
                     }
                     if redirects == 0 && error.is_connect() {
                         *initial_request_not_sent = true;
-                        crate::transport::record_timing(|timing| {
-                            timing.initial_request_not_sent = true;
-                        });
                     }
                     return Err(error.into());
                 }
@@ -278,28 +245,19 @@ impl RouteAwareClientPool {
         deadline: Option<Instant>,
     ) -> Result<OutboundProxyRoute, RouteAwareRequestError> {
         let start = std::time::Instant::now();
-        let result = TransportPreparationPhase::ProxyResolution
-            .start()
-            .observe(async {
-                check_deadline(deadline)?;
-                self.http_client_factory
-                    .resolve_proxy_route_with_deadline(request_url.to_string(), deadline)
-                    .await
-                    .map_err(RouteAwareRequestError::from_proxy_resolution)
-            })
-            .await;
-        if let Ok(route) = &result {
-            tracing::debug!(
-                event.name = "codex.http.proxy_resolution",
-                route = ?route,
-                destination_port = reqwest::Url::parse(request_url).ok().and_then(|url| url.port_or_known_default()),
-                duration_us = start.elapsed().as_micros() as u64,
-                provenance = "route_resolver_boundary",
-            );
-        }
-        result
+        check_deadline(deadline)?;
+        let route = resolve_proxy_route_with_deadline(request_url.to_string(), deadline)
+            .await
+            .map_err(RouteAwareRequestError::from_proxy_resolution)?;
+        tracing::debug!(
+            event.name = "codex.http.proxy_resolution",
+            route = ?route,
+            destination_port = reqwest::Url::parse(request_url).ok().and_then(|url| url.port_or_known_default()),
+            duration_us = start.elapsed().as_micros() as u64,
+            provenance = "route_resolver_boundary",
+        );
+        Ok(route)
     }
-
 }
 
 pub(crate) fn into_reqwest_url(url: impl IntoUrl) -> reqwest::Result<reqwest::Url> {

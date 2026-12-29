@@ -106,8 +106,8 @@ impl ThreadManagerState {
             });
         }
 
-        // On legacy resumes without a durable snapshot, prefer the creation
-        // owner from rollout history. The current routing parent may have
+        // Without a saved snapshot, prefer the creation owner from rollout
+        // history. The current routing parent may have
         // changed since the child first inherited its instructions.
         let inherited_thread_id = initial_history
             .get_resumed_session_sources()

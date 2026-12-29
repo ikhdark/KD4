@@ -2,7 +2,6 @@
 //! payload verification and any subsequent command admission. Command arguments
 //! are private inputs to that caller, never instructions or display text.
 
-mod claude;
 mod journal;
 mod native;
 mod timing;
@@ -38,12 +37,6 @@ fn key(v: &Value) -> &str {
     id(v).unwrap_or_default()
 }
 
-fn millis(v: &Value) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(v.as_str()?)
-        .ok()
-        .map(|t| t.timestamp_millis())
-}
-
 fn digest(s: &str) -> String {
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
@@ -71,23 +64,14 @@ fn fields(v: &Value, names: &[&str]) -> Value {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Format {
-    Kd4,
-    Claude,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
-    Interrupted,
     Declined,
     Harness,
     ToolError,
     NonzeroExit,
     PartialPaths,
-    SandboxDenied,
     Shutdown,
 }
 
@@ -192,7 +176,6 @@ impl Report {
 struct Session {
     first: Option<At>,
     last: u64,
-    format: Option<Format>,
     thread: String,
     facts: Value,
     workers: BTreeMap<String, At>,
@@ -202,7 +185,6 @@ struct Session {
     turns: BTreeMap<String, Value>,
     timing: timing::Timing,
     native: native::Native,
-    claude: claude::Claude,
 }
 
 impl Session {
@@ -247,7 +229,7 @@ impl Session {
         if self.thread.is_empty() {
             report.gap(at, "missing_thread", "");
         }
-        if self.format == Some(Format::Kd4) && self.facts["session_id"].is_null() {
+        if self.facts["session_id"].is_null() {
             report.gap(at, "missing_session_meta", &self.thread);
         }
         for (child, loc) in &self.workers {
@@ -256,16 +238,14 @@ impl Session {
             }
         }
         for (turn, facts) in &self.turns {
-            if self.format == Some(Format::Kd4) && facts["terminal_line"].is_null() {
+            if facts["terminal_line"].is_null() {
                 let line = facts["start_line"].as_u64().unwrap_or(at.line);
                 report.gap(At { line, ..at }, "turn_without_terminal", turn);
             }
         }
         self.native.finish(&self.thread, report);
-        self.claude.finish(&self.thread, report);
         self.timing.finish(&self.thread, report);
         self.facts["thread"] = self.thread.into();
-        self.facts["format"] = json!(self.format);
         self.facts["turns"] = Value::Object(self.turns.into_iter().collect());
         self.facts["workers"] = json!(self.workers);
         self.facts["journal_clocks"] = json!(self.journals);
@@ -298,39 +278,14 @@ impl Population {
             report.gap(at, "source_line_order", "");
         }
         session.last = line;
-        let format = if row.get("sessionId").is_some()
-            || matches!(
-                key(&row["type"]),
-                "assistant"
-                    | "user"
-                    | "call-started"
-                    | "api-request"
-                    | "file-history-snapshot"
-                    | "file-history-delta"
-            ) {
-            Format::Claude
-        } else if row.get("payload").is_some() {
-            Format::Kd4
+        if row.get("payload").is_some() {
+            session.kd4(at, row, report);
         } else {
             report.count("unclassified_rows");
-            return;
-        };
-        if *session.format.get_or_insert(format) != format {
-            report.gap(at, "mixed_record_formats", "");
-            return;
-        }
-        match format {
-            Format::Kd4 => session.kd4(at, row, report),
-            Format::Claude => session.claude(at, row, report),
         }
     }
 
     pub fn finish(mut self) -> Value {
-        for session in self.sessions.values_mut() {
-            if session.thread.is_empty() && session.format == Some(Format::Claude) {
-                session.thread = key(&session.facts["session_id"]).to_owned();
-            }
-        }
         let journal = self.journal.finish(&mut self.sessions, &mut self.report);
         let known = self.sessions.values().map(|s| s.thread.clone()).collect();
         let mut turns = BTreeSet::new();

@@ -17,7 +17,6 @@ pub(crate) fn release_pty_handles(pty_handles: &StdMutex<Option<PtyHandles>>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    #[cfg(windows)]
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         // ClosePseudoConsole can wait for output to drain. Leave the async
         // executor free to run the reader (or complete its cancellation).

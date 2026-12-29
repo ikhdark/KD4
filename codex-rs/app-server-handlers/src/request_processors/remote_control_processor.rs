@@ -58,7 +58,7 @@ impl RemoteControlRequestProcessor {
             handle.disable_ephemeral().await
         } else {
             handle
-                .disable_observed(app_server_client_name, Some(request_id))
+                .disable(app_server_client_name, request_id)
                 .await
                 .map_err(map_update_error)?
         };

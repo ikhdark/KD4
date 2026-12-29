@@ -24,19 +24,9 @@ pub(crate) fn applicable_scope(
         {
             return None;
         }
-        scope.historical_only += usize::from(policy.freshness == EvidenceFreshness::Historical);
         match policy.kind {
             CriterionEvidenceRequirement::ReportOnly => scope.report_only += 1,
             CriterionEvidenceRequirement::SourceInspection => scope.source_acquisition += 1,
-            CriterionEvidenceRequirement::ValidationExecution => {
-                let argv = required_command_argv(policy.required_evidence.as_deref()?)?;
-                let (program, args) = argv.split_first()?;
-                if codex_verification::assurance::check_only(program, args) {
-                    scope.check_only += 1;
-                } else {
-                    scope.execution_only += 1;
-                }
-            }
         }
     }
     Some(scope)
@@ -60,18 +50,17 @@ impl AgentTask {
             .map_or(Settlement::Recheck, Settlement::ReceiptOnly)
     }
 
-    /// Task reads already demote unmatched attempt-scoped verdicts to pending.
+    /// Task reads already demote unmatched verdicts to pending.
     pub(crate) fn assess_delegation(&self) -> DelegationCoverage {
         let gates = self.gates.iter().map(|gate| match gate.status {
             GateStatus::Pending => GateFact::Pending,
-            GateStatus::ChangesRequested | GateStatus::Failed | GateStatus::Violated => GateFact::Rejected,
+            GateStatus::ChangesRequested | GateStatus::Failed => GateFact::Rejected,
             GateStatus::Waived => GateFact::Cleared,
             GateStatus::Passed if gate.assignment_id == self.assignment.assignment_id
                 && gate.sealed_receipt_attempt_id == Some(self.current_attempt.attempt_id)
                 && gate.sealed_at.is_some() => match gate.kind {
                     GateKind::Review => GateFact::ReceiptReviewPassed,
                     GateKind::Verification => GateFact::ReceiptVerificationPassed,
-                    GateKind::Risk | GateKind::Ownership | GateKind::Mutation => GateFact::Cleared,
                 },
             GateStatus::Passed => GateFact::Cleared,
         });

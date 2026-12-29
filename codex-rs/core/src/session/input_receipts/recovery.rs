@@ -107,8 +107,7 @@ impl Session {
         Ok(())
     }
 
-    // Older steers may predate stricter attachment projection, or have
-    // crashed before image decoding. Only inspect immutable submitted bytes;
+    // A steer may have crashed before image decoding. Only inspect immutable submitted bytes;
     // never read a local image path during cold reconciliation.
     async fn steer_can_be_restored(&self, input: &[UserInput]) -> std::io::Result<bool> {
         if input.is_empty() || Self::validate_attachments(input).is_err() {
@@ -169,13 +168,8 @@ impl Session {
         // Keep its receipt retryable until the complete scan succeeds.
         let mut notified = Vec::new();
         for receipt in pending {
-            let mut migrated = false;
-            let payload = receipt.payload.as_deref().map(|data| {
-                codex_protocol::user_input::decode_stored_input::<ReceiptInput>(data, |value| {
-                    migrated = codex_protocol::user_input::discard_retired_selections(value.get_mut("input"));
-                    migrated
-                })
-            }).transpose().map_err(std::io::Error::other)?;
+            let payload = receipt.payload.as_deref().map(serde_json::from_str::<ReceiptInput>)
+                .transpose().map_err(std::io::Error::other)?;
             // A crash between recording model input and completing its UI
             // item must not consume the only remaining copy of text spans.
             // Recovered steering can belong to a later turn than admission.
@@ -195,7 +189,7 @@ impl Session {
                 {
                     let projected = match self.preserve_input_attachments(input.input.clone()).await {
                         Ok(projected) => projected,
-                        // Legacy inputs can exceed the current locator budget.
+                        // A recorded input can exceed the locator budget.
                         // This is UI repair only, not a new model admission.
                         Err(CodexErr::InvalidRequest(_)) => input.input.clone(),
                         Err(error) => return Err(std::io::Error::other(error)),
@@ -222,13 +216,13 @@ impl Session {
                 continue;
             }
             let start = receipt.kind == ReceiptKind::Start.as_str();
-            // A legacy context-only start had no prompt to record. Do not
+            // A context-only start had no prompt to record. Do not
             // synthesize a user boundary for an already completed turn.
-            let context_only = start && !migrated
+            let context_only = start
                 && payload.as_ref().is_some_and(|payload| payload.input.is_empty())
                 && history.iter().any(|item| matches!(item,
                     RolloutItem::EventMsg(EventMsg::TurnComplete(event)) if event.turn_id == receipt.turn_id));
-            // A retired-only or permanently invalid steer owns its identity
+            // A permanently invalid steer owns its identity
             // and context, but neither may run alone in a successor turn.
             if let Some(payload) = payload.as_ref()
                 && !context_only

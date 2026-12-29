@@ -136,7 +136,6 @@ impl CodeModeService {
         &self,
         identity: operation_evidence::CallIdentity<'_>,
         dispatch: Arc<crate::tools::context::ToolDispatchState>,
-        native_read_without_hooks: bool,
         recovery_arguments: Option<&JsonValue>,
     ) -> Result<(usize, bool), codex_protocol::tool_failure::ToolFailure> {
         let operation_evidence::CallIdentity {
@@ -231,7 +230,6 @@ impl CodeModeService {
                 }),
                 dispatch,
                 last_observation: None,
-                native_read_without_hooks,
             },
         );
         Ok((ordinal, recovery_only))
@@ -363,6 +361,7 @@ impl CodeModeService {
             if let Some(text) = nested_result.patch_advisory.take() {
                 metrics.post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText { text });
             }
+            metrics.returned_failures.extend(nested_result.returned_failure.take());
             metrics.nested_recovery.entry(ordinal).or_insert_with(|| {
                 serde_json::json!({
                     "call_id": nested_result.call_id, "tool_name": nested_result.tool_name,

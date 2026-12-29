@@ -81,45 +81,46 @@ pub(in crate::turn_timing) enum ToolActionClass {
 }
 
 pub(in crate::turn_timing) fn tool_action_class(tool_name: &str) -> ToolActionClass {
-    // Only known built-in namespaces carry our registration semantics. An
-    // external MCP tool with a coincidentally identical suffix is domain work.
-    let builtin = !tool_name.contains('.')
-        || ["functions.", "collaboration.", "agents."].iter().any(|prefix| tool_name.starts_with(prefix));
-    if !builtin {
-        return ToolActionClass::Domain;
-    }
-    let tool_name = tool_name.rsplit('.').next().unwrap_or(tool_name);
+    // A namespaced name is `<namespace>__<tool>`. The agent tools have a
+    // configurable namespace; an MCP tool with an equal leaf is domain work.
+    let tool_name = match tool_name.split_once("__") {
+        Some((namespace, leaf)) if namespace != "mcp" => leaf,
+        _ => tool_name,
+    };
     if matches!(
         tool_name,
         "exec"
             | "update_plan"
             | "request_user_input"
-            | "request_permissions"
             | "wait"
             | "wait_agent"
+            | "wait_for_environment"
+            | "wait_for_file"
+            | "wait_processes"
+            | "write_stdin"
             | "spawn_agent"
             | "send_message"
-            | "send_input"
             | "followup_task"
             | "list_agents"
             | "interrupt_agent"
-            | "close_agent"
-            | "resume_agent"
-            | "wait_for_environment"
-            | "write_stdin"
+            | "get_agent_task"
+            | "get_agent_partial_result"
+            | "publish_agent_partial_result"
+            | "submit_agent_receipt"
+            | "set_agent_gate"
+            | "amend_agent_task"
+            | "waive_agent_gate"
+            | "abandon_agent_task"
     ) {
         ToolActionClass::Infrastructure
-    } else if matches!(
-        tool_name,
-        "tool_search" | "list_mcp_resources"
-    ) {
+    } else if matches!(tool_name, "tool_search" | "list_mcp_resources") {
         ToolActionClass::Discovery
     } else {
         ToolActionClass::Domain
     }
 }
 
-/// Compatibility predicate for the legacy useful-action fields. Useful now
+/// Whether a call starts useful work, which
 /// means domain work: neither control plumbing nor tool-schema discovery.
 pub fn tool_counts_as_useful_first_action(tool_name: &str) -> bool {
     tool_action_class(tool_name) == ToolActionClass::Domain

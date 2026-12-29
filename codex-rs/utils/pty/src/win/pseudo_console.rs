@@ -133,7 +133,7 @@ impl PsuedoCon {
         };
         ensure!(
             result == S_OK,
-            "failed to create psuedo console: HRESULT {result}"
+            "failed to create pseudo console: HRESULT {result}"
         );
         Ok(Self {
             con,
@@ -269,7 +269,6 @@ impl PsuedoCon {
             "unified_conpty",
             crate::process_observation::ProcessRole::RequestedRoot,
             Some(pi.dwProcessId),
-            None,
         );
         job.bind_contained_root(&observation);
         // SAFETY: Successful CreateProcessW returned this new thread handle, whose sole

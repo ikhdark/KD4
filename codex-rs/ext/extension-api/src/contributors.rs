@@ -7,71 +7,22 @@ use codex_tools::ToolExecutor;
 
 use crate::ExtensionData;
 
-mod mcp;
-mod prompt;
 mod thread_lifecycle;
 
-pub use mcp::McpServerContribution;
-pub use mcp::McpServerContributionContext;
-pub use prompt::PromptFragment;
-pub use prompt::PromptSlot;
 pub use thread_lifecycle::ThreadStartInput;
 
 /// Boxed, sendable future returned by asynchronous extension contributors.
 pub type ExtensionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-// Like an async callback, keep inputs alive until the future is polled or dropped.
-fn empty_contribution<'a, T: Default + 'a>(inputs: impl Send + 'a) -> ExtensionFuture<'a, T> {
-    Box::pin(async move {
-        let _inputs = inputs;
-        T::default()
-    })
-}
-
-/// Extension contribution that resolves runtime MCP servers from host config.
+/// Extension contribution that adds developer capability texts during prompt assembly.
 ///
-/// Contributors run in registration order. Later contributions for the same
-/// name replace earlier ones. Implementations must contribute only names they
-/// own and must apply any source-specific policy before returning a server.
-/// Thread-scoped resolution exposes the host-seeded thread inputs; global
-/// resolution exposes none and must not imply a local fallback. Thread inputs
-/// are frozen for the runtime and do not include lifecycle-contributor state.
-/// Auto-discovered plugin servers are resolved by the plugin manager. A
-/// thread-selected plugin contribution must carry its own package provenance.
-pub trait McpServerContributor<C: Sync>: Send + Sync {
-    /// Stable identity used for registration provenance and conflict diagnostics.
-    fn id(&self) -> &'static str;
-
-    fn contribute<'a>(
-        &'a self,
-        context: McpServerContributionContext<'a, C>,
-    ) -> ExtensionFuture<'a, Vec<McpServerContribution>>;
-}
-
-/// Extension contribution that adds prompt fragments during prompt assembly.
-///
-/// Fragments may depend on session and thread state, not on turn-local state.
+/// The texts may depend on session and thread state, not on turn-local state.
 pub trait ContextContributor: Send + Sync {
-    /// Read-only preview for hosts that estimate context before a turn.
-    ///
-    /// Estimation must not mutate extension state, consume pending work, emit events, or schedule
-    /// follow-up work. The default is valid only when `contribute_thread_context` is side-effect-free;
-    /// otherwise implementations must override this method while preserving accurate accounting.
-    fn estimate_thread_context<'a>(
-        &'a self,
-        session_store: &'a ExtensionData,
-        thread_store: &'a ExtensionData,
-    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        self.contribute_thread_context(session_store, thread_store)
-    }
-
     fn contribute_thread_context<'a>(
         &'a self,
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
-    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        empty_contribution((self, session_store, thread_store))
-    }
+    ) -> ExtensionFuture<'a, Vec<String>>;
 }
 
 /// Contributor for host-owned thread lifecycle gates.
@@ -84,9 +35,7 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
     /// Startup callbacks share a 30-second host phase budget. They must yield
     /// cooperatively and be cancellation safe: timeout or panic fails thread
     /// initialization. Keep external cleanup owned when this future is dropped.
-    fn on_thread_start<'a>(&'a self, input: ThreadStartInput<'a, C>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
+    fn on_thread_start<'a>(&'a self, input: ThreadStartInput<'a, C>) -> ExtensionFuture<'a, ()>;
 }
 
 /// Contributor for host-owned configuration changes.
@@ -97,12 +46,10 @@ pub trait ConfigContributor<C>: Send + Sync {
     /// Called after the host commits a changed thread configuration.
     fn on_config_changed(
         &self,
-        _session_store: &ExtensionData,
-        _thread_store: &ExtensionData,
-        _previous_config: &C,
-        _new_config: &C,
-    ) {
-    }
+        thread_store: &ExtensionData,
+        previous_config: &C,
+        new_config: &C,
+    );
 }
 
 /// One coherent executor catalog and the identity describing that catalog.

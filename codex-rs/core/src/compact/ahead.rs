@@ -1,7 +1,7 @@
 //! Prepare a compaction checkpoint beside the turn, before the window is full.
 //!
-//! The provider writes a checkpoint for about a minute, and the turn used to
-//! stand still for all of it. When little room is left and a summary will cost
+//! The provider writes a checkpoint for about a minute, and a turn that waits
+//! for it stands still. When little room is left and a summary will cost
 //! less than retiring old tool results, the request starts early, from a settled snapshot
 //! and on its own connection, while the turn goes on. The checkpoint replaces
 //! exactly that snapshot; everything recorded since follows it unchanged.

@@ -8,8 +8,6 @@ pub(in crate::local) struct DurableWakePoller {
     subscriptions: Arc<WakeSubscriptions>,
     waiter_count: AtomicUsize,
     active: watch::Sender<bool>,
-    pub(in crate::local) shutdown: watch::Sender<bool>,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl DurableWakePoller {
@@ -19,25 +17,15 @@ impl DurableWakePoller {
         watermark: i64,
     ) -> Arc<Self> {
         let (active, mut active_rx) = watch::channel(false);
-        let (shutdown, mut shutdown_rx) = watch::channel(false);
         let subscriptions = Arc::new(WakeSubscriptions::default());
         let task_subscriptions = Arc::clone(&subscriptions);
         let mut local_wake = wake_revision.subscribe();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut watermark = watermark;
             loop {
                 while !*active_rx.borrow() {
-                    tokio::select! {
-                        changed = active_rx.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                        }
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_err() || *shutdown_rx.borrow() {
-                                return;
-                            }
-                        }
+                    if active_rx.changed().await.is_err() {
+                        return;
                     }
                 }
 
@@ -47,12 +35,6 @@ impl DurableWakePoller {
                             return;
                         }
                         true
-                    }
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            return;
-                        }
-                        continue;
                     }
                     changed = local_wake.changed() => {
                         if changed.is_err() {
@@ -86,8 +68,6 @@ impl DurableWakePoller {
             subscriptions,
             waiter_count: AtomicUsize::new(0),
             active,
-            shutdown,
-            task: Mutex::new(Some(task)),
         })
     }
 
@@ -100,14 +80,6 @@ impl DurableWakePoller {
             poller: Arc::clone(self),
             root: root.into(),
             wake_rx,
-        }
-    }
-
-    pub(in crate::local) async fn close(&self) {
-        self.shutdown.send_replace(true);
-        let task = self.task.lock().ok().and_then(|mut task| task.take());
-        if let Some(task) = task {
-            let _ = task.await;
         }
     }
 }

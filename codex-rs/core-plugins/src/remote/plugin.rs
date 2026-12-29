@@ -28,13 +28,11 @@ use std::ops::ControlFlow;
 pub async fn fetch_remote_plugin_detail(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    marketplace_name: &str,
     plugin_id: &str,
 ) -> Result<RemotePluginDetail, RemotePluginCatalogError> {
     fetch_remote_plugin_detail_with_download_url_option(
         config,
         auth,
-        marketplace_name,
         plugin_id,
         /*include_download_urls*/ false,
     )
@@ -57,13 +55,11 @@ pub async fn fetch_remote_plugin_share_context(
 pub async fn fetch_remote_plugin_detail_with_download_urls(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    marketplace_name: &str,
     plugin_id: &str,
 ) -> Result<RemotePluginDetail, RemotePluginCatalogError> {
     fetch_remote_plugin_detail_with_download_url_option(
         config,
         auth,
-        marketplace_name,
         plugin_id,
         /*include_download_urls*/ true,
     )
@@ -73,7 +69,6 @@ pub async fn fetch_remote_plugin_detail_with_download_urls(
 async fn fetch_remote_plugin_detail_with_download_url_option(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    _marketplace_name: &str,
     plugin_id: &str,
     include_download_urls: bool,
 ) -> Result<RemotePluginDetail, RemotePluginCatalogError> {
@@ -81,10 +76,6 @@ async fn fetch_remote_plugin_detail_with_download_url_option(
     let plugin = fetch_plugin_detail(config, auth, plugin_id, include_download_urls).await?;
     let scope = plugin.scope;
     let marketplace_name = remote_plugin_canonical_marketplace_name(&plugin)?.to_string();
-    // Remote plugin IDs uniquely identify remote plugins, so the caller-provided
-    // marketplace name is not validated here. The backend detail response is the
-    // source of truth for the plugin's actual scope/marketplace.
-
     build_remote_plugin_detail(config, auth, scope, marketplace_name, plugin_id, plugin).await
 }
 
@@ -123,7 +114,6 @@ async fn build_remote_plugin_detail(
 
     Ok(RemotePluginDetail {
         marketplace_name,
-        marketplace_display_name: scope.marketplace_display_name().to_string(),
         summary: build_remote_plugin_summary(&plugin, installed_plugin.as_ref())?,
         share_url: plugin.share_url,
         description: non_empty_string(Some(&plugin.release.description)),

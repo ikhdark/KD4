@@ -5,7 +5,6 @@ use crate::context::world_state::WorldStateSnapshot;
 use codex_conversation::plan_store::RestoredPlanLineage;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use std::collections::HashMap;
-use uuid::Uuid;
 
 mod history_replay;
 mod output_success;
@@ -58,10 +57,8 @@ pub(super) struct RolloutReconstruction {
     pub(super) world_state_baseline: Option<WorldStateSnapshot>,
     pub(super) additional_context: crate::state::AdditionalContextStore,
     pub(super) repository_sources: Option<serde_json::Value>,
-    pub(super) window_number: u64,
-    pub(super) first_window_id: Option<Uuid>,
-    pub(super) previous_window_id: Option<Uuid>,
-    pub(super) window_id: Option<Uuid>,
+    /// None when a damaged source holds neither a header nor a checkpoint.
+    pub(super) window: Option<ReconstructedWindow>,
     /// Input of the current window's first metered request.
     pub(super) window_first_input: Option<crate::state::FirstRequestInput>,
 }
@@ -107,11 +104,9 @@ impl Session {
         // are both known; then replay only the buffered surviving tail forward to preserve exact
         // history semantics.
         let initial_window = rollout_items.iter().find_map(|item| match item {
-            RolloutItem::SessionMeta(session_meta) => session_meta
-                .meta
-                .context_window
-                .as_ref()
-                .and_then(reconstructed_window_from_session_context_window),
+            RolloutItem::SessionMeta(session_meta) => {
+                reconstructed_window_from_session_context_window(&session_meta.meta.context_window)
+            }
             _ => None,
         });
         let source_index = SourceIndex::scan(rollout_items);
@@ -150,12 +145,6 @@ impl Session {
 
         let world_state_baseline = replay_world_state(world_state_replay);
 
-        let window = window.or(initial_window).unwrap_or(ReconstructedWindow {
-            number: 0,
-            first_id: None,
-            previous_id: None,
-            id: None,
-        });
         let generations = history.reasoning_generations();
         let reasoning_estimates = reasoning.estimates(&history, &generations);
         let reasoning_generations = generations
@@ -167,10 +156,6 @@ impl Session {
             .collect();
         let mut history = history.into_raw_items();
         history.retain(|item| !codex_rollout::is_rollout_reconstruction_notice(item));
-        // Both old checkpoints and later appended generations use these positions.
-        for item in &mut history {
-            crate::stable_context::retire_replayed_instructions(item);
-        }
         let recovery_history_index = history.len();
         if let Some(notice) = reconstruction_notice {
             history.push(notice.clone());
@@ -182,14 +167,10 @@ impl Session {
             &mut plan,
         );
         let unrecorded_notices =
-            append_plan_gap_notice(&mut history, source_index.review_marker_gap, plan_lineage.as_ref())
+            append_plan_gap_notice(&mut history, plan_lineage.as_ref())
                 .into_iter().collect();
         if recovery_marker_retained && let Some((_, marker)) = recovery_marker {
-            crate::context::append_replayed_work(
-                marker,
-                &history[..recovery_history_index],
-                plan.as_ref(),
-            );
+            crate::context::append_replayed_plan(marker, plan.as_ref());
             history.insert(recovery_history_index, marker.clone());
         }
         let additional_context = additional_context_state
@@ -208,10 +189,7 @@ impl Session {
             world_state_baseline,
             additional_context,
             repository_sources,
-            window_number: window.number,
-            first_window_id: window.first_id,
-            previous_window_id: window.previous_id,
-            window_id: window.id,
+            window: window.or(initial_window),
             window_first_input: window_baseline::first_observed_input(rollout_suffix),
         }
     }

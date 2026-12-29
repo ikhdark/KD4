@@ -17,17 +17,11 @@ use commands::plain_command_source_dependencies;
 
 pub const UNSETTLED_TOOLS_LOCATOR_PREFIX: &str = "context:unsettled-tools/";
 
-/// No tool has this name any more. Stored history still holds its results, and
-/// their unknown scope must keep ending with the next edit.
-const RETIRED_CARGO_TEST_TOOL: &str = "cargo_test";
-
 pub fn tool_observes_workspace(tool_identity: &str) -> bool {
     matches!(
         tool_identity,
         "exec_command"
-            | "unified_exec"
             | "write_stdin"
-            | RETIRED_CARGO_TEST_TOOL
             | "read_file"
             | "list_files"
     )
@@ -41,8 +35,8 @@ pub struct WorkspaceCallClassification {
     pub source_scope_complete: bool,
 }
 
-/// Use the frozen selected executor's cwd. Native expansion requires the caller
-/// to prove host-native filesystem custody and full read authority; otherwise
+/// Use the frozen cwd. Native expansion requires the caller to prove a ready
+/// workspace and full read authority; otherwise
 /// dependency scope stays unknown without changing pure mutation classification.
 pub fn classify_workspace_tool_call(
     tool_identity: &str,
@@ -123,12 +117,7 @@ pub async fn classify_workspace_tool_call_at_admission(
     .then(|| workspace_call_arguments(&payload));
     if let Some(Some(arguments)) = arguments.as_ref() {
         let inline = match tool_identity.as_str() {
-            "read_file" => {
-                arguments
-                    .get("environment_id")
-                    .is_none_or(serde_json::Value::is_null)
-                    && !workspace_call_observes_from_arguments("read_file", Some(arguments))
-            }
+            "read_file" => !workspace_call_observes_from_arguments("read_file", Some(arguments)),
             "write_stdin" => {
                 // Process control and polls need no shell analysis. A poll
                 // still follows the existing conservative workspace observation.
@@ -252,8 +241,8 @@ fn workspace_call_observes_from_arguments(
     // An uncertain command can read repository files. Only a known writer
     // can skip observation; mutation tracking still handles uncertain writes.
     !matches!(
-        codex_command_analysis::command_mutation::command_mutation(&command, None),
-        codex_command_analysis::command_mutation::CommandMutation::KnownMutation { .. }
+        codex_command_analysis::command_mutation::command_mutation(&command),
+        codex_command_analysis::command_mutation::CommandMutation::KnownMutation
     ) && !codex_command_analysis::command_mutation::command_reads_repository_history(&command)
 }
 
@@ -316,14 +305,6 @@ fn source_dependencies_from_arguments(
         if is_non_workspace_locator(path) {
             return BTreeSet::new();
         }
-        // A selected environment can have a different cwd or path convention.
-        // Keep its evidence conservative until classification has that context.
-        if arguments
-            .get("environment_id")
-            .is_some_and(|id| !id.is_null())
-        {
-            return BTreeSet::new();
-        }
         return codex_utils_path_uri::PathUri::from_host_native_path(cwd)
             .ok()
             .and_then(|cwd| cwd.join(path).ok())
@@ -332,26 +313,21 @@ fn source_dependencies_from_arguments(
                 // A missing exploratory Rust path may consult declarations
                 // and a sibling crate. Reserve their scope before dispatch;
                 // ordinary reads keep their single-file dependency.
-                let intent = arguments.get("intent").and_then(|v| v.as_str())
-                    .and_then(codex_protocol::artifact::ReadIntent::from_wire);
                 if tool_identity == "read_file"
                     && path.as_path().extension().is_some_and(|ext| ext == "rs")
                     && path.as_path().starts_with(cwd)
-                    && codex_protocol::artifact::ReadIntent::permits_module_lookup(intent)
-                    && arguments.get("force_fresh").and_then(serde_json::Value::as_bool) != Some(true)
-                    && ["if_source_hash", "if_file_revision", "revision", "encoding"].iter()
+                    && ["intent", "if_source_hash", "if_file_revision", "revision", "encoding"].iter()
                         .all(|key| arguments.get(*key).is_none_or(serde_json::Value::is_null))
-                    && match arguments.get("selectors").and_then(|v| v.as_array()) {
-                        None => intent == Some(codex_protocol::artifact::ReadIntent::Browse),
-                        Some(items) => !items.is_empty() && items.iter().all(|item| {
+                    && arguments.get("selectors").and_then(|v| v.as_array()).is_some_and(|items| {
+                        !items.is_empty() && items.iter().all(|item| {
                             match item.get("kind").and_then(|kind| kind.as_str()) {
-                                Some("symbol" | "outline") => true,
+                                Some("symbol") => true,
                                 Some("section") => item["id"] == "outline",
                                 Some("search") => item.get("start_byte").is_none_or(|v| v == 0),
                                 _ => false,
                             }
-                        }),
-                    }
+                        })
+                    })
                     && std::fs::symlink_metadata(path.as_path())
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                 {
@@ -363,10 +339,6 @@ fn source_dependencies_from_arguments(
                 )])
             })
             .unwrap_or_default();
-    }
-    if tool_identity == RETIRED_CARGO_TEST_TOOL {
-        *source_scope_complete = false;
-        return BTreeSet::new();
     }
     if let Some((command, shell_string)) = dependency_search_command(arguments) {
         use codex_command_analysis::command_preflight::CommandSyntax;
@@ -471,8 +443,7 @@ fn dependency_command(arguments: &serde_json::Value) -> Option<(Vec<String>, boo
                     .map(|command| (command, false));
             }
             Some(serde_json::Value::String(command))
-                if !arguments.get("shell").is_some_and(|shell| !shell.is_null())
-                    && !command.chars().any(|ch| {
+                if !command.chars().any(|ch| {
                         matches!(
                             ch,
                             '|' | ';' | '&' | '>' | '<' | '"' | '\'' | '`' | '\n' | '\r'
@@ -496,11 +467,6 @@ fn dependency_search_command(arguments: &serde_json::Value) -> Option<(Vec<Strin
 }
 
 fn dependency_shell_command(arguments: &serde_json::Value) -> Option<Vec<String>> {
-    // Recorded calls may predate the removal of the shell selector. Do not
-    // certify their source or mutation scope under a different grammar.
-    if arguments.get("shell").is_some_and(|shell| !shell.is_null()) {
-        return None;
-    }
     let script = arguments
         .get("command")
         .or_else(|| arguments.get("cmd"))

@@ -23,8 +23,6 @@ pub(crate) async fn spawn_native(
         args,
         cwd,
         env,
-        arg0: &None,
-        inherited_fds: &[],
         terminal,
         pipe_stdin: stream_stdin,
     }
@@ -164,9 +162,9 @@ pub(crate) async fn recover_unobserved_process_exit(session: &Arc<ProcessHandle>
                     }
                     can_terminate = error.kind() != std::io::ErrorKind::Unsupported;
                     if !can_terminate && session.exit_observation_lost() {
-                        // Unix ECHILD disarms numeric group control permanently:
-                        // signalling a recycled PID/PGID would be unsafe. Keep
-                        // the owner and reservation until the server is torn down.
+                        // The native control was released without a receipt, so
+                        // nothing is left to signal. Keep the owner and
+                        // reservation until the server is torn down.
                         return std::future::pending().await;
                     }
                 }

@@ -12,13 +12,8 @@ pub async fn remint_tool_history_state_for_fork(
     codex_home: &std::path::Path,
     source_thread_id: &str,
     target_thread_id: &str,
-    mut state: ToolHistoryState,
+    state: ToolHistoryState,
 ) -> Result<(ToolHistoryState, usize), String> {
-    state.shorten_operation_attempts();
-    // The locators name a file of the source thread.
-    for attempts in state.operation_attempts.values_mut() {
-        attempts.drop_archive_locators();
-    }
     let workspace_evidence = state.workspace_evidence;
     let mut code_mode_nested_evidence = state.code_mode_nested_evidence;
     let mut reminted_identities = BTreeSet::<(String, u64, String)>::new();
@@ -97,7 +92,6 @@ pub async fn remint_tool_history_state_for_fork(
         exposed_representations: state.exposed_representations,
         retired_failure_pins: state.retired_failure_pins,
         recovered_call_ids: state.recovered_call_ids,
-        recovered_ranges: state.recovered_ranges,
         recovered_artifacts,
         workspace_evidence,
         code_mode_nested_evidence,

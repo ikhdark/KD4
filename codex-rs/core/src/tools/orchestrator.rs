@@ -11,11 +11,8 @@ use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
-use crate::tools::sandboxing::command_permission_profile;
-use crate::tools::sandboxing::default_exec_approval_requirement;
 use codex_hooks::PermissionRequestDecision;
 use codex_otel::ToolDecisionSource;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -24,23 +21,13 @@ pub(super) const REJECTED_BY_USER: &str = "rejected by user";
 
 pub(crate) struct ToolOrchestrator;
 
-pub(crate) struct OrchestratorRunResult<Out> {
-    pub output: Out,
-}
-
 impl ToolOrchestrator {
-    pub fn new() -> Self {
-        Self
-    }
-
     pub async fn run<Rq, Out, T>(
-        &mut self,
         tool: &mut T,
         req: &Rq,
         tool_ctx: &ToolCtx,
         turn_ctx: &crate::session::turn_context::TurnContext,
-        approval_policy: AskForApproval,
-    ) -> Result<OrchestratorRunResult<Out>, ToolError>
+    ) -> Result<Out, ToolError>
     where
         T: ToolRuntime<Rq, Out>,
     {
@@ -48,15 +35,7 @@ impl ToolOrchestrator {
         let otel_tn = flat_tool_name(&tool_ctx.tool_name).into_owned();
         let otel_ci = &tool_ctx.call_id;
 
-        // Root and worker commands share the inherited turn permissions and the
-        // same approval and managed-policy path.
-        let permissions = command_permission_profile(turn_ctx);
-
-        // 1) Approval. Existing prohibitions and approval policy remain in force.
-        let requirement = tool.exec_approval_requirement(req).unwrap_or_else(|| {
-            default_exec_approval_requirement(approval_policy, &permissions.file_system_sandbox_policy())
-        });
-        match &requirement {
+        match tool.exec_approval_requirement(req) {
             ExecApprovalRequirement::Skip { .. } => {
                 otel.tool_decision(
                     &otel_tn,
@@ -78,7 +57,6 @@ impl ToolOrchestrator {
                     turn: &tool_ctx.turn,
                     call_id: &tool_ctx.call_id,
                     retry_reason: reason.clone(),
-                    network_approval_context: None,
                 };
                 let decision = Self::request_approval(
                     tool,
@@ -94,11 +72,10 @@ impl ToolOrchestrator {
             }
         }
 
-        // Approval and effective policy admission are independent gates.
         let timing = tool_ctx.turn.turn_timing_state.begin_tool_execution();
-        let result = tool.run(req, &permissions, tool_ctx).await;
+        let result = tool.run(req, tool_ctx).await;
         drop(timing);
-        result.map(|output| OrchestratorRunResult { output })
+        result
     }
 
     // PermissionRequest hooks take top precedence for answering approval
@@ -168,14 +145,6 @@ impl ToolOrchestrator {
             ReviewDecision::Approved
             | ReviewDecision::ApprovedExecpolicyAmendment { .. }
             | ReviewDecision::ApprovedForSession => Ok(()),
-            ReviewDecision::NetworkPolicyAmendment { .. } => {
-                let mut failure = ToolFailure::no_effects(
-                    ToolFailureCode::RequiredOperationBlocked,
-                    "managed network proxy support was removed; network policy amendments cannot be enforced",
-                );
-                failure.details = Some(serde_json::json!({"unavailable": crate::tools::registry::ToolUnavailableReason::NetworkPolicyAmendment}));
-                Err(ToolError::ApprovalRefused(Box::new(failure)))
-            }
         }
     }
 }

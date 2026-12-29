@@ -52,7 +52,8 @@ impl PendingSteer {
 
 enum SteerTarget {
     Guarded { submission_id: String, revision: u64 },
-    Legacy {
+    /// Found by the message ID the client gave the queued submission.
+    ByMessage {
         item: QueueContent<QueuedSubmission>,
         execution_input: Option<QueueContent<Vec<V2UserInput>>>,
     },
@@ -75,7 +76,7 @@ impl ThreadQueueRequestProcessor {
             _ => return Err(invalid_params("queuedSubmissionId and expectedRevision must be supplied together")),
         }
 
-        // Legacy clients can also steer directly. A guarded transfer above
+        // Any other steer may still name a queued submission. A guarded transfer above
         // must never fall through to that path, even after deletion.
         let (Some(db), Ok(id), Some(client_id)) = (
             self.state_db.as_ref(),
@@ -108,7 +109,7 @@ impl ThreadQueueRequestProcessor {
             return self.turn_processor.turn_steer(request_id, params).await;
         };
         // A same-path local image edit can change only the sealed input.
-        let target = SteerTarget::Legacy {
+        let target = SteerTarget::ByMessage {
             item: item.clone(),
             execution_input: snapshot.execution_inputs.get(&item.id).cloned(),
         };
@@ -181,7 +182,7 @@ impl ThreadQueueRequestProcessor {
                 params.additional_context.clone_from(&item.additional_context);
                 item.clone()
             }
-            SteerTarget::Legacy { item, execution_input } => {
+            SteerTarget::ByMessage { item, execution_input } => {
                 if queue.accepted.iter().any(|receipt| {
                     receipt.0.queued_submission_id == item.id
                         && receipt.0.steered

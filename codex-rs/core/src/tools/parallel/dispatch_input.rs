@@ -7,7 +7,6 @@ use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use codex_tools::ToolName;
 
 use crate::FunctionCallError;
-use crate::elicitation::PendingDispatch;
 use crate::tools::context::ToolInvocation;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::parallel::dispatch_task::DispatchTask;
@@ -16,7 +15,6 @@ use crate::tools::parallel::workspace_classification::WorkspaceAdmission;
 use crate::tools::parallel::workspace_classification::classify_workspace_call_at_admission;
 use crate::tools::parallel::workspace_classification::native_file_classification;
 use crate::tools::parallel::workspace_hooks::HOOK_USER_INTENT;
-use crate::tools::parallel::workspace_hooks::PRE_HOOK_DISPATCH;
 use crate::tools::router::ToolCall;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 
@@ -28,8 +26,6 @@ pub(super) struct SettledDispatchInput {
     pub(super) command_access: CommandWorkspaceAccess,
     pub(super) workspace_admission_classification: crate::tool_history::WorkspaceCallClassification,
     pub(super) native_additions: Option<Vec<PathBuf>>,
-    /// Reserved when the hook returned, and held until the handler is dispatched.
-    pub(super) pending_dispatch: Option<PendingDispatch>,
 }
 
 impl DispatchTask {
@@ -72,7 +68,7 @@ impl DispatchTask {
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some((workspace_admission_classification.clone(), None));
         }
-        let (evidence_call, hook_notice) = PRE_HOOK_DISPATCH.scope((), HOOK_USER_INTENT
+        let (evidence_call, hook_notice) = HOOK_USER_INTENT
             .scope(
                 code_mode_user_intent.clone(),
                 scope_tool_dispatch_timing(
@@ -90,9 +86,8 @@ impl DispatchTask {
                         payload: dispatch_call.payload,
                     }, dispatch_state),
                 ),
-            ))
+            )
             .await?;
-        let pending_dispatch = Some(session.services.elicitations.reserve_dispatch().await);
         let hook_rewrote_input = hook_notice.is_some();
         let admission_tool_name = router.semantic_tool_name(&evidence_call.tool_name);
         if hook_rewrote_input {
@@ -135,7 +130,6 @@ impl DispatchTask {
             command_access,
             workspace_admission_classification,
             native_additions,
-            pending_dispatch,
         })
     }
 }

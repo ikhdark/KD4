@@ -50,9 +50,6 @@ pub(crate) enum SearchBudget<'a> {
     SelectorBytes(usize),
 }
 
-// Reuse the exact matcher, coordinates, hydration and pagination for plain logs.
-// The caller bounds and pins this one observation; its legacy status is not an
-// authenticated producer receipt, so it must not enter the count cache.
 pub(crate) fn search_argument_error(selector: &ToolOutputSelector, retained_bytes: u64) -> Option<String> {
     let ToolOutputSelector::Search { query, max_results, start_byte, .. } = selector else {
         unreachable!("{SEARCH_SELECTOR_REQUIRED}");

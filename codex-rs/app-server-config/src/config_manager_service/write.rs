@@ -85,9 +85,7 @@ impl ConfigManager {
         expected_version: Option<String>,
         edits: Vec<(String, JsonValue, MergeStrategy)>,
     ) -> Result<ConfigWriteResponse, ConfigManagerError> {
-        let allowed_path = self
-            .user_config_path()
-            .map_err(|err| ConfigManagerError::io(USER_CONFIG_PATH_UNRESOLVED, err))?;
+        let allowed_path = self.user_config_path();
         let provided_path = match file_path {
             Some(path) => AbsolutePathBuf::from_absolute_path(PathBuf::from(path))
                 .map_err(|err| ConfigManagerError::io(USER_CONFIG_PATH_UNRESOLVED, err))?,
@@ -101,8 +99,8 @@ impl ConfigManager {
             ));
         }
 
-        // Capture the exact on-disk representation before loading the migrated
-        // config layer. The client version fingerprints the loader's projection,
+        // Capture the exact on-disk representation before loading the config
+        // layer. The client version fingerprints the loader's projection,
         // while the atomic writer compares the raw TOML under its file lock.
         // Feature normalization preserves intent against the latest document.
         // Reject an intervening write rather than validate/report an older view.
@@ -163,8 +161,7 @@ impl ConfigManager {
         }
 
         // hooks/list returns an opaque declaration/content approval value for plugin
-        // hooks. Split it on persistence so declaration-only readers still recognize
-        // the declaration approval and the content approval is kept separately.
+        // hooks. Hook discovery compares the declaration and the content separately.
         if let Some(states) = user_config
             .get_mut("hooks")
             .and_then(|hooks| hooks.get_mut("state"))
@@ -213,6 +210,8 @@ impl ConfigManager {
         let effective_config = validate_config(updated_layers.effective_config())
             .map_err(ConfigManagerError::invalid_config)?;
         codex_core::config::validate_runtime_settings(&effective_config)
+            .map_err(ConfigManagerError::invalid_config)?;
+        codex_core::config::validate_default_permissions(&effective_config, layers.requirements_toml())
             .map_err(ConfigManagerError::invalid_config)?;
 
         let builder = ConfigEditsBuilder::for_config_path(allowed_path.as_path())
@@ -443,9 +442,9 @@ fn override_message(layer: &ConfigLayerSource) -> String {
         ConfigLayerSource::User { file, .. } => {
             format!("Overridden by user config: {}", file.display())
         }
-        ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => {
+        ConfigLayerSource::ManagedConfigToml { file } => {
             format!(
-                "Overridden by legacy managed_config.toml: {}",
+                "Overridden by managed_config.toml: {}",
                 file.display()
             )
         }

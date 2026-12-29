@@ -66,13 +66,7 @@ impl RemoteControlConnectionAuth {
         let mut headers = HeaderMap::new();
         codex_model_provider::auth_provider_from_auth(auth)
             .try_add_auth_headers(&mut headers)
-            .map_err(|error| {
-                let kind = match &error {
-                    codex_api::AuthError::Build(_) => ErrorKind::InvalidInput,
-                    codex_api::AuthError::Transient(_) => ErrorKind::WouldBlock,
-                };
-                io::Error::new(kind, error)
-            })?;
+            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
         headers.insert(
             REMOTE_CONTROL_ACCOUNT_ID_HEADER,
             HeaderValue::from_str(&self.account_id).map_err(|err| {

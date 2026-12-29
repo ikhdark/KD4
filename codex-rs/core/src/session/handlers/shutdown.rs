@@ -379,11 +379,6 @@ pub(super) async fn shutdown_thread_persistence(
                     } else {
                         result
                     };
-                    if result.is_ok() {
-                        // Only a positive producer/append/writer receipt releases
-                        // the generation's session resource locks.
-                        sess.services.agent_control.registry().resource_locks.release_session(&sess);
-                    }
                     *sess.persistence_retirement_result.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
                     return result;

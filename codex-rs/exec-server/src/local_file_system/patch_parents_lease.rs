@@ -2,7 +2,7 @@
 
 use tokio::io;
 
-use crate::ExecutorFileSystemFuture;
+use codex_file_system::ExecutorFileSystemFuture;
 use crate::PatchParentsLease;
 
 pub(super) struct LocalPatchParentsLease {

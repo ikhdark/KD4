@@ -86,7 +86,7 @@ pub(in crate::tools::handlers) fn binding(patch: String, snapshot: &TurnEnvironm
     let environments = snapshot
         .primary()
         .map(|workspace| {
-            json!({"id": workspace.environment_id, "owner": LOCAL_RECEIPT_OWNER, "cwd": workspace.cwd()})
+            json!({"id": codex_protocol::items::LOCAL_ENVIRONMENT_ID, "owner": LOCAL_RECEIPT_OWNER, "cwd": workspace.cwd()})
         })
         .into_iter()
         .collect();
@@ -120,11 +120,10 @@ impl NativeCheckpoint {
         output: &str,
         applied: bool,
         delta: &codex_apply_patch::AppliedPatchDelta,
-        environment: &str,
         failure: Option<codex_protocol::tool_failure::ToolFailure>,
     ) -> Result<(), FunctionCallError> {
         let mut receipt = crate::tools::context::ApplyPatchToolOutput::from_delta(
-            output.to_owned(), applied, delta, self.operation_id.clone(), Some(environment.to_owned()),
+            output.to_owned(), applied, delta, self.operation_id.clone(),
         );
         if let Some(failure) = failure {
             receipt = receipt.with_failure(failure);
@@ -413,7 +412,7 @@ fn inline_receipt_suffix(seal: &str) -> String {
 }
 
 // Bind the terminal payload to the journal's thread/operation namespace.
-// Legacy unsealed records remain readable; this is not an authenticity claim.
+// This is not an authenticity claim.
 fn inline_receipt_sha256(key: &str, payload: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(b"patch-inline-receipt-v1\0");

@@ -1,4 +1,4 @@
-//! Opens, closes and shares one store handle: LocalAgentTaskStore, initialize, close, the wake revision, the trace target.
+//! Opens and shares one store handle: LocalAgentTaskStore, initialize, the wake revision, the trace target.
 
 mod admission;
 mod assignment_records;
@@ -8,38 +8,28 @@ mod bindings;
 mod capsules;
 mod dependencies;
 mod dependency_readiness;
-mod edit_intents;
 mod followup_coverage;
 mod gates;
+mod inspection_records;
 mod nonproductive_recovery;
 mod observations;
 mod partial_results;
 mod persisted_values;
-mod plan_worker_proofs;
 mod receipts;
 mod source_inspection;
 mod source_writes;
 mod task_reads;
 mod terminal_outcomes;
-mod validation;
 mod wake;
 mod workspace_actors;
 
-pub use edit_intents::{EditIntent, EditIntentRegion, EditIntentRequest, EditIntentWarning};
 pub use followup_coverage::{FollowupCoverage, FollowupSettlement, FollowupStatus};
 pub use partial_results::AgentPartialResult;
 pub use partial_results::PartialResultDraft;
 pub use partial_results::PartialResultSource;
 pub use partial_results::PartialResultStatus;
-pub use dependency_readiness::AcceptanceObservation;
-pub use dependency_readiness::AcceptanceReadiness;
-pub use dependency_readiness::AcceptanceSubscription;
-pub use dependency_readiness::AcceptanceTarget;
 pub use dependency_readiness::DependencyReadiness;
 pub use dependency_readiness::DependencySubscription;
-pub use crate::local::plan_worker_proofs::PlanWorkerProofTarget;
-pub use crate::local::plan_worker_proofs::VerifiedPlanWorkerProof;
-pub use partial_results::WorkerFinding;
 pub use observations::DeferredHostCompletionWake;
 pub use terminal_outcomes::PendingTerminalOutcome;
 
@@ -47,18 +37,13 @@ use bindings::binding_from_row;
 use capsules::{hydrate_task_capsule, task_capsule_path, try_capsule_lease};
 use dependencies::{
     DependencyObservation, dependency_authority_blockers_tx,
-    load_dependency_admissions_tx, observe_dependency_authority_observed_tx,
-    observe_dependency_authority_tx, validate_dependencies_tx,
+    load_dependency_admissions_tx, observe_dependency_authority_tx, validate_dependencies_tx,
 };
 use observations::{
     append_host_completion_tx, append_observation_tx, validate_host_completion_observation,
 };
 use receipts::load_receipt_tx;
 use terminal_outcomes::retained_terminal_exists_tx;
-pub(crate) use validation::verified_evidence_kind;
-use validation::{
-    active_validation_leases_tx, cancel_expired_validation_leases_tx, native_command_result,
-};
 use wake::poller::{DurableWakePoller, DurableWakeWaiter, durable_wake_watermark};
 
 use chrono::Utc;
@@ -113,33 +98,25 @@ use crate::StoreError;
 use crate::StoreResult;
 use crate::TaskActor;
 use crate::ValidationCall;
-use crate::ValidationCallStatus;
 use crate::WakeEventId;
 use crate::WorkspaceTaskStatus;
 use crate::scope::CandidateScopeCase;
 use crate::scope::RepositoryIdentity;
 use crate::scope::repository_identity;
-use crate::scope::repository_identity_async;
 use crate::scope::scopes_overlap_observed;
 use assignment_records::ASSIGNMENT_RECORD_VERSION;
-use assignment_records::RETIRED_ASSIGNMENT_RECORD_VERSION;
-use assignment_records::RecordAccess;
 use assignment_records::StoredAssignment;
 use assignment_records::assignment_workspace_id_tx;
 use assignment_records::decode_assignment;
-use assignment_records::decode_assignment_for;
 use assignment_records::effective_criteria;
-use assignment_records::load_assignment_for_tx;
 use assignment_records::load_assignment_tx;
 use assignment_records::reconcile_assignment_binding;
 use assignment_records::validation_context;
 use attempt_records::attempt_from_row;
 use attempt_records::insert_attempt;
 use attempt_records::load_attempt_tx;
-use attempt_records::load_current_attempt_for_tx;
 use attempt_records::load_current_attempt_tx;
 use attempt_records::lock_assignment_tx;
-use attempt_records::lock_attempt_for_tx;
 use attempt_records::lock_attempt_tx;
 use attempt_records::missing_current_attempt;
 use attempt_records::require_active_current_attempt_tx;
@@ -232,15 +209,6 @@ impl LocalAgentTaskStore {
         store.reconcile_task_capsules().await?;
         store.rebuild_wake_streams_if_needed().await?;
         Ok(store)
-    }
-
-    pub async fn close(&self) {
-        self.durable_wake_poller.close().await;
-        self.pool.close().await;
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.pool.is_closed()
     }
 
     fn notify_wake_waiters(&self) {

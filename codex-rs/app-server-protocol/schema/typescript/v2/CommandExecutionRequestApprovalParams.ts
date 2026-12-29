@@ -5,52 +5,33 @@ import type { LegacyAppPathString } from "../LegacyAppPathString";
 import type { CommandAction } from "./CommandAction";
 import type { CommandExecutionApprovalDecision } from "./CommandExecutionApprovalDecision";
 import type { ExecPolicyAmendment } from "./ExecPolicyAmendment";
-import type { NetworkApprovalContext } from "./NetworkApprovalContext";
-import type { NetworkPolicyAmendment } from "./NetworkPolicyAmendment";
 
-export type CommandExecutionRequestApprovalParams = {threadId: string, turnId: string, itemId: string,
+export type CommandExecutionRequestApprovalParams = { threadId: string, turnId: string, itemId: string,
 /**
  * Unix timestamp (in milliseconds) when this approval request started.
  */
 startedAtMs: number,
 /**
- * Unique identifier for this specific approval callback.
- *
- * Omitted for approval of the command itself. When several callbacks
- * share an `itemId`, use this opaque ID to distinguish them.
- */
-approvalId?: string | null,
-/**
- * Optional explanatory reason (e.g. request for network access).
+ * Optional explanatory reason (e.g. a rule that requires a prompt).
  */
 reason?: string | null,
 /**
- * Optional context for a managed-network approval prompt.
- */
-networkApprovalContext?: NetworkApprovalContext | null,
-/**
  * The command to be executed.
  */
-command?: string | null,
+command: string,
 /**
  * The command's working directory.
  */
-cwd?: LegacyAppPathString | null,
+cwd: LegacyAppPathString,
 /**
  * Best-effort parsed command actions for friendly display.
  */
-commandActions?: Array<CommandAction> | null,
+commandActions: Array<CommandAction>,
 /**
  * Optional proposed execpolicy amendment to allow similar commands without prompting.
  */
 proposedExecpolicyAmendment?: ExecPolicyAmendment | null,
 /**
- * Optional proposed network policy amendments (allow/deny host) for future requests.
- */
-proposedNetworkPolicyAmendments?: Array<NetworkPolicyAmendment> | null,
-/**
  * Ordered list of decisions the client may present for this prompt.
- * If supplied, it must contain at least one decision. Omission or null
- * retains legacy defaults; an empty list must never imply approval.
  */
-availableDecisions?: Array<CommandExecutionApprovalDecision> | null} & { availableDecisions?: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] | null };
+availableDecisions: Array<CommandExecutionApprovalDecision>, } & { availableDecisions: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] };

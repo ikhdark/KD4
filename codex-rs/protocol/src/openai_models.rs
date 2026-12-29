@@ -1,7 +1,7 @@
 //! Shared model metadata types exchanged between Codex services and clients.
 //!
-//! These types are serialized across core, TUI, app-server, and SDK boundaries, so field defaults
-//! are used to preserve compatibility when older payloads omit newly introduced attributes.
+//! These types are serialized across core, TUI, app-server, and SDK boundaries, and a model
+//! catalog may omit any attribute that has a field default.
 
 use std::collections::HashSet;
 
@@ -24,14 +24,12 @@ mod reasoning_effort;
 mod service_tier;
 
 pub use presets::{
-    ModelAvailabilityNux, ModelInfoUpgrade, ModelPreset, ModelUpgrade, ModelVisibility,
+    ModelAvailabilityNux, ModelInfoUpgrade, ModelPreset, ModelVisibility,
 };
 pub use instruction_template::ApprovalMessages;
 pub use instruction_template::ModelInstructionsVariables;
 pub use instruction_template::ModelMessages;
-pub use instruction_template::PERSONALITY_PLACEHOLDER;
 pub use reasoning_effort::ReasoningEffort;
-pub use service_tier::SPEED_TIER_FAST;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -204,8 +202,6 @@ pub struct ModelInfo {
     pub visibility: ModelVisibility,
     pub priority: i32,
     #[serde(default)]
-    pub additional_speed_tiers: Vec<String>,
-    #[serde(default)]
     pub service_tiers: Vec<ModelServiceTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_service_tier: Option<String>,
@@ -219,11 +215,8 @@ pub struct ModelInfo {
     pub uses_default_base_instructions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_messages: Option<ModelMessages>,
-    /// Whether the model needs the generic Apps usage block. A catalog that
+    /// Whether the model needs the generic Plugins usage block. A catalog that
     /// does not say is assumed to need it.
-    #[serde(default = "default_true")]
-    pub include_apps_usage_instructions: bool,
-    /// Whether the model needs the generic Plugins usage block.
     #[serde(default = "default_true")]
     pub include_plugin_usage_instructions: bool,
     pub supports_reasoning_summaries: bool,
@@ -284,15 +277,15 @@ impl ModelInfo {
         if !self.input_modalities.contains(&InputModality::Text) {
             return Err(format!("model `{}`: catalog did not advertise text input", self.slug));
         }
-        // Modern and legacy tiers can intentionally overlap (e.g. Fast).
-        self.validate_tier_ids(
-            "service_tiers",
-            self.service_tiers.iter().map(|tier| tier.id.as_str()),
-        )?;
-        self.validate_tier_ids(
-            "additional_speed_tiers",
-            self.additional_speed_tiers.iter().map(String::as_str),
-        )?;
+        let mut tiers = HashSet::new();
+        for tier in &self.service_tiers {
+            if invalid_catalog_identifier(&tier.id) || !tiers.insert(tier.id.as_str()) {
+                return Err(format!(
+                    "model `{}`: service_tiers has an invalid or duplicate id {:?}",
+                    self.slug, tier.id
+                ));
+            }
+        }
         for (field, value) in [
             ("context_window", self.context_window),
             ("max_context_window", self.max_context_window),
@@ -358,24 +351,6 @@ impl ModelInfo {
         }
         Ok(())
     }
-
-    fn validate_tier_ids<'a>(
-        &self,
-        field: &str,
-        tiers: impl Iterator<Item = &'a str>,
-    ) -> Result<(), String> {
-        let mut seen = HashSet::new();
-        for tier in tiers {
-            if invalid_catalog_identifier(tier) || !seen.insert(tier) {
-                return Err(format!(
-                    "model `{}`: {field} has an invalid or duplicate id {tier:?}",
-                    self.slug
-                ));
-            }
-        }
-        Ok(())
-    }
-
 }
 
 /// Response wrapper for `/models`.

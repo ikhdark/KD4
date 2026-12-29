@@ -206,7 +206,6 @@ impl TurnTimingState {
         &self,
         sampling_request_id: &str,
         physical_attempt_id: &str,
-        internal_retry: bool,
     ) {
         self.set_live_sampling_phase(None);
         let mut archive = ArchiveProducer::default();
@@ -222,11 +221,7 @@ impl TurnTimingState {
             return;
         }
         request.dispatched_attempt_ids.insert(physical_attempt_id.to_owned());
-        let attempt_kind = if internal_retry {
-            TurnTimingAttemptKind::Retry
-        } else {
-            request.attempt_kind
-        };
+        let attempt_kind = request.attempt_kind;
         request.dispatched_attempt_count = request.dispatched_attempt_count.saturating_add(1);
         let first_dispatch = request.dispatch_ns.is_none();
         let generation_index = request.generation_index;
@@ -323,7 +318,7 @@ impl TurnTimingState {
         if self.runtime_async_observations_enabled() {
             self.observe_runtime_queued("model_dispatched", physical_attempt_id, serde_json::json!({
                 "sampling_request_id":sampling_request_id, "physical_attempt_id":physical_attempt_id,
-                "generation_id":resumed_generation_id, "internal_retry":internal_retry,
+                "generation_id":resumed_generation_id,
                 "owner_at_ns":sample.time.monotonic_ns}));
         }
     }

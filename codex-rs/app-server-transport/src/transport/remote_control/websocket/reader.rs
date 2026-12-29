@@ -1,4 +1,5 @@
 use super::LOG_TARGET;
+use super::REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT;
 use super::RemoteControlWebsocket;
 use super::WebsocketState;
 use super::observe_socket;
@@ -155,7 +156,6 @@ impl RemoteControlWebsocket {
         client_tracker: Arc<Mutex<ClientTracker>>,
         state: Arc<Mutex<WebsocketState>>,
         websocket_reader: SplitStream<WebSocketConnection>,
-        pong_timeout: std::time::Duration,
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
     ) {
@@ -164,7 +164,6 @@ impl RemoteControlWebsocket {
             client_tracker,
             state,
             websocket_reader,
-            pong_timeout,
             shutdown_token,
             socket_generation,
         )
@@ -190,7 +189,6 @@ impl RemoteControlWebsocket {
         state: Arc<Mutex<WebsocketState>>,
         mut websocket_reader: impl futures::Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
         + Unpin,
-        pong_timeout: std::time::Duration,
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
     ) -> io::Result<()> {
@@ -218,7 +216,7 @@ impl RemoteControlWebsocket {
         let mut control_bytes = 0usize;
         let mut assembly_sweep = tokio::time::interval(REMOTE_CONTROL_IDLE_SWEEP_INTERVAL);
         assembly_sweep.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let pong_deadline = tokio::time::sleep(pong_timeout);
+        let pong_deadline = tokio::time::sleep(REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT);
         tokio::pin!(pong_deadline);
         loop {
             let decode_pending = decode.is_some();
@@ -286,7 +284,7 @@ impl RemoteControlWebsocket {
                                         InboundFrame::Text(text, received)
                                     }
                                     tungstenite::Message::Pong(_) => {
-                                        pong_deadline.as_mut().reset(tokio::time::Instant::now() + pong_timeout);
+                                        pong_deadline.as_mut().reset(tokio::time::Instant::now() + REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT);
                                         observe_pending_decode_control(socket_generation, pending_decode_attempt, DecodeControl::Pong);
                                         continue;
                                     }

@@ -96,7 +96,7 @@ impl ThreadRequestProcessor {
             if let Some(status) = statuses.get(&thread.id) {
                 thread.status = status.clone();
             }
-            // A legacy worker's stored session can be its own thread ID.
+            // The stored session of a worker can be its own thread ID.
             // Core recovers the actual session from ancestry when loading it.
             if is_spawned_subagent(thread)
                 && let Ok(id) = ThreadId::from_string(&thread.id)
@@ -225,7 +225,13 @@ impl ThreadRequestProcessor {
         let requested_page_size = thread_page_size(limit);
         let store_sort_key = thread_store_sort_key(sort_key);
         let store_sort_direction = sort_direction.unwrap_or(SortDirection::Desc);
-        let (allowed_sources, source_kind_filter) = compute_source_filters(source_kinds);
+        let Some((allowed_sources, source_kind_filter)) = compute_source_filters(source_kinds) else {
+            return Ok(ThreadSearchResponse {
+                data: Vec::new(),
+                next_cursor: None,
+                backwards_cursor: None,
+            });
+        };
         let mut cursor_obj = cursor;
         let mut remaining = requested_page_size;
         let mut search_results = Vec::with_capacity(requested_page_size);
@@ -397,8 +403,10 @@ impl ThreadRequestProcessor {
         let (allowed_sources_vec, source_kind_filter) =
             if relation_filter.is_some() && source_kinds.is_none() {
                 (Vec::new(), None)
+            } else if let Some(filters) = compute_source_filters(source_kinds) {
+                filters
             } else {
-                compute_source_filters(source_kinds)
+                return Ok((Vec::new(), None, None));
             };
         let allowed_sources = allowed_sources_vec.as_slice();
         let store_sort_direction = StoreSortDirection::from(sort_direction);

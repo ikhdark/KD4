@@ -27,7 +27,6 @@ use super::MAX_IMAGE_METADATA_BYTES;
 use super::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use super::PROMPT_IMAGE_PATCH_SIZE;
 use super::PromptImageMode;
-use super::PromptImageRegion;
 use super::PromptImageResizeLimits;
 use super::container::image_has_animation;
 use super::container::png_color_chunks;
@@ -48,8 +47,6 @@ struct ImageMetadata {
 struct ImageCacheKey {
     digest: [u8; 20],
     mode: PromptImageMode,
-    // A selection is never served as the whole image, nor the reverse.
-    region: Option<PromptImageRegion>,
 }
 
 type ImageCache = BlockingLruCache<ImageCacheKey, EncodedImage>;
@@ -77,11 +74,10 @@ fn image_flight(key: ImageCacheKey) -> Arc<ImageFlight> {
     flight
 }
 
-pub(super) fn load_selected_for_prompt_bytes(
+pub fn load_for_prompt_bytes(
     path: &Path,
     file_bytes: Vec<u8>,
     mode: PromptImageMode,
-    region: Option<PromptImageRegion>,
 ) -> Result<EncodedImage, ImageProcessingError> {
     if file_bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
         return Err(ImageProcessingError::ImageTooLarge {
@@ -96,14 +92,13 @@ pub(super) fn load_selected_for_prompt_bytes(
     let key = ImageCacheKey {
         digest: sha1_digest(&file_bytes),
         mode,
-        region,
     };
 
     if let Some(image) = IMAGE_CACHE.get(&key) {
         return Ok(image);
     }
 
-    // One conversion per digest, mode and region at a time. A failed owner
+    // One conversion per digest and mode at a time. A failed owner
     // leaves the slot empty, so each waiter then converts its own bytes and
     // reports its own error.
     let flight = image_flight(key);
@@ -155,22 +150,6 @@ pub(super) fn load_selected_for_prompt_bytes(
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
         let (width, height) = decoder.dimensions();
         let source_dimensions = (width, height);
-        // A selection is validated against the decoded grid; the mode's limits
-        // then apply to the selection instead of the whole source.
-        if let Some(region) = region
-            && !region.fits(source_dimensions)
-        {
-            return Err(ImageProcessingError::InvalidRegion {
-                x: region.x,
-                y: region.y,
-                width: region.width,
-                height: region.height,
-                source_width: width,
-                source_height: height,
-            });
-        }
-        let (width, height) =
-            region.map_or(source_dimensions, |region| (region.width, region.height));
         let target = match mode {
             PromptImageMode::ResizeToFit => prompt_image_output_dimensions_for_limits(
                 width,
@@ -185,20 +164,11 @@ pub(super) fn load_selected_for_prompt_bytes(
             }
             PromptImageMode::Original => (width, height),
         };
-        let preserved_format = format.filter(|format| {
-            region.is_none() && target == source_dimensions && can_preserve_source_bytes(*format)
-        });
+        let preserved_format = format
+            .filter(|format| target == source_dimensions && can_preserve_source_bytes(*format));
         let transform = preserved_format.is_none();
         let decoded_bytes = decoder.total_bytes();
         let color = decoder.color_type();
-        // The crop copies its selection while the full decode is still live.
-        let live_bytes = region.map_or(decoded_bytes, |region| {
-            decoded_bytes.saturating_add(
-                u64::from(region.width)
-                    .saturating_mul(u64::from(region.height))
-                    .saturating_mul(u64::from(color.bytes_per_pixel())),
-            )
-        });
         let source_bytes = file_bytes.capacity();
         let compressed_bytes = file_bytes.len() as u64;
         // The vendored JPEG decoder streams from these borrowed source bytes and
@@ -206,16 +176,15 @@ pub(super) fn load_selected_for_prompt_bytes(
         // beyond the decoded pixels, source and metadata allowance checked below.
         if preserved_format.is_some() {
             let transfer_bytes = (source_bytes as u64).saturating_add(compressed_bytes);
-            check_working_set(transfer_bytes, MAX_IMAGE_PROCESSING_BYTES)?;
+            check_working_set(transfer_bytes)?;
         }
         check_processing_budget(
-            live_bytes,
+            decoded_bytes,
             color,
-            (width, height),
+            source_dimensions,
             target,
             source_bytes,
             transform,
-            MAX_IMAGE_PROCESSING_BYTES,
         )?;
         // Preserve the metadata most important for rendering prompt images faithfully: the color
         // profile and EXIF data, including orientation. Other format-specific metadata is
@@ -262,25 +231,8 @@ pub(super) fn load_selected_for_prompt_bytes(
                 max: MAX_IMAGE_METADATA_BYTES as usize,
             });
         }
-        // Retained EXIF keeps its orientation tag; a selection discloses it
-        // because its coordinates address stored pixels.
-        let region_exif_orientation = region
-            .and(metadata.exif.as_deref())
-            .and_then(image::metadata::Orientation::from_exif_chunk)
-            .map(image::metadata::Orientation::to_exif)
-            .filter(|orientation| *orientation != 1);
         let dynamic = DynamicImage::from_decoder(decoder)
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
-        let dynamic = match region {
-            // crop_imm copies the validated selection; release the full decode
-            // before any resize or encode.
-            Some(region) => {
-                let selection = dynamic.crop_imm(region.x, region.y, region.width, region.height);
-                drop(dynamic);
-                selection
-            }
-            None => dynamic,
-        };
         if let Some(format) = preserved_format {
             // Decoding validates the default pixels, but only the original bytes
             // are returned. Release those pixels before the Vec-to-Arc copy.
@@ -292,7 +244,6 @@ pub(super) fn load_selected_for_prompt_bytes(
                 height,
                 source_dimensions,
                 animation_present,
-                region_exif_orientation,
             });
         }
 
@@ -302,14 +253,13 @@ pub(super) fn load_selected_for_prompt_bytes(
                 // Only translucent pixels take the premultiplied f32 path; decoding
                 // has now shown that this image needs those copies.
                 check_processing_budget(
-                    live_bytes
+                    decoded_bytes
                         .saturating_add(premultiplied_alpha_scratch((width, height), target)),
                     color,
                     (width, height),
                     target,
                     source_bytes,
                     transform,
-                    MAX_IMAGE_PROCESSING_BYTES,
                 )?;
             }
             Some((
@@ -334,7 +284,6 @@ pub(super) fn load_selected_for_prompt_bytes(
                 height,
                 source_dimensions,
                 animation_present,
-                region_exif_orientation,
             }
         } else {
             let (bytes, output_format) = encode_image(&dynamic, ImageFormat::Png, metadata)?;
@@ -346,14 +295,13 @@ pub(super) fn load_selected_for_prompt_bytes(
                 height,
                 source_dimensions,
                 animation_present,
-                region_exif_orientation,
             }
         };
 
         Ok(encoded)
     })()?;
 
-    cache_image(&IMAGE_CACHE, key, image.clone(), MAX_IMAGE_CACHE_BYTES);
+    cache_image(&IMAGE_CACHE, key, image.clone());
     *landed = Some(image.clone());
     Ok(image)
 }
@@ -370,7 +318,6 @@ fn check_processing_budget(
     target: (u32, u32),
     source_bytes: usize,
     transform: bool,
-    max_bytes: u64,
 ) -> Result<(), ImageProcessingError> {
     let estimate = (|| {
         let pixels = u64::from(target.0).checked_mul(u64::from(target.1))?;
@@ -391,15 +338,15 @@ fn check_processing_budget(
         Some(total)
     })()
     .unwrap_or(u64::MAX);
-    check_working_set(estimate, max_bytes)
+    check_working_set(estimate)
 }
 
-fn check_working_set(estimate: u64, max_bytes: u64) -> Result<(), ImageProcessingError> {
-    if estimate > max_bytes {
+fn check_working_set(estimate: u64) -> Result<(), ImageProcessingError> {
+    if estimate > MAX_IMAGE_PROCESSING_BYTES {
         return Err(ImageProcessingError::ImageTooLarge {
             representation: "processing working set",
             size: usize::try_from(estimate).unwrap_or(usize::MAX),
-            max: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            max: usize::try_from(MAX_IMAGE_PROCESSING_BYTES).unwrap_or(usize::MAX),
         });
     }
     Ok(())
@@ -455,8 +402,8 @@ fn resize_with_alpha(image: &DynamicImage, opaque: bool, width: u32, height: u32
     }
 }
 
-fn cache_image(cache: &ImageCache, key: ImageCacheKey, image: EncodedImage, byte_capacity: usize) {
-    if image.bytes.len() > byte_capacity {
+fn cache_image(cache: &ImageCache, key: ImageCacheKey, image: EncodedImage) {
+    if image.bytes.len() > MAX_IMAGE_CACHE_BYTES {
         return;
     }
 
@@ -468,7 +415,7 @@ fn cache_image(cache: &ImageCache, key: ImageCacheKey, image: EncodedImage, byte
             .iter()
             .map(|(_, image)| image.bytes.len())
             .sum::<usize>();
-        while cached_bytes > byte_capacity {
+        while cached_bytes > MAX_IMAGE_CACHE_BYTES {
             let Some((_, evicted)) = cache.pop_lru() else {
                 break;
             };

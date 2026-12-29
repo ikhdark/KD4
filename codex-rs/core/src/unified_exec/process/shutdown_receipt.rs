@@ -45,27 +45,6 @@ impl UnifiedExecProcess {
         ShutdownReceipt(self.state_rx.clone())
     }
 
-    // Only an accepted End may arm this checkpoint. Register before
-    // rechecking confirmation so either side of the race takes it once.
-    pub(in crate::unified_exec) async fn settle_interrupted_check(
-        &self,
-        session: &Session,
-        turn: &Arc<crate::session::turn_context::TurnContext>,
-        call_id: &str,
-    ) {
-        if self.validation_interruption.get().is_none() { return; }
-        *self.interrupted_check.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((Arc::clone(turn), call_id.to_owned()));
-        if let Some((turn, call)) = self.take_confirmed_check() {
-            crate::validation_task::policy_attempt_interrupted(session, &turn, &call).await;
-        }
-    }
-
-    fn take_confirmed_check(&self) -> Option<(Arc<crate::session::turn_context::TurnContext>, String)> {
-        if !self.confirmed_validation_interruption() { return None; }
-        self.interrupted_check.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-    }
-
     pub(super) fn publish_late_shutdown(&self) {
         let Some(owner) = self.published_owner.get() else { return };
         let Some(session) = owner.session.upgrade() else { return };
@@ -81,11 +60,7 @@ impl UnifiedExecProcess {
         // may run after the ordinary terminal-task barrier already drained.
         let append = session.services.unified_exec_manager
             .track_shutdown_correction(owner.id, incarnation);
-        let check = self.take_confirmed_check();
         session.terminal_tasks.clone().spawn(async move {
-            if let Some((turn, call)) = check {
-                crate::validation_task::policy_attempt_interrupted(&session, &turn, &call).await;
-            }
             use crate::session::BackgroundCommandAppendReceipt;
             append.record(match session.persist_rollout_items_ordered(&[item]).await {
                 Ok(()) => BackgroundCommandAppendReceipt::Accepted,

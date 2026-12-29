@@ -16,11 +16,11 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqliteJournalMode;
 use sqlx::sqlite::SqlitePoolOptions;
 
-pub(super) fn hash(text: &str) -> String {
+fn hash(text: &str) -> String {
     hex::encode(Sha256::digest(text))
 }
 
-// A conservative locator for contention, legacy rows and compilation rechecks.
+// A conservative locator for contention, uncaptured endpoints and the inputs of a run.
 // It can alias distinct Windows paths. Never use it as a replay path or proof.
 pub(super) fn key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path)
@@ -43,7 +43,7 @@ fn location(home: &Path) -> PathBuf {
     home.join("workspace-ledger-v1.sqlite")
 }
 
-pub(super) async fn open(home: &Path) -> sqlx::Result<SqlitePool> {
+async fn open(home: &Path) -> sqlx::Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()
         .filename(location(home))
         .create_if_missing(true)
@@ -53,32 +53,21 @@ pub(super) async fn open(home: &Path) -> sqlx::Result<SqlitePool> {
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    // Serialize first open across sessions. Never backfill a legacy locator:
-    // neither a current lookup nor matching bytes prove the original spelling.
+    // Serialize first open across sessions.
     let mut schema = db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS mutations(seq INTEGER PRIMARY KEY,path TEXT NOT NULL,owner TEXT NOT NULL,parent TEXT,turn TEXT NOT NULL,pre TEXT,post TEXT,before_text TEXT,after_text TEXT,stamp INTEGER DEFAULT(unixepoch()),endpoint TEXT)").execute(&mut *schema).await?;
-    if !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mutations') WHERE name='endpoint')",
-    )
-    .fetch_one(&mut *schema)
-    .await?
-    {
-        sqlx::query("ALTER TABLE mutations ADD COLUMN endpoint TEXT").execute(&mut *schema).await?;
-    }
+    sqlx::query("CREATE TABLE IF NOT EXISTS mutations(seq INTEGER PRIMARY KEY,path TEXT NOT NULL,owner TEXT NOT NULL,parent TEXT,turn TEXT NOT NULL,pre TEXT,post TEXT,stamp INTEGER DEFAULT(unixepoch()),endpoint TEXT)").execute(&mut *schema).await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS history ON mutations(path,seq)")
         .execute(&mut *schema)
         .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS endpoint_history ON mutations(endpoint,seq)")
         .execute(&mut *schema)
         .await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS claims(path TEXT,owner TEXT,stage TEXT,stamp INTEGER,PRIMARY KEY(path,owner))").execute(&mut *schema).await?;
     schema.commit().await?;
     Ok(db)
 }
 
-pub(super) async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
-    let rows=sqlx::query("SELECT owner,stage FROM claims WHERE path=? AND owner<>? AND stamp>=unixepoch()-180 LIMIT 8").bind(path).bind(owner).fetch_all(db).await?;
-    let mut events:Vec<_>=rows.into_iter().map(|r|json!({"session":r.get::<String,_>(0),"claim":serde_json::from_str::<Value>(r.get(1)).ok()})).collect();
+async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
+    let mut events = Vec::new();
     for r in sqlx::query("SELECT owner,parent,turn,pre,post FROM mutations WHERE path=? AND owner<>? AND stamp>=unixepoch()-900 AND seq>coalesce((SELECT max(seq) FROM mutations WHERE path=? AND owner=?),0) ORDER BY seq DESC LIMIT 8")
         .bind(path).bind(owner).bind(path).bind(owner).fetch_all(db).await?{
         let parent:Option<String>=r.get(1);
@@ -87,7 +76,7 @@ pub(super) async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::
     Ok(events)
 }
 
-pub(super) async fn reader(home: &Path) -> Option<SqlitePool> {
+async fn reader(home: &Path) -> Option<SqlitePool> {
     if !tokio::fs::try_exists(location(home)).await.ok()? {
         return None;
     }
@@ -101,6 +90,41 @@ pub(super) async fn reader(home: &Path) -> Option<SqlitePool> {
         )
         .await
         .ok()
+}
+
+/// The newest recorded edit, so that later ones can be told apart. `None` if the
+/// record cannot be read.
+pub(super) async fn position(home: &Path) -> Option<i64> {
+    if !tokio::fs::try_exists(location(home)).await.ok()? {
+        return Some(0);
+    }
+    sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM mutations").fetch_one(&reader(home).await?).await.ok()
+}
+
+/// One published change of one file, by any session of this KD4 home.
+pub(super) struct Edit {
+    pub(super) seq: i64,
+    pub(super) key: String,
+    pub(super) path: PathBuf,
+    pub(super) owner: String,
+    /// The hash of the text it replaced, if there was a file.
+    pub(super) before: Option<String>,
+}
+
+/// The edits recorded after `position`, oldest first.
+pub(super) async fn edits_after(home: &Path, position: i64) -> Vec<Edit> {
+    let Some(db) = reader(home).await else { return Vec::new(); };
+    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
+        "SELECT seq,path,endpoint,owner,pre FROM mutations WHERE seq>? AND endpoint IS NOT NULL ORDER BY seq",
+    )
+    .bind(position)
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().filter_map(|(seq, key, endpoint, owner, before)| {
+        let path = PathUri::parse(&endpoint).ok()?.to_abs_path().ok()?.to_path_buf();
+        Some(Edit { seq, key, path, owner, before })
+    }).collect()
 }
 
 pub(in crate::tools::handlers) async fn read_activity(home: &Path, path: &Path, owner: &str) -> Option<Value> {
@@ -132,11 +156,6 @@ pub(in crate::tools::handlers) async fn record(
             let identity = endpoint.as_ref().map(PathUri::as_str);
             let pre = effect.before.map(hash);
             let post = effect.after.map(hash);
-            sqlx::query("DELETE FROM claims WHERE path=? AND owner=?")
-                .bind(&p)
-                .bind(owner)
-                .execute(&mut *tx)
-                .await?;
             if let (Some(end), Some(uri)) = (&pre, &endpoint) {
                 let mut cursor = end.clone();
                 let mut writers = Vec::new();
@@ -148,6 +167,7 @@ pub(in crate::tools::handlers) async fn record(
                 .fetch_all(&mut *tx)
                 .await?
                 {
+                    // An endpoint that was not captured cannot continue the chain.
                     let who: String = r.get(0);
                     if r.get::<Option<&str>, _>(3).is_none()
                         || r.get::<Option<String>, _>(2).as_ref() != Some(&cursor)
@@ -167,9 +187,9 @@ pub(in crate::tools::handlers) async fn record(
                     writers.push(who);
                 }
             }
-            sqlx::query("INSERT INTO mutations(path,owner,parent,turn,pre,post,before_text,after_text,endpoint) VALUES(?,?,?,?,?,?,?,?,?)")
+            sqlx::query("INSERT INTO mutations(path,owner,parent,turn,pre,post,endpoint) VALUES(?,?,?,?,?,?,?)")
                 .bind(&p).bind(owner).bind(&parent).bind(turn).bind(pre).bind(post)
-                .bind(effect.before).bind(effect.after).bind(identity).execute(&mut *tx).await?;
+                .bind(identity).execute(&mut *tx).await?;
         }
     }
     tx.commit().await?;

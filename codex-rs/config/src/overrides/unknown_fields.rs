@@ -33,8 +33,6 @@ pub(crate) fn cli_overrides_need_merged_validation(
 
 pub(crate) fn validate_surviving_cli_overrides(stack: &ConfigLayerStack) -> io::Result<()> {
     let layers = stack.layers_high_to_low();
-    // Thread layers of equal precedence are inserted after the CLI, so the
-    // original CLI layer is the lowest-precedence SessionFlags entry.
     let Some(cli_index) = layers
         .iter()
         .rposition(|layer| matches!(layer.name, ConfigLayerSource::SessionFlags))

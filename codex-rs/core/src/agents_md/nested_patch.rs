@@ -17,7 +17,6 @@ use crate::session::turn_context::TurnEnvironment;
 
 use super::discovery::MAX_CONCURRENT_DIRECTORY_SEARCHES;
 use super::discovery::find_candidate;
-use super::discovery::owned_candidate_filenames;
 use super::discovery::rediscover_nested_scope;
 use super::nested::NestedGuidance;
 use super::nested::NestedObservation;
@@ -95,12 +94,10 @@ impl NestedGuidance {
             if unknown.is_empty() {
                 return Inspection::Clear;
             }
-            let names: Arc<[String]> = owned_candidate_filenames(config).into();
             let mut lookups = futures::stream::iter(unknown)
                 .map(|directory| {
                     let filesystem = Arc::clone(&scope.filesystem);
-                    let names = Arc::clone(&names);
-                    async move { find_candidate(filesystem.as_ref(), &names, &directory).await }
+                    async move { find_candidate(filesystem.as_ref(), &directory).await }
                 })
                 .buffered(MAX_CONCURRENT_DIRECTORY_SEARCHES);
             while let Some(found) = lookups.next().await {

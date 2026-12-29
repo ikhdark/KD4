@@ -40,7 +40,6 @@ pub(crate) use user_shell::UserShellCommandTask;
 pub(crate) use user_shell::execute_user_shell_command;
 pub(crate) use crate::compact::analytics::emit_compact_metric;
 pub(crate) use failed_turn_agents::FailedTurnStops;
-pub(crate) use history_markers::InterruptedTurnHistoryMarker;
 pub(crate) use history_markers::interrupted_turn_history_marker;
 pub(crate) use history_markers::unfinished_turn_history_marker;
 pub(crate) use startup::TASK_START_GATE_OPEN;

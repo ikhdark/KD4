@@ -1,3 +1,5 @@
+//! Owns the captured output of one process.
+
 use codex_protocol::protocol::ExecOutputStream;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::command_output_artifact::capture::RawOutputArtifactTask;
@@ -131,7 +133,7 @@ async fn flush_aggregate_output(
 
 async fn snapshot_retained_output(buffer: &OutputBuffer) -> (Vec<u8>, bool, StreamLayout) {
     let guard = buffer.lock().await;
-    let bytes = guard.to_bytes_with_loss_notice(&[]);
+    let bytes = guard.to_bytes_with_loss_notice();
     (bytes, guard.raw_snapshot_is_exact(), guard.stream_layout())
 }
 
@@ -258,6 +260,13 @@ impl ProcessOutputSnapshot {
         ]
     }
 
+    /// Every byte of both pipes in arrival order, with Windows line ends shown
+    /// as LF like any other command display.
+    pub(crate) fn transcript(&self) -> Option<String> {
+        if !self.output_closed || !self.aggregated_output_is_exact { return None; }
+        Some(std::str::from_utf8(&self.aggregated_output).ok()?.replace("\r\n", "\n"))
+    }
+
     pub(crate) fn stream_chunks(&self, ranges: Option<&[std::ops::Range<u64>; 2]>) -> Option<[String; 2]> {
         if !self.streams_are_exact { return None; }
         let ranges = ranges?;
@@ -369,7 +378,7 @@ impl UnifiedExecProcess {
 
     pub(in crate::unified_exec) async fn snapshot_tool_output(&self, tty: bool) -> Arc<ProcessOutputSnapshot> {
         let mut snapshot = self.snapshot_completion_output().await;
-        // A PTY merges streams; pipe-backed local and exec-server processes do not.
+        // A PTY merges both streams; pipes keep them apart.
         snapshot.streams_are_exact &= !tty
             && snapshot.output_closed
             && self.state_rx.borrow().failure_message.is_none();
@@ -418,9 +427,9 @@ impl UnifiedExecProcess {
             process_resources: self.process_handle.exit_resources(),
             stream_digests: self.process_handle.stream_digests(),
             process_duration: state.exit_observed_at.map(|at| at.saturating_duration_since(self.launch_observed_at)),
-            aggregated_output: aggregated.to_bytes_with_loss_notice(&[]),
-            stdout: stdout.to_bytes_with_loss_notice(&[]),
-            stderr: stderr.to_bytes_with_loss_notice(&[]),
+            aggregated_output: aggregated.to_bytes_with_loss_notice(),
+            stdout: stdout.to_bytes_with_loss_notice(),
+            stderr: stderr.to_bytes_with_loss_notice(),
             aggregated_output_is_exact: exact(&aggregated),
             streams_are_exact: !tty && exact(&stdout) && exact(&stderr) && state.failure_message.is_none(),
             output_closed: true,

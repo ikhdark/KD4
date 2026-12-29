@@ -25,8 +25,8 @@ use absolute_path_normalization::path_uri_from_segments;
 use absolute_path_normalization::push_native_segment;
 use native::parse_posix_path;
 
-pub use api_path_string::LegacyAppPathString;
-pub use api_path_string::LegacyAppPathStringError;
+pub use api_path_string::ApiPathString;
+pub use api_path_string::ApiPathStringError;
 
 pub const FILE_SCHEME: &str = "file";
 const BAD_PATH_URI_PREFIX: &str = "file:///%00/bad/path/";
@@ -142,9 +142,6 @@ impl PathUri {
     /// Opaque fallback URIs are inspected for an absolute POSIX byte prefix or
     /// an absolute Windows UTF-16LE prefix. `None` is returned when their
     /// payload does not identify either convention.
-    ///
-    /// TODO(anp): Once `PathUri` carries an environment identifier, prefer the
-    /// environment's declared convention over this spelling-based heuristic.
     pub fn infer_path_convention(&self) -> Option<PathConvention> {
         match self.decode_opaque_path() {
             Some(path) => path.convention(),
@@ -699,11 +696,7 @@ pub enum PathConvention {
 impl PathConvention {
     /// Returns the path convention used by the current process.
     pub const fn native() -> Self {
-        if cfg!(windows) {
-            Self::Windows
-        } else {
-            Self::Posix
-        }
+        Self::Windows
     }
 
     /// Splits absolute or relative native path text into lexical segments.

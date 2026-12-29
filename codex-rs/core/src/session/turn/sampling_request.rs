@@ -69,7 +69,7 @@ pub(super) async fn dispatch_logical_request(
     preparation_timing_guard: &mut Option<TurnTimingGuard>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Arc<[ResponseItem]>)> {
-    let (base_instructions, embedded_policy_source) = request_policy(turn_context).await;
+    let (base_instructions, embedded_policy_source) = request_policy(turn_context);
     if generation_id.ordinal == 0 {
         if let Some(policy) = embedded_policy_source {
             // The compiled reference table is immutable across all
@@ -107,7 +107,6 @@ pub(super) async fn dispatch_logical_request(
     record_sampling_notices(
         sess.as_ref(),
         turn_context.as_ref(),
-        step_context.plan_sampling_revision.as_ref(),
         step_context.mcp_tool_snapshot().await,
         admission,
         *logical_generation_budget,
@@ -123,7 +122,7 @@ pub(super) async fn dispatch_logical_request(
         if turn_execution.settle_late_commands() {
             turn_diff_tracker.lock().await.settle_edit_audit(true);
         }
-        let process_ids = turn_execution.pending_command_process_ids();
+        let process_ids = turn_execution.uncollected_command_ids();
         if !process_ids.is_empty() {
             let receipts = collect_ready_commands_before_history(
                 sess,

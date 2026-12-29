@@ -5,7 +5,6 @@ use codex_model_provider::create_model_provider;
 use codex_analytics::AnalyticsEventsClient;
 use codex_core_plugins::PluginsManager;
 use codex_exec_server::EnvironmentManager;
-use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::LoadedUserInstructions;
 use codex_login::AuthManager;
 use codex_models_manager::manager::SharedModelsManager;
@@ -91,7 +90,6 @@ impl Codex {
             inherited_exec_policy,
             inherited_environments,
             parent_trace: _,
-            thread_extension_init,
             supports_openai_form_elicitation,
             analytics_events_client,
             thread_store,
@@ -140,7 +138,7 @@ impl Codex {
             dynamic_tools
         };
         let model = models_manager
-            .get_default_model(&config.model, config.http_client_factory())
+            .get_default_model(&config.model)
             .await?;
 
         // Resolve the neutral base instructions from the active model. Config overrides have
@@ -150,7 +148,6 @@ impl Codex {
             .get_model_info(
                 model.as_str(),
                 &config.to_models_manager_config(),
-                config.http_client_factory(),
             )
             .await?;
         // Fresh root threads have no reconstruction step. Resolve inherited
@@ -180,42 +177,26 @@ impl Codex {
         // Preserve the requested preference across metadata refreshes. Sampling
         // still filters unsupported tiers using the current model metadata.
         let service_tier = config.service_tier.clone();
-        let persisted_validation = conversation_history
+        let recorded_root_turn = conversation_history
             .get_rollout_items()
             .iter()
             .rev()
             .find_map(|item| match item {
-                RolloutItem::TurnContext(context) if context.validation_mode.is_some() => {
-                    Some(context)
-                }
+                RolloutItem::TurnContext(context) => Some(context.validation_root_turn.clone()),
                 _ => None,
             });
-        let inherited_validation = agent_control.inherited_validation_context.as_ref();
         let session_configuration = SessionConfiguration {
             provider: create_model_provider(Some(Arc::clone(&auth_manager))),
             model: model.clone(),
             model_reasoning_effort: config.model_reasoning_effort.clone(),
             model_reasoning_summary: config.model_reasoning_summary,
             service_tier,
-            validation_mode: inherited_validation
-                .map(|context| context.mode)
-                .or_else(|| persisted_validation.and_then(|context| context.validation_mode))
-                .unwrap_or(config.validation_mode),
-            validation_root_turn: inherited_validation
-                .map(|context| context.scope.clone())
-                .or_else(|| persisted_validation.and_then(|context| context.validation_root_turn.clone())),
-            validation_attempts: persisted_validation
-                .filter(|context| inherited_validation.is_none_or(|inherited| {
-                    context.validation_root_turn.as_ref() == Some(&inherited.scope)
-                }))
-                .map(|context| context.validation_attempts.clone())
-                .unwrap_or_default(),
+            validation_root_turn: agent_control.inherited_root_turn.clone().or(recorded_root_turn),
             developer_instructions: config.developer_instructions.clone(),
             personality: config.personality,
             base_instructions,
             approval_policy: config.permissions.approval_policy.clone(),
-            permission_profile_state: session_permission_profile_state_from_config(&config)?,
-            windows_sandbox_level: WindowsSandboxLevel::Disabled,
+            permission_profile_state: config.permissions.permission_profile_state().clone(),
             cwd: config.cwd.clone(),
             workspace_roots: config.workspace_roots.clone(),
             codex_home: config.codex_home.clone(),
@@ -253,7 +234,6 @@ impl Codex {
             mcp_manager.clone(),
             code_mode_session_provider,
             extensions,
-            thread_extension_init,
             supports_openai_form_elicitation,
             agent_control,
             environment_manager,
@@ -312,12 +292,6 @@ impl Codex {
     }
 }
 
-fn session_permission_profile_state_from_config(
-    config: &Config,
-) -> CodexResult<PermissionProfileState> {
-    Ok(config.permissions.permission_profile_state().clone())
-}
-
 pub(crate) struct CodexSpawnArgs {
     pub(crate) config: Config,
     pub(crate) user_instructions: LoadedUserInstructions,
@@ -341,7 +315,6 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
     pub(crate) inherited_environments: Option<TurnEnvironmentSnapshot>,
     pub(crate) parent_trace: Option<W3cTraceContext>,
-    pub(crate) thread_extension_init: ExtensionDataInit,
     pub(crate) supports_openai_form_elicitation: bool,
     pub(crate) analytics_events_client: Option<AnalyticsEventsClient>,
     pub(crate) thread_store: Arc<LocalThreadStore>,

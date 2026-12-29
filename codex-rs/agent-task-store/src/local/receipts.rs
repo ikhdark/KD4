@@ -86,9 +86,9 @@ impl LocalAgentTaskStore {
         crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
         validate_criterion_results(&assignment, attempt.amendment.as_ref(), &draft)?;
         validate_receipt_citations_tx(&mut transaction, attempt_id, &draft.validation_call_ids).await?;
-        let assessments = source_inspection::assess_tx(
+        let (assessments, _) = source_inspection::assess_tx(
             &mut transaction, &assignment, &attempt, &draft.criterion_results,
-            &draft.validation_call_ids, false,
+            &mut source_inspection::SourceObservation::default(),
         ).await?;
         source_inspection::require_passed(
             &assessments, &draft.criterion_results, draft.status,
@@ -97,21 +97,20 @@ impl LocalAgentTaskStore {
         let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
         } else {
-            host_recorded::append_patched(&mut draft);
+            host_recorded::append_patched(&assignment, &mut draft);
             None
         };
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
             Some(crate::dispatch_manifest(&assignment, attempt.amendment.as_ref())?.sha256)
         } else { None };
-        let evidence_epoch = 0;
         if !eager {
             lock_attempt_tx(&mut transaction, attempt_id).await.map_err(source_promotion_error)?;
         }
         let receipt = AgentReceipt {
+            report_reads: draft.report_reads,
             assignment_id: attempt.assignment_id,
             attempt_id,
             status: draft.status,
-            preserved_amendment_contract: attempt.amendment.is_some().then_some(true),
             summary: draft.summary,
             criterion_results: draft.criterion_results,
             declared_changes: draft.declared_changes,
@@ -119,19 +118,13 @@ impl LocalAgentTaskStore {
             blockers: draft.blockers,
             risks: draft.risks,
             next_action: draft.next_action,
-            evidence_epoch,
             dispatch_manifest_sha256,
+            host_layouts: if handoff_source_manifest.is_some() { draft.host_layouts } else { Default::default() },
             handoff_source_manifest,
             sealed_at: Utc::now(),
         };
-        let mut state = receipt.status.attempt_state();
-        if state == AttemptState::Completed
-            && gates::has_negative_verdict_tx(&mut transaction, attempt_id).await?
-        {
-            state = AttemptState::NeedsMain;
-        }
-        seal_active_receipt_tx(&mut transaction, &receipt, state).await?;
-        gates::finish_sealed_task_tx(&mut transaction, attempt.assignment_id, state).await?;
+        seal_active_receipt_tx(&mut transaction, &receipt).await?;
+        finish_task_actor(&mut transaction, attempt.assignment_id).await?;
         if let Some((origin, summary)) = host_completion {
             append_host_completion_tx(
                 &mut transaction, &assignment, attempt_id, origin.clone(), summary.clone(), None,
@@ -141,10 +134,8 @@ impl LocalAgentTaskStore {
             &mut transaction,
             &assignment,
             attempt_id,
-            if state == AttemptState::NeedsMain { ObservationKind::NeedsMain }
-            else { receipt_observation_kind(receipt.status) },
+            receipt_observation_kind(receipt.status),
             "agent receipt sealed".to_string(),
-            None,
         )
         .await?;
 
@@ -173,7 +164,6 @@ pub(super) fn abandoned_receipt(
     assignment: &Assignment,
     attempt: &Attempt,
     summary: String,
-    risks: Vec<String>,
     sealed_at: chrono::DateTime<Utc>,
 ) -> AgentReceipt {
     let criterion_results = effective_criteria(assignment, attempt.amendment.as_ref())
@@ -186,20 +176,20 @@ pub(super) fn abandoned_receipt(
         })
         .collect();
     AgentReceipt {
+        report_reads: None,
         assignment_id: assignment.assignment_id,
         attempt_id: attempt.attempt_id,
         status: AgentStatusClaim::Abandoned,
-        preserved_amendment_contract: None,
         summary,
         criterion_results,
         declared_changes: Vec::new(),
         validation_call_ids: Vec::new(),
         blockers: Vec::new(),
-        risks,
+        risks: Vec::new(),
         next_action: None,
-        evidence_epoch: 0,
         dispatch_manifest_sha256: None,
         handoff_source_manifest: None,
+        host_layouts: Default::default(),
         sealed_at,
     }
 }
@@ -217,27 +207,21 @@ async fn validate_receipt_citations_tx(
         return Err(StoreError::CriterionResultsInvalid("duplicate validation call citations".into()));
     }
     let rows = sqlx::query(
-        "SELECT citation.value AS call_id, v.attempt_id, v.status FROM json_each(?) AS citation
+        "SELECT citation.value AS call_id, v.attempt_id FROM json_each(?) AS citation
          LEFT JOIN validation_calls AS v ON v.call_id = citation.value",
     )
     .bind(encode(&citations)?)
     .fetch_all(&mut **transaction).await?;
     let owner = attempt_id.to_string();
     let mut unowned = Vec::new();
-    let mut unsettled = Vec::new();
     for row in rows {
         let call_id = row.get::<String, _>("call_id");
         if row.get::<Option<String>, _>("attempt_id").as_deref() != Some(owner.as_str()) {
             unowned.push(call_id);
-        } else if !decode::<ValidationCallStatus>(&row.get::<String, _>("status"))?.is_terminal() {
-            unsettled.push(call_id);
         }
     }
     if !unowned.is_empty() {
         return Err(StoreError::ValidationCallOwnership { call_ids: unowned });
-    }
-    if !unsettled.is_empty() {
-        return Err(StoreError::ValidationCallStatusInvalid { call_ids: unsettled });
     }
     Ok(())
 }
@@ -273,6 +257,9 @@ fn append_criterion_id_group<'a>(
 
 const ABANDONED_RECEIPT_CLAIMS: &str = "abandoned receipts cannot claim criterion results or evidence";
 const COMPLETED_RECEIPT_NEEDS_PASSES: &str = "completed receipts require every criterion to pass";
+
+const REPORT_NEEDS_EVIDENCE: &str = "passed report_only criteria need nonblank evidence with the result and its inputs: ";
+const REPORT_NEEDS_READS: &str = "the host has not reconciled this read-only report with its source reads";
 
 fn validate_criterion_results(
     assignment: &Assignment,
@@ -318,6 +305,21 @@ fn validate_criterion_results(
         return Err(StoreError::CriterionResultsInvalid(
             COMPLETED_RECEIPT_NEEDS_PASSES.to_string(),
         ));
+    }
+    let reports = criteria.iter().filter(|row|
+        row.evidence_policy.kind == crate::CriterionEvidenceRequirement::ReportOnly
+    ).map(|row| row.id.as_str()).collect::<BTreeSet<_>>();
+    for result in &receipt.criterion_results {
+        if result.status == CriterionStatus::Passed && reports.contains(result.criterion_id.as_str())
+            && result.evidence.as_deref().is_none_or(|text| text.trim().is_empty())
+        {
+            return Err(StoreError::CriterionResultsInvalid(format!(
+                "{REPORT_NEEDS_EVIDENCE}{}", result.criterion_id,
+            )));
+        }
+    }
+    if receipt.needs_report_reads(assignment, amendment) && receipt.report_reads.is_none() {
+        return Err(StoreError::CriterionResultsInvalid(REPORT_NEEDS_READS.into()));
     }
     Ok(())
 }

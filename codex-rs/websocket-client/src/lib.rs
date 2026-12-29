@@ -3,7 +3,12 @@
 mod dialer;
 mod tcp_path;
 
+pub use dialer::DialInterval;
+pub use dialer::DialObserver;
+pub use dialer::DialOutcome;
+pub use dialer::DialPhase;
 pub use dialer::connect_http_transport;
+pub use dialer::observe_dial;
 pub use tcp_path::TcpPathState;
 
 use std::pin::Pin;
@@ -13,8 +18,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use codex_http_client::BuildCustomCaTransportError;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::build_rustls_client_config_with_custom_ca;
+use codex_http_client::resolve_proxy_route_with_deadline;
 use futures::Sink;
 use futures::Stream;
 use rustls::ClientConfig;
@@ -35,10 +40,9 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// Connects WebSockets through the mandatory outbound resolver.
 ///
-/// Each connection resolves its destination through [`HttpClientFactory`] before opening a socket.
+/// Each connection resolves its destination before opening a socket.
 #[derive(Clone)]
 pub struct WebSocketConnector {
-    http_client_factory: HttpClientFactory,
     tls_config: Arc<ClientConfig>,
     tcp_nodelay: TcpNodelay,
 }
@@ -54,11 +58,8 @@ impl WebSocketConnector {
     ///
     /// The same TLS configuration secures both HTTPS proxy tunnels and `wss` targets, so every
     /// route honors the Codex custom-CA policy.
-    pub fn new(
-        http_client_factory: &HttpClientFactory,
-    ) -> Result<Self, BuildCustomCaTransportError> {
+    pub fn new() -> Result<Self, BuildCustomCaTransportError> {
         Ok(Self {
-            http_client_factory: http_client_factory.clone(),
             tls_config: build_rustls_client_config_with_custom_ca()?,
             tcp_nodelay: TcpNodelay::Default,
         })
@@ -80,9 +81,7 @@ impl WebSocketConnector {
         // Reject unsupported schemes and explicit invalid ports before proxy discovery
         // or admission of a physical dispatch.
         uri_port(request.uri())?;
-        let proxy_route = self
-            .http_client_factory
-            .resolve_proxy_route_with_deadline(request.uri().to_string(), Some(deadline))
+        let proxy_route = resolve_proxy_route_with_deadline(request.uri().to_string(), Some(deadline))
             .await
             .map_err(WebSocketError::Io)?;
         tracing::debug!(

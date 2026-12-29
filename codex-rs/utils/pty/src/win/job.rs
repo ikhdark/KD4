@@ -125,6 +125,11 @@ impl JobObject {
         (queried, accounting.ActiveProcesses)
     }
 
+    /// Reports the programs that run in this job. Call it before the first one is attached.
+    pub(crate) fn watch_programs(&self) -> Option<Arc<super::JobPrograms>> {
+        super::job_programs::watch(self.handle.as_raw_handle())
+    }
+
     pub(crate) fn usage(&self) -> Option<crate::process::TreeUsage> {
         // SAFETY: The integer-only structure is valid when zeroed. This owner
         // retains both the job and the exact accounting output for the query.
@@ -301,7 +306,6 @@ impl JobObject {
             self.preservation_reconciliation.get_or_init(|| {
                 let job = Arc::clone(self);
                 crate::process::retain_process_reconciliation(
-                    "codex-tree-preserve",
                     move || match job.preserve_descendants() {
                         Ok(()) => Ok(()),
                         // If all processes have already left, the remaining
@@ -316,11 +320,6 @@ impl JobObject {
             });
         }
         result
-    }
-
-    pub fn termination_was_requested(&self) -> bool {
-        matches!(*self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            JobState::TerminationRequested | JobState::Terminated)
     }
 
     pub(crate) fn active_process_count(&self) -> io::Result<u32> {

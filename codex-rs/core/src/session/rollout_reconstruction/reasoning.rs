@@ -82,7 +82,7 @@ impl<'a> ReasoningReplay<'a> {
                     .or_insert(true);
                 if let Some((boundary, start)) = self.attempt
                     && self.generation.is_none()
-                    && boundary.turn_id.as_ref() == Some(&record.turn_id)
+                    && boundary.turn_id == record.turn_id
                     && start < position
                     && record.end.checked_sub(record.start) == Some(position - start)
                     && (record.start == start || ordered)
@@ -134,7 +134,6 @@ impl<'a> ReasoningReplay<'a> {
             RolloutItem::EventMsg(
                 EventMsg::TurnStarted(_)
                 | EventMsg::TurnComplete(_)
-                | EventMsg::ImportedTurnClosed(_)
                 | EventMsg::TurnAborted(_)
                 | EventMsg::ThreadRolledBack(_),
             ) => self.end_turn(),

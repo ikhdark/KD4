@@ -9,7 +9,6 @@ use crate::AttemptState;
 use crate::StoreError;
 use crate::StoreResult;
 use super::assignment_records::ASSIGNMENT_RECORD_VERSION;
-use super::assignment_records::RecordAccess;
 use super::persisted_values::decode;
 use super::persisted_values::encode;
 use super::persisted_values::parse_persisted_id;
@@ -18,22 +17,13 @@ pub(super) async fn lock_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
 ) -> StoreResult<()> {
-    lock_attempt_for_tx(transaction, attempt_id, RecordAccess::Live).await
-}
-
-pub(super) async fn lock_attempt_for_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    attempt_id: AttemptId,
-    access: RecordAccess,
-) -> StoreResult<()> {
     let result = sqlx::query(
         "UPDATE attempts SET state = state WHERE attempt_id = ?
          AND EXISTS (SELECT 1 FROM assignments a WHERE a.assignment_id = attempts.assignment_id
-                     AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') IN (?, ?) ELSE 0 END)",
+                     AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
     )
         .bind(attempt_id.to_string())
         .bind(ASSIGNMENT_RECORD_VERSION)
-        .bind(access.additional_version())
         .execute(&mut **transaction)
         .await?;
     if result.rows_affected() == 0 {
@@ -82,23 +72,14 @@ pub(super) async fn load_current_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Attempt> {
-    load_current_attempt_for_tx(transaction, assignment_id, RecordAccess::Live).await
-}
-
-pub(super) async fn load_current_attempt_for_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment_id: AssignmentId,
-    access: RecordAccess,
-) -> StoreResult<Attempt> {
     let Some(row) = sqlx::query(
         "SELECT attempt_id, assignment_id, ordinal, amendment_json, state,
                 attempts.created_at, sealed_at FROM attempts JOIN assignments a USING (assignment_id)
-         WHERE assignment_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') IN (?, ?) ELSE 0 END
+         WHERE assignment_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
          ORDER BY ordinal DESC LIMIT 1",
     )
         .bind(assignment_id.to_string())
         .bind(ASSIGNMENT_RECORD_VERSION)
-        .bind(access.additional_version())
         .fetch_optional(&mut **transaction)
         .await?
     else {

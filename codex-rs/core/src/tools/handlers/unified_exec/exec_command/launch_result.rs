@@ -15,7 +15,6 @@ use crate::tools::handlers::unified_exec::failure_output::preserve_durability_fa
 use crate::tools::source_path_repair::completion::Probe;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
-use crate::validation_task::ExecValidationOwner;
 
 use super::launch_failure::exec_command_error_output;
 use super::nested_failure;
@@ -63,7 +62,6 @@ impl TrackedExecution<'_> {
 pub(super) async fn settle_launch(
     launched: LaunchedCommand<'_>,
     exec_result: Result<ExecCommandToolOutput, UnifiedExecError>,
-    validation_owner: ExecValidationOwner,
     layout_probe: Option<Probe>,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let UnifiedExecContext { session, turn, call_id, source, .. } = launched.context;
@@ -100,7 +98,10 @@ pub(super) async fn settle_launch(
     let result = match exec_result {
         Ok(response) => {
             background_process_expected = response.process_id.is_some();
-            Ok(observed_receipt(launched, response, &tracked_execution, validation_owner, layout_probe).await)
+            if background_process_expected {
+                crate::tools::runs::printed(session, call_id, &response.raw_output).await;
+            }
+            Ok(observed_receipt(launched, response, &tracked_execution, layout_probe).await)
         }
         Err(UnifiedExecError::ToolHistoryPersistence {
             message,
@@ -124,7 +125,8 @@ pub(super) async fn settle_launch(
         }
         Err(err) => {
             if tracked_execution.identity.is_none() {
-                crate::tools::reruns::not_started(session, call_id).await;
+                crate::tools::runs::not_started(session, call_id).await;
+                crate::tools::reruns::not_started(session, call_id);
             }
             let repair = launched.repair_notice
                 .as_deref()

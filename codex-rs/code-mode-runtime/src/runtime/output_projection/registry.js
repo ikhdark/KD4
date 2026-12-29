@@ -1,3 +1,4 @@
+  // Remembers which printed form belongs to which native result.
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const rawJSON = JSON.rawJSON;
@@ -96,14 +97,15 @@
   const registerCommandEvidence = (value, completed = false) => {
     const observations = value.observations;
     const output = () => {
+      // The owner's complete transcript already holds every delta. The deltas
+      // alone can miss what another reader or an automatic report collected.
+      const terminal = value.terminal;
+      if (terminal?.retained_output_complete === true && typeof terminal.retained_output === "string")
+        return terminal.retained_output;
       let joined = "";
       for (let index = 0; index < observations.length; ++index)
         joined += observations[index]?.output ?? "";
-      // A retained transcript is a fallback, not another display delta or
-      // exact separate pipe data.
-      const terminal = value.terminal;
-      return !joined && terminal?.retained_output_complete === true &&
-        typeof terminal.retained_output === "string" ? terminal.retained_output : joined;
+      return joined;
     };
     defineProperty(value, 'output', {get: output, configurable: true});
     setCommandEvidence(value, {
@@ -207,15 +209,6 @@
     if (remaining.length) set(view, {original, projected: {
       ...summary, remaining_change_count: remaining.length, bodies: 'file.changed.remaining',
     }});
-  };
-  // A whole window batch can contain overlapping source. The display is a
-  // lossless index, not another source receipt. A selected row, a mutation,
-  // or a restored batch still exposes the caller's original windows.
-  registerCommandEvidence.windowDisplay = (windows, display) => {
-    if (!attributionRealmIntact() || !inert(windows, new Set()) || !inert(display, new Set())) return;
-    const raw = stringify(windows), compact = stringify(display);
-    if (compact.length < raw.length)
-      set(windows, {original:parse(raw), projected:parse(compact), windowDisplay:true});
   };
   // A structured selection may be printed without its receipt. Bind those
   // views by identity only, without exposing a new extraction or storage owner.

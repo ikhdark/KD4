@@ -9,6 +9,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TRACKED_IN_FLIGHT_TASKS: usize = 1_024;
+// Bound a re-sent start's wait for the start it repeats to reach core.
+const TURN_START_RESEND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct InFlightTaskReference {
@@ -225,13 +227,8 @@ impl ThreadStateManager {
         }
     }
 
-    /// Waits until the start owning `turn_id` was answered or released, or `limit` passed.
-    pub(crate) async fn wait_turn_start_answered(
-        &self,
-        thread_id: ThreadId,
-        turn_id: &str,
-        limit: std::time::Duration,
-    ) {
+    /// Waits until the start owning `turn_id` was answered or released, or the wait timed out.
+    pub(crate) async fn wait_turn_start_answered(&self, thread_id: ThreadId, turn_id: &str) {
         let mut answered = {
             let state = self.state.lock().await;
             match state.in_flight_turn_requests.get(&thread_id) {
@@ -239,7 +236,11 @@ impl ThreadStateManager {
                 _ => return,
             }
         };
-        let _ = tokio::time::timeout(limit, answered.wait_for(Option::is_some)).await;
+        let _ = tokio::time::timeout(
+            TURN_START_RESEND_WAIT_TIMEOUT,
+            answered.wait_for(Option::is_some),
+        )
+        .await;
     }
 
     pub(crate) async fn claim_turn_start(

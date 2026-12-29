@@ -12,8 +12,6 @@ use crate::tools::code_mode::cell_termination::terminate_interrupted_cell;
 
 const WAIT_ENDED_BY_MAILBOX: &str = "Wait interrupted by mailbox activity.";
 const WAIT_ENDED_BY_STEERING: &str = "Wait interrupted by new user input.";
-const DEFERRED_MCP_RESULT_WAITING: &str =
-    "A deferred MCP result is waiting in your next response. Read it instead of polling.";
 
 // Most cells preempted by already-queued mail finish well inside a second,
 // which is far less than the model request needed to wait for them again.
@@ -27,7 +25,7 @@ impl ExecContext {
     ) {
         let queue = &self.session.input_queue;
         let turn_state = queue.turn_state_for_sub_id(&self.session.active_turn, &self.turn.sub_id).await;
-        let (receiver, pending) = queue.subscribe_code_mode_activity(turn_state.as_deref(), false).await;
+        let (receiver, pending) = queue.subscribe_code_mode_activity(turn_state.as_deref()).await;
         (turn_state, receiver, pending)
     }
 }
@@ -95,12 +93,11 @@ async fn queued_activity(
     loop {
         // Mark the wake seen before reading retained state: anything arriving
         // during the read is either in that state or leaves another wake.
-        let internal_completion =
-            *activity_rx.borrow_and_update() == InputQueueActivity::InternalCompletion;
+        activity_rx.borrow_and_update();
         if let Some(activity) = exec
             .session
             .input_queue
-            .pending_activity(turn_state, internal_completion)
+            .pending_activity(turn_state)
             .await
             && (!steering_only || activity == InputQueueActivity::Steer)
         {
@@ -119,9 +116,6 @@ fn input_activity_response(
     let text = match activity {
         InputQueueActivity::Mailbox => WAIT_ENDED_BY_MAILBOX,
         InputQueueActivity::Steer => WAIT_ENDED_BY_STEERING,
-        InputQueueActivity::InternalCompletion => {
-            DEFERRED_MCP_RESULT_WAITING
-        }
     };
     codex_code_mode::RuntimeResponse::Yielded {
         cell_id: cell_id.clone(),

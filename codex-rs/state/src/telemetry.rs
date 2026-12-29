@@ -28,8 +28,8 @@ static PROCESS_DB_TELEMETRY: OnceLock<DbTelemetryHandle> = OnceLock::new();
 /// Install the process-wide SQLite telemetry sink.
 ///
 /// Startup owners should call this once after OTEL initialization. Low-level
-/// database paths will use the registered sink unless an explicit sink is
-/// provided. Subsequent installs are ignored and keep the first installed sink.
+/// database paths use the registered sink. Subsequent installs are ignored and
+/// keep the first installed sink.
 pub fn install_process_db_telemetry(telemetry: DbTelemetryHandle) -> bool {
     if PROCESS_DB_TELEMETRY.set(telemetry).is_ok() {
         true
@@ -55,7 +55,6 @@ impl DbKind {
 }
 
 pub(crate) fn record_init_result<T>(
-    telemetry: Option<&dyn DbTelemetry>,
     db: DbKind,
     phase: &'static str,
     duration: Duration,
@@ -68,36 +67,33 @@ pub(crate) fn record_init_result<T>(
         ("db", db.as_str()),
         ("error", outcome.error()),
     ];
-    record_counter(telemetry, DB_INIT_METRIC, &tags);
-    record_duration(telemetry, DB_INIT_DURATION_METRIC, duration, &tags);
+    record_counter(DB_INIT_METRIC, &tags);
+    record_duration(DB_INIT_DURATION_METRIC, duration, &tags);
 }
 
 /// Runtime-level durations have their own dimensions and do not change the
 /// existing per-database phase counts. Dropped timers measure how long the
 /// caller waited; they do not imply that an admitted worker was stopped.
-pub(crate) struct RuntimeInitTimer<'a> {
-    telemetry: Option<&'a dyn DbTelemetry>,
+pub(crate) struct RuntimeInitTimer {
     operation: &'static str,
     phase: &'static str,
     started: Option<Instant>,
 }
 
-impl<'a> RuntimeInitTimer<'a> {
-    pub(crate) fn admission(telemetry: Option<&'a dyn DbTelemetry>, operation: &'static str) -> Self {
-        Self::new(telemetry, operation, "admission_wait")
+impl RuntimeInitTimer {
+    pub(crate) fn admission(operation: &'static str) -> Self {
+        Self::new(operation, "admission_wait")
     }
 
-    pub(crate) fn total(telemetry: Option<&'a dyn DbTelemetry>, operation: &'static str) -> Self {
-        Self::new(telemetry, operation, "initialization_total")
+    pub(crate) fn total(operation: &'static str) -> Self {
+        Self::new(operation, "initialization_total")
     }
 
     fn new(
-        telemetry: Option<&'a dyn DbTelemetry>,
         operation: &'static str,
         phase: &'static str,
     ) -> Self {
         Self {
-            telemetry,
             operation,
             phase,
             started: Some(Instant::now()),
@@ -118,7 +114,6 @@ impl<'a> RuntimeInitTimer<'a> {
                 ("operation", self.operation),
             ];
             record_duration(
-                self.telemetry,
                 DB_INIT_DURATION_METRIC,
                 started.elapsed(),
                 &tags,
@@ -127,7 +122,7 @@ impl<'a> RuntimeInitTimer<'a> {
     }
 }
 
-impl Drop for RuntimeInitTimer<'_> {
+impl Drop for RuntimeInitTimer {
     fn drop(&mut self) {
         self.record(DbOutcome::Cancelled);
     }
@@ -165,7 +160,6 @@ pub(crate) enum LogRetentionEvent {
 }
 
 pub(crate) fn record_log_phase<T>(
-    telemetry: Option<&dyn DbTelemetry>,
     operation: LogOperation,
     phase: LogPhase,
     duration: Duration,
@@ -178,44 +172,35 @@ pub(crate) fn record_log_phase<T>(
         ("status", outcome.as_ref()),
         ("error", outcome.error()),
     ];
-    record_duration(telemetry, DB_LOG_PHASE_DURATION_METRIC, duration, &tags);
+    record_duration(DB_LOG_PHASE_DURATION_METRIC, duration, &tags);
 }
 
-pub(crate) fn record_log_retention_event(telemetry: Option<&dyn DbTelemetry>, event: LogRetentionEvent) {
-    record_counter(telemetry, DB_LOG_RETENTION_METRIC, &[("event", event.as_ref())]);
+pub(crate) fn record_log_retention_event(event: LogRetentionEvent) {
+    record_counter(DB_LOG_RETENTION_METRIC, &[("event", event.as_ref())]);
 }
 
-pub fn record_fallback(
-    caller: &'static str,
-    reason: &'static str,
-    telemetry_override: Option<&dyn DbTelemetry>,
-) {
+/// Counts a thread-path lookup that the database could not answer.
+pub fn record_fallback(reason: &'static str) {
     record_counter(
-        telemetry_override,
         DB_FALLBACK_METRIC,
-        &[("caller", caller), ("reason", reason)],
+        &[("caller", "find_thread_path"), ("reason", reason)],
     );
 }
 
-fn record_counter(telemetry: Option<&dyn DbTelemetry>, name: &str, tags: &[(&str, &str)]) {
-    if let Some(telemetry) = resolve_telemetry(telemetry) {
+fn record_counter(name: &str, tags: &[(&str, &str)]) {
+    if let Some(telemetry) = PROCESS_DB_TELEMETRY.get() {
         telemetry.counter(name, /*inc*/ 1, tags);
     }
 }
 
 fn record_duration(
-    telemetry: Option<&dyn DbTelemetry>,
     name: &str,
     duration: Duration,
     tags: &[(&str, &str)],
 ) {
-    if let Some(telemetry) = resolve_telemetry(telemetry) {
+    if let Some(telemetry) = PROCESS_DB_TELEMETRY.get() {
         telemetry.record_duration(name, duration, tags);
     }
-}
-
-fn resolve_telemetry(telemetry: Option<&dyn DbTelemetry>) -> Option<&dyn DbTelemetry> {
-    telemetry.or_else(|| PROCESS_DB_TELEMETRY.get().map(AsRef::as_ref))
 }
 
 #[derive(strum::AsRefStr)]

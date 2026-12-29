@@ -1,4 +1,4 @@
-//! Owns the gate record with its kind, status, scope rules.
+//! Owns the gate record with its kind and status.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -11,21 +11,8 @@ use crate::AttemptId;
 task_wire_enum! {
     #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
     pub enum GateKind {
-        Risk => "risk",
         Review => "review",
         Verification => "verification",
-        Mutation => "mutation",
-        Ownership => "ownership",
-    }
-}
-
-impl GateKind {
-    pub const ATTEMPT_SCOPED: [Self; 2] = [Self::Review, Self::Verification];
-    // The pending-gate fence follows waiver policy, not verdict lifetime.
-    pub(crate) const WAIVABLE: [Self; 2] = [Self::Review, Self::Verification];
-
-    pub fn is_waivable(self) -> bool {
-        Self::WAIVABLE.contains(&self)
     }
 }
 
@@ -47,15 +34,18 @@ task_wire_enum! {
         ChangesRequested => "changes_requested",
         Failed => "failed",
         Waived => "waived",
-        Violated => "violated",
     }
 }
 
 impl GateStatus {
-    pub(crate) const REJECTED: [Self; 3] = [Self::Failed, Self::ChangesRequested, Self::Violated];
+    pub(crate) const REJECTED: [Self; 2] = [Self::Failed, Self::ChangesRequested];
 
     pub fn is_sealed(self) -> bool {
         self != Self::Pending
+    }
+
+    pub(crate) fn is_rejected(self) -> bool {
+        Self::REJECTED.contains(&self)
     }
 }
 
@@ -69,8 +59,6 @@ pub struct AgentGate {
     pub sealed_receipt_attempt_id: Option<AttemptId>,
     pub reason: String,
     pub waiver_reason: Option<String>,
-    #[serde(default)]
-    pub evidence_epoch: u64,
     pub updated_at: DateTime<Utc>,
     pub sealed_at: Option<DateTime<Utc>>,
 }

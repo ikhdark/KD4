@@ -34,7 +34,6 @@ pub use codex_utils_output_truncation::OutputDiagnosticClass as ToolOutputDiagno
 pub use mcp::mcp_serialization_error;
 pub use outcome::ToolOutputOutcome;
 pub use outcome::ToolOutputOutcomeContext;
-pub use outcome::ToolOutputSkipDisposition;
 pub use projection_metadata::ShellOutputProjectionSource;
 pub use projection_metadata::ToolOutputProjectionFragment;
 pub use projection_metadata::ToolOutputProjectionFragmentKind;
@@ -121,12 +120,6 @@ pub trait ToolOutput: Send {
     /// Host delivery status, distinct from execution success and output text.
     fn model_delivery_unavailable(&self) -> bool {
         false
-    }
-
-    /// Bounded host settlement notice that must survive an already-built model
-    /// projection. This does not replace the producer's canonical result.
-    fn model_delivery_notice(&self) -> Option<&str> {
-        None
     }
 
     /// Returns the exact producer result before any model-facing rendering.
@@ -280,10 +273,6 @@ where
 
     fn model_delivery_unavailable(&self) -> bool {
         (**self).model_delivery_unavailable()
-    }
-
-    fn model_delivery_notice(&self) -> Option<&str> {
-        (**self).model_delivery_notice()
     }
 
     fn canonical_result(&self, payload: &ToolPayload) -> Option<CanonicalToolResult> {

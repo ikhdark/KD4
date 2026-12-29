@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::SqlitePool;
 
@@ -17,25 +17,6 @@ use super::persisted_values::parse_persisted_id;
 
 // Only the current assignment contract participates in recovery and admission.
 pub(super) const ASSIGNMENT_RECORD_VERSION: i64 = 2;
-
-pub(super) const RETIRED_ASSIGNMENT_RECORD_VERSION: i64 = 1;
-
-// Archived contracts may substantiate a surviving plan, never admission or scheduling.
-#[derive(Clone, Copy, Default)]
-pub(super) enum RecordAccess {
-    #[default]
-    Live,
-    Settlement,
-}
-
-impl RecordAccess {
-    pub(super) fn additional_version(self) -> Option<i64> {
-        match self {
-            Self::Live => None,
-            Self::Settlement => Some(RETIRED_ASSIGNMENT_RECORD_VERSION),
-        }
-    }
-}
 
 pub(super) struct ValidationContext {
     pub(super) assignment: Assignment,
@@ -89,20 +70,12 @@ pub(super) async fn load_assignment_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Assignment> {
-    load_assignment_for_tx(transaction, assignment_id, RecordAccess::Live).await
-}
-
-pub(super) async fn load_assignment_for_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment_id: AssignmentId,
-    access: RecordAccess,
-) -> StoreResult<Assignment> {
     let row = sqlx::query("SELECT a.root_session_id, a.body_json, ar.repository_id, ar.workspace_id FROM assignments a LEFT JOIN assignment_repositories ar ON ar.assignment_id = a.assignment_id WHERE a.assignment_id = ?")
         .bind(assignment_id.to_string())
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(StoreError::AssignmentNotFound(assignment_id))?;
-    let assignment = decode_assignment_for(access, row.get::<String, _>("body_json").as_str())?;
+    let assignment = decode_assignment(row.get::<String, _>("body_json").as_str())?;
     reconcile_assignment_binding(
         assignment,
         assignment_id,
@@ -157,7 +130,7 @@ pub(super) fn effective_criteria<'a>(
 
 // The version is storage-only. Keep the assignment in the same JSON object
 // so the existing capsule slot and SQL indexes retain their layout.
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct StoredAssignment<A> {
     pub(super) assignment_record_version: i64,
     #[serde(flatten)]
@@ -165,38 +138,8 @@ pub(super) struct StoredAssignment<A> {
 }
 
 pub(super) fn decode_assignment(body: &str) -> StoreResult<Assignment> {
-    decode_assignment_for(RecordAccess::Live, body)
-}
-
-pub(super) fn decode_assignment_for(access: RecordAccess, body: &str) -> StoreResult<Assignment> {
-    #[derive(serde::Deserialize)]
-    struct AssignmentRecord {
-        assignment_record_version: i64,
-        // Decode the version and fields separately. A flattened strict
-        // Assignment would mix incompatible serde deserialization attributes.
-        #[serde(flatten)]
-        assignment: serde_json::Map<String, serde_json::Value>,
-    }
-
-    let mut stored: AssignmentRecord = decode(body)?;
-    if Some(stored.assignment_record_version) == access.additional_version() {
-        if stored.assignment.get("architecture_contract_ref").is_some_and(serde_json::Value::is_null) {
-            stored.assignment.remove("architecture_contract_ref");
-        }
-        if stored.assignment.get("assignment_kind").is_some_and(|kind| kind == "review") {
-            return Err(StoreError::RetiredReview);
-        }
-        // Only ordinary assignments had no review relation. The same strict
-        // contract decoder below rejects the retired review kind and unknown fields.
-        for field in ["independent_review", "independent_verification"] {
-            if stored.assignment.remove(field).is_some_and(|value| value != false) {
-                return Err(StoreError::RetiredReview);
-            }
-        }
-        if stored.assignment.remove("relation").is_some_and(|value| !value.is_null()) {
-            return Err(StoreError::RetiredReview);
-        }
-    } else if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
+    let stored: StoredAssignment<serde_json::Map<String, serde_json::Value>> = decode(body)?;
+    if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
         return Err(StoreError::CorruptData("unsupported assignment record version".into()));
     }
     Ok(serde_json::from_value(serde_json::Value::Object(stored.assignment))?)

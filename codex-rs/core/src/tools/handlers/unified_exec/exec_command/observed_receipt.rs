@@ -9,7 +9,6 @@ use crate::tools::handlers::unified_exec::repair_notice::prepend_notice;
 use crate::tools::handlers::unified_exec::search_diagnostics::attach_search_advisories;
 use crate::tools::source_path_repair::completion::Probe;
 use crate::unified_exec::UnifiedExecContext;
-use crate::validation_task::ExecValidationOwner;
 
 use super::diagnostics::attach_command_failure_advisory;
 use super::launch_result::LaunchedCommand;
@@ -42,11 +41,9 @@ pub(super) async fn observed_receipt(
     launched: LaunchedCommand<'_>,
     mut response: ExecCommandToolOutput,
     tracked_execution: &TrackedExecution<'_>,
-    validation_owner: ExecValidationOwner,
     layout_probe: Option<Probe>,
 ) -> Box<dyn ToolOutput> {
-    let UnifiedExecContext { session, turn, call_id, .. } = launched.context;
-    response.quiet_on_success = launched.quiet_on_success;
+    let UnifiedExecContext { session, turn, .. } = launched.context;
     prepend_notice(&mut response.repair_notice, launched.repair_notice);
     let finalized_artifact = response
         .raw_output_artifact
@@ -74,21 +71,16 @@ pub(super) async fn observed_receipt(
     attach_search_advisories(
         &mut response,
         launched.site.native_cwd.as_path(),
-        turn,
         Some(&session.services.git_workspace),
     )
     .await;
+    response.quiet_on_success = launched.quiet_on_success;
     response
         .prepare_recovery_artifact(
             turn.config.codex_home.as_path(),
             &session.thread_id.to_string(),
         )
         .await;
-    if let ExecValidationOwner::Direct(targets) = validation_owner {
-        crate::validation_task::retain_exec_compilation(
-            session, turn, call_id, &mut response, &launched.site.turn_environment, targets,
-        ).await;
-    }
     if let Some(probe) = layout_probe {
         probe.settle(turn, &response);
     }

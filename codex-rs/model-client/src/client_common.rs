@@ -2,12 +2,10 @@
 
 mod calibration;
 mod repeated_bodies;
-mod representations;
 mod response_stream;
 
 pub use calibration::{PromptCalibrationBasis, RequestOutputSchema};
 pub use codex_api::ResponseEvent;
-pub(crate) use representations::SelectedInputRepresentation;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,7 +17,6 @@ use std::time::Duration;
 use codex_api::ResponsesInput;
 use codex_conversation::context::PromptProvenanceSidecar;
 use codex_conversation::stable_context::StableContextManifest;
-use codex_conversation::tool_history::ToolHistorySubstitution;
 use codex_conversation::tool_history::phase_checkpoint_body;
 use codex_conversation::tool_history::phase_checkpoint_text;
 use codex_protocol::items::is_hook_prompt_message_id;
@@ -28,16 +25,6 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
 pub use response_stream::ResponseStream;
-
-/// Stable identities of the three model-visible prompt domains that dominate
-/// request-prefix comparison. They are computed by their owning assembly
-/// stages and carried alongside the prompt; they never enter the wire payload.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PromptDigests {
-    pub instructions: Option<[u8; 32]>,
-    pub tools: Option<[u8; 32]>,
-    pub history: Option<[u8; 32]>,
-}
 
 pub use codex_tools::ToolSchemaArtifact;
 
@@ -118,28 +105,9 @@ pub struct Prompt {
     pub input: Arc<[ResponseItem]>,
     /// Exact pre-projection retirement state, retained locally at dispatch only.
     pub replay_snapshot: Option<codex_conversation::context_manager::SamplingReplaySnapshot>,
-    // Admission and dispatch share one immutable history projection per source.
+    // Admission and dispatch share one immutable formatting of each input.
     // Weak source identity fences later mutations without retaining old histories.
     pub formatted_inputs: Arc<Mutex<Vec<Arc<FormattedPromptInput>>>>,
-
-    /// Complete normalized input retained for fail-open dispatch if a
-    /// transport cannot establish a fresh non-inheriting provider baseline.
-    pub stable_context_fallback_input: Arc<[ResponseItem]>,
-
-    /// Same stable-context projection as `input`, but with completed-tool
-    /// receipts left as their previously exposed bounded outputs.
-    pub tool_history_fallback_input: Arc<[ResponseItem]>,
-
-    /// Fully fail-open input: stable context is restored and completed-tool
-    /// receipts remain unreplaced.
-    pub stable_context_tool_history_fallback_input: Arc<[ResponseItem]>,
-
-    /// Receipt substitutions applied to `input`. This metadata is never sent
-    /// to a provider; it gates provider-prefix invalidation.
-    pub tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
-
-    /// Receipt substitutions applied to `stable_context_fallback_input`.
-    pub stable_context_fallback_tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
 
     /// Internal-only context identity and accounting sidecar. This field is
     /// never serialized into a provider request.
@@ -151,10 +119,6 @@ pub struct Prompt {
 
     /// Measurement-only response-item provenance. It is never serialized.
     pub prompt_provenance: PromptProvenanceSidecar,
-
-    /// Precomputed model-visible identities reused by request serialization,
-    /// prefix comparisons, and telemetry baselines.
-    pub digests: PromptDigests,
 
     /// Tools available to the model, including additional tools sourced from
     /// external MCP servers.
@@ -175,9 +139,6 @@ pub struct Prompt {
     /// Optional the output schema for the model's response.
     pub output_schema: Option<Arc<RequestOutputSchema>>,
 
-    /// Whether the Responses API should strictly validate `output_schema`.
-    pub output_schema_strict: bool,
-
     /// Longest provider silence tolerated while waiting for response progress.
     /// Does not change WebSocket connect or send timeouts.
     /// `None` keeps the provider's stream idle timeout. Never serialized.
@@ -190,22 +151,15 @@ impl Default for Prompt {
             input: Arc::from([]),
             replay_snapshot: None,
             formatted_inputs: Arc::new(Mutex::new(Vec::new())),
-            stable_context_fallback_input: Arc::from([]),
-            tool_history_fallback_input: Arc::from([]),
-            stable_context_tool_history_fallback_input: Arc::from([]),
-            tool_history_substitutions: Arc::from([]),
-            stable_context_fallback_tool_history_substitutions: Arc::from([]),
             stable_context_manifest: StableContextManifest::default(),
             deferred_dynamic_history: None,
             prompt_provenance: PromptProvenanceSidecar::default(),
-            digests: PromptDigests::default(),
             tools: Arc::new(ToolSchemaArtifact::default()),
             tool_calls_disabled: false,
             tool_ban_local_only: false,
             soft_limit_waiver: false,
             base_instructions: codex_protocol::models::default_base_instructions_shared(),
             output_schema: None,
-            output_schema_strict: true,
             stream_progress_timeout: None,
         }
     }
@@ -228,7 +182,7 @@ impl Prompt {
     }
 
     /// The caller must verify these are the complete serialized bytes of
-    /// `self.input`, not an incremental transport suffix or a fallback input.
+    /// `self.input`, not an incremental transport suffix.
     pub fn measured_stable_context_manifest_from_serialized_input(
         &self,
         input_bytes: &[u8],
@@ -241,7 +195,8 @@ impl Prompt {
         )
     }
 
-    fn history_projection(&self, source: &Arc<[ResponseItem]>) -> Arc<FormattedPromptInput> {
+    fn formatted_input(&self) -> Arc<FormattedPromptInput> {
+        let source = &self.input;
         let identity = Arc::downgrade(source);
         let matches = |entry: &&Arc<FormattedPromptInput>| Weak::ptr_eq(&entry.source, &identity);
         if let Some(projection) = self
@@ -254,8 +209,8 @@ impl Prompt {
         {
             return projection;
         }
-        // Work on the selected complete request, never borrowing a reference
-        // owner from a different prompt or fallback that may not reach the model.
+        // Work on this complete request, never borrowing a reference owner
+        // from a different prompt that may not reach the model.
         let mut overrides = repeated_bodies::deduplicate(source);
         for (index, item) in source.iter().enumerate() {
             // Keep the original retirement record (including every proof)
@@ -264,7 +219,6 @@ impl Prompt {
             if let ResponseItem::Message { role, content, .. } = item
                 && role == "developer"
                 && let [ContentItem::InputText { text }] = content.as_slice()
-                && codex_conversation::tool_history::is_pressure_retirement_checkpoint_text(text)
                 && let Some(body) = phase_checkpoint_body(text)
                 && let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(body)
                 && payload.as_object_mut().and_then(|p|p.remove("lifecycle")).is_some()
@@ -307,32 +261,17 @@ impl Prompt {
         projection
     }
 
-    /// Sparse views of each distinct admission candidate, including fallbacks.
-    pub fn get_formatted_admission_views(&self) -> Vec<ResponsesInput> {
-        self.distinct_input_sources()
-            .map(|source| self.history_projection(source).admission_view(source))
-            .collect()
+    /// Sparse view of the input as admission prices it.
+    pub fn formatted_admission_view(&self) -> ResponsesInput {
+        self.formatted_input().admission_view(&self.input)
     }
 
     pub(crate) fn formatted_request_projection(
         &self,
-        selection: SelectedInputRepresentation,
     ) -> (Arc<[ResponseItem]>, Arc<PromptItemOverrides>) {
-        let source = selection.source_input(self);
         // Dispatch needs the original detail to choose whether to resize an image.
-        let projection = self.history_projection(source);
-        (Arc::clone(source), Arc::clone(&projection.dispatch_overrides))
-    }
-
-    pub fn tool_history_substitutions_for_request(
-        &self,
-        use_stable_context_fallback: bool,
-    ) -> &[ToolHistorySubstitution] {
-        if use_stable_context_fallback {
-            &self.stable_context_fallback_tool_history_substitutions
-        } else {
-            &self.tool_history_substitutions
-        }
+        let projection = self.formatted_input();
+        (Arc::clone(&self.input), Arc::clone(&projection.dispatch_overrides))
     }
 }
 

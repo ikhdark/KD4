@@ -3,7 +3,6 @@ use crate::ThreadId;
 use crate::dynamic_tools::DynamicToolCallOutputContentItem;
 use crate::mcp::CallToolResult;
 use crate::models::MessagePhase;
-use crate::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use crate::parse_command::ParsedCommand;
 use crate::protocol::AgentStatus;
 use crate::protocol::CollabAgentRef;
@@ -11,8 +10,6 @@ use crate::protocol::ExecCommandSource;
 use crate::protocol::ExecCommandStatus;
 use crate::protocol::FileChange;
 use crate::protocol::PatchApplyStatus;
-use crate::protocol::ReviewOutputEvent;
-use crate::protocol::ReviewTarget;
 use crate::protocol::SubAgentActivityKind;
 use crate::user_input::UserInput;
 use codex_extension_items::ExtensionItem;
@@ -35,7 +32,7 @@ mod hook_prompt;
 
 pub use hook_prompt::{
     build_hook_prompt_message, is_hook_prompt_message_id, parse_hook_prompt_fragment,
-    parse_hook_prompt_message, project_hook_prompt_messages_for_model,
+     project_hook_prompt_messages_for_model,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -61,8 +58,6 @@ pub enum TurnItem {
     SubAgentActivity(SubAgentActivityItem),
     #[serde(rename = "ImageView")]
     ImageView(ImageViewItem),
-    #[serde(rename = "Sleep")]
-    Sleep(SleepItem),
     /// Item whose schema and lifecycle details are owned by an extension.
     ///
     /// Standalone image generation and web search use this path. App-server
@@ -75,10 +70,6 @@ pub enum TurnItem {
     /// hosted image persistence.
     #[serde(rename = "ImageGeneration")]
     ImageGeneration(ImageGenerationItem),
-    #[serde(rename = "EnteredReviewMode")]
-    EnteredReviewMode(EnteredReviewModeItem),
-    #[serde(rename = "ExitedReviewMode")]
-    ExitedReviewMode(ExitedReviewModeItem),
     #[serde(rename = "FileChange")]
     FileChange(FileChangeItem),
     #[serde(rename = "McpToolCall")]
@@ -122,15 +113,13 @@ pub enum AgentMessageContent {
 /// Assistant-authored message payload used in turn-item streams.
 ///
 /// `phase` is optional because not all providers/models emit it. Consumers
-/// should use it when present, but retain legacy completion semantics when it
-/// is `None`.
+/// should use it when present and decide by position in the turn when it is `None`.
 pub struct AgentMessageItem {
     pub id: String,
     pub content: Vec<AgentMessageContent>,
     /// Optional phase metadata carried through from `ResponseItem::Message`.
     ///
-    /// This is currently used by TUI rendering to distinguish mid-turn
-    /// commentary from a final answer and avoid status-indicator jitter.
+    /// Clients use it to distinguish mid-turn commentary from a final answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub phase: Option<MessagePhase>,
@@ -138,19 +127,6 @@ pub struct AgentMessageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub interruption: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct EnteredReviewModeItem {
-    pub id: String,
-    pub target: ReviewTarget,
-    pub user_facing_hint: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct ExitedReviewModeItem {
-    pub id: String,
-    pub review_output: Option<ReviewOutputEvent>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
@@ -207,7 +183,7 @@ impl ExecShutdownStatus {
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 pub struct CommandExecutionOutputMetadata {
-    /// Identity of the process owner that observed these facts; absent in legacy records.
+    /// Identity of the process owner that observed these facts; absent when nobody owned the process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub incarnation: Option<String>,
@@ -228,10 +204,6 @@ pub struct CommandExecutionOutputMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub outcome: Option<String>,
-    /// Explicit post-launch denial from the executor, not inferred from exit or text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub sandbox_denied: Option<bool>,
     /// Harness/observation failure, not a program exit status or stderr bytes.
     pub failure_cause: Option<String>,
     /// Existing retained-output locator, when available at delivery time.
@@ -245,6 +217,9 @@ impl CommandExecutionOutputMetadata {
         self.shutdown == Some(ExecShutdownStatus::ShutdownConfirmed) && self.failure_cause.is_none()
     }
 }
+
+/// Names this machine in recorded results and events.
+pub const LOCAL_ENVIRONMENT_ID: &str = "local";
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -347,11 +322,7 @@ pub struct DynamicToolCallItem {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CollabAgentTool {
-    SpawnAgent,
-    SendInput,
-    ResumeAgent,
     Wait,
-    CloseAgent,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
@@ -372,15 +343,6 @@ pub struct CollabAgentToolCallItem {
     pub receiver_thread_ids: Vec<ThreadId>,
     #[serde(default)]
     pub receiver_agents: Vec<CollabAgentRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub reasoning_effort: Option<ReasoningEffortConfig>,
     #[serde(default)]
     pub agents_states: HashMap<ThreadId, AgentStatus>,
 }
@@ -399,17 +361,11 @@ pub struct ImageViewItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub environment: Option<EnvironmentProvenance>,
-    /// Path resolved within the selected execution environment.
+    /// Path resolved against the session's cwd.
     ///
     /// This core protocol type is not exposed directly in the app-server API.
-    /// App-server converts the path to `LegacyAppPathString` at its boundary.
+    /// App-server converts the path to `ApiPathString` at its boundary.
     pub path: PathUri,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
-pub struct SleepItem {
-    pub id: String,
-    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
@@ -682,11 +638,8 @@ impl TurnItem {
             TurnItem::CollabAgentToolCall(item) => item.id.clone(),
             TurnItem::SubAgentActivity(item) => item.id.clone(),
             TurnItem::ImageView(item) => item.id.clone(),
-            TurnItem::Sleep(item) => item.id.clone(),
             TurnItem::Extension(item) => item.id().to_string(),
             TurnItem::ImageGeneration(item) => item.id.clone(),
-            TurnItem::EnteredReviewMode(item) => item.id.clone(),
-            TurnItem::ExitedReviewMode(item) => item.id.clone(),
             TurnItem::FileChange(item) => item.id.clone(),
             TurnItem::McpToolCall(item) => item.id.clone(),
             TurnItem::ContextCompaction(item) => item.id.clone(),

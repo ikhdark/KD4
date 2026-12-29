@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::protocol::HookEventName;
@@ -91,7 +90,6 @@ macro_rules! hook_event_config_types {
         // typed fields as local hooks.
         #[derive(Deserialize)]
         struct ManagedHooksRequirementsTomlWire {
-            managed_dir: Option<PathBuf>,
             windows_managed_dir: Option<PathBuf>,
             $(
                 #[serde(rename = $event, default)]
@@ -102,7 +100,6 @@ macro_rules! hook_event_config_types {
         impl From<ManagedHooksRequirementsTomlWire> for ManagedHooksRequirementsToml {
             fn from(wire: ManagedHooksRequirementsTomlWire) -> Self {
                 Self {
-                    managed_dir: wire.managed_dir,
                     windows_managed_dir: wire.windows_managed_dir,
                     hooks: HookEventsToml { $($field: wire.$field,)+ },
                 }
@@ -264,7 +261,6 @@ pub enum HookHandlerConfig {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ManagedHooksRequirementsTomlWire")]
 pub struct ManagedHooksRequirementsToml {
-    pub managed_dir: Option<PathBuf>,
     pub windows_managed_dir: Option<PathBuf>,
     #[serde(flatten)]
     pub hooks: HookEventsToml,
@@ -273,26 +269,13 @@ pub struct ManagedHooksRequirementsToml {
 impl ManagedHooksRequirementsToml {
     pub fn is_empty(&self) -> bool {
         let Self {
-            managed_dir,
             windows_managed_dir,
             hooks,
         } = self;
-        managed_dir.is_none() && windows_managed_dir.is_none() && hooks.is_empty()
+        windows_managed_dir.is_none() && hooks.is_empty()
     }
 
     pub fn handler_count(&self) -> usize {
         self.hooks.handler_count()
-    }
-
-    pub fn managed_dir_for_current_platform(&self) -> Option<&Path> {
-        self.managed_dir_for_platform(cfg!(windows))
-    }
-
-    fn managed_dir_for_platform(&self, is_windows: bool) -> Option<&Path> {
-        if is_windows {
-            self.windows_managed_dir.as_deref()
-        } else {
-            self.managed_dir.as_deref()
-        }
     }
 }

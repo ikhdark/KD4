@@ -103,13 +103,6 @@ pub(crate) trait CellHost: Send + Sync + 'static {
         cancellation: NestedCancellation,
     ) -> impl Future<Output = Result<JsonValue, String>> + Send;
 
-    fn notify(
-        &self,
-        call_id: String,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> impl Future<Output = Result<(), String>> + Send;
-
     fn nested_parent_joined(
         &self,
         runtime_tool_call_id: &str,
@@ -146,13 +139,13 @@ impl CellHandle {
     pub(crate) fn observe(
         &self,
         mode: ObserveMode,
-        release: Option<CancellationToken>,
+        release: CancellationToken,
     ) -> CellEventFuture {
         if !self.state.accepting_observations() {
             return closed_event();
         }
         let (response_tx, mut response_rx) = oneshot::channel();
-        let pending = match self.command_tx.try_send(CellCommand::Observe { mode, response_tx }) {
+        let pending = match self.command_tx.try_send(CellCommand { mode, response_tx }) {
             Ok(()) => None,
             Err(mpsc::error::TrySendError::Full(command)) => {
                 Some((self.command_tx.clone(), command))
@@ -165,33 +158,25 @@ impl CellHandle {
             if let Some((command_tx, command)) = pending {
                 // Until admission the caller still owns this command, and no
                 // observation packet could have been sent to its receiver.
-                let sent = if let Some(release) = &release {
-                    tokio::select! {
-                        biased;
-                        _ = release.cancelled() => return Err(CellError::ObservationReleased),
-                        sent = command_tx.send(command) => sent,
-                    }
-                } else {
-                    command_tx.send(command).await
+                let sent = tokio::select! {
+                    biased;
+                    _ = release.cancelled() => return Err(CellError::ObservationReleased),
+                    sent = command_tx.send(command) => sent,
                 };
                 if sent.is_err() {
                     return Err(CellError::Closed);
                 }
             }
-            let event = if let Some(release) = release {
-                tokio::select! {
-                    biased;
-                    _ = release.cancelled() => {
-                        // Close and drain atomically against the actor's send:
-                        // an already-enqueued packet belongs to this observer;
-                        // a later send fails and restores it to actor custody.
-                        response_rx.close();
-                        response_rx.try_recv().unwrap_or(Err(CellError::ObservationReleased))
-                    }
-                    event = &mut response_rx => event.unwrap_or(Err(CellError::Closed)),
+            let event = tokio::select! {
+                biased;
+                _ = release.cancelled() => {
+                    // Close and drain atomically against the actor's send:
+                    // an already-enqueued packet belongs to this observer;
+                    // a later send fails and restores it to actor custody.
+                    response_rx.close();
+                    response_rx.try_recv().unwrap_or(Err(CellError::ObservationReleased))
                 }
-            } else {
-                response_rx.await.unwrap_or(Err(CellError::Closed))
+                event = &mut response_rx => event.unwrap_or(Err(CellError::Closed)),
             };
             Ok(event?.into_event().await)
         })
@@ -656,11 +641,10 @@ pub(crate) fn prepend_initial_yield(
     }
 }
 
-pub(super) enum CellCommand {
-    Observe {
-        mode: ObserveMode,
-        response_tx: ObservationSender,
-    },
+/// Asks the actor for the next observation.
+pub(super) struct CellCommand {
+    pub(super) mode: ObserveMode,
+    pub(super) response_tx: ObservationSender,
 }
 
 fn closed_event() -> CellEventFuture {

@@ -24,12 +24,3 @@ pub struct SpendControlStatusDetails {
     )]
     pub individual_limit: Option<Option<Box<models::SpendControlLimitDetails>>>,
 }
-
-impl SpendControlStatusDetails {
-    pub fn new(reached: bool) -> SpendControlStatusDetails {
-        SpendControlStatusDetails {
-            reached,
-            individual_limit: None,
-        }
-    }
-}

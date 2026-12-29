@@ -10,10 +10,8 @@ use codex_protocol::openai_models::InputModality;
 use codex_utils_image::ImageProcessingError;
 use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_image::PromptImageMode;
-use codex_utils_image::PromptImageRegion;
 use codex_utils_image::data_url_from_bytes;
 use codex_utils_image::load_for_prompt_bytes;
-use codex_utils_image::load_region_for_prompt_bytes;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -36,34 +34,13 @@ use codex_tools::ToolSearchSourceInfo;
 use codex_tools::ToolSpec;
 use codex_tools::can_request_original_image_detail;
 
-const CORRECT_IMAGE_REGION: &str =
-    "Choose a rectangle inside the source, or omit `region` to view the whole image.";
 const VIEW_IMAGE_SOURCE_DESCRIPTION: &str = "Inspect a local image when visual context is needed.";
 const ORIGINAL_DETAIL_UNAVAILABLE: &str =
     "view_image.detail `original` is unavailable for the current model; use `low`, `high`, or omit `detail` for default high resized behavior";
-const ANIMATION_NOTICE: &str =
-    " The source contains animation; the region comes from its static first/default image and other frames have not been analyzed.";
 
 fn image_detail_unsupported(detail: impl std::fmt::Display) -> String {
     format!(
         "view_image.detail only supports `low`, `high` or `original`; omit `detail` for default high resized behavior, got `{detail}`"
-    )
-}
-
-fn orientation_notice(orientation: impl std::fmt::Display) -> String {
-    format!(
-        " The source carries EXIF orientation {orientation}, retained here; the region addresses stored pixels before that orientation."
-    )
-}
-
-fn region_notice(
-    PromptImageRegion { x, y, width, height }: PromptImageRegion,
-    (source_width, source_height): (u32, u32),
-    orientation_notice: &str,
-    animation_notice: &str,
-) -> String {
-    format!(
-        "This image is only the {width}x{height} region at ({x}, {y}) of the {source_width}x{source_height} source, in stored pixel coordinates; the rest of the source is not shown.{orientation_notice}{animation_notice}"
     )
 }
 
@@ -95,28 +72,6 @@ const VIEW_IMAGE_UNSUPPORTED_MESSAGE: &str =
 struct ViewImageArgs {
     path: String,
     detail: Option<String>,
-    region: Option<ViewImageRegionArgs>,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ViewImageRegionArgs {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-}
-
-/// A decoder-accepted region the source cannot satisfy. Nothing was shown.
-fn region_refusal(message: String, expected: String) -> FunctionCallError {
-    use codex_protocol::tool_failure::ToolFailure;
-    FunctionCallError::structured(ToolFailure::invalid_field_refusal(
-        message,
-        "view_image_region",
-        "/region",
-        expected,
-        CORRECT_IMAGE_REGION,
-    ))
 }
 
 impl ToolExecutor<ToolInvocation> for ViewImageHandler {
@@ -146,7 +101,7 @@ impl ToolExecutor<ToolInvocation> for ViewImageHandler {
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        // Every legacy failure precedes the image-view item events; the file
+        // Every plain text failure precedes the image-view item events; the file
         // was only read.
         Box::pin(async move {
             self.handle_call(invocation)
@@ -191,7 +146,7 @@ impl ViewImageHandler {
             }
         };
 
-        let ViewImageArgs { path, detail, region } = parse_arguments(&arguments)?;
+        let ViewImageArgs { path, detail } = parse_arguments(&arguments)?;
         // `high` is the explicit spelling of the default resized path.
         // Other string values remain invalid rather than being silently reinterpreted.
         let image_detail = match detail.as_deref() {
@@ -222,7 +177,7 @@ impl ViewImageHandler {
         };
         let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
             FunctionCallError::RespondToModel(format!(
-                "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
+                "unable to resolve image path `{path}` against cwd `{}`: {err}",
                 turn_environment.cwd(),
             ))
         })?;
@@ -268,63 +223,7 @@ impl ViewImageHandler {
             ))
         };
 
-        let mut selection = None;
-        let mut selected_bytes: Option<Arc<[u8]>> = None;
-        if let Some(ViewImageRegionArgs { x, y, width, height }) = region {
-            // Cut the region from the decoded source at source resolution and
-            // keep it lossless; the history insertion path then applies `detail`
-            // to the selection. This decode also validates the source.
-            let region = PromptImageRegion { x, y, width, height };
-            let selection_path = model_visible_path.clone();
-            let source_bytes = std::mem::take(&mut file_bytes);
-            let selected = tokio::task::spawn_blocking(move || {
-                load_region_for_prompt_bytes(
-                    std::path::Path::new(&selection_path),
-                    source_bytes,
-                    PromptImageMode::Original,
-                    region,
-                )
-            });
-            let image = tokio_util::task::AbortOnDropHandle::new(selected)
-                .await
-                .map_err(|error| {
-                    FunctionCallError::RespondToModel(format!(
-                        "unable to select image region at `{model_visible_path}`: {error}"
-                    ))
-                })?
-                .map_err(|error| match &error {
-                    ImageProcessingError::InvalidRegion { source_width, source_height, .. } => {
-                        region_refusal(
-                            format!("view_image.region rejected for `{model_visible_path}`: {error}"),
-                            format!(
-                                "a non-empty pixel rectangle inside the {source_width}x{source_height} source image"
-                            ),
-                        )
-                    }
-                    _ => decode_error(error),
-                })?;
-            if image.bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
-                return Err(region_refusal(
-                    format!(
-                        "view_image.region rejected for `{model_visible_path}`: the selection encodes to {} bytes, above the view_image limit of {MAX_PROMPT_IMAGE_SOURCE_BYTES} bytes",
-                        image.bytes.len()
-                    ),
-                    "a smaller pixel rectangle".to_string(),
-                ));
-            }
-            let orientation_notice = image.region_exif_orientation.map_or_else(String::new, orientation_notice);
-            let animation_notice = if image.animation_present {
-                ANIMATION_NOTICE
-            } else {
-                ""
-            };
-            selection = Some(ViewImageSelection {
-                region,
-                source_dimensions: image.source_dimensions,
-                notice: region_notice(region, image.source_dimensions, &orientation_notice, animation_notice),
-            });
-            selected_bytes = Some(image.bytes);
-        } else if matches!(source, ToolCallSource::CodeMode { .. }) {
+        if matches!(source, ToolCallSource::CodeMode { .. }) {
             // Nested results can be inspected without entering image history.
             // Validate before reporting success, while preserving source bytes;
             // direct output already decodes once in the history insertion path.
@@ -348,10 +247,7 @@ impl ViewImageHandler {
         }
 
         // The history insertion path owns image decoding and resizing.
-        let image_url = data_url_from_bytes(
-            "application/octet-stream",
-            selected_bytes.as_deref().unwrap_or(&file_bytes),
-        );
+        let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
 
         let item = TurnItem::ImageView(ImageViewItem {
             environment: Some(turn_environment.provenance()),
@@ -364,7 +260,6 @@ impl ViewImageHandler {
         Ok(boxed_tool_output(ViewImageOutput {
             image_url,
             image_detail,
-            selection,
         }))
     }
 }
@@ -374,14 +269,6 @@ impl CoreToolRuntime for ViewImageHandler {}
 pub struct ViewImageOutput {
     image_url: String,
     image_detail: ImageDetail,
-    selection: Option<ViewImageSelection>,
-}
-
-/// What a region view shows, so a crop is never mistaken for the whole source.
-struct ViewImageSelection {
-    region: PromptImageRegion,
-    source_dimensions: (u32, u32),
-    notice: String,
 }
 
 impl ToolOutput for ViewImageOutput {
@@ -394,16 +281,12 @@ impl ToolOutput for ViewImageOutput {
     }
 
     fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        let mut content = vec![FunctionCallOutputContentItem::InputImage {
-            image_url: self.image_url.clone(),
-            detail: Some(self.image_detail),
-        }];
-        if let Some(selection) = &self.selection {
-            content.push(FunctionCallOutputContentItem::InputText {
-                text: selection.notice.clone(),
-            });
-        }
-        let body = FunctionCallOutputBody::ContentItems(content);
+        let body = FunctionCallOutputBody::ContentItems(vec![
+            FunctionCallOutputContentItem::InputImage {
+                image_url: self.image_url.clone(),
+                detail: Some(self.image_detail),
+            },
+        ]);
         let output = FunctionCallOutputPayload {
             body,
             success: Some(true),
@@ -416,18 +299,10 @@ impl ToolOutput for ViewImageOutput {
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> serde_json::Value {
-        let mut result = serde_json::json!({
+        serde_json::json!({
             "image_url": self.image_url,
             "detail": self.image_detail
-        });
-        if let Some(selection) = &self.selection {
-            let PromptImageRegion { x, y, width, height } = selection.region;
-            result["region"] = serde_json::json!({"x": x, "y": y, "width": width, "height": height});
-            result["source_width"] = selection.source_dimensions.0.into();
-            result["source_height"] = selection.source_dimensions.1.into();
-            result["notice"] = selection.notice.clone().into();
-        }
-        result
+        })
     }
 }
 

@@ -37,13 +37,11 @@ struct ModelAttemptOffsets {
     prompt_cache_comparison_response_id: Option<Option<String>>,
     request_model: Option<String>,
     request_reasoning_effort: Option<ReasoningEffortConfig>,
-    request_dialect: Option<&'static str>,
     selected_service_tier: Option<Option<String>>,
     requested_service_tier: Option<String>,
     request_service_tier_status: Option<RequestServiceTierStatus>,
     /// Routing hint sent by the
     /// handshake header of the WebSocket connection that carried this attempt.
-    routing_hint_carrier: Option<&'static str>,
     routing_hint: Option<String>,
     token_receipts: Option<ModelTokenReceipts>,
     response_silence: Option<codex_api::ResponseSilence>,
@@ -102,7 +100,6 @@ impl ModelAttemptClock {
             }
             Some(_) => offsets.request_service_tier_status = Some(RequestServiceTierStatus::Redacted),
         }
-        offsets.request_dialect = Some("responses_lite");
         offsets.prompt_cache_comparison_response_id = Some(
             request
                 .prompt_cache_options
@@ -111,10 +108,8 @@ impl ModelAttemptClock {
         );
     }
 
-    /// `carrier` names who sent the hint; `None` means that carrier sent no hint.
-    pub(super) fn record_routing_hint(&self, carrier: &'static str, hint: Option<&HeaderValue>) {
+    pub(super) fn record_routing_hint(&self, hint: Option<&HeaderValue>) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        offsets.routing_hint_carrier = Some(carrier);
         offsets.routing_hint = hint
             .and_then(|value| value.to_str().ok())
             .map(|value| match value.split_once(';') {

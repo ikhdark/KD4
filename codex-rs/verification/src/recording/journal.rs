@@ -61,7 +61,6 @@ impl Journal {
             }
             "command_prepared" => Record::Prepared(json!({
                 "command_sha256":sha(&data["command_sha256"]),
-                "configuration_sha256":sha(&data["configuration_sha256"]),
                 "input_state_complete":data["input_state_complete"].as_bool()
             })),
             "late_model_attempt_outcome" => {

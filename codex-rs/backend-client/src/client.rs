@@ -2,8 +2,6 @@
 
 use anyhow::Result;
 use codex_api::SharedAuthProvider;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestBuilder;
 use codex_login::CodexAuth;
@@ -17,9 +15,6 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 
 mod accounts;
-mod chatgpt_turn_cost;
-mod cloud_tasks;
-pub(crate) mod plan_history;
 pub(crate) mod profile;
 mod rate_limit_resets;
 mod rate_limits;
@@ -27,21 +22,9 @@ mod request_error;
 mod routes;
 mod settings;
 mod signed_in_read;
-pub(crate) mod task_usage;
-mod thread_usage;
-pub(crate) mod usage_capture;
-mod workspace_messages;
 
 pub use accounts::AccountEntry;
-pub use accounts::AccountsCheckResponse;
-pub use accounts::AddCreditsNudgeCreditType;
-pub use cloud_tasks::task_details_url;
 pub use signed_in_read::get_json_with_recovery;
-pub use thread_usage::ThreadUsage;
-pub use thread_usage::ThreadUsageBreakdownGroup;
-pub use workspace_messages::CodexWorkspaceMessage;
-pub use workspace_messages::CodexWorkspaceMessageType;
-pub use workspace_messages::CodexWorkspaceMessagesResponse;
 pub use request_error::RequestError;
 pub use routes::backend_request_url;
 use request_error::diagnostic_url;
@@ -77,35 +60,10 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    pub fn new(base_url: impl Into<String>, http_client_factory: HttpClientFactory) -> Self {
-        let http = RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging(
-            http_client_factory,
-            ClientRouteClass::Api,
-        );
-        Self::with_http(base_url.into(), http)
-    }
-
-    /// Keeps explicit usage diagnostics on the configured route, with no redirects,
-    /// transport replays, or header logging, even with a cloneable JSON body.
-    pub fn new_for_usage_diagnostics(
-        base_url: impl Into<String>,
-        http_client_factory: HttpClientFactory,
-    ) -> Self {
-        let http = RouteAwareClientPool::with_builder(
-            http_client_factory,
-            ClientRouteClass::Api,
-            codex_http_client::HttpClientBuilder::new()
-                .with_chatgpt_cloudflare_cookie_store()
-                .without_redirects()
-                .without_protocol_retries()
-                .without_request_logging(),
-        );
-        Self::with_http(base_url.into(), http)
-    }
-
-    fn with_http(base_url: String, http: RouteAwareClientPool) -> Self {
-        // Constructors remain infallible; no base-derived route can dispatch with an error.
-        let base_url = backend_request_base(&base_url);
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let http = RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging();
+        // Construction stays infallible; no base-derived route can dispatch with an error.
+        let base_url = backend_request_base(&base_url.into());
         let path_style = base_url
             .as_ref()
             .map_or(PathStyle::CodexApi, PathStyle::from_url);

@@ -8,15 +8,12 @@ mod client_identity;
 
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientBuilder;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::header::USER_AGENT;
 use std::sync::LazyLock;
 use std::sync::RwLock;
-
-use crate::outbound_proxy::AuthRouteConfig;
 
 pub const RESIDENCY_HEADER_NAME: &str = "x-openai-internal-codex-residency";
 
@@ -49,22 +46,14 @@ pub fn set_default_client_residency_requirement(enforce_residency: Option<Reside
 }
 
 /// Creates a reusable route-aware pool with the default Codex headers and ChatGPT cookie store.
-pub fn create_client_pool(
-    http_client_factory: HttpClientFactory,
-    route_class: ClientRouteClass,
-) -> RouteAwareClientPool {
-    create_client_pool_with_headers(http_client_factory, route_class, default_headers())
+pub fn create_client_pool() -> RouteAwareClientPool {
+    create_client_pool_with_headers(default_headers())
 }
 
 /// Builds from the same header snapshot a caller uses to identify its cached pool.
-pub fn create_client_pool_with_headers(
-    http_client_factory: HttpClientFactory,
-    route_class: ClientRouteClass,
-    headers: HeaderMap,
-) -> RouteAwareClientPool {
+pub fn create_client_pool_with_headers(headers: HeaderMap) -> RouteAwareClientPool {
     RouteAwareClientPool::with_builder(
-        http_client_factory,
-        route_class,
+        ClientRouteClass::Api,
         HttpClientBuilder::new()
             .default_headers(headers)
             .with_chatgpt_cloudflare_cookie_store(),
@@ -73,11 +62,9 @@ pub fn create_client_pool_with_headers(
 
 /// Creates the default reusable route-aware pool without request diagnostics.
 pub fn create_client_pool_without_request_logging(
-    http_client_factory: HttpClientFactory,
     route_class: ClientRouteClass,
 ) -> RouteAwareClientPool {
     RouteAwareClientPool::with_builder(
-        http_client_factory,
         route_class,
         default_http_client_builder().without_request_logging(),
     )
@@ -91,20 +78,16 @@ fn default_http_client_builder() -> HttpClientBuilder {
 
 /// Builds an HTTP client for an auth endpoint without Codex default headers.
 pub(crate) fn create_raw_auth_client_pool(
-    auth_route_config: &AuthRouteConfig,
 ) -> RouteAwareClientPool {
     RouteAwareClientPool::with_builder(
-        auth_route_config.http_client_factory().clone(),
         ClientRouteClass::Auth,
         HttpClientBuilder::new().without_request_logging(),
     )
 }
 
 pub(crate) fn create_default_auth_client_pool(
-    auth_route_config: &AuthRouteConfig,
 ) -> RouteAwareClientPool {
     RouteAwareClientPool::with_builder(
-        auth_route_config.http_client_factory().clone(),
         ClientRouteClass::Auth,
         default_http_client_builder().without_request_logging(),
     )
@@ -114,10 +97,8 @@ pub(crate) fn create_default_auth_client_pool(
 /// observes the current CA configuration without serializing TLS builds.
 pub(crate) async fn create_default_auth_client(
     endpoint: &str,
-    auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<RouteAwareClientPool> {
     RouteAwareClientPool::with_builder(
-        auth_route_config.http_client_factory().clone(),
         ClientRouteClass::Auth,
         default_http_client_builder()
             .without_request_logging()

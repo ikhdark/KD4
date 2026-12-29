@@ -1,4 +1,4 @@
-//! Owns a tool-owned final result held back until its plan is reconciled.
+//! Decide whether a tool-owned final is ready now or waits for one plan reconciliation.
 
 use std::sync::Arc;
 
@@ -10,10 +10,7 @@ use crate::session::candidate::DeliveryScope;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
-use crate::session::turn_execution::AuthoritativeWaitResolution;
-use crate::session::turn_execution::ContinuationDisposition;
 use crate::session::turn_execution::GenerationRequestDisposition;
-use crate::session::turn_execution::SamplingConvergenceDecision;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::session::turn_execution::TurnExecutionControl;
@@ -29,8 +26,7 @@ const OPEN_PLAN_HOLDS_DELIVERY: &str = concat!(
     "If the exact result is still final and existing evidence supports closing all remaining obligations in one status-changing update, ",
     "call only update_plan, directly or as the sole tool in a Code Mode cell with no output; emit no prose. ",
     "Use plan_revision as expected_revision and set[].step_id from unfinished_steps (or the listed indexes in set_plan_status). ",
-    "If needed, include only fulfilled IDs listed as resolve obligations, even when a step happens to have the same ID. Never put inventory IDs in resolve. ",
-    "For the eligible checked input-closure path, arm require_checks then call set_plan_status with completed status pairs and omitted resolve IDs. Otherwise use explicit fulfilled IDs as permitted. ",
+    "Add resolve only for fulfilled IDs whose next_operation is resolve. ",
     "Resolve-only, inventory changes, structural edits, recovery reads, or missing or stale proof require normal continuation. ",
     "The runtime checks whether it can publish the original; do not close obligations just to release it.",
 );
@@ -42,7 +38,7 @@ pub(super) struct BlockedNativeDelivery {
     pub(super) user_intent_epoch: u64,
     pub(super) scope: SamplingRequestBaselines,
     pub(super) plan_revision: String,
-    pub(super) superseded: usize,
+    pub(super) withdrawn: usize,
 }
 
 /// The held result for this one admitted sample, with the open plan it must reconcile.
@@ -82,9 +78,14 @@ pub(super) async fn announce_held_delivery(
     Ok(())
 }
 
+pub(super) enum NativeDelivery {
+    Current(AuthoritativeWaitOwnerResult),
+    Carried(AuthoritativeWaitOwnerResult),
+}
+
 pub(super) struct ReconciledDelivery {
     pub(super) delivery_scope: Option<DeliveryScope>,
-    pub(super) carried_delivery: Option<SamplingConvergenceDecision>,
+    pub(super) ready_delivery: Option<NativeDelivery>,
     pub(super) next_delivery_proof: Option<BlockedNativeDelivery>,
 }
 
@@ -117,7 +118,7 @@ pub(super) async fn reconcile_held_delivery(
         && !has_pending_input
         && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
         && !server_end_turn_false
-        && !turn_execution.has_pending_validation_for_stop();
+        && !turn_execution.has_running_checks();
     // Only the request that sealed this attempt may offer its handoff.
     // A refused offer leaves the ordinary tool-free generation intact.
     if !ordinary_root
@@ -141,7 +142,10 @@ pub(super) async fn reconcile_held_delivery(
     };
     let draft_reconciliation_eligible = ordinary_root
         && allows_ordinary_final_reconciliation()
-        && unsteered_request;
+        && unsteered_request
+        && needs_follow_up
+        && tool_result_continuation
+        && !sampled_assistant_output;
     let settled_draft_scope = || {
         let mut scope = turn_execution.baselines_with_tool_exposure_revision(
             settled_state.mutation_revision,
@@ -151,50 +155,51 @@ pub(super) async fn reconcile_held_delivery(
         scope.set_command_mutation_intent_revision(settled_state.command_mutation_intent_revision);
         scope
     };
-    let carried_delivery = if draft_reconciliation_eligible
-        && needs_follow_up
-        && tool_result_continuation
-        && !sampled_assistant_output
+    let mut next_delivery_proof = None;
+    let ready_delivery = if draft_reconciliation_eligible
         && !matches!(state.pending_continuation_cause, Some(ContinuationCause::Compaction))
         && let Some(proof) = prior_delivery.as_ref()
         && open_plan_revision_at_dispatch.as_ref() == Some(&proof.plan_revision)
         && let Some(plan) = turn_execution.plan_snapshot()
         && plan.obligations.unresolved.is_empty()
-        && plan.obligations.superseded == proof.superseded
+        && plan.obligations.withdrawn == proof.withdrawn
         && proof.scope.same_draft_scope(request_baselines)
         && proof.scope.same_draft_scope(&settled_draft_scope())
         && request_signals.reconciled_only_plan_status(&plan.revision)
         && proof.delivery_scope.is_current(sess, turn_context, turn_diff_tracker).await
     {
-        Some(SamplingConvergenceDecision {
-            continuation: ContinuationDisposition::SurfaceExistingResult,
-            authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(
-                proof.result.clone(),
-            )),
-            ..Default::default()
-        })
+        Some(NativeDelivery::Carried(proof.result.clone()))
+    } else if needs_follow_up
+        && !has_pending_input
+        && let Some(result) = request_signals.explicit_completion(turn_execution, request_baselines)
+    {
+        match (turn_execution.unresolved_plan(), delivery_scope.as_ref()) {
+            (None, _) => Some(NativeDelivery::Current(result)),
+            (Some(plan), Some(scope)) if draft_reconciliation_eligible => {
+                // As for an assistant answer, inherited work stays on record but
+                // does not hold an unrelated answer. Never carry it into that work.
+                if crate::session::candidate::is_beside(sess, turn_context).await {
+                    Some(NativeDelivery::Current(result))
+                } else {
+                    next_delivery_proof = Some(BlockedNativeDelivery {
+                        result,
+                        delivery_scope: scope.clone(),
+                        user_intent_epoch: step_context.user_intent_epoch,
+                        scope: settled_draft_scope(),
+                        plan_revision: plan.revision.clone(),
+                        withdrawn: plan.obligations.withdrawn,
+                    });
+                    None
+                }
+            }
+            (Some(_), _) => None,
+        }
     } else {
         None
     };
-    let next_delivery_proof = (draft_reconciliation_eligible
-        && needs_follow_up
-        && tool_result_continuation
-        && !sampled_assistant_output)
-        .then(|| {
-            let plan = turn_execution.unresolved_plan()?;
-            Some(BlockedNativeDelivery {
-                result: request_signals.explicit_completion()?,
-                delivery_scope: delivery_scope.clone()?,
-                user_intent_epoch: step_context.user_intent_epoch,
-                scope: settled_draft_scope(),
-                plan_revision: plan.revision.clone(),
-                superseded: plan.obligations.superseded,
-            })
-        })
-        .flatten();
     ReconciledDelivery {
         delivery_scope,
-        carried_delivery,
+        ready_delivery,
         next_delivery_proof,
     }
 }

@@ -1,12 +1,12 @@
-//! Applicability of already captured native source evidence. Freshness checks
-//! never create acquisition records or establish semantic correctness.
+//! Decides whether the file reads that a receipt cites are recorded, complete and still current.
+//! It records nothing and does not judge what the source means.
 
 mod source_acquisition;
 
 use super::effective_criteria;
-use crate::{AgentStatusClaim, Assignment, Attempt, CriterionAssessment, CriterionEvidenceKind,
-    CriterionEvidenceRequirement, CriterionResult, CriterionStatus, EvidenceFreshness,
-    SourceInspectionResult, StoreError, StoreResult, ValidationCall};
+use crate::{AcceptanceCriterion, AgentStatusClaim, Assignment, Attempt, CriterionAssessment,
+    CriterionEvidenceRequirement, CriterionResult, CriterionStatus, SourceInspectionResult,
+    StoreError, StoreResult, ValidationCall};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,19 +20,7 @@ use source_acquisition::current_fingerprint;
 pub(super) struct SourceObservation {
     // Keyed by the statement's exact bindings.
     roots: BTreeMap<String, Option<String>>,
-    calls: BTreeMap<(String, String, String), Arc<Vec<ValidationCall>>>,
-}
-
-pub(super) async fn assess_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    attempt: &Attempt,
-    results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-) -> StoreResult<Vec<CriterionAssessment>> {
-    assess_tx_with_freshness(transaction, assignment, attempt, results, cited_call_ids, allow_uncited)
-        .await.map(|(assessments, _)| assessments)
+    calls: BTreeMap<(String, String), Arc<Vec<ValidationCall>>>,
 }
 
 // A successful live check must still wake on change. Conversely, a missing
@@ -43,437 +31,154 @@ pub(super) struct EvidenceObservation {
     pub(super) fixed_gap: bool,
 }
 
-pub(super) async fn assess_tx_with_freshness(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    attempt: &Attempt,
-    results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
-    assess_selected_observed_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None, None,
-    ).await
+fn inspection_criteria(criteria: &[AcceptanceCriterion]) -> impl Iterator<Item = &AcceptanceCriterion> {
+    criteria
+        .iter()
+        .filter(|criterion| criterion.evidence_policy.kind == CriterionEvidenceRequirement::SourceInspection)
 }
 
-pub(super) async fn assess_selected_tx(
+/// Assesses the results after loading the calls that they cite.
+pub(super) async fn assess_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
     attempt: &Attempt,
     results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-    selected: Option<&[String]>,
-) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
-    assess_selected_observed_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, selected, None,
-    ).await
-}
-
-/// `assess_tx_with_freshness` for one assessment of a larger operation.
-pub(super) async fn assess_observed_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    attempt: &Attempt,
-    results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
     observation: &mut SourceObservation,
 ) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
-    assess_selected_observed_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None,
-        Some(observation),
-    ).await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn assess_selected_observed_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    attempt: &Attempt,
-    results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-    selected: Option<&[String]>,
-    mut observation: Option<&mut SourceObservation>,
-) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
-    let mut cited = Vec::new();
-    let mut uncited = std::collections::BTreeSet::<&String>::new();
-    let mut has_policies = false;
     let criteria = effective_criteria(assignment, attempt.amendment.as_ref());
-    for criterion in criteria.iter() {
-        if selected.is_some_and(|ids| !ids.contains(&criterion.id)) {
-            continue;
-        }
-        let policy = &criterion.evidence_policy;
-        if policy.kind == CriterionEvidenceRequirement::ReportOnly {
-            continue;
-        }
-        has_policies = true;
-        if let Some(reference) = results.iter().find(|result| result.criterion_id == criterion.id)
-            .and_then(|result| result.evidence_ref.as_ref())
-        {
-            cited.push(&reference.call_id);
-        } else if allow_uncited {
-            uncited.extend(assignment.required_evidence.iter()
-                .filter(|required| policy.matches_summary(required)));
-        }
-    }
-    if !has_policies { return Ok((Vec::new(), EvidenceObservation::default())); }
-    let calls = if cited.is_empty() && uncited.is_empty() {
+    let cited = inspection_criteria(&criteria)
+        .filter_map(|criterion| results.iter().find(|result| result.criterion_id == criterion.id))
+        .filter_map(|result| result.evidence_ref.as_ref())
+        .map(|reference| reference.call_id.as_str())
+        .collect::<Vec<_>>();
+    let calls = if cited.is_empty() {
         Arc::default()
     } else {
-        let key = (attempt.attempt_id.to_string(), super::encode(&cited)?, super::encode(&uncited)?);
-        match observation.as_deref().and_then(|observation| observation.calls.get(&key)) {
+        let key = (attempt.attempt_id.to_string(), super::encode(&cited)?);
+        match observation.calls.get(&key) {
             Some(calls) => calls.clone(),
             None => {
                 let calls = Arc::new(sqlx::query_scalar::<_, String>(
                     "SELECT body_json FROM validation_calls WHERE attempt_id = ?
-                     AND (call_id IN (SELECT value FROM json_each(?))
-                       OR json_extract(body_json, '$.command_summary') IN (SELECT value FROM json_each(?)))
-                     ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
-                ).bind(key.0.as_str()).bind(key.1.as_str())
-                 .bind(key.2.as_str()).fetch_all(&mut **transaction).await?
+                     AND call_id IN (SELECT value FROM json_each(?))",
+                ).bind(key.0.as_str()).bind(key.1.as_str()).fetch_all(&mut **transaction).await?
                  .into_iter().map(|body| super::decode::<ValidationCall>(&body)).collect::<StoreResult<Vec<_>>>()?);
-                if let Some(observation) = observation.as_deref_mut() {
-                    observation.calls.insert(key, calls.clone());
-                }
+                observation.calls.insert(key, calls.clone());
                 calls
             }
         }
     };
-    assess_selected_with_calls_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, &calls, selected,
-        observation,
-    ).await
+    assess_calls_tx(transaction, assignment, attempt, results, &calls, observation).await
 }
 
-/// Reuse records loaded in the caller's transaction without caching applicability.
-pub(super) async fn assess_with_calls_tx(
+const READ_IS_CURRENT: &str = "the complete file was read and is unchanged since";
+const FILE_CHANGED_AFTER_READ: &str = "the file has changed since the cited read";
+const FILE_NOT_COMPARED: &str =
+    "the file's current content could not be compared with the cited read: it is missing, unreadable, outside the repository or too large";
+
+/// Assesses the results against calls that the caller loaded in this transaction.
+pub(super) async fn assess_calls_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
     attempt: &Attempt,
     results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-    calls: &[ValidationCall],
-) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
-    assess_selected_with_calls_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None, None,
-    ).await
-}
-
-/// `assess_with_calls_tx` for one assessment of a larger operation.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn assess_with_calls_observed_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    attempt: &Attempt,
-    results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
     calls: &[ValidationCall],
     observation: &mut SourceObservation,
 ) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
-    assess_selected_with_calls_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None,
-        Some(observation),
-    ).await
-}
-
-const NATIVE_RECEIPT_MISSING: &str =
-    "missing cited successful attempt-owned native validation receipt or criterion binding";
-const NATIVE_RECEIPT_MATCHES: &str =
-    "native validation receipt matches the criterion and current source and binary revisions";
-const HISTORICAL_EXECUTION_ACCEPTED: &str =
-    "successful owned exact-command execution; historical applicability only";
-const HISTORICAL_ACQUISITION_ACCEPTED: &str =
-    "complete native source acquisition; historical applicability only";
-const CURRENT_ACQUISITION_MATCHED: &str =
-    "complete native source acquisition; current file hash matched at this observation";
-const CAPTURED_SOURCE_STALE: &str = "captured source is stale: current file hash or byte count differs";
-const CURRENT_SOURCE_UNVERIFIED: &str =
-    "current source could not be verified within the bound repository and read limits";
-
-fn historical_execution_unmet(gap: &str) -> String {
-    format!("historical validation_execution requires a cited successful owned exact-command receipt ({gap})")
-}
-
-fn source_inspection_unmet(gap: &str) -> String {
-    format!("source_inspection requires a cited, successful, owned native acquisition for the exact inspect:path obligation ({gap})")
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn assess_selected_with_calls_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    assignment: &Assignment,
-    attempt: &Attempt,
-    results: &[CriterionResult],
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-    calls: &[ValidationCall],
-    selected: Option<&[String]>,
-    observation: Option<&mut SourceObservation>,
-) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
+    let mut assessments = Vec::new();
+    let mut evidence = EvidenceObservation::default();
     let effective = effective_criteria(assignment, attempt.amendment.as_ref());
-    let criteria = effective.iter()
-        .filter(|criterion| selected.is_none_or(|ids| ids.contains(&criterion.id))
-            && criterion.evidence_policy.kind != CriterionEvidenceRequirement::ReportOnly)
-        .collect::<Vec<_>>();
-    if criteria.is_empty() { return Ok((Vec::new(), EvidenceObservation::default())); }
-    let root = if criteria.iter().any(|criterion| {
-        let policy = &criterion.evidence_policy;
-        policy.kind == CriterionEvidenceRequirement::SourceInspection
-            || (policy.kind == CriterionEvidenceRequirement::ValidationExecution
-                && policy.freshness == EvidenceFreshness::Current)
-    }) {
-        let assignment_id = assignment.assignment_id.to_string();
-        match observation.as_deref().and_then(|observation| observation.roots.get(&assignment_id)) {
-            Some(root) => root.clone(),
-            None => {
-                let root = sqlx::query_scalar::<_, String>(
+    let mut criteria = inspection_criteria(&effective).peekable();
+    if criteria.peek().is_none() {
+        return Ok((assessments, evidence));
+    }
+    let assignment_id = assignment.assignment_id.to_string();
+    let root = match observation.roots.get(&assignment_id) {
+        Some(root) => root.clone(),
+        None => {
+            let root = sqlx::query_scalar::<_, String>(
                 "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
-                ).bind(assignment_id.as_str()).fetch_optional(&mut **transaction).await?;
-                if let Some(observation) = observation {
-                    observation.roots.insert(assignment_id, root.clone());
-                }
-                root
-            }
+            ).bind(assignment_id.as_str()).fetch_optional(&mut **transaction).await?;
+            observation.roots.insert(assignment_id, root.clone());
+            root
         }
-    } else { None };
-    let matches_reference = |call: &ValidationCall,
-                             reference: &crate::CriterionEvidenceRef,
-                             kind: CriterionEvidenceKind| {
-        call.call_id == reference.call_id
-            && cited_call_ids.contains(&call.call_id)
-            && reference.workspace_id == assignment.workspace_id
-            && reference.kind == kind
-            && call.evidence.end_epoch == Some(reference.evidence_epoch)
     };
     let mut fingerprints = BTreeMap::new();
-    let mut native_fingerprints = crate::model::NativeInputFingerprints::new();
-    let mut evidence = EvidenceObservation::default();
-    let mut assessments = Vec::with_capacity(criteria.len());
     for criterion in criteria {
-        let policy = &criterion.evidence_policy;
-        let requirement = policy.required_evidence.as_deref().unwrap_or_default();
         let result = results.iter().find(|result| result.criterion_id == criterion.id);
-        let reference = result.and_then(|result| result.evidence_ref.as_ref());
-        if policy.kind == CriterionEvidenceRequirement::ValidationExecution {
-            if policy.freshness == EvidenceFreshness::Current {
-                let expected = crate::required_command_argv(requirement);
-                let find_proof = |call: &ValidationCall| {
-                    (call.attempt_id == attempt.attempt_id
-                        && call.verified_evidence_kind() == Some(CriterionEvidenceKind::ValidationExecution))
-                        .then(|| super::native_command_result(call)).flatten()
-                };
-                let proof = if let Some(reference) = reference {
-                    calls.iter().find(|call| {
-                        matches_reference(call, reference, CriterionEvidenceKind::ValidationExecution)
-                    }).and_then(find_proof)
-                } else if allow_uncited {
-                    calls.iter().rev().filter_map(find_proof)
-                        .find(|proof| expected.as_ref() == Some(&proof.argv)
-                            && root.as_deref().is_some_and(|root| proof
-                                .verify_source_operand_at(&proof.argv, std::path::Path::new(root))
-                                .is_ok()))
-                } else { None };
-                let outcome = match (proof, expected, root.as_deref()) {
-                    (Some(proof), Some(expected), Some(root))
-                        if (allow_uncited || result.is_some_and(|r| r.status == CriterionStatus::Passed))
-                            && assignment.required_evidence.iter().any(|required| required == requirement) =>
-                    {
-                        let root = std::path::Path::new(root);
-                        evidence.live = true;
-                        let outcome = proof.verify_current_in_observation(
-                            &expected, root, root, &mut native_fingerprints,
-                        ).await;
-                        evidence.fixed_gap |= outcome.is_err()
-                            && (proof.argv != expected || proof.verify_source_operand_at(&expected, root).is_err());
-                        outcome
-                    }
-                    _ => {
-                        evidence.fixed_gap = true;
-                        Err(NATIVE_RECEIPT_MISSING)
-                    }
-                };
-                assessments.push(CriterionAssessment {
-                    criterion_id: criterion.id.clone(),
-                    satisfied: outcome.is_ok(),
-                    reason: outcome.err().unwrap_or(
-                        NATIVE_RECEIPT_MATCHES
-                    ).into(),
-                });
-                continue;
-            }
-            let expected = crate::required_command_argv(requirement);
-            let owned = |call: &&ValidationCall| {
-                call.attempt_id == attempt.attempt_id
-                    && call.verified_evidence_kind() == Some(CriterionEvidenceKind::ValidationExecution)
-                    && expected.as_ref().is_some_and(|expected| {
-                        super::native_command_result(call).is_some_and(|proof| &proof.argv == expected)
-                            || call.evidence.validation_result.as_ref()
-                                .and_then(|value| value.get("argv"))
-                                .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
-                                .as_ref() == Some(expected)
-                    })
-            };
-            let call = if let Some(reference) = reference {
-                calls.iter().filter(owned).find(|call| {
-                    matches_reference(call, reference, CriterionEvidenceKind::ValidationExecution)
-                })
-            } else if allow_uncited {
-                calls.iter().rfind(owned)
-            } else { None };
-            let satisfied = policy.freshness == EvidenceFreshness::Historical
-                && (allow_uncited || result.is_some_and(|result| result.status == CriterionStatus::Passed))
-                && assignment.required_evidence.iter().any(|required| required == requirement)
-                && call.is_some();
-            evidence.fixed_gap |= !satisfied;
-            assessments.push(CriterionAssessment {
-                criterion_id: criterion.id.clone(),
-                satisfied,
-                reason: if satisfied {
-                    HISTORICAL_EXECUTION_ACCEPTED.into()
-                } else {
-                    let gap = reference_gap(assignment, attempt, requirement, result, reference,
-                        cited_call_ids, allow_uncited, calls, CriterionEvidenceKind::ValidationExecution)
-                        .unwrap_or_else(|| "cited call is not a successful owned run of the exact required command".into());
-                    historical_execution_unmet(&gap)
-                },
-            });
-            continue;
-        }
-        let call = if let Some(reference) = reference {
-            calls.iter().find(|call| {
-                matches_reference(call, reference, CriterionEvidenceKind::SourceInspection)
-            })
-        } else if allow_uncited {
-            calls.iter().rev().find(|call| call.command_summary == requirement
-                && call.verified_evidence_kind() == Some(CriterionEvidenceKind::SourceInspection))
-        } else { None };
-        let inspection = call.filter(|call| call.attempt_id == attempt.attempt_id
-            && call.command_summary == requirement
-            && call.verified_evidence_kind() == Some(CriterionEvidenceKind::SourceInspection))
-            .and_then(|call| call.evidence.validation_result.as_ref())
-            .and_then(|value| serde_json::from_value::<SourceInspectionResult>(value.clone()).ok())
-            .filter(|inspection| requirement.strip_prefix(crate::model::INSPECTION_PREFIX) == Some(inspection.path.as_str())
-                && assignment.required_evidence.iter().any(|required| required == requirement));
-        let mut satisfied = allow_uncited || result.is_some_and(|result| result.status == CriterionStatus::Passed);
-        let reason = if let Some(inspection) = inspection.filter(|_| satisfied) {
-            if policy.freshness == EvidenceFreshness::Historical {
-                HISTORICAL_ACQUISITION_ACCEPTED.to_string()
-            } else {
-                if !fingerprints.contains_key(&inspection.path) {
+        let requirement = criterion.evidence_policy.required_evidence.as_deref().unwrap_or_default();
+        let (satisfied, reason) = match cited_read(assignment, attempt, requirement, result, calls) {
+            Ok(read) => {
+                if !fingerprints.contains_key(&read.path) {
                     let fingerprint = match &root {
                         Some(root) => {
                             evidence.live = true;
-                            current_fingerprint(PathBuf::from(root), inspection.path.clone()).await
+                            current_fingerprint(PathBuf::from(root), read.path.clone()).await
                         }
                         None => {
                             evidence.fixed_gap = true;
                             None
                         }
                     };
-                    fingerprints.insert(inspection.path.clone(), fingerprint);
+                    fingerprints.insert(read.path.clone(), fingerprint);
                 }
-                match fingerprints.get(&inspection.path).and_then(Option::as_ref) {
-                    Some((hash, bytes)) if hash == &inspection.source_sha256 && *bytes == inspection.bytes => {
-                        CURRENT_ACQUISITION_MATCHED.into()
+                match fingerprints.get(&read.path).and_then(Option::as_ref) {
+                    Some((hash, bytes)) if hash == &read.source_sha256 && *bytes == read.bytes => {
+                        (true, READ_IS_CURRENT.to_string())
                     }
-                    Some(_) => {
-                        satisfied = false;
-                        CAPTURED_SOURCE_STALE.into()
-                    }
-                    None => {
-                        satisfied = false;
-                        CURRENT_SOURCE_UNVERIFIED.into()
-                    }
+                    Some(_) => (false, FILE_CHANGED_AFTER_READ.to_string()),
+                    None => (false, FILE_NOT_COMPARED.to_string()),
                 }
             }
-        } else {
-            evidence.fixed_gap = true;
-            satisfied = false;
-            let gap = reference_gap(assignment, attempt, requirement, result, reference,
-                cited_call_ids, allow_uncited, calls, CriterionEvidenceKind::SourceInspection)
-                .unwrap_or_else(|| match call {
-                    Some(call) if call.command_summary != requirement => format!(
-                        "cited call {} acquired `{}`, not `{requirement}`", call.call_id, call.command_summary),
-                    Some(call) if call.verified_evidence_kind() != Some(CriterionEvidenceKind::SourceInspection) => format!(
-                        "cited call {} is not a successful complete native source acquisition", call.call_id),
-                    _ => "the acquired path does not match the inspect:path obligation".into(),
-                });
-            source_inspection_unmet(&gap)
+            Err(gap) => {
+                evidence.fixed_gap = true;
+                (false, gap)
+            }
         };
         assessments.push(CriterionAssessment { criterion_id: criterion.id.clone(), satisfied, reason });
     }
     Ok((assessments, evidence))
 }
 
-fn cited_call_not_recorded(call_id: impl std::fmt::Display, attempt_id: crate::AttemptId) -> String {
-    format!("cited call {call_id} is not a recorded call of the bound attempt {attempt_id}; cite the criterion_evidence ref this attempt's call returned")
-}
-
-/// First unmet citation condition, so a rejected receipt names its correction.
-/// Diagnostic only: acceptance is decided by the caller's own predicate.
-#[allow(clippy::too_many_arguments)]
-fn reference_gap(
+/// The complete read of the required file that the result cites, or why there is none.
+/// The reason names what the worker has to correct.
+fn cited_read<'a>(
     assignment: &Assignment,
     attempt: &Attempt,
     requirement: &str,
     result: Option<&CriterionResult>,
-    reference: Option<&crate::CriterionEvidenceRef>,
-    cited_call_ids: &[String],
-    allow_uncited: bool,
-    calls: &[ValidationCall],
-    kind: CriterionEvidenceKind,
-) -> Option<String> {
-    if !allow_uncited && !result.is_some_and(|result| result.status == CriterionStatus::Passed) {
-        return Some("criterion result is not passed".into());
-    }
+    calls: &'a [ValidationCall],
+) -> Result<&'a SourceInspectionResult, String> {
+    let Some(result) = result.filter(|result| result.status == CriterionStatus::Passed) else {
+        return Err("the criterion is not reported as passed".into());
+    };
     if !assignment.required_evidence.iter().any(|required| required == requirement) {
-        return Some(format!("`{requirement}` is not required evidence of the assignment"));
+        return Err(format!("`{requirement}` is not required evidence of the assignment"));
     }
-    let Some(reference) = reference else {
-        return Some(if allow_uncited {
-            format!("no successful owned acquisition of `{requirement}` is recorded in attempt {}", attempt.attempt_id)
-        } else {
-            "the criterion result cites no evidence_ref".into()
-        });
+    let Some(reference) = &result.evidence_ref else {
+        return Err("the attempt has no complete read of the required file to cite".into());
     };
     let Some(call) = calls.iter()
         .find(|call| call.call_id == reference.call_id && call.attempt_id == attempt.attempt_id)
     else {
-        return Some(cited_call_not_recorded(&reference.call_id, attempt.attempt_id));
+        return Err(format!(
+            "cited call {} is not a recorded call of attempt {}", reference.call_id, attempt.attempt_id));
     };
-    if !cited_call_ids.contains(&call.call_id) {
-        return Some(format!("cited call {} is missing from validation_call_ids", call.call_id));
+    if call.command_summary != requirement {
+        return Err(format!(
+            "cited call {} belongs to `{}`, not `{requirement}`", call.call_id, call.command_summary));
     }
-    if reference.workspace_id != assignment.workspace_id {
-        return Some(format!(
-            "evidence_ref.workspace_id {} is not the assignment workspace {}",
-            reference.workspace_id, assignment.workspace_id
-        ));
+    if !call.is_intact_inspection() {
+        return Err(format!("the record of cited call {} is damaged", call.call_id));
     }
-    if reference.kind != kind {
-        return Some("evidence_ref.kind does not match the criterion's evidence policy".into());
-    }
-    if call.evidence.end_epoch != Some(reference.evidence_epoch) {
-        return Some(format!(
-            "evidence_epoch {} does not match call {}'s recorded end epoch {}",
-            reference.evidence_epoch,
-            call.call_id,
-            call.evidence.end_epoch.map_or_else(|| "(none)".to_string(), |epoch| epoch.to_string())
-        ));
-    }
-    None
+    Ok(&call.evidence.validation_result)
 }
 
 pub(super) fn require_passed(
     assessments: &[CriterionAssessment],
     results: &[CriterionResult],
     status: AgentStatusClaim,
-    criteria: &[crate::AcceptanceCriterion],
+    criteria: &[AcceptanceCriterion],
 ) -> StoreResult<()> {
     // Give the submitting worker all actionable gaps from this observation,
     // without exposing its paths or call IDs through other roots' blockers.

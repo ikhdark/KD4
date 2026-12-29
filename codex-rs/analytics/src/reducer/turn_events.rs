@@ -6,9 +6,9 @@ use super::CompletedTurnState;
 use super::MAX_PENDING_ANALYTICS_ITEMS;
 use super::ThreadMetadataState;
 use super::TurnState;
-use crate::accepted_lines::AcceptedLineFingerprintEventInput;
 use crate::accepted_lines::accepted_line_fingerprint_event_request;
 use crate::dispatch::DispatchEvents;
+use crate::events::CodexAcceptedLineFingerprintsEventParams;
 use crate::events::CodexAppServerClientMetadata;
 use crate::events::CodexRuntimeMetadata;
 use crate::events::CodexTurnEventParams;
@@ -21,17 +21,15 @@ use crate::facts::TurnTokenUsageFact;
 use crate::option_i64_to_u64;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageCoverage;
-use std::path::Path;
 use std::path::PathBuf;
 use tokio::time::Instant;
 
-pub(super) fn accepted_line_event_input(
+pub(super) fn accepted_line_event_params(
     turn_id: &str,
     turn_state: &TurnState,
-) -> Option<(AcceptedLineFingerprintEventInput, PathBuf)> {
+) -> Option<(CodexAcceptedLineFingerprintsEventParams, PathBuf)> {
     let (source_thread, summary) = turn_state.final_diff_counts.as_ref()?;
     let thread_id = turn_state.thread_id.as_ref()?;
     if source_thread != thread_id {
@@ -44,7 +42,8 @@ pub(super) fn accepted_line_event_input(
     let resolved_config = turn_state.resolved_config.as_ref()?;
 
     Some((
-        AcceptedLineFingerprintEventInput {
+        CodexAcceptedLineFingerprintsEventParams {
+            line_fingerprints: [],
             event_type: "codex.accepted_line_fingerprints",
             turn_id: turn_id.to_string(),
             thread_id: thread_id.clone(),
@@ -57,7 +56,7 @@ pub(super) fn accepted_line_event_input(
             accepted_added_lines: summary.accepted_added_lines,
             accepted_deleted_lines: summary.accepted_deleted_lines,
         },
-        resolved_config.permission_profile_cwd.clone(),
+        resolved_config.cwd.clone(),
     ))
 }
 
@@ -123,16 +122,15 @@ pub(super) fn codex_turn_event_params(
         parent_thread_id: thread_metadata.parent_thread_id.clone(),
         model: config.map(|config| config.model.clone()),
         model_provider: config.map(|config| config.model_provider.clone()),
-        sandbox_policy: config.map(|config| {
-            sandbox_policy_mode(&config.permission_profile, config.permission_profile_cwd.as_path())
-        }),
+        // KD4 has no sandbox, so every turn has full access.
+        sandbox_policy: config.map(|_| "full_access"),
         reasoning_effort: config.and_then(|config| config.reasoning_effort.as_ref().map(ToString::to_string)),
         reasoning_summary: config.and_then(|config| reasoning_summary_mode(config.reasoning_summary)),
         service_tier: config.map(|config| {
             config.service_tier.map(|value| value.to_string()).unwrap_or_else(|| "default".to_string())
         }),
         approval_policy: config.map(|config| config.approval_policy.to_string()),
-        sandbox_network_access: config.map(|config| config.sandbox_network_access),
+        sandbox_network_access: config.map(|_| true),
         personality: config.and_then(|config| personality_mode(config.personality)),
         workspace_kind: config.and_then(|config| config.workspace_kind.clone()),
         num_input_images: turn_state.num_input_images,
@@ -176,36 +174,11 @@ pub(super) fn codex_turn_event_params(
         server_end_turn_false: profile.map(|profile| profile.server_end_turn_false),
         pending_input: profile.map(|profile| profile.pending_input),
         stop_hook: profile.map(|profile| profile.stop_hook),
-        invalid_image_recovery: profile.map(|profile| profile.invalid_image_recovery),
         timing: turn_state.timing.clone(),
         duration_ms: completed.duration_ms,
         started_at: turn_state.started_at,
         completed_at: turn_completed_at(turn_state, completed),
         missing_facts,
-    }
-}
-
-fn sandbox_policy_mode(permission_profile: &PermissionProfile, cwd: &Path) -> &'static str {
-    match permission_profile {
-        PermissionProfile::Disabled => "full_access",
-        PermissionProfile::External { .. } => "external_sandbox",
-        PermissionProfile::Managed { .. } => {
-            let file_system_policy = permission_profile.file_system_sandbox_policy();
-            if file_system_policy.has_full_disk_write_access() {
-                if permission_profile.network_sandbox_policy().is_enabled() {
-                    "full_access"
-                } else {
-                    "external_sandbox"
-                }
-            } else if file_system_policy
-                .get_writable_roots_with_cwd(cwd)
-                .is_empty()
-            {
-                "read_only"
-            } else {
-                "workspace_write"
-            }
-        }
     }
 }
 
@@ -415,11 +388,11 @@ impl AnalyticsReducer {
                 &thread_metadata,
             ),
         }));
-        let accepted_line_event = accepted_line_event_input(turn_id, turn_state);
+        let accepted_line_event = accepted_line_event_params(turn_id, turn_state);
 
         out.push(turn_event);
-        if let Some((input, cwd)) = accepted_line_event {
-            out.push_with_repo(accepted_line_fingerprint_event_request(input), Some(cwd));
+        if let Some((params, cwd)) = accepted_line_event {
+            out.push_with_repo(accepted_line_fingerprint_event_request(params), Some(cwd));
         }
         self.item_review_summaries.take_turn(turn_id);
         self.pending_completions.remove(turn_id);

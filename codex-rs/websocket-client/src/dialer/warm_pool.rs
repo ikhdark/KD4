@@ -33,8 +33,6 @@ const WARM_STREAM_REFILL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pending and ready spares share this process-wide cap; a foreground dial never waits for one.
 const MAX_WARM_SLOTS: usize = 16;
 const MAX_RECENT_WARM_DEMAND: usize = 64;
-/// `0` keeps transport establishment demand-driven.
-const WARM_STREAM_POOL_ENV: &str = "CODEX_WEBSOCKET_TRANSPORT_POOL";
 
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct WarmStreamKey {
@@ -82,9 +80,6 @@ pub(super) fn warm_stream_key(
     route: &OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
 ) -> Option<WarmStreamKey> {
-    if std::env::var_os(WARM_STREAM_POOL_ENV).is_some_and(|value| value == "0") {
-        return None;
-    }
     let uri = request.uri();
     Some(WarmStreamKey {
         runtime,

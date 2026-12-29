@@ -9,11 +9,11 @@ import type { ToolRequestUserInputAnswer } from "./ToolRequestUserInputAnswer";
  */
 export type ToolRequestUserInputResponse = { answers: { [key in string]: ToolRequestUserInputAnswer },
 /**
- * Legacy interruption flag, also a veto on accepting a modern answer.
+ * Whether the prompt was interrupted; also a veto on accepting an answer.
  */
 interrupted?: boolean,
 /**
- * Absent or null for legacy clients. An interrupted or transport-error
+ * Optional; the answers alone decide without it. An interrupted or transport-error
  * disposition is treated as an interruption even if the flag is false.
  * An answered disposition with the flag set is treated as interrupted,
  * not accepted. Timeout, skip and transport failure never imply approval.

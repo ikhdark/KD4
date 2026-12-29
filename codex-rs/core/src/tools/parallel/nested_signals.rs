@@ -31,21 +31,11 @@ impl ToolCallRuntime {
                 router.semantic_capabilities(result.tool_name),
             );
         }
-        let signal = self
-            .step_context
-            .environments
-            .primary()
-            .and_then(|environment| {
-                crate::session::turn_execution::validation_scope_signal(
-                    &semantic_tool_name,
-                    result.payload,
-                    result.signal.cloned(),
-                    result.source_dependencies.as_ref(),
-                    self.step_context.turn.config.cwd.as_path(),
-                    &environment.environment_id,
-                )
-            })
-            .or_else(|| result.signal.cloned());
+        let signal = crate::session::turn_execution::collection_signal(
+            &semantic_tool_name,
+            result.payload,
+            result.signal.cloned(),
+        );
         collector.record_code_mode_result_for_call(
             Some(call_id),
             CodeModeToolResult {

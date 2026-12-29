@@ -18,7 +18,7 @@ pub(crate) fn should_process_notification(
     turn_id: &str,
 ) -> bool {
     match notification {
-        ServerNotification::ConfigWarning(_) | ServerNotification::DeprecationNotice(_) => true,
+        ServerNotification::ConfigWarning(_) => true,
         // TODO(anp) resolve duplicate startup warnings
         ServerNotification::Warning(notification) => notification
             .thread_id
@@ -54,9 +54,6 @@ pub(crate) fn should_process_notification(
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::McpToolCallProgress(notification) => {
-            notification.thread_id == thread_id && notification.turn_id == turn_id
-        }
-        ServerNotification::ModelRerouted(notification) => {
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::ModelVerification(notification) => {

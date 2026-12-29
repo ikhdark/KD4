@@ -4,7 +4,6 @@
 use crate::ledger::Job;
 use crate::ledger::Ledger;
 use crate::recorded::Query;
-use crate::trace::Trace;
 use crate::workload::Binding;
 use crate::workload::Observation;
 use crate::workload::Pin;
@@ -37,7 +36,6 @@ const NOT_CASE: &str = "not a workload case";
 )]
 pub enum Action {
     Recorded(Query),
-    Trace(Trace),
     Preflight(Preflight),
     Begin(Begin),
     Advance(Empty),
@@ -49,15 +47,15 @@ pub enum Action {
 pub struct Empty {}
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Preflight {
-    #[serde(flatten)]
     recipe: Binding,
     build: Option<Build>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Begin {
-    #[serde(flatten)]
     recipe: Binding,
     input_pins: Option<Vec<Pin>>,
 }
@@ -80,7 +78,6 @@ impl FileChanges {
         let declared = recipe
             .inputs
             .iter()
-            .chain(&recipe.absent)
             .map(endpoint)
             .collect::<BTreeSet<_>>();
         let undeclared = |path: PathBuf| {
@@ -134,10 +131,6 @@ pub async fn observe<E: EvidenceSource>(
     token: &CancellationToken,
     resolve: impl Fn(&str) -> Result<PathBuf, String> + Send + Sync,
 ) -> Result<Value, String> {
-    let settle = |out: Value| {
-        ledger.record(key.to_owned(), &out);
-        out
-    };
     let cancel = token.child_token();
     let _guard = cancel.clone().drop_guard();
     match action {
@@ -153,24 +146,6 @@ pub async fn observe<E: EvidenceSource>(
             })
             .await
             .map_err(|e| e.to_string())?
-        }
-        Action::Trace(t) => {
-            let file = resolve(&t.trace)?;
-            if file == resolve(&t.source)? {
-                return Err("trace and source must be different".into());
-            }
-            let path = t.source.clone();
-            let identity = inv.checksum(&path).await?;
-            let src = json!({"sha256":identity,"path":path});
-            let result = tokio::task::spawn_blocking(move || {
-                t.observe(&src, &file, || cancel.is_cancelled())
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            if inv.checksum(&path).await? != identity {
-                return Err("trace producer changed during verification".into());
-            }
-            Ok(settle(result))
         }
         Action::Preflight(Preflight { recipe, build }) => {
             recipe.preflight()?;
@@ -207,11 +182,7 @@ pub async fn observe<E: EvidenceSource>(
                             sha256,
                         };
                         let changed = changes.pin(inv, &recipe).await;
-                        let pins = files.clone();
-                        let prepared = tokio::task::spawn_blocking(move || {
-                            build.prepare(&recipe, pins, changed, compiler, || cancel.is_cancelled())
-                        });
-                        match prepared.await.map_err(|e| e.to_string())? {
+                        match build.prepare(&recipe, files.clone(), changed, compiler) {
                             Ok(job) => {
                                 ledger.arm_job(cell_id, Job::Build(job))?;
                                 BuildBinding::Armed
@@ -228,10 +199,7 @@ pub async fn observe<E: EvidenceSource>(
             }
             Ok(result)
         }
-        Action::Begin(Begin {
-            mut recipe,
-            input_pins,
-        }) => {
+        Action::Begin(Begin { recipe, input_pins }) => {
             let build = if ledger.building(cell_id) {
                 let transfer = ledger.claim(cell_id)?;
                 let (Job::Build(mut job), receipt) = transfer.collect(&cancel).await? else {
@@ -263,47 +231,15 @@ pub async fn observe<E: EvidenceSource>(
             } else {
                 ChangedFiles::default()
             };
-            let mut files = pins(inv, recipe.files()).await?;
+            let files = pins(inv, recipe.files()).await?;
             if input_pins.is_some_and(|before| before != files[1..]) {
                 return Err("input revision changed during prerequisite build".into());
             }
             let cwd = resolve(recipe.workdir.as_deref().unwrap_or("."))?
                 .to_string_lossy()
                 .into_owned();
-            if let Some(ref mut q) = recipe.recording {
-                for path in &mut q.paths {
-                    *path = resolve(path)?.to_string_lossy().into_owned();
-                }
-            }
             let session = tokio::task::spawn_blocking(move || {
-                let scan = recipe
-                    .recording
-                    .as_ref()
-                    .map(|q| {
-                        q.scan(
-                            q.paths.iter().map(PathBuf::from).collect(),
-                            || cancel.is_cancelled(),
-                            E::hydrate,
-                        )
-                    })
-                    .transpose()?;
-                if let Some(s) = &scan {
-                    for pin in &s.pins {
-                        let path = pin["path"]
-                            .as_str()
-                            .ok_or("no recording identity")?
-                            .to_owned();
-                        let sha256 = pin["prefix_sha256"]
-                            .as_str()
-                            .ok_or("no recording digest")?
-                            .to_owned();
-                        if !recipe.inputs.contains(&path) {
-                            recipe.inputs.push(path.clone());
-                            files.push(Pin { path, sha256 });
-                        }
-                    }
-                }
-                let mut session = recipe.begin(files, cwd, scan)?;
+                let mut session = recipe.begin(files, cwd)?;
                 let cancelled = || cancel.is_cancelled();
                 session.build_binding = match build {
                     Some((build, observed)) => Some(build.link(&mut session, observed, cancelled)),
@@ -314,29 +250,24 @@ pub async fn observe<E: EvidenceSource>(
             })
             .await
             .map_err(|e| e.to_string())??;
-            let error = if session.current().is_none() {
-                None
-            } else if !fresh(inv, &session).await {
-                Some("stale before launch".into())
-            } else {
+            if fresh(inv, &session).await {
                 let launch = match transfer {
                     Some(transfer) => transfer.next(session)?,
                     None => ledger.arm(cell_id, session)?,
                 };
                 return Ok(json!({"launch":launch}));
-            };
+            }
+            let stale = "stale before launch".to_owned();
             match transfer {
-                Some(transfer) => transfer.finish(key, session, error),
-                None => Ok(ledger.finish_unlaunched(key, session, error)),
+                Some(transfer) => transfer.finish(key, session, Some(stale)),
+                None => Ok(ledger.finish_unlaunched(key, session, stale)),
             }
         }
         Action::Abandon(_) => {
             let Some(session) = ledger.abandon(cell_id)? else {
                 return Ok(json!({}));
             };
-            Ok(settle(
-                session.finish(Some("command collection did not settle".into())),
-            ))
+            Ok(ledger.finish_abandoned(key, session))
         }
         Action::Advance(_) => {
             let transfer = ledger.claim(cell_id)?;

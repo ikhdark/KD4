@@ -277,7 +277,7 @@ pub(super) fn powershell_command_segments(script: &str) -> Option<Vec<&str>> {
 /// Never override the launch owner's argv and environment checks for rg.
 /// A trailing search may never execute (exit, exec, throw, cancellation, etc.).
 pub fn ends_with_native_search(command: &str) -> bool {
-    let Some(argv) = codex_shell_command::validation::standalone_argv(command) else {
+    let Some(argv) = codex_shell_command::launch::standalone_argv(command) else {
         return false;
     };
     let Some(program) = argv.first() else {

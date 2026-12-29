@@ -1,5 +1,6 @@
 //! WebSocket connection and response telemetry, including preconnect observations.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -8,6 +9,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codex_api::ApiError;
+use codex_api::DialInterval;
+use codex_api::DialObserver;
+use codex_api::DialPhase;
 use codex_api::ProviderPhase;
 use codex_api::ResponsesApiRequest;
 use codex_api::TransportError;
@@ -20,7 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client_common::ResponseAttemptIdentity;
 use super::attempt::ModelAttemptClock;
-use super::{ModelClientSession, WebsocketSession, new_sampling_request_id};
+use super::{ModelClientSession, StdMutex, WebsocketSession, new_sampling_request_id};
 
 pub(super) fn session_telemetry_for_request(
     session_telemetry: &SessionTelemetry,
@@ -34,36 +38,43 @@ pub(super) fn session_telemetry_for_request(
     )
 }
 
-/// Retained on the successfully established socket, not on a sampling request.
-#[derive(Debug, Default)]
-pub(super) struct PreconnectedWebsocketTiming {
-    pub(super) intervals: Vec<codex_http_client::TransportIntervalObservation>,
-    pub(super) actual_count: u32,
-    pub(super) observer_health: Option<Arc<codex_http_client::TransportObserverHealth>>,
-}
+/// The dial phases of a socket that was connected before a request needed it.
+/// They stay with the socket until the first request that uses it.
+#[derive(Debug)]
+pub(super) struct PreconnectedWebsocketTiming(Vec<DialInterval>);
 
 impl PreconnectedWebsocketTiming {
-    const LIMIT: usize = 32;
-
-    pub(super) fn observe(&mut self, interval: codex_http_client::TransportIntervalObservation) {
-        self.actual_count = self.actual_count.saturating_add(1);
-        if self.intervals.len() < Self::LIMIT {
-            self.intervals.push(interval);
-        }
+    pub(super) async fn observe<F: Future>(dial: F) -> (F::Output, Self) {
+        // The process clock must run before the first phase starts, even when
+        // a startup dial precedes the first turn.
+        let _ = codex_protocol::timing::process_clock_domain_id();
+        let phases = Arc::new(StdMutex::new(Vec::new()));
+        let observed = Arc::clone(&phases);
+        let observer: DialObserver = Arc::new(move |interval| {
+            observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(interval);
+        });
+        let output = codex_api::observe_dial(observer, dial).await;
+        let phases = std::mem::take(
+            &mut *phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        (output, Self(phases))
     }
 
-    pub(super) fn into_diagnostics(self) -> serde_json::Value {
+    fn into_diagnostics(self) -> serde_json::Value {
         use codex_protocol::timing::process_monotonic_ns_at;
         let intervals = self
-            .intervals
+            .0
             .into_iter()
             .filter_map(|interval| {
                 let start = u64::try_from(process_monotonic_ns_at(interval.started_at)?).ok()?;
                 let end = u64::try_from(process_monotonic_ns_at(interval.completed_at)?).ok()?;
                 Some(serde_json::json!({
-                    "phase": interval.phase,
-                    "provenance": interval.provenance,
-                    "outcome": interval.outcome,
+                    "phase": interval.phase.as_str(),
+                    "provenance": interval.phase.provenance(),
+                    "outcome": interval.outcome.as_str(),
                     "startedAtNs": start,
                     "completedAtNs": end,
                     "durationNs": end.checked_sub(start)?,
@@ -72,10 +83,6 @@ impl PreconnectedWebsocketTiming {
             .collect::<Vec<_>>();
         serde_json::json!({
             "clockDomainId": codex_protocol::timing::process_clock_domain_id(),
-            "actualCount": self.actual_count,
-            "retentionComplete": intervals.len() == self.actual_count as usize,
-            "observerHealth": self.observer_health.as_deref()
-                .map(codex_http_client::transport_observer_health_diagnostics),
             "intervals": intervals,
         })
     }
@@ -108,56 +115,30 @@ impl WebsocketSession {
 }
 
 impl ModelClientSession {
-    pub(super) fn foreground_dial_observers(
+    /// Observes only the dial that this attempt waits for. Inherited, prewarmed
+    /// and speculative transports must not be charged to this request.
+    pub(super) fn foreground_dial_observer(
         &self,
         attempt_identity: &ResponseAttemptIdentity,
-    ) -> (
-        Option<codex_http_client::TransportIntervalObserver>,
-        Option<Arc<codex_http_client::TransportObserverHealth>>,
-    ) {
-        // This scope only observes the foreground dial. Inherited, prewarmed
-        // and speculative transports must not be charged to this request.
-        let dial_observer = self
-            .turn_timing
-            .as_ref()
-            .map(Arc::downgrade)
-            .map(|timing| {
-                let identity = attempt_identity.clone();
-                Arc::new(move |observation: codex_http_client::TransportIntervalObservation| {
-                    if let Some(timing) = timing.upgrade() {
-                        if observation.is_warm_websocket_acquisition() {
-                            // Acquiring an established lower transport is not a DNS,
-                            // TCP, or TLS interval. The WebSocket upgrade still follows.
-                            timing.record_transport_phase(
-                                (&identity.sampling_request_id, &identity.physical_attempt_id),
-                                observation.phase,
-                                observation.completed_at.checked_duration_since(observation.started_at),
-                                None,
-                                observation.provenance,
-                                None,
-                            );
-                            return;
-                        }
-                        timing.record_transport_interval(
-                            (&identity.sampling_request_id, &identity.physical_attempt_id),
-                            observation.phase,
-                            (observation.started_at, observation.completed_at),
-                            observation.wire_bytes,
-                            (observation.provenance, observation.outcome),
-                            (observation.connection_id, observation.connection_scoped),
-                        );
-                    }
-                }) as codex_http_client::TransportIntervalObserver
-            });
-        let dial_health = self.turn_timing.as_ref().map(|timing| {
-            let health = Arc::new(codex_http_client::TransportObserverHealth::default());
-            timing.record_transport_observer_health(
-                (&attempt_identity.sampling_request_id, &attempt_identity.physical_attempt_id),
-                Arc::clone(&health),
-            );
-            health
-        });
-        (dial_observer, dial_health)
+    ) -> Option<DialObserver> {
+        let timing = Arc::downgrade(self.turn_timing.as_ref()?);
+        let identity = attempt_identity.clone();
+        Some(Arc::new(move |interval: DialInterval| {
+            let Some(timing) = timing.upgrade() else { return };
+            let identity = (identity.sampling_request_id.as_str(), identity.physical_attempt_id.as_str());
+            if interval.phase == DialPhase::WarmAcquire {
+                // Acquiring an established lower transport is not a DNS,
+                // TCP, or TLS interval. The WebSocket upgrade still follows.
+                timing.record_transport_phase(
+                    identity,
+                    interval.phase.as_str(),
+                    interval.completed_at.saturating_duration_since(interval.started_at),
+                    interval.phase.provenance(),
+                );
+            } else {
+                timing.record_dial_interval(identity, &interval);
+            }
+        }))
     }
 
     /// Builds telemetry for the Responses API WebSocket transport.
@@ -279,10 +260,8 @@ impl WebsocketTelemetry for ApiTelemetry {
                 timing.record_transport_phase(
                     (&identity.sampling_request_id, &identity.physical_attempt_id),
                     "websocket_send_wait",
-                    Some(duration),
-                    None,
+                    duration,
                     "responses_websocket_send",
-                    None,
                 );
             }
         }

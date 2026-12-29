@@ -147,9 +147,4 @@ impl Session {
         self.services.agent_control.session_id()
     }
 
-    pub(crate) async fn originator(&self) -> String {
-        let state = self.state.lock().await;
-        state.session_configuration.originator.clone()
-    }
-
 }

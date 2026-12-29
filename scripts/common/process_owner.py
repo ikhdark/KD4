@@ -31,7 +31,7 @@ from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.build.rust_tool_env import compiler_creation_flags, direct_compiler_env
+from scripts.build.rust_tool_env import compiler_creation_flags
 
 # The PowerShell entrypoint executes this file directly. Resource admission
 # imports this owner too: share cancellation context and exception identities.
@@ -336,8 +336,6 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
                   job_name=None, on_job_ready=None, on_job_stopped=None,
                   require_descendant_containment=False, **kwargs):
     """Yield the primary and confirm exit of its containing Windows job."""
-    if os.name != "nt":
-        raise ValueError("owned process execution requires Windows")
     if preserve_descendants_on_success and subprocess.PIPE in (kwargs.get("stdout"), kwargs.get("stderr")):
         raise ValueError("preserving descendants requires stdout/stderr without captured pipes")
     flags = kwargs.pop("creationflags", 0)
@@ -418,7 +416,6 @@ def run_owned(
     timeout=None,
     check=False,
     capture_output=False,
-    prepare_sccache=False,
     on_poll=None,
     **kwargs,
 ):
@@ -431,12 +428,6 @@ def run_owned(
     """
     _validate_timeout(timeout, optional=True)
     check_operation()
-    if prepare_sccache:
-        # Retain the legacy caller flag, but never contact or start a cache
-        # daemon for managed builds. Run the original command exactly once.
-        inherited = os.environ if kwargs.get("env") is None else kwargs["env"]
-        kwargs["env"] = {**inherited, **direct_compiler_env(inherited)}
-        check_operation()
     if capture_output:
         kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     drain_after_cleanup = False
@@ -683,17 +674,6 @@ def main(argv=None):
         help="Windows: stop the command's tree once this process exits.",
     )
     parser.add_argument(
-        "--prepare-sccache",
-        action="store_true",
-        help="Compatibility flag: bypass shared sccache without starting its daemon; keep explicit non-sccache wrappers.",
-    )
-    parser.add_argument(
-        "--cargo-resources", action="store_true",
-        help="Use the shared Windows managed-build CPU/memory budget.",
-    )
-    parser.add_argument("--cargo-cold", action="store_true")
-    parser.add_argument("--lane-wait-ms", type=float, default=0.0)
-    parser.add_argument(
         "--cleanup-failed-marker",
         type=Path,
         help="Write this file if exit of the owned Windows job cannot be confirmed.",
@@ -732,7 +712,7 @@ def main(argv=None):
             resource_options = {}
             program = Path(command[0]).stem.casefold()
             direct_cargo = False
-            if not args.cargo_resources and os.name == "nt" and program == "cargo":
+            if program == "cargo":
                 from scripts.build.cargo_resources import (
                     _DIRECT_CARGO_BUILDS,
                     _DIRECT_CARGO_SHORTHANDS,
@@ -743,18 +723,12 @@ def main(argv=None):
                 if index is not None:
                     name = command[index]
                     direct_cargo = _DIRECT_CARGO_SHORTHANDS.get(name, name) in _DIRECT_CARGO_BUILDS
-            if args.cargo_resources or direct_cargo:
-                # Direct build recipes always enter admission. Existing opt-in
-                # callers also use this path for opaque wrappers and keep their
-                # explicit cold/warm classification.
+            if direct_cargo:
+                # Direct Cargo builds always enter admission.
                 from scripts.build.cargo_resources import run_build
 
                 runner = run_build
-                resource_options = {
-                    "cold": args.cargo_cold or direct_cargo,
-                    "lane_wait_ms": args.lane_wait_ms,
-                    "direct_cargo": direct_cargo,
-                }
+                resource_options = {"cold": True, "direct_cargo": True}
             elif program in {"cargo", "rustup", "rustc", "rustdoc"}:
                 from scripts.build.rust_build_status import _cargo_subcommand_index
 
@@ -765,7 +739,6 @@ def main(argv=None):
                 command,
                 stdout=sys.stdout,
                 stderr=sys.stderr,
-                prepare_sccache=args.prepare_sccache,
                 **resource_options,
             ).returncode
         except CleanupFailed as primary:

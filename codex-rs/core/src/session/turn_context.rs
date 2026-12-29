@@ -50,8 +50,7 @@ impl Default for CurrentTurnTokenUsage {
 
 impl TurnContext {
     pub(crate) fn supports_interactive_user_input(&self) -> bool {
-        !matches!(self.session_source, SessionSource::Exec | SessionSource::Mcp)
-            && self.app_server_client_name.as_deref() != Some("codex_exec")
+        self.client_can_answer
     }
 
     pub(crate) fn paired_lifecycle(&self) -> Arc<paired_lifecycle::PairedLifecycle> {
@@ -117,14 +116,13 @@ pub struct TurnContext {
     pub(crate) environments: TurnEnvironmentSnapshot,
     pub(crate) current_date: Option<String>,
     pub(crate) timezone: Option<String>,
-    pub(crate) app_server_client_name: Option<String>,
+    /// Whether someone can answer a question of this turn.
+    pub(crate) client_can_answer: bool,
     pub(crate) developer_instructions: Option<String>,
-    pub(crate) validation_mode: codex_protocol::validation::ValidationMode,
+    /// Root thread and turn that this turn's work belongs to.
     pub(crate) validation_root_turn: (String, String),
     pub(crate) personality: Option<Personality>,
     pub(crate) approval_policy: Constrained<AskForApproval>,
-    pub(crate) permission_profile: PermissionProfile,
-    pub(crate) windows_sandbox_level: WindowsSandboxLevel,
     pub(crate) available_models: Arc<Vec<ModelPreset>>,
     pub(crate) final_output_json_schema: Option<Arc<PreparedOutputSchema>>,
     pub(crate) dynamic_tools: Vec<DynamicToolSpec>,
@@ -141,8 +139,6 @@ pub struct TurnContext {
     pub(crate) interventions: codex_verification::intervention::Interventions,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
     pub(crate) tool_call_acceptance: Arc<crate::state::ToolCallAcceptanceGate>,
-    /// Shared across tool calls and model switches; never reset by test failures or edits.
-    pub(crate) full_suite_budget: Arc<codex_command_analysis::command_preflight::FullSuiteBudget>,
     /// Remembers completed ordered-history commit retry keys for this turn only.
     pub(crate) durable_history_completed_commits: Arc<Mutex<HashSet<String>>>,
     pub(crate) terminal_error: Arc<Mutex<Option<ErrorEvent>>>,
@@ -266,18 +262,6 @@ impl TurnContext {
         PathUri::from_abs_path(self.cwd())
     }
 
-    pub(crate) fn permission_profile(&self) -> PermissionProfile {
-        self.permission_profile.clone()
-    }
-
-    pub(crate) fn file_system_sandbox_policy(&self) -> FileSystemSandboxPolicy {
-        self.permission_profile.file_system_sandbox_policy()
-    }
-
-    pub(crate) fn network_sandbox_policy(&self) -> NetworkSandboxPolicy {
-        self.permission_profile.network_sandbox_policy()
-    }
-
     pub(crate) fn model_context_window(&self) -> Option<i64> {
         self.model_info.effective_context_window()
     }
@@ -298,48 +282,23 @@ impl TurnContext {
         let workspace_roots = self.effective_workspace_roots();
         let cwd = self.cwd().clone();
         TurnContextItem {
-            turn_id: Some(self.sub_id.clone()),
+            turn_id: self.sub_id.clone(),
             cwd,
             workspace_roots: (!workspace_roots.is_empty()).then(|| workspace_roots.to_vec()),
             current_date: self.current_date.clone(),
             timezone: self.timezone.clone(),
             approval_policy: self.approval_policy.value(),
-            permission_profile: Some(self.permission_profile()),
-            network: self.turn_context_network_item(),
+            permission_profile: PermissionProfile::Disabled,
             model: self.model_info.slug.clone(),
             service_tier: self.inherited_service_tier.as_ref()
                 .unwrap_or(&self.config.service_tier).as_deref()
                 .filter(|tier| codex_model_client::client::is_service_tier_label(tier))
                 .map(str::to_owned),
             comp_hash: self.model_info.comp_hash.clone(),
-            personality: Some(self.personality),
-
-            validation_mode: Some(self.validation_mode),
-            validation_root_turn: Some(self.validation_root_turn.clone()),
-            validation_attempts: self.full_suite_budget.persisted_attempts(),
-            effort: Some(self.current_reasoning_effort()),
+            personality: self.personality,
+            validation_root_turn: self.validation_root_turn.clone(),
+            effort: self.current_reasoning_effort(),
             context_provenance: None,
         }
-    }
-
-    fn turn_context_network_item(&self) -> Option<TurnContextNetworkItem> {
-        let network = self
-            .config
-            .config_layer_stack
-            .requirements()
-            .network
-            .as_ref()?;
-        Some(TurnContextNetworkItem {
-            allowed_domains: network
-                .domains
-                .as_ref()
-                .and_then(codex_config::NetworkDomainPermissionsToml::allowed_domains)
-                .unwrap_or_default(),
-            denied_domains: network
-                .domains
-                .as_ref()
-                .and_then(codex_config::NetworkDomainPermissionsToml::denied_domains)
-                .unwrap_or_default(),
-        })
     }
 }

@@ -16,9 +16,6 @@ pub enum RemotePluginCatalogError {
     #[error("chatgpt authentication required for remote plugin catalog")]
     AuthRequired,
 
-    #[error("failed to read auth token for remote plugin catalog: {0}")]
-    AuthToken(#[source] std::io::Error),
-
     #[error("failed to send remote plugin catalog request to {url}: {source}")]
     Request {
         url: String,
@@ -65,9 +62,6 @@ pub enum RemotePluginCatalogError {
     #[error("remote plugin request path segment `{segment}` is not supported")]
     InvalidRequestPathSegment { segment: String },
 
-    #[error("remote marketplace `{marketplace_name}` is not supported")]
-    UnknownMarketplace { marketplace_name: String },
-
     #[error(
         "remote plugin mutation returned unexpected plugin id: expected `{expected}`, got `{actual}`"
     )]
@@ -85,9 +79,6 @@ pub enum RemotePluginCatalogError {
 
     #[error("{}", crate::plugin_bundle_archive::invalid_plugin_path(.path, .reason))]
     InvalidPluginPath { path: PathBuf, reason: String },
-
-    #[error("remote plugin `{remote_plugin_id}` is not available for plugin/share/checkout")]
-    PluginShareCheckoutNotAvailable { remote_plugin_id: String },
 
     #[error("failed to archive plugin at `{path}`: {source}")]
     Archive {
@@ -122,7 +113,6 @@ impl RemotePluginCatalogError {
         match self {
             Self::HttpClient(_) => "remote_catalog_http_client",
             Self::AuthRequired => "remote_catalog_auth_required",
-            Self::AuthToken(_) => "remote_catalog_auth_token",
             Self::Request { .. } | Self::SignedUploadRequest { .. } => "remote_catalog_request",
             Self::Body { .. } => "remote_catalog_body",
             Self::InventoryTimeout | Self::ListingTimeout { .. } => "remote_catalog_timeout",
@@ -131,13 +121,9 @@ impl RemotePluginCatalogError {
             Self::InvalidBaseUrl(_) => "remote_catalog_invalid_base_url",
             Self::InvalidBaseUrlPath => "remote_catalog_invalid_base_url_path",
             Self::InvalidRequestPathSegment { .. } => "remote_catalog_invalid_request_path_segment",
-            Self::UnknownMarketplace { .. } => "remote_catalog_unknown_marketplace",
             Self::UnexpectedPluginId { .. } => "remote_catalog_unexpected_plugin_id",
             Self::UnexpectedEnabledState { .. } => "remote_catalog_unexpected_enabled_state",
             Self::InvalidPluginPath { .. } => "remote_catalog_invalid_plugin_path",
-            Self::PluginShareCheckoutNotAvailable { .. } => {
-                "remote_catalog_plugin_share_checkout_not_available"
-            }
             Self::Archive { .. } => "remote_catalog_archive",
             Self::ArchiveJoin(_) => "remote_catalog_archive_join",
             Self::ArchiveTooLarge { .. } => "remote_catalog_archive_too_large",
@@ -173,9 +159,7 @@ impl RemotePluginCatalogError {
             }
             Self::InvalidPluginPath { .. }
             | Self::InvalidRequestPathSegment { .. }
-            | Self::ArchiveTooLarge { .. }
-            | Self::UnknownMarketplace { .. } => PluginRemoteErrorReason::InvalidRequest,
-            Self::PluginShareCheckoutNotAvailable { .. } => PluginRemoteErrorReason::NotFound,
+            | Self::ArchiveTooLarge { .. } => PluginRemoteErrorReason::InvalidRequest,
             Self::Decode { .. }
             | Self::UnexpectedStatus { .. }
             | Self::UnexpectedPluginId { .. }
@@ -184,7 +168,6 @@ impl RemotePluginCatalogError {
             | Self::ListingTooLarge
             | Self::UnexpectedResponse(_) => PluginRemoteErrorReason::InvalidResponse,
             Self::HttpClient(_)
-            | Self::AuthToken(_)
             | Self::InvalidBaseUrl(_)
             | Self::InvalidBaseUrlPath
             | Self::Archive { .. }

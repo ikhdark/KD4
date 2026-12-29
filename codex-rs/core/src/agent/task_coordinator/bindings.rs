@@ -116,9 +116,8 @@ impl AgentTaskCoordinator {
     pub(crate) async fn heartbeat_typed_actor_binding(
         &self,
         binding: &AgentTaskBinding,
-        progress: bool,
     ) -> StoreResult<bool> {
-        self.heartbeat_typed_actor_binding_inner(binding, progress, true).await
+        self.heartbeat_typed_actor_binding_inner(binding, true, true).await
     }
 
     pub(crate) async fn heartbeat_typed_actor_binding_if_due(
@@ -219,7 +218,7 @@ impl AgentTaskCoordinator {
         if !attempt.is_active(&authorization.current_attempt) {
             return Ok(None);
         }
-        Ok(Some(ActiveTypedFollowup { binding, _guard: guard, _update: update }))
+        Ok(Some(ActiveTypedFollowup { binding, authorization, _guard: guard, _update: update }))
     }
 
     pub(crate) async fn get_agent_task_authorization(
@@ -349,6 +348,11 @@ impl AgentTaskCoordinator {
                 )));
             }
             turn.agent_task_binding.get_or_init(|| Some(binding.clone()));
+            turn.extension_data.get_or_init(|| {
+                let root = dunce::simplified(Path::new(&authorization.repo_root));
+                let folder = codex_agent_task_store::worker_scratch(binding.assignment_id);
+                WorkerScratch(root.join(folder).to_string_lossy().into_owned())
+            });
             turn.extension_data.get_or_init(|| attempt);
             self.register_task_usage(thread_id, turn, &binding);
             break (store, binding, attempt);
@@ -362,7 +366,7 @@ impl AgentTaskCoordinator {
                     let update = self.assignment_update(binding.assignment_id);
                     let _guard = update.lock().await;
                     if current_binding().is_some_and(|current| attempt.matches(&current)) {
-                        self.activate_task_metric_attempt(&task, /*restored_active_attempt*/ true);
+                        self.activate_task_metric_attempt(&task);
                     }
                 }
                 Ok(_) => {}
@@ -435,6 +439,7 @@ impl TypedFollowupAttempt {
 
 pub(crate) struct ActiveTypedFollowup {
     pub(crate) binding: AgentTaskBinding,
+    pub(crate) authorization: AgentTaskAuthorization,
     // Drop the guard before releasing the indexed slot owner.
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _update: AssignmentUpdate,

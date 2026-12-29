@@ -51,8 +51,6 @@ pub(super) struct OpenWait<'a> {
     pub(super) wait_started: Instant,
     pub(super) input: AgentWaitInput<'a>,
     pub(super) previous_delivery: Option<JsonValue>,
-    pub(super) folded_admission_events: usize,
-    pub(super) folded_completion_events: usize,
     /// Nudges sent while an explicit timeout keeps the wait open are reported by
     /// whichever result ends it, including an input-only exit.
     pub(super) nudged_assignment_ids: Vec<String>,
@@ -68,7 +66,6 @@ impl OpenWait<'_> {
     pub(super) fn timed_out(&self, cursor: Option<WakeEventId>) -> EndedWait {
         let mut result = input_only_result(self.turn, WaitOutcome::TimedOut, cursor, self.wait_started);
         result.previous_delivery = self.previous_delivery.clone();
-        result.append_fold_notes(self.folded_admission_events, self.folded_completion_events);
         EndedWait::Returned(Box::new(result))
     }
 

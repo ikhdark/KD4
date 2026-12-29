@@ -22,119 +22,73 @@ struct PayloadEnrollment {
 // would not detect a later in-place change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PayloadBodyVersion {
-    #[cfg(unix)]
-    identity: (u64, u64),
-    #[cfg(unix)]
-    version: (u64, i64, i64, i64, i64),
-    #[cfg(windows)]
     identity: (u64, [u8; 16]),
-    #[cfg(windows)]
     version: (u64, i64, i64, i64),
 }
 
 impl PayloadBodyVersion {
-    #[cfg(unix)]
-    fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-
-        (metadata.is_file() && metadata.ino() != 0).then(|| Self {
-            identity: (metadata.dev(), metadata.ino()),
-            version: (
-                metadata.len(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ),
-        })
-    }
-
     pub(super) fn from_file(file: &std::fs::File) -> Option<Self> {
-        #[cfg(unix)]
-        return Self::from_metadata(&file.metadata().ok()?);
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+        use windows_sys::Win32::Storage::FileSystem::FileBasicInfo;
+        use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
+        use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
-            use windows_sys::Win32::Storage::FileSystem::FileBasicInfo;
-            use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
-            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
-
-            let metadata = file.metadata().ok()?;
-            if !metadata.is_file() {
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let handle = file.as_raw_handle().cast();
+        let mut identity = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+        let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        // SAFETY: both output buffers match their information class, and
+        // the file owns a live handle for the duration of the calls.
+        let (identity, basic) = unsafe {
+            if GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                identity.as_mut_ptr().cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            ) == 0
+                || GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    basic.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                ) == 0
+            {
                 return None;
             }
-            let handle = file.as_raw_handle().cast();
-            let mut identity = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
-            let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
-            // SAFETY: both output buffers match their information class, and
-            // the file owns a live handle for the duration of the calls.
-            let (identity, basic) = unsafe {
-                if GetFileInformationByHandleEx(
-                    handle,
-                    FileIdInfo,
-                    identity.as_mut_ptr().cast(),
-                    std::mem::size_of::<FILE_ID_INFO>() as u32,
-                ) == 0
-                    || GetFileInformationByHandleEx(
-                        handle,
-                        FileBasicInfo,
-                        basic.as_mut_ptr().cast(),
-                        std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                    ) == 0
-                {
-                    return None;
-                }
-                (identity.assume_init(), basic.assume_init())
-            };
-            let id = identity.FileId.Identifier;
-            (id != [0; 16] && basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(
-                Self {
-                    identity: (identity.VolumeSerialNumber, id),
-                    version: (
-                        metadata.len(),
-                        basic.CreationTime,
-                        basic.LastWriteTime,
-                        basic.ChangeTime,
-                    ),
-                }
-            )
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = file;
-            None
-        }
+            (identity.assume_init(), basic.assume_init())
+        };
+        let id = identity.FileId.Identifier;
+        (id != [0; 16] && basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(
+            Self {
+                identity: (identity.VolumeSerialNumber, id),
+                version: (
+                    metadata.len(),
+                    basic.CreationTime,
+                    basic.LastWriteTime,
+                    basic.ChangeTime,
+                ),
+            }
+        )
     }
 
     pub(super) fn at_path(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        return Self::from_metadata(&std::fs::symlink_metadata(path).ok()?);
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
-
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open(path)
-                .ok()?;
-            Self::from_file(&file)
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = path;
-            None
-        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path)
+            .ok()?;
+        Self::from_file(&file)
     }
 }
 
@@ -192,8 +146,6 @@ impl Drop for PayloadSyncOwner {
 /// work; concurrent publications retain newer enrollments for the next barrier.
 /// Returns (enrollments covered, body syncs executed) on full success only.
 pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<(usize, usize)> {
-    #[cfg(unix)]
-    let directory = super::root(path);
     let rollout = crate::compression::plain_rollout_path(path);
     tokio::task::spawn_blocking(move || {
         let payloads = pending_sync()
@@ -228,15 +180,7 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<(usize, us
             })
             .map(|(path, _)| Arc::clone(path))
             .collect::<Vec<_>>();
-        sync_payload_files(&unsynced, MAX_CONCURRENT_PAYLOAD_SYNCS, |path| {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)?
-                .sync_all()
-        })?;
-        #[cfg(unix)]
-        std::fs::File::open(&directory)?.sync_all()?;
+        sync_payload_files(&unsynced)?;
         if let Some(payloads) = generation.upgrade() {
             let mut current = payloads.lock().unwrap_or_else(PoisonError::into_inner);
             for (path, enrolled) in &pending {
@@ -255,14 +199,15 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<(usize, us
 /// Independent immutable payloads can sync concurrently, but the rollout must
 /// wait for every worker. No registry lock is held during I/O; cancellation of
 /// the async observer leaves this blocking barrier and its acknowledgements owned.
-fn sync_payload_files(
-    pending: &[Arc<Path>],
-    parallelism: usize,
-    sync_file: impl Fn(&Path) -> io::Result<()> + Sync,
-) -> io::Result<()> {
-    let workers = parallelism
-        .clamp(1, MAX_CONCURRENT_PAYLOAD_SYNCS)
-        .min(pending.len());
+fn sync_payload_files(pending: &[Arc<Path>]) -> io::Result<()> {
+    let sync_file = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?
+            .sync_all()
+    };
+    let workers = MAX_CONCURRENT_PAYLOAD_SYNCS.min(pending.len());
     if workers <= 1 {
         return pending
             .iter()

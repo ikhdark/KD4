@@ -2,15 +2,10 @@
 
 use std::time::Duration;
 
-use opentelemetry_sdk::metrics::data::ResourceMetrics;
-
 use crate::metrics::MetricTags;
 use crate::metrics::MetricsClient;
-use crate::metrics::MetricsError;
 use crate::metrics::Result as MetricsResult;
 use crate::metrics::SessionMetricTagValues;
-use crate::metrics::runtime_metrics::RuntimeMetricsSummary;
-use crate::metrics::timer::Timer;
 use super::SessionTelemetry;
 
 impl SessionTelemetry {
@@ -60,44 +55,16 @@ impl SessionTelemetry {
         &self,
         count_name: &str,
         duration_name: &str,
-        inc: i64,
         duration: Duration,
         tags: &[(&str, &str)],
     ) {
         let res = self.record_metric(tags, |metrics, tags| {
-            metrics.record_count_and_duration_with_tags(count_name, duration_name, inc, duration, tags)
+            metrics.record_count_and_duration_with_tags(count_name, duration_name, duration, tags)
         });
 
         if let Err(e) = res {
             tracing::warn!(target: super::LOG_TARGET, "paired metrics [{count_name}, {duration_name}] failed: {e}");
         }
-    }
-
-    pub fn start_timer(&self, name: &str, tags: &[(&str, &str)]) -> Result<Timer, MetricsError> {
-        let Some(metrics) = &self.metrics else {
-            return Err(MetricsError::ExporterDisabled);
-        };
-        let tags = self.tags_with_metadata(tags)?;
-        metrics.start_timer(name, &tags)
-    }
-
-    /// Drain this client's delta reader. With global metrics this is process-wide,
-    /// not a per-session snapshot; only the interval owner should collect it.
-    pub fn snapshot_metrics(&self) -> MetricsResult<ResourceMetrics> {
-        let Some(metrics) = &self.metrics else {
-            return Err(MetricsError::ExporterDisabled);
-        };
-        metrics.snapshot()
-    }
-
-    /// One collection interval in two views. The snapshot preserves metric
-    /// names, scopes and attribute points (including lifecycle and e2e), while
-    /// the compact observation sums intentionally discard those dimensions.
-    /// Errors remain explicit instead of looking like a zero-activity interval.
-    pub fn runtime_metrics_diagnostics(&self) -> MetricsResult<(RuntimeMetricsSummary, ResourceMetrics)> {
-        let snapshot = self.snapshot_metrics()?;
-        let summary = RuntimeMetricsSummary::from_snapshot(&snapshot);
-        Ok((summary, snapshot))
     }
 
     fn metric_tags<'a>(
@@ -112,18 +79,9 @@ impl SessionTelemetry {
             self.metrics_base.get_or_init(|| base)
         };
         Ok(MetricTags {
-            base: Some(base.as_ref()),
+            base: base.as_ref(),
             overrides,
         })
-    }
-
-    fn tags_with_metadata<'a>(
-        &'a self,
-        tags: &'a [(&'a str, &'a str)],
-    ) -> MetricsResult<Vec<(&'a str, &'a str)>> {
-        let mut merged = self.metadata_tag_refs()?;
-        merged.extend(tags.iter().copied());
-        Ok(merged)
     }
 
     fn metadata_tag_refs(&self) -> MetricsResult<Vec<(&str, &str)>> {

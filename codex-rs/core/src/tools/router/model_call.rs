@@ -15,10 +15,12 @@ pub struct ToolCall {
     pub payload: ToolPayload,
 }
 
+/// A `tool_search` call whose arguments do not parse.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ToolCallBuildError {
-    #[error("{message}")]
-    ToolSearchArguments { call_id: String, message: String },
+#[error("{message}")]
+pub(crate) struct ToolCallBuildError {
+    pub(crate) call_id: String,
+    pub(crate) message: String,
 }
 
 impl ToolRouter {
@@ -51,7 +53,7 @@ impl ToolRouter {
                     match serde::Deserialize::deserialize(arguments) {
                         Ok(arguments) => arguments,
                         Err(err) => {
-                            return Err(ToolCallBuildError::ToolSearchArguments {
+                            return Err(ToolCallBuildError {
                                 call_id: call_id.clone(),
                                 message: format!("failed to parse tool_search arguments: {err}"),
                             });

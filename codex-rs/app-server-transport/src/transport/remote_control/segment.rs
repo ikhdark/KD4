@@ -88,18 +88,18 @@ impl InboundReplay {
         self.initializes.clear();
     }
 
-    pub(super) fn bind_initialize(&mut self, cursor: &str, client: &ClientId, stream: &StreamId, legacy: bool) {
+    pub(super) fn bind_initialize(&mut self, cursor: &str, client: &ClientId, stream: &StreamId, names_no_stream: bool) {
         let cursor = cursor_key(cursor);
         if self.entries.contains_key(&cursor) {
-            self.initializes.insert(cursor, (route_key(client, stream), legacy.then(|| cursor_key(&client.0))));
+            self.initializes.insert(cursor, (route_key(client, stream), names_no_stream.then(|| cursor_key(&client.0))));
         }
     }
 
     pub(super) fn retire_route(&mut self, client: &ClientId, stream: Option<&StreamId>) {
         let route = stream.map(|stream| route_key(client, stream));
-        let legacy = stream.is_none().then(|| cursor_key(&client.0));
+        let unnamed_stream_client = stream.is_none().then(|| cursor_key(&client.0));
         self.initializes.retain(|_, (key, alias)| {
-            route != Some(*key) && (legacy.is_none() || legacy != *alias)
+            route != Some(*key) && (unnamed_stream_client.is_none() || unnamed_stream_client != *alias)
         });
     }
 
@@ -506,7 +506,7 @@ impl ClientSegmentReassembler {
     pub(super) fn stream_has_incomplete(&self, client: &ClientId, stream: Option<&StreamId>) -> bool {
         let assembling = match stream {
             Some(stream) => self.assemblies.contains_key(&(client.clone(), stream.clone())),
-            // A streamless legacy envelope may address this client's assigned stream.
+            // An envelope without a stream ID may address this client's assigned stream.
             None => self.assemblies.keys().any(|(assembling_client, _)| client == assembling_client),
         };
         assembling || self.completed.values().any(|completed| {

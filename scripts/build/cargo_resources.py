@@ -160,16 +160,10 @@ class ResourceCoordinationTimeout(TimeoutError):
 
 def host_logical_processor_count(kernel32=None) -> int | None:
     """Native host topology, independent of Python's worker-count settings."""
-    if os.name == "nt":
-        api = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
-        query = api.GetActiveProcessorCount
-        query.argtypes, query.restype = [w.WORD], w.DWORD
-        return query(0xffff) or None  # ALL_PROCESSOR_GROUPS
-    try:
-        count = os.sysconf("SC_NPROCESSORS_ONLN")
-    except (AttributeError, OSError, ValueError):
-        return None
-    return count if count > 0 else None
+    api = kernel32 or ctypes.WinDLL("kernel32", use_last_error=True)
+    query = api.GetActiveProcessorCount
+    query.argtypes, query.restype = [w.WORD], w.DWORD
+    return query(0xffff) or None  # ALL_PROCESSOR_GROUPS
 
 
 class _PerformanceInfo(ctypes.Structure):
@@ -195,8 +189,6 @@ class _ProcessEntry(ctypes.Structure):
 
 class WindowsResources:
     def __init__(self):
-        if os.name != "nt":
-            raise ValueError("managed resource admission requires Windows")
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         signatures = {
             "CreateFileW": ([w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE),
@@ -999,12 +991,11 @@ def _cargo_watch_execs(
                 "Cargo watch positional commands cannot enforce a reserved target; use --exec/-x"
             )
         index += 1
-    default_shell = "cmd"
     if shell is None or shell.lower() == "none":
-        shell_kind = default_shell
+        shell_kind = "cmd"
     elif shell.lower() == "powershell":
         shell_kind = "powershell"
-    elif shell.lower() == "cmd" and os.name == "nt":
+    elif shell.lower() == "cmd":
         shell_kind = "cmd"
     elif Path(shell).name.removesuffix(".exe") in {"sh", "bash", "dash", "ash", "ksh", "zsh"}:
         shell_kind = "posix"
@@ -1278,17 +1269,12 @@ def _windows_user_profile() -> Path:
 
 def cargo_home_path(env, cwd: Path) -> Path:
     """Cargo home for the actual launch environment and effective Cargo cwd."""
-    if os.name == "nt":
-        env = {key.upper(): value for key, value in env.items()}
+    env = {key.upper(): value for key, value in env.items()}
     configured = env.get("CARGO_HOME")
     if configured:
         return cwd / Path(configured)
-    if os.name == "nt":
-        profile = env.get("USERPROFILE")
-        home = Path(profile) if profile else _windows_user_profile()
-    else:
-        profile = env.get("HOME")
-        home = Path(profile) if profile else Path.home()
+    profile = env.get("USERPROFILE")
+    home = Path(profile) if profile else _windows_user_profile()
     return cwd / home / ".cargo"
 
 
@@ -2110,8 +2096,6 @@ def run_build(command, *, cold=True, resource_record=None, lane_wait_ms=0.0, lea
     Output observers run in the owner; terminal observation precedes lease release.
     A before_resume callback runs after Job setup and before the child can mutate outputs.
     """
-    if os.name != "nt":
-        raise ValueError("adaptive build resources require Windows")
     inherited_env = kwargs.pop("env", None)
     env = dict(os.environ if inherited_env is None else inherited_env)
     record = resource_record if resource_record is not None else {}

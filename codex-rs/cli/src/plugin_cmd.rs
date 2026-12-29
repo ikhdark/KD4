@@ -210,7 +210,7 @@ pub async fn run_plugin_list(
         ..
     } = load_plugin_command_context(overrides).await?;
     let outcome = manager
-        .list_marketplaces_for_config_async(&plugins_input, /*include_openai_curated*/ true)
+        .list_marketplaces_for_config_async(&plugins_input)
         .await
         .context(MARKETPLACE_PLUGINS_NOT_LISTED)?;
     let marketplace_name = args.marketplace_name.clone();
@@ -647,7 +647,7 @@ async fn find_marketplace_for_plugin(
     plugin_name: &str,
 ) -> Result<ConfiguredMarketplace> {
     let outcome = manager
-        .list_marketplaces_for_config_async(plugins_input, /*include_openai_curated*/ true)
+        .list_marketplaces_for_config_async(plugins_input)
         .await
         .context(MARKETPLACE_PLUGINS_NOT_LISTED)?;
     let diagnostic_home = codex_home.to_path_buf();

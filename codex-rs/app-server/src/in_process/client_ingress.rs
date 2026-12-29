@@ -43,7 +43,7 @@ impl EmbeddedRuntime {
                 let control = in_process_request_is_control(&request);
                 if !self
                     .pending
-                    .admit(&request_id, control, response_tx, self.channel_capacity)
+                    .admit(&request_id, control, response_tx)
                 {
                     return ControlFlow::Continue(());
                 }

@@ -43,7 +43,7 @@ pub(in crate::tools::code_mode) fn cancelled_passive_delivery_wait(
     }
     // A cancelled wait still owes a receipt even when the owner retired
     // during handback. The passive lookup binds the same debt without
-    // asserting liveness. Keep recognizing older owner-issued live handles.
+    // asserting liveness. An owner that is still there names a live handle.
     let passive_poll;
     let operation = match failure.live_operations.as_slice() {
         [operation] => operation,

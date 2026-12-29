@@ -5281,7 +5281,7 @@ elseif (-not $DryRun -and -not (Test-VersionProofAvailable -VersionLines $source
 }
 Write-ProofLine "targetPath" $targetPath
 Write-ProofLine "codeModeHostTargetPath" $codeModeHostTargetPath
-Write-ProofLine "targetKind" "local CLI/TUI payload used by Codex Desktop; launching it directly opens a terminal."
+Write-ProofLine "targetKind" "local CLI payload used by Codex Desktop; do not launch it directly."
 $publishLock = $null
 $desktopPublishLock = $null
 $backupPublishLock = $null
@@ -5929,7 +5929,7 @@ if (-not $Concise -or $VerbosePreference -eq "Continue") {
     Write-Output "Restart Codex Desktop from the Start menu or run: $(Get-CodexDesktopLaunchCommand)"
     $publishedNames = "codex.exe, codex-code-mode-host.exe and $([IO.Path]::GetFileName($ripgrepTargetPath))"
     Write-Output "Published $publishedNames as one local runtime bundle."
-    Write-Output "Do not launch targetPath directly; it is the CLI/TUI payload and opens a terminal."
+    Write-Output "Do not launch targetPath directly; Codex Desktop starts it."
 }
 elseif (-not $RestartDesktop) {
     Write-Output "Published local runtime bundle. Restart Codex Desktop to use it."

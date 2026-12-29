@@ -24,17 +24,6 @@ use crate::local::rollout_path::matching_rollout_file_name;
 
 const MAX_RECOVERY_BATCHES: usize = 128;
 
-async fn staging_marker_metadata(path: &Path) -> ThreadStoreResult<Option<std::fs::Metadata>> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
-        Ok(_) => Err(delete_recovery_error(
-            "invalid staging marker; files retained",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(delete_recovery_error(error)),
-    }
-}
-
 async fn has_storage_retired_marker(
     home: &Path,
     id: codex_protocol::ThreadId,
@@ -74,64 +63,22 @@ async fn has_retirement_evidence(
 async fn should_restore_staged_delete(
     store: &LocalThreadStore,
     kind: DeleteStageKind,
-    root: &Path,
     id: codex_protocol::ThreadId,
 ) -> ThreadStoreResult<bool> {
-    let require_db = || {
-        store.state_db.as_ref().ok_or_else(|| {
-            delete_recovery_error(
-                "staged deletion recovery requires its state database; staged files retained",
-            )
-        })
-    };
     match kind {
-        DeleteStageKind::Committed => return Ok(false),
-        _ if has_retirement_evidence(store, id).await? => return Ok(false),
+        DeleteStageKind::Committed => Ok(false),
+        _ if has_retirement_evidence(store, id).await? => Ok(false),
         DeleteStageKind::SqliteLess => {
             if store.state_db.is_none() {
                 require_sqlite_absent(store).await?;
             }
-            return Ok(true);
+            Ok(true)
         }
-        DeleteStageKind::SqliteBacked => {
-            require_db()?;
-            return Ok(true);
-        }
-        DeleteStageKind::LegacyIndexed | DeleteStageKind::LegacyUnindexed => {}
+        DeleteStageKind::SqliteBacked if store.state_db.is_none() => Err(delete_recovery_error(
+            "staged deletion recovery requires its state database; staged files retained",
+        )),
+        DeleteStageKind::SqliteBacked => Ok(true),
     }
-
-    let mut entries = tokio::fs::read_dir(root).await.map_err(delete_recovery_error)?;
-    if entries.next_entry().await.map_err(delete_recovery_error)?.is_none() {
-        // A previous cleanup can stop after discarding its last artifact
-        // but before removing the empty per-thread directory.
-        return Ok(true);
-    }
-    drop(entries);
-    let db = require_db()?;
-    // Both legacy directory names predate the transactional tombstone. The
-    // pending-retirement file was introduced with it, and identifies a stage
-    // for which a successful tombstone read can prove the delete never committed.
-    let pending = staging_marker_metadata(&root.join(AUXILIARY_RETIREMENT_PENDING)).await?;
-    if let Some(pending) = pending {
-        if pending.len() != 0 {
-            return Err(delete_recovery_error(
-                "invalid pending retirement marker; files retained",
-            ));
-        }
-        return Ok(true);
-    }
-    if kind == DeleteStageKind::LegacyIndexed
-        && db
-            .get_thread(id)
-            .await
-            .map_err(delete_recovery_error)?
-            .is_some()
-    {
-        return Ok(true);
-    }
-    Err(delete_recovery_error(
-        "legacy deletion has no commit or rollback witness; staged files retained",
-    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,7 +244,7 @@ async fn recover_staged_deletes_inner(
                 let root = entry.path();
                 let budget = remaining;
                 let result = async {
-                    let restore = should_restore_staged_delete(store, kind, &root, id).await?;
+                    let restore = should_restore_staged_delete(store, kind, id).await?;
                     let lease = store.acquire_writer_lease(id, false).await?;
                     let moves = Arc::clone(&moves);
                     let owner = Arc::clone(&owner);
@@ -424,8 +371,8 @@ fn recover_staged_thread(
             // Close the directory handle before removing it on Windows.
             drop(entries);
             if directory == root && let Some(path) = &pending_retirement {
-                // The legacy rollback witness must survive partial restoration
-                // and a second crash, up to the last staged rollout.
+                // The pending marker must survive partial restoration and a
+                // second crash, up to the last staged rollout.
                 if !restore {
                     retire_auxiliary_storage(home, id).map_err(delete_recovery_error)?;
                 }
@@ -472,10 +419,7 @@ fn recover_staged_thread(
             entry.insert(lock);
         }
         if restore {
-            if original.try_exists().map_err(delete_recovery_error)?
-                && !codex_rollout::rollout_files_same_identity(&path, &original)
-                    .map_err(delete_recovery_error)?
-            {
+            if original.try_exists().map_err(delete_recovery_error)? {
                 return Err(delete_recovery_error(format!(
                     "restore conflict at {}; both files retained",
                     original.display()

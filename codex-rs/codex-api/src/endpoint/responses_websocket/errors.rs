@@ -162,7 +162,7 @@ pub(super) fn map_wrapped_websocket_error_event(
     let WrappedWebsocketErrorEvent { status, error, headers } =
         WrappedWebsocketErrorEvent::deserialize(envelope).ok()?;
     // Nested error headers describe this rejection, not the surrounding frame.
-    // Keep top-level headers as a compatibility fallback.
+    // Top-level headers apply only where it names none.
     let mut headers = headers.as_ref().map(json_headers_to_http_headers);
     let mut retry_after = headers
         .as_ref()
@@ -268,7 +268,7 @@ pub(super) fn websocket_read_error(err: WsError, from_socket: bool) -> ApiError 
                         | std::io::ErrorKind::NotConnected
                         | std::io::ErrorKind::UnexpectedEof
                         | std::io::ErrorKind::TimedOut
-                ) || (cfg!(windows) && error.raw_os_error() == Some(10054)) // WSAECONNRESET
+                ) || error.raw_os_error() == Some(10054) // WSAECONNRESET
             }
             _ => false,
         };

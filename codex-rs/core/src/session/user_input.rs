@@ -33,7 +33,6 @@ impl SteerInputError {
             }
             Self::ActiveTurnNotSteerable { turn_kind } => {
                 let turn_kind_label = match turn_kind {
-                    NonSteerableTurnKind::Review => "review",
                     NonSteerableTurnKind::Compact => "compact",
                 };
                 format!("cannot steer a {turn_kind_label} turn")

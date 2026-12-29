@@ -11,15 +11,8 @@ use super::SearchDiagnosticBudget;
 
 // A Windows junction can be a directory without being a symlink.
 fn ordinary(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 == 0
-    }
-    #[cfg(not(windows))]
-    {
-        !meta.file_type().is_symlink()
-    }
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 == 0
 }
 
 fn read_small(path: &Path, budget: &mut SearchDiagnosticBudget) -> Option<String> {

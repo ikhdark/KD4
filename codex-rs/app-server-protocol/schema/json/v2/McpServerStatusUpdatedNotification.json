@@ -30,11 +30,8 @@
       ]
     },
     "startupAttemptId": {
-      "description": "Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID. Absent on older servers.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID.",
+      "type": "string"
     },
     "status": {
       "$ref": "#/definitions/McpServerStartupState"
@@ -48,6 +45,7 @@
   },
   "required": [
     "name",
+    "startupAttemptId",
     "status"
   ],
   "title": "McpServerStatusUpdatedNotification",

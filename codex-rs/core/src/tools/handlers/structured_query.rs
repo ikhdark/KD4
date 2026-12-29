@@ -19,21 +19,19 @@ use crate::tools::registry::ToolExecutor;
 
 const QUERY_STRUCTURED_DESCRIPTION: &str = concat!(
     "Native derived projections over 1-64 local files or artifact:<own authenticated snapshot id> (for command logs use read_tool_output). ",
-    "query:{format:jsonl|json|csv|tsv,select:{alias:pointer or {op:byte_len|char_len|line_count|sha256|prefix|num_sub|coalesce,pointer,other?:pointer,n?:prefix chars}},",
+    "query:{format:jsonl|json,select:{alias:pointer or {op:byte_len|prefix,pointer,n?:prefix chars}},",
     "filter?:{pointer,op:eq|ne|lt|le|gt|ge|contains|exists|missing,value?} or {eq:[pointer,value]} or {pointer,regex} or {pointer,in:[...]} or {all:[...]}|{any:[...]}|{not:...},",
-    "group_by?:aliases[],measures?:aliases[] (string aliases for finite f64 stats/nearest-rank quantiles; groups already include count),",
-    "correlate_by?:pointer (previous matching projection per key per file),",
-    "top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),",
-    "malformed_rows?:error|skip|report,after?:prior pins (new rows only; lag resets)}. ",
-    "JSON array elements or one value; delimited files require header. ",
+    "group_by?:aliases[] (counts matching rows per key),",
+    "top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),malformed_rows?:error|skip|report}. ",
+    "JSON array elements or one value. ",
     "LF pins exclude incomplete tails except JSON. ",
     "File order then byte order. ",
     "Up to 512 MiB total, 8 MiB/row (JSONL excludes LF/CRLF). ",
     "Select up to 32 scalars per row; strings must fit 8192 UTF-8 bytes even beyond limit. ",
-    "For long strings use {op:'prefix',pointer,n:160}, byte_len or sha256. ",
-    "Measures, top_k and num_sub accept finite numbers and numeric strings. ",
+    "For long strings use {op:'prefix',pointer,n:160} or byte_len. ",
+    "top_k accepts finite numbers and numeric strings. ",
     "Locators reference pins[source], not edit guards or inspection evidence. ",
-    "Returns pins:object keyed by path, groups:array of {key,count,stats}, rows:array of {fields,locator,previous?}, scanned: number, matched: number, pairs: number, top:array of [score,event]. ",
+    "Returns pins:object keyed by path, groups:array of {key,count}, rows:array of {fields,locator}, scanned: number, matched: number, top:array of [score,event]. ",
     "Check malformed count, tail_bytes and rows_omitted.",
 );
 
@@ -61,7 +59,6 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
         let query = JsonSchema::object(BTreeMap::from([
             ("filter".into(), JsonSchema::object(BTreeMap::new(), None, Some(true.into())).allow_null()),
             ("group_by".into(), aliases()),
-            ("measures".into(), aliases()),
             ("limit".into(), JsonSchema {
                 minimum: Some(0.into()),
                 maximum: Some(Query::MAX_ROW_LIMIT.into()),
@@ -98,16 +95,8 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
             let env = wait_for_tool_environment(&invocation.step_context.environments, token)
                 .await?
                 .ok_or_else(|| fail(MISSING_ENVIRONMENT.into()))?;
-            if env.environment_id != "local"
-                || codex_sandboxing::retrieval_fixture().is_some()
-                || !turn
-                    .file_system_sandbox_policy()
-                    .has_full_disk_read_access()
-                || !(1..=64).contains(&args.paths.len())
-            {
-                return Err(fail(
-                    "query requires 1-64 local sources and unrestricted read access".into(),
-                ));
+            if !(1..=64).contains(&args.paths.len()) {
+                return Err(fail("query requires 1-64 local sources".into()));
             }
             let mut sources = Vec::new();
             for name in args.paths {

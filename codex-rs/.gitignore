@@ -2,8 +2,5 @@
 /target-*/
 *.pdb
 
-# Local operation evidence, receipts, and test logs.
+# Local operation evidence and receipts.
 /.kda/
-
-# Pending Insta snapshots; accepted .snap fixtures remain versioned.
-*.snap.new

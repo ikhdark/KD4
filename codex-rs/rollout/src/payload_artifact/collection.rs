@@ -158,7 +158,7 @@ fn mark_home(
 ) -> io::Result<()> {
     let sessions = home.join(crate::SESSIONS_SUBDIR);
     let archives = home.join(crate::ARCHIVED_SESSIONS_SUBDIR);
-    // Authoritative sources: sessions, archives, loose legacy files (with
+    // Authoritative sources: sessions, archives, loose rollouts (with
     // arbitrary names), and JSONL exports outside reserved bookkeeping.
     for entry in fs::read_dir(home)? {
         let entry = entry?;

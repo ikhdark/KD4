@@ -11,9 +11,9 @@ use super::open_wait::OpenWait;
 /// bounded in-flight mail window race this against their own fallback.
 pub(super) async fn wait_for_mailbox(
     open: &mut OpenWait<'_>,
-    parsed_cursor: Option<WakeEventId>,
+    cursor: Option<WakeEventId>,
 ) -> EndedWait {
-    match open.before_delivery(pending::<Infallible>(), parsed_cursor).await {
+    match open.before_delivery(pending::<Infallible>(), cursor).await {
         Ok(never) => match never {},
         Err(end) => end,
     }

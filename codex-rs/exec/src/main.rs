@@ -5,7 +5,6 @@
 use clap::CommandFactory;
 use clap::FromArgMatches;
 use clap::Parser;
-use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
 use codex_arg0::exit_on_runtime_retirement_failure;
 use codex_exec::Cli;
@@ -26,9 +25,7 @@ impl TopCli {
         // Keep `-c` values from every level; plain clap parsing would keep only
         // the deepest subcommand's values.
         let command = CliConfigOverrides::scope_to_each_command_level(Self::command());
-        let args: Vec<_> = args.into_iter().collect();
-        let matches = command.get_matches_from(&args);
-        Cli::validate_command(&matches, &args).unwrap_or_else(|error| error.exit());
+        let matches = command.get_matches_from(args);
         let top = Self::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
         let mut inner = top.inner;
         inner.config_overrides = CliConfigOverrides::from_command_levels(&matches);
@@ -38,10 +35,7 @@ impl TopCli {
 }
 
 fn main() -> anyhow::Result<()> {
-    let run = |arg0_paths: Arg0DispatchPaths| async move {
-        run_main(TopCli::parse_exec_from(std::env::args_os()), arg0_paths).await?;
-        Ok(())
-    };
+    let run = || run_main(TopCli::parse_exec_from(std::env::args_os()));
     // SAFETY: No threads have started; `run` executes after startup is complete.
     exit_on_runtime_retirement_failure(unsafe { arg0_dispatch_or_else(run) })
 }

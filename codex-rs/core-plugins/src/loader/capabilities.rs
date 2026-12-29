@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 use tracing::warn;
 use crate::loader::apps::load_plugin_apps_from_manifest;
-use crate::loader::mcp_servers::load_plugin_mcp_servers_from_manifest;
+use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
 
 pub(super) fn default_config_path(plugin_root: &Path, name: &str) -> std::io::Result<Vec<AbsolutePathBuf>> {
     let path = plugin_root.join(name);
@@ -45,15 +45,15 @@ pub async fn plugin_capability_summary_from_root(
         None
     })?;
 
-    let (mcp_servers, app_declarations) = tokio::join!(
-        load_plugin_mcp_servers_from_manifest(
+    let (mcp_discovery, app_declarations) = tokio::join!(
+        discover_plugin_mcp_servers_from_manifest(
             plugin_root.as_path(),
             &manifest.paths,
             /*plugin_policy*/ None,
         ),
         load_plugin_apps_from_manifest(plugin_root.as_path(), &manifest.paths),
     );
-    let mut mcp_server_names = mcp_servers.into_keys().collect::<Vec<_>>();
+    let mut mcp_server_names = mcp_discovery.mcp_servers.into_keys().collect::<Vec<_>>();
     mcp_server_names.sort_unstable();
     mcp_server_names.dedup();
 

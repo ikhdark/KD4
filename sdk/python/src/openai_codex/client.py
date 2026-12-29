@@ -5,22 +5,22 @@ import logging
 import math
 import os
 import queue
-import selectors
 import subprocess
 import threading
 import time
 import uuid
 from _thread import LockType, RLock
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterator, TypeVar
+from typing import Callable, Iterator, TypeVar
 
 from pydantic import BaseModel
 
 from ._message_router import MessageRouter, ResponseQueueItem
 from ._run import _raise_for_failed_turn
 from ._version import __version__ as SDK_VERSION
+from ._windows_pipes import NativeStopEvent, Popen, read_chunks, write_frame
 from .errors import CodexError, JsonRpcError, TransportClosedError, is_retryable_error
 from .generated.notification_registry import NOTIFICATION_MODELS
 from .generated.v2_all import (
@@ -78,7 +78,6 @@ RUNTIME_PKG_NAME = "openai-codex-cli-bin"
 _LATE_TURN_ACK_GRACE_S = 30.0
 _STDERR_TAIL_MAX_BYTES = 64 * 1024
 _PIPE_READ_BYTES = 8 * 1024
-_PIPE_POLL_INTERVAL_S = 0.02
 _INVALID_FRAME_PREVIEW_BYTES = 128
 _STDERR_DRAIN_JOIN_TIMEOUT_S = 1.0
 _STDERR_TRUNCATION_MARKER = f"[stderr truncated; showing last {_STDERR_TAIL_MAX_BYTES} bytes]\n"
@@ -221,60 +220,6 @@ def _installed_runtime_launch() -> tuple[Path, tuple[Path, ...]]:
     return executable, (path_dir,) if path_dir.is_dir() else ()
 
 
-def _pipe_chunks(
-    pipe: BinaryIO, proc: subprocess.Popen[bytes], stopped: threading.Event,
-) -> Iterator[bytes]:
-    """Read raw bytes; yield an empty chunk only on actual pipe EOF."""
-    if os.name == "nt":
-        from ._windows_pipes import NativeStopEvent, read_chunks
-
-        assert isinstance(stopped, NativeStopEvent)
-        yield from read_chunks(pipe, proc, stopped, _PIPE_READ_BYTES)
-        return
-    fd = pipe.fileno()
-    with ExitStack() as stack:
-        import array
-        import fcntl
-        import termios
-
-        selector = stack.enter_context(selectors.DefaultSelector())
-        selector.register(fd, selectors.EVENT_READ)
-        count_buf = array.array("i", [0])
-
-        def available() -> int | None:
-            if not selector.select(0):
-                return 0
-            fcntl.ioctl(fd, termios.FIONREAD, count_buf)
-            # This worker is the sole reader. Readiness with zero bytes is EOF.
-            return count_buf[0] or None
-
-        def wait_readable() -> bool:
-            return bool(selector.select(_PIPE_POLL_INTERVAL_S))
-
-        while not stopped.is_set():
-            if proc.poll() is not None:
-                # The root cannot write again. Snapshot the kernel backlog and
-                # consume exactly those bytes before reporting exit; descendants
-                # can neither keep an idle reader open nor extend this drain.
-                remaining = available()
-                while remaining and not stopped.is_set():
-                    chunk = os.read(fd, min(remaining, _PIPE_READ_BYTES))
-                    if not chunk:
-                        yield b""
-                        return
-                    remaining -= len(chunk)
-                    yield chunk
-                if not stopped.is_set() and (remaining is None or available() is None):
-                    yield b""
-                return
-
-            if wait_readable() and not stopped.is_set():
-                chunk = os.read(fd, _PIPE_READ_BYTES)
-                yield chunk
-                if not chunk:
-                    return
-
-
 def _stdout_frames(
     chunks: Iterator[bytes], limit: int,
 ) -> Iterator[bytes | bytearray | CodexError]:
@@ -320,26 +265,22 @@ def _prepend_path_dirs(env: dict[str, str], path_dirs: tuple[Path, ...]) -> None
         return
 
     path_key = _path_env_key(env)
-    windows = os.name == "nt"
-    if windows:
-        for key in list(env):
-            if key.upper() == "PATH" and key != path_key:
-                env.pop(key)
+    for key in list(env):
+        if key.upper() == "PATH" and key != path_key:
+            env.pop(key)
 
     path_sep = os.pathsep
-    existing_path = env.get(path_key, "" if windows else os.defpath)
+    existing_path = env.get(path_key, "")
     path_dir_values = [str(path_dir) for path_dir in path_dirs]
     existing_entries = [
         entry
         for entry in existing_path.split(path_sep)
-        if (entry or not windows) and entry not in path_dir_values
+        if entry and entry not in path_dir_values
     ]
     env[path_key] = path_sep.join([*path_dir_values, *existing_entries])
 
 
 def _path_env_key(env: dict[str, str]) -> str:
-    if os.name != "nt":
-        return "PATH"
     matching_keys = [key for key in env if key.upper() == "PATH"]
     if "Path" in matching_keys:
         return "Path"
@@ -621,17 +562,11 @@ class CodexClient:
                 # Prepare state before Popen so rollback owns every new pipe
                 # even if the first worker could not start.
                 router = self._new_router()
-                if os.name == "nt":
-                    from ._windows_pipes import NativeStopEvent, Popen
-                    stopped: threading.Event = NativeStopEvent()
-                    launch = Popen
-                else:
-                    stopped = threading.Event()
-                    launch = subprocess.Popen
+                stopped = NativeStopEvent()
                 writes: queue.Queue[_Write | None] = queue.Queue(
                     self.config.max_in_flight_requests + self.config.max_control_requests + 5
                 )
-                proc = launch(
+                proc = Popen(
                     args,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
@@ -1450,7 +1385,7 @@ class CodexClient:
         raise CodexError(f"Unsupported server request: {method}")
 
     def _start_stderr_drain_thread(
-        self, proc: subprocess.Popen[bytes], stopped: threading.Event,
+        self, proc: subprocess.Popen[bytes], stopped: NativeStopEvent,
     ) -> None:
         if proc.stderr is None:
             return
@@ -1461,7 +1396,7 @@ class CodexClient:
                 codecs.getincrementaldecoder("utf-8")("replace"), True
             )
             try:
-                for chunk in _pipe_chunks(stderr, proc, stopped):
+                for chunk in read_chunks(stderr, proc, stopped, _PIPE_READ_BYTES):
                     self._append_stderr(decoder.decode(chunk))
                 self._append_stderr(decoder.decode(b"", final=True))
             finally:
@@ -1471,7 +1406,7 @@ class CodexClient:
         self._stderr_thread.start()
 
     def _start_reader_thread(
-        self, proc: subprocess.Popen[bytes], router: MessageRouter, stopped: threading.Event,
+        self, proc: subprocess.Popen[bytes], router: MessageRouter, stopped: NativeStopEvent,
     ) -> None:
         """Start the sole stdout reader that fans messages into router queues."""
         if proc.stdout is None:
@@ -1483,13 +1418,13 @@ class CodexClient:
         self._reader_thread.start()
 
     def _reader_loop(
-        self, proc: subprocess.Popen[bytes], router: MessageRouter, stopped: threading.Event,
+        self, proc: subprocess.Popen[bytes], router: MessageRouter, stopped: NativeStopEvent,
     ) -> None:
         """Deliver complete frames before publishing EOF or root-exit failure."""
         stdout = proc.stdout
         assert stdout is not None
         try:
-            chunks = _pipe_chunks(stdout, proc, stopped)
+            chunks = read_chunks(stdout, proc, stopped, _PIPE_READ_BYTES)
             for line in _stdout_frames(chunks, self.config.max_message_bytes):
                 if stopped.is_set():
                     return
@@ -1670,16 +1605,9 @@ class CodexClient:
         proc: subprocess.Popen[bytes],
         router: MessageRouter,
         writes: queue.Queue[_Write | None],
-        stopped: threading.Event,
+        stopped: NativeStopEvent,
     ) -> None:
         try:
-            fd = proc.stdin.fileno() if proc.stdin is not None else None
-            if os.name != "nt" and fd is not None:
-                try:
-                    os.set_blocking(fd, False)
-                except OSError as exc:
-                    self._abort_transport(proc, router, exc)
-                    return
             while not stopped.is_set():
                 try:
                     pending = writes.get(timeout=0.05)
@@ -1699,23 +1627,7 @@ class CodexClient:
                 try:
                     if stopped.is_set() or proc.stdin is None:
                         raise TransportClosedError("Codex process was closed")
-                    if os.name == "nt":
-                        from ._windows_pipes import NativeStopEvent, write_frame
-
-                        assert isinstance(stopped, NativeStopEvent)
-                        write_frame(proc.stdin, proc, stopped, pending.line)
-                    else:
-                        assert fd is not None
-                        view = memoryview(pending.line)
-                        with selectors.DefaultSelector() as ready:
-                            ready.register(fd, selectors.EVENT_WRITE)
-                            while view:
-                                if stopped.is_set():
-                                    raise TransportClosedError("Codex process was closed")
-                                try:
-                                    view = view[os.write(fd, view):]
-                                except BlockingIOError:
-                                    ready.select(_PIPE_POLL_INTERVAL_S)
+                    write_frame(proc.stdin, proc, stopped, pending.line)
                 except BaseException as exc:
                     pending.error = exc
                     self._abort_transport(proc, router, exc)

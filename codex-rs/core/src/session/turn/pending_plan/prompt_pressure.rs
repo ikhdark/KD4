@@ -20,7 +20,6 @@ pub(super) struct PendingTokenEstimate {
     /// Incoming items are not part of the committed history a compactor can reduce.
     pub(super) input_tokens: i64,
     pub(super) body_growth_tokens: i64,
-    has_real_user_boundary: bool,
 }
 
 pub(super) async fn estimate_pending_additional_context_tokens(sess: &Session, input: &[TurnInput]) -> i64 {
@@ -59,11 +58,6 @@ pub(super) fn estimate_pending_tokens(
     initial_context: bool,
 ) -> PendingTokenEstimate {
     use crate::context_manager::estimate_item_token_count;
-    let is_real_user_boundary = |item: &ResponseItem| {
-        matches!(item, ResponseItem::Message { role, .. } if role == "user")
-            && crate::context_manager::is_user_turn_boundary(item)
-    };
-    let mut has_real_user_boundary = false;
     let input_tokens = input.iter().fold(0i64, |tokens, item| {
         let item_tokens = match item {
             TurnInput::UserInput { content, .. } => {
@@ -82,16 +76,11 @@ pub(super) fn estimate_pending_tokens(
                 Session::estimate_attachment_projection(&mut content);
                 let item =
                     ResponseItem::from(codex_protocol::models::ResponseInputItem::from(content));
-                has_real_user_boundary |= matches!(
-                    &item, ResponseItem::Message { content, .. } if !content.is_empty()
-                ) && is_real_user_boundary(&item);
                 estimate_item_token_count(&item)
             }
-            TurnInput::ResponseItem(item) => {
-                has_real_user_boundary |= is_real_user_boundary(item);
+            TurnInput::ResponseItem(item) | TurnInput::InternalResponseItem(item) => {
                 estimate_item_token_count(item)
             }
-            TurnInput::InternalResponseItem(item) => estimate_item_token_count(item),
             // The source owner estimates the actual ordered delta, not the
             // supplied map (which can be unchanged and deliver nothing).
             TurnInput::AdditionalContext { .. } => 0,
@@ -137,7 +126,6 @@ pub(super) fn estimate_pending_tokens(
             } else {
                 context_update_tokens
             }),
-        has_real_user_boundary,
     }
 }
 
@@ -154,13 +142,12 @@ pub(super) async fn projected_prompt_pressure(
     // Match the composed request policy, including validation, authorization
     // and answer-delivery overlays. The raw model policy cannot match the
     // immutable basis recorded by sampling_attempt.
-    let instructions = super::super::validation_mode_base_instructions(turn_context).await;
+    let instructions = super::super::policy_base_instructions(turn_context);
     let (history, auto_compact_window, calibration) =
         sess.projected_prompt_state(body_after_prefix).await;
     let (active_context_tokens, committed_history_tokens) = history.projected_token_estimates(
         &instructions,
         &turn_context.model_info.input_modalities,
-        pending_token_estimate.has_real_user_boundary,
     );
     let model = &turn_context.model_info.slug;
     let scope_limit = turn_context.model_info.auto_compact_body_limit(
@@ -177,11 +164,10 @@ pub(super) async fn projected_prompt_pressure(
     let mut total_tokens = projected_prompt_tokens_from_estimates(
         active_context_tokens,
         calibrated_local_prompt,
-        0,
         pending_token_estimate.body_growth_tokens,
     );
     // Never let a fallback whole-history estimate masquerade as metered
-    // usage across an instruction boundary. Keep it if any view is unbound.
+    // usage across an instruction boundary. Keep it while the prompt is unbound.
     let mut active = active_context_tokens;
     let measured = history.measured_projection_floor(active);
     let floor = measured.saturating_add(pending_token_estimate.body_growth_tokens);
@@ -189,28 +175,17 @@ pub(super) async fn projected_prompt_pressure(
     // floor, the full suffix or an upward calibration can still cross a limit.
     if calibration.has_measured_prefix(model) {
         let prepared = history.preview_sampling_prompt(&turn_context.model_info.input_modalities);
-        let [input, stable_context_fallback_input, tool_history_fallback_input,
-            stable_context_tool_history_fallback_input] = prepared.shared_prompt_projections();
         let prompt = crate::client_common::Prompt {
-            input,
+            input: prepared.shared_items(),
             replay_snapshot: Some(prepared.sampling_replay_snapshot()),
-            stable_context_fallback_input,
-            tool_history_fallback_input,
-            stable_context_tool_history_fallback_input,
             base_instructions: instructions.text.as_str().into(),
             tools: router.model_visible_schemas(),
             output_schema: turn_context.final_output_json_schema.as_ref()
                 .map(|schema| std::sync::Arc::clone(schema.request_schema())),
             ..Default::default()
         };
-        let bases = prompt.get_formatted_admission_views().into_iter()
-            .map(|input| prompt.calibration_basis_for_provider_view(input, 0))
-            .collect::<Vec<_>>();
-        let bound = bases.iter().try_fold(0_i64, |max, basis| {
-            calibration.estimate_bound_prompt(model, basis)
-                .map(|estimate| max.max(estimate))
-        });
-        if let Some(bound) = bound {
+        let basis = prompt.calibration_basis_for_provider_view(prompt.formatted_admission_view());
+        if let Some(bound) = calibration.estimate_bound_prompt(model, &basis) {
             let revised = floor.max(bound.saturating_add(pending_token_estimate.pending_tokens));
             // A rewrite can invalidate calibration. If pressure remains,
             // cover both the triggering estimate and the local rewrite cost.
@@ -267,11 +242,9 @@ pub(super) async fn projected_prompt_pressure(
 
 fn projected_prompt_tokens_from_estimates(
     active_context_tokens: i64,
-    committed_history_tokens: i64,
-    pending_token_estimate: i64,
+    locally_estimated_prompt: i64,
     pending_body_growth_tokens: i64,
 ) -> i64 {
-    let locally_estimated_prompt = committed_history_tokens.saturating_add(pending_token_estimate);
     let server_usage_with_pending_body =
         active_context_tokens.saturating_add(pending_body_growth_tokens);
     locally_estimated_prompt.max(server_usage_with_pending_body)

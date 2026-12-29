@@ -6,20 +6,13 @@ use codex_apply_patch::AppliedPatchFileChange;
 impl TurnDiffTracker {
     pub(crate) fn track_delta_for_call(
         &mut self,
-        environment_id: &str,
         delta: &AppliedPatchDelta,
         call_id: Option<&str>,
-        agent_id: Option<&str>,
         workspace_bridges: &[crate::tools::handlers::workspace::Bridge],
     ) {
-        self.retain_owned_operation(environment_id, delta, call_id, agent_id);
-        self.record_edit_history(environment_id, delta, call_id);
-        if delta.has_cleanup() {
-            // Residue is outside the target delta, even after exact rollback.
-            self.plan_endpoints.record(None);
-        }
+        self.retain_owned_operation(delta);
+        self.record_edit_history(delta, call_id);
         if !delta.is_empty() || delta.has_cleanup() {
-            self.observed_patch_mutation = true;
             self.record_mutation();
         } else if !delta.is_exact() {
             self.mutation_revision = self.mutation_revision.saturating_add(1);
@@ -28,32 +21,33 @@ impl TurnDiffTracker {
         if !self.valid {
             // The exact diff is gone, but changed-path consumers (completion
             // attribution, live-session publication) still need this edit.
-            self.record_unavailable_delta_paths(environment_id, delta);
+            self.record_unavailable_delta_paths(delta);
             return;
         }
 
         if !delta.is_exact() {
             self.record_invalidation_cause(serde_json::json!({
                 "tool": "apply_patch", "mutation_class": "inexact_patch_delta",
-                "environment_id": environment_id, "call_id": call_id,
+                "call_id": call_id,
             }));
-            self.record_unavailable_delta_paths(environment_id, delta);
+            self.record_unavailable_delta_paths(delta);
             self.invalidate();
             return;
         }
 
-        self.set_patch_modes(environment_id, delta.preimage_modes().clone());
+        self.set_patch_modes(delta.preimage_modes().clone());
 
         let mut changed = HashSet::new();
+        let mut preimages = HashMap::new();
         for original in delta.changes() {
             let change = delta.endpoint_change(original);
             // Check against previously observed endpoints before registering
             // this operation, including known absence after add/delete cycles.
-            let continuous = self.patch_preimages_match(environment_id, &change);
+            let continuous = self.patch_preimages_match(&change);
             // A proven sibling bridge explains the gap, but never makes those
             // bytes ours. Exclude the path from the owned diff as before.
-            let bridge = if !continuous && environment_id == "local" {
-                let proof = self.patch_preimage_fingerprints(environment_id, &change);
+            let bridge = if !continuous {
+                let proof = self.patch_preimage_fingerprints(&change);
                 workspace_bridges.iter().find(|(path,pre,post,_)|
                     path == &change.path && proof.as_array().is_some_and(|a|a.len()==1)
                     && proof[0]["expected_sha256"].as_str()==Some(pre.as_str())
@@ -63,13 +57,11 @@ impl TurnDiffTracker {
             // A move has two independently resolved endpoints. Bind the requested
             // spelling and the receipt mode for each, including its destination.
             let mut register = |spelling: &Path, path: &Path, native: Option<AbsolutePathBuf>| {
-                let spelling = TrackedPath::new(environment_id, spelling);
-                let endpoint = TrackedPath::new(environment_id, path);
-                self.plan_endpoints.record(if environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID {
-                    native.as_ref()
-                } else {
-                    None
-                });
+                let spelling = TrackedPath::new(spelling);
+                let endpoint = TrackedPath::new(path);
+                if let Some(native) = &native {
+                    self.plan_endpoints.record(native);
+                }
                 self.native_patch_paths.insert(endpoint.clone(), native);
                 if let Some(previous) = self.endpoint_by_spelling.insert(spelling.clone(), endpoint.clone())
                     && previous != endpoint
@@ -81,10 +73,9 @@ impl TurnDiffTracker {
                     self.unavailable_paths.insert(endpoint.clone());
                     self.record_invalidation_cause(serde_json::json!({
                         "tool": "apply_patch", "mutation_class": "patch_endpoint_retargeted",
-                        "environment_id": environment_id, "call_id": call_id,
+                        "call_id": call_id,
                         "paths": [self.display_path(&previous), self.display_path(&endpoint)],
                     }));
-                    self.unattributed_paths.extend([previous, endpoint.clone()]);
                 }
                 if let Some(mode) = self.patch_modes.remove(&spelling) {
                     self.patch_modes.insert(endpoint.clone(), mode);
@@ -99,8 +90,7 @@ impl TurnDiffTracker {
                 .collect::<Vec<_>>();
             let change = &change;
             // An earlier recorded effect that made these paths unavailable left
-            // stale expected content and recorded its own attribution (declared
-            // command paths stay owned). Do not relabel them as another writer's.
+            // stale expected content and recorded its own cause.
             let already_unavailable = paths
                 .iter()
                 .all(|path| self.unavailable_paths.contains(path));
@@ -118,15 +108,15 @@ impl TurnDiffTracker {
                 if let Some(owners) = bridge {
                     self.record_invalidation_cause(serde_json::json!({
                         "tool":"apply_patch","mutation_class":"workspace_ledger_bridge",
-                        "call_id":call_id,"sessions_newest_first":owners,"path":change.path,
+                        "call_id":call_id,"sessions_newest_first":owners,
+                        "paths": paths.iter().map(|path| self.display_path(path)).collect::<Vec<_>>(),
                     }));
                 } else if !continuous && !already_unavailable {
-                    self.unattributed_paths.extend(paths.iter().cloned());
                     self.record_invalidation_cause(serde_json::json!({
                         "tool": "apply_patch", "mutation_class": "patch_preimage_discontinuity",
-                        "environment_id": environment_id, "call_id": call_id,
+                        "call_id": call_id,
                         "paths": paths.iter().map(|path| self.display_path(path)).collect::<Vec<_>>(),
-                        "preimages": self.patch_preimage_fingerprints(environment_id, change),
+                        "preimages": self.patch_preimage_fingerprints(change),
                     }));
                 }
             }
@@ -136,39 +126,38 @@ impl TurnDiffTracker {
                 &change.change,
                 continuous && !paths.iter().any(|path| self.unavailable_paths.contains(path)),
             );
-            self.apply_change(environment_id, change);
+            // The turn baseline predates intermediate runs. Compare this publication instead.
+            if let [key] = paths.as_slice()
+                && !delta.has_cleanup()
+            {
+                preimages.entry(key.clone()).or_insert(original.endpoints().source.before);
+            }
+            self.apply_change(change);
             for path in &paths {
                 self.collect_diff_partners(path, &mut changed);
             }
         }
-        if !self.patch_tracking_complete() || (self.observed_patch_mutation && self.native_patch_paths.is_empty()) {
-            self.plan_endpoints.record(None);
-        }
-        self.record_behavior(changed.iter());
+        self.record_behavior(changed.iter(), &preimages);
         self.refresh_unified_diff(changed);
         self.patch_modes.clear();
     }
 
     /// Keeps the known endpoints of a patch that cannot join the exact diff,
     /// so unavailable paths still qualify later diff recovery. Nothing is rendered.
-    fn record_unavailable_delta_paths(&mut self, environment_id: &str, delta: &AppliedPatchDelta) {
+    fn record_unavailable_delta_paths(&mut self, delta: &AppliedPatchDelta) {
         for original in delta.changes() {
             let change = delta.endpoint_change(original);
             for endpoint in change.endpoints().source_first() {
-                self.unavailable_paths.insert(TrackedPath::new(environment_id, endpoint.path));
+                self.unavailable_paths.insert(TrackedPath::new(endpoint.path));
             }
         }
-        self.record_behavior(self.unavailable_paths.iter());
+        self.record_behavior(self.unavailable_paths.iter(), &HashMap::new());
     }
 
-    fn set_patch_modes(
-        &mut self,
-        environment_id: &str,
-        modes: HashMap<PathBuf, String>,
-    ) {
+    fn set_patch_modes(&mut self, modes: HashMap<PathBuf, String>) {
         self.patch_modes = modes
             .into_iter()
-            .map(|(path, mode)| (TrackedPath::new(environment_id, &path), mode))
+            .map(|(path, mode)| (TrackedPath::new(&path), mode))
             .collect();
     }
 
@@ -178,14 +167,10 @@ impl TurnDiffTracker {
         Some(origin)
     }
 
-    fn patch_preimage_fingerprints(
-        &self,
-        environment_id: &str,
-        change: &AppliedPatchChange,
-    ) -> serde_json::Value {
+    fn patch_preimage_fingerprints(&self, change: &AppliedPatchChange) -> serde_json::Value {
         use sha2::Digest;
         let describe = |path: &Path, incoming: Option<&str>| {
-            let tracked = TrackedPath::new(environment_id, path);
+            let tracked = TrackedPath::new(path);
             let expected = self
                 .current_by_path
                 .get(&tracked)
@@ -203,9 +188,9 @@ impl TurnDiffTracker {
             .collect())
     }
 
-    fn patch_preimages_match(&self, environment_id: &str, change: &AppliedPatchChange) -> bool {
+    fn patch_preimages_match(&self, change: &AppliedPatchChange) -> bool {
         let matches = |path: &Path, incoming: Option<&str>| {
-            let path = TrackedPath::new(environment_id, path);
+            let path = TrackedPath::new(path);
             // Endpoint metadata outlives a net-zero owned add/delete cycle.
             let known = self.native_patch_paths.contains_key(&path)
                 || self.baseline_by_path.contains_key(&path)
@@ -220,8 +205,8 @@ impl TurnDiffTracker {
         change.endpoints().source_first().all(|endpoint| matches(endpoint.path, endpoint.before))
     }
 
-    fn apply_change(&mut self, environment_id: &str, change: &AppliedPatchChange) {
-        let source_path = TrackedPath::new(environment_id, change.path.as_path());
+    fn apply_change(&mut self, change: &AppliedPatchChange) {
+        let source_path = TrackedPath::new(change.path.as_path());
         match &change.change {
             AppliedPatchFileChange::Add {
                 content,
@@ -236,7 +221,7 @@ impl TurnDiffTracker {
             } => {
                 let move_path = move_path
                     .as_deref()
-                    .map(|path| TrackedPath::new(environment_id, path));
+                    .map(TrackedPath::new);
                 self.apply_update(
                     source_path,
                     move_path,

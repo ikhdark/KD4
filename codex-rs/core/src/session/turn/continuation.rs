@@ -23,6 +23,7 @@ use super::generation_budget::LogicalGenerationAdmission;
 use super::generation_budget::LogicalGenerationBudget;
 use super::generation_budget::generation_budget_blocks_follow_up;
 use super::generation_budget::report_logical_generation_budget_exhausted;
+use super::held_delivery::NativeDelivery;
 use super::input::RecordedInputOutcome;
 use super::loop_state::TurnLoopState;
 
@@ -56,24 +57,29 @@ fn settle_continuation(
     request_baselines: &SamplingRequestBaselines,
     request_signals: &SamplingRequestSignalCollector,
     settled_state: &SamplingRequestSettledState,
-    carried_delivery: Option<SamplingConvergenceDecision>,
+    ready_delivery: Option<NativeDelivery>,
     mut needs_follow_up: bool,
     has_pending_input: bool,
 ) -> SettledContinuation {
     let request_analysis = request_signals.analyze_settled_request();
-    let used_carried_delivery = carried_delivery.is_some();
-    let mut convergence_decision =
-        if used_carried_delivery {
-            carried_delivery
-        } else if needs_follow_up && !has_pending_input {
+    let used_carried_delivery = matches!(ready_delivery, Some(NativeDelivery::Carried(_)));
+    let mut convergence_decision = match ready_delivery {
+        Some(NativeDelivery::Current(result) | NativeDelivery::Carried(result)) => {
+            Some(SamplingConvergenceDecision {
+                continuation: ContinuationDisposition::SurfaceExistingResult,
+                authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(result)),
+                ..Default::default()
+            })
+        }
+        None if needs_follow_up && !has_pending_input => {
             Some(turn_execution.evaluate_convergence_with_analysis(
                 request_baselines,
                 &request_analysis,
                 settled_state,
             ))
-        } else {
-            None
-        };
+        }
+        None => None,
+    };
     let authoritative_wait_terminal_surface =
         convergence_decision.as_ref().and_then(|decision| {
             authoritative_wait_terminal_surface(
@@ -82,7 +88,7 @@ fn settle_continuation(
                 // Same ceiling chain as the exec cell budget: a message
                 // that survived cell projection must not bounce to a
                 // model re-emission turn here.
-                crate::tools::code_mode::packet_output_limit(turn_context),
+                codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             )
         });
     if authoritative_wait_terminal_surface.is_none()
@@ -285,7 +291,7 @@ pub(super) async fn settle_follow_up(
     request_baselines: &SamplingRequestBaselines,
     request_signals: &SamplingRequestSignalCollector,
     settled_state: &SamplingRequestSettledState,
-    carried_delivery: Option<SamplingConvergenceDecision>,
+    ready_delivery: Option<NativeDelivery>,
     needs_follow_up: bool,
     has_pending_input: bool,
     logical_generation_budget: &LogicalGenerationBudget,
@@ -304,7 +310,7 @@ pub(super) async fn settle_follow_up(
         request_baselines,
         request_signals,
         settled_state,
-        carried_delivery,
+        ready_delivery,
         needs_follow_up,
         has_pending_input,
     );

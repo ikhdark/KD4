@@ -1,3 +1,5 @@
+//! Owns the attempts of one operation: their pages, their index and what came before a new attempt.
+
 use super::bounded_owner_failure;
 use super::digest;
 use super::OperationAttempt;
@@ -22,8 +24,7 @@ pub(crate) struct OperationAttempts(Arc<AttemptArchive>);
 const ATTEMPT_PAGE_SIZE: usize = 256;
 const ATTEMPT_INDEX_SHARDS: usize = 64;
 
-/// Store positions as before, but share sealed pages between archive
-/// snapshots. Only the partly filled tail can detach and copy record refs.
+/// Share sealed pages between archive snapshots. Only the partly filled tail can detach and copy record refs.
 #[derive(Clone, Debug, Default)]
 struct AttemptPages {
     pages: Vec<Arc<Vec<Arc<OperationAttempt>>>>,
@@ -61,7 +62,7 @@ impl Serialize for AttemptPages {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
 
-        // Keep the old ordered checkpoint array; pages are a live detail.
+        // A checkpoint holds one ordered array; pages are a live detail.
         let mut output = serializer.serialize_seq(Some(self.len))?;
         for attempt in self.iter() {
             output.serialize_element(attempt)?;
@@ -96,9 +97,8 @@ impl AttemptArchive {
             let mut index = AttemptIndex::default();
             for (position, attempt) in self.attempts.iter().enumerate() {
                 index.insert_identity(attempt);
-                // Legacy advisory lookup checked both the bucket and record.
                 if attempt.operation == operation {
-                    let _ = index.record_input(attempt, position);
+                    index.record_input(attempt, position);
                 }
             }
             index
@@ -112,62 +112,8 @@ impl OperationAttempts {
     }
 
     pub(crate) fn pending(&self, operation: &str) -> impl Iterator<Item = &OperationAttempt> {
-        self.0.index(operation).pending_positions().into_iter()
+        self.0.index(operation).unresolved_effect_positions()
             .map(|position| self.0.attempts.get(position).as_ref())
-    }
-
-    fn needs_shortening(&self, operation: &str) -> bool {
-        if self.iter().any(|attempt| attempt.needs_shortening()) {
-            return true;
-        }
-        // Shortening also clears exact failures that no longer own recovery.
-        let mut shortened_recovery = self.iter().enumerate().filter_map(|(index, attempt)| {
-            (attempt.is_shortened() && attempt.original_failure.is_some()).then_some(index)
-        });
-        let Some(first) = shortened_recovery.next() else {
-            return false;
-        };
-        let pending = self.0.index(operation).pending_positions();
-        !pending.contains(&first) || shortened_recovery.any(|index| !pending.contains(&index))
-    }
-
-    /// Shortens the large records that an older build left complete.
-    pub(crate) fn shorten(&mut self, operation: &str) {
-        if !self.needs_shortening(operation) {
-            return;
-        }
-        for page in &mut Arc::make_mut(&mut self.0).attempts.pages {
-            let oversized = page.iter().enumerate()
-                .filter_map(|(index, attempt)| attempt.needs_shortening().then_some(index))
-                .collect::<Vec<_>>();
-            if !oversized.is_empty() {
-                let page = Arc::make_mut(page);
-                for position in oversized {
-                    Arc::make_mut(&mut page[position]).shorten_if_large();
-                }
-            }
-        }
-        let pending = self.0.index(operation).pending_positions();
-        let archive = Arc::make_mut(&mut self.0);
-        for position in 0..archive.attempts.len {
-            if !pending.contains(&position) {
-                archive.attempts.release_shortened_recovery(position);
-            }
-        }
-    }
-
-    /// Forgets where an older build kept full records, in a file that another thread owns.
-    pub(crate) fn drop_archive_locators(&mut self) {
-        if self.iter().all(|attempt| attempt.archived_original.is_none()) {
-            return;
-        }
-        for page in &mut Arc::make_mut(&mut self.0).attempts.pages {
-            for attempt in Arc::make_mut(page) {
-                if attempt.archived_original.is_some() {
-                    Arc::make_mut(attempt).archived_original = None;
-                }
-            }
-        }
     }
 
     pub(crate) fn record(&mut self, attempt: &OperationAttempt) -> bool {
@@ -179,9 +125,7 @@ impl OperationAttempts {
             unreachable!("{INDEX_INITIALIZED}");
         };
         index.insert_identity(attempt);
-        if let Some(resolved) = index.record_input(attempt, archive.attempts.len) {
-            archive.attempts.release_shortened_recovery(resolved);
-        }
+        index.record_input(attempt, archive.attempts.len);
         archive.attempts.push(Arc::new(attempt.clone()));
         true
     }
@@ -251,8 +195,7 @@ impl OperationAttempts {
         let index = previous.0.index(&attempt.operation);
         let input = index.by_input.get(revision).and_then(|shard| shard.get(revision));
         let state = index.matching_state(revision, attempt);
-        let pending = index.unresolved_effect(revision, attempt)
-            .or_else(|| state.and_then(|state| state.pending_recovery));
+        let pending = index.unresolved_effect(revision, attempt);
         attempt.advisory(Some(&previous.0.attempts), input, state, pending)
     }
 }
@@ -366,18 +309,8 @@ impl AttemptIndex {
         }
     }
 
-    fn pending_positions(&self) -> BTreeSet<usize> {
-        self.by_state.shards.iter().flatten()
-            .flat_map(|shard| shard.values())
-            .flat_map(BTreeMap::values)
-            .flat_map(BTreeMap::values)
-            .filter_map(|state| state.pending_recovery)
-            .chain(self.unresolved_effect_positions())
-            .collect()
-    }
-
-    fn record_input(&mut self, attempt: &OperationAttempt, position: usize) -> Option<usize> {
-        let revision = attempt.input_revision.as_deref()?;
+    fn record_input(&mut self, attempt: &OperationAttempt, position: usize) {
+        let Some(revision) = attempt.input_revision.as_deref() else { return };
         let by_input = self.by_input.get_mut(revision).entry(revision.to_owned()).or_default();
         by_input.attempts += 1;
         let unsuccessful = attempt.unsuccessful();
@@ -398,15 +331,7 @@ impl AttemptIndex {
                 state.unsuccessful += 1;
                 state.latest_unsuccessful = Some(position);
             }
-            if attempt.outcome == super::AttemptOutcome::Known(codex_tools::ToolOutputOutcome::Success) {
-                return state.pending_recovery.take();
-            }
             if attempt.requires_owner_recovery() {
-                if attempt.observation_only {
-                    // Preserve observation retry behavior without treating a
-                    // trusted read-only runtime as an unresolved external action.
-                    return state.pending_recovery.replace(position);
-                }
                 self.unresolved_effects
                     .get_mut(&(&attempt.thread_id, revision))
                     .entry(attempt.thread_id.clone())
@@ -416,7 +341,6 @@ impl AttemptIndex {
                     .insert(position);
             }
         }
-        None
     }
 }
 
@@ -429,7 +353,6 @@ struct AttemptInputHistory {
 
 #[derive(Clone, Debug, Default)]
 struct AttemptStateHistory {
-    pending_recovery: Option<usize>,
     unsuccessful: usize,
     latest_unsuccessful: Option<usize>,
 }
@@ -450,45 +373,33 @@ impl OperationAttempt {
         let last_failure = pending_recovery.or(same_state_failure)
             .or_else(|| input.and_then(|input| input.latest_unsuccessful))
             .and_then(|position| attempts.map(|attempts| attempts.get(position)));
-        let delivery = serde_json::json!({
-            "version": 1, "instance": {
+        let record = serde_json::json!({
+            "instance": {
                 "thread_id": self.thread_id, "turn_id": self.turn_id, "call_id": self.call_id,
-                "source": self.source, "strategy": self.strategy, "operation": self.operation,
-                "input_revision": self.input_revision, "backend": self.backend,
+                "strategy": self.strategy, "input_revision": self.input_revision,
                 "effective_input_known": self.effective_input_known,
                 "configuration_revision": self.configuration_revision,
                 "observed_state_revision": self.observed_state_revision,
                 "outcome": self.outcome, "failure_code": self.failure_code,
                 "fingerprint": self.fingerprint,
             },
-            "grouping": codex_protocol::operation_history::FAILURE_GROUPING,
-            "state_coverage": codex_protocol::operation_history::STATE_COVERAGE,
-            "parameters_and_original_result": {"thread_id": self.thread_id,
-                "turn_id": self.turn_id, "call_id": self.call_id},
             "previous_attempt_count": input.map_or(0, |input| input.attempts),
             "previous_unsuccessful_attempt_count": input.map_or(0, |input| input.unsuccessful),
             "unchanged_unsuccessful_attempt_count": state.map_or(0, |state| state.unsuccessful),
             "recovery_required": recovery_required,
             "last_unsuccessful_attempt": last_failure.map(|attempt| serde_json::json!({
                 "thread_id": attempt.thread_id, "turn_id": attempt.turn_id,
-                "call_id": attempt.call_id, "source": attempt.source,
-                "strategy": attempt.strategy, "parameters_revision": attempt.input_revision,
+                "call_id": attempt.call_id, "strategy": attempt.strategy,
+                "parameters_revision": attempt.input_revision,
                 "outcome": attempt.outcome, "failure_code": attempt.failure_code,
-                "fingerprint": attempt.fingerprint,
                 "owner_failure": attempt.owner_failure_preview.clone()
                     .or_else(|| attempt.original_failure.as_ref().map(bounded_owner_failure)),
-                "observed_state_revision": attempt.observed_state_revision,
-                "configuration_revision": attempt.configuration_revision,
                 "same_observed_state": attempt.observed_state_revision == self.observed_state_revision,
-                "effect_state": attempt.owner_effects(),
                 "owner_resolution": attempt.owner_resolution,
-                "restart_protection": attempt.persistence_unavailable.then_some("not_confirmed"),
             })),
-            "recovery_reason": recovery_required.then_some("originating_owner_resolution_missing"),
-            "retry_policy": codex_protocol::operation_history::RETRY_POLICY,
         });
         OperationAttemptAdvisory {
-            delivery,
+            record,
             pending_recovery: pending_recovery
                 .and_then(|position| attempts.map(|attempts| Arc::clone(attempts.get(position)))),
         }

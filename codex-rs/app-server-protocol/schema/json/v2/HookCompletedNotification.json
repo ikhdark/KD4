@@ -37,20 +37,13 @@
             "sourcePath": {
               "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           }
         }

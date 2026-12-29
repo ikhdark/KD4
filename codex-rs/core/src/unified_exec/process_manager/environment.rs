@@ -8,7 +8,6 @@ use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
 use codex_protocol::shell_environment::env_name_eq_ignore_case;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::create_env;
-use crate::exec_env::inject_permission_profile_env;
 use crate::unified_exec::UnifiedExecProcessManager;
 
 impl UnifiedExecContext {
@@ -45,15 +44,11 @@ const UNIFIED_EXEC_ENV: [(&str, &str); 11] = [
     ("CODEX_CI", "1"),
 ];
 
-#[cfg(windows)]
 // `more.com` interprets text and rewrites line endings. Copy the byte stream so
-// pager-using commands preserve the same output as the Unix `cat` default.
+// pager-using commands keep their output.
 // Encode `[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())`
 // as UTF-16LE Base64 to avoid different quoting rules in cmd.exe and Git's sh.
 const UNIFIED_EXEC_PAGER: &str = "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand WwBDAG8AbgBzAG8AbABlAF0AOgA6AE8AcABlAG4AUwB0AGEAbgBkAGEAcgBkAEkAbgBwAHUAdAAoACkALgBDAG8AcAB5AFQAbwAoAFsAQwBvAG4AcwBvAGwAZQBdADoAOgBPAHAAZQBuAFMAdABhAG4AZABhAHIAZABPAHUAdABwAHUAdAAoACkAKQA=";
-
-#[cfg(not(windows))]
-const UNIFIED_EXEC_PAGER: &str = "cat";
 
 fn apply_unified_exec_env(
     mut env: HashMap<String, String>,
@@ -92,15 +87,11 @@ fn build_unified_exec_environment(
     if !context.env_overrides.is_empty() {
         context.apply_env_overrides(&mut env);
     }
-    if cfg!(windows) {
-        env.retain(|name, _| !env_name_eq_ignore_case(name, CODEX_THREAD_ID_ENV_VAR));
-    }
+    env.retain(|name, _| !env_name_eq_ignore_case(name, CODEX_THREAD_ID_ENV_VAR));
     env.insert(
         CODEX_THREAD_ID_ENV_VAR.to_string(),
         context.session.thread_id.to_string(),
     );
-    let active_permission_profile = context.turn.config.permissions.active_permission_profile();
-    inject_permission_profile_env(&mut env, active_permission_profile.as_ref());
     apply_unified_exec_env(
         env,
         &context.turn.config.permissions.shell_environment_policy,

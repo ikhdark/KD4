@@ -1,20 +1,12 @@
 //! The hello and both frame pumps share the original buffered streams.
 //! A partial frame retires the connection; neither pump restarts it.
 
-use codex_code_mode_protocol::host::CapabilitySet;
 use codex_code_mode_protocol::host::ClientHello;
 use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
-use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostToClient;
-use codex_code_mode_protocol::host::NAMED_STATE_CAPABILITY;
-use codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY;
 use codex_code_mode_protocol::host::ProtocolVersion;
-use codex_code_mode_protocol::host::RECEIPT_RECOVERY_CAPABILITY;
-use codex_code_mode_protocol::host::SupportedProtocolVersions;
-use codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY;
-use codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -23,30 +15,12 @@ use tokio_util::sync::CancellationToken;
 use super::driver::DriverEvent;
 use super::driver::DriverOutgoingFrame;
 
-pub(super) struct NegotiatedCapabilities {
-    pub(super) tool_catalog_references: bool,
-    pub(super) named_state_snapshots: bool,
-    pub(super) receipt_recovery: bool,
-    pub(super) timeout_pause: bool,
-    pub(super) interrupt_cause_supported: bool,
-    pub(super) nested_parent_join: bool,
-    pub(super) nested_parent_gap: bool,
-}
-
-pub(super) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(super) async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut FramedReader<R>,
     writer: &mut FramedWriter<W>,
-) -> Result<NegotiatedCapabilities, String> {
-    let hello = ClientHello::new(
-        // No V1 extension is required: keep older hosts usable.
-        SupportedProtocolVersions::try_new([ProtocolVersion::V1])
-            .map_err(|err| err.to_string())?,
-        CapabilitySet::empty(),
-        CapabilitySet::supported_v1()?,
-    )
-    .map_err(|err| err.to_string())?;
+) -> Result<(), String> {
     writer
-        .write(&ClientToHost::ClientHello(hello))
+        .write(&ClientToHost::ClientHello(ClientHello { version: ProtocolVersion::CURRENT }))
         .await
         .map_err(|err| format!("failed to write code-mode host hello: {err}"))?;
     match reader
@@ -54,22 +28,7 @@ pub(super) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .await
         .map_err(|err| format!("failed to read code-mode host hello: {err}"))?
     {
-        Some(HostToClient::HostHello(hello))
-            if hello.selected_version() == ProtocolVersion::V1 =>
-        {
-            let enabled = |name: &str| {
-                hello.capabilities().contains_name(name).map_err(|err| err.to_string())
-            };
-            Ok(NegotiatedCapabilities {
-                tool_catalog_references: enabled(TOOL_CATALOG_CAPABILITY)?,
-                named_state_snapshots: enabled(NAMED_STATE_CAPABILITY)?,
-                receipt_recovery: enabled(RECEIPT_RECOVERY_CAPABILITY)?,
-                timeout_pause: enabled(TIMEOUT_PAUSE_CAPABILITY)?,
-                interrupt_cause_supported: enabled(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
-                nested_parent_join: enabled(NESTED_PARENT_JOIN_CAPABILITY)?,
-                nested_parent_gap: enabled(codex_code_mode_protocol::host::NESTED_PARENT_GAP_CAPABILITY)?,
-            })
-        }
+        Some(HostToClient::HostHello(hello)) if hello.version == ProtocolVersion::CURRENT => Ok(()),
         Some(HostToClient::HandshakeRejected { reason }) => {
             Err(format!("code-mode host rejected the handshake: {reason:?}"))
         }

@@ -47,7 +47,7 @@ impl std::error::Error for ThreadSpawnEdgeWriteError {
 impl StateRuntime {
     /// Reconcile live edges with current durable parent authority in one read, then return
     /// the edges reachable from `root`. A durable incoming edge wins over a supplied edge
-    /// for the same child, including closed edges and edges with a future status. Legacy
+    /// for the same child, including closed edges and edges with a future status. Stored
     /// cycles terminate.
     pub async fn list_reconciled_thread_spawn_edges(
         &self,
@@ -166,10 +166,10 @@ WHERE NOT EXISTS (
         Ok(edges)
     }
 
-    /// Persist or replace the directional parent-child edge for a spawned thread.
+    /// Persist or replace the open parent-child edge for a spawned thread.
     ///
     /// A child has at most one persisted parent, and persisted edges remain acyclic, also
-    /// under concurrent writes. Re-inserting a child updates its parent and status, unless
+    /// under concurrent writes. Re-inserting a child updates its parent and opens the edge, unless
     /// that would create a cycle. Such a request returns
     /// [`ThreadSpawnEdgeWriteError::InvalidRequest`] and leaves existing relationships,
     /// including their statuses, unchanged.
@@ -177,7 +177,6 @@ WHERE NOT EXISTS (
         &self,
         parent_thread_id: ThreadId,
         child_thread_id: ThreadId,
-        status: crate::DirectionalThreadSpawnEdgeStatus,
     ) -> Result<(), ThreadSpawnEdgeWriteError> {
         let mut tx = self
             .pool
@@ -204,7 +203,7 @@ ON CONFLICT(child_thread_id) DO UPDATE SET
         )
         .bind(parent_thread_id.to_string())
         .bind(child_thread_id.to_string())
-        .bind(status.as_ref())
+        .bind(crate::DirectionalThreadSpawnEdgeStatus::Open.as_ref())
         .execute(&mut *tx)
         .await
         .map_err(|source| ThreadSpawnEdgeWriteError::Storage {
@@ -303,35 +302,33 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         ).bind(child.to_string()).fetch_optional(self.pool.as_ref()).await?.flatten())
     }
 
-    /// Update the persisted lifecycle status of a spawned thread's incoming edge.
+    /// Close a spawned thread's persisted incoming edge.
     /// A missing child is a successful no-op.
-    pub async fn set_thread_spawn_edge_status(
+    pub async fn close_thread_spawn_edge(
         &self,
         child_thread_id: ThreadId,
-        status: crate::DirectionalThreadSpawnEdgeStatus,
     ) -> anyhow::Result<()> {
         sqlx::query("UPDATE thread_spawn_edges SET status = ? WHERE child_thread_id = ?")
-            .bind(status.as_ref())
+            .bind(crate::DirectionalThreadSpawnEdgeStatus::Closed.as_ref())
             .bind(child_thread_id.to_string())
             .execute(self.pool.as_ref())
             .await?;
         Ok(())
     }
 
-    /// Check the child's current parent and lifecycle status using its unique incoming edge,
+    /// Check that the child's unique incoming edge is open and belongs to this parent,
     /// without a sibling inventory.
-    pub async fn has_thread_spawn_child(
+    pub async fn has_open_thread_spawn_child(
         &self,
         parent_thread_id: ThreadId,
         child_thread_id: ThreadId,
-        status: crate::DirectionalThreadSpawnEdgeStatus,
     ) -> anyhow::Result<bool> {
         let exists: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ? AND parent_thread_id = ? AND status = ?)",
         )
         .bind(child_thread_id.to_string())
         .bind(parent_thread_id.to_string())
-        .bind(status.as_ref())
+        .bind(crate::DirectionalThreadSpawnEdgeStatus::Open.as_ref())
         .fetch_one(self.pool.as_ref())
         .await?;
         Ok(exists != 0)
@@ -369,7 +366,7 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         status: Option<crate::DirectionalThreadSpawnEdgeStatus>,
     ) -> anyhow::Result<Vec<ThreadId>> {
         // The unique incoming-child key means a reachable cycle must include the root.
-        // Excluding it terminates legacy cycles without quadratic ancestor-string work.
+        // Excluding it terminates cycles without quadratic ancestor-string work.
         let root_thread_id = root_thread_id.to_string();
         let mut builder = QueryBuilder::<Sqlite>::new(
             r#"

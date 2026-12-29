@@ -346,7 +346,7 @@ impl Session {
             (complete_items, baseline)
         } else {
             // With a fragment receipt, this branch already proved the
-            // rendered settings identical. Older history keeps the typed fallback.
+            // rendered settings identical. Without one the typed settings decide.
             let mut context_items = self
                 .build_settings_update_items(
                     represented_context_item,
@@ -473,20 +473,6 @@ impl Session {
             .await
     }
 
-    fn compare_and_commit_planning_state<R>(
-        &self,
-        state_owner: &mut SessionState,
-        expected_planning_generation: Option<u64>,
-        commit: impl FnOnce(&mut SessionState) -> R,
-    ) -> Option<R> {
-        if expected_planning_generation
-            .is_some_and(|expected| self.services.planning_generation() != expected)
-        {
-            return None;
-        }
-        Some(commit(state_owner))
-    }
-
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Keep planning generation validation atomic with durable context publication"
@@ -522,9 +508,8 @@ impl Session {
             // Invalidation also owns this lock. Keep its generation check and
             // append acceptance indivisible with respect to publication.
             let mut state = session.state.lock().await;
-            if session
-                .compare_and_commit_planning_state(&mut state, expected_planning_generation, |_| ())
-                .is_none()
+            if expected_planning_generation
+                .is_some_and(|expected| session.services.planning_generation() != expected)
             {
                 return Ok(None);
             }

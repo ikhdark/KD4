@@ -5,9 +5,8 @@ import type { TokenUsageCoverage } from "../TokenUsageCoverage";
 
 export type TurnTimingDiagnosticTokenAggregate = { coverage?: TokenUsageCoverage,
 /**
- * Expected physical usage reports. Absent in legacy aggregates and when
- * model request history is truncated; in that case token totals cover
- * retained history only, not the whole turn.
+ * Expected physical usage reports. Absent when model request history is
+ * truncated; token totals then cover retained history only, not the whole turn.
  */
 expectedUsageCount?: number,
 /**
@@ -18,8 +17,4 @@ observedUsageCount?: number, logicalGenerations: number, inputTokens: number, ca
  * Same provider remainder as the per-request canonical field. Retained
  * window only when TurnTiming.model_request_history_truncated is true.
  */
-outputExcludingReportedReasoningTokens?: number,
-/**
- * Deprecated compatibility remainder; never add it to the canonical field.
- */
-visibleOutputTokens: number, reasoningTokens: number, totalTokens: number, };
+outputExcludingReportedReasoningTokens?: number, reasoningTokens: number, totalTokens: number, };

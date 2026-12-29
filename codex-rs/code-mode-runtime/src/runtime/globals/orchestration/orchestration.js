@@ -69,40 +69,29 @@ function reparsedJson(value) {
     arrayPush, arrayMap, arrayEvery, defineProperty, nativeJSON, nativeStringify,
   };
   const packets = createCommandPackets(common);
-  installGuardedLine(common);
   installOutputRecovery(common);
   const {exactLineSpan, restoreLineWindows} = installSourceLines(common);
-  installOutputSelection(common, restoreLineWindows);
+  installOutputSelection(common);
   installRecoveryDirectory(common);
-  installEditEvidence(common, restoreLineWindows);
-  installStructuredReads(common);
   installFileReads(common, restoreLineWindows);
   installSourceBatch(common, exactLineSpan);
   installSourceView(common);
 
-  // A checked final status attests completion of the checklist's own input.
-  // Omission and undefined use this private default. Even [] is an explicit choice.
-  const omittedResolveIds = Object.freeze([]);
-  let checked = false;
   const stepStatuses = Object.freeze(Object.values(StepStatus));
   Object.defineProperty(globalThis, "set_plan_status", {
-    value: async function set_plan_status(prior, updates, resolve = omittedResolveIds, { compact = true } = {}) {
+    value: async function set_plan_status(prior, updates, resolve = []) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
           !Array.isArray(updates) || !Array.isArray(resolve) || (!updates.length && !resolve.length))
-        throw new TypeError("expected a prior plan receipt and status pairs or explicit resolution IDs");
+        throw new TypeError("expected a prior plan result and status pairs or explicit resolution IDs");
       const set = updates.map(pair => {
         if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) ||
             pair[0] < 0 || !stepStatuses.includes(pair[1]))
           throw new TypeError("expected [index,status] pairs");
         return {index: pair[0], status: pair[1]};
       });
-      const armed = checked;
-      checked = false;
-      const closing = armed && resolve === omittedResolveIds && set.every(row => row.status === StepStatus.Completed);
       return capability("update_plan")({expected_revision: prior.revision,
         ...(set.length && {set}),
-        ...(resolve.length && {resolve}),
-        ...(compact === true && {receipt: closing ? "checked_status_v1" : "status_v1"})});
+        ...(resolve.length && {resolve})});
     },
   });
 
@@ -117,6 +106,7 @@ function reparsedJson(value) {
 
   installSearchFiles(common);
 
+  let checked = false;
   const checkedValue = value => {
     if (value === null || value === undefined || value === false) return String(value);
     if (nativeIsArray(value)) return `array(${value.length})`;

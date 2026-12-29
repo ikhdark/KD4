@@ -26,7 +26,7 @@ pub(in crate::turn_timing) struct Inputs<'a> {
     pub(super) parent_joins: Unique<'a, (&'a str, &'a str), Value>,
     executions: Unique<'a, &'a str, TurnTimingToolCall>,
     pub(super) nested_calls: Unique<'a, (&'a str, &'a str), TurnTimingToolCall>,
-    legacy_parents: Unique<'a, &'a str, TurnTimingToolCall>,
+    direct_by_call_id: Unique<'a, &'a str, TurnTimingToolCall>,
     requests: Unique<'a, &'a str, Value>,
     tools: Unique<'a, &'a str, Value>,
     attempts: Unique<'a, &'a str, Value>,
@@ -43,13 +43,8 @@ fn closure_rows<'a>(timing: &'a TurnTiming, name: &str) -> Option<&'a [Value]> {
     let rows = packet["rows"].as_array()?;
     let actual = packet["actualCount"].as_u64()?;
     if packet["schemaVersion"] != 1 || actual == u64::MAX { return None; }
-    // Legacy incomplete maps could overwrite a duplicate key. Only the
-    // keyed producer accounts for every duplicate, including at capacity.
-    let (duplicates, dropped) = match (packet.get("duplicateCount"), packet.get("droppedCount")) {
-        (None, None) => (0, 0),
-        (Some(duplicates), Some(dropped)) => (duplicates.as_u64()?, dropped.as_u64()?),
-        _ => return None,
-    };
+    let duplicates = packet["duplicateCount"].as_u64()?;
+    let dropped = packet["droppedCount"].as_u64()?;
     let ambiguous = rows.iter().filter(|row| row["ambiguous"] == true).count() as u64;
     (packet["complete"].as_bool()? == (actual == rows.len() as u64)
         && (duplicates == 0) == (ambiguous == 0) && ambiguous <= duplicates
@@ -68,7 +63,7 @@ impl<'a> Inputs<'a> {
     pub(in crate::turn_timing) fn new(timing: &'a TurnTiming) -> Self {
         let mut indexing = Self {
             nested: HashMap::new(), parent_joins: HashMap::new(), executions: HashMap::new(),
-            nested_calls: HashMap::new(), legacy_parents: HashMap::new(),
+            nested_calls: HashMap::new(), direct_by_call_id: HashMap::new(),
             requests: HashMap::new(), tools: HashMap::new(), attempts: HashMap::new(),
             duplicate_attempt_ids: HashSet::new(),
             requires_physical_attempts: timing.measurement_evidence.as_ref()
@@ -98,7 +93,7 @@ impl<'a> Inputs<'a> {
             index_unique(&mut indexing.executions, tool.execution_id.0.as_str(), tool);
             match tool.source {
                 TurnTimingToolCallSource::Direct => {
-                    index_unique(&mut indexing.legacy_parents, tool.call_id.as_str(), tool);
+                    index_unique(&mut indexing.direct_by_call_id, tool.call_id.as_str(), tool);
                 }
                 TurnTimingToolCallSource::CodeMode => {
                     if let Some(key) = nested_key(tool) {
@@ -148,7 +143,7 @@ impl<'a> Inputs<'a> {
     }
 
     pub(in crate::turn_timing) fn nested_parent(
-        &self, call: &TurnTimingToolCall, allow_legacy: bool,
+        &self, call: &TurnTimingToolCall, allow_call_id: bool,
     ) -> Option<&'a TurnTimingToolCall> {
         let key = nested_key(call);
         let call_id = call.parent_call_id.as_deref()?;
@@ -163,8 +158,8 @@ impl<'a> Inputs<'a> {
                 self.tool(row["parentExecutionId"].as_str()?)?
             }
             Some(None) => return None,
-            _ if allow_legacy => {
-                let candidate = self.legacy_parents.get(call_id).copied().flatten()?;
+            _ if allow_call_id => {
+                let candidate = self.direct_by_call_id.get(call_id).copied().flatten()?;
                 self.tool(candidate.execution_id.0.as_str())
                     .filter(|parent| std::ptr::eq(*parent, candidate))?
             }
@@ -224,7 +219,7 @@ impl<'a> Inputs<'a> {
         }
         let cancelled = |call: &TurnTimingToolCall| matches!(
             call.outcome.as_deref().and_then(ToolDispatchOutcome::from_wire),
-            Some(ToolDispatchOutcome::Cancelled | ToolDispatchOutcome::Interrupted | ToolDispatchOutcome::Aborted)
+            Some(ToolDispatchOutcome::Cancelled | ToolDispatchOutcome::Interrupted)
         );
         if cancelled(child) || parent.is_some_and(cancelled) {
             NestedParentGap::Cancelled.as_str()
@@ -254,13 +249,14 @@ impl<'a> Inputs<'a> {
         row["ownerEndMs"].as_u64()
     }
 
-    /// Model execution excludes transport retry gaps. Single older rows with
-    /// no matching transport evidence retain their historical endpoint basis.
+    /// Model execution excludes transport retry gaps. While the activity
+    /// timeline is still open, a single attempt without its transport row
+    /// stands for the whole request.
     pub(in crate::turn_timing) fn model_attempts(&self, request: &'a TurnTimingModelRequest) -> Option<Vec<Attempt<'a>>> {
         let id = request.sampling_request_id.as_deref().unwrap_or_default();
         let dispatch = ns(request.dispatch_ms)?;
         let request_end = ns(self.request_end(request));
-        let legacy = || Some(vec![Attempt {
+        let whole_request = || Some(vec![Attempt {
             start: dispatch, end: request_end?, request: id,
             owner_end: request.completed_ms.is_none(),
         }]);
@@ -269,8 +265,8 @@ impl<'a> Inputs<'a> {
             return None;
         }
         if ids.is_empty() || (ids.len() == 1 && !self.attempts.contains_key(ids[0].as_str())) {
-            // A dropped transport row is a gap, not a legacy logical envelope.
-            return if self.requires_physical_attempts { None } else { legacy() };
+            // A dropped transport row is a gap, not the whole request.
+            return if self.requires_physical_attempts { None } else { whole_request() };
         }
         let mut physical: Vec<Attempt<'_>> = Vec::with_capacity(ids.len());
         for (index, physical_id) in ids.iter().enumerate() {
@@ -312,9 +308,6 @@ pub(in crate::turn_timing) struct Attempt<'a> {
     pub(super) owner_end: bool,
 }
 
-/// Pair observed HandlerStart/HandlerReturn events. A legacy row without
-/// event history retains the scalar handler interval; a reentered row without
-/// matching pairs cannot stand for a continuous handler envelope.
 pub(in crate::turn_timing) fn handler_lifecycle_is_partial(timing: &TurnTiming, call: &TurnTimingToolCall) -> bool {
     timing.measurement_evidence.as_ref()
         .and_then(|evidence| evidence["toolHandlerLifecycleOmissions"]["byExecutionId"]
@@ -323,6 +316,9 @@ pub(in crate::turn_timing) fn handler_lifecycle_is_partial(timing: &TurnTiming, 
         .is_some_and(|count| count != 0)
 }
 
+/// Pair observed HandlerStart/HandlerReturn events. A row whose event history
+/// was omitted retains the scalar handler interval; a reentered row without
+/// matching pairs cannot stand for a continuous handler envelope.
 pub(in crate::turn_timing) fn handler_spans(call: &TurnTimingToolCall) -> Option<Vec<Span>> {
     let mut work = Vec::new();
     let mut open = None;

@@ -63,6 +63,8 @@ const WAIT_FAILED_RESULT: DWORD = u32::MAX;
 
 pub(crate) mod conpty;
 mod job;
+mod job_programs;
+mod process_details;
 mod procthreadattr;
 mod pseudo_console;
 
@@ -71,6 +73,9 @@ pub use job::JobCustodyDiagnostic;
 pub use job::JobCustodyPhase;
 pub use job::JobObject;
 pub use job::set_job_custody_sink;
+pub use job_programs::JobPrograms;
+pub use job_programs::StartedProgram;
+pub use process_details::ProcessDetails;
 pub use pseudo_console::PsuedoCon;
 
 pub(crate) fn is_batch_extension(extension: &std::ffi::OsStr) -> bool {

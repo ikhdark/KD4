@@ -1,33 +1,4 @@
-# CODEX_SCCACHE_CACHE_SIZE overrides this default for sccache-perf.
-# Managed builds and local publishing do not start the cache server.
-$script:CodexRustSccacheCacheSizeDefault = "80G"
-
-
-function Get-CodexRustSccacheBaseDir {
-    param(
-        [string]$RepoRoot
-    )
-
-    return [System.IO.Path]::GetFullPath($RepoRoot)
-}
-
-function Get-CodexRustSccacheCacheSize {
-    $override = $env:CODEX_SCCACHE_CACHE_SIZE
-    if (-not [string]::IsNullOrWhiteSpace($override)) {
-        return $override.Trim()
-    }
-    return $script:CodexRustSccacheCacheSizeDefault
-}
-
-function Set-CodexRustSccacheEnvironment {
-    param(
-        [string]$RepoRoot
-    )
-
-    $env:SCCACHE_BASEDIRS = Get-CodexRustSccacheBaseDir -RepoRoot $RepoRoot
-    $env:SCCACHE_CACHE_SIZE = Get-CodexRustSccacheCacheSize
-}
-
+# Compiler, linker and Cargo selection of the local publisher.
 function Set-CodexRustEmptyProcessEnvironmentVariable {
     param([string]$Name)
 
@@ -75,73 +46,6 @@ function Set-CodexRustDirectCompilerEnvironment {
             Set-CodexRustEmptyProcessEnvironmentVariable -Name $name
         }
     }
-}
-
-function ConvertTo-CodexRustByteSize {
-    param(
-        [string]$Value
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Value) -or $Value -notmatch "^\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?)(?:i?B)?\s*$") {
-        return $null
-    }
-
-    $number = [decimal]0
-    if (-not [decimal]::TryParse(
-            $matches[1],
-            [Globalization.NumberStyles]::AllowDecimalPoint,
-            [Globalization.CultureInfo]::InvariantCulture,
-            [ref]$number
-        )) {
-        return $null
-    }
-    $multipliers = @{
-        "" = [decimal]1
-        "K" = [decimal]1024
-        "M" = [decimal]1048576
-        "G" = [decimal]1073741824
-        "T" = [decimal]1099511627776
-        "P" = [decimal]1125899906842624
-        "E" = [decimal]1152921504606846976
-    }
-    $multiplier = $multipliers[$matches[2].ToUpperInvariant()]
-    # Reject out-of-range counts before multiplication can overflow Decimal.
-    if ($number -gt ([decimal][int64]::MaxValue / $multiplier)) {
-        return $null
-    }
-    $bytes = $number * $multiplier
-    if ($bytes -ne [decimal]::Truncate($bytes) -or $bytes -gt [int64]::MaxValue) {
-        return $null
-    }
-    return [int64]$bytes
-}
-
-function Get-CodexRustSccacheStatsMaxCacheSize {
-    param(
-        [string[]]$Stats
-    )
-
-    foreach ($line in $Stats) {
-        if ($line -match "^Max cache size\s+(.+)$") {
-            return $matches[1].Trim()
-        }
-    }
-    return $null
-}
-
-function Test-CodexRustSccacheCacheSize {
-    param(
-        [string]$Actual,
-        [string]$Expected
-    )
-
-    $expectedBytes = ConvertTo-CodexRustByteSize -Value $Expected
-    $actualBytes = ConvertTo-CodexRustByteSize -Value $Actual
-    if ($null -eq $expectedBytes -or $null -eq $actualBytes) {
-        # Unknown formats should not bounce a shared server on every lane run.
-        return $true
-    }
-    return $actualBytes -eq $expectedBytes
 }
 
 function Get-CodexRustCargoPath {
@@ -289,30 +193,6 @@ function Assert-CargoTargetDirMatchesLane {
     }
 }
 
-function Invoke-CargoLaneArgumentRewrite {
-    param(
-        [string[]]$CommandArgs,
-        [string]$TargetDir,
-        [switch]$PinBuildDirectory
-    )
-
-    # Use the same shell/argv rules as run-lane. JSON through stdin preserves
-    # embedded TOML quotes and empty arguments in Windows PowerShell 5.1.
-    $python = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
-    $request = @{
-        command = @($CommandArgs)
-        targetDir = $TargetDir
-        workingDir = (Get-Location -PSProvider FileSystem).ProviderPath
-    }
-    $payload = ConvertTo-Json -InputObject $request -Compress
-    $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    $rewriteOptions = @(if (-not $PinBuildDirectory) { "--target-only" })
-    $response = $payload | & $python.Source -X utf8 -I -B (Join-Path $PSScriptRoot "rust_build_status.py") rewrite-lane-command @rewriteOptions
-    if ($LASTEXITCODE -ne 0) { throw "Could not pin Cargo arguments to the reserved lane." }
-    $decoded = ConvertFrom-Json -InputObject ([string]$response)
-    return @($decoded.command)
-}
-
 function Test-CargoTargetDirArgumentPresent {
     param(
         [string[]]$CommandArgs,
@@ -354,13 +234,8 @@ function Test-CargoTargetDirArgumentPresent {
 function Add-CargoTargetDirArgument {
     param(
         [string[]]$CommandArgs,
-        [string]$TargetDir,
-        [switch]$PinBuildDirectory
+        [string]$TargetDir
     )
-
-    if ($PinBuildDirectory -and $CommandArgs.Count -gt 1) {
-        return Invoke-CargoLaneArgumentRewrite -CommandArgs $CommandArgs -TargetDir $TargetDir -PinBuildDirectory
-    }
 
     if ($CommandArgs.Count -ge 4 -and [IO.Path]::GetFileNameWithoutExtension($CommandArgs[0]) -eq "rustup" -and $CommandArgs[1] -eq "run") {
         $cargoIndex = if ($CommandArgs[2] -eq "--install") { 4 } else { 3 }
@@ -391,9 +266,6 @@ function Add-CargoTargetDirArgument {
         "test"
     )
     $subcommand = $CommandArgs[$subcommandIndex]
-    if ($subcommand -eq "watch") {
-        return Invoke-CargoLaneArgumentRewrite -CommandArgs $CommandArgs -TargetDir $TargetDir
-    }
     if ($subcommand -eq "nextest") {
         $nextestCommandIndex = Get-CargoSubcommandIndex -CommandArgs $CommandArgs -StartIndex ($subcommandIndex + 1) -GlobalOptionsWithValue @("--color", "--manifest-path", "--config-file", "--user-config-file", "--tool-config-file", "-P", "--profile")
         if ($nextestCommandIndex -lt 0) {

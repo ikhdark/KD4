@@ -24,7 +24,7 @@ pub fn apply_rollout_items(metadata: &mut ThreadMetadata, items: &[RolloutItem])
 
 /// Historical provider attribution, independent of resumable thread settings.
 /// The first canonical header and settings snapshots can establish provenance;
-/// a foreign fork header or missing value cannot.
+/// a foreign fork header cannot.
 #[derive(Default)]
 pub struct RolloutProviderAttribution {
     saw_canonical_session_meta: bool,
@@ -39,14 +39,14 @@ impl RolloutProviderAttribution {
                 if line.meta.id == thread_id && !self.saw_canonical_session_meta =>
             {
                 self.saw_canonical_session_meta = true;
-                line.meta.model_provider.as_deref()?
+                line.meta.model_provider.as_str()
             }
             RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => {
                 event.thread_settings.model_provider_id.as_str()
             }
             _ => return None,
         };
-        if provider.is_empty() || self.provider.as_deref() == Some(provider) {
+        if self.provider.as_deref() == Some(provider) {
             return None;
         }
         self.provider = Some(provider.to_string());
@@ -84,8 +84,8 @@ impl ThreadMetadataRolloutReducer {
 /// Return the latest persisted turn-start timestamp in a rollout item batch.
 ///
 /// `TurnStartedEvent::started_at` is the authoritative product-recency fact.
-/// Older events may omit it, so callers can retain their existing fallback in
-/// that case.
+/// An event of a recovered input has none, so callers can retain their existing
+/// fallback in that case.
 pub fn latest_rollout_recency_at(items: &[RolloutItem]) -> Option<DateTime<Utc>> {
     items.iter().filter_map(rollout_item_recency_at).next_back()
 }
@@ -168,17 +168,9 @@ fn apply_session_meta_from_item(metadata: &mut ThreadMetadata, meta_line: &Sessi
     keep_known(&mut metadata.agent_nickname, &meta_line.meta.agent_nickname);
     keep_known(&mut metadata.agent_role, &meta_line.meta.agent_role);
     keep_known(&mut metadata.agent_path, &meta_line.meta.agent_path);
-    if let Some(provider) = meta_line.meta.model_provider.as_deref()
-        && !provider.is_empty()
-    {
-        metadata.model_provider = provider.to_string();
-    }
-    if !meta_line.meta.cli_version.is_empty() {
-        metadata.cli_version = meta_line.meta.cli_version.clone();
-    }
-    if !meta_line.meta.cwd.as_os_str().is_empty() {
-        metadata.cwd = meta_line.meta.cwd.clone();
-    }
+    metadata.model_provider.clone_from(&meta_line.meta.model_provider);
+    metadata.cli_version.clone_from(&meta_line.meta.cli_version);
+    metadata.cwd.clone_from(&meta_line.meta.cwd);
     if let Some(git) = meta_line.git.as_ref() {
         metadata.git_sha = git.commit_hash.as_ref().map(|sha| sha.0.clone());
         metadata.git_branch = git.branch.clone();

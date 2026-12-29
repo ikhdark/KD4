@@ -28,7 +28,6 @@ impl TurnTimingSnapshot {
             use super::super::ConvergenceGuardNotice;
             evidence["steeringNotices"]["armedByKind"] = serde_json::json!(BTreeMap::from([
                 (ConvergenceGuardNotice::ProgressAssessment, counters.progress_assessment_count),
-                (ConvergenceGuardNotice::BatchingAdvice, counters.batching_advice_count),
                 (ConvergenceGuardNotice::WaitAdvice, counters.wait_advice_count),
             ]));
             evidence["operations"] = profile.measurements.operations.snapshot(

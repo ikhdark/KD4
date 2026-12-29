@@ -4,13 +4,14 @@ use codex_tools::ToolOutputProjectionFragment;
 use codex_tools::ToolOutputProjectionFragmentKind;
 use codex_tools::ToolOutputProjectionMetadata;
 use codex_tools::ToolOutputProjectionRange;
-use codex_utils_output_truncation::classify_diagnostic;
+use codex_utils_output_truncation::OutputDiagnosticClass;
 use serde_json::Value as JsonValue;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::ExecCommandToolOutput;
-use crate::tools::context::QUIET_SUCCESS_SUMMARY;
 use crate::tools::context::ToolOutput;
+use crate::tools::context::exec_projection::QUIET_SUCCESS_SUMMARY;
+use crate::tools::context::failure_excerpt::validation_diagnostic_range;
 use crate::tools::context::windows_abnormal_exit_notice;
 
 const NO_EXIT_CODE: &str = "\nProcess exited without an available exit code";
@@ -59,11 +60,7 @@ impl ExecCommandToolOutput {
             );
         }
         let quiet_success = self.quiet_success_applied();
-        let displayed_output = if quiet_success {
-            QUIET_SUCCESS_SUMMARY
-        } else {
-            raw_output
-        };
+        let displayed_output = if quiet_success { QUIET_SUCCESS_SUMMARY } else { raw_output };
         let mut output_fragment = ToolOutputProjectionFragment::new(
             ToolOutputProjectionFragmentKind::ContextualSpillableText,
             displayed_output,
@@ -77,15 +74,11 @@ impl ExecCommandToolOutput {
             output_fragment.shell_output = Some(codex_tools::ShellOutputProjectionSource {
                 exit_code,
                 command_text: self.hook_command.clone(),
+                is_check: self.is_check(),
                 streams: self.exact_projection_streams()
                     .map(|(stdout, stderr)| (stdout.to_owned(), stderr.to_owned())),
             });
-            if self
-                .validation
-                .as_ref()
-                .is_some_and(crate::validation::CommandValidation::is_validation)
-                || exit_code != 0
-            {
+            if self.is_check() || exit_code != 0 {
                 output_fragment.kind =
                     ToolOutputProjectionFragmentKind::ValidationFailureOrFinalSummary;
             }
@@ -94,7 +87,7 @@ impl ExecCommandToolOutput {
         fragments.push(output_fragment);
         ToolOutputProjectionMetadata {
             outcome,
-            diagnostic_class: classify_diagnostic(self.hook_command.as_deref(), raw_output),
+            diagnostic_class: self.diagnostic_class(raw_output),
             fragments,
             // Give the shared projection boundary the authoritative output so
             // it applies the model budget exactly once. The process status is
@@ -132,24 +125,17 @@ impl ExecCommandToolOutput {
                 if quiet_success {
                     metadata["quiet_success"] = true.into();
                     metadata["retained_artifact_complete"] = true.into();
-                    metadata["output_reduced"] = (!raw_output.is_empty()).into();
+                    metadata["output_reduced"] = raw_output_artifact_bytes.is_some_and(|bytes| bytes > 0).into();
                     if let Some(selector) = self.missing_output_selector(
                         raw_output, displayed_output, None, raw_output_artifact_bytes,
                     ) {
-                        metadata["recovery"] = crate::tools::command_output_artifact::recovery_recipe(raw_output_artifact_id, [selector]);
+                        metadata["recovery"] = crate::tools::command_output_artifact::recovery_recipe(
+                            raw_output_artifact_id, [selector],
+                        );
                     }
-                }
-                if let Some(validation) = self.declared_validation_metadata() {
-                    metadata["validation"] = validation;
                 }
                 if let Some(receipt) = &self.environment_receipt {
                     metadata["environment_receipt"] = serde_json::json!(receipt);
-                }
-                if let Some(call_id) = &self.validation_receipt_id {
-                    metadata["validation_receipt_id"] = serde_json::json!(call_id);
-                }
-                if let Some(reference) = &self.criterion_evidence {
-                    metadata["criterion_evidence"] = serde_json::json!(reference);
                 }
                 if let Some(error) = &self.error {
                     metadata["error"] = JsonValue::String(error.clone());
@@ -163,10 +149,10 @@ impl ExecCommandToolOutput {
                 metadata
             },
             requested_limit: self.requested_model_output_tokens(),
-            predetermined_ranges: if deferred_summary {
+            predetermined_ranges: if deferred_summary || quiet_success {
                 Vec::new()
             } else {
-                predetermined_validation_ranges(raw_output, self.hook_command.as_deref())
+                predetermined_diagnostic_ranges(raw_output, self.diagnostic_class(raw_output))
             },
             predetermined_json_pointers: Vec::new(),
         }
@@ -191,12 +177,6 @@ impl ExecCommandToolOutput {
         }
         if let Some(receipt) = &self.environment_receipt {
             fields.insert("environment_receipt".into(), serde_json::json!(receipt));
-        }
-        if let Some(call_id) = &self.validation_receipt_id {
-            fields.insert("validation_receipt_id".into(), serde_json::json!(call_id));
-        }
-        if let Some(reference) = &self.criterion_evidence {
-            fields.insert("criterion_evidence".into(), serde_json::json!(reference));
         }
         if let Some(success) = Self::reported_success(self.command_outcome(self.result_outcome())) {
             fields.insert("success".into(), success.into());
@@ -265,30 +245,20 @@ impl ExecCommandToolOutput {
             text.push_str(&format!("\n{notice}"));
         }
         fields.insert("output".into(), text.into());
-        if let Some(validation) = self.declared_validation_metadata() {
-            fields.insert("validation".into(), validation);
-        }
         JsonValue::Object(fields).to_string()
     }
 }
 
-fn predetermined_validation_ranges(
+fn predetermined_diagnostic_ranges(
     raw_output: &str,
-    command_text: Option<&str>,
+    class: OutputDiagnosticClass,
 ) -> Vec<ToolOutputProjectionRange> {
-    if classify_diagnostic(command_text, raw_output)
-        != codex_utils_output_truncation::OutputDiagnosticClass::HighSignal
-    {
+    if class != OutputDiagnosticClass::HighSignal {
         return Vec::new();
     }
     let total_lines = raw_output.lines().count();
     if total_lines <= 200 {
         return Vec::new();
     }
-    crate::validation_task::validation_diagnostic_range(
-        "validation:diagnostics",
-        raw_output.as_bytes(),
-    )
-    .into_iter()
-    .collect()
+    validation_diagnostic_range(raw_output).into_iter().collect()
 }

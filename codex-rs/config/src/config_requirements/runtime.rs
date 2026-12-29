@@ -1,14 +1,10 @@
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use std::collections::BTreeMap;
 
 use super::ComputerUseRequirementsToml;
 use super::ConfigRequirementsWithSources;
 use super::FeatureRequirementsToml;
-use super::FilesystemConstraints;
 use super::MarketplaceRequirementsToml;
-use super::NetworkConstraints;
-use super::NetworkRequirementsToml;
 use super::PluginRequirementsToml;
 use super::RequirementSource;
 use super::ResidencyRequirement;
@@ -19,7 +15,6 @@ use crate::ConstraintError;
 use crate::ManagedHooksRequirementsToml;
 use crate::mcp_requirements::McpServerRequirement;
 use crate::requirements_exec_policy::RequirementsExecPolicy;
-use crate::types::WindowsSandboxModeToml;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstrainedWithSource<T> {
@@ -52,8 +47,6 @@ impl<T> std::ops::DerefMut for ConstrainedWithSource<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigRequirements {
     pub approval_policy: ConstrainedWithSource<AskForApproval>,
-    pub permission_profile: ConstrainedWithSource<PermissionProfile>,
-    pub windows_sandbox_mode: ConstrainedWithSource<Option<WindowsSandboxModeToml>>,
     pub allow_managed_hooks_only: Option<Sourced<bool>>,
     pub allow_appshots: Option<Sourced<bool>>,
     pub allow_remote_control: Option<Sourced<bool>>,
@@ -66,10 +59,6 @@ pub struct ConfigRequirements {
     pub marketplaces: Option<Sourced<MarketplaceRequirementsToml>>,
     pub exec_policy: Option<Sourced<RequirementsExecPolicy>>,
     pub enforce_residency: ConstrainedWithSource<Option<ResidencyRequirement>>,
-    /// Managed network constraints derived from requirements.
-    pub network: Option<Sourced<NetworkConstraints>>,
-    /// Managed filesystem constraints derived from requirements.
-    pub filesystem: Option<Sourced<FilesystemConstraints>>,
 }
 
 impl Default for ConfigRequirements {
@@ -77,14 +66,6 @@ impl Default for ConfigRequirements {
         Self {
             approval_policy: ConstrainedWithSource::new(
                 Constrained::allow_any_from_default(),
-                /*source*/ None,
-            ),
-            permission_profile: ConstrainedWithSource::new(
-                Constrained::allow_any(PermissionProfile::Disabled),
-                /*source*/ None,
-            ),
-            windows_sandbox_mode: ConstrainedWithSource::new(
-                Constrained::allow_any(/*initial_value*/ None),
                 /*source*/ None,
             ),
             allow_managed_hooks_only: None,
@@ -102,8 +83,6 @@ impl Default for ConfigRequirements {
                 Constrained::allow_any(/*initial_value*/ None),
                 /*source*/ None,
             ),
-            network: None,
-            filesystem: None,
         }
     }
 }
@@ -184,7 +163,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
                 source: requirement_source,
             }) => {
                 let Some(initial_value) = policies.first().copied() else {
-                    return Err(ConstraintError::empty_field("allowed_approval_policies"));
+                    return Err(ConstraintError::EmptyApprovalPolicies);
                 };
 
                 let requirement_source_for_error = requirement_source.clone();
@@ -227,7 +206,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             });
         }
         if let Some(requirement) = network
-            && requirement.value != NetworkRequirementsToml::default()
+            && !requirement.value.is_empty()
         {
             return Err(ConstraintError::UnsupportedIsolation {
                 field_name: "experimental_network",
@@ -235,26 +214,13 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             });
         }
         if let Some(requirement) = permissions
-            && requirement
-                .value
-                .filesystem
-                .as_ref()
-                .and_then(|filesystem| filesystem.deny_read.as_ref())
-                .is_some_and(|patterns| !patterns.is_empty())
+            && !requirement.value.is_empty()
         {
             return Err(ConstraintError::UnsupportedIsolation {
-                field_name: "permissions.filesystem.deny_read",
+                field_name: "permissions",
                 requirement_source: requirement.source,
             });
         }
-        let permission_profile = ConstrainedWithSource::new(
-            Constrained::allow_any(PermissionProfile::Disabled),
-            None,
-        );
-        let windows_sandbox_mode = ConstrainedWithSource::new(
-            Constrained::allow_any(None),
-            None,
-        );
         let exec_policy = match rules {
             Some(Sourced { value, source }) => {
                 let policy = value.to_requirements_policy().map_err(|err| {
@@ -323,12 +289,8 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
                 /*source*/ None,
             ),
         };
-        let network = None;
-        let filesystem = None;
         Ok(ConfigRequirements {
             approval_policy,
-            permission_profile,
-            windows_sandbox_mode,
             allow_managed_hooks_only,
             allow_appshots,
             allow_remote_control,
@@ -341,8 +303,6 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             marketplaces,
             exec_policy,
             enforce_residency,
-            network,
-            filesystem,
         })
     }
 }

@@ -2,7 +2,6 @@
 
 use chrono::DateTime;
 use chrono::Utc;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::AssignmentId;
@@ -14,7 +13,7 @@ pub const MAX_WAKE_EVENTS_PER_ROOT: usize = 256;
 
 pub const MAX_WAKE_EVENTS_PER_READ: usize = 50;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WakeEvent {
     pub event_id: WakeEventId,
     pub assignment_id: AssignmentId,
@@ -24,32 +23,13 @@ pub struct WakeEvent {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WakeRead {
-    #[serde(default)]
-    pub status: WakeReadStatus,
-    pub reason: Option<ObservationKind>,
     pub updated_agents: Vec<WakeEvent>,
     pub latest_event_id: Option<WakeEventId>,
     /// Events that fell out of the retained wake stream before this read.
-    #[serde(default)]
     pub lost_to_retention_count: u64,
     /// Retained events after `latest_event_id` that did not fit in this page.
-    #[serde(default)]
     pub remaining_count: u64,
     pub truncated_count: u64,
-    pub timed_out: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WakeReadStatus {
-    /// Status was absent from a response serialized by an older producer.
-    #[default]
-    Unknown,
-    NoStream,
-    Empty,
-    EventsAvailable,
-    TimedOut,
-    Closed,
 }

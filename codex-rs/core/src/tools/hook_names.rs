@@ -28,9 +28,9 @@ impl HookToolName {
     }
 
     /// Use routing identity, not the lossy/model-specific callable aliases, at
-    /// every hook stage. Only unambiguous legacy names retain their spelling.
+    /// every hook stage. Only names that join unambiguously keep their spelling.
     pub(crate) fn mcp(server: &str, tool: &str) -> Self {
-        fn legacy_component(value: &str) -> bool {
+        fn joins_plainly(value: &str) -> bool {
             !value.is_empty()
                 && !value.starts_with('_')
                 && !value.ends_with('_')
@@ -39,10 +39,10 @@ impl HookToolName {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         }
-        let name = if legacy_component(server) && legacy_component(tool) {
+        let name = if joins_plainly(server) && joins_plainly(tool) {
             format!("mcp__{server}__{tool}")
         } else {
-            // The extra separator cannot occur in an admitted legacy pair.
+            // The extra separator cannot occur in a plainly joined pair.
             // Hex is reversible and cannot introduce delimiter ambiguity.
             format!("mcp__v1__{}__{}", hex::encode(server), hex::encode(tool))
         };
@@ -80,7 +80,7 @@ impl HookToolName {
         }
     }
 
-    /// Returns the hook identity historically used for shell-like tools.
+    /// Returns the hook identity of shell-like tools.
     pub(crate) fn bash() -> Self {
         Self::new("Bash")
     }

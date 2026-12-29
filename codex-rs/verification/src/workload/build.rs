@@ -5,11 +5,10 @@ use super::identity::identity;
 use super::identity::path_key;
 use super::sources::Program;
 use super::*;
-use crate::assurance::CommandScope;
-use crate::assurance::command_scope;
-use crate::assurance::tool_name;
+use crate::assurance::check_only;
 use codex_file_system::file_change_time;
 use codex_file_system::open_regular_file_for_read;
+use codex_shell_command::launch::program_name;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -105,13 +104,9 @@ pub(crate) struct Prerequisite {
     pins: Vec<Pin>,
     pub(crate) changed: ChangedFiles,
     inputs: BTreeSet<String>,
-    absent: Vec<String>,
     compiler: Pin,
     link: Link,
     armed: SystemTime,
-    /// The program on disk is newer than each of these files that it contains. Cargo
-    /// then compiles nothing and only names what it built before.
-    pub(crate) current: bool,
 }
 
 fn is_exe(path: &Path) -> bool {
@@ -139,7 +134,6 @@ impl Build {
         pins: Vec<Pin>,
         changed: ChangedFiles,
         compiler: Pin,
-        cancelled: impl Fn() -> bool,
     ) -> Result<Prerequisite, UnarmedReason> {
         let target = Path::new(&binding.target);
         if !is_exe(Path::new(&self.program)) {
@@ -151,13 +145,11 @@ impl Build {
         if !valid_digest(&compiler.sha256) {
             return Err(UnarmedReason::InvalidCompilerDigest);
         }
-        if binding.cases.iter().any(|case| {
-            command_scope(&binding.target, &case.args) != CommandScope::Unclassified
-        }) {
+        if binding.cases.iter().any(|case| check_only(&binding.target, &case.args)) {
             return Err(UnarmedReason::UnsupportedTarget);
         }
         let dep = target.with_extension("d");
-        let link = match (tool_name(&self.program).as_str(), self.args.as_slice()) {
+        let link = match (program_name(&self.program).as_str(), self.args.as_slice()) {
             ("cargo" | "cargo-real", [verb, flags @ ..])
                 if verb == "build" && flags.iter().any(|s| s == CARGO_JSON) =>
             {
@@ -188,18 +180,6 @@ impl Build {
             }
             _ => return Err(UnarmedReason::UnsupportedCommand),
         };
-        // Only a file of this program can make Cargo compile it again.
-        let current = match &link {
-            Link::Cargo { dep } => written(target)
-                .zip(dependencies(dep, &binding.target, cancelled))
-                .is_some_and(|(program, (linked, _))| {
-                    let contained = |path: &str| linked.contains(&endpoint(path));
-                    let mut pins = pins.iter().chain(&changed.pins).filter(|pin| contained(&pin.path));
-                    pins.all(|pin| unchanged_since(&pin.path, program))
-                        && !changed.removed.iter().any(|path| contained(path))
-                }),
-            Link::Rustc { .. } => false,
-        };
         Ok(Prerequisite {
             feature: binding.feature.clone(),
             command: self,
@@ -207,11 +187,9 @@ impl Build {
             pins,
             changed,
             inputs: binding.inputs.iter().cloned().collect(),
-            absent: binding.absent.clone(),
             compiler,
             link,
             armed: SystemTime::now(),
-            current,
         })
     }
 }
@@ -228,7 +206,6 @@ impl Prerequisite {
         }
         if self.feature != session.binding.feature
             || self.target != session.binding.target
-            || self.absent != session.binding.absent
             || !session.pins[1..].starts_with(&self.pins)
         {
             return BuildBinding::unlinked(UnlinkedReason::RecipeMismatch);
@@ -287,7 +264,6 @@ impl Prerequisite {
         }));
         let needed = Needed {
             inputs: self.inputs,
-            absent: self.absent,
             changed: self.changed,
         };
         let (program, binding) = needed.found_in(&linked, outdated, Some(entry), build);
@@ -299,13 +275,12 @@ impl Prerequisite {
 /// The files that a run has to cover, declared by its author or known to the host.
 pub(super) struct Needed {
     pub(super) inputs: BTreeSet<String>,
-    pub(super) absent: Vec<String>,
     pub(super) changed: ChangedFiles,
 }
 
 impl Needed {
     pub(super) fn is_empty(&self) -> bool {
-        self.inputs.is_empty() && self.absent.is_empty() && self.changed.is_empty()
+        self.inputs.is_empty() && self.changed.is_empty()
     }
 
     /// Sort them by what is known about one program: the sources it was compiled from,
@@ -342,9 +317,9 @@ impl Needed {
             }
         }
         let removed = self
-            .absent
+            .changed
+            .removed
             .into_iter()
-            .chain(self.changed.removed)
             .filter(|path| package_contained(Path::new(path), linked))
             .collect::<BTreeSet<_>>();
         let nothing_linked = inputs.is_empty() && changed.is_empty() && removed.is_empty();
@@ -373,7 +348,7 @@ impl Needed {
 
 /// Whether the program was built from the package that a deleted file belonged to.
 /// It then runs without that file. A deleted package leaves only its workspace.
-pub(super) fn package_contained(removed: &Path, linked: &BTreeSet<PathBuf>) -> bool {
+pub(crate) fn package_contained(removed: &Path, linked: &BTreeSet<PathBuf>) -> bool {
     let removed = endpoint(removed);
     let Some(package) = removed
         .ancestors()
@@ -452,7 +427,7 @@ fn cargo_product(bytes: &[u8], target: &str) -> Option<CargoProduct> {
 
 // Read only the program's sibling .d. No path in this report is opened.
 // Accept absolute dependency tokens on the exact executable's makefile rule.
-pub(super) fn dependencies(
+pub(crate) fn dependencies(
     path: &Path,
     target: &str,
     cancelled: impl Fn() -> bool,

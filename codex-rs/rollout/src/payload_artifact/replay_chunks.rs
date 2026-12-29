@@ -1,8 +1,6 @@
 //! Ordered, one-level manifest of immutable zstd blocks. The enclosing reference
 //! continues to authenticate the complete original JSON byte stream.
 use super::*;
-use super::item_routing::CONTEXT_REPLAY_ITEM_TYPE;
-use super::item_routing::TURN_CONTEXT_ITEM_TYPE;
 use std::io::Cursor;
 
 pub(super) const KEY: &str = "replay_chunks_v1";
@@ -21,14 +19,10 @@ pub(super) fn manifest(payload: &serde_json::Value) -> io::Result<Option<Vec<Blo
     let invalid = || io::Error::other("invalid chunked replay reference");
     let blocks: Vec<Block> = serde_json::from_value(value.clone())?;
     let bytes = payload["bytes"].as_u64().ok_or_else(invalid)?;
-    if !supports_kind(payload["item_type"].as_str()) || !valid_manifest(&blocks, bytes) {
+    if !valid_manifest(&blocks, bytes) {
         return Err(invalid());
     }
     Ok(Some(blocks))
-}
-
-fn supports_kind(kind: Option<&str>) -> bool {
-    matches!(kind, Some(CONTEXT_REPLAY_ITEM_TYPE | EVENT_ITEM_TYPE | TURN_CONTEXT_ITEM_TYPE))
 }
 
 pub(super) fn valid_manifest(blocks: &[Block], bytes: u64) -> bool {
@@ -72,9 +66,6 @@ pub(super) fn store(
     timestamp: serde_json::Value,
     format: serde_json::Value,
 ) -> io::Result<Option<Vec<u8>>> {
-    if !supports_kind(Some(kind)) {
-        return Err(io::Error::other("unsupported chunked rollout payload"));
-    }
     let mut sink = Sink {
         path,
         raw: Vec::new(),
@@ -107,11 +98,6 @@ pub(super) fn store(
         .map(Some);
     }
     sink.emit()?;
-    let plain = root(path).join(format!("{sha}.json"));
-    if plain_payload_present(&plain)? {
-        verify_object(&plain, bytes, &sha)?;
-        enroll_payload_path_for_sync(path, plain);
-    }
     let mut line = serde_json::to_vec(&serde_json::json!({
         "timestamp": timestamp, "format_version": format, "type": KIND,
         "payload": {"item_type":kind, "bytes":bytes, "sha256":sha,

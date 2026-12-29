@@ -54,7 +54,7 @@ struct RowOrder<'a> {
     at_ns: u64,
     occurred_at_ns: u64,
     #[serde(flatten)]
-    segment: Option<Segment<'a>>,
+    segment: Segment<'a>,
 }
 
 #[derive(Serialize)]
@@ -140,7 +140,7 @@ impl PreparedRow {
             lane_seq,
             at_ns: receipt.ordered_at_ns,
             occurred_at_ns: receipt.at_ns,
-            segment: target.rollover.then_some(segment),
+            segment,
         };
         let fields = serde_json::to_vec(&order).ok()?;
         if self.buffer.write_all(&fields[1..]).is_err() && !self.buffer.too_large {

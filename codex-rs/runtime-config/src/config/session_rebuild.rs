@@ -35,8 +35,7 @@ impl Config {
         &self,
         refreshed_config: &Config,
     ) -> std::io::Result<Self> {
-        let baseline = if self.config_lock_toml.is_some() { self } else { refreshed_config };
-        let mut layers = baseline
+        let mut layers = refreshed_config
             .config_layer_stack
             .get_layers(
                 ConfigLayerStackOrdering::LowestPrecedenceFirst,
@@ -74,7 +73,7 @@ impl Config {
                 .ignore_user_and_project_exec_policy_rules(),
         );
         let cfg: ConfigToml = config_layer_stack.deserialize_effective_config()?;
-        let mut rebuilt = Self::load_config_with_layer_stack(
+        Self::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
             cfg,
             ConfigOverrides {
@@ -86,19 +85,7 @@ impl Config {
             config_layer_stack,
             /*ignore_project_config*/ false,
         )
-        .await?;
-        if self.config_lock_toml.is_some() {
-            rebuilt.config_lock_toml = self.config_lock_toml.clone();
-            rebuilt.config_lock_allow_codex_version_mismatch =
-                self.config_lock_allow_codex_version_mismatch;
-            rebuilt.config_lock_save_fields_resolved_from_model_catalog =
-                self.config_lock_save_fields_resolved_from_model_catalog;
-            rebuilt.config_lock_user_config_file = refreshed_config
-                .writable_user_config_file()
-                .or(self.config_lock_user_config_file.as_ref())
-                .cloned();
-        }
-        Ok(rebuilt)
+        .await
     }
 }
 

@@ -56,7 +56,6 @@ pub fn acquire_resolved_atomic_write_lock(
             io::Error::new(io::ErrorKind::InvalidInput, "write target has no file name")
         })?;
         paths.write_path = std::fs::canonicalize(parent)?.join(name);
-        #[cfg(windows)]
         match std::fs::canonicalize(&paths.write_path) {
             Ok(existing) => paths.write_path = existing,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

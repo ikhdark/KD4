@@ -5,6 +5,5 @@
 export type ThreadCompactStartResponse = {
 /**
  * Accepted compaction turn ID, also used by its lifecycle notifications.
- * Older servers can omit it.
  */
-turnId?: string, };
+turnId: string, };

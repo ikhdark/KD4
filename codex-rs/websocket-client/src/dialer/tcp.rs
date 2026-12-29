@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use codex_http_client::TransportIntervalObserver;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::net::TcpStream;
@@ -15,8 +14,9 @@ use tokio::time::Instant;
 use tokio::time::sleep_until;
 
 use crate::TcpNodelay;
+use super::DialObserver;
 use super::DialPhase;
-use super::observe_dial_interval;
+use super::observe_phase;
 use super::resolver::resolve_host;
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -87,13 +87,13 @@ fn record_family_outcome(target: &str, resolver_first_ipv4: bool, winner_ipv4: b
 pub(super) async fn connect_tcp(
     address: String,
     tcp_nodelay: TcpNodelay,
-    observer: Option<&TransportIntervalObserver>,
+    observer: Option<&DialObserver>,
 ) -> io::Result<TcpStream> {
     // Numeric addresses do not run DNS. For names this measures resolver wall
     // time (including cache/hosts-file resolution and any wait for a shared
     // or queued lookup), not DNS packet time.
     let resolver_observer = observer.filter(|_| address.parse::<SocketAddr>().is_err());
-    let mut addresses = observe_dial_interval(
+    let mut addresses = observe_phase(
         resolver_observer,
         DialPhase::DnsLookup,
         resolve_host(address.clone()),
@@ -101,7 +101,7 @@ pub(super) async fn connect_tcp(
     .await?;
     let resolver_first_ipv4 = lead_with_recent_family(&address, &mut addresses);
     // This is the elapsed Happy Eyeballs dial, not each parallel socket's RTT.
-    let stream = observe_dial_interval(
+    let stream = observe_phase(
         observer,
         DialPhase::TcpConnect,
         connect_happy_eyeballs(addresses, TcpStream::connect),

@@ -32,15 +32,15 @@ use retry_pacing::CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS;
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-pub(crate) const CLOUD_CONFIG_BUNDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOUD_CONFIG_BUNDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn timeout_error(timeout: Duration) -> CloudConfigBundleLoadError {
+fn timeout_error() -> CloudConfigBundleLoadError {
     CloudConfigBundleLoadError::new(
         CloudConfigBundleLoadErrorCode::Timeout,
         None,
         format!(
             "timed out waiting for cloud config bundle after {}s",
-            timeout.as_secs()
+            CLOUD_CONFIG_BUNDLE_TIMEOUT.as_secs()
         ),
     )
 }
@@ -75,7 +75,6 @@ pub(crate) struct CloudConfigBundleService {
     client: Arc<BackendBundleClient>,
     auth_epoch: Option<u64>,
     codex_home: AbsolutePathBuf,
-    timeout: Duration,
 }
 
 impl Clone for CloudConfigBundleService {
@@ -85,7 +84,6 @@ impl Clone for CloudConfigBundleService {
             client: Arc::clone(&self.client),
             auth_epoch: self.auth_epoch,
             codex_home: self.codex_home.clone(),
-            timeout: self.timeout,
         }
     }
 }
@@ -95,7 +93,6 @@ impl CloudConfigBundleService {
         auth_manager: Arc<AuthManager>,
         client: Arc<BackendBundleClient>,
         codex_home: PathBuf,
-        timeout: Duration,
     ) -> Self {
         let codex_home = AbsolutePathBuf::resolve_path_against_base(codex_home, "/");
         Self {
@@ -105,7 +102,6 @@ impl CloudConfigBundleService {
             auth_manager,
             client,
             codex_home,
-            timeout,
         }
     }
 
@@ -137,14 +133,14 @@ impl CloudConfigBundleService {
         &self,
     ) -> Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError> {
         let _timer =
-            codex_otel::start_global_timer("codex.cloud_config_bundle.fetch.duration_ms", &[]);
+            codex_otel::start_global_timer("codex.cloud_config_bundle.fetch.duration_ms");
         let started_at = Instant::now();
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        let deadline = tokio::time::Instant::now() + CLOUD_CONFIG_BUNDLE_TIMEOUT;
         let mut progress = FetchProgress::default();
         let load_result =
             match timeout_at(deadline, self.load_startup_bundle(deadline, &mut progress)).await {
                 Ok(result) if tokio::time::Instant::now() < deadline => result,
-                Ok(_) | Err(_) => Err(timeout_error(self.timeout)),
+                Ok(_) | Err(_) => Err(timeout_error()),
             };
         emit_fetch_final_metric(&progress, &load_result);
 
@@ -296,7 +292,7 @@ impl CloudConfigBundleService {
         deadline: tokio::time::Instant,
     ) -> Result<(), CloudConfigBundleLoadError> {
         if tokio::time::Instant::now() >= deadline {
-            return Err(timeout_error(self.timeout));
+            return Err(timeout_error());
         }
         Ok(())
     }

@@ -15,16 +15,10 @@ use types::ServerRequest;
 use types::export_client_responses;
 use types::export_server_responses;
 
-use super::GenerateTsOptions;
 use super::ensure_dir;
-use super::formatter::run_prettier;
-use super::typescript::filter_experimental_ts;
-use super::typescript::generate_index_ts;
-use super::typescript::normalize_ts_files;
-use super::typescript::prepare_ts_with_header;
 use super::typescript;
 
-pub(super) fn generate_ts_files(out_dir: &Path, options: GenerateTsOptions) -> Result<()> {
+pub(crate) fn write_ts_tree(out_dir: &Path) -> Result<()> {
     let v2_out_dir = out_dir.join("v2");
     ensure_dir(out_dir)?;
     ensure_dir(&v2_out_dir)?;
@@ -48,65 +42,42 @@ pub(super) fn generate_ts_files(out_dir: &Path, options: GenerateTsOptions) -> R
     types::PluginRemoteErrorData::export_all(&config)?;
     types::ThreadErrorData::export_all(&config)?;
 
-    if !options.experimental_api {
-        filter_experimental_ts(out_dir)?;
-    }
+    typescript::filter_experimental_ts(out_dir)?;
+    typescript::apply_wire_constraints(&v2_out_dir)?;
 
-    typescript::apply_wire_constraints(&v2_out_dir, options.experimental_api)?;
+    typescript::generate_index_ts(out_dir, Some(&v2_out_dir))?;
+    typescript::generate_index_ts(&v2_out_dir, None)?;
 
-    if options.generate_indices {
-        generate_index_ts(out_dir, Some(&v2_out_dir))?;
-        generate_index_ts(&v2_out_dir, None)?;
-    }
-
-    Ok(())
+    finish_ts_files(&typescript::ts_files_in_recursive(out_dir)?)
 }
 
-pub(super) fn finish_ts_export(
-    ts_files: &[PathBuf],
-    prettier: Option<&Path>,
-    options: GenerateTsOptions,
-) -> Result<()> {
-    let prettier = prettier.filter(|_| options.run_prettier && !ts_files.is_empty());
-    if options.ensure_headers {
-        let worker_count = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(ts_files.len().max(1));
-        let chunk_size = ts_files.len().div_ceil(worker_count);
-        thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::new();
-            for chunk in ts_files.chunks(chunk_size.max(1)) {
-                workers.push(scope.spawn(move || -> Result<()> {
-                    for file in chunk {
-                        prepare_ts_with_header(file, prettier.is_none())?;
-                    }
-                    Ok(())
-                }));
-            }
+fn finish_ts_files(ts_files: &[PathBuf]) -> Result<()> {
+    let worker_count = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(ts_files.len().max(1));
+    let chunk_size = ts_files.len().div_ceil(worker_count);
+    thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
+        for chunk in ts_files.chunks(chunk_size.max(1)) {
+            workers.push(scope.spawn(move || -> Result<()> {
+                for file in chunk {
+                    typescript::finish_ts_file(file)?;
+                }
+                Ok(())
+            }));
+        }
 
-            for worker in workers {
-                worker.join().map_err(|payload| {
-                    let message = payload
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("non-string panic payload");
-                    anyhow!("TypeScript header worker panicked: {message}")
-                })??;
-            }
+        for worker in workers {
+            worker.join().map_err(|payload| {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic payload");
+                anyhow!("TypeScript header worker panicked: {message}")
+            })??;
+        }
 
-            Ok(())
-        })?;
-    }
-
-    // Prettier sees the header before formatting, as on the separate-pass path.
-    if let Some(prettier_bin) = prettier {
-        run_prettier(prettier_bin, ts_files)?;
-    }
-
-    if !options.ensure_headers || prettier.is_some() {
-        normalize_ts_files(ts_files)?;
-    }
-
-    Ok(())
+        Ok(())
+    })
 }

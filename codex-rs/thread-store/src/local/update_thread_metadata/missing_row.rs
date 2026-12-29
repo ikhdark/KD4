@@ -28,7 +28,7 @@ pub(super) async fn metadata_for_missing_sqlite_row(
         let mut metadata = codex_rollout::state_integration::extract_rollout_metadata(rollout_path)
             .await
             .map_err(|error| ThreadStoreError::Internal {
-                message: format!("failed to rebuild thread metadata for {thread_id}: {error}"),
+                message: format!("failed to rebuild thread metadata for {thread_id} from {}: {error}", rollout_path.display()),
             })?;
         if metadata.id != thread_id {
             return Err(ThreadStoreError::InvalidRequest {

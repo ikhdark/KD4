@@ -5,7 +5,6 @@ use crate::APP_SERVER_LOG_TARGET;
 use crate::connection::ConnectionCleanupTasks;
 use crate::connection::OutboundControlEvent;
 use crate::connection::retire_standalone_connection;
-use crate::shutdown::ShutdownSignal;
 use crate::shutdown::ShutdownState;
 use crate::thread_attachment::ThreadAttachments;
 use crate::transport::TransportEvent;
@@ -22,8 +21,7 @@ use tracing::warn;
 pub(super) struct ProcessorDrain<'a> {
     pub(super) shutdown_state: &'a mut ShutdownState,
     pub(super) shutdown_signal_wait:
-        Pin<&'a mut (dyn Future<Output = IoResult<ShutdownSignal>> + Send)>,
-    pub(super) graceful_signal_restart_enabled: bool,
+        Pin<&'a mut (dyn Future<Output = IoResult<()>> + Send)>,
     pub(super) live: &'a mut LiveConnections,
     pub(super) transport_event_rx: &'a mut mpsc::Receiver<TransportEvent>,
     pub(super) thread_attachments: &'a mut ThreadAttachments,
@@ -39,7 +37,6 @@ impl ProcessorDrain<'_> {
         let Self {
             shutdown_state,
             shutdown_signal_wait,
-            graceful_signal_restart_enabled,
             live,
             transport_event_rx,
             thread_attachments,
@@ -163,13 +160,7 @@ impl ProcessorDrain<'_> {
                         warn!(target: APP_SERVER_LOG_TARGET, %error, "client output observation task failed");
                     }
                 },
-                async {
-                    if graceful_signal_restart_enabled {
-                        shutdown_signal_wait.await
-                    } else {
-                        std::future::pending().await
-                    }
-                },
+                shutdown_signal_wait,
             )
             .await;
         stdio_producers_drained

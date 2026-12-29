@@ -238,7 +238,7 @@
       ]
     },
     "omitEchoedInput": {
-      "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",
+      "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Omitted, null or false echoes the input.",
       "type": [
         "boolean",
         "null"

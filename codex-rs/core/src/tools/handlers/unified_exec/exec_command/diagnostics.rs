@@ -36,7 +36,7 @@ pub(super) fn attach_command_failure_advisory(
                 }
             }
             Some(128) if args.iter().any(|arg| arg.starts_with("-L")) => {
-                let argv = invocation.to_direct_argv().unwrap_or_default();
+                let argv = invocation.direct_argv().unwrap_or_default();
                 let log = codex_shell_command::is_dangerous_command::find_git_subcommand(
                     &argv, &["log"],
                 );
@@ -50,7 +50,6 @@ pub(super) fn attach_command_failure_advisory(
         },
         CommandInvocation::Script(_) | CommandInvocation::PowerShellScript(_) => {
             powershell_script_failure_advisory(
-                true,
                 response.exit_code,
                 invocation.is_powershell_script(),
                 &String::from_utf8_lossy(&response.raw_output),

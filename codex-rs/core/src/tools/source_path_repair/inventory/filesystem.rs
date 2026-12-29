@@ -270,7 +270,7 @@ pub(super) fn inventory(
         }
         // Another checkout owns the files below its own marker, as it does for
         // patch endpoints. Neither its references nor its size belong here.
-        if scope.checkout_census && dir != prefix && names.keys().any(|name| name.eq_ignore_ascii_case(".git")) {
+        if dir != prefix && names.keys().any(|name| name.eq_ignore_ascii_case(".git")) {
             let normalized = case.path(&dir);
             census.directories.remove(&normalized);
             census.ignored.insert(normalized);
@@ -408,7 +408,6 @@ const DIRECTORY_BATCH: usize = 32;
 /// before admitting more bytes against the shared scan budget.
 pub(super) struct Reader<'a> {
     root: &'a Path,
-    scope: &'a SourceScope,
     pending: &'a [(&'a str, Option<u64>)],
     ahead: BTreeMap<&'a str, Body>,
     pub(super) remaining: usize,
@@ -416,11 +415,10 @@ pub(super) struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn new(
-        root: &'a Path, paths: &'a [(&'a str, Option<u64>)], scope: &'a SourceScope,
+        root: &'a Path, paths: &'a [(&'a str, Option<u64>)],
     ) -> Self {
         Self {
             root,
-            scope,
             pending: paths,
             ahead: BTreeMap::new(),
             remaining: BYTE_LIMIT,
@@ -436,7 +434,7 @@ impl<'a> Reader<'a> {
             let mut available = self.remaining.min(WINDOW_BYTES);
             let mut window = Vec::new();
             while let Some((&(next, Some(length)), rest)) = self.pending.split_first() {
-                if window.len() == WINDOW_FILES || length > available.min(self.scope.image_limit(next)) as u64 {
+                if window.len() == WINDOW_FILES || length > available.min(super::image_limit(next)) as u64 {
                     break;
                 }
                 window.push((next, length as usize));
@@ -444,7 +442,7 @@ impl<'a> Reader<'a> {
                 self.pending = rest;
             }
             if window.is_empty() {
-                return read(self.root, path, &mut self.remaining, self.scope.image_limit(path), notes);
+                return read(self.root, path, &mut self.remaining, super::image_limit(path), notes);
             }
             self.ahead = read_ahead(self.root, &window);
         }

@@ -1,7 +1,6 @@
 //! Resolved runtime configuration, independent of session orchestration.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 pub mod config;
-pub mod config_lock;
 pub use config::*;
 
 impl codex_rollout::RolloutConfigView for Config {

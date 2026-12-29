@@ -36,9 +36,7 @@ pub(super) fn tool_dispatch_outcome(result: &Result<AnyToolResult, FunctionCallE
             codex_tools::ToolOutputOutcome::Yielded => ToolDispatchOutcome::Yielded,
             codex_tools::ToolOutputOutcome::Skipped => ToolDispatchOutcome::Skipped,
         },
-        Err(
-            FunctionCallError::DeniedToModel(_) | FunctionCallError::RequiredOperationBlocked(_),
-        ) => ToolDispatchOutcome::Blocked,
+        Err(FunctionCallError::RequiredOperationBlocked(_)) => ToolDispatchOutcome::Blocked,
         Err(FunctionCallError::Structured(failure)) => match failure.code {
             codex_protocol::tool_failure::ToolFailureCode::PermissionDenied
             | codex_protocol::tool_failure::ToolFailureCode::RequiredOperationBlocked => ToolDispatchOutcome::Blocked,
@@ -189,8 +187,7 @@ impl Drop for ToolCallTimingGuard {
         // but only queue overflow events; never wait for the archive writer.
         let completed_at = TokioInstant::now();
         // Snapshot once so concurrent boundary updates cannot make one event
-        // internally inconsistent. Keep the legacy dispatch field as a
-        // compatibility alias for parallel-gate wait.
+        // internally inconsistent.
         let (snapshot, source_label) = match self.tool_source {
             TurnTimingToolCallSource::Direct => (self.timing.snapshot(completed_at), "direct"),
             TurnTimingToolCallSource::CodeMode => (self.timing.snapshot_for_nested_result(completed_at), "code_mode"),
@@ -211,7 +208,6 @@ impl Drop for ToolCallTimingGuard {
             );
             crate::session::turn::reconcile_turn_progress_event(
                 turn_timing_state,
-                1,
                 "tool lifecycle completion",
             );
         }
@@ -242,14 +238,7 @@ impl Drop for ToolCallTimingGuard {
             first_poll_to_handler_entry_ms = snapshot
                 .first_poll_to_handler_entry_ms
                 ,
-            dispatch_duration_ms = snapshot.parallel_gate_wait_ms,
             handler_duration_ms = snapshot.handler_duration_ms,
-            workspace_evidence_before_ms = snapshot.workspace_evidence_before_ms,
-            workspace_evidence_before_cache_hit = snapshot
-                .workspace_evidence_before_cache_hit
-                ,
-            workspace_evidence_before_timed_out_git_dependencies =
-                ?snapshot.workspace_evidence_before_timed_out_git_dependencies,
             workspace_evidence_after_ms = snapshot.workspace_evidence_after_ms,
             pre_tool_hook_ms = snapshot.pre_tool_hook_ms,
             post_tool_hook_ms = snapshot.post_tool_hook_ms,

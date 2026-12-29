@@ -3,7 +3,6 @@
 mod unexpected_status;
 mod usage_limit;
 
-use codex_network_types::RetryAfter;
 use http::StatusCode;
 use thiserror::Error;
 
@@ -45,8 +44,6 @@ pub enum WebsocketRecoveryReason {
 #[derive(Debug, Default)]
 pub struct ResponseStreamFailed {
     pub message: String,
-    pub status: Option<StatusCode>,
-    pub request_id: Option<String>,
     /// The provider went silent beyond the idle or model-progress deadline.
     /// Silence provides no evidence that a dispatched request can be retried.
     pub idle_timeout: bool,
@@ -60,35 +57,13 @@ pub struct ResponseStreamFailed {
     pub close_code: Option<u16>,
 }
 
-fn request_id_suffix(request_id: Option<&str>) -> String {
-    request_id.map(|id| format!(", request id: {id}")).unwrap_or_default()
-}
-
 impl std::fmt::Display for ResponseStreamFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Error while reading the server response: {}{}",
+            "Error while reading the server response: {}",
             self.message,
-            request_id_suffix(self.request_id.as_deref())
         )
     }
 }
 
-#[derive(Debug)]
-pub struct RetryLimitReachedError {
-    pub retry_after: Option<RetryAfter>,
-    pub status: StatusCode,
-    pub request_id: Option<String>,
-}
-
-impl std::fmt::Display for RetryLimitReachedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "exceeded retry limit, last status: {}{}",
-            self.status,
-            request_id_suffix(self.request_id.as_deref())
-        )
-    }
-}

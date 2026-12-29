@@ -86,7 +86,7 @@ impl TurnTimingState {
     }
 
     /// The owner supplies an observed Instant, not a duration subtracted from a
-    /// later timestamp. A foreign/pre-turn clock observation stays unavailable.
+    /// later timestamp. An observation from before the turn stays unavailable.
     pub fn record_artifact_recovery(
         &self,
         call: &str,
@@ -98,9 +98,7 @@ impl TurnTimingState {
         if state.completed_snapshot.is_some() { return; }
         let elapsed_at = |instant| {
             let start = state.started_sample?;
-            (self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id()))
-                .then(|| codex_protocol::timing::process_monotonic_ns_at(instant))
-                .flatten()?
+            codex_protocol::timing::process_monotonic_ns_at(instant)?
                 .checked_sub(start.time.monotonic_ns)
         };
         let start_ns = elapsed_at(started);
@@ -125,7 +123,7 @@ impl TurnTimingState {
             "event_id":event_id, "call_id":call,
             "after_request_id":preceding,
             "mechanism":"artifact_retrieval", "start_ms":start_ns.map(u128_to_u64_ms), "end_ms":end_ms,
-            "clock_id":self.clock.domain_id(), "facts":facts,
+            "clock_id":codex_protocol::timing::process_clock_domain_id(), "facts":facts,
             "evidence_ref":format!("native:artifact-recovery:{call}")
         }));
         drop(state);

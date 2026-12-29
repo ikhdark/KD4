@@ -62,9 +62,6 @@ pub(super) fn start_session_telemetry(
         startup_model_info.resolved_context_window(),
         startup_model_info.auto_compact_token_limit(),
         config.permissions.approval_policy.value(),
-        config
-            .permissions
-            .legacy_sandbox_policy(session_configuration.cwd().as_path()),
         mcp_servers.keys().map(String::as_str).collect(),
     );
     session_telemetry

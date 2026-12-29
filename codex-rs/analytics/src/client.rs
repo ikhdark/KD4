@@ -1,7 +1,5 @@
 //! The AnalyticsEventsClient facade that turns calls into facts.
 
-#[cfg(debug_assertions)]
-pub(crate) mod capture;
 mod delivery;
 mod queue;
 mod rpc;
@@ -11,9 +9,6 @@ use crate::facts::CustomAnalyticsFact;
 use crate::facts::HookRunFact;
 use crate::facts::HookRunInput;
 use crate::facts::PluginInstallFailedInput;
-use crate::facts::PluginInstallRequested;
-use crate::facts::PluginInstallRequestedInput;
-use crate::facts::PluginInstallSource;
 use crate::facts::PluginState;
 use crate::facts::PluginStateChangedInput;
 use crate::facts::SubAgentThreadStartedInput;
@@ -23,20 +18,15 @@ use crate::facts::TurnDeliveryFact;
 use crate::facts::TurnProfileFact;
 use crate::facts::TurnResolvedConfigFact;
 use crate::facts::TurnTokenUsageFact;
-use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_plugin::PluginId;
 use codex_plugin::PluginTelemetryMetadata;
 use std::sync::Arc;
 pub(crate) use queue::AnalyticsEventsQueue;
-use delivery::AnalyticsEventsDestination;
 use queue::AnalyticsPermit;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
-
-#[cfg(debug_assertions)]
-const CLIENT_TARGET: &str = module_path!();
 
 #[derive(Clone)]
 pub struct AnalyticsEventsClient {
@@ -48,22 +38,15 @@ impl AnalyticsEventsClient {
         auth_manager: Arc<AuthManager>,
         base_url: String,
         analytics_enabled: Option<bool>,
-        http_client_factory: HttpClientFactory,
     ) -> Self {
         Self {
             queue: (analytics_enabled != Some(false)).then(|| {
-                let destination = AnalyticsEventsDestination::from_base_url(base_url);
                 AnalyticsEventsQueue::new(
                     Arc::clone(&auth_manager),
-                    destination,
-                    http_client_factory,
+                    base_url,
                 )
             }),
         }
-    }
-
-    pub fn disabled() -> Self {
-        Self { queue: None }
     }
 
     pub fn track_subagent_thread_started(&self, input: SubAgentThreadStartedInput) {
@@ -89,19 +72,6 @@ impl AnalyticsEventsClient {
         permit.send(AnalyticsFact::Custom(CustomAnalyticsFact::PluginUsed(
             crate::facts::PluginUsedInput { tracking, plugin },
         )));
-    }
-
-    pub fn track_plugin_install_requested(
-        &self,
-        tracking: TrackEventsContext,
-        request: PluginInstallRequested,
-    ) {
-        self.record_fact(AnalyticsFact::Custom(
-            CustomAnalyticsFact::PluginInstallRequested(PluginInstallRequestedInput {
-                tracking,
-                request,
-            }),
-        ));
     }
 
     pub fn track_compaction(&self, event: crate::facts::CodexCompactionEvent) {
@@ -180,13 +150,11 @@ impl AnalyticsEventsClient {
     pub fn track_plugin_install_failed(
         &self,
         plugin: PluginTelemetryMetadata,
-        source: PluginInstallSource,
         error_type: String,
     ) {
         self.record_fact(AnalyticsFact::Custom(
             CustomAnalyticsFact::PluginInstallFailed(PluginInstallFailedInput {
                 plugin,
-                source,
                 error_type,
             }),
         ));

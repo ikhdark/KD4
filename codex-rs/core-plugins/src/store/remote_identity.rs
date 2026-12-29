@@ -55,7 +55,7 @@ impl PluginStore {
         if manifest.name != plugin_id.plugin_name() {
             return None;
         }
-        // Legacy cache entries can omit manifest.version.
+        // A plugin manifest can omit its version.
         manifest
             .version
             .or_else(|| (version != DEFAULT_PLUGIN_VERSION).then_some(version))

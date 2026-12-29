@@ -23,9 +23,8 @@ pub(super) fn new_contents_from_chunks(
     path: &PathUri,
     original_contents: &str,
     chunks: &[UpdateFileChunk],
-    hunk_ordinal: Option<usize>,
 ) -> std::result::Result<String, ApplyPatchError> {
-    new_contents_from_prepared(path, &PreparedSource::new(original_contents), chunks, hunk_ordinal)
+    new_contents_from_prepared(path, &PreparedSource::new(original_contents), chunks, None)
 }
 
 pub(super) struct PreparedSource<'a> {

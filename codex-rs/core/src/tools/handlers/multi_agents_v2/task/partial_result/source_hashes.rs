@@ -10,15 +10,14 @@ use crate::session::step_context::StepContext;
 use crate::tools::handlers::argument_refusal;
 
 const UNRESOLVED_SOURCE: &str = concat!(
-    "expected a unique non-invalidated Code Mode read for this path under cwd and source_sha256 prefix (12–63 hex digits) in this worker turn, ",
+    "expected a unique Code Mode read for this path under cwd and source_sha256 prefix (12–63 hex digits) in this worker turn, ",
     "or the original full 64-digit SHA-256.",
 );
 
-fn refusal(index: usize) -> FunctionCallError {
-    argument_refusal(
-        format!("{}: result.sources[{index}]: {UNRESOLVED_SOURCE}", super::PUBLISH_TOOL),
-        super::PARTIAL_VALIDATION,
-    )
+fn refusal(index: usize, source: &PartialResultSource) -> FunctionCallError {
+    let problem = source.hash_problem().unwrap_or_default();
+    let detail = format!("result.sources[{index}] ({:.200}): sha256 {problem}; {UNRESOLVED_SOURCE}", source.identity);
+    argument_refusal(super::super::refusal(super::PUBLISH_TOOL, detail), super::PARTIAL_VALIDATION)
 }
 
 pub(super) async fn expand(
@@ -34,22 +33,22 @@ pub(super) async fn expand(
     };
     let thread = session.thread_id.to_string();
     if bound_thread != Some(thread.as_str()) {
-        return Err(refusal(first));
+        return Err(refusal(first, &sources[first]));
     }
-    let environment = step.environments.primary().ok_or_else(|| refusal(first))?;
+    let environment = step.environments.primary().ok_or_else(|| refusal(first, &sources[first]))?;
     let mut prefixes = Vec::new();
     let mut targets = Vec::new();
     for (index, source) in sources.iter().enumerate().skip(first) {
         if is_sha256_hex(&source.sha256) {
             continue;
         }
-        let prefix = SourceHashRef::parse(&source.sha256).map_err(|_| refusal(index))?;
-        let uri = environment.cwd().join(&source.identity).map_err(|_| refusal(index))?;
+        let prefix = SourceHashRef::parse(&source.sha256).map_err(|_| refusal(index, source))?;
+        let uri = environment.cwd().join(&source.identity).map_err(|_| refusal(index, source))?;
         // External HTML can describe rendered text instead of the file.
         if !uri.to_abs_path().is_ok_and(|path| {
             path.as_path().starts_with(environment.native_cwd().as_path())
         }) {
-            return Err(refusal(index));
+            return Err(refusal(index, source));
         }
         prefixes.push((uri.to_string(), prefix.as_str().to_owned()));
         targets.push(index);
@@ -58,9 +57,8 @@ pub(super) async fn expand(
     let hashes = history.tool_history_state_ref().resolve_worker_read_hashes(
         &thread,
         &step.turn.sub_id,
-        &environment.environment_id,
         &prefixes,
-    ).map_err(|index| refusal(targets[index]))?;
+    ).map_err(|index| refusal(targets[index], &sources[targets[index]]))?;
     for (index, hash) in targets.into_iter().zip(hashes) {
         sources[index].sha256 = hash;
     }

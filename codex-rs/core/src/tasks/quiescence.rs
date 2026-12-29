@@ -140,7 +140,7 @@ impl Session {
         self: &Arc<Self>,
         finalization: &mut TerminalFinalization,
         turn_context: &Arc<TurnContext>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Vec<String>) {
         let requires_abort_cleanup = matches!(
             finalization.outcome,
             TurnTerminalOutcome::Aborted(_) | TurnTerminalOutcome::WorkerJoinFailed(_)
@@ -177,18 +177,20 @@ impl Session {
         };
         // Enqueue owned descendant stops alongside worker quiescence, before
         // history, command cleanup, and extension callbacks can stall it.
-        tokio::join!(
+        let ((), stopped_agents) = tokio::join!(
             quiesce_turn_tasks(&mut finalization.task, requires_abort_cleanup),
             async {
                 if interrupted {
                     // Reparented/detached and earlier-turn children are
                     // outside this turn's ownership fence.
-                    self.interrupt_turn_owned_agents(turn_context, false).await;
+                    self.interrupt_turn_owned_agents(turn_context, false).await
                 } else if known_fatal_error {
-                    self.interrupt_spawned_agents_after_failed_turn(turn_context).await;
+                    self.interrupt_spawned_agents_after_failed_turn(turn_context).await
+                } else {
+                    Vec::new()
                 }
             },
         );
-        (requires_abort_cleanup, known_fatal_error)
+        (requires_abort_cleanup, known_fatal_error, stopped_agents)
     }
 }

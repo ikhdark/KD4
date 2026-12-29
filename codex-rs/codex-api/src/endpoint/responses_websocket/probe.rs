@@ -4,7 +4,6 @@ use super::ResponsesWebsocketClient;
 use super::pump::WsReceiveFailure;
 use crate::error::ApiError;
 use codex_http_client::TransportError;
-use codex_http_client::HttpClientFactory;
 use http::HeaderMap;
 use http::StatusCode;
 use std::time::Duration;
@@ -130,7 +129,6 @@ impl ResponsesWebsocketClient {
     /// bound the entire probe, including its post-upgrade observation.
     pub async fn probe_handshake_with_deadline(
         &self,
-        http_client_factory: &HttpClientFactory,
         extra_headers: HeaderMap,
         default_headers: HeaderMap,
         immediate_close_timeout: Duration,
@@ -138,7 +136,6 @@ impl ResponsesWebsocketClient {
     ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
         let connected = self
             .handshake(
-                http_client_factory,
                 extra_headers,
                 default_headers,
                 /*turn_state*/ None,

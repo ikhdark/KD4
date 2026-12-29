@@ -75,7 +75,7 @@ pub(in crate::tools) async fn authorize_bound_typed_tool_call(
     // Inherited tool permissions are intersected with the immutable assignment.
     // An authorized tool call is meaningful progress, not just liveness.
     let heartbeated = coordinator
-        .heartbeat_typed_actor_binding(&binding, /*progress*/ true)
+        .heartbeat_typed_actor_binding(&binding)
         .await
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(

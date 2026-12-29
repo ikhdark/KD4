@@ -12,7 +12,7 @@ use ts_rs::TS;
 #[ts(export_to = "v2/")]
 pub struct TurnFinalAnswer {
     pub message: Option<AcceptedFinalMessage>,
-    /// Absent in older records. Final-specific observations, not task acceptance.
+    /// Final-specific observations, not task acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tail: Option<TurnFinalTail>,
@@ -54,35 +54,6 @@ pub struct TurnFinalTail {
     /// user obligation or external evidence source was reconciled.
     #[ts(type = "number | null")]
     pub reconciled_host_ms: Option<u64>,
-    /// Unknown unless an authoritative task oracle supplies required evidence;
-    /// never substitute the most recent tool, status call, or plan completion.
-    pub required_evidence: Option<TurnRequiredEvidenceFrontier>,
-    /// Requires a capable native client. Server writer receipts are NOT render
-    /// acknowledgments and cannot populate this field.
-    pub native_render_ack: Option<TurnFinalRenderAck>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnRequiredEvidenceFrontier {
-    pub provenance: String,
-    pub source_snapshot: String,
-    /// Oracle-owned references; not final-answer prose.
-    pub result_ids: Vec<String>,
-    #[ts(type = "number")]
-    pub available_host_ms: u64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnFinalRenderAck {
-    pub client_id: String,
-    pub canonical_sha256: String,
-    pub clock_domain: String,
-    #[ts(type = "number")]
-    pub rendered_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -100,6 +71,7 @@ pub struct AcceptedFinalMessage {
 #[ts(export_to = "v2/")]
 pub enum AcceptedFinalMessageOrigin {
     AssistantFinal,
-    LegacyUnphased,
-    Plan,
+    /// Text of a model that names no message phase.
+    #[serde(rename = "legacy_unphased")]
+    Unphased,
 }

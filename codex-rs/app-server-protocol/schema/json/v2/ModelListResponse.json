@@ -39,14 +39,6 @@
     },
     "Model": {
       "properties": {
-        "additionalSpeedTiers": {
-          "default": [],
-          "description": "Deprecated: use `serviceTiers` instead.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
         "availabilityNux": {
           "anyOf": [
             {
@@ -226,19 +218,10 @@
     "ModelUpgradeInfo": {
       "properties": {
         "migrationMarkdown": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "model": {
           "type": "string"
-        },
-        "modelLink": {
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "retirementAt": {
           "default": null,
@@ -250,15 +233,10 @@
             "integer",
             "null"
           ]
-        },
-        "upgradeCopy": {
-          "type": [
-            "string",
-            "null"
-          ]
         }
       },
       "required": [
+        "migrationMarkdown",
         "model"
       ],
       "type": "object"

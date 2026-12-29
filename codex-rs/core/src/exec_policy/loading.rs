@@ -121,6 +121,9 @@ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy,
             })?;
     }
 
+    if parser.declares_network_rules() {
+        return Err(ExecPolicyError::UnsupportedNetworkRules);
+    }
     let policy = parser.build();
     tracing::debug!(target: "codex_core::exec_policy", "loaded rules from {} files", policy_paths.len());
     tracing::trace!(target: "codex_core::exec_policy", rules = ?policy, "exec policy rules loaded");
@@ -129,9 +132,6 @@ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy,
         Some(requirements_policy) => policy.merge_requirements(requirements_policy.as_ref()),
         None => policy,
     };
-    if !policy.network_rules().is_empty() {
-        return Err(ExecPolicyError::UnsupportedNetworkRules);
-    }
     Ok(policy)
 }
 

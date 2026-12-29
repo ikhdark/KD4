@@ -5,13 +5,13 @@ use super::INVENTORY_ID_PREFIX;
 use super::InventoryDisposition;
 use super::InventoryItem;
 use super::InventoryStatus;
-use super::InventoryUpdate;
 use super::PlanLineage;
 use super::PlanRequirement;
-use super::PlanScopeInputs;
 use super::PlanStore;
 use super::StagedPlanUpdate;
+pub(super) use codex_protocol::plan_tool::DELEGATION_ID_PREFIX;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::plan_tool::delegation_requirement;
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
@@ -22,9 +22,6 @@ use codex_agent_task_store::FollowupStatus;
 use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
-
-const PARENT_OWNS_REMAINDER: &str =
-    "the parent still owns unassigned work and any work left by failed, partial, or canceled attempts.";
 
 fn delegation_id(turn_id: &str, call_id: &str) -> Result<String, serde_json::Error> {
     let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
@@ -49,7 +46,7 @@ impl PlanLineage {
         &'a self, sender_thread_id: &'a str,
     ) -> impl Iterator<Item = (&'a str, &'a PlanSpawnBinding)> {
         self.delegations().filter_map(move |(key, row)| {
-            if Self::requirement_completed(row) || self.authorized_supersession(key).is_some() {
+            if Self::requirement_completed(row) || self.is_withdrawn(key) {
                 return None;
             }
             let item = row.inventory.as_ref()?;
@@ -101,7 +98,7 @@ impl PlanStore {
         let unavailable = || std::io::Error::other("no unbound open spawn coverage for this dispatch");
         let item = Arc::make_mut(&mut next.lineage).requirements.get_mut(&key)
             .filter(|row| !PlanLineage::requirement_completed(row)
-                && current.lineage.authorized_supersession(&key).is_none())
+                && !current.lineage.is_withdrawn(&key))
             .and_then(|row| row.inventory.as_mut())
             .filter(|item| !item.native_followup && item.spawn.is_none())
             .ok_or_else(unavailable)?;
@@ -126,7 +123,7 @@ impl PlanStore {
         evidence: &str,
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         let (id, staged) = self.stage_delegation_coverage(
-            &binding.turn_id, &binding.call_id, Default::default(), Some(evidence),
+            &binding.turn_id, &binding.call_id, Some(evidence),
         ).await?;
         // The lineage can change between initial selection and publication.
         Ok(staged.filter(|update| update.current.lineage.requirements
@@ -134,19 +131,17 @@ impl PlanStore {
             .and_then(|row| row.inventory.as_ref()?.spawn.as_ref()) == Some(binding)))
     }
 
-    /// Distinguish opening a row from retrying its publication. Even a retry
-    /// can have a staged edit, e.g. to retain another authenticated input pin.
+    /// Distinguish opening a row from retrying its publication.
     pub async fn stage_delegation_dispatch(
         &self,
         turn_id: &str,
         call_id: &str,
-        inputs: PlanScopeInputs,
         native_followup: bool,
     ) -> std::io::Result<(String, bool, Option<StagedPlanUpdate<'_>>)> {
         let (id, staged) = if native_followup {
-            self.stage_typed_followup_coverage(turn_id, call_id, inputs).await?
+            self.stage_typed_followup_coverage(turn_id, call_id).await?
         } else {
-            self.stage_delegation_coverage(turn_id, call_id, inputs, None).await?
+            self.stage_delegation_coverage(turn_id, call_id, None).await?
         };
         let key = format!("{INVENTORY_ID_PREFIX}{id}");
         let unchanged;
@@ -159,11 +154,11 @@ impl PlanStore {
         };
         let prior = before.lineage.requirements.get(&key);
         // Only a follow-up has a durable, exact retry identity. The task store
-        // must confirm that binding before even a legacy row can be reused.
+        // must confirm that binding before the row can be reused.
         if let Some(row) = prior
-            && (!native_followup || row.inventory.as_ref().is_none_or(|item| item.spawn.is_some())
+            && (row.inventory.as_ref().is_none_or(|item| !item.native_followup)
                 || PlanLineage::requirement_completed(row)
-                || before.lineage.authorized_supersession(&key).is_some())
+                || before.lineage.is_withdrawn(&key))
         {
             return Err(std::io::Error::other("delegation call already owns coverage; no new dispatch was admitted"));
         }
@@ -175,35 +170,18 @@ impl PlanStore {
         &self,
         turn_id: &str,
         call_id: &str,
-        inputs: PlanScopeInputs,
         verified_evidence: Option<&str>,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         let outcome = verified_evidence.map_or(DispatchOutcome::Open, DispatchOutcome::Delivered);
-        self.stage_delegation(turn_id, call_id, inputs, outcome, false).await
-    }
-
-    /// Resolve existing delegation IDs with the same alias precedence as
-    /// inventory reconciliation. Used for pre-marker durable rows.
-    pub async fn closing_delegation_ids(&self, update: &InventoryUpdate) -> Vec<String> {
-        let current = self.current.lock().await;
-        let requirements = &current.lineage.requirements;
-        update.dispositions.iter().filter(|row| row.status.closes()).filter_map(|row| {
-            let key = PlanLineage::existing_inventory_key(requirements, &row.id).ok()?;
-            if !requirements.get(&key).is_some_and(|row| row.inventory.is_some()) {
-                return None;
-            }
-            key.strip_prefix(INVENTORY_ID_PREFIX)
-                .filter(|id| id.starts_with(DELEGATION_ID_PREFIX)).map(str::to_owned)
-        }).collect()
+        self.stage_delegation(turn_id, call_id, outcome, false).await
     }
 
     pub async fn stage_typed_followup_coverage(
         &self,
         turn_id: &str,
         call_id: &str,
-        inputs: PlanScopeInputs,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
-        self.stage_delegation(turn_id, call_id, inputs, DispatchOutcome::Open, true).await
+        self.stage_delegation(turn_id, call_id, DispatchOutcome::Open, true).await
     }
 
     /// Settle only a fresh dispatch that its owner knows never launched.
@@ -215,7 +193,7 @@ impl PlanStore {
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         // The dispatch owner verified that nothing was delegated. This settles
         // only its coverage row; a model's not_applicable never settles work.
-        self.stage_delegation(turn_id, call_id, Default::default(), DispatchOutcome::Unlaunched(evidence), false).await
+        self.stage_delegation(turn_id, call_id, DispatchOutcome::Unlaunched(evidence), false).await
     }
 
     /// Non-admission proves nothing about a different owner restored by rollback.
@@ -226,7 +204,7 @@ impl PlanStore {
         evidence: &str,
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         let (id, staged) = self.stage_delegation(
-            turn_id, call_id, Default::default(), DispatchOutcome::Unlaunched(evidence), true,
+            turn_id, call_id, DispatchOutcome::Unlaunched(evidence), true,
         ).await?;
         Ok(staged.filter(|update| update.current.lineage.requirements
             .get(&format!("{INVENTORY_ID_PREFIX}{id}"))
@@ -243,7 +221,7 @@ impl PlanStore {
         evidence: &str,
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         self.stage_delegation(
-            turn_id, call_id, Default::default(), DispatchOutcome::Delivered(evidence), true,
+            turn_id, call_id, DispatchOutcome::Delivered(evidence), true,
         ).await.map(|(_, staged)| staged)
     }
 
@@ -251,7 +229,6 @@ impl PlanStore {
         &self,
         turn_id: &str,
         call_id: &str,
-        inputs: PlanScopeInputs,
         outcome: DispatchOutcome<'_>,
         native_followup: bool,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
@@ -267,56 +244,33 @@ impl PlanStore {
         if verified_evidence.is_some() && current.lineage.requirements.get(&key).is_none_or(|row| {
             // The two native settlement paths must not cross ownership.
             row.inventory.as_ref().is_some_and(|item| {
-                if native_followup { item.spawn.is_some() } else { item.native_followup }
+                item.native_followup != native_followup
             })
         }) {
             return Ok((id, None));
         }
-        // Resolve authentic request-pin identities without detaching lineage.
-        // An already retained pin never reopens or replaces the prior row.
-        let missing_pins = inputs.initial_pins.into_iter()
-            .filter_map(|pin| Some((pin.text, pin.source?)))
-            .filter_map(|(text, source)| match PlanLineage::input_id(&text, &source) {
-                Ok(pin_id) if current.lineage.requirements.contains_key(&pin_id) => None,
-                Ok(pin_id) => Some(Ok((pin_id, text, source))),
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         if current.durably_published
-            && missing_pins.is_empty()
             && current.lineage.requirements.get(&key).is_some_and(|requirement| {
-                (!native_followup || requirement.inventory.as_ref().is_some_and(|row| row.native_followup))
-                    && (verified_evidence.is_none() || PlanLineage::requirement_completed(requirement)
-                        || current.lineage.authorized_supersession(&key).is_some() || requirement.inventory.is_none())
+                verified_evidence.is_none() || PlanLineage::requirement_completed(requirement)
+                    || current.lineage.is_withdrawn(&key) || requirement.inventory.is_none()
             })
         {
             return Ok((id, None));
         }
         let mut next = current.clone();
-        // Creating a plan here must not suppress the first-plan anchor for the
-        // user's original scope, including parts not assigned to any worker.
-        for (pin_id, text, source) in missing_pins {
-            Arc::make_mut(&mut next.lineage).retain_identified_input(pin_id, text, source);
-        }
-        let retired = next.lineage.authorized_supersession(&key).is_some();
+        let withdrawn = next.lineage.is_withdrawn(&key);
         let requirement = Arc::make_mut(&mut next.lineage).requirements.entry(key).or_insert_with(|| PlanRequirement {
-            text: format!(
-                "Reconcile delegation from call {call_id:?}: {PARENT_OWNS_REMAINDER}"
-            ),
+            text: delegation_requirement(call_id),
             status: StepStatus::Pending,
             source: None,
-            superseded_reason: None,
             inventory: Some(InventoryItem { native_followup, ..Default::default() }),
         });
-        if native_followup && let Some(item) = requirement.inventory.as_mut() {
-            item.native_followup = true;
-        }
         // A provisional blocked or unverified disposition still leaves this
         // row open. A final export can settle it without rewriting a closed
-        // disposition or an accepted supersession.
+        // disposition or a withdrawal.
         if let Some(evidence) = verified_evidence
             && !PlanLineage::requirement_completed(requirement)
-            && !retired
+            && !withdrawn
         {
             if matches!(outcome, DispatchOutcome::Unlaunched(_))
                 && let Some(item) = requirement.inventory.as_mut()
@@ -326,8 +280,6 @@ impl PlanStore {
             requirement.record_inventory_disposition(InventoryDisposition {
                 status: InventoryStatus::Verified,
                 evidence: evidence.to_string(),
-                validation_receipt_id: None,
-                worker_proof: None,
             }, false);
         }
         let settled = verified_evidence.map(|_| format!("{INVENTORY_ID_PREFIX}{id}"));
@@ -335,8 +287,6 @@ impl PlanStore {
     }
 
 }
-
-pub(super) const DELEGATION_ID_PREFIX: &str = "host-delegation-";
 
 /// Advisory observations for one plan response. The plan and task store
 /// retain independent authority; this projection never settles their rows.

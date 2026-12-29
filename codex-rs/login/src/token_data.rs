@@ -81,13 +81,6 @@ impl std::fmt::Debug for IdTokenInfo {
 }
 
 impl IdTokenInfo {
-    pub fn is_workspace_account(&self) -> bool {
-        matches!(
-            self.chatgpt_plan_type,
-            Some(PlanType::Known(plan)) if plan.is_workspace_account()
-        )
-    }
-
     pub fn is_fedramp_account(&self) -> bool {
         self.chatgpt_account_is_fedramp
     }
@@ -179,7 +172,7 @@ pub(crate) fn jwt_auth_claims(jwt: &str) -> serde_json::Map<String, serde_json::
 pub(crate) fn access_token_expiration(
     token: &str,
 ) -> Result<Option<DateTime<Utc>>, IdTokenInfoError> {
-    // Opaque legacy tokens have no JWT claims; reject malformed compact tokens.
+    // Opaque tokens have no JWT claims; reject malformed compact tokens.
     if !token.contains('.') {
         return Ok(None);
     }

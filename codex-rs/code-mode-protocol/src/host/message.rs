@@ -18,7 +18,6 @@ use super::WireWaitOutcome;
 use super::WireWaitRequest;
 use crate::CancellationCause;
 pub use hello::ClientHello;
-pub use hello::ClientHelloError;
 pub use hello::HandshakeRejectReason;
 pub use hello::HostHello;
 
@@ -75,8 +74,6 @@ pub enum HostToClient {
         ///
         /// Without it the receiving peer cannot tell a runtime deadline from a
         /// user interrupt and would report every cancellation the same way.
-        /// Absent from peers that predate this field.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<CancellationCause>,
     },
     #[serde(rename = "cell/nestedParentJoined")]
@@ -119,17 +116,11 @@ pub enum HostRequest {
     Terminate {
         session_id: SessionId,
         cell_id: WireCellId,
-        /// Only an ordinary turn interrupt is forwarded. Legacy requests omit it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Only an ordinary turn interrupt is forwarded.
         interrupt_cause: Option<CancellationCause>,
     },
     #[serde(rename = "session/shutdown")]
     ShutdownSession { session_id: SessionId },
-}
-
-impl HostRequest {
-    /// Older hosts reject unknown request fields, so negotiate before sending the cause.
-    pub const INTERRUPT_CAUSE_CAPABILITY: &str = "cell-interrupt-cause-v1";
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -150,12 +141,6 @@ pub enum HostResponse {
 pub enum DelegateRequest {
     #[serde(rename = "tool/invoke")]
     InvokeTool { invocation: WireNestedToolCall },
-    #[serde(rename = "notification/send")]
-    Notify {
-        call_id: String,
-        cell_id: WireCellId,
-        text: String,
-    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -163,8 +148,6 @@ pub enum DelegateRequest {
 pub enum DelegateResponse {
     #[serde(rename = "tool/result")]
     ToolResult { result: JsonValue },
-    #[serde(rename = "notification/delivered")]
-    NotificationDelivered {},
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]

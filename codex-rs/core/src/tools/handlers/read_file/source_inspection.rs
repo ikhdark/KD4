@@ -70,13 +70,11 @@ pub(in crate::tools::handlers) async fn completed_source_inspection_evidence(
     {
         return Ok(None);
     }
-    let Some(path) = source.start.canonical_path() else { return Ok(None); };
+    let path = source.start.canonical_path();
     // A retained snapshot is historical. Reuse the authorized filesystem owner
     // only once full acquisition is possible, never once per partial page.
     let arguments = json!({"path":path}).to_string();
-    if invocation.step_context.environments.primary()
-        .is_none_or(|environment| environment.environment_id != source.environment_id)
-        || !current_file_fingerprint(&invocation.step_context, &arguments, Some(path)).await
+    if !current_file_fingerprint(&invocation.step_context, &arguments, Some(path)).await
         .is_some_and(|(hash, size)| hash == sha256 && size == bytes)
     {
         return Err(SOURCE_CHANGED_BEFORE_INSPECTION.into());

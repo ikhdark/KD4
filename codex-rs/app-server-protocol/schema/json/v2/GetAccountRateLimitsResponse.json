@@ -310,7 +310,7 @@
           "$ref": "#/definitions/RateLimitSnapshot"
         }
       ],
-      "description": "Backward-compatible single-bucket view; mirrors the historical payload."
+      "description": "The bucket the account is charged in first."
     },
     "rateLimitsByLimitId": {
       "additionalProperties": {

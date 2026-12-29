@@ -48,9 +48,7 @@ impl CloudConfigBundleService {
             let rejected_auth = auth.clone();
             let (completed_recovery, recovery) = tokio::spawn(async move {
                 let result = match rejected_revision {
-                    Some(revision) => owned_recovery
-                        .next_with_auth_revision(revision, Some(&rejected_auth))
-                        .await,
+                    Some(revision) => owned_recovery.next_with_auth_revision(revision).await,
                     None => owned_recovery.next_with_auth(&rejected_auth).await,
                 };
                 (owned_recovery, result)

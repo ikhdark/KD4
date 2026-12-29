@@ -18,7 +18,7 @@ pub(super) struct ToolCallClassification {
 #[derive(Clone, Debug, Default)]
 pub(in crate::context_manager::history) struct ToolCallClassificationIndex {
     pub(super) source: Weak<Vec<ResponseItem>>,
-    // Function (including legacy shell) and custom occurrences are independent.
+    // Function and custom occurrences are independent.
     // Ambiguous owners cannot confer exemptions, but still protect exact claims.
     pending: [HashMap<String, ToolCallClassification>; 2],
 }
@@ -35,7 +35,7 @@ impl ToolCallClassificationIndex {
     }
 
     pub(super) fn observe(&mut self, item: &ResponseItem) -> ToolCallClassification {
-        let Some((kind, is_call, id)) = crate::tool_occurrence::history_identity(item) else {
+        let Some((kind, is_call, id)) = crate::tool_occurrence::identity(item) else {
             return ToolCallClassification::default();
         };
         let Some(pending) = self.pending.get_mut(usize::from(kind)) else {
@@ -62,7 +62,7 @@ impl ToolCallClassificationIndex {
     // Workspace-evidence preparation is a preview; only recording consumes
     // the occurrence, so recording the same item observes the same budget.
     pub(super) fn output_class(&self, item: &ResponseItem) -> ToolCallClassification {
-        let Some((kind, false, id)) = crate::tool_occurrence::history_identity(item) else {
+        let Some((kind, false, id)) = crate::tool_occurrence::identity(item) else {
             return ToolCallClassification::default();
         };
         self.pending.get(usize::from(kind))

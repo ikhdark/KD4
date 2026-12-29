@@ -1,7 +1,6 @@
 //! Owns the sandbox-mode requirement, including its per-host override.
 
 use codex_protocol::config_types::SandboxMode;
-use codex_protocol::models::PermissionProfile;
 use serde::Deserialize;
 use serde::Serialize;
 use wildmatch::WildMatchPattern;
@@ -59,28 +58,5 @@ impl ConfigRequirementsToml {
             return;
         };
         self.allowed_sandbox_modes = Some(matched_config.allowed_sandbox_modes.clone());
-    }
-}
-
-pub fn sandbox_mode_requirement_for_permission_profile(
-    permission_profile: &PermissionProfile,
-) -> SandboxModeRequirement {
-    match permission_profile {
-        PermissionProfile::Disabled => SandboxModeRequirement::DangerFullAccess,
-        PermissionProfile::External { .. } => SandboxModeRequirement::ExternalSandbox,
-        PermissionProfile::Managed { .. } => {
-            let file_system_policy = permission_profile.file_system_sandbox_policy();
-            if file_system_policy.has_full_disk_write_access() {
-                SandboxModeRequirement::DangerFullAccess
-            } else if file_system_policy
-                .entries
-                .iter()
-                .any(|entry| entry.access.can_write())
-            {
-                SandboxModeRequirement::WorkspaceWrite
-            } else {
-                SandboxModeRequirement::ReadOnly
-            }
-        }
     }
 }

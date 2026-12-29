@@ -5,7 +5,6 @@ use crate::agent::registry::AgentMetadata;
 use crate::agent::registry::AgentRegistry;
 use crate::agent::status::cold_agent_status_from_task;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
-use crate::codex_thread::ThreadConfigSnapshot;
 use crate::session::emit_subagent_session_started;
 use crate::thread_manager::ResumeThreadWithHistoryOptions;
 use crate::thread_manager::ThreadManagerState;
@@ -15,7 +14,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::InterAgentCommunication;
-use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
@@ -42,10 +40,8 @@ pub(crate) use listing::ListedAgent;
 pub(crate) use path_relations::agent_matches_prefix;
 pub(crate) use path_relations::agent_parent;
 pub(crate) use path_relations::is_ancestor_reference;
-pub(crate) use path_relations::is_self_or_descendant;
 pub(crate) use path_relations::is_strict_descendant;
 pub(crate) use spawn::ConsumedTypedSpawn;
-pub(crate) use spawn::LiveAgent;
 pub(crate) use spawn::PreparedTypedSpawn;
 pub(crate) use spawn::SpawnAgentOptions;
 use path_relations::descendant_suffix;
@@ -116,7 +112,8 @@ pub(crate) struct AgentControl {
     agent_execution_limiter: Arc<AgentExecutionLimiter>,
     /// Durable typed-task state shared by the root thread and all of its sub-agents.
     task_coordinator: AgentTaskCoordinator,
-    pub(crate) inherited_validation_context: Option<super::task_coordinator::ValidationTurnContext>,
+    /// The root turn this agent was started under, before its own first turn.
+    pub(crate) inherited_root_turn: Option<(String, String)>,
 }
 
 impl AgentControl {
@@ -134,7 +131,7 @@ impl AgentControl {
             cold_recovery_targets: Default::default(),
             agent_execution_limiter: Arc::new(AgentExecutionLimiter::new(child_capacity)),
             task_coordinator: Default::default(),
-            inherited_validation_context: None,
+            inherited_root_turn: None,
         }
     }
 
@@ -150,12 +147,6 @@ impl AgentControl {
         self.task_coordinator
             .initialize_metric_capacity(self.agent_execution_limiter.max_threads());
         self
-    }
-
-    /// Supply the proven legacy resume fallback without sharing control or
-    /// resource custody. Session initialization binds the routing tier later.
-    pub(crate) fn restore_session_id(&mut self, session_id: SessionId) {
-        self.session_id = session_id;
     }
 
     pub(crate) fn session_id(&self) -> SessionId {
@@ -377,19 +368,6 @@ impl AgentControl {
             current = parent;
         }
         Err(denied())
-    }
-
-    pub(crate) async fn get_agent_config_snapshot(
-        &self,
-        agent_id: ThreadId,
-    ) -> Option<ThreadConfigSnapshot> {
-        let Ok(state) = self.upgrade() else {
-            return None;
-        };
-        let Ok(thread) = state.get_thread(agent_id).await else {
-            return None;
-        };
-        Some(thread.config_snapshot().await)
     }
 
     /// Runtime grants remain owned by the live root, not copied into child config.

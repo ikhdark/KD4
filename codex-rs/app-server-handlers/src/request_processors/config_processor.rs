@@ -23,7 +23,6 @@ use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_core::ThreadManager;
 use codex_features::Feature;
 use codex_features::feature_for_key;
-use codex_features::user_settable_feature_for_key;
 use codex_plugin::PluginId;
 use futures::StreamExt;
 use serde_json::json;
@@ -44,7 +43,7 @@ fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>
                     .iter()
                     .any(|path| path.as_slice() == ["features", **feature_key])
         })
-        .filter_map(|feature_key| user_settable_feature_for_key(feature_key))
+        .filter_map(|feature_key| feature_for_key(feature_key))
         .collect()
 }
 
@@ -74,18 +73,8 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigReadParams,
     ) -> Result<ConfigReadResponse, JSONRPCErrorError> {
-        let explaining = params.explain_paths.is_some();
-        let (mut response, features) = self.config_manager.read(params).await.map_err(|err| {
-            match err {
-                ConfigManagerError::InvalidProvenance(message) => invalid_request(message),
-                // Loader and TOML validation errors can contain raw values and filenames.
-                _ if explaining => internal_error("configuration provenance is unavailable"),
-                _ => map_error(err),
-            }
-        })?;
-        if explaining {
-            return Ok(response);
-        }
+        let (mut response, features) =
+            self.config_manager.read(params).await.map_err(map_error)?;
         for feature_key in SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT {
             let Some(feature) = feature_for_key(feature_key) else {
                 continue;
@@ -209,7 +198,7 @@ impl ConfigRequestProcessor {
         let ExperimentalFeatureEnablementSetParams { mut enablement } = params;
         let mut invalid_keys = Vec::new();
         enablement.retain(|key, _| {
-            let valid = user_settable_feature_for_key(key).is_some()
+            let valid = feature_for_key(key).is_some()
                 && SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT.contains(&key.as_str());
             if !valid {
                 invalid_keys.push(key.clone());
@@ -226,7 +215,7 @@ impl ConfigRequestProcessor {
         }
         let refreshed_features = enablement
             .keys()
-            .filter_map(|name| user_settable_feature_for_key(name))
+            .filter_map(|name| feature_for_key(name))
             .collect::<Vec<_>>();
 
         // Resolve the fallible base configuration before publishing overrides.

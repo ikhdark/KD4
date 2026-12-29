@@ -7,7 +7,6 @@ use codex_config::default_project_root_markers;
 use codex_exec_server::ExecutorFileSystem;
 use codex_file_system::FindUpErrorPolicy;
 use codex_file_system::find_nearest_native_ancestor_with_markers;
-use codex_otel::MetricsClient;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
@@ -45,14 +44,13 @@ pub(super) struct ProjectDocCandidate {
 }
 
 pub(crate) struct ProjectInstructionsDiscovery {
-    pub(super) workspace: Option<EnvironmentProjectInstructionsDiscovery>,
+    pub(super) workspace: Option<WorkspaceInstructionsDiscovery>,
     /// Present once the root lookup established which directories it covers.
     pub(crate) nested_scope: Option<NestedScope>,
     pub(super) complete: bool,
 }
 
-pub(super) struct EnvironmentProjectInstructionsDiscovery {
-    pub(super) environment_id: String,
+pub(super) struct WorkspaceInstructionsDiscovery {
     pub(super) cwd: PathUri,
     pub(super) filesystem: Arc<dyn ExecutorFileSystem>,
     pub(super) result: io::Result<Vec<ProjectDocCandidate>>,
@@ -64,24 +62,6 @@ async fn covered_directories(
     cwd: &AbsolutePathBuf,
     fs: &dyn ExecutorFileSystem,
     project_root_markers: &[String],
-) -> io::Result<Vec<AbsolutePathBuf>> {
-    let metrics = codex_otel::global();
-    covered_directories_with_metrics(
-        config,
-        cwd,
-        fs,
-        project_root_markers,
-        metrics.as_ref(),
-    )
-    .await
-}
-
-async fn covered_directories_with_metrics(
-    config: &Config,
-    cwd: &AbsolutePathBuf,
-    fs: &dyn ExecutorFileSystem,
-    project_root_markers: &[String],
-    metrics: Option<&MetricsClient>,
 ) -> io::Result<Vec<AbsolutePathBuf>> {
     let reuse = match config.config_layer_stack.project_discovery() {
         None => ProjectDiscoveryReuse::Miss(DiscoveryOutcome::ContextUnavailable),
@@ -107,7 +87,7 @@ async fn covered_directories_with_metrics(
         ProjectDiscoveryReuse::Hit(_) => DiscoveryOutcome::BoundaryChanged,
         ProjectDiscoveryReuse::Miss(reason) => reason,
     };
-    DiscoveryConsumer::AgentsMd.record(metrics, outcome);
+    DiscoveryConsumer::AgentsMd.record(outcome);
     Ok(if let Some(root) = project_root {
         let mut dirs = Vec::new();
         let mut cursor = cwd.clone();
@@ -128,26 +108,12 @@ async fn covered_directories_with_metrics(
     })
 }
 
-pub(super) fn owned_candidate_filenames(config: &Config) -> Vec<String> {
-    project_doc_candidate_filenames(config)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
 /// The first existing candidate of one directory, in filename order.
 pub(super) async fn find_candidate(
     fs: &dyn ExecutorFileSystem,
-    candidate_filenames: &[String],
     directory: &AbsolutePathBuf,
 ) -> io::Result<Option<ProjectDocCandidate>> {
-    for name in candidate_filenames {
-        if name.contains('\0') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AGENTS.md candidate path contains a null character",
-            ));
-        }
+    for name in PROJECT_DOC_FILENAMES {
         let candidate = AbsolutePathBuf::try_resolve_literal_path_against_base(name, directory)?;
         let candidate = PathUri::from_abs_path(&candidate);
         match fs.get_metadata(&candidate).await {
@@ -168,15 +134,14 @@ pub(super) async fn find_candidate(
 
 pub(super) async fn find_candidates(
     fs: &dyn ExecutorFileSystem,
-    candidate_filenames: &[String],
     directories: &[AbsolutePathBuf],
 ) -> io::Result<Vec<ProjectDocCandidate>> {
     let directory_searches = directories
         .iter()
-        .map(|directory| find_candidate(fs, candidate_filenames, directory))
+        .map(|directory| find_candidate(fs, directory))
         .collect::<Vec<_>>();
     // Directories can be probed independently. `buffered` keeps results in root-to-cwd order,
-    // while each directory still checks override/default/fallback filenames sequentially.
+    // while each directory still checks the override and default filenames sequentially.
     let mut directory_searches =
         futures::stream::iter(directory_searches).buffered(MAX_CONCURRENT_DIRECTORY_SEARCHES);
     let mut found = Vec::new();
@@ -198,21 +163,8 @@ pub(crate) fn effective_project_root_markers(config: &Config) -> Vec<String> {
     }
 }
 
-pub fn project_doc_candidate_filenames(config: &Config) -> Vec<&str> {
-    let mut names: Vec<&str> = Vec::with_capacity(2 + config.project_doc_fallback_filenames.len());
-    names.push(LOCAL_AGENTS_MD_FILENAME);
-    names.push(DEFAULT_AGENTS_MD_FILENAME);
-    for candidate in &config.project_doc_fallback_filenames {
-        let candidate = candidate.as_str();
-        if candidate.is_empty() {
-            continue;
-        }
-        if !names.contains(&candidate) {
-            names.push(candidate);
-        }
-    }
-    names
-}
+/// The names looked for in each directory, in order of preference.
+pub const PROJECT_DOC_FILENAMES: [&str; 2] = [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME];
 
 fn make_nested_scope(
     environment: &TurnEnvironment,
@@ -275,14 +227,10 @@ pub(crate) async fn discover_project_instructions_with_markers(
             .ok()
             .map(|covered| make_nested_scope(environment, Arc::clone(&filesystem), &covered[0]));
         let result = match covered {
-            Ok(covered) => {
-                let names = owned_candidate_filenames(config.as_ref());
-                find_candidates(filesystem.as_ref(), &names, &covered).await
-            }
+            Ok(covered) => find_candidates(filesystem.as_ref(), &covered).await,
             Err(error) => Err(error),
         };
-        Some(EnvironmentProjectInstructionsDiscovery {
-            environment_id: environment.environment_id.clone(),
+        Some(WorkspaceInstructionsDiscovery {
             cwd: environment.cwd().clone(),
             filesystem,
             result,

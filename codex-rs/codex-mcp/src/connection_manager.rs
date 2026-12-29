@@ -23,17 +23,15 @@ use crate::rmcp_client::ManagedClient;
 use crate::rmcp_client::StartupOutcomeError;
 use crate::server::McpServerMetadata;
 use crate::tools::ToolInfo;
-use crate::tools::normalize_tools_for_model_with_prefix;
+use crate::tools::normalize_tools_for_model;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_config::Constrained;
 use codex_config::McpServerConfig;
 use codex_protocol::mcp::McpServerInfo;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_rmcp_client::ElicitationResponse;
-use futures::FutureExt;
 use rmcp::model::RequestId;
 use tokio::task::JoinSet;
 use tracing::Instrument;
@@ -89,7 +87,6 @@ pub struct McpConnectionManager {
     tool_plugin_provenance: Arc<ToolPluginProvenance>,
     tool_catalog_revision: Arc<AtomicU64>,
     tool_catalog_cache: StdMutex<Option<Arc<McpToolCatalogSnapshot>>>,
-    prefix_mcp_tool_names: bool,
     elicitation_requests: ElicitationRequestManager,
     client_reuse_context: ClientReuseContext,
     shutdown_started: AtomicBool,
@@ -186,12 +183,6 @@ async fn shutdown_clients_with_deadline<T, G, GFut, F, FFut>(
 }
 
 impl McpConnectionManager {
-    /// Availability of the same aggregate that supplies the tool inventory.
-    pub async fn catalog_availability(&self) -> (Vec<String>, Vec<String>) {
-        let snapshot = self.tool_catalog_snapshot().await;
-        (snapshot.pending_servers.clone(), snapshot.failed_servers.clone())
-    }
-
     fn admitted_clients(&self) -> impl Iterator<Item = (&String, &AsyncManagedClient)> {
         self.clients.iter().filter(|(name, _)| self.tool_plugin_provenance.admits(name))
     }
@@ -279,7 +270,7 @@ impl McpConnectionManager {
             "env_vars": config.env_vars,
             "cwd": config.cwd,
             // Keep the host-local approval authority stable across config upgrades.
-            "environment": codex_exec_server::LOCAL_ENVIRONMENT_ID,
+            "environment": codex_protocol::items::LOCAL_ENVIRONMENT_ID,
             "connection": client.approval_incarnation,
         }))
     }
@@ -287,11 +278,6 @@ impl McpConnectionManager {
     pub fn plugin_id_for_mcp_server_name(&self, server_name: &str) -> Option<&str> {
         self.tool_plugin_provenance
             .plugin_id_for_mcp_server_name(server_name)
-    }
-
-    pub fn is_selected_plugin_mcp_server(&self, server_name: &str) -> bool {
-        self.tool_plugin_provenance
-            .is_selected_plugin_mcp_server(server_name)
     }
 
     pub fn tool_approval_mode(
@@ -308,12 +294,6 @@ impl McpConnectionManager {
     pub fn set_approval_policy(&self, approval_policy: &Constrained<AskForApproval>) {
         if let Ok(mut policy) = self.elicitation_requests.approval_policy.lock() {
             *policy = approval_policy.value();
-        }
-    }
-
-    pub fn set_permission_profile(&self, permission_profile: PermissionProfile) {
-        if let Ok(mut profile) = self.elicitation_requests.permission_profile.lock() {
-            *profile = permission_profile;
         }
     }
 
@@ -370,29 +350,6 @@ impl McpConnectionManager {
             .map_err(|_| diagnostic("MCP tool catalog is pending after the status deadline"))?
     }
 
-    pub async fn wait_for_server_ready(&self, server_name: &str, timeout: Duration) -> bool {
-        if !self.tool_plugin_provenance.admits(server_name) { return false; }
-        let Some(async_managed_client) = self.clients.get(server_name) else {
-            return false;
-        };
-
-        let readiness = async {
-            let Ok(client) = async_managed_client.client_for_operation().await else {
-                return false;
-            };
-            client.client.is_healthy().await && client.current_catalog().is_some()
-                && self.tool_plugin_provenance.admits(server_name)
-        };
-        // Connector discovery also uses this as a non-waiting probe. A ready
-        // client is not enough if its live health check is still pending.
-        if timeout.is_zero() {
-            return readiness.now_or_never().unwrap_or(false);
-        }
-        let deadline = tokio::time::sleep(timeout).deadline();
-        matches!(tokio::time::timeout_at(deadline, readiness).await, Ok(true))
-            && tokio::time::Instant::now() < deadline
-    }
-
     /// Returns an immutable tool view, with coverage observed during the same build.
     #[instrument(level = "trace", skip_all, fields(mcp_server_count = self.clients.len()))]
     pub async fn tool_catalog_snapshot(&self) -> Arc<McpToolCatalogSnapshot> {
@@ -427,10 +384,6 @@ impl McpConnectionManager {
             }
             return snapshot;
         }
-    }
-
-    pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {
-        Arc::clone(&self.tool_catalog_snapshot().await.tools)
     }
 
     fn cached_tool_catalog(&self, revision: u64) -> Option<Arc<McpToolCatalogSnapshot>> {
@@ -484,8 +437,7 @@ impl McpConnectionManager {
                 }
             }
         }
-        let (tools, partial_servers) =
-            normalize_tools_for_model_with_prefix(tools, self.prefix_mcp_tool_names);
+        let (tools, partial_servers) = normalize_tools_for_model(tools);
         let unavailable_server_count = pending_servers.len() + failed_servers.len();
         let incomplete_server_count = partial_servers.len();
         failed_servers.extend(partial_servers);

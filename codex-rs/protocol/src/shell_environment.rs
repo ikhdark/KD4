@@ -2,27 +2,21 @@
 
 mod windows_names;
 
-#[cfg(windows)]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-#[cfg(windows)]
 use std::ffi::OsStr;
 use std::ffi::OsString;
-#[cfg(windows)]
 use std::sync::LazyLock;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use wildmatch::WildMatchPattern;
-#[cfg(windows)]
 pub use windows_names::WindowsEnvironmentKey;
 pub use windows_names::apply_env_overlay;
 pub use windows_names::env_name_eq_ignore_case;
-#[cfg(windows)]
 use windows_names::WindowsEnvironment;
 
 pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
-const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
 
 /// Construct a shell environment from the supplied process environment and
 /// shell-environment policy.
@@ -59,7 +53,6 @@ where
 {
     // Step 1 - determine the starting set of variables based on the
     // `inherit` strategy.
-    #[cfg(windows)]
     let mut env_map = match policy.inherit {
         ShellEnvironmentPolicyInherit::All => WindowsEnvironment::from_layer(vars),
         ShellEnvironmentPolicyInherit::None => WindowsEnvironment::default(),
@@ -73,34 +66,10 @@ where
             WindowsEnvironment::from_filtered_layer(vars, |key| CORE_KEYS.contains(key))
         }
     };
-    #[cfg(not(windows))]
-    let mut env_map: HashMap<String, String> = match policy.inherit {
-        ShellEnvironmentPolicyInherit::All => vars.into_iter().collect(),
-        ShellEnvironmentPolicyInherit::None => HashMap::new(),
-        ShellEnvironmentPolicyInherit::Core => vars
-            .into_iter()
-            .filter(|(k, _)| {
-                WINDOWS_CORE_ENV_VARS
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(k))
-            })
-            .collect(),
-    };
-
-    // A launcher may still have an executor credential in its process
-    // environment. Removing executor support must not expose inherited secrets
-    // to child commands. This does not read or select a runtime configuration.
-    #[cfg(windows)]
-    env_map.remove(EXEC_SERVER_AUTH_TOKEN_ENV_VAR);
-    #[cfg(not(windows))]
-    env_map.retain(|key, _| !key.eq_ignore_ascii_case(EXEC_SERVER_AUTH_TOKEN_ENV_VAR));
 
     // Windows command lookup needs PATHEXT, but the policy's explicit exclude
     // and include-only filters remain authoritative.
-    #[cfg(windows)]
     let needs_pathext = !env_map.contains_key("PATHEXT");
-    #[cfg(not(windows))]
-    let needs_pathext = !env_map.keys().any(|k| k.eq_ignore_ascii_case("PATHEXT"));
     if needs_pathext {
         env_map.insert("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string());
     }
@@ -116,32 +85,20 @@ where
             EnvironmentVariablePattern::new_case_insensitive("*SECRET*"),
             EnvironmentVariablePattern::new_case_insensitive("*TOKEN*"),
         ];
-        #[cfg(windows)]
         env_map.retain(|k| !matches_any(k, &default_excludes));
-        #[cfg(not(windows))]
-        env_map.retain(|k, _| !matches_any(k, &default_excludes));
     }
 
     // Step 3 - Apply custom excludes.
     if !policy.exclude.is_empty() {
-        #[cfg(windows)]
         env_map.retain(|k| !matches_any(k, &policy.exclude));
-        #[cfg(not(windows))]
-        env_map.retain(|k, _| !matches_any(k, &policy.exclude));
     }
 
     // Step 4 - Apply user-provided overrides.
-    #[cfg(windows)]
     let mut env_map = env_map.with_overlay(policy.r#set.clone());
-    #[cfg(not(windows))]
-    env_map.extend(policy.r#set.clone());
 
     // Step 5 - If include_only is non-empty, keep only the matching vars.
     if !policy.include_only.is_empty() {
-        #[cfg(windows)]
         env_map.retain(|k| matches_any(k, &policy.include_only));
-        #[cfg(not(windows))]
-        env_map.retain(|k, _| matches_any(k, &policy.include_only));
     }
 
     // Step 6 - Populate the thread ID environment variable when provided.
@@ -149,7 +106,6 @@ where
         env_map.insert(CODEX_THREAD_ID_ENV_VAR.to_string(), thread_id.to_string());
     }
 
-    #[cfg(windows)]
     let env_map = env_map.into_map();
     env_map
 }
@@ -190,8 +146,8 @@ pub const WINDOWS_CORE_ENV_VARS: &[&str] = &[
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShellEnvironmentPolicyInherit {
-    /// "Core" environment variables for the platform. On UNIX, this would
-    /// include HOME, LOGNAME, PATH, SHELL, and USER, among others.
+    /// Only the core Windows variables, such as PATH, SYSTEMROOT, USERPROFILE,
+    /// APPDATA and TEMP.
     Core,
 
     /// Inherits the full environment from the parent process.

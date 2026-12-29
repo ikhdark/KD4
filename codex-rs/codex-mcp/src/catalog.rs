@@ -1,6 +1,7 @@
+//! Owns which declaration supplies each named MCP server.
+
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use codex_config::McpServerConfig;
@@ -32,67 +33,44 @@ impl McpPluginAttribution {
 /// The component that declared an MCP server registration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpServerSource {
-    /// A plugin discovered through the process-wide legacy plugin manager.
     Plugin(McpPluginAttribution),
-    /// A plugin explicitly selected for this thread through a capability root.
-    SelectedPlugin(McpPluginAttribution),
     Config,
-    Extension {
-        id: String,
-    },
 }
 
 impl McpServerSource {
     pub fn plugin_attribution(&self) -> Option<&McpPluginAttribution> {
         match self {
-            Self::Plugin(plugin) | Self::SelectedPlugin(plugin) => Some(plugin),
-            Self::Config | Self::Extension { .. } => None,
+            Self::Plugin(plugin) => Some(plugin),
+            Self::Config => None,
         }
-    }
-
-    fn disabled_registration_is_name_veto(&self) -> bool {
-        // A selected package's policy applies to its registration, not to a higher runtime source
-        // that happens to use the same logical server name.
-        !matches!(self, Self::SelectedPlugin(_))
     }
 }
 
+/// The user's configuration wins over plugins, and an earlier plugin over a later one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum RegistrationPrecedence {
     Plugin(Reverse<usize>),
-    SelectedPlugin(Reverse<usize>),
     Config,
-    Extension(usize),
-}
-
-impl RegistrationPrecedence {
-    fn tier(self) -> u8 {
-        match self {
-            Self::Plugin(_) => 0,
-            Self::SelectedPlugin(_) => 1,
-            Self::Config => 2,
-            Self::Extension(_) => 3,
-        }
-    }
 }
 
 /// One named MCP server declaration before source resolution.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpServerRegistration {
     name: String,
-    source: McpServerSource,
-    config: McpServerConfig,
+    server: ResolvedMcpServer,
     precedence: RegistrationPrecedence,
 }
 
 impl McpServerRegistration {
     pub fn from_config(name: String, config: McpServerConfig) -> Self {
-        Self::new(
+        Self {
             name,
-            McpServerSource::Config,
-            config,
-            RegistrationPrecedence::Config,
-        )
+            server: ResolvedMcpServer {
+                source: McpServerSource::Config,
+                config,
+            },
+            precedence: RegistrationPrecedence::Config,
+        }
     }
 
     pub fn from_plugin(
@@ -101,212 +79,66 @@ impl McpServerRegistration {
         plugin_order: usize,
         config: McpServerConfig,
     ) -> Self {
-        Self::new(
-            name,
-            McpServerSource::Plugin(attribution),
-            config,
-            RegistrationPrecedence::Plugin(Reverse(plugin_order)),
-        )
-    }
-
-    /// Registers a thread-selected plugin above discovered plugins and below config.
-    pub fn from_selected_plugin(
-        name: String,
-        attribution: McpPluginAttribution,
-        selection_order: usize,
-        config: McpServerConfig,
-    ) -> Self {
-        Self::new(
-            name,
-            McpServerSource::SelectedPlugin(attribution),
-            config,
-            RegistrationPrecedence::SelectedPlugin(Reverse(selection_order)),
-        )
-    }
-
-    pub fn from_extension(
-        name: String,
-        id: impl Into<String>,
-        contribution_order: usize,
-        config: McpServerConfig,
-    ) -> Self {
-        Self::new(
-            name,
-            McpServerSource::Extension { id: id.into() },
-            config,
-            RegistrationPrecedence::Extension(contribution_order),
-        )
-    }
-
-    /// Apply plugin-owner policy without losing source or precedence metadata.
-    pub fn edit_plugin_config(&mut self, edit: impl FnOnce(&str, &str, &mut McpServerConfig)) {
-        if let Some(plugin) = self.source.plugin_attribution() {
-            edit(plugin.plugin_id(), &self.name, &mut self.config);
-        }
-    }
-
-    fn new(
-        name: String,
-        source: McpServerSource,
-        config: McpServerConfig,
-        precedence: RegistrationPrecedence,
-    ) -> Self {
         Self {
             name,
-            source,
-            config,
-            precedence,
+            server: ResolvedMcpServer {
+                source: McpServerSource::Plugin(attribution),
+                config,
+            },
+            precedence: RegistrationPrecedence::Plugin(Reverse(plugin_order)),
         }
     }
 }
 
-/// One side of an MCP server conflict, including whether it registers or
-/// removes the server.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum McpServerConflictAction {
-    Register(McpServerSource),
-    Remove(McpServerSource),
-}
-
-/// A same-tier name collision and the final outcome after all precedence is applied.
+/// A server name that several plugins declare, and the source that supplies it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerConflict {
     pub name: String,
-    pub outcome: McpServerConflictAction,
-    pub contenders: Vec<McpServerConflictAction>,
-}
-
-#[derive(Clone, Debug)]
-enum CatalogAction {
-    Register(Box<McpServerRegistration>),
-    Remove {
-        name: String,
-        source: McpServerSource,
-        precedence: RegistrationPrecedence,
-    },
-}
-
-impl CatalogAction {
-    fn name(&self) -> &str {
-        match self {
-            Self::Register(registration) => &registration.name,
-            Self::Remove { name, .. } => name,
-        }
-    }
-
-    fn precedence(&self) -> RegistrationPrecedence {
-        match self {
-            Self::Register(registration) => registration.precedence,
-            Self::Remove { precedence, .. } => *precedence,
-        }
-    }
-
-    fn conflict_action(&self) -> McpServerConflictAction {
-        match self {
-            Self::Register(registration) => {
-                McpServerConflictAction::Register(registration.source.clone())
-            }
-            Self::Remove { source, .. } => McpServerConflictAction::Remove(source.clone()),
-        }
-    }
+    pub outcome: McpServerSource,
+    pub contenders: Vec<McpPluginAttribution>,
 }
 
 /// Mutable inputs used to produce an immutable resolved catalog.
 #[derive(Clone, Debug, Default)]
 pub struct McpCatalogBuilder {
-    actions: Vec<CatalogAction>,
-    disabled_server_names: BTreeSet<String>,
+    registrations: Vec<McpServerRegistration>,
 }
 
 impl McpCatalogBuilder {
     pub fn register(&mut self, registration: McpServerRegistration) {
-        self.actions
-            .push(CatalogAction::Register(Box::new(registration)));
-    }
-
-    /// Applies the legacy name-scoped disabled veto after source resolution.
-    pub fn disable(&mut self, name: String) {
-        self.disabled_server_names.insert(name);
-    }
-
-    pub fn remove_extension(
-        &mut self,
-        name: String,
-        id: impl Into<String>,
-        contribution_order: usize,
-    ) {
-        self.actions.push(CatalogAction::Remove {
-            name,
-            source: McpServerSource::Extension { id: id.into() },
-            precedence: RegistrationPrecedence::Extension(contribution_order),
-        });
+        self.registrations.push(registration);
     }
 
     pub fn build(mut self) -> ResolvedMcpCatalog {
-        // Stable sorting makes action order the tie-breaker when precedence is equal.
-        self.actions.sort_by_key(CatalogAction::precedence);
+        self.registrations
+            .sort_by_key(|registration| registration.precedence);
 
-        let mut winners = BTreeMap::<String, CatalogAction>::new();
-        let mut actions_by_name_and_tier = BTreeMap::<(String, u8), Vec<&CatalogAction>>::new();
-        for action in &self.actions {
-            winners.insert(action.name().to_string(), action.clone());
-            actions_by_name_and_tier
-                .entry((action.name().to_string(), action.precedence().tier()))
-                .or_default()
-                .push(action);
-        }
-
-        let mut conflicts = Vec::new();
-        for ((name, _), actions) in actions_by_name_and_tier {
-            if actions.len() < 2 {
-                continue;
+        let mut servers = BTreeMap::<String, ResolvedMcpServer>::new();
+        let mut plugins_by_name = BTreeMap::<String, Vec<McpPluginAttribution>>::new();
+        for registration in self.registrations {
+            if let Some(plugin) = registration.server.source.plugin_attribution() {
+                plugins_by_name
+                    .entry(registration.name.clone())
+                    .or_default()
+                    .push(plugin.clone());
             }
-            let Some(outcome) = winners.get(&name).map(CatalogAction::conflict_action) else {
-                continue;
-            };
-            conflicts.push(McpServerConflict {
-                name,
-                outcome,
-                contenders: actions
-                    .into_iter()
-                    .map(CatalogAction::conflict_action)
-                    .collect(),
-            });
+            servers.insert(registration.name, registration.server);
         }
 
-        let mut disabled_server_names = self.disabled_server_names;
-        let servers = winners
+        let conflicts = plugins_by_name
             .into_iter()
-            .filter_map(|(name, action)| match action {
-                CatalogAction::Register(registration) => {
-                    let mut registration = *registration;
-                    let persist_disabled_name =
-                        registration.source.disabled_registration_is_name_veto();
-                    if !registration.config.enabled || disabled_server_names.contains(&name) {
-                        registration.config.enabled = false;
-                        if persist_disabled_name {
-                            // Preserve legacy disabled winners across later runtime overlays.
-                            disabled_server_names.insert(name.clone());
-                        }
-                    }
-                    Some((
-                        name,
-                        ResolvedMcpServer {
-                            source: registration.source,
-                            config: registration.config,
-                        },
-                    ))
-                }
-                CatalogAction::Remove { .. } => None,
+            .filter(|(_, contenders)| contenders.len() > 1)
+            .filter_map(|(name, contenders)| {
+                let outcome = servers.get(&name)?.source.clone();
+                Some(McpServerConflict {
+                    name,
+                    outcome,
+                    contenders,
+                })
             })
             .collect();
 
-        ResolvedMcpCatalog {
-            actions: self.actions,
-            disabled_server_names,
-            servers,
-            conflicts,
-        }
+        ResolvedMcpCatalog { servers, conflicts }
     }
 }
 
@@ -325,14 +157,11 @@ impl ResolvedMcpServer {
     pub fn config(&self) -> &McpServerConfig {
         &self.config
     }
-
 }
 
 /// Immutable result of MCP registration resolution.
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedMcpCatalog {
-    actions: Vec<CatalogAction>,
-    disabled_server_names: BTreeSet<String>,
     servers: BTreeMap<String, ResolvedMcpServer>,
     conflicts: Vec<McpServerConflict>,
 }
@@ -340,13 +169,6 @@ pub struct ResolvedMcpCatalog {
 impl ResolvedMcpCatalog {
     pub fn builder() -> McpCatalogBuilder {
         McpCatalogBuilder::default()
-    }
-
-    pub fn to_builder(&self) -> McpCatalogBuilder {
-        McpCatalogBuilder {
-            actions: self.actions.clone(),
-            disabled_server_names: self.disabled_server_names.clone(),
-        }
     }
 
     pub fn server(&self, name: &str) -> Option<&ResolvedMcpServer> {
@@ -379,13 +201,6 @@ impl ResolvedMcpCatalog {
     pub(crate) fn plugin_attributions(&self) -> impl Iterator<Item = (&str, &McpPluginAttribution)> {
         self.servers.iter().filter_map(|(name, server)| {
             Some((name.as_str(), server.source().plugin_attribution()?))
-        })
-    }
-
-    /// Returns the names of winning servers supplied by thread-selected plugins.
-    pub(crate) fn selected_plugin_server_names(&self) -> impl Iterator<Item = &str> {
-        self.servers.iter().filter_map(|(name, server)| {
-            matches!(server.source(), McpServerSource::SelectedPlugin(_)).then_some(name.as_str())
         })
     }
 

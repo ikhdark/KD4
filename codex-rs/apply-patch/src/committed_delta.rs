@@ -34,18 +34,8 @@ const INSPECT_BEFORE_RETRY: &str =
     "Inspect the current files before retrying the remaining changes; do not retry the whole patch.\n";
 
 impl AppliedPatchDelta {
-    pub(super) fn new(changes: Vec<AppliedPatchChange>, exact: bool) -> Self {
-        Self { changes, exact, endpoint_identities: HashMap::new(), preimage_modes: HashMap::new(), manifest: Default::default() }
-    }
-
     pub(super) fn empty() -> Self {
-        Self::new(Vec::new(), /*exact*/ true)
-    }
-
-    /// An operation may have changed the filesystem without identifying any
-    /// committed text change. An empty list is not proof of no mutation.
-    pub fn unknown() -> Self {
-        Self::new(Vec::new(), /*exact*/ false)
+        Self { changes: Vec::new(), exact: true, endpoint_identities: HashMap::new(), preimage_modes: HashMap::new(), manifest: Default::default() }
     }
 
     pub fn changes(&self) -> &[AppliedPatchChange] {
@@ -189,7 +179,7 @@ pub struct AppliedPatchChange {
     /// Exact replacement bytes accepted by the mutation owner, never a reread.
     /// None for deletions and a move whose destination was already identical.
     pub write_receipt: Option<AppliedPatchWriteReceipt>,
-    // The public paths are legacy presentation values, not executor authority.
+    // The public paths are presentation values, not executor authority.
     pub(crate) path_uri: PathUri,
     pub(crate) move_path_uri: Option<PathUri>,
 }
@@ -267,7 +257,7 @@ impl AppliedPatchChange {
             (Hunk::DeleteFile { .. }, AppliedPatchFileChange::Delete { .. }) => true,
             (Hunk::UpdateFile { chunks, .. }, AppliedPatchFileChange::Update { old_content, new_content, .. }) => {
                 hunk.resolve_move_path(cwd).ok() == Some(self.move_path_uri.clone())
-                    && new_contents_from_chunks(&self.path_uri, old_content, chunks, None).ok().as_ref() == Some(new_content)
+                    && new_contents_from_chunks(&self.path_uri, old_content, chunks).ok().as_ref() == Some(new_content)
             }
             _ => false,
         }

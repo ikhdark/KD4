@@ -30,18 +30,18 @@ use super::ProjectDocOmissionRecovery;
 use super::ProjectInstructionsDiscovery;
 use super::RetainedProjectDoc;
 use super::aggregate_project_doc_omission_notice;
-use super::discovery::EnvironmentProjectInstructionsDiscovery;
 use super::discovery::MAX_CONCURRENT_DIRECTORY_SEARCHES;
 use super::discovery::ProjectDocCandidate;
+use super::discovery::WorkspaceInstructionsDiscovery;
 use super::discovery::find_candidate;
 use super::discovery::find_candidates;
-use super::discovery::owned_candidate_filenames;
 use super::load_project_instructions_with_fallback;
 use super::project_instruction_source_header;
 
 const LOOKUP_FAILED: &str = concat!(
     "Project instructions for this directory could not be established. ",
-    "Before affected work, recover this directory's applicable AGENTS.override.md, AGENTS.md, or configured fallback in that order.",
+    "Before affected work, recover this directory's AGENTS.override.md. ",
+    "Use AGENTS.md only if there is no override.",
 );
 const RETAINED_GUIDANCE: &str =
     "Previously read instructions follow; current contents could not be verified.";
@@ -49,24 +49,20 @@ const RETAINED_GUIDANCE: &str =
 /// Scope identity for an instruction refresh and the native accesses it covers.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct NestedOwner {
-    environment_id: String,
     owner_id: String,
     native_cwd: AbsolutePathBuf,
-    environment_identity: usize,
 }
 
 impl NestedOwner {
     pub(super) fn capture(environment: &TurnEnvironment) -> Self {
         Self {
-            environment_id: environment.environment_id.clone(),
             owner_id: environment.owner_id(),
             native_cwd: environment.native_cwd().clone(),
-            environment_identity: Arc::as_ptr(&environment.environment).cast::<()>() as usize,
         }
     }
 }
 
-/// Where nested lookups apply, taken from root discovery in the same environment.
+/// Where nested lookups apply, taken from root discovery.
 pub(crate) struct NestedScope {
     pub(super) owner: NestedOwner,
     pub(super) cwd: PathUri,
@@ -276,13 +272,13 @@ impl NestedGuidance {
         }
     }
 
-    pub(crate) fn note_edit(&self, config: &Config, environment: &TurnEnvironment, file: &AbsolutePathBuf) {
+    pub(crate) fn note_edit(&self, environment: &TurnEnvironment, file: &AbsolutePathBuf) {
         let Some(directory) = file.parent() else {
             return;
         };
         let is_guidance = file.as_path().file_name().and_then(|name| name.to_str()).is_some_and(
             |name| {
-                super::project_doc_candidate_filenames(config)
+                super::PROJECT_DOC_FILENAMES
                     .iter()
                     .any(|candidate| candidate.eq_ignore_ascii_case(name))
             },
@@ -353,7 +349,6 @@ impl NestedGuidance {
             }
             (noted, state.known.as_ref().clone(), state.batches.clone(), state.let_go.clone())
         };
-        let names = owned_candidate_filenames(config);
         let filesystem = scope.filesystem.as_ref();
         let mut next = Vec::with_capacity(batches.len() + 1);
         // The historical cache avoids repeat discovery on reads. Only this
@@ -362,7 +357,7 @@ impl NestedGuidance {
         for batch in &batches {
             observed.extend(batch.directories.iter().cloned());
             known.extend(batch.directories.iter().cloned());
-            let found = find_candidates(filesystem, &names, &batch.directories).await;
+            let found = find_candidates(filesystem, &batch.directories).await;
             next.push(Arc::new(
                 self.load(config, &scope, batch.directories.clone(), found, &HashSet::new(), Some(batch)).await,
             ));
@@ -390,7 +385,7 @@ impl NestedGuidance {
             settled.insert(directory.clone());
         }
         let mut edited = Vec::new();
-        let (batch, aliases) = self.look_up(config, &scope, &names, unknown, &given, &next).await;
+        let (batch, aliases) = self.look_up(config, &scope, unknown, &given, &next).await;
         if let Some(batch) = batch {
             for (directory, files) in edits {
                 if batch.directories.iter().any(|found| {
@@ -427,9 +422,7 @@ impl NestedGuidance {
                 let path = &source.candidate.path;
                 Some(LetGo {
                     directory: path.parent()?,
-                    omission: ProjectDocOmission::new(
-                        &scope.owner.environment_id, &scope.cwd, path, source.read.original_bytes,
-                    ),
+                    omission: ProjectDocOmission::new(&scope.cwd, path, source.read.original_bytes),
                 })
             }));
         }
@@ -476,7 +469,6 @@ impl NestedGuidance {
         &self,
         config: &Config,
         scope: &NestedScope,
-        names: &[String],
         directories: Vec<AbsolutePathBuf>,
         given: &HashSet<AbsolutePathBuf>,
         batches: &[Arc<Batch>],
@@ -484,7 +476,7 @@ impl NestedGuidance {
         let filesystem = scope.filesystem.as_ref();
         let searches = futures::stream::iter(directories)
             .map(|directory| async move {
-                let found = find_candidate(filesystem, names, &directory).await;
+                let found = find_candidate(filesystem, &directory).await;
                 (directory, found)
             })
             .buffered(MAX_CONCURRENT_DIRECTORY_SEARCHES)
@@ -558,8 +550,7 @@ impl NestedGuidance {
             config,
             None,
             ProjectInstructionsDiscovery {
-                workspace: Some(EnvironmentProjectInstructionsDiscovery {
-                    environment_id: scope.owner.environment_id.clone(),
+                workspace: Some(WorkspaceInstructionsDiscovery {
                     cwd: scope.cwd.clone(),
                     filesystem: Arc::clone(&scope.filesystem),
                     result: found,
@@ -597,8 +588,7 @@ impl NestedGuidance {
                 InstructionProvenance::Internal => omission_notice = Some(entry.contents.clone()),
             }
         }
-        // Different lookup directories can intentionally select the same fallback
-        // source. Associate each retained body with the directory that selected it.
+        // Associate each retained body with the directory that selected it.
         let mut scoped_texts = load.retained_sources.iter().filter_map(|source| {
             let directory = source.candidate.lookup_directory.clone()?;
             let text = texts.get_mut(&source.candidate.path)?.pop_front()?;

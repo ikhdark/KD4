@@ -14,10 +14,7 @@ pub(crate) struct AdmissionWindow {
 }
 
 impl AdmissionWindow {
-    pub(crate) fn open(
-        startup_cancellation: CancellationToken,
-        install_shutdown_signal_handler: bool,
-    ) -> Self {
+    pub(crate) fn open(startup_cancellation: CancellationToken) -> Self {
         // Admission shares one budget, with signal supervision already active while
         // waiting. Native control-socket bind is retired under the startup locks
         // if admission is refused while Winsock is still completing it.
@@ -25,8 +22,7 @@ impl AdmissionWindow {
         let startup_signal = async move {
             tokio::select! {
                 _ = startup_cancellation.cancelled() => {}
-                _ = startup_shutdown_signal(tokio::signal::ctrl_c()),
-                    if install_shutdown_signal_handler => {}
+                _ = startup_shutdown_signal() => {}
             }
         };
         Self {

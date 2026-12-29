@@ -136,7 +136,7 @@ impl SamplingRequestSignalCollector {
             } else {
                 TurnTimingGenerationPurpose::ImplementationDecision
             })
-        } else if state.saw_validation {
+        } else if state.saw_check() {
             Some(if observed_new_failure {
                 TurnTimingGenerationPurpose::FailureDiagnosis
             } else {

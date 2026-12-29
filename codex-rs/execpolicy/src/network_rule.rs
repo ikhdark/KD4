@@ -1,45 +1,22 @@
-//! Owns rules about network hosts.
+//! Owns checking the arguments of a `network_rule` declaration.
 
-use std::net::IpAddr;
 use std::net::Ipv6Addr;
 
-use crate::decision::Decision;
 use crate::error::Error;
 use crate::error::Result;
 
 const EMPTY_HOST: &str = "network_rule host cannot be empty";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NetworkRuleProtocol {
-    Http,
-    Https,
-    Socks5Tcp,
-    Socks5Udp,
-}
-
-impl NetworkRuleProtocol {
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "http" => Ok(Self::Http),
-            "https" | "https_connect" | "http-connect" => Ok(Self::Https),
-            "socks5_tcp" => Ok(Self::Socks5Tcp),
-            "socks5_udp" => Ok(Self::Socks5Udp),
-            other => Err(Error::InvalidRule(format!(
-                "network_rule protocol must be one of http, https, socks5_tcp, socks5_udp (got {other})"
-            ))),
-        }
+pub(crate) fn check_network_rule_protocol(raw: &str) -> Result<()> {
+    match raw {
+        "http" | "https" | "https_connect" | "http-connect" | "socks5_tcp" | "socks5_udp" => Ok(()),
+        other => Err(Error::InvalidRule(format!(
+            "network_rule protocol must be one of http, https, socks5_tcp, socks5_udp (got {other})"
+        ))),
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NetworkRule {
-    pub host: String,
-    pub protocol: NetworkRuleProtocol,
-    pub decision: Decision,
-    pub justification: Option<String>,
-}
-
-pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
+pub(crate) fn check_network_rule_host(raw: &str) -> Result<()> {
     let mut host = raw.trim();
     if host.is_empty() {
         return Err(Error::InvalidRule(
@@ -118,28 +95,19 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
         } else {
             normalized.split_once('%')
         };
-        let (literal, scope) = match scoped {
-            Some((literal, scope)) if !scope.is_empty() && !scope.contains('%') => {
-                (literal, Some(scope))
-            }
+        let literal = match scoped {
+            Some((literal, scope)) if !scope.is_empty() && !scope.contains('%') => literal,
             Some(_) => {
                 return Err(Error::InvalidRule(
                     "network_rule host has an invalid IPv6 scope".to_string(),
                 ));
             }
-            None => (normalized, None),
+            None => normalized,
         };
-        let ip = literal.parse::<Ipv6Addr>().map_err(|_| {
+        literal.parse::<Ipv6Addr>().map_err(|_| {
             Error::InvalidRule("network_rule host has an invalid IPv6 literal".to_string())
         })?;
-        return Ok(match scope {
-            Some(scope) => format!("{ip}%{scope}"),
-            None => ip.to_string(),
-        });
-    }
-    if let Ok(ip) = normalized.parse::<IpAddr>() {
-        return Ok(ip.to_string());
     }
 
-    Ok(normalized.to_ascii_lowercase())
+    Ok(())
 }

@@ -31,9 +31,7 @@ pub(super) enum SectionRender<'a> {
 }
 
 pub(super) trait ErasedWorldStateSection: Send + Sync {
-    fn snapshot(&self) -> Option<Value>;
-
-    fn matches_legacy_fragment(&self, role: &str, text: &str) -> bool;
+    fn matches_fragment(&self, role: &str, text: &str) -> bool;
 
     fn required(&self) -> bool;
 
@@ -46,12 +44,8 @@ pub(super) trait ErasedWorldStateSection: Send + Sync {
     fn render_fragments<'a>(&self, history: SectionHistory<'a>) -> SectionRender<'a>;
 }
 impl<S: WorldStateSection> ErasedWorldStateSection for S {
-    fn snapshot(&self) -> Option<Value> {
-        serialize_snapshot::<S>(WorldStateSection::snapshot(self))
-    }
-
-    fn matches_legacy_fragment(&self, role: &str, text: &str) -> bool {
-        S::matches_legacy_fragment(role, text)
+    fn matches_fragment(&self, role: &str, text: &str) -> bool {
+        S::matches_fragment(role, text)
     }
 
     fn required(&self) -> bool {
@@ -145,16 +139,15 @@ pub struct RetainedSectionContext {
 /// earlier snapshot of the same section. `ID` is persisted in rollouts and
 /// must remain stable. `Snapshot` should contain only the comparison data
 /// needed to decide what the model must be told next, and must not serialize
-/// to null because merge-patch nulls represent deletion. Sections migrated
-/// from older context can recognize their previous fragments through
-/// `matches_legacy_fragment`.
+/// to null because merge-patch nulls represent deletion. A section recognizes
+/// its earlier deliveries in history through `matches_fragment`.
 pub trait WorldStateSection: Send + Sync + 'static {
     const ID: &'static str;
     type Snapshot: DeserializeOwned + Serialize;
 
     fn snapshot(&self) -> Self::Snapshot;
 
-    fn matches_legacy_fragment(_role: &str, _text: &str) -> bool {
+    fn matches_fragment(_role: &str, _text: &str) -> bool {
         false
     }
 

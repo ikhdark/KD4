@@ -81,7 +81,7 @@ Existing revision guards, candidate preflight and conditional publication still 
 
 Rules:
 
-For an in-place replacement that depends only on an exact bounded site, use one `@@ codex-anchor-exact` chunk and one `+` line containing `{"before":"unique preceding bytes","expected":"exact old interior","after":"unique following bytes","replacement":"new interior"}`. Use this opt-in form only after reading the target and when the edit remains correct if other bytes change. Supply two nonempty, individually unique anchors that identify the intended site, and the complete nonempty old interior; include any same-file context the edit depends on. The native patch checks both anchors and the interior exactly (including whitespace) and keeps all other bytes. It refuses changed, missing, ambiguous, reversed or overlapping sites, duplicate endpoint hunks, moves, or nonlocal backends. Declare all separate dependencies with the unchanged whole-file `Guard File` preconditions below. Local patch leases protect participating endpoints; publication remains conditional on the prepared file bytes. Do not use this form for edits that depend on the target's whole-file revision or to amend or retry a refusal.
+For an in-place replacement that depends only on an exact bounded site, use one `@@ codex-anchor-exact` chunk and one `+` line containing `{"before":"unique preceding bytes","expected":"exact old interior","after":"unique following bytes","replacement":"new interior"}`. Use this opt-in form only after reading the target and when the edit remains correct if other bytes change. Supply two nonempty, individually unique anchors that identify the intended site, and the complete nonempty old interior; include any same-file context the edit depends on. The native patch checks both anchors and the interior exactly (including whitespace) and keeps all other bytes. It refuses changed, missing, ambiguous, reversed or overlapping sites, duplicate endpoint hunks, or moves. Declare all separate dependencies with the unchanged whole-file `Guard File` preconditions below. Local patch leases protect participating endpoints; publication remains conditional on the prepared file bytes. Do not use this form for edits that depend on the target's whole-file revision or to amend or retry a refusal.
 
 - For strict JSON structured editing, use one `@@ codex-json sha256:<HASH>` chunk in an Update File hunk, with only `+` lines containing a nonempty JSON operation array, e.g. `[{"op":"replace","path":"/enabled","value":true}]`.
   Build the array with `JSON.stringify` in Code Mode.
@@ -93,7 +93,7 @@ For an in-place replacement that depends only on an exact bounded site, use one 
   Inputs/candidates are limited to 8 MiB and 128 nesting levels.
   Do not mix JSON and textual chunks.
   This supports strict JSON only, not JSONC or YAML.
-- Prefer paths relative to the selected working directory. Absolute paths are supported, subject to the same filesystem permissions.
+- Prefer paths relative to the selected working directory. Absolute paths are supported.
 - For revision-bound multi-file edits, put `*** Guard File: <path>` followed by `*** Expect: sha256:<HASH>` or `*** Expect: absent` before all file hunks, after any optional Operation ID.
   Guard each source, read-only dependency and move destination whose revision matters.
   All guards are checked before any write; a mismatch refuses the entire patch.
@@ -114,7 +114,7 @@ For an in-place replacement that depends only on an exact bounded site, use one 
   After failure or cancellation, rollback is best-effort and earlier changes may remain committed.
   Reconcile the reported delta and its exactness with affected current files before retrying; submit only the remaining changes.
 - Rust preflight can reject new top-level semicolons inside standard formatting macro arguments in .rs files up to 1 MiB. Check the reported candidate line and macro start before correcting the edit. This is not name resolution or compilation.
-- Dedicated native KD4 patch calls coordinate across processes sharing the same checkout and host temporary-directory namespace. Arbitrary editors, shell writes, older binaries, and remote providers do not participate; atomic replacement is not conditional publication against those writers.
+- Dedicated native KD4 patch calls coordinate across processes sharing the same checkout and host temporary-directory namespace. Arbitrary editors and shell writes do not participate; atomic replacement is not conditional publication against those writers.
 
 Pass the complete patch as the tool's single multiline argument, preserving actual line breaks.
 "#;

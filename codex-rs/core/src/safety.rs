@@ -1,19 +1,7 @@
-use std::path::Component;
-use std::path::Path;
-use std::path::PathBuf;
+//! Owns whether a patch may be applied without asking.
 
-use crate::tools::sandboxing::ApprovalPrompt;
 use codex_apply_patch::ApplyPatchAction;
-use codex_apply_patch::ApplyPatchFileChange;
-use codex_protocol::models::PermissionProfile;
-use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
-use codex_utils_path_uri::PathUri;
-
-const PATCH_REJECTED_OUTSIDE_PROJECT_REASON: &str =
-    "writing outside of the project; rejected by user approval settings";
-const PATCH_REJECTED_READ_ONLY_REASON: &str =
-    "writing is blocked by read-only sandbox; rejected by user approval settings";
 
 #[derive(Debug, PartialEq)]
 pub enum SafetyCheck {
@@ -24,13 +12,7 @@ pub enum SafetyCheck {
     },
 }
 
-pub fn assess_patch_safety(
-    action: &ApplyPatchAction,
-    policy: AskForApproval,
-    permission_profile: &PermissionProfile,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    cwd: &PathUri,
-) -> SafetyCheck {
+pub fn assess_patch_safety(action: &ApplyPatchAction, policy: AskForApproval) -> SafetyCheck {
     if action.is_empty() {
         return SafetyCheck::Reject {
             reason: "empty patch".to_string(),
@@ -39,121 +21,10 @@ pub fn assess_patch_safety(
 
     match policy {
         AskForApproval::Never | AskForApproval::OnRequest | AskForApproval::Granular(_) => {
-            // Continue to see if this can be auto-approved.
+            SafetyCheck::AutoApprove
         }
-        // UnlessTrusted only auto-approves known read-only commands. A patch
-        // mutates files even when all its targets are within writable roots.
-        AskForApproval::UnlessTrusted => {
-            return SafetyCheck::AskUser;
-        }
+        // UnlessTrusted only auto-approves known read-only commands, and a patch
+        // changes files.
+        AskForApproval::UnlessTrusted => SafetyCheck::AskUser,
     }
-
-    // Disabled and External profiles intentionally do not apply an outer Codex
-    // filesystem sandbox, so a patch within the writable paths is auto-approved.
-    // Any other profile needs a sandbox to enforce its roots, and none is
-    // available, so the patch falls through to asking the user (or rejection)
-    // because it may touch arbitrary paths outside the project.
-    if is_write_patch_constrained_to_writable_paths(action, file_system_sandbox_policy, cwd)
-        && matches!(
-            permission_profile,
-            PermissionProfile::Disabled | PermissionProfile::External { .. }
-        )
-    {
-        SafetyCheck::AutoApprove
-    } else if ApprovalPrompt::Sandbox.rejection_reason(policy).is_some() {
-        SafetyCheck::Reject {
-            reason: patch_rejection_reason(permission_profile, file_system_sandbox_policy, cwd)
-                .to_string(),
-        }
-    } else {
-        SafetyCheck::AskUser
-    }
-}
-
-fn patch_rejection_reason(
-    permission_profile: &PermissionProfile,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    cwd: &PathUri,
-) -> &'static str {
-    let has_no_writable_roots = cwd.to_abs_path().is_ok_and(|cwd| {
-        file_system_sandbox_policy
-            .get_writable_roots_with_cwd(cwd.as_path())
-            .is_empty()
-    });
-    match permission_profile {
-        PermissionProfile::Managed { .. }
-            if !file_system_sandbox_policy.has_full_disk_write_access()
-                && has_no_writable_roots =>
-        {
-            PATCH_REJECTED_READ_ONLY_REASON
-        }
-        PermissionProfile::Managed { .. }
-        | PermissionProfile::Disabled
-        | PermissionProfile::External { .. } => PATCH_REJECTED_OUTSIDE_PROJECT_REASON,
-    }
-}
-
-fn is_write_patch_constrained_to_writable_paths(
-    action: &ApplyPatchAction,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    cwd: &PathUri,
-) -> bool {
-    // A full-disk policy permits every patch target, so no per-path writable-root check can
-    // further constrain the result.
-    if file_system_sandbox_policy.has_full_disk_write_access() {
-        return true;
-    }
-    // TODO(anp): Make filesystem sandbox policies operate on PathUri.
-    let Ok(native_cwd) = cwd.to_abs_path() else {
-        return false;
-    };
-    // Normalize a path by removing `.` and resolving `..` without touching the
-    // filesystem (works even if the file does not exist).
-    fn normalize(path: &Path) -> PathBuf {
-        let mut out = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::CurDir => { /* skip */ }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    }
-
-    let write_access = file_system_sandbox_policy.prepare_access_with_cwd(native_cwd.as_path());
-    let is_path_writable = |path: &PathUri| {
-        // TODO(anp): Make sandbox policy path checks accept PathUri without host projection.
-        let Ok(path) = path.to_abs_path() else {
-            return false;
-        };
-        let abs = path.into_path_buf();
-        let abs = normalize(&abs);
-
-        write_access.can_write_path(&abs)
-    };
-
-    for (path, change) in action.changes() {
-        match change {
-            ApplyPatchFileChange::Add { .. } | ApplyPatchFileChange::Delete { .. } => {
-                if !is_path_writable(path) {
-                    return false;
-                }
-            }
-            ApplyPatchFileChange::Update { move_path, .. } => {
-                if !is_path_writable(path) {
-                    return false;
-                }
-                if let Some(dest) = move_path
-                    && !is_path_writable(dest)
-                {
-                    return false;
-                }
-            }
-        }
-    }
-
-    true
 }

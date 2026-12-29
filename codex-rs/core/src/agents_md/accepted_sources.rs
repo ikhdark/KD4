@@ -21,7 +21,6 @@ struct AcceptedProjectSources {
     active_cwd: PathUri,
     entries: Vec<InstructionEntry>,
     sources: Vec<RetainedProjectDoc>,
-    environment_labels_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aggregate_omission_notice: Option<String>,
 }
@@ -42,7 +41,6 @@ impl LoadedAgentsMd {
                 .cloned()
                 .collect(),
             sources: sources.to_vec(),
-            environment_labels_required: self.environment_labels_required,
             aggregate_omission_notice: self.omission_notice().map(|entry| entry.contents.clone()),
         })
         .unwrap_or(serde_json::Value::Null)
@@ -84,7 +82,6 @@ impl LoadedAgentsMd {
         let loaded = Self {
             user_instructions,
             entries,
-            environment_labels_required: saved.environment_labels_required,
         }.without_unverified_omission_receipts();
         Some((loaded, saved.sources))
     }

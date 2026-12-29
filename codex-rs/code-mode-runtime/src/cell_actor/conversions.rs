@@ -9,6 +9,7 @@ use crate::session_runtime::OutputItem as CellOutputItem;
 pub(super) fn runtime_request(request: CellRequest) -> ExecuteRequest {
     ExecuteRequest {
         state_path: None,
+        worker_scratch: request.worker_scratch,
         tool_call_id: request.tool_call_id,
         enabled_tools: request.enabled_tools,
         source: request.source,

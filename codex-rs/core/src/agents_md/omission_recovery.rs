@@ -18,16 +18,14 @@ pub(super) const RECOVERY_UNAVAILABLE: &str =
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ProjectDocOmission {
-    pub(super) environment_id: String,
     cwd: String,
     pub(super) path: String,
     pub(super) source_bytes: u64,
 }
 
 impl ProjectDocOmission {
-    pub(super) fn new(environment_id: &str, cwd: &PathUri, path: &PathUri, source_bytes: u64) -> Self {
+    pub(super) fn new(cwd: &PathUri, path: &PathUri, source_bytes: u64) -> Self {
         Self {
-            environment_id: environment_id.to_owned(),
             cwd: cwd.inferred_native_path_string(),
             path: path.inferred_native_path_string(),
             source_bytes,

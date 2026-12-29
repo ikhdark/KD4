@@ -5,11 +5,9 @@ use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SortDirection;
-use serde::Deserialize;
-use serde::Serialize;
 
 /// Parameters for listing turns within a stored thread.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListTurnsParams {
     /// Thread id to read.
     pub thread_id: ThreadId,
@@ -26,7 +24,7 @@ pub struct ListTurnsParams {
 }
 
 /// A page of stored turns.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct TurnPage {
     /// Turns returned for this page.
     pub turns: Vec<Turn>,
@@ -37,7 +35,7 @@ pub struct TurnPage {
 }
 
 /// Parameters for listing persisted items within a thread.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListItemsParams {
     /// Thread id to read.
     pub thread_id: ThreadId,
@@ -54,7 +52,7 @@ pub struct ListItemsParams {
 }
 
 /// A page of persisted items within a thread, optionally filtered to a turn.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct ItemPage {
     /// Items returned for this page.
     pub items: Vec<ThreadItem>,

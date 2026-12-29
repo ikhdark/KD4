@@ -1,17 +1,15 @@
 //! On-demand source parsing shared by structure selectors and patch advisories.
 //! No cache, filesystem traversal, or macro expansion belongs in the parser.
-use std::path::Path;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::Serialize;
 
 use super::structural_metrics::{CacheRejection, Mode};
 
-mod compilation_modules;
 mod existing_test_changes;
 mod item_kind;
 mod language;
+mod layout;
 mod module_files;
 pub(super) mod outline_budget;
 mod parsing;
@@ -19,17 +17,16 @@ mod powershell;
 mod projections;
 mod qualified_name;
 mod rust_attributes;
-mod rust_includes;
 mod syntax_advisories;
+mod typescript;
 
 pub(super) use projections::{code_outline_sections, item_sections, outline_sections};
 use rust_attributes::{ModulePath, RustPrefix};
 pub use syntax_advisories::{javascript_extra_closer, syntax_regression};
 
-pub use existing_test_changes::ExistingTestAnalysisGap;
 pub use existing_test_changes::existing_tests_changed;
-pub use compilation_modules::CompilationModulePaths;
-pub use compilation_modules::compilation_module_paths;
+pub use layout::executable_syntax;
+pub use typescript::typescript_only_types;
 pub(super) use language::is_powershell;
 pub(super) use language::source_language;
 use frontend_bindings::javascript_statement;
@@ -67,12 +64,8 @@ pub(crate) struct CodeItem {
     /// Possible locations when file context is unknown; existence is not checked.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub linked_path_candidates: Vec<String>,
-    #[serde(skip)]
-    module_candidate_group_size: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     module_discovery_incomplete: bool,
-    #[serde(skip)]
-    in_test_cfg: bool,
     /// The item or an owner header used for its qualified identity has errors.
     pub syntax_error: bool,
     /// Preserve the written generic target as well as the short inherent owner.
@@ -124,7 +117,7 @@ pub(super) fn parse_with_basis(
     let tree = tree?;
     let mut items = Vec::new();
     let started = Instant::now();
-    let complete = walk_items(path, source, sha256, deadline, &tree, WalkPurpose::Selection(metrics), |item, _, _| {
+    let complete = walk_items(path, source, sha256, deadline, &tree, Some(metrics), |item, _, _| {
         items.push(item);
     });
     metrics.index_ns = Some(started.elapsed().as_nanos() as u64);
@@ -142,13 +135,7 @@ fn index_tree<'tree>(
     tree: &'tree tree_sitter::Tree,
     emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
-    walk_items(path, source, sha256, deadline, tree, WalkPurpose::Items, emit_item)
-}
-
-enum WalkPurpose<'a> {
-    Items,
-    Selection(&'a mut super::structural_metrics::Observation),
-    Compilation(&'a mut Vec<PathBuf>),
+    walk_items(path, source, sha256, deadline, tree, None, emit_item)
 }
 
 /// What every step of one walk reads.
@@ -161,21 +148,16 @@ struct WalkedSource<'s> {
     deadline: Instant,
 }
 
+/// A walk with `metrics` serves item selection, which also names nested values.
 fn walk_items<'tree>(
     path: &str,
     source: &str,
     sha256: &str,
     deadline: Instant,
     tree: &'tree tree_sitter::Tree,
-    purpose: WalkPurpose<'_>,
+    metrics: Option<&mut super::structural_metrics::Observation>,
     mut emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
-    let (metrics, mut embedded) = match purpose {
-        WalkPurpose::Items => (None, None),
-        WalkPurpose::Selection(metrics) => (Some(metrics), None),
-        WalkPurpose::Compilation(paths) => (None, Some(paths)),
-    };
-    let mut test_end = 0;
     let selecting = metrics.is_some();
     let language = source_kind(path)?;
     let walked = WalkedSource { path, source, language, selecting, deadline };
@@ -221,13 +203,6 @@ fn walk_items<'tree>(
         } else {
             RustPrefix::default()
         };
-        if let Some(paths) = embedded.as_deref_mut() {
-            if prefix.test_cfg || prefix.test_attribute || prefix.parameterized_test {
-                test_end = test_end.max(node.end_byte());
-            } else if node.start_byte() >= test_end && node.kind() == "macro_invocation" {
-                rust_includes::collect(node, source, Path::new(path), deadline, paths, |bytes| budget.charge(bytes))?;
-            }
-        }
         let declaration = if shell {
             powershell::declaration(node, source, deadline)
         } else {
@@ -276,7 +251,6 @@ fn walk_items<'tree>(
                 trait_method_alias,
                 owner_syntax_error,
                 mut in_test_context,
-                mut in_test_cfg,
             } = owners.identify(
                 walked,
                 NamedItem { node, depth: cursor.depth(), kind, name: &name, enclosure_only, declaration },
@@ -284,7 +258,6 @@ fn walk_items<'tree>(
             )?;
             syntax_error |= owner_syntax_error;
             in_test_context |= prefix.test_cfg;
-            in_test_cfg |= prefix.test_cfg;
             let mut start_line = declaration.map_or(extent.start_position().row + 1, |item| item.start_line);
             let is_test = if rust {
                 kind == "mod" && name == "tests"
@@ -326,7 +299,7 @@ fn walk_items<'tree>(
             // Bound outline metadata; the complete signature remains in the exact section.
             let signature_limit = signature.floor_char_boundary(512);
             in_test_context |= is_test;
-            owners.remember_test_context(node, in_test_context, in_test_cfg);
+            owners.remember_test_context(node, in_test_context);
             emit_item(CodeItem {
                 id: format!("code:{sha256}:{}", node.start_byte()),
                 kind,
@@ -344,9 +317,7 @@ fn walk_items<'tree>(
                 in_test_context,
                 linked_path: linked.linked_path,
                 linked_path_candidates: linked.linked_path_candidates,
-                module_candidate_group_size: linked.module_candidate_group_size,
                 module_discovery_incomplete: linked.module_discovery_incomplete,
-                in_test_cfg,
                 syntax_error,
                 generic_alias,
                 trait_method_alias,

@@ -271,7 +271,6 @@ pub(super) fn spawn(executable: &Path, cwd: &Path) -> io::Result<Child> {
         "powershell_parser",
         codex_utils_pty::process_observation::ProcessRole::AuxiliaryRoot,
         Some(process.dwProcessId),
-        None,
     );
     // SAFETY: successful CreateProcessW transfers these two distinct handles.
     let (process, thread) = unsafe {

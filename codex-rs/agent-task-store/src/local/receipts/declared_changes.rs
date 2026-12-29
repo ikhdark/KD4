@@ -22,12 +22,13 @@ pub(super) async fn validate_declared_changes_tx(
     for change in &mut draft.declared_changes {
         crate::model::validate_nonempty("declared change summary", &change.summary)?;
         change.path = normalize_repo_path_async(Path::new(&canonical_root), &change.path).await?;
-        if !declared.insert(change.path.clone()) {
+        // Only the assignment's private scratch files lie outside its manifest.
+        if !crate::scope::is_worker_scratch(assignment, &change.path) && !declared.insert(change.path.clone()) {
             return Err(StoreError::InvalidAssignment(format!("duplicate declared change {}", change.path)));
         }
     }
     if assignment.write_scope.is_empty() {
-        if !declared.is_empty() {
+        if !draft.declared_changes.is_empty() {
             return Err(StoreError::InvalidAssignment(READ_ONLY_DECLARES_NO_CHANGES.into()));
         }
         return Ok(None);
@@ -86,8 +87,8 @@ fn validate_completion_manifest_delta(
     let Some(written) = written.as_ref() else {
         // Without ownership evidence, keep the existing unattributed, all-delta
         // comparison and enforce the contract conservatively on every operation.
-        for &(path, operation) in &changed {
-            authorizer.authorize(path, operation)?;
+        for (path, _) in &changed {
+            authorizer.authorize(path)?;
         }
         if observed != declared_keys {
             let expected = changed.iter().map(|(path, _)| *path).collect::<Vec<_>>();
@@ -113,7 +114,7 @@ fn validate_completion_manifest_delta(
         }
         // Typed prohibitions govern this actor's mutations, not another
         // writer's workspace drift when the complete host ledger separates it.
-        authorizer.authorize(path, operation)?;
+        authorizer.authorize(path)?;
         if !declared_keys.contains(key) {
             draft.declared_changes.push(host_recorded::change(path, operation));
         }

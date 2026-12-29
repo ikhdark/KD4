@@ -11,7 +11,6 @@ use codex_code_mode_protocol::NestedCancellation;
 use codex_code_mode_protocol::OutputAttribution;
 pub(crate) use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
-use tokio_util::sync::CancellationToken;
 
 const EXPIRED_RESULT: &str = "The terminal result was evicted. \
     No retained result locator is known; inspect previously retained tool receipts and do not replay effects blindly.";
@@ -131,6 +130,7 @@ pub(crate) enum ImageDetail {
 /// The owning session assigns the cell ID when it admits the request.
 pub(crate) struct CreateCellRequest {
     pub(crate) state_path: Option<std::path::PathBuf>,
+    pub(crate) worker_scratch: Option<String>,
     pub(crate) tool_call_id: String,
     pub(crate) enabled_tools: std::sync::Arc<[codex_code_mode_protocol::ToolDefinition]>,
     pub(crate) source: String,
@@ -161,14 +161,6 @@ pub(crate) trait SessionRuntimeDelegate: Send + Sync + 'static {
         invocation: NestedToolCall,
         cancellation: NestedCancellation,
     ) -> impl Future<Output = Result<JsonValue, String>> + Send;
-
-    fn notify(
-        &self,
-        call_id: String,
-        cell_id: CellId,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> impl Future<Output = Result<(), String>> + Send;
 
     fn nested_parent_joined(
         &self,

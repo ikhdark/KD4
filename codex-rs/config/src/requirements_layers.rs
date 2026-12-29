@@ -1,6 +1,5 @@
 mod hooks;
 mod layer;
-mod permissions;
 mod rules;
 mod stack;
 

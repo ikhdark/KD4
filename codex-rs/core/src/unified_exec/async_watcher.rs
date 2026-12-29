@@ -11,12 +11,11 @@ use tokio_util::sync::CancellationToken;
 use super::process::UnifiedExecProcess;
 use super::process_manager::BackgroundTerminalAppend;
 use crate::session::session::Session;
-use crate::session::turn::reconcile_turn_progress_event_async;
+use crate::session::turn::reconcile_process_cleanup;
 use crate::session::turn_context::TurnContext;
 use crate::tools::command_execution::CommandExecutionId;
 use crate::tools::command_execution::CommandExecutionLedger;
 use crate::tools::command_execution::CompletionApplyResult;
-use crate::tools::command_execution::EndPublication;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
@@ -113,19 +112,13 @@ pub(super) fn spawn_exit_watcher(
     tty: bool,
     classified_search: bool,
     validation_started_at: Option<Instant>,
-    native_validation_targets: Option<Vec<crate::validation_task::NativeValidationTarget>>,
     mut append: BackgroundTerminalAppend,
 ) {
     let exit_token = process.cancellation_token();
     let output_drained = process.output_drained_token();
     let terminal_completion = process.register_terminal_completion();
     tokio::spawn(async move {
-        turn_ref
-            .turn_timing_state
-            .record_tool_sample_block_reason_async(
-                codex_protocol::protocol::NextSampleBlockReason::WaitingForProcessCleanup,
-            )
-            .await;
+        turn_ref.turn_timing_state.record_process_cleanup_block();
         wait_for_sticky_lifecycle_signal(&exit_token).await;
         // An observation-channel failure wakes cleanup but is not exit evidence.
         let session_ref = if !process.has_exited()
@@ -196,12 +189,7 @@ pub(super) fn spawn_exit_watcher(
             "stale process completion cannot own live command state"
         );
         let output_waiter_guard = ProcessOutputWaiterGuard::new(&turn_ref.turn_timing_state);
-        turn_ref
-            .turn_timing_state
-            .record_tool_sample_block_reason_async(
-                codex_protocol::protocol::NextSampleBlockReason::WaitingForProcessCleanup,
-            )
-            .await;
+        turn_ref.turn_timing_state.record_process_cleanup_block();
         let output_wait_started_at_ms = turn_ref.turn_timing_state.monotonic_offset_ms();
         let output_handles = process.output_handles();
         wait_for_process_output_finalization(
@@ -250,11 +238,10 @@ pub(super) fn spawn_exit_watcher(
             failure_message.as_deref(),
             tty,
             classified_search,
-            false,
             duration,
             &source,
             tracker.as_ref(),
-            Some(&parent_tool_execution_id.0),
+            &parent_tool_execution_id.0,
             &append,
         )
         .await;
@@ -264,12 +251,7 @@ pub(super) fn spawn_exit_watcher(
             .command_execution
             .retire_completed_process(command_execution_id, &parent_tool_execution_id)
             .await;
-        reconcile_turn_progress_event_async(
-            &turn_ref.turn_timing_state,
-            0,
-            "background process cleanup",
-        )
-        .await;
+        reconcile_process_cleanup(&turn_ref.turn_timing_state).await;
         if tracked
             && !matches!(
                 finalization,
@@ -290,32 +272,8 @@ pub(super) fn spawn_exit_watcher(
                 .observe_repository_revision(&turn_ref.sub_id, observed_mutation_revision)
                 .await;
         }
-        let end_append_accepted = matches!(terminal_result, Ok(EndPublication::AppendAccepted));
-        if end_append_accepted {
-            process.settle_interrupted_check(&session_ref, &turn_ref, &call_id).await;
-        }
         // Terminal publication does not own unread output. Preserve the
         // registered incarnation until its final response is acknowledged.
-        // Only the exact launch watcher sees native exit, drain and the
-        // accepted terminal publication. An observer cannot construct
-        // validation proof from its own call or turn.
-        if end_append_accepted && tracked && process.native_validation_passed()
-            && let Some(targets) = native_validation_targets
-            && let Some(environment) = process.environment.get()
-        {
-            let output = process.snapshot_tool_output(tty).await;
-            // End publication already waited for artifact readiness.
-            let mut artifact = process.try_raw_output_artifact();
-            if output.streams_are_exact
-                && let Some(proof) = crate::validation_task::retain_compilation_success(
-                    &session_ref, &turn_ref, &call_id, environment, &output,
-                    &mut artifact, Some(process.incarnation()), duration, Some(targets),
-                    || process.native_validation_passed(),
-                ).await
-            {
-                process.retain_native_validation_proof(proof);
-            }
-        }
         let previous_completion = terminal_completion.send_replace(Some(terminal_result.map(|_| ())));
         debug_assert!(
             previous_completion.is_none(),
@@ -326,8 +284,7 @@ pub(super) fn spawn_exit_watcher(
             .map(|timing| timing.snapshot(delivered_at));
         tracing::info!(
             event.name = "codex.exec_command.background_lifecycle",
-            declared_validation = ?process.validation(),
-            validation_coverage_status = "unverified",
+            is_check = process.is_check(),
             conversation.id = %session_ref.thread_id,
             turn_id = %turn_ref.sub_id,
             call_id,

@@ -217,9 +217,6 @@ impl PluginsManager {
                 app_category_by_id: HashMap::new(),
                 mcp_server_names: Vec::new(),
                 capability_warnings: Vec::new(),
-                details_unavailable_reason: Some(
-                    PluginDetailsUnavailableReason::InstallRequiredForRemoteSource,
-                ),
             });
         }
 
@@ -373,12 +370,11 @@ impl PluginsManager {
             app_category_by_id,
             mcp_server_names,
             capability_warnings,
-            details_unavailable_reason: None,
         })
     }
 }
 
-pub(crate) fn remote_plugin_install_required_description(
+fn remote_plugin_install_required_description(
     source: &MarketplacePluginSource,
 ) -> String {
     let source_description = match source {
@@ -460,18 +456,12 @@ pub struct PluginDetail {
     pub mcp_server_names: Vec<String>,
     /// Discovery failures local to a component; successfully discovered siblings are retained.
     pub capability_warnings: Vec<String>,
-    pub details_unavailable_reason: Option<PluginDetailsUnavailableReason>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginHookSummary {
     pub key: String,
     pub event_name: HookEventName,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginDetailsUnavailableReason {
-    InstallRequiredForRemoteSource,
 }
 
 impl From<PluginDetail> for PluginCapabilitySummary {

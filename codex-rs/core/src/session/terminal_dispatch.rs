@@ -42,6 +42,10 @@ impl Session {
 
     /// Publish the original terminal outcome once, retaining its actual live-delivery receipt.
     /// Parent notification is a separate finalizer phase so recovery can finish it independently.
+    #[expect(
+        clippy::expect_used,
+        reason = "Terminal dispatch retains its original source"
+    )]
     pub(crate) async fn publish_terminal_event(
         &self,
         turn_context: &TurnContext,
@@ -49,30 +53,6 @@ impl Session {
         published: &mut Option<EventMsg>,
         dispatch_source: &mut Option<EventMsg>,
         recovering_publication: bool,
-    ) -> EventMsg {
-        self.publish_terminal_event_with_barrier(
-            turn_context,
-            msg,
-            published,
-            dispatch_source,
-            recovering_publication,
-            async || self.flush_rollout_durable().await,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "Terminal dispatch retains its original source"
-    )]
-    pub(crate) async fn publish_terminal_event_with_barrier(
-        &self,
-        turn_context: &TurnContext,
-        msg: EventMsg,
-        published: &mut Option<EventMsg>,
-        dispatch_source: &mut Option<EventMsg>,
-        recovering_publication: bool,
-        durable_barrier: impl AsyncFnOnce() -> std::io::Result<Option<String>>,
     ) -> EventMsg {
         if let Some(event) = published.as_ref() {
             return event.clone();
@@ -199,7 +179,7 @@ impl Session {
                     result?;
                 }
                 let barrier = start_phase(TerminalPhase::RolloutBarrier);
-                let result = durable_barrier().await;
+                let result = self.flush_rollout_durable().await;
                 if let Some(barrier) = barrier {
                     barrier.finish(result.is_ok());
                 }
@@ -242,8 +222,8 @@ impl Session {
             if !assessment.verification_gaps.contains(&warning) {
                 assessment.verification_gaps.push(warning.clone());
             }
-            // Legacy clients still receive their diagnostic before terminal;
-            // required terminal metadata survives optional-notification loss.
+            // The diagnostic goes out before the terminal event, whose required
+            // metadata survives if this optional notification is lost.
             if !already_reported {
                 // Do not re-enter the failed/stalled recorder just to report
                 // its failure. The required terminal carries the same caveat.

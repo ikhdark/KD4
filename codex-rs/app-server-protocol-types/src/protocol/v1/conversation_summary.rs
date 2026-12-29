@@ -1,4 +1,4 @@
-//! Owns the deprecated getConversationSummary payloads.
+//! Owns the getConversationSummary payloads.
 
 use std::path::PathBuf;
 

@@ -35,13 +35,13 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = [
-    "io-std",
+    "io-util",
     "macros",
-    "process",
-    "rt-multi-thread",
-    "signal",
+    "rt",
+    "sync",
+    "time",
 ] }
 tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true, features = ["log"] }
-uuid = { workspace = true, features = ["serde", "v4", "v5", "v7"] }
+uuid = { workspace = true, features = ["v7"] }

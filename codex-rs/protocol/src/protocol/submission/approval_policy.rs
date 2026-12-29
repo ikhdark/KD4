@@ -54,7 +54,8 @@ pub struct GranularApprovalConfig {
     pub sandbox_approval: bool,
     /// Whether to allow prompts triggered by execpolicy `prompt` rules.
     pub rules: bool,
-    /// Whether to allow legacy permission request prompts. This does not register a tool.
+    /// Clients send this together with the other switches. KD4 has no sandbox to
+    /// widen, so nothing asks for permissions and the value has no effect.
     #[serde(default)]
     pub request_permissions: bool,
     /// Whether to allow MCP elicitation prompts.

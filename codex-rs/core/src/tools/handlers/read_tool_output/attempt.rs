@@ -117,7 +117,7 @@ pub(super) fn record_recovery_metrics(invocation: &ToolInvocation) {
         .step_context
         .turn
         .turn_timing_state
-        .record_tool_output_recovery(in_cell, /*retruncation_count*/ 0);
+        .record_tool_output_recovery(in_cell);
     if let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source {
         invocation
             .session

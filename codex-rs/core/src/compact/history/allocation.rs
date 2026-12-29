@@ -4,7 +4,11 @@ use codex_protocol::models::ResponseItem;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 
+use super::COMPACT_AGENT_MESSAGE_MAX_TOKENS;
+use super::COMPACT_USER_MESSAGE_MAX_TOKENS;
 use super::CompactedUserMessage;
+use super::MAX_RETAINED_USER_IMAGE_BYTES;
+use super::MAX_RETAINED_USER_IMAGES;
 use crate::agent::attempt_result::AgentAttemptResult;
 use crate::agent::control::completion::COMPLETE_ATTEMPT;
 use crate::agent::control::completion::PARTIAL_ATTEMPT;
@@ -19,14 +23,16 @@ const PARTIAL_HANDOFF: &str =
 /// Never feed an automatic handoff through line outlining: that can leave
 /// the exact-snapshot header above an incomplete seal. Keep recovery atomic.
 /// If even the locator cannot fit, history's omission receipt owns recovery.
-fn bounded_agent_text(text: &str, remaining: usize) -> String {
+/// Also returns what is left for older messages: a projection can be much
+/// smaller than the budget, and an older result may still fit behind it.
+fn bounded_agent_text(text: &str, remaining: usize) -> (String, usize) {
     let Some((header, body)) = text.split_once(RESULT_RECOVERY_LABEL)
         .filter(|(header, _)| header.starts_with(FINAL_ANSWER_HEADER))
     else {
-        return truncate_text_to_token_ceiling(text, remaining);
+        return (truncate_text_to_token_ceiling(text, remaining), 0);
     };
     let Some((locator, report)) = body.split_once('\n') else {
-        return String::new();
+        return (String::new(), 0);
     };
     let mut partial = format!(
         "{header}{RESULT_RECOVERY_LABEL}{locator}\n{PARTIAL_HANDOFF}"
@@ -46,24 +52,22 @@ fn bounded_agent_text(text: &str, remaining: usize) -> String {
         };
         if let Some(verdict) = verdict {
             let projected = format!("{partial}\n{verdict}");
-            if approx_token_count(&projected) <= remaining {
-                return projected;
+            if let Some(left) = remaining.checked_sub(approx_token_count(&projected)) {
+                return (projected, left);
             }
         }
     }
-    if approx_token_count(&partial) <= remaining {
-        partial
-    } else {
-        String::new()
+    match remaining.checked_sub(approx_token_count(&partial)) {
+        Some(left) => (partial, left),
+        None => (String::new(), 0),
     }
 }
 
 pub(super) fn append_bounded_agent_messages(
     indexed_items: &mut Vec<(usize, ResponseItem)>,
     items: &[ResponseItem],
-    max_tokens: usize,
 ) {
-    let mut remaining = max_tokens;
+    let mut remaining = COMPACT_AGENT_MESSAGE_MAX_TOKENS;
     for (index, item) in items.iter().enumerate().rev() {
         let ResponseItem::AgentMessage {
             id,
@@ -86,8 +90,8 @@ pub(super) fn append_bounded_agent_messages(
                         remaining = remaining.saturating_sub(tokens);
                         text.clone()
                     } else {
-                        let text = bounded_agent_text(text, remaining);
-                        remaining = 0;
+                        let (text, left) = bounded_agent_text(text, remaining);
+                        remaining = left;
                         text
                     };
                     if !text.is_empty() {
@@ -203,20 +207,17 @@ impl UserMessageCosts {
 pub(super) fn append_bounded_user_messages(
     indexed_items: &mut Vec<(usize, ResponseItem)>,
     user_messages: &[CompactedUserMessage<'_>],
-    max_tokens: usize,
-    max_images: usize,
-    max_image_bytes: usize,
 ) -> (usize, usize) {
     let mut costs: Vec<_> = user_messages
         .iter()
         .map(|message| UserMessageCosts::from_parts(&message.content))
         .collect();
     let mut budgets = vec![0; costs.len()];
-    let mut remaining = max_tokens;
+    let mut remaining = COMPACT_USER_MESSAGE_MAX_TOKENS;
     // Keep the original request and latest actual text request ahead of
     // the other anchors, as before. Wrapped image-only input cannot take
     // their place, and a literal unbound tag is still ordinary text.
-    let mut anchors = max_tokens / 2;
+    let mut anchors = COMPACT_USER_MESSAGE_MAX_TOKENS / 2;
     let first = costs.iter().position(|cost| cost.text > 0);
     let latest = costs.iter().rposition(|cost| cost.text > 0);
     let indices = costs.iter().enumerate();
@@ -257,8 +258,8 @@ pub(super) fn append_bounded_user_messages(
     for cost in costs.iter_mut().rev() {
         for image in &mut cost.images {
             let next_bytes = retained_image_bytes.saturating_add(image.bytes);
-            if retained_image_count < max_images
-                && next_bytes <= max_image_bytes
+            if retained_image_count < MAX_RETAINED_USER_IMAGES
+                && next_bytes <= MAX_RETAINED_USER_IMAGE_BYTES
                 && image.binding_tokens <= remaining
             {
                 image.retained = true;

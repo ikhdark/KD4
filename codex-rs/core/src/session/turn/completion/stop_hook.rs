@@ -1,16 +1,22 @@
 //! Owns running the Stop hook against a finished answer.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use codex_hooks::HookEventName;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::build_hook_prompt_message;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::WarningEvent;
 use tokio_util::sync::CancellationToken;
 
+use crate::content_digests::content_digests;
 use crate::hook_runtime::run_turn_stop_hooks;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -21,6 +27,8 @@ pub(in crate::session::turn) struct CompletionStopHookReport {
     /// A label for the answer. Only `should_block` and `should_stop` hold it back.
     pub(super) failure: Option<String>,
     pub(in crate::session::turn) mutation_receipt: Option<crate::tools::parallel::WorkspaceHookMutationReceipt>,
+    /// Files that this turn had edited and that the hook changed again.
+    pub(super) changed_files: Vec<String>,
     pub(in crate::session::turn) should_block: bool,
     pub(in crate::session::turn) continuation_prompt: Option<ResponseItem>,
     pub(in crate::session::turn) continuation_feedback: Vec<String>,
@@ -28,14 +36,24 @@ pub(in crate::session::turn) struct CompletionStopHookReport {
     pub(in crate::session::turn) stop_reason: Option<String>,
 }
 
-pub(in crate::session::turn) fn completion_stop_hook_event(source: &SessionSource) -> Option<codex_hooks::HookEventName> {
+pub(in crate::session::turn) fn completion_stop_hook_event(source: &SessionSource) -> HookEventName {
     match source {
-        SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn {
-            ..
-        }) => Some(codex_hooks::HookEventName::SubagentStop),
-        SessionSource::SubAgent(_) => None,
-        _ => Some(codex_hooks::HookEventName::Stop),
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => HookEventName::SubagentStop,
+        _ => HookEventName::Stop,
     }
+}
+
+/// The files that no longer have these contents, named from the working directory.
+async fn changed_since(
+    contents: BTreeMap<PathBuf, Option<String>>,
+    cwd: &Path,
+) -> Vec<String> {
+    let now = content_digests(contents.keys().cloned()).await;
+    contents
+        .into_iter()
+        .filter(|(path, content)| now.get(path).is_some_and(|now| now != content))
+        .map(|(path, _)| path.strip_prefix(cwd).unwrap_or(&path).to_string_lossy().replace('\\', "/"))
+        .collect()
 }
 
 pub(in crate::session::turn) async fn run_completion_stop_hook(
@@ -60,18 +78,19 @@ pub(in crate::session::turn) async fn run_completion_stop_hook(
     let hooks = owner.hooks();
     let dispatched_mcp_servers = owner_turn.dispatched_mcp_servers();
     let event = completion_stop_hook_event(&turn_context.session_source);
-    let (stop, mutation_receipt, failure) = if event.is_some_and(|event| {
-        hooks.has_terminal_handler_for(event, &dispatched_mcp_servers)
-    }) {
+    let mut changed_files = Vec::new();
+    let (stop, mutation_receipt, failure) = if hooks.has_terminal_handler_for(event, &dispatched_mcp_servers) {
         // Configuration can refresh while an answer is streaming. Do not run
         // newly admitted effects against a candidate that already escaped the
         // publication fence. A fresh completion attempt can hold it normally.
         if last_agent_message.is_some() && !candidate_withheld {
             return Ok(CompletionStopHookReport {
-                failure: Some("Completion hooks changed while this answer was being written, so none ran for it.".into()),
+                failure: Some("The Stop hooks changed while this answer was being written, so none ran for it.".into()),
                 ..Default::default()
             });
         }
+        let edited = tracker.lock().await.patched_paths();
+        let edited = content_digests(edited).await;
         let hook_session = Arc::clone(sess);
         let hook_turn = Arc::clone(turn_context);
         let hook_owner = Arc::clone(owner_turn);
@@ -100,12 +119,15 @@ pub(in crate::session::turn) async fn run_completion_stop_hook(
                     // Parent and worker trackers have independent revision spaces.
                     Some(crate::tools::parallel::WorkspaceHookMutationReceipt::record(sess, tracker).await)
                 } else { receipt };
+                if receipt.is_some() {
+                    changed_files = changed_since(edited, turn_context.cwd().as_path()).await;
+                }
                 (observed.stop, receipt, observed.failure)
             }
             Err(error) => (
                 codex_hooks::StopOutcome::default(),
                 None,
-                Some(format!("Completion hooks failed and were ignored: {error}. Their effects are not assumed absent.")),
+                Some(format!("A Stop hook failed and was ignored: {error}. It may still have changed files.")),
             ),
         }
     } else {
@@ -138,6 +160,7 @@ pub(in crate::session::turn) async fn run_completion_stop_hook(
     Ok(CompletionStopHookReport {
         failure,
         mutation_receipt,
+        changed_files,
         should_block: stop.should_block,
         continuation_prompt,
         continuation_feedback: stop

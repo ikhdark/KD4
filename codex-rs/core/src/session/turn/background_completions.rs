@@ -10,8 +10,10 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::code_mode::PendingContinuationAcknowledgment;
 
 /// Shared preview token budget for one background completion batch. The
-/// contextual envelope separately limits bytes after escaping.
-const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 700;
+/// contextual envelope separately limits bytes after escaping. Of 24 recorded
+/// results 7 exceeded 700 tokens, and the model fetched 6 of those with another
+/// request; the reports among them had 5 to 8 KB, the rest were data dumps.
+const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 2_000;
 
 const BACKGROUND_COMPLETION_LIMIT: usize = 4;
 
@@ -74,16 +76,24 @@ async fn background_completion_receipts(
         entry["output"] = preview.into();
     }
 
-    if receipts.is_empty() {
+    // An end that a cell's result carried still settles the turn, without a second notice.
+    let manager = &sess.services.unified_exec_manager;
+    let mut news = Vec::with_capacity(receipts.len());
+    for receipt in receipts {
+        if !manager.end_announced(receipt.0).await {
+            news.push(receipt);
+        }
+    }
+    if news.is_empty() {
         return Vec::new();
     }
-    let per_receipt_tokens = (BACKGROUND_COMPLETION_OUTPUT_TOKENS / receipts.len()).max(120);
-    let mut entries = Vec::with_capacity(receipts.len());
-    for (session_id, output) in receipts {
+    let per_receipt_tokens = (BACKGROUND_COMPLETION_OUTPUT_TOKENS / news.len()).max(120);
+    let mut entries = Vec::with_capacity(news.len());
+    for (session_id, output) in &news {
         let reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
             output.raw_output_artifact.as_ref(),
         );
-        let incarnation = sess.services.unified_exec_manager.receipt_incarnation(*session_id).await;
+        let incarnation = manager.receipt_incarnation(*session_id).await;
         let artifact_id = output
             .raw_output_artifact
             .as_ref()
@@ -93,9 +103,7 @@ async fn background_completion_receipts(
         let mut entry = serde_json::json!({
             "call_id": output.event_call_id,
             "session_id": session_id,
-            "command": output.hook_command.as_deref().map(|command| {
-                command.chars().take(160).collect::<String>()
-            }),
+            "command": output.hook_command.as_deref().map(crate::unified_exec::process_inventory::command_preview),
             "exit_code": output.exit_code,
             "process_exited": output.process_exited,
             "output_drained": output.output_drained(),
@@ -110,12 +118,6 @@ async fn background_completion_receipts(
             "raw_output_artifact_id": artifact_id,
         });
         set_preview(&mut entry, output, per_receipt_tokens);
-        if let Some(id) = &output.validation_receipt_id {
-            entry["validation_receipt_id"] = serde_json::json!(id);
-            if let Some(evidence) = &output.criterion_evidence {
-                entry["criterion_evidence"] = serde_json::json!(evidence);
-            }
-        }
         // Reuse the capture owner's executable selector. An ID alone may be
         // pending, private to a failed writer or wholly unavailable.
         if artifact_id.is_some()
@@ -138,7 +140,7 @@ async fn background_completion_receipts(
 
     entries
         .into_iter()
-        .zip(receipts)
+        .zip(news)
         .map(|(mut entry, (_, output))| {
             let mut value = encode(std::slice::from_ref(&entry));
             if AdditionalContextUserFragment::value_requires_recovery(&value) {
@@ -160,11 +162,9 @@ async fn background_completion_receipts(
                     entry["error"] = entry["error"].as_str().map(|_| "Error detail omitted.").into();
                     value = encode(std::slice::from_ref(&entry));
                     if AdditionalContextUserFragment::value_requires_recovery(&value) {
-                        // Never clip an unusually large call ID or a proof that
-                        // embeds it. Session, incarnation and recovery stay exact.
-                        for key in ["call_id", "validation_receipt_id", "criterion_evidence"] {
-                            entry[key] = serde_json::Value::Null;
-                        }
+                        // Never clip an unusually large call ID. Session,
+                        // incarnation and recovery stay exact.
+                        entry["call_id"] = serde_json::Value::Null;
                         value = encode(std::slice::from_ref(&entry));
                     }
                 }
@@ -236,6 +236,7 @@ pub(super) async fn collect_and_commit_background(
                 ) => {}
             }
             let items = background_completion_receipts(&sess, &receipts).await;
+            let announced = !items.is_empty();
             match destination {
                 BackgroundCompletionDestination::CommandsBeforeHistory(_) => {
                     if !items.is_empty() {
@@ -257,7 +258,7 @@ pub(super) async fn collect_and_commit_background(
                     .await?;
                 }
             }
-            if !receipts.is_empty() {
+            if announced {
                 turn_context.interventions.background_delivered();
             }
             Ok(receipts)

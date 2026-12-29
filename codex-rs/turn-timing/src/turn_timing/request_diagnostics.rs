@@ -255,11 +255,8 @@ impl TurnTimingState {
         }
         // Bound first token against its own physical measurement row, not the
         // independently retained canonical request tail.
-        let first_token_elapsed_ns = if self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id()) {
-            first_token_process_us.and_then(|us| state.event_offset_ns(u128::from(us) * 1_000))
-        } else {
-            None
-        };
+        let first_token_elapsed_ns = first_token_process_us
+            .and_then(|us| state.event_offset_ns(u128::from(us) * 1_000));
         if let Some(elapsed_ns) = first_token_elapsed_ns {
             state.measurements.first_token(sampling_request_id, physical_attempt_id, elapsed_ns);
             if let Some(snapshot) = state.completed_snapshot.as_mut() {

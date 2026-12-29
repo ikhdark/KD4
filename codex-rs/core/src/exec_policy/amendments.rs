@@ -1,6 +1,5 @@
 use codex_execpolicy::Decision;
 use codex_execpolicy::Evaluation;
-use codex_execpolicy::MatchOptions;
 use codex_execpolicy::Policy;
 use codex_execpolicy::RuleMatch;
 use codex_protocol::approvals::ExecPolicyAmendment;
@@ -26,19 +25,12 @@ static BANNED_PREFIX_SUGGESTIONS: &[&[&str]] = &[
     &["sh", "-lc"],
     &["zsh"],
     &["zsh", "-lc"],
-    &["/bin/zsh"],
-    &["/bin/zsh", "-lc"],
-    &["/bin/bash"],
-    &["/bin/bash", "-lc"],
     &["pwsh"],
     &["pwsh", "-Command"],
     &["pwsh", "-c"],
     &["powershell"],
     &["powershell", "-Command"],
     &["powershell", "-c"],
-    &["powershell.exe"],
-    &["powershell.exe", "-Command"],
-    &["powershell.exe", "-c"],
     &["env"],
     &["sudo"],
     &["node"],
@@ -51,7 +43,6 @@ static BANNED_PREFIX_SUGGESTIONS: &[&[&str]] = &[
     &["php", "-r"],
     &["lua"],
     &["lua", "-e"],
-    &["osascript"],
     &["deno"],
     &["deno", "run"],
     &["deno", "eval"],
@@ -178,7 +169,6 @@ pub(super) fn derive_heuristic_amendment(
     exec_policy: &Policy,
     commands: &[Vec<String>],
     exec_policy_fallback: &impl Fn(&[String]) -> Decision,
-    match_options: &MatchOptions,
 ) -> Option<ExecPolicyAmendment> {
     if evaluation.decision == Decision::Prompt
         && let Some(prefix) = prefix_rule
@@ -189,7 +179,6 @@ pub(super) fn derive_heuristic_amendment(
             prefix,
             commands,
             exec_policy_fallback,
-            match_options,
         )
     {
         return Some(ExecPolicyAmendment::new(prefix.to_vec()));
@@ -208,11 +197,10 @@ fn prefix_rule_would_approve_all_commands(
     prefix_rule: &[String],
     commands: &[Vec<String>],
     exec_policy_fallback: &impl Fn(&[String]) -> Decision,
-    match_options: &MatchOptions,
 ) -> bool {
     let mut policy_with_prefix_rule = exec_policy.clone();
     if policy_with_prefix_rule
-        .add_prefix_rule(prefix_rule, Decision::Allow)
+        .add_allow_prefix_rule(prefix_rule)
         .is_err()
     {
         return false;
@@ -220,7 +208,7 @@ fn prefix_rule_would_approve_all_commands(
 
     commands.iter().all(|command| {
         policy_with_prefix_rule
-            .check_with_options(command, exec_policy_fallback, match_options)
+            .check(command, exec_policy_fallback)
             .decision
             == Decision::Allow
     })

@@ -27,12 +27,7 @@ mod request_processors;
 mod runtime_provenance;
 mod thread_state;
 mod thread_status;
+mod unreadable_rollout_notice;
 
 pub use message_processor::{MessageProcessor, MessageProcessorArgs};
 pub use runtime_provenance::{NativeCaptureAdmission, record_native_capture_admission};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginStartupTasks {
-    Start,
-    Skip,
-}

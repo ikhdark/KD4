@@ -14,7 +14,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from concurrent.futures import as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,17 +37,9 @@ PRETTIER_TARGETS = (
     "sdk/typescript/**/*.ts",
 )
 OUTPUT_PREVIEW_BYTES = 4096
-FORMATTER_NAMES = (
-    "just",
-    "rust",
-    "prettier",
-    "python-sdk",
-    "python-scripts",
-)
-FORMATTER_ALIASES = {
-    "python sdk": "python-sdk",
-    "python scripts": "python-scripts",
-}
+FORMATTER_NAMES = ("just", "rust", "prettier", "python-sdk", "python-scripts")
+# The others run only when --only names them or with --all.
+DEFAULT_FORMATTERS = ("just", "rust")
 
 
 @dataclass(frozen=True)
@@ -68,9 +60,6 @@ class FormatterResult:
     name: str
     output: str
     returncode: int
-
-
-FormatterGroupFactory = tuple[str, Callable[[], FormatterGroup]]
 
 
 def just_formatter_group(*, check: bool) -> FormatterGroup:
@@ -145,61 +134,25 @@ def python_sdk_formatter_group(*, check: bool) -> FormatterGroup:
     )
 
 
-def python_scripts_formatter_group(
-    *, check: bool, targets: Sequence[str] = ("scripts",)
-) -> FormatterGroup:
-    # The SDK and internal scripts intentionally use separate project roots so
-    # uv and Ruff retain each project's configuration context.
-    args = [
-        "uv",
-        "run",
-        "--frozen",
-        "--project",
-        "scripts",
-        "ruff",
-        "format",
-    ]
+def python_scripts_formatter_group(*, check: bool) -> FormatterGroup:
+    args = ["uv", "run", "--frozen", "--project", "scripts", "ruff", "format"]
     if check:
         args.append("--check")
-    args.extend(targets)
+    args.append("scripts")
     return FormatterGroup("Python scripts", (Command(tuple(args)),))
 
 
 def formatter_groups(
-    *,
-    check: bool,
-    fast_local: bool = False,
-    selected_groups: set[str] | None = None,
-    python_script_targets: Sequence[str] = ("scripts",),
-    rust_packages: Sequence[str] = (),
+    *, check: bool, names: Sequence[str], rust_packages: Sequence[str]
 ) -> tuple[FormatterGroup, ...]:
-    factories: list[FormatterGroupFactory] = [
-        ("just", lambda: just_formatter_group(check=check)),
-        ("rust", lambda: rust_formatter_group(check=check, packages=rust_packages)),
-    ]
-    if not fast_local:
-        factories.extend(
-            [
-                ("prettier", lambda: prettier_formatter_group(check=check)),
-                ("python-sdk", lambda: python_sdk_formatter_group(check=check)),
-                (
-                    "python-scripts",
-                    lambda: python_scripts_formatter_group(
-                        check=check, targets=python_script_targets
-                    ),
-                ),
-            ]
-        )
-    if selected_groups is None:
-        selected_factories = factories
-    else:
-        normalized_groups = {
-            FORMATTER_ALIASES.get(name, name) for name in selected_groups
-        }
-        selected_factories = [
-            factory for factory in factories if factory[0].lower() in normalized_groups
-        ]
-    return tuple(create_group() for _name, create_group in selected_factories)
+    create = {
+        "just": lambda: just_formatter_group(check=check),
+        "rust": lambda: rust_formatter_group(check=check, packages=rust_packages),
+        "prettier": lambda: prettier_formatter_group(check=check),
+        "python-sdk": lambda: python_sdk_formatter_group(check=check),
+        "python-scripts": lambda: python_scripts_formatter_group(check=check),
+    }
+    return tuple(create[name]() for name in FORMATTER_NAMES if name in names)
 
 
 def run_formatter_group(group: FormatterGroup) -> FormatterResult:
@@ -258,16 +211,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="write formatting changes (the default when no mode is provided)",
     )
-    parser.add_argument(
-        "--fast-local",
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--all",
         action="store_true",
-        help="format only the high-frequency local edit surfaces: justfile and Rust",
+        help="run every formatter group, including both SDKs and the Python scripts",
     )
-    parser.add_argument(
+    selection.add_argument(
         "--only",
         action="append",
-        choices=(*FORMATTER_NAMES, *FORMATTER_ALIASES),
-        help="run only the named formatter group; may be provided multiple times",
+        choices=FORMATTER_NAMES,
+        help="run only the named formatter group; repeatable "
+        f"(default: {', '.join(DEFAULT_FORMATTERS)})",
     )
     parser.add_argument(
         "--rust-package",
@@ -277,33 +232,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="limit Rust formatting to a Cargo package; repeat for multiple packages",
     )
     args = parser.parse_args(argv)
-    selected_groups = (
-        {FORMATTER_ALIASES.get(name.lower(), name.lower()) for name in args.only}
-        if args.only
-        else None
-    )
-    if args.fast_local and selected_groups:
-        incompatible_groups = sorted(selected_groups - {"just", "rust"})
-        if incompatible_groups:
-            parser.error(
-                "--fast-local excludes formatter groups selected by --only: "
-                + ", ".join(incompatible_groups)
-            )
-    if (
-        args.rust_package
-        and selected_groups is not None
-        and "rust" not in selected_groups
-    ):
+    names = FORMATTER_NAMES if args.all else args.only or DEFAULT_FORMATTERS
+    if args.rust_package and "rust" not in names:
         parser.error("--rust-package requires the Rust formatter to be selected")
     groups = formatter_groups(
-        check=args.check,
-        fast_local=args.fast_local,
-        selected_groups=selected_groups,
-        rust_packages=args.rust_package,
+        check=args.check, names=names, rust_packages=args.rust_package
     )
-    if not groups:
-        print("No formatter groups selected.", file=sys.stderr)
-        return 1
 
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=len(groups)) as executor:

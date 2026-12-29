@@ -46,7 +46,7 @@ pub struct ListMcpServerStatusParams {
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
     /// Controls how much MCP inventory data to fetch for each server.
-    /// Defaults to `Full` for compatibility. Use `toolsOnly` if resources
+    /// Defaults to `Full`. Use `toolsOnly` if resources
     /// and resource templates are not needed.
     #[ts(optional = nullable)]
     pub detail: Option<McpServerStatusDetail>,
@@ -59,6 +59,9 @@ pub struct ListMcpServerStatusParams {
 #[ts(rename_all = "camelCase", export_to = "v2/")]
 pub enum McpServerStatusDetail {
     Full,
+    // The desktop app also asks for the sign-in state of each server. This build
+    // reports none, so both words mean the same here.
+    #[serde(alias = "toolsAndAuthOnly")]
     ToolsOnly,
 }
 

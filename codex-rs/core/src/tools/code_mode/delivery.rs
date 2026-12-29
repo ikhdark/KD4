@@ -169,25 +169,6 @@ impl CodeModeService {
         Some(crate::session::candidate::delivery_scope(&exec.session, &exec.turn, &tracker).await)
     }
 
-    // Called while the plan update itself is the only unsettled nested call.
-    // This only permits requesting reconciliation; publication still runs the
-    // ordinary revision, input, validation and delivery checks.
-    pub(in crate::tools) fn checked_plan_delivery(&self, cell_id: &str, turn: &TurnContext) -> bool {
-        let admission = self.lock_packets();
-        let Some(cell) = admission.cells.get(cell_id) else { return false };
-        cell.delivery_intent.as_ref().is_some_and(|intent| {
-            // A lexical candidate can be a comment or source search. It cannot
-            // attest plan closure before the checked emitter actually runs.
-            !intent.checked_candidate
-                && intent.turn_id == turn.sub_id
-                && intent.schema == turn.final_output_json_schema
-                && !intent.input_activity.has_changed().unwrap_or(true)
-        }) && !cell.delivery_retired && !cell.delivery_blocked
-            && cell.pending_delivery_observations.is_empty()
-            && cell.first_required_terminal.is_none()
-            && cell.pending_calls.len() == 1
-    }
-
     pub(super) fn delivery_for_response(
         &self,
         cell_id: &CellId,

@@ -11,9 +11,6 @@ use codex_app_server_protocol_types::ThreadStartResponse;
 use codex_core::config::Config;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
-use codex_protocol::models::ActivePermissionProfile;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -90,21 +87,14 @@ fn thread_config_overrides_from_config(config: &Config) -> HashMap<String, Value
 }
 
 fn service_tier_override_from_config(config: &Config) -> Option<Option<String>> {
-    config.service_tier.clone().map(Some).or_else(|| {
-        (config.notices.fast_default_opt_out == Some(true))
-            .then(|| Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()))
-    })
+    config.service_tier.clone().map(Some)
 }
 
 fn permissions_selection_from_config(config: &Config) -> Option<String> {
     config
         .permissions
         .active_permission_profile()
-        .map(permission_profile_id_from_active_profile)
-}
-
-fn permission_profile_id_from_active_profile(active: ActivePermissionProfile) -> String {
-    active.id
+        .map(|active| active.id)
 }
 
 pub(super) fn session_configured_from_thread_start_response(
@@ -116,8 +106,6 @@ pub(super) fn session_configured_from_thread_start_response(
         response.model_provider.clone(),
         response.service_tier.clone(),
         response.approval_policy.to_core(),
-        response.permission_profile.clone(),
-        response.active_permission_profile.clone().map(Into::into),
         response.cwd.clone(),
         response.reasoning_effort.clone(),
     )
@@ -132,8 +120,6 @@ pub(super) fn session_configured_from_thread_resume_response(
         response.model_provider.clone(),
         response.service_tier.clone(),
         response.approval_policy.to_core(),
-        response.permission_profile.clone(),
-        response.active_permission_profile.clone().map(Into::into),
         response.cwd.clone(),
         response.reasoning_effort.clone(),
     )
@@ -149,8 +135,6 @@ fn session_configured_from_thread_response(
     model_provider_id: String,
     service_tier: Option<String>,
     approval_policy: AskForApproval,
-    permission_profile: PermissionProfile,
-    active_permission_profile: Option<codex_protocol::models::ActivePermissionProfile>,
     cwd: AbsolutePathBuf,
     reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
 ) -> Result<SessionConfiguredEvent, String> {
@@ -176,8 +160,6 @@ fn session_configured_from_thread_response(
         model_provider_id,
         service_tier,
         approval_policy,
-        permission_profile,
-        active_permission_profile,
         cwd,
         reasoning_effort,
         initial_messages: None,

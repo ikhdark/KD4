@@ -234,7 +234,6 @@ impl Formatter {
             script
         };
         Ok(Some(CommandPreflightOutcome {
-            validation_invocations: vec![rewritten.clone()],
             invocation: rewritten,
             repair_notice: Some(format!(
                 "KD4 formatting uses {pin} (rustup run {selected}); build toolchain unchanged."

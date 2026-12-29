@@ -2,33 +2,27 @@
 
 use std::path::Path;
 
-use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLoadError;
-use codex_config::ConfigLoadOptions;
 use codex_config::LoaderOverrides;
+use codex_config::config_toml::ConfigToml;
 use codex_config::format_config_error_with_source;
-use codex_core::config::ConfigTomlLoadResult;
-use codex_core::config::load_config_toml_with_layer_stack;
+use codex_core::config::load_bootstrap_config_toml;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 #[allow(clippy::print_stderr)]
 pub(super) async fn load_bootstrap_config_or_exit(
     codex_home: &Path,
-    cwd: Option<&AbsolutePathBuf>,
-    cli_kv_overrides: Vec<(String, codex_config::TomlValue)>,
+    cwd: AbsolutePathBuf,
+    cli_kv_overrides: &[(String, codex_config::TomlValue)],
     loader_overrides: LoaderOverrides,
     strict_config: bool,
-    cloud_config_bundle: CloudConfigBundleLoader,
-) -> ConfigTomlLoadResult {
-    match load_config_toml_with_layer_stack(
+) -> ConfigToml {
+    match load_bootstrap_config_toml(
         codex_home,
         cwd,
         cli_kv_overrides,
-        ConfigLoadOptions {
-            loader_overrides,
-            strict_config,
-            cloud_config_bundle,
-        },
+        loader_overrides,
+        strict_config,
     )
     .await
     {

@@ -4,7 +4,6 @@ use codex_protocol::models::ResponseItem;
 
 use super::retired_index::RETIRED_OUTPUT_HELP;
 
-pub(crate) const CHECKPOINT_TAG: &str = "<completed_phase_checkpoint>";
 const CHECKPOINT_START: &str = "<completed_phase_checkpoint>\n";
 const CHECKPOINT_END: &str = "\n</completed_phase_checkpoint>";
 
@@ -26,10 +25,8 @@ pub fn phase_checkpoint_ids(item: &ResponseItem) -> Option<Vec<String>> {
     )
 }
 
-/// Source of the checkpoints the runtime records under context pressure. They
-/// retire evidence exactly like explicit checkpoints, whose projection keys on
-/// the receipt IDs alone, but carry no assistant conclusions.
-pub(super) const PRESSURE_RETIREMENT_SOURCE: &str = "context_pressure";
+/// Source of the checkpoints the runtime records under context pressure.
+const PRESSURE_RETIREMENT_SOURCE: &str = "context_pressure";
 
 /// Why the runtime retired consumed tool results. Recorded in the checkpoint
 /// so a rollout can distinguish triggers without inferring them from the
@@ -82,7 +79,8 @@ pub fn pressure_retirement_checkpoint(
     developer_message(phase_checkpoint_text(&payload))
 }
 
-/// The index a trim was recorded with. Older checkpoints have none.
+/// The index a trim was recorded with. Absent in a private projection
+/// that only finds out whether a trim would fit.
 const INDEX_FIELD: &str = "index";
 
 /// What the model sees in place of the newest runtime checkpoint. The pins themselves
@@ -111,12 +109,6 @@ fn developer_message(text: String) -> ResponseItem {
     }
 }
 
-/// Recovery guidance quotes the last checkpoint as assistant notes; a
-/// runtime retirement list is not one.
-pub fn is_pressure_retirement_checkpoint_text(text: &str) -> bool {
-    pressure_retirement_payload(text).is_some()
-}
-
 /// A model switch retires only tool output, not older reasoning.
 pub(crate) fn pressure_reasoning_receipts(text: &str) -> Option<Vec<serde_json::Value>> {
     let mut payload = pressure_retirement_payload(text)?;
@@ -142,15 +134,10 @@ pub(super) fn phase_checkpoint_payload(item: &ResponseItem) -> Option<serde_json
     if role != "developer" {
         return None;
     }
-    content.iter().find_map(|part| {
-        let codex_protocol::models::ContentItem::InputText { text } = part else {
-            return None;
-        };
-        let body = phase_checkpoint_body(text)?;
-        let payload = serde_json::from_str::<serde_json::Value>(body).ok()?;
-        // Runtime retirement removes the entire message from sampling. Its
-        // producer emits a standalone item, never a section of developer policy.
-        (content.len() == 1 || payload["source"] != PRESSURE_RETIREMENT_SOURCE)
-            .then_some(payload)
-    })
+    // Retirement removes the entire message from sampling. Its producer emits a
+    // standalone item, never a section of developer policy.
+    let [codex_protocol::models::ContentItem::InputText { text }] = content.as_slice() else {
+        return None;
+    };
+    pressure_retirement_payload(text)
 }

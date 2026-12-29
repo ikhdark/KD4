@@ -117,18 +117,13 @@ impl Transition {
 pub(super) const GENERATED_RESULTS: &str = "KD4binarybench/astra-high/results/kd4";
 
 /// The same operation scope governs projection, guarded readback and
-/// settlement. Legacy records retain their original unpruned census.
+/// settlement.
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct SourceScope {
     pub(super) prune_results: bool,
-    pub(super) large_js: BTreeSet<String>,
     /// Recompute the same bounded name census on current manifest metadata.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rust_inputs: BTreeSet<String>,
-    /// Census only what this checkout owns: skip nested checkouts, and use the
-    /// budget that frees for whole JS bundles. Older records keep their rules.
-    #[serde(default)]
-    pub(super) checkout_census: bool,
     /// Git-ignored directories left out of every census of this operation, so
     /// a later ignore-file edit cannot look like a changed source inventory.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -148,18 +143,11 @@ impl SourceScope {
             .collect();
     }
 
-    pub(super) fn legacy(&self) -> bool {
-        !self.prune_results && self.large_js.is_empty() && self.rust_inputs.is_empty()
-            && !self.checkout_census && self.ignored_trees.is_empty()
-    }
+}
 
-    pub(super) fn image_limit(&self, path: &str) -> usize {
-        if (self.checkout_census || self.large_js.contains(path)) && is_js_source(path) {
-            LARGE_JS_IMAGE_LIMIT
-        } else {
-            PER_FILE_LIMIT
-        }
-    }
+/// Whole JS bundles fit in the budget that skipping nested checkouts frees.
+pub(super) fn image_limit(path: &str) -> usize {
+    if is_js_source(path) { LARGE_JS_IMAGE_LIMIT } else { PER_FILE_LIMIT }
 }
 
 pub(super) struct Scan {
@@ -220,7 +208,7 @@ impl Scan {
             let length = actual.as_ref().and_then(|files| files.get(path)).copied().flatten();
             (path.as_str(), length)
         }).collect();
-        let mut reader = Reader::new(root, &paths, &self.scope);
+        let mut reader = Reader::new(root, &paths);
         for (path, expected) in &self.expected {
             // A bounded walk can stop before a guarded endpoint. Verify it
             // directly under the same ordinary-file and byte limits.
@@ -430,12 +418,12 @@ pub(super) fn scan(
         .take(INVENTORY_LIMIT)
         .map(|(path, length)| (path.as_str(), *length))
         .collect();
-    let mut reader = Reader::new(root, &read_paths, scope);
+    let mut reader = Reader::new(root, &read_paths);
     for path in files.keys().take(INVENTORY_LIMIT).cloned() {
         let overlay_text = projected_text(&path);
         let bytes;
         let value = if let Some(text) = overlay_text {
-            if !notes.within_projection_budget(&path, text, reader.remaining, scope) {
+            if !notes.within_projection_budget(&path, text, reader.remaining) {
                 continue;
             }
             reader.remaining -= text.len();
@@ -557,7 +545,7 @@ fn projected_only(
             continue;
         }
         if let Some(text) = text {
-            if !notes.within_projection_budget(path, text, remaining, scope) {
+            if !notes.within_projection_budget(path, text, remaining) {
                 continue;
             }
             if !present.insert(case.path(path)) {

@@ -165,19 +165,6 @@ impl SnapshotCache {
             .then(|| Arc::clone(&entry.snapshot))
     }
 
-    pub(super) fn read_cached(&self, path: &Path, id: ToolOutputArtifactId) -> Option<Arc<ToolOutputSnapshot>> {
-        if !matches!(std::fs::symlink_metadata(logical_transaction_path(path)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return None;
-        }
-        let entry = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries.iter().find(|entry| entry.path == path && entry.expires > Instant::now()
-                && entry.snapshot.metadata.artifact_id == id.to_string()).cloned()?;
-        Self::read_entry(path, &entry)
-    }
-
-
     pub(super) fn load_with_metadata(
         self: &Arc<Self>,
         path: &Path,

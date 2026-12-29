@@ -10,16 +10,11 @@ name = "codex_execpolicy"
 path = "src/lib.rs"
 doctest = false
 
-[[bin]]
-name = "codex-execpolicy"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
 codex-file-system = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 multimap = { workspace = true }

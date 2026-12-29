@@ -91,10 +91,9 @@ pub(crate) fn unexpired_directory_connectors_in_memory(
 pub(super) fn write_cached_directory_connectors_in_memory(
     cache_key: ChatgptAccountScope,
     connectors: SharedConnectorDirectory,
-    ttl: Duration,
 ) {
     let entry = CachedConnectorDirectory {
-        expires_at: Instant::now() + ttl,
+        expires_at: Instant::now() + CONNECTORS_CACHE_TTL,
         connectors,
     };
     let evicted = {

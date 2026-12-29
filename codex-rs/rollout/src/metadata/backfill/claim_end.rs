@@ -18,8 +18,8 @@ pub(super) async fn end_claim(
     limit.read_stop.abandon();
     drop(heartbeat);
     if progress.unresolved_failures || progress.stopped {
-        // Source version/fence races need retry, but aren't evidence that the
-        // earlier certificate became invalid. Verified gaps withdrew it above.
+        // A read that needs a retry isn't evidence that the earlier certificate
+        // became invalid.
         if progress.stopped {
             info!(target: crate::metadata::LOG_TARGET,
                 "state db backfill paused at {}; a later worker resumes from its checkpoint",

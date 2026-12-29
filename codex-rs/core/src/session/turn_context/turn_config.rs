@@ -1,7 +1,6 @@
 //! Owns deriving a turn's Config from the session settings.
 
 use codex_config::ConfigLayerStack;
-use codex_protocol::validation::ValidationMode;
 
 use crate::config::Permissions;
 use crate::session::turn_context::*;
@@ -22,7 +21,6 @@ struct TurnConfigProjection<'a> {
     model_reasoning_effort: &'a Option<ReasoningEffortConfig>,
     model_reasoning_summary: Option<ReasoningSummaryConfig>,
     service_tier: &'a Option<String>,
-    validation_mode: ValidationMode,
     personality: Option<Personality>,
     features: &'a ManagedFeatures,
 }
@@ -38,7 +36,6 @@ impl<'a> TurnConfigProjection<'a> {
             model_reasoning_effort: &config.model_reasoning_effort,
             model_reasoning_summary: config.model_reasoning_summary,
             service_tier: &config.service_tier,
-            validation_mode: config.validation_mode,
             personality: config.personality,
             features: &config.features,
         }
@@ -60,7 +57,6 @@ impl<'a> TurnConfigProjection<'a> {
             model_reasoning_effort: &settings.model_reasoning_effort,
             model_reasoning_summary: settings.model_reasoning_summary,
             service_tier: &settings.service_tier,
-            validation_mode: settings.validation_mode,
             personality: settings.personality,
             features: &base.features,
         }
@@ -79,7 +75,6 @@ impl<'a> TurnConfigProjection<'a> {
             model_reasoning_effort,
             model_reasoning_summary,
             service_tier,
-            validation_mode,
             personality,
         } = self;
         config.cwd = cwd.clone();
@@ -89,7 +84,6 @@ impl<'a> TurnConfigProjection<'a> {
         config.model_reasoning_effort = model_reasoning_effort.clone();
         config.model_reasoning_summary = model_reasoning_summary;
         config.service_tier = service_tier.clone();
-        config.validation_mode = validation_mode;
         config.personality = personality;
     }
 }
@@ -114,7 +108,6 @@ impl Session {
     ) -> Arc<Config> {
         let config = session_configuration.original_config_do_not_use.clone();
         let mut permissions = config.permissions.clone();
-        permissions.set_workspace_roots(session_configuration.workspace_roots.clone());
         session_configuration.apply_permission_profile_to_permissions(&mut permissions);
         // Startup already resolved the search preference against managed requirements.
         let wanted = TurnConfigProjection::of_settings(
@@ -144,9 +137,6 @@ impl Session {
         .clone();
         config.permissions.approval_policy = session_configuration.approval_policy.clone();
         config.workspace_roots = session_configuration.workspace_roots.clone();
-        config
-            .permissions
-            .set_workspace_roots(session_configuration.workspace_roots.clone());
         config
     }
 }

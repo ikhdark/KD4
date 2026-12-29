@@ -233,6 +233,9 @@ impl SessionInner {
                         binding.cleanup.wait().await;
                     }
                     self.transition_to_closed().await;
+                    if result.is_ok() {
+                        binding.connection.finish_if_idle().await;
+                    }
                     return result.map_err(ControlRequestError::into_message);
                 }
             }

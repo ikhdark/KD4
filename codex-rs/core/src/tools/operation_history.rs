@@ -3,7 +3,7 @@ use crate::FunctionCallError;
 use crate::tools::context::{ToolCallSource, ToolInvocation};
 use crate::tools::registry::AnyToolResult;
 pub(crate) use codex_conversation::operation_history::{
-    OperationAttempt, OperationAttemptAdvisory, annotate_failure, retry_advice_for_delivery,
+    OperationAttempt, OperationAttemptAdvisory, annotate_failure, retry_advice,
 };
 use codex_conversation::operation_history::{OperationAttemptInput, digest};
 
@@ -27,9 +27,6 @@ pub(crate) async fn capture(
         };
         let backend = serde_json::json!({
             "provider_authority": provider_authority,
-            "configured_environments": invocation.step_context.environments.primary().into_iter().map(|environment| serde_json::json!({
-                    "id": environment.environment_id,
-                })).collect::<Vec<_>>(),
             // The requested route is in the exact input identity. This layer
             // cannot certify which physical server handled an external call.
             "physical_backend": "unknown",
@@ -49,12 +46,9 @@ pub(crate) async fn capture(
             input_revision,
             effective_input_known: true,
             parameters,
-            backend,
             configuration_revision: digest(serde_json::json!({
                 "contract": contract_revision, "cwd": path_json(turn.cwd().as_path()),
-                "permissions": turn.permission_profile(),
                 "approval": turn.approval_policy.get(),
-                "windows_sandbox": turn.windows_sandbox_level,
             })),
             // Counters are turn-local. Including their scope prevents false
             // equivalence after resume/fork or the next turn resets them.
@@ -93,9 +87,8 @@ pub(crate) fn record_process_collection(attempt: &mut OperationAttempt, output: 
     let Ok(arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return;
     };
-    if arguments["__codex_record_build_wait_timeout"] == true
-        || !codex_code_mode::interaction::ordinary_interaction(&arguments)
-            .is_some_and(|intent| intent.passive)
+    if !codex_code_mode::interaction::ordinary_interaction(&arguments)
+        .is_some_and(|intent| intent.passive)
     {
         return;
     }

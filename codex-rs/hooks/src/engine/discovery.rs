@@ -1,6 +1,5 @@
 mod sources;
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,7 +19,6 @@ use serde::Serialize;
 
 use super::ConfiguredHandler;
 use super::HookListEntry;
-use super::plugin_trust::LegacyTrustBaseline;
 use super::plugin_trust::PluginHookTrust;
 use crate::config_rules::hook_states_from_stack;
 use crate::matcher::HookMatcher;
@@ -56,8 +54,6 @@ struct HookHandlerSource<'a> {
 
 struct PluginTrustSource {
     root: AbsolutePathBuf,
-    legacy_baseline: Option<Arc<LegacyTrustBaseline>>,
-    #[cfg(windows)]
     version_cache: Arc<super::plugin_trust::PluginVersionCache>,
 }
 
@@ -79,14 +75,13 @@ pub(crate) fn discover_handlers(
     plugin_hook_sources: Vec<PluginHookSource>,
     plugin_hook_load_warnings: Vec<String>,
     bypass_hook_trust: bool,
-    mode: DiscoveryMode,
 ) -> DiscoveryResult {
     discover_handlers_with_cancel(
         config_layer_stack,
         plugin_hook_sources,
         plugin_hook_load_warnings,
         bypass_hook_trust,
-        mode,
+        DiscoveryMode::Runtime,
         &|| false,
     )
 }
@@ -113,7 +108,6 @@ pub(crate) fn discover_handlers_with_cancel(
     let mut discovery = Discovery {
         result,
         hook_states: &hook_states,
-        legacy_states: OnceCell::new(),
         display_order: 0,
         mode,
         cancelled,
@@ -210,7 +204,6 @@ pub(crate) fn discover_handlers_with_cancel(
         &mut discovery,
         plugin_hook_sources,
         policy,
-        config_layer_stack,
     );
 
     discovery.result
@@ -219,64 +212,10 @@ pub(crate) fn discover_handlers_with_cancel(
 struct Discovery<'a> {
     result: DiscoveryResult,
     hook_states: &'a HashMap<String, HookStateToml>,
-    /// Avoid building even a transient index unless a lookup needs legacy state.
-    legacy_states: OnceCell<HashMap<&'a str, LegacyHookStates<'a>>>,
     display_order: i64,
     mode: DiscoveryMode,
     cancelled: &'a dyn Fn() -> bool,
     listing_hashes: HashMap<AbsolutePathBuf, Result<String, String>>,
-}
-
-#[derive(Default)]
-struct LegacyHookStates<'a> {
-    by_hash: HashMap<&'a str, Option<&'a HookStateToml>>,
-    ambiguous_disablement: bool,
-}
-
-fn index_legacy_states<'a>(
-    states: &'a HashMap<String, HookStateToml>,
-    cancelled: &dyn Fn() -> bool,
-) -> HashMap<&'a str, LegacyHookStates<'a>> {
-    let mut index: HashMap<&str, LegacyHookStates<'_>> = HashMap::new();
-    for (key, state) in states {
-        if cancelled() {
-            break;
-        }
-        // Parse from the end because sources (e.g. Windows paths) can contain colons.
-        let mut parts = key.rsplitn(3, ':');
-        let (Some(handler), Some(group), Some(source_event)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if handler.parse::<usize>().is_err() || group.parse::<usize>().is_err() {
-            continue;
-        }
-        let legacy = index.entry(source_event).or_default();
-        if let Some(hash) = state.trusted_hash.as_deref() {
-            let selected = legacy.by_hash.entry(hash).or_insert(Some(state));
-            if selected.is_some_and(|previous| previous != state) {
-                // Conflicting positional entries cannot establish which
-                // scheduling or approval state moved with this declaration.
-                *selected = None;
-            }
-        } else if state.enabled == Some(false) {
-            legacy.ambiguous_disablement = true;
-        }
-    }
-    index
-}
-
-fn command_for_platform(
-    command: String,
-    command_windows: Option<String>,
-    is_windows: bool,
-) -> String {
-    if is_windows {
-        command_windows.unwrap_or(command)
-    } else {
-        command
-    }
 }
 
 impl<'a> Discovery<'a> {
@@ -294,24 +233,6 @@ impl<'a> Discovery<'a> {
         }
     }
 
-    fn legacy_state(
-        &self,
-        source_event: &str,
-        declaration_hash: &str,
-    ) -> (Option<&'a HookStateToml>, bool) {
-        let states = self
-            .legacy_states
-            .get_or_init(|| index_legacy_states(self.hook_states, self.cancelled));
-        let Some(states) = states.get(source_event) else {
-            return (None, false);
-        };
-        match states.by_hash.get(declaration_hash) {
-            Some(Some(state)) => (Some(*state), false),
-            Some(None) => (None, true),
-            None => (None, states.ambiguous_disablement),
-        }
-    }
-
     fn append_matcher_groups(
         &mut self,
         source: &HookHandlerSource<'_>,
@@ -325,8 +246,6 @@ impl<'a> Discovery<'a> {
         let cancelled = self.cancelled;
         let mut keys = crate::declarations::HookKeyBuilder::default();
         let event_label = crate::hook_event_key_label(event_name);
-        let mut source_event = None;
-        let mut warned_about_legacy_disablement = false;
         for group in groups {
             if (self.cancelled)() {
                 return;
@@ -366,7 +285,7 @@ impl<'a> Discovery<'a> {
                             r#async,
                             status_message,
                         } => {
-                            let command = command_for_platform(command, command_windows, cfg!(windows));
+                            let command = command_windows.unwrap_or(command);
                             if r#async {
                                 self.result.warnings.push(format!(
                                     "skipping async hook in {}: async hooks are not supported yet",
@@ -450,31 +369,15 @@ impl<'a> Discovery<'a> {
                     declarations.insert((event_label, command_hook_hash(event_name, matcher, effective)));
                 }
                 let declaration_hash = command_hook_hash(event_name, matcher, normalized_handler);
-                // Modern state wins outright. A legacy hash locates a moved
-                // handler, but a bare positional disablement cannot identify one.
-                let (state, unresolved_legacy_disablement) = if source.is_managed {
-                    (None, false)
-                } else if let Some(state) = self.hook_states.get(&key) {
-                    (Some(state), false)
+                let state = if source.is_managed {
+                    None
                 } else {
-                    let source_event =
-                        source_event.get_or_insert_with(|| format!("{}:{event_label}", source.key_source));
-                    let (state, ambiguous) = self.legacy_state(source_event, &declaration_hash);
-                    (state, state.is_none() && ambiguous)
+                    self.hook_states.get(&key)
                 };
                 if cancelled() {
                     return;
                 }
-                if unresolved_legacy_disablement && !warned_about_legacy_disablement {
-                    self.result.warnings.push(format!(
-                        "ambiguous legacy {} hook state in {}; unresolved hooks are paused until their enabled state is saved again",
-                        crate::hook_event_key_label(event_name),
-                        source.path.display(),
-                    ));
-                    warned_about_legacy_disablement = true;
-                }
-
-                let enabled = !unresolved_legacy_disablement && hook_enabled(source.is_managed, state);
+                let enabled = hook_enabled(source.is_managed, state);
                 let trusted_hash = hook_trusted_hash(source.is_managed, state);
                 let trust_status = hook_trust_status(source.is_managed, &declaration_hash, trusted_hash);
                 if self.mode == DiscoveryMode::Listing {
@@ -512,16 +415,10 @@ impl<'a> Discovery<'a> {
                     let trust_status = if let Some(content_hash) = content_hash
                         && let Some(trust) = plugin_trust_for(source, state, &declaration_hash)
                     {
-                        match trust.matches_for_listing(content_hash) {
-                            Ok(true) => HookTrustStatus::Trusted,
-                            Ok(false) => HookTrustStatus::Modified,
-                            Err(err) => {
-                                self.result.warnings.push(format!(
-                                    "skipping plugin hook in {}: failed to read legacy hook trust: {err}",
-                                    source.path.display()
-                                ));
-                                continue;
-                            }
+                        if trust.matches(content_hash) {
+                            HookTrustStatus::Trusted
+                        } else {
+                            HookTrustStatus::Modified
                         }
                     } else {
                         trust_status
@@ -599,8 +496,6 @@ fn plugin_trust_for(
         declaration_hash: declaration_hash.to_owned(),
         trusted_hash: state.trusted_hash.clone()?,
         trusted_content_hash: state.trusted_content_hash.clone(),
-        legacy_baseline: plugin.legacy_baseline.clone(),
-        #[cfg(windows)]
         version_cache: Arc::clone(&plugin.version_cache),
     })
 }

@@ -25,7 +25,7 @@ fn invalid_output(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-/// A final-output destination bound before sandboxed tools run. Ordinary files
+/// A final-output destination bound before any tool runs. Ordinary files
 /// are opened without following links, held without delete sharing so they
 /// cannot be renamed away, and truncated in place only when written.
 pub struct BoundOutput {

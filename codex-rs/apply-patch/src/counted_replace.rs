@@ -114,8 +114,7 @@ fn is_literal_pair(chunk: &UpdateFileChunk) -> bool {
     !chunk.is_end_of_file
         && chunk.old_lines.len() == 1
         && chunk.new_lines.len() == 1
-        && (chunk.line_kinds.is_empty()
-            || chunk.line_kinds == [UpdateLineKind::Remove, UpdateLineKind::Add])
+        && chunk.line_kinds == [UpdateLineKind::Remove, UpdateLineKind::Add]
 }
 
 impl crate::ApplyPatchAction {

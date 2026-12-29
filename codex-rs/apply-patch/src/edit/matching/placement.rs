@@ -8,17 +8,14 @@ use crate::PatchContextMismatchKind;
 use crate::SourceHashRef;
 use crate::UpdateFileChunk;
 use crate::edit::mismatch::bounded_source_excerpt;
+use crate::edit::mismatch::expected_lines_mismatch;
 use crate::edit::mismatch::located_patch_mismatch;
-use crate::edit::mismatch::patch_context_mismatch;
 use crate::parser;
 
 const INVALID_LINE_PROVENANCE: &str = "invalid patch line provenance";
 
 fn chunk_edit_operations(chunk: &UpdateFileChunk, pattern: &[String]) -> Result<Vec<similar::DiffOp>, ApplyPatchError> {
     use crate::parser::UpdateLineKind;
-    if chunk.line_kinds.is_empty() {
-        return Ok(similar::capture_diff_slices(similar::Algorithm::RawMyers, pattern, &chunk.new_lines));
-    }
     let (mut old, mut new) = (0, 0);
     let mut group: Option<(usize, usize)> = None;
     let mut operations = Vec::new();
@@ -239,11 +236,10 @@ impl ChunkMatcher<'_, '_> {
         };
         if pattern.is_empty() {
             if chunk.is_end_of_file && site.start != lines.len() {
-                return Err(patch_context_mismatch(
+                return Err(expected_lines_mismatch(
                     self.source(),
                     chunk_index + 1,
                     chunk,
-                    PatchContextMismatchKind::ExpectedLinesNotFound,
                     format!("End-of-file insertion anchor is not at the end of {path}"),
                 ));
             }

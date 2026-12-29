@@ -211,7 +211,6 @@ impl ToolHistoryState {
             exposed_representations,
             retired_failure_pins,
             recovered_call_ids,
-            recovered_ranges,
             recovered_artifacts: _, // Pruned below.
             workspace_evidence,
             code_mode_nested_evidence,
@@ -246,8 +245,6 @@ impl ToolHistoryState {
             .retain(|call_id, _| live.contains(call_id));
         recovered_call_ids
             .retain(|call_id| live.contains(call_id));
-        recovered_ranges
-            .retain(|call_id, _| live.contains(call_id));
         workspace_evidence
             .retain(|call_id, _| live.contains(call_id));
         code_mode_nested_evidence.retain(|parent, results| {
@@ -286,8 +283,6 @@ impl ToolHistoryState {
         let retrievable_calls = self.artifact_call_ids.values().collect::<BTreeSet<_>>();
         self.recovered_call_ids
             .retain(|call_id| retrievable_calls.contains(call_id));
-        self.recovered_ranges
-            .retain(|call_id, _| retrievable_calls.contains(call_id));
         self.prune_recovered_artifacts();
     }
 }

@@ -1,23 +1,17 @@
-//! Negotiation, framed I/O and shutdown of one host connection.
+//! Handshake, framed I/O and shutdown of one host connection.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
-use codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY;
-use codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY;
-use codex_code_mode_protocol::host::CapabilitySet;
 use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
 use codex_code_mode_protocol::host::HandshakeRejectReason;
 use codex_code_mode_protocol::host::HostHello;
 use codex_code_mode_protocol::host::HostToClient;
-use codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY;
 use codex_code_mode_protocol::host::ProtocolVersion;
-use codex_code_mode_protocol::host::SupportedProtocolVersions;
-use codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -37,20 +31,13 @@ where
 {
     let mut reader = FramedReader::new(reader);
     let mut writer = FramedWriter::new(writer);
-    let Some(capabilities) = negotiate(&mut reader, &mut writer).await? else {
+    if !handshake(&mut reader, &mut writer).await? {
         return Ok(());
-    };
+    }
 
     let (outgoing_tx, mut outgoing_rx) =
         mpsc::channel::<peer::OutgoingFrame>(OUTGOING_FRAME_CAPACITY);
-    let timeout_pause = capabilities.contains_name(TIMEOUT_PAUSE_CAPABILITY)?;
-    let peer = Arc::new(HostPeer::new(
-        outgoing_tx,
-        capabilities.contains_name(CAUSAL_INPUTS_CAPABILITY)?,
-        capabilities.contains_name(NESTED_PARENT_JOIN_CAPABILITY)?,
-        capabilities.contains_name(codex_code_mode_protocol::host::NESTED_PARENT_GAP_CAPABILITY)?,
-        capabilities.contains_name(OUTPUT_ATTRIBUTION_CAPABILITY)?,
-    ));
+    let peer = Arc::new(HostPeer::new(outgoing_tx));
     let state = Arc::new(HostState::new(Arc::clone(&peer)));
     let writer_disconnected = peer.disconnection_token();
     let writer_task = tokio::spawn(async move {
@@ -117,7 +104,6 @@ where
                     peer.complete(id, result.into_result()).await;
                 }
                 ClientToHost::DelegateTimeoutPause { id, paused } => {
-                    anyhow::ensure!(timeout_pause, "unnegotiated timeout pause");
                     peer.pause_delegate_timeout(id, paused);
                 }
             }
@@ -153,7 +139,8 @@ where
     Ok(())
 }
 
-async fn negotiate<R, W>(reader: &mut FramedReader<R>, writer: &mut FramedWriter<W>) -> Result<Option<CapabilitySet>>
+/// False when the client left or was rejected.
+async fn handshake<R, W>(reader: &mut FramedReader<R>, writer: &mut FramedWriter<W>) -> Result<bool>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -163,66 +150,27 @@ where
         .await
         .context("failed to read code-mode client hello")?
     else {
-        return Ok(None);
+        return Ok(false);
     };
-    let ClientToHost::ClientHello(client_hello) = first_message else {
-        writer
-            .write(&HostToClient::HandshakeRejected {
-                reason: HandshakeRejectReason::InvalidHello {
-                    message: "first message must be connection/hello".to_string(),
-                },
-            })
-            .await
-            .context("failed to reject invalid code-mode client hello")?;
-        return Ok(None);
+    let reason = match first_message {
+        ClientToHost::ClientHello(hello) if hello.version == ProtocolVersion::CURRENT => None,
+        ClientToHost::ClientHello(_) => Some(HandshakeRejectReason::VersionMismatch {
+            host_version: ProtocolVersion::CURRENT,
+        }),
+        _ => Some(HandshakeRejectReason::InvalidHello {
+            message: "first message must be connection/hello".to_string(),
+        }),
     };
-
-    let supported_versions = SupportedProtocolVersions::try_new([ProtocolVersion::V1])?;
-    if !client_hello
-        .supported_versions()
-        .contains(ProtocolVersion::V1)
-    {
+    if let Some(reason) = reason {
         writer
-            .write(&HostToClient::HandshakeRejected {
-                reason: HandshakeRejectReason::NoCompatibleVersion { supported_versions },
-            })
+            .write(&HostToClient::HandshakeRejected { reason })
             .await
-            .context("failed to reject incompatible code-mode client")?;
-        return Ok(None);
+            .context("failed to reject code-mode client hello")?;
+        return Ok(false);
     }
-
-    let supported_capabilities = CapabilitySet::supported_v1().map_err(anyhow::Error::msg)?;
-    if let Some(capability) = client_hello
-        .required_capabilities()
-        .iter()
-        .find(|capability| !supported_capabilities.contains(capability))
-    {
-        writer
-            .write(&HostToClient::HandshakeRejected {
-                reason: HandshakeRejectReason::MissingRequiredCapability {
-                    capability: capability.clone(),
-                },
-            })
-            .await
-            .context("failed to reject unsupported code-mode capability")?;
-        return Ok(None);
-    }
-
-    let host_capabilities = CapabilitySet::try_new(
-        supported_capabilities
-            .iter()
-            .filter(|capability| {
-                client_hello.required_capabilities().contains(capability)
-                    || client_hello.optional_capabilities().contains(capability)
-            })
-            .cloned(),
-    )?;
     writer
-        .write(&HostToClient::HostHello(HostHello::new(
-            ProtocolVersion::V1,
-            host_capabilities.clone(),
-        )))
+        .write(&HostToClient::HostHello(HostHello { version: ProtocolVersion::CURRENT }))
         .await
         .context("failed to write code-mode host hello")?;
-    Ok(Some(host_capabilities))
+    Ok(true)
 }

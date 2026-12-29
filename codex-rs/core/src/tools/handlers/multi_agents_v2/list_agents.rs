@@ -80,12 +80,12 @@ impl Handler {
             (coordinator.store(), coordinator.root_session_id())
         {
             let bindings = store
-                .list_agent_task_bindings(root_session_id, None)
+                .list_agent_task_bindings(root_session_id)
                 .await
                 .map_err(|error| {
                     task_store_context_error(
                         "list_agents",
-                        "list_agents: durable typed-task state is unavailable",
+                        "agent_team/list: the saved task records could not be read",
                         error,
                     )
                 })?;
@@ -141,11 +141,6 @@ impl Handler {
             }
         }
 
-        let report_retrieval = session.child_report_retrieval().await.into_iter().filter(|report| {
-                resolved_prefix.as_ref().is_none_or(|prefix| {
-                    report["agent_path"].as_str().is_some_and(|path| agent_matches_prefix(Some(path), prefix))
-                })
-            }).collect();
         let mut result = ListAgentsResult {
             agents: agents.into_iter().map(ListedAgentView::from).collect(),
             typed_tasks,
@@ -154,7 +149,6 @@ impl Handler {
             unchanged: false,
             task_text_recovery: None,
             completed_report_recovery: None,
-            report_retrieval,
         };
         let over_report_budget = result.reports_exceed_inline_budget(args.status_only);
         if args.status_only || over_report_budget {
@@ -180,6 +174,10 @@ impl Handler {
 }
 
 impl CoreToolRuntime for Handler {
+    fn only_observes(&self, _payload: &ToolPayload) -> bool {
+        true
+    }
+
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
         matches!(payload, ToolPayload::Function { .. })
     }
@@ -252,7 +250,6 @@ pub(crate) struct ListAgentsResult {
     task_text_recovery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     completed_report_recovery: Option<JsonValue>,
-    report_retrieval: Vec<JsonValue>,
 }
 
 impl ListAgentsResult {
@@ -269,16 +266,15 @@ impl ListAgentsResult {
         // still invalidate this fingerprint. This is never a freshness witness.
         let bytes = serde_json::to_vec(&json!([
             root, args.path_prefix, args.compact, args.status_only, self.agents, self.typed_tasks,
-            self.unresolved_descendants, self.task_text_recovery, self.report_retrieval,
+            self.unresolved_descendants, self.task_text_recovery,
         ]))
-        .map_err(|error| FunctionCallError::RespondToModel(format!("list_agents: snapshot serialization failed: {error}")))?;
+        .map_err(|error| FunctionCallError::RespondToModel(format!("agent_team/list: snapshot serialization failed: {error}")))?;
         self.revision = hex::encode(sha2::Sha256::digest(bytes));
         if args.since_revision.as_ref() == Some(&self.revision) {
             self.unchanged = true;
             self.agents.clear();
             self.typed_tasks.clear();
             self.unresolved_descendants.clear();
-            self.report_retrieval.clear();
         }
         Ok(())
     }

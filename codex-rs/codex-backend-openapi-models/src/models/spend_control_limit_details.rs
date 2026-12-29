@@ -36,26 +36,3 @@ pub struct SpendControlLimitDetails {
     #[serde(rename = "reset_at")]
     pub reset_at: i64,
 }
-
-impl SpendControlLimitDetails {
-    pub fn new(
-        limit: String,
-        used: String,
-        remaining: String,
-        used_percent: i32,
-        remaining_percent: i32,
-        reset_after_seconds: i32,
-        reset_at: i64,
-    ) -> SpendControlLimitDetails {
-        SpendControlLimitDetails {
-            source: None,
-            limit,
-            used,
-            remaining,
-            used_percent,
-            remaining_percent,
-            reset_after_seconds,
-            reset_at,
-        }
-    }
-}

@@ -65,8 +65,7 @@ pub(crate) async fn load_effective_config(
             }
 
             drop(bootstrap);
-            let message = config_warning_from_error("Invalid configuration; using defaults.", &err);
-            config_warnings.push(message);
+            config_warnings.push(config_warning_from_error(&err));
             let default_config = config_manager.load_default_config().await.map_err(|e| {
                 std::io::Error::new(
                     ErrorKind::InvalidData,

@@ -1,3 +1,4 @@
+use super::CURATED_PLUGINS_BACKUP_ARCHIVE_API_URL;
 use super::Deadline;
 use super::Refresh;
 use super::SyncError;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use zip::ZipArchive;
 
+const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const GITHUB_API_ACCEPT_HEADER: &str = "application/vnd.github+json";
 const GITHUB_API_VERSION_HEADER: &str = "2022-11-28";
 
@@ -55,7 +57,6 @@ struct CuratedPluginsBackupArchiveResponse {
 
 pub(super) fn sync_openai_plugins_repo_via_http(
     refresh: &Refresh<'_>,
-    api_base_url: &str,
     http_clients: &RouteAwareClientPool,
 ) -> Result<String, SyncError> {
     let repo_path = curated_plugins_repo_path(refresh.home);
@@ -64,7 +65,7 @@ pub(super) fn sync_openai_plugins_repo_via_http(
         &runtime,
         refresh.deadline,
         "looking up the curated plugins revision",
-        fetch_curated_repo_remote_sha(http_clients, api_base_url, refresh.deadline),
+        fetch_curated_repo_remote_sha(http_clients, refresh.deadline),
     )?;
     {
         let _publication = lock_publication_until(refresh.home, false, refresh.deadline)?;
@@ -79,7 +80,7 @@ pub(super) fn sync_openai_plugins_repo_via_http(
         refresh.deadline,
         "downloading the curated plugins archive",
         async {
-            fetch_curated_repo_zipball(http_clients, api_base_url, &remote_sha)
+            fetch_curated_repo_zipball(http_clients, &remote_sha)
                 .await
                 .map_err(SyncError::Transport)
         },
@@ -91,7 +92,6 @@ pub(super) fn sync_openai_plugins_repo_via_http(
 
 pub(super) fn sync_openai_plugins_repo_via_backup_archive(
     refresh: &Refresh<'_>,
-    backup_archive_api_url: &str,
     http_clients: &RouteAwareClientPool,
 ) -> Result<String, SyncError> {
     let repo_path = curated_plugins_repo_path(refresh.home);
@@ -101,7 +101,7 @@ pub(super) fn sync_openai_plugins_repo_via_backup_archive(
         &runtime,
         refresh.deadline,
         DOWNLOADING_EXPORT_ARCHIVE,
-        fetch_curated_repo_backup_archive_zip(backup_archive_api_url, http_clients, refresh.deadline),
+        fetch_curated_repo_backup_archive_zip(http_clients, refresh.deadline),
     )?;
     extract_zipball_to_dir(&zipball_bytes, staged_repo_dir.path(), refresh.deadline)?;
     ensure_marketplace_manifest_exists(staged_repo_dir.path())?;
@@ -138,11 +138,10 @@ fn run_curated_http<T>(
 
 async fn fetch_curated_repo_remote_sha(
     http_clients: &RouteAwareClientPool,
-    api_base_url: &str,
     deadline: Deadline,
 ) -> Result<String, SyncError> {
-    let api_base_url = api_base_url.trim_end_matches('/');
-    let repo_url = format!("{api_base_url}/repos/{OPENAI_PLUGINS_OWNER}/{OPENAI_PLUGINS_REPO}");
+    let repo_url =
+        format!("{GITHUB_API_BASE_URL}/repos/{OPENAI_PLUGINS_OWNER}/{OPENAI_PLUGINS_REPO}");
     let repo_body = fetch_github_text(http_clients, &repo_url, "get curated plugins repository")
         .await
         .map_err(SyncError::Transport)?;
@@ -179,11 +178,10 @@ async fn fetch_curated_repo_remote_sha(
 
 async fn fetch_curated_repo_zipball(
     http_clients: &RouteAwareClientPool,
-    api_base_url: &str,
     remote_sha: &str,
 ) -> Result<Vec<u8>, String> {
-    let api_base_url = api_base_url.trim_end_matches('/');
-    let repo_url = format!("{api_base_url}/repos/{OPENAI_PLUGINS_OWNER}/{OPENAI_PLUGINS_REPO}");
+    let repo_url =
+        format!("{GITHUB_API_BASE_URL}/repos/{OPENAI_PLUGINS_OWNER}/{OPENAI_PLUGINS_REPO}");
     let zipball_url = format!("{repo_url}/zipball/{remote_sha}");
     fetch_github_bytes(
         http_clients,
@@ -194,13 +192,12 @@ async fn fetch_curated_repo_zipball(
 }
 
 async fn fetch_curated_repo_backup_archive_zip(
-    backup_archive_api_url: &str,
     http_clients: &RouteAwareClientPool,
     deadline: Deadline,
 ) -> Result<Vec<u8>, SyncError> {
     let export_body = fetch_public_text(
         http_clients,
-        backup_archive_api_url,
+        CURATED_PLUGINS_BACKUP_ARCHIVE_API_URL,
         "get curated plugins export archive metadata",
     )
     .await
@@ -208,12 +205,12 @@ async fn fetch_curated_repo_backup_archive_zip(
     let export_response: CuratedPluginsBackupArchiveResponse = serde_json::from_str(&export_body)
         .map_err(|err| {
             SyncError::Transport(format!(
-                "failed to parse curated plugins backup archive response from {backup_archive_api_url}: {err}"
+                "failed to parse curated plugins backup archive response from {CURATED_PLUGINS_BACKUP_ARCHIVE_API_URL}: {err}"
             ))
         })?;
     if export_response.download_url.is_empty() {
         return Err(SyncError::Transport(format!(
-            "curated plugins backup archive response from {backup_archive_api_url} did not include a download URL"
+            "curated plugins backup archive response from {CURATED_PLUGINS_BACKUP_ARCHIVE_API_URL} did not include a download URL"
         )));
     }
 
@@ -392,12 +389,11 @@ async fn fetch_public_bytes(
 ) -> Result<Vec<u8>, String> {
     // The backend-supplied download URL is signed: apply the remote bundle URL policy to it and to
     // every redirect hop before that hop is routed or sent, and format only scheme://host.
-    let allow_loopback_http = crate::remote_bundle::allow_test_loopback_http_bundle_downloads();
     let safe_url = crate::remote_bundle::safe_bundle_url(url);
     let parsed_url = url::Url::parse(url).map_err(|err| {
         format!("failed to {context}: backend returned an invalid download URL: {err}")
     })?;
-    if !crate::remote_bundle::is_allowed_bundle_download_url(&parsed_url, allow_loopback_http) {
+    if !crate::remote_bundle::is_allowed_bundle_download_url(&parsed_url) {
         return Err(format!(
             "failed to {context}: backend returned an unsupported download URL {safe_url}"
         ));
@@ -405,9 +401,7 @@ async fn fetch_public_bytes(
     let response = http_clients
         .get(url)
         .timeout(CURATED_PLUGINS_BACKUP_ARCHIVE_TIMEOUT)
-        .redirect_filter(move |hop| {
-            crate::remote_bundle::is_allowed_bundle_download_url(hop, allow_loopback_http)
-        })
+        .redirect_filter(crate::remote_bundle::is_allowed_bundle_download_url)
         .send()
         .await
         .map_err(|err| request_failed(context, &safe_url, err.without_url()))?;
@@ -553,7 +547,6 @@ fn extract_zipball_to_dir(
             })?;
             extracted_bytes += copied as u64;
         }
-        apply_zip_permissions(&entry, &output_path).map_err(SyncError::Local)?;
     }
 
     Ok(())
@@ -576,17 +569,4 @@ fn archive_output_path_error(path: &Path, directory: bool, err: io::Error) -> Sy
     } else {
         SyncError::Local(detail)
     }
-}
-
-fn apply_zip_permissions(
-    _entry: &zip::read::ZipFile<'_, std::io::Cursor<&[u8]>>,
-    _output_path: &Path,
-) -> Result<(), String> {
-    #[cfg(unix)]
-    if let Some(mode) = _entry.unix_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(_output_path, std::fs::Permissions::from_mode(mode & 0o777))
-            .map_err(|err| format!("failed to restore archive file permissions: {err}"))?;
-    }
-    Ok(())
 }

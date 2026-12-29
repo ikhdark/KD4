@@ -30,83 +30,7 @@ pub(super) struct Arguments {
 }
 
 impl Arguments {
-    // Explicit rg operands bypass traversal filters. Apply ordered filters to
-    // the leased manifest first; never fall back to walking "." on an empty set.
-    fn fixture_files(
-        &self,
-        fixture: &codex_sandboxing::RetrievalFixture,
-    ) -> Result<Vec<String>, FunctionCallError> {
-        let invalid = || FunctionCallError::RespondToModel(
-            "fixture search requires approved paths and simple literal, * or **/ globs".into(),
-        );
-        if self.globs.len() > 64 || self.paths.len() > 64 {
-            return Err(invalid());
-        }
-        let scopes = self.paths.iter()
-            .map(|path| fixture.scope(path).ok_or_else(invalid))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut filters = Vec::new();
-        for raw in &self.globs {
-            let glob = raw.strip_prefix('!').unwrap_or(raw);
-            let include = !raw.starts_with('!');
-            let basename = !glob.contains('/');
-            let glob = glob.strip_prefix('/').unwrap_or(glob);
-            if glob.len() > 512 || glob.contains(['\\', '[', ']', '{', '}', '?', '!']) {
-                return Err(invalid());
-            }
-            let mut expression = String::from(r"\A");
-            if basename {
-                expression.push_str("(?:[^/]+/)*");
-            }
-            let mut parts = glob.split('/').peekable();
-            while let Some(part) = parts.next() {
-                if part == "**" {
-                    expression.push_str(if parts.peek().is_some() { "(?:[^/]+/)*" } else { ".+" });
-                    continue;
-                }
-                if matches!(part, "" | "." | "..") || part.contains("**") {
-                    return Err(invalid());
-                }
-                expression.push_str(&regex::escape(part).replace(r"\*", "[^/]*"));
-                if parts.peek().is_some() {
-                    expression.push('/');
-                }
-            }
-            expression.push_str(r"\z");
-            filters.push((include, regex::Regex::new(&expression).map_err(|_| invalid())?));
-        }
-        let default_include = !filters.iter().any(|(include, _)| *include);
-        let mut files = Vec::new();
-        for path in fixture.files().keys() {
-            if !scopes.iter().any(|scope| {
-                scope.is_empty() || path == scope
-                    || path.strip_prefix(scope.as_str()).is_some_and(|rest| rest.starts_with('/'))
-            }) || (!self.hidden && path.split('/').any(|part| part.starts_with('.'))) {
-                continue;
-            }
-            let decision = |candidate: &str| {
-                filters.iter().rev()
-                    .find_map(|(include, pattern)| pattern.is_match(candidate).then_some(*include))
-            };
-            // An explicitly excluded directory prunes its children; an unmatched
-            // directory can still contain files selected by a positive glob.
-            if path.match_indices('/').any(|(end, _)| decision(&path[..end]) == Some(false)) {
-                continue;
-            }
-            if decision(path).unwrap_or(default_include) {
-                if path == "-" {
-                    return Err(invalid());
-                }
-                files.push(path.clone());
-            }
-        }
-        Ok(files)
-    }
-
-    pub(super) fn argv(
-        &self,
-        fixture: Option<&codex_sandboxing::RetrievalFixture>,
-    ) -> Result<Vec<String>, FunctionCallError> {
+    pub(super) fn argv(&self) -> Result<Vec<String>, FunctionCallError> {
         let valid = |values: &[String]| {
             values
                 .iter()
@@ -166,23 +90,8 @@ impl Arguments {
                 args.extend(["--max-count".into(), count.to_string()]);
             }
             for pattern in &self.patterns {
-                if fixture.is_some() {
-                    args.push(format!("--regexp={pattern}"));
-                } else {
-                    args.extend(["--regexp".into(), pattern.clone()]);
-                }
+                args.extend(["--regexp".into(), pattern.clone()]);
             }
-        }
-        if let Some(fixture) = fixture {
-            let files = self.fixture_files(fixture)?;
-            if files.is_empty() {
-                // An empty manifest selection is not permission to run rg without paths.
-                return Ok(Vec::new());
-            }
-            args.extend(["--no-ignore", "--no-ignore-parent", "--no-ignore-global", "--"]
-                .into_iter().map(str::to_owned));
-            args.extend(files);
-            return Ok(args);
         }
         if self.hidden {
             args.push("--hidden".into());

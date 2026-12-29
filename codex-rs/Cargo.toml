@@ -13,7 +13,6 @@ members = [
     "app-server-protocol-types",
     "app-server-protocol-projection",
     "app-server-protocol-schema",
-    "app-server-test-client",
     "apply-patch",
     "arg0",
     "features",
@@ -46,7 +45,6 @@ members = [
     "ext/extension-api",
     "ext/image-generation",
     "ext/items",
-    "ext/mcp",
     "ext/web-search",
     "file-search",
     "file-watcher",
@@ -60,7 +58,6 @@ members = [
     "prompts",
     "rollout",
     "rmcp-client",
-    "sandboxing",
     "stdio-to-uds",
     "otel",
     "tools",
@@ -78,7 +75,6 @@ members = [
     "utils/rustls-provider",
     "utils/string",
     "utils/cli",
-    "utils/sandbox-summary",
     "utils/output-truncation",
     "utils/template",
     "codex-api",
@@ -117,7 +113,6 @@ codex-app-server-rpc = { path = "app-server-rpc" }
 codex-app-server-transport = { path = "app-server-transport" }
 codex-app-server-protocol-types = { path = "app-server-protocol-types" }
 codex-app-server-protocol-projection = { path = "app-server-protocol-projection" }
-codex-app-server-protocol-schema = { path = "app-server-protocol-schema" }
 codex-apply-patch = { path = "apply-patch" }
 codex-arg0 = { path = "arg0" }
 codex-async-utils = { path = "async-utils" }
@@ -157,7 +152,6 @@ codex-hooks = { path = "hooks" }
 codex-login = { path = "login" }
 codex-web-search-extension = { path = "ext/web-search" }
 codex-mcp = { path = "codex-mcp" }
-codex-mcp-extension = { path = "ext/mcp" }
 codex-model-provider-info = { path = "model-provider-info" }
 codex-models-manager = { path = "models-manager" }
 codex-network-types = { path = "network-types" }
@@ -170,7 +164,6 @@ codex-protocol = { path = "protocol" }
 codex-prompts = { path = "prompts" }
 codex-rmcp-client = { path = "rmcp-client" }
 codex-rollout = { path = "rollout" }
-codex-sandboxing = { path = "sandboxing" }
 codex-shell-command = { path = "shell-command" }
 codex-state = { path = "state" }
 codex-stdio-to-uds = { path = "stdio-to-uds" }
@@ -192,7 +185,6 @@ codex-utils-output-truncation = { path = "utils/output-truncation" }
 codex-utils-path-uri = { path = "utils/path-uri" }
 codex-utils-pty = { path = "utils/pty" }
 codex-utils-rustls-provider = { path = "utils/rustls-provider" }
-codex-utils-sandbox-summary = { path = "utils/sandbox-summary" }
 codex-utils-string = { path = "utils/string" }
 codex-utils-template = { path = "utils/template" }
 
@@ -202,8 +194,8 @@ anyhow = "1.0.104"
 arc-swap = "1.9.3"
 async-channel = "2.5.0"
 async-io = "2.6.0"
-# 0.8.8 is the last release on tokio-tungstenite ^0.28, which the patched
-# openai-oss-forks tungstenite pair below satisfies. 0.8.9 moved to ^0.29 and
+# 0.8.8 is the last release on tokio-tungstenite ^0.28, which the vendored
+# tungstenite pair patched in below satisfies. 0.8.9 moved to ^0.29 and
 # pulled a second, unpatched tokio-tungstenite/tungstenite stack.
 axum = { version = "=0.8.8", default-features = false }
 base64 = "0.23.1"
@@ -216,8 +208,6 @@ clap_complete = "4.6.11"
 constant_time_eq = "0.6.1"
 crossbeam-channel = "0.5.17"
 bigdecimal = "0.4.11"
-crossterm = "0.29.0"
-csv = "1.4.0"
 deno_core_icudata = "0.78.0"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
@@ -229,7 +219,6 @@ futures = { version = "0.3.34", default-features = false }
 fs2 = "0.4.3"
 gethostname = "1.1.0"
 glob = "0.3.4"
-globset = "0.4.21"
 hex = "0.4.3"
 http = "1.5.0"
 httpdate = "1.0.3"
@@ -248,7 +237,6 @@ jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # https://www.sqlite.org/wal.html#the_wal_reset_bug
 # SQLx 0.9.1 permits libsqlite3-sys 0.40, which also includes the fix for CVE-2026-119375.
 libsqlite3-sys = { version = "0.40.0", default-features = false }
-libc = "0.2.191"
 log = "0.4.35"
 lru = "0.19.0"
 memchr = "2.8.3"
@@ -268,7 +256,6 @@ opentelemetry_sdk = "0.33.1"
 os_info = "3.15.0"
 owo-colors = "4.4.0"
 portable-pty = "0.9.0"
-prost = "0.14.6"
 pulldown-cmark = "0.13.6"
 quick-xml = "0.42.0"
 rand = "0.10.3"
@@ -309,7 +296,6 @@ strum = "0.28.0"
 strum_macros = "0.28.0"
 supports-color = "3.0.2"
 sys-locale = "0.3.2"
-system-configuration = "0.8.0"
 tar = { version = "=0.4.47", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
@@ -324,13 +310,11 @@ tokio-util = "0.7.20"
 tiktoken-rs = "0.12.1"
 toml = "1.1.8"
 toml_edit = "0.25.17"
-tonic-prost-build = { version = "=0.14.11", default-features = false }
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = "0.3.23"
 tonic = { version = "0.14.9", default-features = false, features = ["channel", "codegen"] }
-tonic-prost = "0.14.9"
 tree-sitter = "0.27.1"
 tree-sitter-bash = "0.25.1"
 tree-sitter-javascript = "0.25.0"
@@ -466,7 +450,6 @@ zstd = { path = "../third_party/zstd" }
 opentelemetry = { git = "https://github.com/open-telemetry/opentelemetry-rust", rev = "7a6b7f9d1a138e45e08b349aeab8c82af54de0cb" }
 reqwest = { path = "../third_party/reqwest" }
 hyper-util = { path = "../third_party/hyper-util" }
-hyper-rustls = { path = "../third_party/hyper-rustls" }
 # notify 9.0.0, vendored from upstream 7edda71990a9c7f05c3e5e64cf873e1f0652d858 with KD4 watcher fixes.
 notify = { path = "../third_party/notify" }
 # Keep the patched 0.28 line for proxy and deflate support. This revision
@@ -478,8 +461,6 @@ tungstenite = { path = "../third_party/tungstenite" }
 # RMCP 3.12.1 with exact numeric bounds on the typed elicitation path.
 rmcp = { path = "../third_party/rmcp" }
 
-[patch."ssh://git@github.com/openai-oss-forks/tungstenite-rs.git"]
-tungstenite = { path = "../third_party/tungstenite" }
-
+# The vendored tokio-tungstenite names this Git source.
 [patch."https://github.com/openai-oss-forks/tungstenite-rs"]
 tungstenite = { path = "../third_party/tungstenite" }

@@ -11,7 +11,7 @@ import type { AskForApproval } from "./AskForApproval";
 import type { ForcedChatgptWorkspaceIds } from "./ForcedChatgptWorkspaceIds";
 import type { ToolsV2 } from "./ToolsV2";
 
-export type Config = {model: string | null, review_model: string | null, model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope | null, approval_policy: AskForApproval | null,
+export type Config = {model: string | null, model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope | null, approval_policy: AskForApproval | null,
 /**
  * Configured default named permission profile.
  */

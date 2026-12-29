@@ -1,5 +1,4 @@
 use crate::config_toml::ConfigToml;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use std::io;
 use std::path::Path;
@@ -35,7 +34,6 @@ pub fn resolve_relative_paths_in_config_toml(
                 }
             }
         }
-        resolve_nested_path_fields(&mut partial)?;
         return Ok(partial);
     };
     drop(_guard);
@@ -51,42 +49,6 @@ pub fn resolve_relative_paths_in_config_toml(
         &value_from_config_toml,
         &resolved_value,
     ))
-}
-
-// Recover schema-declared nested paths even when a sibling prevents the typed
-// round trip. Keep invalid path values intact for the later validation boundary.
-fn resolve_nested_path_fields(value: &mut TomlValue) -> io::Result<()> {
-    fn path(value: &mut TomlValue) -> io::Result<()> {
-        if let Ok(resolved) = value.clone().try_into::<AbsolutePathBuf>() {
-            *value = TomlValue::try_from(resolved).map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-    if let Some(lock) = value
-        .get_mut("debug")
-        .and_then(|debug| debug.get_mut("config_lockfile"))
-    {
-        for key in ["export_dir", "load_path"] {
-            if let Some(value) = lock.get_mut(key) {
-                path(value)?;
-            }
-        }
-    }
-    if let Some(agents) = value.get_mut("agents").and_then(TomlValue::as_table_mut) {
-        for (_, role) in agents.iter_mut() {
-            if let Some(value) = role.get_mut("config_file") {
-                path(value)?;
-            }
-        }
-    }
-    if let Some(profiles) = value.get_mut("profiles").and_then(TomlValue::as_table_mut) {
-        for (_, profile) in profiles.iter_mut() {
-            if let Some(value) = profile.get_mut("model_instructions_file") {
-                path(value)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Ensure that every field in `original` is present in the returned

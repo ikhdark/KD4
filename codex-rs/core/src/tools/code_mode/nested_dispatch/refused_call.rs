@@ -89,6 +89,7 @@ pub(super) async fn refuse_payload(
             Some((CodeModeNestedResultEvidence {
                 failed: true,
                 patch_advisory: None,
+                returned_failure: None,
                 command_state: None,
                 output_fingerprints: Vec::new(),
                 printed_read_projection: None,

@@ -21,7 +21,6 @@ use crate::store::PluginStore;
 
 pub fn refresh_curated_plugin_cache(
     codex_home: &Path,
-    _plugin_version: &str,
     configured_curated_plugin_ids: &[PluginId],
 ) -> Result<bool, String> {
     // A different sync may have published since the caller's sync returned.

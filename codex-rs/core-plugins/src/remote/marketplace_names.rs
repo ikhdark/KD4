@@ -34,7 +34,6 @@ pub const REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_DISPLAY_NAME: &st
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteMarketplaceSource {
-    Global,
     CreatedByMeRemote,
     WorkspaceDirectory,
     SharedWithMe,
@@ -43,7 +42,6 @@ pub enum RemoteMarketplaceSource {
 impl RemoteMarketplaceSource {
     pub(super) fn marketplace_names(self) -> &'static [&'static str] {
         match self {
-            Self::Global => const { &[RemotePluginScope::Global.marketplace_name()] },
             Self::CreatedByMeRemote => const { &[RemotePluginScope::User.marketplace_name()] },
             Self::WorkspaceDirectory => const { &[RemotePluginScope::Workspace.marketplace_name()] },
             Self::SharedWithMe => &[

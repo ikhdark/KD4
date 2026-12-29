@@ -40,7 +40,6 @@ pub(super) use admission::projection_is_provider_visible;
 pub(crate) use crate::tools::registry::output_projection::source_dependencies::with_precomputed_projection_source_dependencies;
 pub(super) use admission::prepare_model_projection;
 use crate::tools::registry::output_projection::cell_paging::cell_recovery_pages;
-pub(super) use crate::tools::registry::output_projection::response_text::preserved_non_text_content;
 use crate::tools::registry::output_projection::response_text::projected_response_item;
 use rendering::refresh_omitted_sections;
 use canonical_storage::persist_canonical;
@@ -363,11 +362,10 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 artifact_sha256: canonical.sha256,
                 original_output_sha256,
                 original_tokens: original_output_tokens,
-                preserved_non_text_tokens: Some(non_text_tokens as u64),
+                preserved_non_text_tokens: non_text_tokens as u64,
                 bounded_model_output: Arc::new(original_output_text.clone()),
                 complete: canonical.complete,
                 projection_eligible: true,
-                proof_identity: None,
                 supersession_identity,
                 consumed_by_generation: None,
                 derived: Default::default(),
@@ -462,11 +460,10 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             artifact_sha256: canonical.sha256,
             original_output_sha256,
             original_tokens: original_output_tokens,
-            preserved_non_text_tokens: Some(retained_non_text_tokens as u64),
+            preserved_non_text_tokens: retained_non_text_tokens as u64,
             bounded_model_output: Arc::new(rendered),
             complete: canonical.complete,
             projection_eligible: true,
-            proof_identity: None,
             supersession_identity,
             consumed_by_generation: None,
             derived: Default::default(),

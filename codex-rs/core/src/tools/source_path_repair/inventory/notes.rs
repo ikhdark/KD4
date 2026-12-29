@@ -2,7 +2,6 @@
 
 use super::RepairBudgetLimit;
 use super::SkippedRepair;
-use super::SourceScope;
 use super::case_keys::valid_path;
 use super::super::CoverageGap;
 
@@ -27,9 +26,9 @@ impl Notes {
     }
 
     pub(super) fn within_projection_budget(
-        &mut self, path: &str, text: &str, remaining: usize, scope: &SourceScope,
+        &mut self, path: &str, text: &str, remaining: usize,
     ) -> bool {
-        if text.len() <= scope.image_limit(path).min(remaining) {
+        if text.len() <= super::image_limit(path).min(remaining) {
             return true;
         }
         self.gap(path, "projected postimage exceeds per-file or remaining byte budget");

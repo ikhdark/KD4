@@ -26,8 +26,8 @@ pub(super) fn precompute_log_file_info(
     conversation_id: ThreadId,
 ) -> std::io::Result<LogFileInfo> {
     // Use the same UTC instant for the directory, filename, and SessionMeta.
-    // A local wall clock can repeat (or move backwards) without leaving
-    // enough information in a legacy filename to recover the true instant.
+    // A local wall clock can repeat (or move backwards), and the filename
+    // would not say which instant was meant.
     let timestamp = OffsetDateTime::now_utc();
     let mut dir = config.codex_home().to_path_buf();
     dir.push(SESSIONS_SUBDIR);

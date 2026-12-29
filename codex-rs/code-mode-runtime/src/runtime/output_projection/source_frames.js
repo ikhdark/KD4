@@ -1,3 +1,4 @@
+  // Shows source text raw below a counted label instead of escaped in JSON.
   function same(value, original, depth = 0) {
     if (value === original) return true;
     if (depth >= 128 || value === null || original === null ||
@@ -287,7 +288,7 @@
         const text_lines = lineCount(text);
         // Coordinates and body boundaries live once, in the counted label.
         // The envelope keeps a stable body index plus all independent metadata.
-        // Unknown caller fields retain the legacy representation unchanged.
+        // An item whose own fields have these names is printed unchanged.
         let header;
         if (!('body' in rest) && !('text_lines' in rest)) {
           const {selector, canonical_range, ...fields} = rest;

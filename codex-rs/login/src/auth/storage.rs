@@ -149,7 +149,7 @@ struct InvalidAuthLifecycle;
 fn read_auth_lifecycle(path: &Path) -> std::io::Result<String> {
     let file = match File::open(path) {
         Ok(file) => file,
-        // Stores predating lifecycle tracking start without a revision.
+        // No change has been recorded yet.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
         Err(error) => return Err(error),
     };
@@ -249,7 +249,7 @@ fn auth_file_lifecycle(target: &Path) -> std::io::Result<PathBuf> {
     let parent = target
         .parent()
         .ok_or_else(|| std::io::Error::other(TARGET_WITHOUT_PARENT))?;
-    if name == "auth.json" || (cfg!(windows) && name.eq_ignore_ascii_case("auth.json")) {
+    if name.eq_ignore_ascii_case("auth.json") {
         // A regular CODEX_HOME/auth.json is fenced by the home's own
         // lifecycle even when reached from another home.
         Ok(parent.join("auth-lifecycle"))
@@ -556,14 +556,6 @@ impl AuthStorage {
         })
     }
 
-    pub(super) fn delete(&self) -> std::io::Result<bool> {
-        self.transaction(Duration::ZERO, |transaction| {
-            transaction.advance()?;
-            self.record(transaction)?;
-            transaction.delete()
-        })
-    }
-
     pub(super) fn delete_if_lifecycle_unchanged(&self) -> std::io::Result<bool> {
         self.transaction(Duration::ZERO, |transaction| {
             self.require(transaction)?;
@@ -617,12 +609,7 @@ fn read_auth_json(auth_file: &Path) -> std::io::Result<AuthDotJson> {
         )
     })?;
     decode_auth_json(contents)
-        .map_err(|error| {
-            credential_json_error(
-                "unsupported or malformed auth.json (the file was left unchanged; run `codex login` to replace it)",
-                &error,
-            )
-        })
+        .map_err(|error| credential_json_error(&error))
 }
 
 #[derive(Default)]

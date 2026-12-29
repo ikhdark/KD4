@@ -65,8 +65,7 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
 }
 
 fn is_json_file(scope: &RepoScope) -> bool {
-    !scope.recursive
-        && Path::new(&scope.path)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    Path::new(&scope.path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
 }

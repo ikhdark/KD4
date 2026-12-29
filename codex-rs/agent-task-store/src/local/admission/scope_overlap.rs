@@ -29,7 +29,6 @@ const WRITE_CONFLICT_ACTION: &str = concat!(
 );
 const READ_WRITE_DEPENDENCY_ACTION: &str =
     "Coordinate the writers and recheck affected inputs after the other writer's changes.";
-const CONTRACT_OVERLAP_ACTION: &str = "Reconcile the shared contract before integrating the changes.";
 
 pub(super) async fn selective_admission_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -88,12 +87,10 @@ pub(super) async fn selective_admission_tx(
         }
         let write_overlap =
             first_scope_overlap(&existing.write_scope, &assignment.write_scope, write_case);
-        let contract_overlap = existing.contract_claims.iter()
-            .any(|claim| assignment.contract_claims.contains(claim));
         // Linked worktrees still need integration for competing outputs, but do
         // not share live writes or inputs. Use the authoritative checkout binding.
         if row.get::<String, _>("bound_workspace_id") != assignment.workspace_id {
-            if write_overlap.is_some() || contract_overlap {
+            if write_overlap.is_some() {
                 integration_plan = IntegrationPlan::RootOwned;
             }
             continue;
@@ -113,23 +110,15 @@ pub(super) async fn selective_admission_tx(
                 });
         // Keep one advisory per active writer, retaining both dependency
         // directions even when a direct write conflict takes precedence.
-        let scope_overlap = write_overlap.is_some()
-            || existing_write_requested_read.is_some()
-            || requested_write_existing_read.is_some();
         let (kind, next_action) = if write_overlap.is_some() {
             (
                 TaskOverlapKind::WriteScopeConflict,
                 WRITE_CONFLICT_ACTION,
             )
-        } else if scope_overlap {
+        } else if existing_write_requested_read.is_some() || requested_write_existing_read.is_some() {
             (
                 TaskOverlapKind::ReadWriteDependency,
                 READ_WRITE_DEPENDENCY_ACTION,
-            )
-        } else if contract_overlap {
-            (
-                TaskOverlapKind::ContractOverlap,
-                CONTRACT_OVERLAP_ACTION,
             )
         } else {
             continue;
@@ -162,8 +151,6 @@ pub(super) async fn selective_admission_tx(
             kind,
             objective_matches,
             deliverable_overlap,
-            contract_overlap,
-            scope_overlap,
             existing_write_scope,
             requested_write_scope,
             existing_write_requested_read,

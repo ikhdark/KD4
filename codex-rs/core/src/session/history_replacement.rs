@@ -117,7 +117,7 @@ impl Session {
             }
             // Publish only after the marker and its referenced payloads are durable.
             session.apply_rollout_reconstruction(
-                turn_context.as_ref(), &replay_items, false,
+                turn_context.as_ref(), &replay_items,
             ).await;
             let token_count = session.recompute_token_usage_state(turn_context.as_ref()).await;
             // State publication is complete. A stalled event consumer must not
@@ -228,11 +228,11 @@ impl Session {
             )?;
             let compacted_item = CompactedItem {
                 replacement_history: items.clone(),
-                provenance: Some(provenance),
-                window_number: Some(window_number),
-                first_window_id: Some(window_ids.first_window_id.to_string()),
+                provenance,
+                window_number,
+                first_window_id: window_ids.first_window_id.to_string(),
                 previous_window_id: window_ids.previous_window_id.map(|id| id.to_string()),
-                window_id: Some(window_ids.window_id.to_string()),
+                window_id: window_ids.window_id.to_string(),
             };
             let snapshot = if turn_context.config.completed_tool_history_projection {
                 let mut snapshot = session.state.lock().await.tool_history_state();

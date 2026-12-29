@@ -85,7 +85,7 @@ impl TurnRequestProcessor {
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
         let approval_policy =
             approval_policy.map(codex_app_server_protocol_types::AskForApproval::to_core);
-        let (permission_profile, active_permission_profile, profile_workspace_roots) =
+        let active_permission_profile =
             if let Some(permissions) = permissions {
                 let snapshot = thread.config_snapshot().await;
                 let overrides = ConfigOverrides {
@@ -107,22 +107,15 @@ impl TurnRequestProcessor {
                     )
                     .await
                     .map_config_load_error()?;
-                (
-                    Some(config.permissions.permission_profile().clone()),
-                    config.permissions.active_permission_profile(),
-                    Some(config.permissions.profile_workspace_roots().to_vec()),
-                )
+                config.permissions.active_permission_profile()
             } else {
-                (None, None, None)
+                None
             };
         let overrides = CodexThreadSettingsOverrides {
             cwd,
             workspace_roots: runtime_workspace_roots,
-            profile_workspace_roots,
             approval_policy,
-            permission_profile,
             active_permission_profile,
-            windows_sandbox_level: None,
             model,
             effort: effort.map(Some),
             summary,

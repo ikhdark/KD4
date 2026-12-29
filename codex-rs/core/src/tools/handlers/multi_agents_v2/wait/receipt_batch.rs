@@ -17,14 +17,18 @@ pub(super) struct ReceiptBatch {
 }
 
 impl ReceiptBatch {
-    pub(super) fn new() -> Self {
-        Self {
+    pub(super) fn new(receipts: Vec<AgentReceipt>) -> Self {
+        let mut batch = Self {
             receipts: Vec::new(),
             budget: ReportBudget(READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES - r#"{"receipts":[]}"#.len()),
+        };
+        for receipt in receipts {
+            batch.push(receipt);
         }
+        batch
     }
 
-    pub(super) fn push(&mut self, receipt: AgentReceipt) {
+    fn push(&mut self, receipt: AgentReceipt) {
         // Reserve a separator per entry. Never advertise a partial batch.
         if self.budget.0 == 0 {
             return;

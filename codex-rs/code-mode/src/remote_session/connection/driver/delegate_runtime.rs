@@ -75,15 +75,6 @@ impl DelegateCall {
     }
 }
 
-enum DelegateTask {
-    InvokeTool(CodeModeNestedToolCall),
-    Notify {
-        call_id: String,
-        cell_id: codex_code_mode_protocol::CellId,
-        text: String,
-    },
-}
-
 pub(super) struct DelegateRuntime {
     calls: HashMap<DelegateRequestId, DelegateCall>,
     calls_by_cell: HashMap<CellKey, HashSet<DelegateRequestId>>,
@@ -108,28 +99,14 @@ impl DelegateRuntime {
         id: DelegateRequestId,
         target: DelegateTarget,
         request: DelegateRequest,
-        timeout_pause: bool,
     ) -> Result<(), String> {
         if self.calls.contains_key(&id) || !self.seen_requests.remember(id) {
             return Err(format!("duplicate code-mode delegate request ID {id:?}"));
         }
         let cancellation = NestedCancellation::new(CancellationToken::new());
-        let task_request = match request {
-            DelegateRequest::InvokeTool { invocation } => {
-                let mut invocation: CodeModeNestedToolCall = invocation.into();
-                invocation.cell_id = target.cell_id.clone();
-                DelegateTask::InvokeTool(invocation)
-            }
-            DelegateRequest::Notify {
-                call_id,
-                cell_id: _,
-                text,
-            } => DelegateTask::Notify {
-                call_id,
-                cell_id: target.cell_id.clone(),
-                text,
-            },
-        };
+        let DelegateRequest::InvokeTool { invocation } = request;
+        let mut invocation: CodeModeNestedToolCall = invocation.into();
+        invocation.cell_id = target.cell_id.clone();
         let delegate = target.delegate;
         let task_cancellation = cancellation.clone();
         let teardown_cancellation = cancellation.clone();
@@ -158,20 +135,10 @@ impl DelegateRuntime {
             let started_ref = &started;
             let delegate_future = async move {
                 started_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                match task_request {
-                    DelegateTask::InvokeTool(invocation) => delegate
-                        .invoke_tool(invocation, task_cancellation)
-                        .await
-                        .map(|result| DelegateResponse::ToolResult { result }),
-                    DelegateTask::Notify {
-                        call_id,
-                        cell_id,
-                        text,
-                    } => delegate
-                        .notify(call_id, cell_id, text, task_cancellation.token().clone())
-                        .await
-                        .map(|()| DelegateResponse::NotificationDelivered {}),
-                }
+                delegate
+                    .invoke_tool(invocation, task_cancellation)
+                    .await
+                    .map(|result| DelegateResponse::ToolResult { result })
             };
             let delegate_future = AssertUnwindSafe(delegate_future).catch_unwind();
             tokio::pin!(delegate_future);
@@ -179,7 +146,7 @@ impl DelegateRuntime {
                 tokio::select! {
                     biased;
                     _ = completion_stop.cancelled() => break None,
-                    changed = pause_state.changed(), if timeout_pause => {
+                    changed = pause_state.changed() => {
                         if changed.is_err() {
                             break None;
                         }
@@ -200,9 +167,8 @@ impl DelegateRuntime {
                 }
             };
             let Some(result) = result else {
-                // Cancellation stops notification delivery immediately, even
-                // when the event channel is full. All exits while the delegate
-                // is still running share the same bounded cleanup phase.
+                // All exits while the delegate is still running share the same
+                // bounded cleanup phase.
                 if started.load(std::sync::atomic::Ordering::Relaxed) {
                     teardown_cancellation.cancel_with(CancellationCause::RuntimeShutdown);
                     if tokio::time::timeout(DELEGATE_CANCELLATION_GRACE, &mut delegate_future)
@@ -307,21 +273,15 @@ impl ConnectionDriver {
         session_id: SessionId,
         request: DelegateRequest,
     ) -> bool {
-        let wire_cell_id = match &request {
-            DelegateRequest::InvokeTool { invocation } => &invocation.cell_id,
-            DelegateRequest::Notify { cell_id, .. } => cell_id,
-        };
-        let target = match self.sessions.delegate_target(&session_id, wire_cell_id) {
+        let DelegateRequest::InvokeTool { invocation } = &request;
+        let target = match self.sessions.delegate_target(&session_id, &invocation.cell_id) {
             Ok(target) => target,
             Err(err) => {
                 self.fail(err);
                 return false;
             }
         };
-        if let Err(err) = self
-            .delegates
-            .start(id, target, request, self.capabilities.timeout_pause)
-        {
+        if let Err(err) = self.delegates.start(id, target, request) {
             self.fail(err);
             return false;
         }

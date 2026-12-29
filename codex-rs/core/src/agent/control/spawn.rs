@@ -9,7 +9,6 @@ use crate::session::PendingDelegation;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
 use codex_agent_task_store::AgentTaskBindingDraft;
-use codex_extension_api::ExtensionDataInit;
 use codex_turn_timing::CausalAgentKind;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
@@ -81,19 +80,19 @@ impl AgentControl {
         options: SpawnAgentOptions,
         prepared: ConsumedTypedSpawn,
         coverage: PendingDelegation,
-    ) -> Result<LiveAgent, TypedSpawnFailure> {
+    ) -> Result<ThreadId, TypedSpawnFailure> {
         Box::pin(self.launch_typed_spawn(config, payload, binding, options, prepared, coverage)).await
     }
 
     async fn launch_typed_spawn(
         &self,
-        mut config: Config,
+        config: Config,
         payload: String,
         mut binding: AgentTaskBindingDraft,
         mut options: SpawnAgentOptions,
         ConsumedTypedSpawn(consumed): ConsumedTypedSpawn,
         mut coverage: PendingDelegation,
-    ) -> Result<LiveAgent, TypedSpawnFailure> {
+    ) -> Result<ThreadId, TypedSpawnFailure> {
         let state = self.upgrade()?;
         let parent = consumed.session_source.parent_thread_id().ok_or_else(|| {
             CodexErr::InvalidRequest("task capsule launch requires a parent thread".into())
@@ -106,20 +105,13 @@ impl AgentControl {
                     active.as_ref().and_then(|active| active.task.as_ref()).map(|task| {
                         let turn = &task.turn_context;
                         options.parent_turn_id.get_or_insert_with(|| turn.sub_id.clone());
-                        super::super::task_coordinator::ValidationTurnContext {
-                            scope: turn.validation_root_turn.clone(),
-                            mode: turn.validation_mode,
-                            budget: Arc::clone(&turn.full_suite_budget),
-                        }
+                        turn.validation_root_turn.clone()
                     })
                 }
                 Err(_) => None,
             };
-            child_control.inherited_validation_context = current
-                .or_else(|| self.inherited_validation_context.clone());
-        }
-        if let Some(validation) = child_control.inherited_validation_context.as_ref() {
-            config.validation_mode = validation.mode;
+            child_control.inherited_root_turn = current
+                .or_else(|| self.inherited_root_turn.clone());
         }
         let PreparedTypedSpawn {
             reservation,
@@ -147,22 +139,17 @@ impl AgentControl {
             exec_policy: self.inherited_exec_policy_for_parent(&state, parent, &config).await,
         };
 
-        // The admitted capsule starts with no conversation history. Parent
-        // identity and capability roots describe lineage and authority.
-        let parent_thread = state.get_thread(parent).await?;
-        let mut extension_init = ExtensionDataInit::default();
-        extension_init.insert(parent_thread.codex.session.services.selected_capability_roots.clone());
-        drop(parent_thread);
+        // The admitted capsule starts with no conversation history. The parent
+        // identity describes lineage and authority, so the parent must still exist.
+        state.get_thread(parent).await?;
         let new_thread = Box::pin(state.spawn_new_thread_with_source(
             config,
             child_control,
             session_source,
             Some(parent),
             /*thread_source*/ Some(ThreadSource::Subagent),
-            /*metrics_service_name*/ None,
             inheritance.environments,
             inheritance.exec_policy,
-            extension_init,
         ))
         .await?;
         let mut pending_cleanup = PendingSpawnCleanup::new(
@@ -180,11 +167,7 @@ impl AgentControl {
         agent_metadata.agent_id = Some(new_thread.thread_id);
 
         if let Err(error) = graph
-            .upsert_thread_spawn_edge(
-                parent,
-                new_thread.thread_id,
-                codex_state::DirectionalThreadSpawnEdgeStatus::Open,
-            )
+            .upsert_thread_spawn_edge(parent, new_thread.thread_id)
             .await
         {
             return Err(pending_cleanup
@@ -252,7 +235,7 @@ impl AgentControl {
                     .reservation
                     .as_mut()
                     .expect("created child retains its uncommitted spawn reservation");
-                reservation.try_commit(agent_metadata.clone())?;
+                reservation.try_commit(agent_metadata)?;
                 drop(pending_cleanup.capacity.reservation.take());
                 if let Some(slot) = pending_cleanup.capacity.residency_slot.take() {
                     slot.commit(lease, new_thread.thread_id, &new_thread.thread);
@@ -347,24 +330,14 @@ impl AgentControl {
         // Metadata collection can still suspend after publication.
         // Retain rollback ownership until the completed result is handed back.
         pending_cleanup.disarm();
-        Ok(LiveAgent {
-            thread_id: new_thread.thread_id,
-            metadata: agent_metadata,
-        })
+        Ok(new_thread.thread_id)
     }
-
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SpawnAgentOptions {
     pub(crate) parent_turn_id: Option<String>,
     pub(crate) captured_environments: Option<TurnEnvironmentSnapshot>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct LiveAgent {
-    pub(crate) thread_id: ThreadId,
-    pub(crate) metadata: AgentMetadata,
 }
 
 impl AgentControl {

@@ -40,7 +40,7 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
-    /// Private post-render annotation carried inside the existing v1 schema
+    /// Private post-render annotation carried inside the schema
     /// slot. Its value is the exact plain name attested by the registry.
     pub const NATIVE_OWNER_KEY: &'static str = "x-codex-native-owner-v1";
 }
@@ -49,14 +49,11 @@ pub fn is_code_mode_nested_tool(tool_name: &str) -> bool {
     tool_name != crate::PUBLIC_TOOL_NAME && tool_name != crate::WAIT_TOOL_NAME
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnabledToolMetadata {
     pub tool_name: ToolName,
     pub global_name: String,
-    #[serde(skip)]
     pub default_timeout_ms: Option<u64>,
     pub description: std::sync::Arc<str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub namespace_description: Option<std::sync::Arc<str>>,
     pub kind: CodeModeToolKind,
 }

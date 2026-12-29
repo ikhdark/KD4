@@ -42,8 +42,8 @@ pub(in crate::loader) async fn discover_project_layers(
     active_user_file: AbsolutePathBuf,
     cli_layer: &Option<ConfigLayerEntry>,
     managed_layer: &Option<ConfigLayerEntry>,
-) -> Result<(Option<Vec<String>>, Option<ProjectDiscoveryContext>), io::Error> {
-    let mut startup_warnings = None;
+) -> Result<(Vec<String>, Option<ProjectDiscoveryContext>), io::Error> {
+    let mut startup_warnings = Vec::new();
     let mut project_discovery = None;
     if let Some(cwd) = cwd {
         let mut merged_so_far = TomlValue::Table(toml::map::Map::new());
@@ -64,16 +64,13 @@ pub(in crate::loader) async fn discover_project_layers(
                 }
                 match config_error_for_layered_path(
                     discovery_layers().rev(),
-                    None,
                     &path,
                     crate::project_root_markers::INVALID_PROJECT_ROOT_MARKERS,
                     CONFIG_TOML_FILE,
                 ) {
-                    Some(diagnostic) => io_error_from_config_error(
-                        io::ErrorKind::InvalidData,
-                        diagnostic,
-                        /*source*/ None,
-                    ),
+                    Some(diagnostic) => {
+                        io_error_from_config_error(diagnostic, /*source*/ None)
+                    }
                     None => err,
                 }
             })?
@@ -88,7 +85,6 @@ pub(in crate::loader) async fn discover_project_layers(
                         value,
                         || discovery_layers().rev(),
                         Some("projects"),
-                        None,
                     )
                 })
                 .transpose()?
@@ -120,13 +116,12 @@ pub(in crate::loader) async fn discover_project_layers(
                 project_root_markers,
                 project_trust_context.checkout_root.clone(),
                 project_trust_context.repo_root.clone(),
-                fs,
             )
             .with_active_project_lookup_keys(active_project_lookup_keys)
             .with_project_root_marker(project_trust_context.has_project_root_marker),
         );
         layers.extend(project_layers.layers);
-        startup_warnings = Some(project_layers.startup_warnings);
+        startup_warnings = project_layers.startup_warnings;
     }
     Ok((startup_warnings, project_discovery))
 }

@@ -101,6 +101,11 @@ impl Installed {
         })
     }
 
+    /// A build receipt can list several programs. A run covers only the one that started.
+    pub(crate) fn keep_binary(&mut self, sha256: &str) {
+        self.programs.retain(|program| program.sha256.eq_ignore_ascii_case(sha256));
+    }
+
     /// The content of this file that the build was made from.
     fn recorded(&self, path: impl AsRef<Path>) -> Option<&str> {
         let path = endpoint(path);
@@ -139,23 +144,22 @@ pub(crate) fn link(
     cancelled: impl Fn() -> bool,
 ) -> Option<BuildBinding> {
     let installed = Installed::beside(Path::new(&session.binding.target), cancelled);
-    let Some(installed) = installed else {
+    let Some(mut installed) = installed else {
         return (!changed.is_empty()).then(|| BuildBinding::unlinked(UnlinkedReason::DependenciesUnproven));
     };
     // Other declared inputs, such as a recording, are not sources of the program.
     let source = |path: &&String| installed.recorded(path).is_some();
     // It was built without a deleted file only if the receipt does not list that file.
-    let left_out = |path: &String| installed.recorded(path).is_none();
-    changed.removed.retain(left_out);
+    changed.removed.retain(|path| installed.recorded(path).is_none());
     let needed = Needed {
         inputs: session.binding.inputs.iter().filter(source).cloned().collect(),
-        absent: session.binding.absent.iter().filter(|path| left_out(path)).cloned().collect(),
         changed,
     };
     if needed.is_empty() {
         return None;
     }
-    let Some(program) = installed.programs.iter().find(|program| program.sha256 == session.pins[0].sha256) else {
+    installed.keep_binary(&session.pins[0].sha256);
+    let Some(program) = installed.programs.first() else {
         return Some(BuildBinding::unlinked(UnlinkedReason::DependenciesUnproven));
     };
     let current = session

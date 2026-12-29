@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -34,28 +34,15 @@ impl AppToolApproval {
     }
 }
 
-/// Human-readable reason a configured MCP server was disabled after requirements
-/// were applied.
+/// A configured MCP server was disabled by config requirements from this source.
 ///
-/// `Display` is intentionally implemented for CLI/TUI status output; avoid
-/// relying on `Debug` because enum variant syntax is not part of the user-facing
-/// message contract.
+/// `Display` is the text for status output.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpServerDisabledReason {
-    /// The server is disabled, but there is no more specific user-facing reason.
-    Unknown,
-    /// The server was disabled by config requirements from the given source.
-    Requirements { source: RequirementSource },
-}
+pub struct McpServerDisabledReason(pub RequirementSource);
 
 impl fmt::Display for McpServerDisabledReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            McpServerDisabledReason::Unknown => write!(f, "unknown"),
-            McpServerDisabledReason::Requirements { source } => {
-                write!(f, "requirements ({source})")
-            }
-        }
+        write!(f, "requirements ({})", self.0)
     }
 }
 
@@ -146,7 +133,7 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_vars: Vec<McpServerEnvVar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<LegacyAppPathString>,
+    pub cwd: Option<ApiPathString>,
 
     /// When `false`, Codex skips initializing this MCP server.
     #[serde(default = "default_enabled")]
@@ -216,7 +203,7 @@ pub struct RawMcpServerConfig {
     #[serde(default)]
     pub env_vars: Option<Vec<McpServerEnvVar>>,
     #[serde(default)]
-    pub cwd: Option<LegacyAppPathString>,
+    pub cwd: Option<ApiPathString>,
     #[serde(default)]
     #[schemars(range(min = 0))]
     pub startup_timeout_sec: Option<f64>,
@@ -291,10 +278,10 @@ impl McpServerConfig {
                 "disabled_tools" => "`disabled_tools` must be an array of strings",
                 "omit_tools_from" => "`omit_tools_from` must be an array of supported tool surfaces",
                 "tools" => "invalid `tools` configuration",
-                // Recognize common fields from other or older transports.
-                // Arbitrary unknown keys must not appear in a warning.
-                "url" | "type" | "environment_id" | "startup_timeout_ms" | "http_headers"
-                | "env_http_headers" | "auth" | "bearer_token" | "bearer_token_env_var" => {
+                // Name the common fields of other clients and transports. An
+                // arbitrary unknown key must not appear in a warning.
+                "url" | "type" | "startup_timeout_ms" | "http_headers" | "env_http_headers"
+                | "auth" | "bearer_token" | "bearer_token_env_var" => {
                     return format!("unsupported `{field}` in stdio MCP server configuration");
                 }
                 _ => "unsupported field in stdio MCP server configuration",

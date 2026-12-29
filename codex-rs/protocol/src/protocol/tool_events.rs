@@ -1,7 +1,6 @@
-//! Hook, review, command, patch and MCP payloads.
+//! Hook, approval, command, patch and MCP payloads.
 
 mod approval_decision;
-mod code_review;
 mod file_changes;
 mod hooks;
 mod mcp_servers;
@@ -14,12 +13,6 @@ use strum_macros::Display;
 use ts_rs::TS;
 
 pub use approval_decision::ReviewDecision;
-pub use code_review::ReviewCodeLocation;
-pub use code_review::ReviewFinding;
-pub use code_review::ReviewLineRange;
-pub use code_review::ReviewOutputEvent;
-pub use code_review::ReviewTarget;
-pub use file_changes::Chunk;
 pub use file_changes::FileChange;
 pub use file_changes::PatchApplyStatus;
 pub use file_changes::PatchApplyUpdatedEvent;
@@ -45,15 +38,12 @@ pub use mcp_servers::McpToolCallProgressEvent;
 pub use mcp_servers::new_mcp_startup_attempt_id;
 
 #[derive(
-    Debug, Clone, Copy, Display, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, Default,
+    Debug, Clone, Copy, Display, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ExecCommandSource {
-    #[default]
-    Agent,
     UserShell,
     UnifiedExecStartup,
-    UnifiedExecInteraction,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]

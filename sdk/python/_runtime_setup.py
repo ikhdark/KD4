@@ -719,7 +719,7 @@ def _run_bounded(
                         stderr=stderr,
                         timeout=remaining,
                         env=env,
-                        require_descendant_containment=os.name == "nt",
+                        require_descendant_containment=True,
                     )
                 except owner.CleanupFailed as exc:
                     raise RuntimeSetupError(

@@ -58,50 +58,6 @@
       ],
       "type": "string"
     },
-    "SelectedCapabilityRoot": {
-      "additionalProperties": false,
-      "description": "A user-selected local root that can expose one or more runtime capabilities.",
-      "properties": {
-        "id": {
-          "description": "Stable identifier supplied by the capability selection platform.",
-          "type": "string"
-        },
-        "path": {
-          "allOf": [
-            {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/AbsolutePathBuf"
-                }
-              ],
-              "description": "Absolute path on the Windows host."
-            },
-            {
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-            }
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "path"
-      ],
-      "type": "object"
-    },
     "ThreadSource": {
       "type": "string"
     },
@@ -211,7 +167,7 @@
         },
         {
           "items": {
-            "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
           }
         }
       ]
@@ -228,16 +184,6 @@
           "type": "dangerFullAccess"
         },
         null
-      ]
-    },
-    "selectedCapabilityRoots": {
-      "description": "Capability roots selected for this thread by the hosting platform.",
-      "items": {
-        "$ref": "#/definitions/SelectedCapabilityRoot"
-      },
-      "type": [
-        "array",
-        "null"
       ]
     },
     "serviceName": {

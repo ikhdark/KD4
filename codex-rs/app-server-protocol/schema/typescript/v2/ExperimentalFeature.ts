@@ -14,21 +14,6 @@ name: string,
  */
 stage: ExperimentalFeatureStage,
 /**
- * User-facing display name shown in the experimental features UI.
- * Null when this feature is not in beta.
- */
-displayName: string | null,
-/**
- * Short summary describing what the feature does.
- * Null when this feature is not in beta.
- */
-description: string | null,
-/**
- * Announcement copy shown to users when the feature is introduced.
- * Null when this feature is not in beta.
- */
-announcement: string | null,
-/**
  * Whether this feature is currently enabled in the loaded config.
  */
 enabled: boolean,
@@ -38,6 +23,5 @@ enabled: boolean,
 defaultEnabled: boolean,
 /**
  * Which side of the app-server boundary consumes this flag.
- * Optional for clients generated before consumer metadata existed.
  */
-consumer: ExperimentalFeatureConsumer | null, };
+consumer: ExperimentalFeatureConsumer, };

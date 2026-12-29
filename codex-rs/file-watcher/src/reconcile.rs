@@ -3,8 +3,6 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-#[cfg(not(windows))]
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,8 +17,6 @@ use super::ObservedChanges;
 use super::TRACE_TARGET;
 use super::WatchPath;
 use super::WatchState;
-#[cfg(not(windows))]
-use super::backend::effective_native_paths;
 use super::delivery::WatchSender;
 use super::delivery::insert_changed_path;
 use crate::event_paths::EventPathIndex;
@@ -39,7 +35,7 @@ impl FileWatcher {
         old_actual: &WatchPath,
         new_actual: &WatchPath,
         count: usize,
-        inner: Option<&'a Arc<Mutex<FileWatcherInner>>>,
+        inner: &'a Mutex<FileWatcherInner>,
         reconcile_tx: Option<&mpsc::Sender<()>>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
     ) -> bool {
@@ -132,7 +128,7 @@ impl FileWatcher {
 
     pub(super) fn reconcile_subscribers(
         state: &RwLock<WatchState>,
-        inner: Option<&Arc<Mutex<FileWatcherInner>>>,
+        inner: &Mutex<FileWatcherInner>,
         reconcile_tx: Option<&mpsc::Sender<()>>,
         changes: &ObservedChanges,
     ) -> Vec<(WatchSender, Vec<PathBuf>)> {
@@ -141,10 +137,9 @@ impl FileWatcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut inner_guard: Option<std::sync::MutexGuard<'_, FileWatcherInner>> = None;
-        #[cfg(windows)]
-        let native_loss_paths = if let Some(inner) = inner
-            && !changes.native_loss.is_empty()
-        {
+        let native_loss_paths = if changes.native_loss.is_empty() {
+            Vec::new()
+        } else {
             let guard = inner_guard.insert(
                 inner
                     .lock()
@@ -158,18 +153,13 @@ impl FileWatcher {
                     changes.native_loss.get(id).map(|failed| (path.clone(), *failed))
                 })
                 .collect::<Vec<_>>()
-        } else {
-            Vec::new()
         };
-        #[cfg(windows)]
         let unknown_native_loss = native_loss_paths.len() != changes.native_loss.len();
-        #[cfg(windows)]
         let rescan_roots = native_loss_paths
             .iter()
             .map(|(path, _)| path.as_path())
             .collect::<HashSet<_>>();
         let lost_roots = changes.lost_watch_roots.iter().map(PathBuf::as_path);
-        #[cfg(windows)]
         let lost_roots = lost_roots.chain(
             native_loss_paths
                 .iter()
@@ -178,7 +168,6 @@ impl FileWatcher {
         let lost_roots = lost_roots.collect::<HashSet<_>>();
         let rescan = changes.rescan_required;
         // An ID retired before this pass cannot establish a narrower scope.
-        #[cfg(windows)]
         let rescan = rescan || unknown_native_loss;
         let mut actual_watch_moves = Vec::new();
         let mut subscribers_to_rescan = Vec::new();
@@ -203,7 +192,6 @@ impl FileWatcher {
             // watch is on a different native root. Resolve the subscriber's
             // watches together, before moving any of its registrations.
             let watch_rescan = rescan;
-            #[cfg(windows)]
             let watch_rescan = watch_rescan
                 || (!rescan_roots.is_empty()
                     && subscriber.watched_paths.values().any(|watch| {
@@ -453,12 +441,8 @@ impl FileWatcher {
             }
         }
 
-        #[cfg(windows)]
         let rearm_all = changes.rearm_all || unknown_native_loss;
-        #[cfg(windows)]
-        if let Some(inner) = inner
-            && (rearm_all || !lost_roots.is_empty() || !rescan_roots.is_empty())
-        {
+        if rearm_all || !lost_roots.is_empty() || !rescan_roots.is_empty() {
             let guard = inner_guard.get_or_insert_with(|| {
                 inner
                     .lock()
@@ -479,60 +463,6 @@ impl FileWatcher {
             }
         }
 
-        #[cfg(not(windows))]
-        if let Some(inner) = inner
-            && (rescan || !lost_roots.is_empty())
-        {
-            let guard = inner_guard.get_or_insert_with(|| {
-                inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
-            let overlaps_loss = |path: &Path| {
-                path.ancestors().any(|ancestor| lost_roots.contains(ancestor))
-            };
-            // An explicitly installed root may have been dropped. Keep
-            // conservative recovery for referenced directories implicit in a
-            // native recursive root too (some backends attach to each dir).
-            // A regular file subsumed by surviving recursive coverage has
-            // no such installation to re-arm.
-            let needs_rearm = if rescan {
-                !guard.native_paths.is_empty() || !state.path_ref_counts.is_empty()
-            } else {
-                lost_roots.iter().any(|root| {
-                    guard.native_paths.contains_key(*root)
-                        || (state.path_ref_counts.contains_key(*root) && !root.is_file())
-                })
-            };
-            if needs_rearm {
-                guard.needs_rebuild = true;
-                let roots = effective_native_paths(&guard.watched_paths);
-                if let Err(err) = Self::rebuild_backend(guard, &roots) {
-                    warn!(
-                        target: TRACE_TARGET,
-                        "failed to re-establish native filesystem coverage: {err}"
-                    );
-                    let affected = |path: &Path| rescan || overlaps_loss(path);
-                    guard.degraded_paths.extend(
-                        state
-                            .path_ref_counts
-                            .keys()
-                            .filter(|path| affected(path))
-                            .cloned(),
-                    );
-                    for subscriber in state.subscribers.values() {
-                        if subscriber
-                            .watched_paths
-                            .values()
-                            .any(|watch| affected(&watch.actual.path))
-                        {
-                            subscriber.tx.mark_rescan_required();
-                        }
-                    }
-                    request_reconciliation(reconcile_tx);
-                }
-            }
-        }
         // A fallback ancestor may not have observed an alias retarget between
         // resolution and installation. Re-read after *all* target and guard
         // moves have been installed, regardless of their iteration order.

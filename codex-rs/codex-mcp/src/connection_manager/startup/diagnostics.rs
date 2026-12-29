@@ -16,7 +16,7 @@ use codex_protocol::protocol::McpStartupUpdateEvent;
 pub type McpDiagnosticFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub(crate) type McpDiagnostics =
-    Arc<dyn Fn(Event, Option<String>, SystemTime) -> McpDiagnosticFuture + Send + Sync>;
+    Arc<dyn Fn(Event, SystemTime) -> McpDiagnosticFuture + Send + Sync>;
 
 /// Submission and optional queued-refresh attribution for one manager startup.
 pub struct McpStartupOrigin {
@@ -35,12 +35,11 @@ impl McpStartupOrigin {
     }
 
     /// Admit redacted startup and progress diagnostics before live channel
-    /// delivery, without re-publishing their events. Reconnects supply the
-    /// parent MCP startup attempt ID separately from the live event payload.
+    /// delivery, without re-publishing their events.
     /// All observations carry the producer's capture time.
     pub fn with_diagnostics(
         mut self,
-        record: impl Fn(Event, Option<String>, SystemTime) -> McpDiagnosticFuture + Send + Sync + 'static,
+        record: impl Fn(Event, SystemTime) -> McpDiagnosticFuture + Send + Sync + 'static,
     ) -> Self {
         self.diagnostics = Some(Arc::new(record));
         self
@@ -64,14 +63,13 @@ pub(super) async fn emit_update(
         id: submit_id.to_owned(),
         msg: EventMsg::McpStartupUpdate(update),
     };
-    record_mcp_diagnostic(diagnostics, &event, None, SystemTime::now()).await;
+    record_mcp_diagnostic(diagnostics, &event, SystemTime::now()).await;
     crate::event_queue::send_startup_event(tx_event, event, explicit_refresh).await;
 }
 
 pub(crate) async fn record_mcp_diagnostic(
     diagnostics: Option<&McpDiagnostics>,
     event: &Event,
-    parent_mcp_startup_attempt_id: Option<&str>,
     observed_at: SystemTime,
 ) {
     if let Some(record) = diagnostics
@@ -82,7 +80,6 @@ pub(crate) async fn record_mcp_diagnostic(
                 id: event.id.clone(),
                 msg,
             },
-            parent_mcp_startup_attempt_id.map(str::to_owned),
             observed_at,
         )
         .await;

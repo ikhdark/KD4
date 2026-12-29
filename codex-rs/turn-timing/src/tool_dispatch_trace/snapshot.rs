@@ -24,7 +24,6 @@ pub struct ToolDispatchTimingSnapshot {
     pub timer_waits: Vec<ToolLifecycleTimerWait>,
     pub timer_waits_omitted_count: u32,
     pub duration_ns: TurnTimingToolDurationsNs,
-    pub retry_count: u32,
     pub reentry_count: u32,
     pub outcome: Option<&'static str>,
     pub first_poll_at_ms: Option<u64>,
@@ -33,9 +32,6 @@ pub struct ToolDispatchTimingSnapshot {
     pub authorization_state_coordination_ms: Option<u64>,
     pub first_poll_to_handler_entry_ms: Option<u64>,
     pub handler_duration_ms: Option<u64>,
-    pub workspace_evidence_before_ms: Option<u64>,
-    pub workspace_evidence_before_cache_hit: Option<bool>,
-    pub workspace_evidence_before_timed_out_git_dependencies: Vec<String>,
     pub workspace_evidence_after_ms: Option<u64>,
     pub pre_tool_hook_ms: Option<u64>,
     pub post_tool_hook_ms: Option<u64>,
@@ -142,7 +138,6 @@ impl ToolDispatchTiming {
             .final_exit
             .filter(|_| handler.active_entry.is_none())
             .map(|_| handler.completed_duration);
-        let workspace_evidence_before = phases.workspace_evidence_before.duration;
         let workspace_evidence_after = phases.workspace_evidence_after.duration;
         let pre_tool_hook = phases.pre_tool_hook.duration;
         let post_tool_hook = phases.post_tool_hook.duration;
@@ -182,7 +177,6 @@ impl ToolDispatchTiming {
                     .and_then(duration_ns),
                 first_poll_to_handler_entry: first_poll_to_handler_entry.and_then(duration_ns),
                 handler_duration: handler_duration.and_then(duration_ns),
-                workspace_evidence_before: workspace_evidence_before.and_then(duration_ns),
                 workspace_evidence_after: workspace_evidence_after.and_then(duration_ns),
                 pre_tool_hook: pre_tool_hook.and_then(duration_ns),
                 post_tool_hook: post_tool_hook.and_then(duration_ns),
@@ -196,7 +190,6 @@ impl ToolDispatchTiming {
                 post_handler: post_handler.and_then(duration_ns),
                 total_duration: total_duration.and_then(duration_ns),
             },
-            retry_count: Self::RETRY_COUNT,
             reentry_count: self.reentry_count.load(Ordering::Acquire),
             outcome,
             first_poll_at_ms: self.first_poll_at_ms.get().copied(),
@@ -206,16 +199,6 @@ impl ToolDispatchTiming {
                 .and_then(duration_ms),
             first_poll_to_handler_entry_ms: first_poll_to_handler_entry.and_then(duration_ms),
             handler_duration_ms: handler_duration.and_then(duration_ms),
-            workspace_evidence_before_ms: workspace_evidence_before.and_then(duration_ms),
-            workspace_evidence_before_cache_hit: self
-                .workspace_evidence_before_cache_hit
-                .get()
-                .copied(),
-            workspace_evidence_before_timed_out_git_dependencies: self
-                .workspace_evidence_before_timed_out_git_dependencies
-                .get()
-                .cloned()
-                .unwrap_or_default(),
             workspace_evidence_after_ms: workspace_evidence_after.and_then(duration_ms),
             pre_tool_hook_ms: pre_tool_hook.and_then(duration_ms),
             post_tool_hook_ms: post_tool_hook.and_then(duration_ms),

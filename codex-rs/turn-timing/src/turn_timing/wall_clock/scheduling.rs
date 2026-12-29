@@ -63,7 +63,6 @@ pub(super) fn scheduler_latency(ops: &Operations<'_>, timing: &TurnTiming) -> Va
             "parallelGateWait": sum_tool_durations(calls, |call| call.duration_ns.parallel_gate_wait, |call| call.parallel_gate_wait_ms),
             "authorizationCoordination": sum_tool_durations(calls, |call| call.duration_ns.authorization_state_coordination, |call| call.authorization_state_coordination_ms),
             "preToolHook": sum_tool_durations(calls, |call| call.duration_ns.pre_tool_hook, |call| call.pre_tool_hook_ms),
-            "workspaceEvidenceBefore": sum_tool_durations(calls, |call| call.duration_ns.workspace_evidence_before, |call| call.workspace_evidence_before_ms),
         },
         "gaps": reasons(&ops.gaps),
     })

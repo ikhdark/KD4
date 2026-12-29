@@ -24,9 +24,7 @@ impl ModelAttemptGuard {
                 .model_context_component(&ModelContextComponentTelemetry {
                     sampling_request_id: self.sampling_request_id.clone(),
                     attempt_id: physical_identity.physical_attempt_id.clone(),
-                    retry_index: self.retry_index,
                     kind: component.kind.as_str().to_string(),
-                    contract_version: component.identity.contract_version,
                     semantic_id: component.identity.semantic_id.clone(),
                     content_hash: short_hash(&component.identity.content_hash),
                     serialized_bytes: component.identity.serialized_bytes,
@@ -34,12 +32,8 @@ impl ModelAttemptGuard {
                     active: component.active,
                     disposition: component.disposition.as_str().to_string(),
                     local_reused: component.local_reused,
-                    baseline_generation: self.measurements.baseline_generation,
                     provider_baseline: self.measurements.provider_baseline,
                     previous_response_id_present: self.measurements.previous_response_id_present,
-                    local_projection_policy_active: self
-                        .measurements
-                        .local_projection_policy_active,
                     fresh_response_id_established,
                 });
         }

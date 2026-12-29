@@ -1,6 +1,6 @@
 // Select retained output without replaying its producer.
-function installOutputSelection(common, restoreLineWindows) {
-  const { fail, integer, capped, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
+function installOutputSelection(common) {
+  const { fail, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
     nativeStringify, isLineWindow } = common;
   // Mirror the command-log owner's union without ever reading through a gap.
   function contiguousCommandWindow(selectors) {
@@ -145,8 +145,7 @@ function installOutputSelection(common, restoreLineWindows) {
     return true;
   }
   const byteWindowsLimit = "command-log byte windows exceed the recovery limits";
-  async function recoverCommandByteWindows(evidence, scopes, read, reject,
-    maxCalls = 64, maxBytes = 8 * 1024 * 1024, searchContext = false) {
+  async function recoverCommandByteWindows(evidence, scopes, read, reject, searchContext = false) {
     const { initial, pages } = evidence;
     const { artifact_id, source_thread_id, canonical_sha256, canonical_bytes } = initial;
     const matches = (selector, { start, end }) =>
@@ -158,7 +157,7 @@ function installOutputSelection(common, restoreLineWindows) {
           packet.delivered_selection_complete !== !partial || packet.results?.length !== expected.length)
         reject("command-log byte windows changed identity or coverage");
       retained += bytes(nativeStringify(packet));
-      if (retained > maxBytes) reject(byteWindowsLimit);
+      if (retained > maxRecoveryBytes) reject(byteWindowsLimit);
       const pending = [];
       // Empty siblings have canonical coordinates even after budget exhaustion
       // and may sort ahead of an earlier omitted owner without coordinates.
@@ -214,7 +213,7 @@ function installOutputSelection(common, restoreLineWindows) {
     const chunkSize = 128 * 1024; // Leave space for UTF-8 escaping and the receipt envelope.
     let remaining = pending.reduce((total, { start, end }) => total + end - start, 0);
     while (pending.length) {
-      if (Math.max(Math.ceil(pending.length / 64), Math.ceil(remaining / chunkSize)) > maxCalls - pages.length || remaining > maxBytes - retained) {
+      if (Math.max(Math.ceil(pending.length / 64), Math.ceil(remaining / chunkSize)) > maxRecoveryCalls - pages.length || remaining > maxRecoveryBytes - retained) {
         const first = pending.slice(0, 64);
         if (pending.length > first.length) evidence.remaining_selectors = pending.slice(first.length);
         rejectAtRetainedReadLimit(evidence, reject, byteWindowsLimit,
@@ -248,9 +247,7 @@ function installOutputSelection(common, restoreLineWindows) {
   const lineContinuationLimit = "command-log line continuation exceeds the recovery limits";
   // Follow one requested window. A line cursor can switch to exact bytes;
   // direct byte windows use the same decoder, bounds and receipt chain.
-  async function recoverCommandWindow(
-    evidence, window, pageBytes, read, reject, maxCalls = 64, maxBytes = 8 * 1024 * 1024,
-  ) {
+  async function recoverCommandWindow(evidence, window, pageBytes, read, reject) {
     const { initial, pages } = evidence;
     const chunkSize = 128 * 1024; // Room for escaping and native receipt metadata.
     const isSize = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -310,7 +307,7 @@ function installOutputSelection(common, restoreLineWindows) {
         reject("command-log continuation has a mismatched byte count");
 
       retained += bytes(nativeStringify(page));
-      if (retained > maxBytes) {
+      if (retained > maxRecoveryBytes) {
         if (kind === "bytes") byteLimitReached(range.end);
         reject(lineContinuationLimit);
       }
@@ -345,17 +342,17 @@ function installOutputSelection(common, restoreLineWindows) {
         }
       }
 
-      const budget = maxBytes - retained;
+      const budget = maxRecoveryBytes - retained;
       let max_bytes;
       if (byteEnd !== undefined) {
         const end = Math.min(offset + chunkSize, byteEnd);
         max_bytes = end - offset;
-        if (Math.ceil((byteEnd - offset) / chunkSize) > maxCalls - pages.length ||
+        if (Math.ceil((byteEnd - offset) / chunkSize) > maxRecoveryCalls - pages.length ||
             byteEnd - offset > budget)
           byteLimitReached(offset);
         selector = { kind: "bytes", start: offset, end };
       } else {
-        if (pages.length >= maxCalls || budget === 0)
+        if (pages.length >= maxRecoveryCalls || budget === 0)
           rejectAtRetainedReadLimit(evidence, reject, lineContinuationLimit,
             retainedReadArguments(initial, [selector], pageBytes ?? chunkSize));
         max_bytes = Math.min(pageBytes ?? budget, budget);
@@ -371,28 +368,6 @@ function installOutputSelection(common, restoreLineWindows) {
     if (utf8) evidence.command_log_text = chunks.join("");
     evidence.selection_complete = true;
     return evidence;
-  }
-
-  // Coalesce only explicitly authenticated line-window requests while native
-  // I/O is in flight. No live-file read, settled error, or result is cached.
-  const pendingLineSelections = new Map();
-  async function readLineSelection(read, args, expectedSha, expectedBytes) {
-    if (args.max_bytes !== undefined && !Number.isSafeInteger(args.max_bytes)) return read(args);
-    const { artifact_id, source_thread_id, selectors, max_bytes } = args;
-    // Length-prefix identity strings; no caller-controlled JSON hooks in the key.
-    let key = artifact_id.length + ":" + artifact_id;
-    key += source_thread_id === undefined ? "-" : source_thread_id.length + ":" + source_thread_id;
-    key += ":" + expectedSha + ":" + expectedBytes + ":" + max_bytes + ":" + args.cell_recovery;
-    for (const { start, end } of selectors) key += ":" + start + "-" + end;
-    const existing = pendingLineSelections.get(key);
-    if (existing) return existing;
-    const pending = read(args);
-    pendingLineSelections.set(key, pending);
-    try {
-      return await pending;
-    } finally {
-      pendingLineSelections.delete(key);
-    }
   }
 
   // The owner parses UUIDs and echoes their canonical hyphenated spelling.
@@ -430,8 +405,8 @@ function installOutputSelection(common, restoreLineWindows) {
     return { selectors: ranges, max_bytes, sibling, offset };
   }
 
-  async function recoverCell(evidence, reject, batch, max_calls, max_bytes) {
-    const { accept, next, drain } = snapshotRecovery(common, evidence, reject, max_calls, max_bytes);
+  async function recoverCell(evidence, reject, batch) {
+    const { accept, next, drain } = snapshotRecovery(common, evidence, reject);
     const size = evidence.initial.canonical_bytes;
     let page = evidence.initial, offset = 0, index = 0;
     let directory = batch ? null : startDirectory;
@@ -467,10 +442,7 @@ function installOutputSelection(common, restoreLineWindows) {
   // A direct selector request still selects only those rows, even a directory.
   // Only a cell notice or its read recipe authorizes directory expansion.
   Object.defineProperty(globalThis, "select_output", {
-    value: async function select_output(
-      request,
-      { expected_sha256, expected_bytes, max_calls, max_bytes, preserve_line_windows = false } = {},
-    ) {
+    value: async function select_output(request, { expected_sha256, expected_bytes } = {}) {
       const isHash = (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
       const isSize = (v) => Number.isSafeInteger(v) && v >= 0;
       // A command may itself report output_truncated. It still needs all
@@ -560,50 +532,26 @@ function installOutputSelection(common, restoreLineWindows) {
       if ((expected_sha256 !== undefined && !isHash(expected_sha256)) ||
           (expected_bytes !== undefined && !isSize(expected_bytes)))
         throw new TypeError("select_output: invalid expected artifact identity");
-      if (max_calls !== undefined) integer(max_calls, 1, 64, "max_calls");
-      max_bytes = capped(max_bytes, 8 * 1024 * 1024);
-      if (max_bytes !== undefined) integer(max_bytes, 1, 8 * 1024 * 1024, "max_bytes");
 
-      if (typeof preserve_line_windows !== "boolean")
-        throw new TypeError("select_output: preserve_line_windows must be boolean");
-      let requested = selectors;
-      if (preserve_line_windows) {
-        if (!isHash(expected_sha256) || !isSize(expected_bytes))
-          throw new TypeError("select_output: line windows require the expected artifact hash and size");
-        integer(selectors.length, 1, 64, "line window count");
-        // Copy the effective requests across the native await, without retaining
-        // caller objects or rewriting the native selector normalization rules.
-        requested = [];
-        for (const window of selectors) {
-          const { kind, start, end } = window ?? {};
-          if (!isLineWindow(kind, start, end))
-            throw new TypeError("select_output: expected positive inclusive line windows");
-          arrayPush(requested, { kind, start, end });
-        }
-      }
-
-      const window = contiguousCommandWindow(requested);
-      const byteScopes = requested.length <= 64 && !window && !preserve_line_windows ? commandByteScopes(requested) : null;
+      const window = contiguousCommandWindow(selectors);
+      const byteScopes = selectors.length <= 64 && !window ? commandByteScopes(selectors) : null;
       // Copy only the requested coordinates for retained-prefix diagnostics.
-      const rangeRequests = !implicit && !preserve_line_windows && request.cell_recovery !== true &&
-        requested.length <= 64 ? arrayMap(requested, selector => ({
+      const rangeRequests = !implicit && request.cell_recovery !== true &&
+        selectors.length <= 64 ? arrayMap(selectors, selector => ({
           kind: selector?.kind, start: selector?.start, end: selector?.end,
         })) : null;
       const read = capability("read_tool_output");
-      const args = { artifact_id, source_thread_id: owner, selectors: requested, max_bytes: initial_max_bytes };
+      const args = { artifact_id, source_thread_id: owner, selectors, max_bytes: initial_max_bytes };
       if (batch || (!implicit && request.cell_recovery === true)) args.cell_recovery = true;
-      const initial = preserve_line_windows
-        ? await readLineSelection(read, args, expected_sha256, expected_bytes)
-        : await read(args);
+      const initial = await read(args);
       const evidence = { initial, pages: [], selection_complete: false };
       const reject = (message) => fail(`select_output: ${message}`, evidence);
       const withinLimit = (result) => {
         // Charge each native receipt once. command_log_text is reconstructed
         // from those same bounded bytes, not another retrieval.
-        const limit = max_bytes ?? 8 * 1024 * 1024;
         const size = packet => bytes(nativeStringify(packet, (_key, value) =>
           typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value));
-        if (result.pages.reduce((total, packet) => total + size(packet), size(result.initial)) > limit) {
+        if (result.pages.reduce((total, packet) => total + size(packet), size(result.initial)) > maxRecoveryBytes) {
           fail("select_output: aggregate selection byte budget exceeded",
             { ...result, selection_complete: false });
         }
@@ -630,21 +578,18 @@ function installOutputSelection(common, restoreLineWindows) {
       if (recipe && !scoped && authenticity !== Authenticity.Authenticated)
         reject("cell recovery requires an authenticated snapshot");
       if (batch || directory)
-        return recoverCell(evidence, reject, batch, max_calls, max_bytes);
+        return recoverCell(evidence, reject, batch);
       const stop = initial.continuation_stop;
       if (!stop && initial.delivered_selection_complete === true &&
           (authenticity === Authenticity.Authenticated || authenticity === Authenticity.Unverified) &&
           arrayEvery(initial.results, (result) => selectorComplete(result))) {
         // Keep the native authenticity label: a complete command-log selection
         // bound to the requested artifact is not an authenticated snapshot.
-        if (preserve_line_windows) {
-          if (authenticity !== Authenticity.Authenticated) reject("line windows require an authenticated snapshot");
-          evidence.line_windows = restoreLineWindows(requested, initial.results, reject);
-        } else if (authenticity === Authenticity.Unverified && initial.results.length === 1) {
+        if (authenticity === Authenticity.Unverified && initial.results.length === 1) {
           // A single UTF-8 window has the same text contract with or without
           // continuation pages. Never join disjoint ranges or decode binary as text.
           const part = initial.results[0];
-          const wholeTail = requested.length === 1 && requested[0]?.kind === "tail" &&
+          const wholeTail = selectors.length === 1 && selectors[0]?.kind === "tail" &&
             part.selector?.kind === "tail" && part.canonical_range?.start === 0 &&
             part.canonical_range.end === initial.canonical_bytes && part.exact_bytes === initial.canonical_bytes;
           if ((wholeTail || (window && part.selector?.kind === window.kind)) && typeof part.text === "string")
@@ -653,31 +598,30 @@ function installOutputSelection(common, restoreLineWindows) {
         evidence.selection_complete = true;
         return withinLimit(evidence);
       }
-      if (preserve_line_windows) reject("line windows need a complete native selection");
 
       if (!stop && authenticity === Authenticity.Unverified && initial.delivered_selection_complete === false &&
           initial.results.length === 1) {
         const part = initial.results[0];
         const value = part.value;
-        if (requested.length === 1 && part.selector?.kind === "search" && part.status === SelectorStatus.Ok &&
+        if (selectors.length === 1 && part.selector?.kind === "search" && part.status === SelectorStatus.Ok &&
             part.complete === false && nativeIsArray(value?.missing_context)) {
           const gaps = commandByteScopes(value.missing_context, 1);
           if (!gaps || value.coverage_complete !== true || value.page_shortened || part.selector.enclosing)
             reject("incomplete search; missing hydration extents are in error.evidence.initial.results[0].value.missing_context; results[0].continuation is the separate match cursor, not a hydration recipe");
-          return withinLimit(await recoverCommandByteWindows(evidence, gaps, read, reject, max_calls, max_bytes, true));
+          return withinLimit(await recoverCommandByteWindows(evidence, gaps, read, reject, true));
         }
         // Only follow native cursors within the window already requested.
         const follow = part.continuation;
         if (window?.kind === "lines" && (follow?.kind === "lines" || follow?.kind === "bytes"))
-          return withinLimit(await recoverCommandWindow(evidence, window, initial_max_bytes, read, reject, max_calls, max_bytes));
+          return withinLimit(await recoverCommandWindow(evidence, window, initial_max_bytes, read, reject));
         if (window?.kind === "bytes" && follow?.kind === "bytes") {
           // Native byte selectors clamp an oversized end to the retained EOF.
           const clamped = { ...window, end: Math.min(window.end, initial.canonical_bytes) };
-          return withinLimit(await recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject, max_calls, max_bytes));
+          return withinLimit(await recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject));
         }
       }
       if (!stop && authenticity === Authenticity.Unverified && initial.delivered_selection_complete === false && byteScopes)
-        return withinLimit(await recoverCommandByteWindows(evidence, byteScopes, read, reject, max_calls, max_bytes));
+        return withinLimit(await recoverCommandByteWindows(evidence, byteScopes, read, reject));
       if (initial.delivered_selection_complete !== false || authenticity !== Authenticity.Authenticated ||
           !resumableBudgetStop(stop) ||
           !nativeIsArray(stop.remaining_selectors) || !stop.remaining_selectors.length ||
@@ -695,7 +639,7 @@ function installOutputSelection(common, restoreLineWindows) {
           retainedReadArguments(initial, stop.remaining_selectors, initial_max_bytes));
       }
 
-      return withinLimit(await globalThis.recover_output(initial, { max_calls, max_bytes }));
+      return withinLimit(await globalThis.recover_output(initial));
     },
   });
 }

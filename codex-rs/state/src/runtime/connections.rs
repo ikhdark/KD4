@@ -13,10 +13,7 @@ use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::sqlite::SqliteSynchronous;
 
 use crate::migrations::migrate_tolerating_concurrent_initializers;
-use crate::migrations::repair_legacy_recency_migration_version;
-use crate::migrations::runtime_migrator_for_pool;
 use crate::telemetry::DbKind;
-use crate::telemetry::DbTelemetry;
 use super::database_files::LOGS_DB;
 use super::database_files::RuntimeDbSpec;
 use super::database_files::STATE_DB;
@@ -41,20 +38,18 @@ fn base_sqlite_options(path: &Path) -> SqliteConnectOptions {
 pub(super) async fn open_state_sqlite(
     path: &Path,
     migrator: &Migrator,
-    telemetry_override: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<SqlitePool> {
     // New state DBs should use incremental auto-vacuum, but retrofitting an
     // existing DB requires a full VACUUM. Do not attempt that during process
     // startup: it is maintenance work that can contend with foreground writers.
-    open_sqlite(path, migrator, STATE_DB, telemetry_override).await
+    open_sqlite(path, migrator, STATE_DB).await
 }
 
 pub(super) async fn open_logs_sqlite(
     path: &Path,
     migrator: &Migrator,
-    telemetry_override: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<SqlitePool> {
-    open_sqlite(path, migrator, LOGS_DB, telemetry_override).await
+    open_sqlite(path, migrator, LOGS_DB).await
 }
 
 // The budget limits retry admission, not the duration of an admitted SQLite operation.
@@ -105,13 +100,11 @@ pub(super) async fn open_sqlite(
     path: &Path,
     migrator: &Migrator,
     spec: RuntimeDbSpec,
-    telemetry_override: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<SqlitePool> {
     let started = Instant::now();
     recovery::require_complete_backup(path).await?;
     let pool_result = open_runtime_sqlite_pool(path, started).await;
     crate::telemetry::record_init_result(
-        telemetry_override,
         spec.kind,
         spec.open_phase,
         started.elapsed(),
@@ -123,13 +116,7 @@ pub(super) async fn open_sqlite(
     let pool_ref = &pool;
     let migrate_result = migrate_tolerating_concurrent_initializers(pool_ref, move || async move {
         if matches!(spec.kind, DbKind::State) {
-            repair_legacy_recency_migration_version(pool_ref, migrator).await?;
-        }
-        // Build per-version checksum overrides only after all legacy rows have
-        // their deployed versions.
-        let migrator = runtime_migrator_for_pool(pool_ref, migrator).await?;
-        if matches!(spec.kind, DbKind::State) {
-            crate::migrations::run_state_migrations(pool_ref, &migrator).await?;
+            crate::migrations::run_state_migrations(pool_ref, migrator).await?;
         } else {
             migrator.run(pool_ref).await.map_err(anyhow::Error::from)?;
         }
@@ -137,7 +124,6 @@ pub(super) async fn open_sqlite(
     })
     .await;
     crate::telemetry::record_init_result(
-        telemetry_override,
         spec.kind,
         spec.migrate_phase,
         started.elapsed(),

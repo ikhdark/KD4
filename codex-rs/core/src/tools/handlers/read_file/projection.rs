@@ -107,9 +107,9 @@ async fn refit_selection(
 ) -> Result<(), FunctionCallError> {
     let ReadPacket { output, projected, successful, delivered_identity, refit_selectors, retained } = packet;
     let RetainedSnapshot { artifact, artifact_id, .. } = retained;
-    let SourceRead { origin, budget, canonical, rendered_from, .. } = source;
+    let SourceRead { budget, canonical, rendered_from, .. } = source;
     let explicit_selection = budget.explicit_selection;
-    if !origin.from_fixture && artifact_id.is_none() && artifact.is_none() {
+    if artifact_id.is_none() && artifact.is_none() {
         let retained = create_backed_snapshot(invocation, canonical).await;
         *artifact_id = retained.complete.then(|| retained.artifact_id()).flatten();
         if artifact_id.is_none() {

@@ -14,8 +14,8 @@ expectedRevision: number,
 input: Array<SubmittedUserInput>,
 /**
  * When true, omit input from the acknowledgement without changing the
- * stored submission, revision, or retry identity. Older servers may
- * still echo the full input. Omitted, null or false keeps the legacy response.
+ * stored submission, revision, or retry identity. Omitted, null or false
+ * echoes the input.
  */
 omitEchoedInput?: boolean | null,
 /**

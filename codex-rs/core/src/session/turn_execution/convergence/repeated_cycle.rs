@@ -18,8 +18,9 @@ const OWNER_IS_BLOCKED: &str =
     "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker and finish independent work. If no in-scope action can resolve it, report only the affected work as blocked.";
 const BLOCKED_AGENT_RECEIPTS: &str = concat!(
     "In the preceding wait result, inspect typed_deltas rows with state=needs_main. ",
-    "For each receipt with available:true, call agent_task with receipt.result_recovery.arguments unchanged; only for an older row without it, pass the row's assignment_id and attempt_id to agent_task/get. ",
-    "Use next_required_action and the receipt to resolve the blocker. If no receipt is available, leave that attempt unresolved; do not create a replacement by repeating the wait.",
+    "Use next_required_action and that worker's agent message to resolve the blocker. ",
+    "Only if you have no such message and its receipt has available:true, call agent_task with receipt.result_recovery.arguments unchanged. ",
+    "If neither exists, leave that attempt unresolved; do not create a replacement by repeating the wait.",
 );
 const WAIT_STAYS_SUPPRESSED: &str =
     "The unchanged authoritative wait remains suppressed. Do not issue the same wait again. If the prior result supplied a blocked-owner receipt and next action, use them; otherwise resolve the recorded blocker. If no authorized action remains, report the affected blocker and finish independent work.";
@@ -44,30 +45,9 @@ impl TurnExecutionControl {
         settled: &SamplingRequestSettledState,
     ) -> SamplingConvergenceDecision {
         let collector = analysis.collector;
-        // Required validation remains turn-owned across request collectors.
-        // Background services without validation ownership do not gate delivery.
-        if self
-            .pending_validation_processes
-            .values()
-            .next().is_some()
-        {
+        // A background service does not hold a delivery. A check that still runs does.
+        if self.has_running_checks() {
             return SamplingConvergenceDecision::default();
-        }
-        // Checklist closure is not completion proof, but unresolved owner IDs
-        // are affirmative debt: do not suppress the decision that must address it.
-        let unresolved_requirements = self.plan.as_ref()
-            .is_some_and(|plan| !plan.obligations.unresolved.is_empty());
-        if !unresolved_requirements
-            && self.input_revision == baselines.input_revision
-            && let Some(result) = collector
-                .explicit_completion()
-                .or_else(|| collector.artifact_handoff_completion())
-        {
-            return SamplingConvergenceDecision {
-                continuation: ContinuationDisposition::SurfaceExistingResult,
-                authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(result)),
-                ..Default::default()
-            };
         }
         // Cache freshness remains conservative. Convergence only credits
         // changes attributed to a patch or known command mutation.
@@ -136,9 +116,8 @@ impl TurnExecutionControl {
                 }
             }
             return match observation.disposition {
-                // Waits observe child assignments and Code Mode cells. Finishing a
-                // dependency never completes the turn; only an explicit delivery
-                // or artifact handoff above can supply a final answer.
+                // Finishing a dependency never completes the turn. The delivery owner
+                // has already considered explicit answers and receipt handoffs.
                 AuthoritativeWaitDisposition::Terminal => SamplingConvergenceDecision::default(),
                 AuthoritativeWaitDisposition::Blocked => {
                     self.directive_issued = true;

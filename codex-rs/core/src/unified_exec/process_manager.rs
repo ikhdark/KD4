@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::session::session::Session;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolCallSource;
-use crate::tools::events::ToolEmitter;
+use crate::tools::events::CommandEvents;
 use crate::tools::events::ToolEventCtx;
 
 use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
@@ -27,7 +27,6 @@ use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::UnifiedExecProcess;
 pub(crate) use codex_code_mode::command_outcome::NESTED_POLL_MARGIN;
 use codex_code_mode::command_outcome::OUTPUT_FINALIZATION_RESERVE;
-use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ToolLifecycleWakeReason;
 
 use codex_utils_output_truncation::approx_token_count;
@@ -90,7 +89,6 @@ impl UnifiedExecProcessManager {
         mut process_id_reservation: ProcessIdReservation,
         context: &UnifiedExecContext,
         cancellation_token: &CancellationToken,
-        validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         debug_assert_eq!(request.process_id, process_id_reservation.process_id());
         let mut registration = PendingProcessRegistration::new(
@@ -125,7 +123,6 @@ impl UnifiedExecProcessManager {
                 &mut process_id_reservation,
                 context,
                 &mut registration,
-                validation_owner,
             ) => result,
         };
         let failure_bound = failure_handback_bound(context.source.nested_deadline());
@@ -163,10 +160,7 @@ impl UnifiedExecProcessManager {
                         request.process_id,
                         process,
                         "unified exec cancelled".into(),
-                        FailureOutputContext {
-                            executor_cancelled: request.validation_launch,
-                            ..FailureOutputContext::for_exec(context, &request)
-                        },
+                        FailureOutputContext::for_exec(context, &request),
                         Some(&context.session.terminal_tasks),
                         failure_bound,
                     )
@@ -232,7 +226,6 @@ impl UnifiedExecProcessManager {
         process_id_reservation: &mut ProcessIdReservation,
         context: &UnifiedExecContext,
         registration: &mut PendingProcessRegistration,
-        validation_owner: &mut crate::validation_task::ExecValidationOwner,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
         let cwd = request.cwd.clone();
         let hook_cwd = Some(cwd.clone());
@@ -247,32 +240,31 @@ impl UnifiedExecProcessManager {
 
         let (process, search_scope) = launch?;
         process.set_stdin_enabled(request.tty || request.pipe_stdin);
-        process.set_validation(request.validation.clone());
+        process.set_checks(request.checks.clone());
         let _ = process.environment.set(request.turn_environment.clone());
         let mut stall_handoff = Some(Box::pin(process.interaction_requested().notified_owned()));
         if let Some(notified) = stall_handoff.as_mut() {
             notified.as_mut().enable();
         }
         process.start_stall_watchdog(request.stall_timeout_ms);
-        let validation_process = request.validation_launch || request.validation.is_some();
         registration.attach_process(Arc::clone(&process));
-        let executor_was_ready = self.mark_executor_ready(&request.turn_environment.environment_id);
+        let executor_was_ready = self.mark_executor_ready();
 
-        let event_ctx = ToolEventCtx::new(
-            context.session.as_ref(),
-            context.turn.as_ref(),
-            &context.call_id,
-            context.tracker.as_ref(),
-        )
-        .with_call_source(&context.source);
-        let emitter = ToolEmitter::unified_exec(
-            &request.command_for_safety,
-            cwd.clone(),
-            ExecCommandSource::UnifiedExecStartup,
-            Some(request.process_id.to_string()),
-        )
-        .with_captured_environment(&request.turn_environment);
-        let item = emitter.unified_exec_startup_item(event_ctx);
+        let item = CommandEvents {
+            ctx: ToolEventCtx {
+                session: context.session.as_ref(),
+                turn: context.turn.as_ref(),
+                call_id: &context.call_id,
+                turn_diff_tracker: context.tracker.as_ref(),
+            },
+            source: &context.source,
+            execution_id: None,
+            environment: Some(&request.turn_environment),
+            command: &request.command_for_safety,
+            cwd: &cwd,
+            process_id: request.process_id,
+        }
+        .started_item();
         let (event, append) = context
             .session
             .prepare_unified_exec_command_start(&context.turn, item);
@@ -330,9 +322,8 @@ impl UnifiedExecProcessManager {
         }
         // A command's eligibility must not change when it yields. The receipt
         // and End event still need a real exit 1 and exact terminal evidence.
-        let classified_search = request.attempt_key.is_search_no_match(Some(1))
-            || (!validation_process
-                && crate::tools::shell_output_summary::ends_with_native_search(&request.hook_command));
+        let classified_search = request.attempt_key.search_no_match_eligible()
+            || crate::tools::shell_output_summary::ends_with_native_search(&request.hook_command);
         let _initial_exec_command_guard = if process_started_alive {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             registration.set_initial_exec_command_active(Arc::clone(&initial_exec_command_active));
@@ -358,9 +349,7 @@ impl UnifiedExecProcessManager {
                     Arc::clone(&initial_exec_command_active),
                     registration,
                     classified_search,
-                    !request.tty && request.validation_launch,
-                    validation_process.then_some(executor_started_at),
-                    validation_owner,
+                    process.is_check().then_some(executor_started_at),
                 )
                 .await;
             store_result?;
@@ -418,7 +407,7 @@ impl UnifiedExecProcessManager {
         if process.has_exited() {
             mark_exec_process_exited();
         }
-        if !process_started_alive && validation_process {
+        if !process_started_alive && process.is_check() {
             context
                 .turn
                 .turn_timing_state

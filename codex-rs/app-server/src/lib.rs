@@ -5,11 +5,8 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use codex_app_server_config::config_manager;
-use codex_app_server_config::config_warnings::exec_policy_config_warning;
 use codex_app_server_rpc::{error_code, outgoing_message};
-use codex_arg0::Arg0DispatchPaths;
 use codex_config::LoaderOverrides;
-use codex_config::NoopThreadConfigLoader;
 use codex_core::resolve_installation_id;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_utils_cli::CliConfigOverrides;
@@ -39,13 +36,11 @@ use crate::startup::effective_config::EffectiveConfig;
 use crate::startup::effective_config::load_effective_config;
 use crate::startup::emit_startup_warning;
 use crate::startup::init_sqlite_state_db_with_fresh_start_on_corruption;
-use crate::startup::loader_overrides_with_test_user_config_file;
 use crate::startup::local_listener::LocalListener;
 use crate::startup::local_listener::prepare_control_socket;
 use crate::startup::local_listener::resolve_websocket_auth;
 use crate::startup::local_listener::start_local_listener;
 use crate::startup::remote_admission::RemoteControlAdmission;
-use crate::startup::test_user_config_file_from_env;
 use crate::startup::tracing_layers::install_tracing;
 use crate::transport::CHANNEL_CAPACITY;
 use crate::transport::RemoteControlStartConfig;
@@ -55,7 +50,6 @@ use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_transport::ControlReserveSender;
 use codex_core::config::find_codex_home;
 use codex_exec_server::EnvironmentManager;
-use codex_exec_server::ExecServerRuntimePaths;
 use codex_protocol::protocol::SessionSource;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -85,37 +79,19 @@ pub use crate::transport::app_server_control_socket_path;
 pub use crate::transport::auth::AppServerWebsocketAuthArgs;
 pub use crate::transport::auth::AppServerWebsocketAuthSettings;
 pub use crate::transport::auth::WebsocketAuthCliMode;
-pub use crate::transport::take_remote_control_disabled_env;
 
 const OTEL_SERVICE_NAME: &str = "codex-app-server";
 
-pub use codex_app_server_handlers::PluginStartupTasks;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
-    pub plugin_startup_tasks: PluginStartupTasks,
     pub remote_control_startup_mode: RemoteControlStartupMode,
-    pub install_shutdown_signal_handler: bool,
     /// Private standalone diagnostic; off for ordinary app-server callers.
     #[cfg(debug_assertions)]
     pub dev_stall_capture: bool,
 }
 
-impl Default for AppServerRuntimeOptions {
-    fn default() -> Self {
-        Self {
-            plugin_startup_tasks: PluginStartupTasks::Start,
-            remote_control_startup_mode: RemoteControlStartupMode::ResolvePersisted,
-            install_shutdown_signal_handler: true,
-            #[cfg(debug_assertions)]
-            dev_stall_capture: false,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_main(
-    arg0_paths: Arg0DispatchPaths,
     cli_config_overrides: CliConfigOverrides,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
@@ -133,7 +109,6 @@ pub async fn run_main(
     let supervised = tokio::spawn(async move {
         let mut otel = None;
         let result = run_main_owned(
-            arg0_paths,
             cli_config_overrides,
             loader_overrides,
             strict_config,
@@ -179,7 +154,6 @@ pub async fn run_main(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_main_owned(
-    arg0_paths: Arg0DispatchPaths,
     cli_config_overrides: CliConfigOverrides,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
@@ -191,10 +165,6 @@ async fn run_main_owned(
     caller_cancelled: CancellationToken,
     otel: &mut Option<codex_otel::OtelProvider>,
 ) -> IoResult<bool> {
-    let loader_overrides = loader_overrides_with_test_user_config_file(
-        loader_overrides,
-        test_user_config_file_from_env(),
-    )?;
     let (transport_event_tx, transport_event_rx) =
         ControlReserveSender::<TransportEvent>::channel(codex_app_server_transport::INGRESS_CAPACITY);
     let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(CHANNEL_CAPACITY);
@@ -226,8 +196,6 @@ async fn run_main_owned(
         loader_overrides,
         strict_config,
         Default::default(),
-        arg0_paths.clone(),
-        Arc::new(NoopThreadConfigLoader),
     );
     let EffectiveConfig {
         config,
@@ -255,9 +223,7 @@ async fn run_main_owned(
 
     let websocket_auth_policy = resolve_websocket_auth(&transport, auth).await?;
 
-    let local_runtime_paths =
-        ExecServerRuntimePaths::from_optional_path(arg0_paths.codex_self_exe.clone())?;
-    let environment_manager = Arc::new(EnvironmentManager::local(local_runtime_paths));
+    let environment_manager = Arc::new(EnvironmentManager::local());
 
     *otel = codex_core::otel_init::build_provider_async(
         &config,
@@ -274,10 +240,7 @@ async fn run_main_owned(
     })?;
     codex_core::otel_init::record_process_start(otel.as_ref(), OTEL_SERVICE_NAME);
     codex_core::otel_init::install_sqlite_telemetry(otel.as_ref(), OTEL_SERVICE_NAME);
-    let mut startup = AdmissionWindow::open(
-        caller_cancelled.clone(),
-        runtime_options.install_shutdown_signal_handler,
-    );
+    let mut startup = AdmissionWindow::open(caller_cancelled.clone());
     let unix_socket_startup_lock =
         prepare_control_socket(&transport, codex_home.as_path(), &mut startup).await?;
     let state_db_init_result = startup
@@ -305,7 +268,7 @@ async fn run_main_owned(
     if let Some(recovery_notice) = state_db_init.recovery_notice {
         config_warnings.push(ConfigWarningNotification {
             summary: SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY.to_string(),
-            details: Some(recovery_notice.details),
+            details: Some(recovery_notice),
             path: None,
             range: None,
         });
@@ -338,10 +301,6 @@ async fn run_main_owned(
     let (stdio_outbound_drain_tx, stdio_outbound_drain_rx) = oneshot::channel();
 
     let single_client_mode = matches!(&transport, AppServerTransport::Stdio);
-    let shutdown_when_no_connections = single_client_mode;
-    // Startup may have registered Ctrl-C even for stdio. Keep ownership in
-    // steady state instead of leaving Tokio's process-wide listener unserviced.
-    let graceful_signal_restart_enabled = runtime_options.install_shutdown_signal_handler;
     let LocalListener {
         accept_handles: mut transport_accept_handles,
         client_name_rx: app_server_client_name_rx,
@@ -379,9 +338,7 @@ async fn run_main_owned(
             remote_control_mode: remote_control.startup_mode,
             remote_control_policy: remote_control.policy,
             config_resolved,
-            state_db_available: true,
             ignore_user_config,
-            start_plugins: runtime_options.plugin_startup_tasks == PluginStartupTasks::Start,
             default_analytics_enabled,
         },
         startup.deadline,
@@ -393,7 +350,6 @@ async fn run_main_owned(
             remote_control_url: config.chatgpt_base_url.clone(),
             installation_id: installation_id.clone(),
             policy: remote_control.policy,
-            http_client_factory: config.http_client_factory(),
         },
         Some(state_db.clone()),
         auth_manager.clone(),
@@ -427,7 +383,6 @@ async fn run_main_owned(
             .recheck_requirements_after_identity_completion(
                 Arc::clone(&auth_manager),
                 config.chatgpt_base_url.clone(),
-                config.http_client_factory(),
                 transport_shutdown_token.clone(),
             ),
     );
@@ -454,7 +409,6 @@ async fn run_main_owned(
         let processor_args = MessageProcessorArgs {
             outgoing: outgoing_message_sender,
             analytics_events_client,
-            arg0_paths,
             config: Arc::new(config),
             config_manager,
             environment_manager,
@@ -466,7 +420,6 @@ async fn run_main_owned(
             installation_id,
             rpc_transport: analytics_rpc_transport(&transport),
             remote_control_handle: Some(remote_control_handle.clone()),
-            plugin_startup_tasks: runtime_options.plugin_startup_tasks,
         };
         let processor = match tokio::task::spawn_blocking(move || {
             Arc::new(MessageProcessor::new(processor_args))
@@ -495,8 +448,6 @@ async fn run_main_owned(
             remote_control_handle: &remote_control_handle,
             backfill_state_db,
             single_client_mode,
-            shutdown_when_no_connections,
-            graceful_signal_restart_enabled,
             caller_cancelled,
             transport_shutdown_token: &transport_shutdown_token,
             force_shutdown_token: &force_shutdown_token,

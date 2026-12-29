@@ -1,7 +1,10 @@
+//! Turns session commands into requests to the host.
+
 use std::sync::Arc;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
+use codex_code_mode_protocol::CellStartError;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::WaitOutcome;
@@ -10,6 +13,8 @@ use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::LifecycleStage;
+use codex_code_mode_protocol::host::WireExecuteRequest;
+use codex_code_mode_protocol::host::WireToolCatalog;
 use codex_code_mode_protocol::host::WireWaitRequest;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +43,9 @@ impl ConnectionDriver {
                 }
                 DriverCommand::OpenSession { response_tx, .. }
                 | DriverCommand::ShutdownSession { response_tx, .. } => { let _ = response_tx.send(Err(error)); }
-                DriverCommand::Execute { response_tx, .. } => { let _ = response_tx.send(Err(error)); }
+                DriverCommand::Execute { response_tx, .. } => {
+                    let _ = response_tx.send(Err(CellStartError::NotStarted(error)));
+                }
                 DriverCommand::Wait { response_tx, .. }
                 | DriverCommand::Terminate { response_tx, .. } => { let _ = response_tx.send(Err(error)); }
             }
@@ -147,73 +154,54 @@ impl ConnectionDriver {
         before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
         on_possible_execution: Box<dyn FnOnce() + Send>,
         caller_cancellation: CancellationToken,
-        response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,
+        response_tx: oneshot::Sender<Result<DeliveredExecute, CellStartError>>,
     ) -> bool {
+        let not_started = |reason: String| Err(CellStartError::NotStarted(reason));
         let catalog_slot = match self.sessions.require_ready(&session) {
             Ok(slot) => slot,
             Err(err) => {
-                let _ = response_tx.send(Err(err));
+                let _ = response_tx.send(not_started(err));
                 return true;
             }
         };
-        if request.state_path.is_some() && !self.capabilities.named_state_snapshots {
-            let _ = response_tx.send(Err(
-                "code-mode host does not support named-state snapshots; no cell started".into(),
-            ));
-            return true;
-        }
         if observer_gone(&caller_cancellation, &response_tx) {
-            let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
+            let _ = response_tx.send(not_started(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
         let mut replacement = None;
-        let catalog = if self.capabilities.tool_catalog_references {
-            match catalog_slot.as_ref() {
-                Some(previous) if previous.confirmed && previous.tools == request.enabled_tools => {
-                    request.enabled_tools = Arc::from([]);
-                    Some(codex_code_mode_protocol::host::WireToolCatalog {
-                        revision: previous.revision,
-                        register: false,
-                    })
-                }
-                previous => {
-                    let Some(revision) =
-                        previous.map_or(Some(1), |catalog| catalog.revision.checked_add(1))
-                    else {
-                        let _ = response_tx.send(Err(
-                            "code-mode tool catalog revision exhausted; no cell started".into(),
-                        ));
-                        return true;
-                    };
-                    replacement = Some(super::ClientToolCatalog {
-                        revision,
-                        tools: Arc::clone(&request.enabled_tools),
-                        confirmed: false,
-                    });
-                    Some(codex_code_mode_protocol::host::WireToolCatalog {
-                        revision,
-                        register: true,
-                    })
-                }
+        let catalog = match catalog_slot.as_ref() {
+            Some(previous) if previous.confirmed && previous.tools == request.enabled_tools => {
+                request.enabled_tools = Arc::from([]);
+                WireToolCatalog { revision: previous.revision, register: false }
             }
-        } else {
-            None
-        };
-        let mut request: codex_code_mode_protocol::host::WireExecuteRequest =
-            match request.try_into() {
-                Ok(request) => request,
-                Err(err) => {
-                    let _ = response_tx.send(Err(format!(
-                        "failed to encode code-mode execute request: {err}"
-                    )));
+            previous => {
+                let Some(revision) =
+                    previous.map_or(Some(1), |catalog| catalog.revision.checked_add(1))
+                else {
+                    let _ = response_tx.send(not_started("code-mode tool catalog revision exhausted".into()));
                     return true;
-                }
-            };
-        request.catalog = catalog;
+                };
+                replacement = Some(super::ClientToolCatalog {
+                    revision,
+                    tools: Arc::clone(&request.enabled_tools),
+                    confirmed: false,
+                });
+                WireToolCatalog { revision, register: true }
+            }
+        };
+        let request = match WireExecuteRequest::new(request, catalog) {
+            Ok(request) => request,
+            Err(err) => {
+                let _ = response_tx.send(not_started(format!(
+                    "failed to encode code-mode execute request: {err}"
+                )));
+                return true;
+            }
+        };
         let request_id = match self.requests.allocate_id() {
             Ok(id) => id,
             Err(err) => {
-                let _ = response_tx.send(Err(err));
+                let _ = response_tx.send(not_started(err));
                 return false;
             }
         };
@@ -227,20 +215,20 @@ impl ConnectionDriver {
         let frame = match EncodedFrame::encode(&message) {
             Ok(frame) => frame,
             Err(err) => {
-                let _ = response_tx.send(Err(format!(
+                let _ = response_tx.send(not_started(format!(
                     "code-mode execute request exceeds the IPC frame limit: {err}"
                 )));
                 return true;
             }
         };
         if observer_gone(&caller_cancellation, &response_tx) {
-            let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
+            let _ = response_tx.send(not_started(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
         // Record the possibility before publishing any wire or catalog
         // effects. The session refuses if this generation has already retired.
         if !before_possible_execution() {
-            let _ = response_tx.send(Err(
+            let _ = response_tx.send(not_started(
                 "code-mode host connection closed before cell admission".to_string(),
             ));
             return true;
@@ -272,28 +260,13 @@ impl ConnectionDriver {
     fn wait(
         &mut self,
         session: RemoteSession,
-        mut request: WaitRequest,
+        request: WaitRequest,
         caller_cancellation: CancellationToken,
         response_tx: oneshot::Sender<Result<WaitOutcome, String>>,
     ) -> bool {
         if let Err(err) = self.sessions.require_ready(&session) {
             let _ = response_tx.send(Err(err));
             return true;
-        }
-        if !self.capabilities.receipt_recovery {
-            if request
-                .recovery
-                .as_ref()
-                .is_some_and(|recovery| recovery.terminal_only)
-            {
-                let _ = response_tx.send(Err(
-                    "code-mode host does not support terminal receipt recovery".into(),
-                ));
-                return true;
-            }
-            // Retain the legacy V1 request shape. The normal generation fence
-            // still rejects stale IDs when receipt recovery is unsupported.
-            request.recovery = None;
         }
         let request = match remote_wait_request(&session, request) {
             Ok(request) => request,
@@ -379,8 +352,7 @@ impl ConnectionDriver {
             HostRequest::Terminate {
                 session_id: session.id.clone(),
                 cell_id,
-                interrupt_cause: interrupt_cause
-                    .filter(|_| self.capabilities.interrupt_cause_supported),
+                interrupt_cause,
             },
             PendingRequest::Terminate {
                 session,

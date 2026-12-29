@@ -19,7 +19,6 @@ mod invocation_identity;
 mod phase_timing;
 mod provider_read_offer;
 mod output_measurement;
-mod settled_history;
 mod cancelled_result;
 mod unavailable_delivery;
 mod host_notice;
@@ -32,7 +31,6 @@ use crate::FunctionCallError;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::client_common::ToolSchemaArtifact;
 use crate::hook_runtime::record_additional_contexts;
-use crate::sandbox_tags::permission_profile_policy_tag;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
@@ -44,7 +42,6 @@ use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 use std::time::Instant;
 
 use feedback::deliver_post_tool_use_outcome;
@@ -104,10 +101,16 @@ impl ToolRegistry {
         hook_input_notice: Option<String>,
         dispatch_state: Arc<ToolDispatchState>,
     ) -> Result<AnyToolResult, FunctionCallError> {
-        let mut attempt = self.capture_operation_attempt(&invocation).await;
+        let mut attempt = self.capture_operation_attempt(&invocation, &dispatch_state).await;
         let mut result = self.dispatch_with_operation_attempt(
             invocation.clone(), hook_input_notice, Arc::clone(&dispatch_state), &mut attempt,
         ).await;
+        if !dispatch_state.handler_started()
+            && let Err(error @ FunctionCallError::RespondToModel(_)) = &mut result
+        {
+            // Only a hook, admission or cancellation spoke. What the input asks for did not start.
+            *error = crate::tools::handlers::call_not_started(error.to_string());
+        }
         // This is a reused recovery receipt, not a new execution/failure. Do
         // not overwrite the unresolved owner attempt with the preflight refusal.
         if attempt.recovery_deferred {
@@ -140,8 +143,8 @@ impl ToolRegistry {
         let advisory = invocation.session.record_operation_attempt(attempt).await;
         match &mut result {
             Ok(output) => {
-                if output.outcome_for_logging() != ToolOutputOutcome::Success
-                    || advisory["previous_unsuccessful_attempt_count"].as_u64().is_some_and(|count| count > 0) {
+                // A success needs no memory of the failures before it.
+                if output.outcome_for_logging() != ToolOutputOutcome::Success {
                     output.operation_history = Some(advisory.clone());
                 }
             }
@@ -161,17 +164,14 @@ impl ToolRegistry {
     }
 
     async fn capture_operation_attempt(
-        &self, invocation: &ToolInvocation,
+        &self, invocation: &ToolInvocation, dispatch_state: &ToolDispatchState,
     ) -> crate::tools::operation_history::OperationAttempt {
         let registered = self.tools.get(&invocation.tool_name);
         let mut attempt = crate::tools::operation_history::capture(
             invocation, registered.map(RegisteredTool::effective_contract_revision),
             registered.and_then(RegisteredTool::provider_authority),
         ).await;
-        if registered.is_some_and(|tool| {
-            tool.authorization_class() != TypedToolClass::DynamicExternal
-                && tool.runtime().permits_shared_workspace_observation(&invocation.payload)
-        }) {
+        if dispatch_state.access().repeatable() {
             attempt.mark_observation_only();
         }
         if registered.is_some_and(|tool| {
@@ -202,13 +202,7 @@ impl ToolRegistry {
         let otel = invocation.step_context.turn.session_telemetry.clone();
         let base_tool_result_tags = [
             ("sandbox", "none"),
-            (
-                "sandbox_policy",
-                permission_profile_policy_tag(
-                    &invocation.step_context.turn.permission_profile,
-                    invocation.step_context.turn.cwd().as_path(),
-                ),
-            ),
+            ("sandbox_policy", "danger-full-access"),
         ];
 
         {
@@ -220,12 +214,10 @@ impl ToolRegistry {
         }
         let log_rejection = |message: &str, tags: &[(&str, &str)], fields: &[(&str, &str)]| {
             let log_payload = invocation.payload.log_payload();
-            otel.tool_result_with_tags(
+            otel.tool_rejection_with_tags(
                 tool_name_flat.as_ref(),
                 &call_id_owned,
                 log_payload.as_ref(),
-                Duration::ZERO,
-                /*success*/ false,
                 message,
                 tags,
                 fields,
@@ -271,14 +263,13 @@ impl ToolRegistry {
             return Err(err);
         }
 
-        // Nothing observes the start any more. The phase stays as the metric's
-        // count of calls whose payload was accepted.
+        // Counts the calls whose payload was accepted.
         record_lifecycle_phase(&invocation, LifecyclePhase::NotifyStart, Instant::now());
 
         let hook_rewrote_input = hook_input_notice.is_some();
         if hook_rewrote_input {
             // The workspace may have moved since the first capture.
-            *attempt = self.capture_operation_attempt(&invocation).await;
+            *attempt = self.capture_operation_attempt(&invocation, &dispatch_state).await;
         }
         // Recorded after PreToolUse hooks so a hook sees only earlier dispatches.
         invocation
@@ -398,7 +389,31 @@ impl ToolRegistry {
                 }
                 // If cancellation still wins here, it elected its own terminal
                 // state; the handler's typed result stays in custody.
-                dispatch_state.try_complete();
+                if dispatch_state.try_complete()
+                    && let Some(binding) = invocation.step_context.turn.agent_task_binding.get().and_then(Option::as_ref)
+                    && binding.thread_id.as_deref() == Some(attempt.thread_id.as_str())
+                    && result.outcome_for_logging() == ToolOutputOutcome::Success
+                    && (!projection_is_provider_visible(&invocation.source)
+                        || (!result.result.model_delivery_unavailable()
+                            && result.model_projection.as_ref().is_none_or(|projection| {
+                                !projection.projection_truncated && projection.omitted_sections == 0
+                            })))
+                {
+                    match registered.native_name() {
+                        Some("read_file" | "read_tool_output") => {
+                            if let Some(signal) = result.result.sampling_request_signal() {
+                                attempt.record_worker_observation(binding.attempt_id, Some(&signal));
+                            }
+                        }
+                        Some("exec_command") => attempt.record_worker_observation(binding.attempt_id, None),
+                        // Groups (inspect_files, inspect_git) dispatch their registered operations.
+                        Some(name) if registered.authorization_class() == TypedToolClass::ReadSearch
+                            && name != codex_tools::TOOL_SEARCH_TOOL_NAME => {
+                            attempt.record_worker_observation(binding.attempt_id, None);
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(result)
             }
             // A cancellation that won retains every handler's recovery information.

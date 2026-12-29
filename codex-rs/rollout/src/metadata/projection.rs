@@ -95,28 +95,16 @@ impl RolloutMetadataAccumulator {
         parse_errors: usize,
     ) -> anyhow::Result<ExtractionOutcome> {
         if !self.saw_item {
-            return Err(anyhow::anyhow!(
-                "{}: {}",
-                crate::recorder::EMPTY_SESSION_FILE,
-                rollout_path.display()
-            ));
+            anyhow::bail!("every record in it is damaged");
         }
 
         let mut metadata = self
             .metadata
             .filter(|_| self.has_metadata_builder)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "rollout missing metadata builder: {}",
-                    rollout_path.display()
-                )
-            })?;
-        let reducer = self.reducer.ok_or_else(|| {
-            anyhow::anyhow!(
-                "rollout metadata projection is missing its reducer: {}",
-                rollout_path.display()
-            )
-        })?;
+            .ok_or_else(|| anyhow::anyhow!("neither its name nor its records name a thread"))?;
+        let reducer = self
+            .reducer
+            .ok_or_else(|| anyhow::anyhow!("the metadata projection is missing its reducer"))?;
         reducer.finish(&mut metadata);
         if let Some(updated_at) = file_modified_time_utc(rollout_path).await {
             metadata.updated_at = updated_at;
@@ -129,7 +117,7 @@ impl RolloutMetadataAccumulator {
             parent_thread_id: self.parent_thread_id,
             has_canonical_session_meta: self.has_canonical_session_meta,
             parse_errors,
-            unresolved_payloads: 0,
+            payload_error: None,
         })
     }
 }

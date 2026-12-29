@@ -155,28 +155,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
-          "description": "User chose a persistent network policy rule (allow/deny) for this host.",
-          "properties": {
-            "applyNetworkPolicyAmendment": {
-              "properties": {
-                "network_policy_amendment": {
-                  "$ref": "#/definitions/NetworkPolicyAmendment"
-                }
-              },
-              "required": [
-                "network_policy_amendment"
-              ],
-              "type": "object"
-            }
-          },
-          "required": [
-            "applyNetworkPolicyAmendment"
-          ],
-          "title": "ApplyNetworkPolicyAmendmentCommandExecutionApprovalDecision",
-          "type": "object"
-        },
-        {
           "description": "User denied the command. The agent will continue the turn.",
           "enum": [
             "decline"
@@ -201,114 +179,38 @@
     },
     "LegacyAppPathString": {
       "type": "string"
-    },
-    "NetworkApprovalContext": {
-      "properties": {
-        "host": {
-          "type": "string"
-        },
-        "protocol": {
-          "$ref": "#/definitions/NetworkApprovalProtocol"
-        }
-      },
-      "required": [
-        "host",
-        "protocol"
-      ],
-      "type": "object"
-    },
-    "NetworkApprovalProtocol": {
-      "enum": [
-        "http",
-        "https",
-        "socks5Tcp",
-        "socks5Udp"
-      ],
-      "type": "string"
-    },
-    "NetworkPolicyAmendment": {
-      "properties": {
-        "action": {
-          "$ref": "#/definitions/NetworkPolicyRuleAction"
-        },
-        "host": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "action",
-        "host"
-      ],
-      "type": "object"
-    },
-    "NetworkPolicyRuleAction": {
-      "enum": [
-        "allow",
-        "deny"
-      ],
-      "type": "string"
     }
   },
   "properties": {
-    "approvalId": {
-      "description": "Unique identifier for this specific approval callback.\n\nOmitted for approval of the command itself. When several callbacks share an `itemId`, use this opaque ID to distinguish them.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "availableDecisions": {
-      "description": "Ordered list of decisions the client may present for this prompt. If supplied, it must contain at least one decision. Omission or null retains legacy defaults; an empty list must never imply approval.",
+      "description": "Ordered list of decisions the client may present for this prompt.",
       "items": {
         "$ref": "#/definitions/CommandExecutionApprovalDecision"
       },
       "minItems": 1,
-      "type": [
-        "array",
-        "null"
-      ]
+      "type": "array"
     },
     "command": {
       "description": "The command to be executed.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "type": "string"
     },
     "commandActions": {
       "description": "Best-effort parsed command actions for friendly display.",
       "items": {
         "$ref": "#/definitions/CommandAction"
       },
-      "type": [
-        "array",
-        "null"
-      ]
+      "type": "array"
     },
     "cwd": {
-      "anyOf": [
+      "allOf": [
         {
           "$ref": "#/definitions/LegacyAppPathString"
-        },
-        {
-          "type": "null"
         }
       ],
       "description": "The command's working directory."
     },
     "itemId": {
       "type": "string"
-    },
-    "networkApprovalContext": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/NetworkApprovalContext"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "Optional context for a managed-network approval prompt."
     },
     "proposedExecpolicyAmendment": {
       "anyOf": [
@@ -321,18 +223,8 @@
       ],
       "description": "Optional proposed execpolicy amendment to allow similar commands without prompting."
     },
-    "proposedNetworkPolicyAmendments": {
-      "description": "Optional proposed network policy amendments (allow/deny host) for future requests.",
-      "items": {
-        "$ref": "#/definitions/NetworkPolicyAmendment"
-      },
-      "type": [
-        "array",
-        "null"
-      ]
-    },
     "reason": {
-      "description": "Optional explanatory reason (e.g. request for network access).",
+      "description": "Optional explanatory reason (e.g. a rule that requires a prompt).",
       "type": [
         "string",
         "null"
@@ -353,6 +245,10 @@
     }
   },
   "required": [
+    "availableDecisions",
+    "command",
+    "commandActions",
+    "cwd",
     "itemId",
     "startedAtMs",
     "threadId",

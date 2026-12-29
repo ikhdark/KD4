@@ -1,3 +1,5 @@
+//! The types and texts that the Code Mode client, host and runtime share.
+
 mod cancellation;
 pub mod command_outcome;
 pub mod interaction;
@@ -34,28 +36,22 @@ pub use description::SCRIPT_RUNNING;
 pub use description::build_exec_tool_description;
 pub use description::build_wait_tool_description;
 pub use description::exec_helper_index;
-pub use description::VERIFY_FEATURE_GUIDANCE;
 pub use description::evidence_helper_guidance;
 pub use description::is_code_mode_nested_tool;
 pub use description::normalize_code_mode_identifier;
 pub use description::parse_exec_source;
 pub use description::render_code_mode_tool_bundle;
 pub use output_projection::PATCH_VERIFICATION_FAILED;
-pub use output_projection::EVIDENCE_SEQUENCE_COLUMNS;
-pub use output_projection::EVIDENCE_SEQUENCE_MAX_ROWS;
-pub use output_projection::EVIDENCE_SEQUENCE_VALUES;
 pub use output_projection::available_capture;
 pub use output_projection::is_command_launch_name;
 pub use output_projection::is_command_name;
 pub use output_projection::is_read_name;
 pub use output_projection::is_workspace_read_name;
-pub use output_projection::model_visible_error_text;
 pub use output_projection::model_visible_tool_result;
-pub use output_projection::omit_first_attempt_history;
-pub use output_projection::omit_first_failure_history;
 pub use output_projection::has_display_projection;
 pub use output_projection::printed_tool_result;
 pub use output_projection::pack_evidence_sequence;
+pub use output_projection::SCRIPT_ONLY_COMMAND_FACTS;
 pub use output_projection::routine_launch_receipt;
 
 /// Marks the locally constructed MCP envelope. Its structuredContent schema is
@@ -85,18 +81,19 @@ pub use runtime::RuntimeResponse;
 pub use runtime::WORKSPACE_HANDOFF_MS;
 pub use runtime::WaitOutcome;
 pub use runtime::WaitRequest;
+pub use runtime::explicit_tool_timeout;
 pub use runtime::tool_owned_timeout_with_grace;
 pub use runtime::workspace_read_admission_ms;
 pub use session::CellId;
+pub use session::CellStartError;
+pub use session::CellStartFuture;
 pub use session::CodeModeSession;
 pub use session::CodeModeSessionDelegate;
 pub use session::CodeModeSessionProvider;
 pub use session::CodeModeSessionProviderFuture;
 pub use session::CodeModeSessionResultFuture;
-pub use session::NotificationFuture;
 pub use session::REQUEST_CANCELLED;
 pub use session::REGEX_ESCAPES_CORRECTED_NOTICE;
-pub use session::RUNTIME_REPLACED_NOTICE;
 pub use session::SOURCE_CHANGES_NOTICE;
 pub use session::SESSION_SHUTTING_DOWN;
 pub use session::HOST_QUEUE_FULL;
@@ -114,13 +111,9 @@ pub use status::NestedTransportOutcome;
 pub use status::PatchChangeKind;
 pub use status::PatchOutcome;
 pub use status::RetrievalAvailability;
-pub use status::ToolHistoryPersistence;
 
 // Inclusive safe-integer bound for JavaScript inputs, declarations and projections.
 const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 
 pub const PUBLIC_TOOL_NAME: &str = "exec";
 pub const WAIT_TOOL_NAME: &str = "wait";
-
-/// Optional host capability for producer-attributed text response items.
-pub const OUTPUT_ATTRIBUTION_CAPABILITY: &str = "output-attribution-v1";

@@ -42,18 +42,9 @@ impl ToolCallRuntime {
 
 impl ReturnedDirectCall<'_> {
     pub(super) fn result_signal(&self, response: &AnyToolResult) -> Option<Value> {
-        let mut original_signal = response.sampling_request_signal();
-        if let Some(revision) = self.evidence.mutation_revision_before {
-            original_signal.get_or_insert_with(|| serde_json::json!({}))
-                ["validation_mutation_revision"] = serde_json::json!(revision);
-        }
-        self.runtime.step_context.environments.primary()
-            .and_then(|environment| crate::session::turn_execution::validation_scope_signal(
-                &self.semantic_tool_name, &response.payload, original_signal.clone(),
-                response.source_dependencies.as_ref(),
-                self.runtime.step_context.turn.config.cwd.as_path(),
-                &environment.environment_id,
-            )).or(original_signal)
+        crate::session::turn_execution::collection_signal(
+            &self.semantic_tool_name, &response.payload, response.sampling_request_signal(),
+        )
     }
 
     pub(super) fn note_starved_signal(&self) {

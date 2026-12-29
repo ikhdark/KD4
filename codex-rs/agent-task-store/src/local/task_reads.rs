@@ -5,8 +5,6 @@ use super::*;
 use crate::local::gates::load_current_gates_tx;
 use next_action::recommend_next_action;
 
-const RESOLVE_PENDING_GATES: &str = "resolve pending gates before completion";
-
 impl LocalAgentTaskStore {
     async fn get_agent_task_impl(
         &self,
@@ -113,17 +111,14 @@ impl LocalAgentTaskStore {
         // Terminal diagnostics are a status projection, not an optional general
         // history tail. Read the latest origin and its delivery recovery in the
         // same snapshot as the attempt/receipt, including when limit is zero.
-        let [delivery_suffix, retention_suffix] = crate::model::DELIVERY_RECOVERY_SUFFIXES;
         let terminal = sqlx::query_scalar::<_, String>(
             "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
-             AND json_extract(body_json, '$.call_id') NOT GLOB ('*' || ?)
              AND json_extract(body_json, '$.call_id') NOT GLOB ('*' || ?)
              ORDER BY sequence DESC LIMIT 1",
         )
         .bind(current_attempt.attempt_id.to_string())
         .bind(encode(&ObservationKind::HostCompletion)?)
-        .bind(delivery_suffix)
-        .bind(retention_suffix)
+        .bind(crate::model::PARENT_DELIVERY_SUFFIX)
         .fetch_optional(&mut *transaction)
         .await?
         .map(|body| decode::<RuntimeObservation>(&body))
@@ -132,12 +127,11 @@ impl LocalAgentTaskStore {
             let turn = terminal.call_id.as_deref().unwrap_or_default();
             let delivery = sqlx::query_scalar::<_, String>(
                 "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
-                 AND json_extract(body_json, '$.call_id') IN (?, ?) ORDER BY sequence DESC LIMIT 1",
+                 AND json_extract(body_json, '$.call_id') = ? ORDER BY sequence DESC LIMIT 1",
             )
             .bind(current_attempt.attempt_id.to_string())
             .bind(encode(&ObservationKind::HostCompletion)?)
             .bind(crate::parent_delivery_origin(turn))
-            .bind(format!("{turn}{retention_suffix}"))
             .fetch_optional(&mut *transaction)
             .await?
             .map(|body| decode::<RuntimeObservation>(&body))
@@ -209,10 +203,6 @@ impl LocalAgentTaskStore {
             .filter(|gate| gate.status == GateStatus::Pending)
             .map(|gate| gate.kind)
             .collect::<Vec<_>>();
-        let mut actions = Vec::new();
-        if pending_gates.iter().any(|kind| !kind.is_waivable()) {
-            actions.push(RESOLVE_PENDING_GATES.to_string());
-        }
         let dependency_admissions = load_dependency_admissions_tx(&mut transaction, assignment_id).await?;
         let dependency_blockers = dependency_authority_blockers_tx(
             &mut transaction, &assignment, &dependency_admissions,
@@ -220,17 +210,14 @@ impl LocalAgentTaskStore {
         let applicable_receipt = receipt.as_ref().filter(|receipt| {
             receipt.supports_current_contract(&assignment, &current_attempt)
         });
-        let (criterion_assessments, _) = source_inspection::assess_with_calls_tx(
+        let (criterion_assessments, _) = source_inspection::assess_calls_tx(
             &mut transaction, &assignment, &current_attempt,
             applicable_receipt.map_or(&[], |receipt| receipt.criterion_results.as_slice()),
-            applicable_receipt.map_or(&[], |receipt| receipt.validation_call_ids.as_slice()), false,
-            &validation_calls,
+            &validation_calls, &mut source_inspection::SourceObservation::default(),
         ).await?;
         let (next_required_action, stale_reason) = recommend_next_action(
             &receipt,
-            actions,
             &dependency_blockers,
-            applicable_receipt,
             &criterion_assessments,
         );
         let mut task = AgentTask {

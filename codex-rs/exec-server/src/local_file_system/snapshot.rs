@@ -6,12 +6,10 @@ use tokio_util::sync::CancellationToken;
 use super::NativeFileIdentity;
 use super::check_file_system_cancelled;
 use super::native_file_identity;
-use crate::FILE_READ_CHUNK_SIZE;
+use codex_file_system::FILE_READ_CHUNK_SIZE;
 use crate::regular_file;
 
 const REVISION_CHANGED_BETWEEN_PAGES: &str = "file revision changed between byte-range pages; discard the old continuation and start a new read";
-/// Waiting tools match this text to tell a busy file from a failed read.
-pub const FILE_CHANGED_DURING_RANGE_READ: &str = "file changed during byte-range acquisition";
 
 /// No persistent handles or retained file bytes: each page reopens under its
 /// caller's policy, compares the revision, and reads only the bounded range.
@@ -50,7 +48,7 @@ pub(super) fn read_file_range_sync(
         read == read_len && read_full_at(&file, start, &mut check)? == read_len && bytes == check;
     check_file_system_cancelled(cancel)?;
     if !agreed || revision != file_range_revision(&file, &file.metadata()?)? {
-        return Err(io::Error::other(FILE_CHANGED_DURING_RANGE_READ));
+        return Err(io::Error::other("file changed during byte-range acquisition"));
     }
     Ok(codex_file_system::FileRangeRead {
         bytes,
@@ -80,7 +78,6 @@ fn read_full_at(file: &std::fs::File, offset: u64, buffer: &mut [u8]) -> io::Res
 /// the pass is refused. `None` reports a change.
 pub(super) fn checksum_file_sync(
     path: &Path,
-    include_text_diagnostics: bool,
     cancel: &CancellationToken,
 ) -> io::Result<Option<codex_file_system::FileDigest>> {
     use sha2::Digest as _;
@@ -90,14 +87,7 @@ pub(super) fn checksum_file_sync(
     let (file, metadata) = regular_file::open_sync(path)?;
     let revision = file_range_revision(&file, &metadata)?;
     let mut hasher = sha2::Sha256::new();
-    let mut diagnostics = include_text_diagnostics
-        .then(codex_file_system::TextDiagnosticsScanner::default);
-    let mut consume = |chunk: &[u8]| {
-        hasher.update(chunk);
-        if let Some(diagnostics) = &mut diagnostics {
-            diagnostics.push(chunk);
-        }
-    };
+    let mut consume = |chunk: &[u8]| hasher.update(chunk);
     // Files spanning more than two read chunks overlap acquisition of later
     // chunks with hashing; smaller files keep the single-thread loop.
     let outcome = if metadata.len() > PIPELINED_CHECKSUM_MIN_BYTES {
@@ -140,7 +130,6 @@ pub(super) fn checksum_file_sync(
         sha256,
         file_bytes,
         revision,
-        text_diagnostics: diagnostics.map(codex_file_system::TextDiagnosticsScanner::finish),
     }))
 }
 

@@ -23,7 +23,7 @@ use super::TRACE_TARGET;
 /// Receives coalesced change notifications for a single subscriber.
 pub struct Receiver {
     inner: Arc<ReceiverInner>,
-    observer: Option<watch::Receiver<()>>,
+    observer: watch::Receiver<()>,
     finished: bool,
 }
 
@@ -56,8 +56,7 @@ impl Receiver {
                 // single receiver publishes their final rescan only once.
                 let removed = self.inner.sender_count.load(Ordering::Acquire) == 0;
                 let closed = self.inner.closed.load(Ordering::Acquire)
-                    || (!removed
-                        && self.observer.as_ref().is_some_and(|rx| rx.has_changed().is_err()));
+                    || (!removed && self.observer.has_changed().is_err());
                 self.finished = removed || closed;
                 let rescan_required =
                     self.inner.rescan_required.swap(false, Ordering::AcqRel) || closed;
@@ -71,13 +70,9 @@ impl Receiver {
                     return None;
                 }
             }
-            if let Some(observer) = &mut self.observer {
-                tokio::select! {
-                    _ = notified => {}
-                    _ = observer.changed() => {}
-                }
-            } else {
-                notified.await;
+            tokio::select! {
+                _ = notified => {}
+                _ = self.observer.changed() => {}
             }
         }
     }
@@ -141,7 +136,7 @@ impl Drop for WatchSender {
     }
 }
 
-pub(super) fn watch_channel(observer: Option<watch::Receiver<()>>) -> (WatchSender, Receiver) {
+pub(super) fn watch_channel(observer: watch::Receiver<()>) -> (WatchSender, Receiver) {
     let inner = Arc::new(ReceiverInner {
         closed: AtomicBool::new(false),
         changed_paths: AsyncMutex::new(BTreeSet::new()),
@@ -167,14 +162,7 @@ pub(super) fn watch_channel(observer: Option<watch::Receiver<()>>) -> (WatchSend
 /// directory-level evidence is preferable to replacing every known change with
 /// a global rescan marker, because consumers can still preserve freshness for
 /// unrelated paths.
-fn compress_changed_paths(paths: &mut BTreeSet<PathBuf>, capacity: usize) -> bool {
-    if capacity == 0 {
-        return false;
-    }
-    if paths.len() < capacity {
-        return true;
-    }
-
+fn compress_changed_paths(paths: &mut BTreeSet<PathBuf>) -> bool {
     // Move paths into depth buckets once. Only the deepest bucket changes in
     // each round, and popping a component reuses the owned path allocation.
     let mut by_depth = BTreeMap::<usize, BTreeSet<PathBuf>>::new();
@@ -185,7 +173,7 @@ fn compress_changed_paths(paths: &mut BTreeSet<PathBuf>, capacity: usize) -> boo
             .or_default()
             .insert(path);
     }
-    while count >= capacity {
+    while count >= SUBSCRIBER_PATH_BUFFER_CAPACITY {
         let Some((depth, deepest)) = by_depth.pop_last() else {
             break;
         };
@@ -207,7 +195,7 @@ fn compress_changed_paths(paths: &mut BTreeSet<PathBuf>, capacity: usize) -> boo
         }
     }
     *paths = by_depth.into_values().flatten().collect();
-    count < capacity
+    count < SUBSCRIBER_PATH_BUFFER_CAPACITY
 }
 
 /// Adds one path to a bounded changed-path set, coarsening retained paths when
@@ -216,7 +204,7 @@ fn compress_changed_paths(paths: &mut BTreeSet<PathBuf>, capacity: usize) -> boo
 pub(super) fn insert_changed_path(paths: &mut BTreeSet<PathBuf>, path: PathBuf) -> bool {
     if paths.len() >= SUBSCRIBER_PATH_BUFFER_CAPACITY
         && !paths.contains(&path)
-        && !compress_changed_paths(paths, SUBSCRIBER_PATH_BUFFER_CAPACITY)
+        && !compress_changed_paths(paths)
     {
         return false;
     }
@@ -320,51 +308,5 @@ impl ThrottledWatchReceiver {
                 },
             }
         }
-    }
-}
-
-/// Coalesces file watcher notifications that arrive within a fixed debounce
-/// window after the first event in each batch.
-pub struct DebouncedWatchReceiver {
-    rx: Receiver,
-    interval: Duration,
-    pending: PendingChanges,
-    deadline: Option<Instant>,
-}
-
-impl DebouncedWatchReceiver {
-    /// Creates a debouncing wrapper around a raw watcher [`Receiver`].
-    pub fn new(rx: Receiver, interval: Duration) -> Self {
-        Self {
-            rx,
-            interval,
-            pending: PendingChanges::default(),
-            deadline: None,
-        }
-    }
-
-    /// Receives the next debounced event batch.
-    pub async fn recv(&mut self) -> Option<FileWatcherEvent> {
-        while self.pending.is_empty() {
-            let event = self.rx.recv().await?;
-            self.pending.merge(event);
-        }
-        // Retain the first-event boundary when a caller cancels and recreates
-        // recv (for example in select!), just as we retain its pending paths.
-        let deadline = *self.deadline.get_or_insert(Instant::now() + self.interval);
-
-        loop {
-            tokio::select! {
-                event = self.rx.recv() => match event {
-                    Some(event) => self.pending.merge(event),
-                    None => break,
-                },
-                _ = sleep_until(deadline) => break,
-            }
-        }
-
-        // Merging never empties pending changes, so this batch is non-empty.
-        self.deadline = None;
-        self.pending.take()
     }
 }

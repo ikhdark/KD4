@@ -148,8 +148,8 @@ pub(crate) fn with_marketplace_publication_read<T>(
 ) -> Result<T, String> {
     let lease = read_marketplace_publication(install_root, name, budget)?;
     let result = read();
-    // An older checkout may have no lock file yet. A first writer must create
-    // it before mutating the checkout. If it appeared while we were reading,
+    // A checkout has no lock file before its first publication. A first writer
+    // must create it before mutating the checkout. If it appeared while we were reading,
     // discard the provisional result and repeat all probes under its lease.
     if lease.is_none()
         && let Some(_lease) = read_marketplace_publication(install_root, name, budget)?

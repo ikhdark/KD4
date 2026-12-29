@@ -19,8 +19,6 @@ pub use marketplace::MarketplaceRemoveResponse;
 pub use marketplace::MarketplaceUpgradeErrorInfo;
 pub use marketplace::MarketplaceUpgradeParams;
 pub use marketplace::MarketplaceUpgradeResponse;
-pub use sharing::PluginShareCheckoutParams;
-pub use sharing::PluginShareCheckoutResponse;
 pub use sharing::PluginShareDeleteParams;
 pub use sharing::PluginShareDeleteResponse;
 pub use sharing::PluginShareListParams;
@@ -55,15 +53,11 @@ pub struct PluginRemoteErrorData {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginListParams {
-    /// Refresh the global remote directory rather than serving a cached snapshot.
-    #[ts(optional = nullable)]
-    pub force_refetch: Option<bool>,
     /// Optional working directories used to discover repo marketplaces. When omitted,
     /// only home-scoped marketplaces and the official curated marketplace are considered.
     #[ts(optional = nullable)]
     pub cwds: Option<Vec<AbsolutePathBuf>>,
-    /// Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus
-    /// the default remote catalog when backend authentication is available.
+    /// Optional marketplace kind filter. When omitted, only local marketplaces are queried.
     #[ts(optional = nullable)]
     pub marketplace_kinds: Option<Vec<PluginListMarketplaceKind>>,
 }
@@ -75,10 +69,6 @@ pub struct PluginInstalledParams {
     /// Optional working directories used to discover repo marketplaces.
     #[ts(optional = nullable)]
     pub cwds: Option<Vec<AbsolutePathBuf>>,
-    /// Additional uninstalled plugin names that should be returned when present locally.
-    /// This is used by mention surfaces that intentionally expose install entrypoints.
-    #[ts(optional = nullable)]
-    pub install_suggestion_plugin_names: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]

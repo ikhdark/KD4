@@ -1,6 +1,5 @@
 //! Source dependency identity, workspace observation registration and freshness invalidation.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -8,8 +7,6 @@ use std::path::PathBuf;
 use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
 use serde::Serialize;
-
-use crate::workspace::WorkspaceEvidenceIdentity;
 
 use super::ToolHistoryState;
 use super::WorkspaceEvidenceObservation;
@@ -22,9 +19,9 @@ use super::tool_observes_workspace;
 pub struct SourceDependencyV1 {
     pub path: String,
     pub recursive: bool,
-    // Older records contain only a folded/lossy label. Never promote that
-    // label back into an operational locator after restoring history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Absent when the path has no URI form. The label above is folded and
+    // lossy: never use it as an operational locator.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub locator_uri: Option<String>,
 }
 
@@ -41,12 +38,7 @@ impl SourceDependencyV1 {
 }
 
 impl WorkspaceEvidenceObservation {
-    fn has_complete_source_scope(&self) -> bool {
-        self.source_scope_complete && self.source_scope_version == 2
-    }
-
     pub fn from_response_item_with_freshness(
-        revision: Option<WorkspaceEvidenceIdentity>,
         item: &ResponseItem,
         source_dependencies: BTreeSet<SourceDependencyV1>,
         source_dependencies_current: bool,
@@ -54,26 +46,20 @@ impl WorkspaceEvidenceObservation {
         let source_dependencies_current = source_dependencies_current
             && source_dependencies
                 .iter()
-                .all(|dependency| dependency.locator_uri.is_some())
-            && revision
-                .as_ref()
-                .is_none_or(|identity| !identity.unavailable);
+                .all(|dependency| dependency.locator_uri.is_some());
         let (call_id, output) = canonical_textual_output_identity(item)?;
         Some(Self {
             call_id: call_id.to_string(),
             output_sha256: sha256(output.as_bytes()),
             successful: response_item_output_success(item) != Some(false),
-            revision,
             source_dependencies,
             source_scope_complete: false,
-            source_scope_version: 2,
             source_dependencies_current,
         })
     }
 
     pub fn with_source_scope_complete(mut self, complete: bool) -> Self {
         self.source_scope_complete = complete;
-        self.source_scope_version = 2;
         self
     }
 }
@@ -82,7 +68,6 @@ impl ToolHistoryState {
     pub fn invalidate_source_dependencies_excluding_call_ids(
         &mut self,
         affected_paths: Option<&BTreeSet<PathBuf>>,
-        current_workspace_identity: Option<&WorkspaceEvidenceIdentity>,
         excluded_call_ids: &BTreeSet<String>,
     ) -> bool {
         let normalized_affected = affected_paths.map(|paths| {
@@ -111,7 +96,6 @@ impl ToolHistoryState {
             };
             if affected {
                 candidate.source_dependencies_current = false;
-                candidate.refresh_receipt_after_source_invalidation();
                 changed = true;
             }
         }
@@ -128,7 +112,7 @@ impl ToolHistoryState {
                 stale_calls.insert(observation.call_id.clone());
                 continue;
             }
-            let affected = !observation.has_complete_source_scope()
+            let affected = !observation.source_scope_complete
                 || observation.source_dependencies.is_empty()
                 || normalized_affected.as_ref().is_none_or(|paths| {
                     observation
@@ -139,12 +123,6 @@ impl ToolHistoryState {
             if affected {
                 observation.source_dependencies_current = false;
                 stale_calls.insert(observation.call_id.clone());
-                changed = true;
-            } else if observation.revision.as_ref() != current_workspace_identity {
-                // An exact, disjoint mutation is the proof that permits this
-                // dependency-scoped result to advance to the new repository
-                // identity. Unobserved external identity changes still fail closed.
-                observation.revision = current_workspace_identity.cloned();
                 changed = true;
             }
         }
@@ -165,15 +143,10 @@ impl ToolHistoryState {
             if let Some(candidate) = self.candidates.get_mut(&call_id)
                 && std::mem::replace(&mut candidate.source_dependencies_current, false)
             {
-                candidate.refresh_receipt_after_source_invalidation();
                 changed = true;
             }
         }
         changed
-    }
-
-    pub fn register_workspace_evidence(&mut self, observation: WorkspaceEvidenceObservation) {
-        self.register_workspace_evidence_if_changed(observation);
     }
 
     pub(super) fn register_workspace_evidence_if_changed(
@@ -210,7 +183,6 @@ impl ToolHistoryState {
             && let Some(candidate) = self.candidates.get_mut(&call_id)
             && std::mem::replace(&mut candidate.source_dependencies_current, false)
         {
-            candidate.refresh_receipt_after_source_invalidation();
             changed = true;
         }
         changed
@@ -221,28 +193,20 @@ impl ToolHistoryState {
     }
 }
 
-fn normalized_source_path(path: &Path) -> String {
-    // The path is displayed and persisted as a locator, not a folded key.
-    normalized_source_path_with_case_sensitivity(path, true)
-}
-
 /// Overlap-comparison key for an affected path. Windows file systems are
 /// case-insensitive by default, so keys fold case there even though the
 /// persisted locator preserves it.
 pub fn source_path_key(path: &Path) -> String {
-    normalized_source_path_with_case_sensitivity(path, cfg!(not(windows)))
+    normalized_source_path(path).to_ascii_lowercase()
 }
 
 /// The same comparison key for an already normalized locator.
-pub(crate) fn source_locator_key(locator: &str) -> Cow<'_, str> {
-    if cfg!(windows) {
-        Cow::Owned(locator.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(locator)
-    }
+pub(crate) fn source_locator_key(locator: &str) -> String {
+    locator.to_ascii_lowercase()
 }
 
-fn normalized_source_path_with_case_sensitivity(path: &Path, case_sensitive: bool) -> String {
+/// The path is displayed and persisted as a locator, not a folded key.
+fn normalized_source_path(path: &Path) -> String {
     let mut lexical = PathBuf::new();
     for component in path.components() {
         match component {
@@ -261,11 +225,6 @@ fn normalized_source_path_with_case_sensitivity(path: &Path, case_sensitive: boo
     }
     let normalized = lexical.to_string_lossy().replace('\\', "/");
 
-    let normalized = if case_sensitive {
-        normalized
-    } else {
-        normalized.to_ascii_lowercase()
-    };
     let trimmed = normalized.trim_end_matches('/');
     if trimmed.is_empty() {
         normalized

@@ -1,30 +1,33 @@
 //! Recognizing an agent-task read and compacting its capsule.
 
-mod grouped_findings;
 mod submission_receipt;
 
 use codex_protocol::ToolName;
 use serde_json::Value;
 
-pub(super) use grouped_findings::grouped_findings_without_repeated_evidence;
 pub(super) use submission_receipt::compact_submitted_receipt;
 
 const CAPSULE_DISPLAY_ONLY: &str = "script value is the capsule JSON string";
 
-/// The multi-agent task read under any configured non-MCP namespace, under its
+/// A multi-agent operation under any configured non-MCP namespace, under its
 /// plain name (no namespace tools), or in its rendered nested-result name.
 /// Code Mode's runtime display recipes (code-mode-runtime tool_result_to_v8)
 /// see the real ToolName, so they cover the first two; the rendered
-/// `<ns>__get_agent_task` form reaches this only from core's projection of
+/// `<ns>__<operation>` form reaches this only from core's projection of
 /// displayed nested results (ToolName::plain of the result's tool name).
 /// MCP tools keep their own projection.
-pub(super) fn is_get_agent_task(tool: &ToolName) -> bool {
+fn is_agent_operation(tool: &ToolName, operation: &str) -> bool {
     match tool.namespace.as_deref() {
-        Some(namespace) => tool.name == "get_agent_task" && !namespace.starts_with("mcp__"),
-        None => tool.name == "get_agent_task"
-            || tool.name.strip_suffix("__get_agent_task")
+        Some(namespace) => tool.name == operation && !namespace.starts_with("mcp__"),
+        None => tool.name == operation
+            || tool.name.strip_suffix(operation)
+                .and_then(|prefix| prefix.strip_suffix("__"))
                 .is_some_and(|namespace| !namespace.is_empty() && !namespace.starts_with("mcp__")),
     }
+}
+
+pub(super) fn is_get_agent_task(tool: &ToolName) -> bool {
+    is_agent_operation(tool, "get_agent_task")
 }
 
 /// A task read prints its assignment and that assignment's immutable capsule.
@@ -32,16 +35,13 @@ pub(super) fn is_get_agent_task(tool: &ToolName) -> bool {
 /// amended or otherwise differing value stays in both. The capsule's identity,
 /// handles, manifest and every other field remain, and scripts keep the raw string.
 pub(super) fn task_without_repeated_capsule_values(raw: &Value) -> Option<Value> {
-    const SHARED: [(&str, &str); 12] = [
+    const SHARED: [(&str, &str); 9] = [
         ("objective", "objective"),
         ("requirements", "acceptance_criteria"),
         ("read_scope", "read_scope"),
         ("write_scope", "write_scope"),
         ("stop_condition", "stop_condition"),
         ("dependencies", "dependencies"),
-        ("risk_hints", "risk_hints"),
-        ("contract_claims", "contract_claims"),
-        ("relation", "relation"),
         ("integration_plan", "integration_plan"),
         ("prohibited_changes", "prohibited_changes"),
         ("required_evidence", "required_evidence"),

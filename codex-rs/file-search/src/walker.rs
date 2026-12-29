@@ -3,8 +3,11 @@ use super::MatchType;
 use super::SessionInner;
 use super::WorkSignal;
 use super::ignore_reader::SearchIgnoreReader;
+use super::walk_limits::FILE_SEARCH_MAX_RAW_WALK_ENTRIES;
+use super::walk_limits::FILE_SEARCH_MAX_WALK_DEPTH;
+use super::walk_limits::FILE_SEARCH_MAX_WALK_DIRECTORIES;
+use super::walk_limits::FILE_SEARCH_MAX_WALK_ENTRIES;
 use ignore::WalkBuilder;
-use ignore::overrides::OverrideBuilder;
 use nucleo::Injector;
 use nucleo::Utf32String;
 use std::borrow::Cow;
@@ -17,25 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-pub(super) fn build_override_matcher(
-    search_directory: &Path,
-    exclude: &[String],
-) -> anyhow::Result<Option<ignore::overrides::Override>> {
-    if exclude.is_empty() {
-        return Ok(None);
-    }
-    let mut override_builder = OverrideBuilder::new(search_directory);
-    for exclude in exclude {
-        let exclude_pattern = format!("!{exclude}");
-        override_builder.add(&exclude_pattern)?;
-    }
-    let matcher = override_builder.build()?;
-    Ok(Some(matcher))
-}
-
 pub(super) fn walker_worker(
     inner: Arc<SessionInner>,
-    walk_roots: Vec<(PathBuf, Option<ignore::overrides::Override>)>,
     injector: Injector<IndexedPath>,
 ) {
     let explicit_roots = inner
@@ -67,10 +53,9 @@ pub(super) fn walker_worker(
     let entries_seen = AtomicUsize::new(0);
     let raw_entries_seen = AtomicUsize::new(0);
     let directories_seen = AtomicUsize::new(0);
-    let limits = inner.walk_limits;
     let ignore_reader = Arc::new(SearchIgnoreReader::new(Arc::clone(&inner.stop)));
 
-    'roots: for (root_idx, (root, overrides)) in walk_roots.into_iter().enumerate() {
+    'roots: for (root_idx, root) in inner.search_directories.iter().enumerate() {
         if inner.stop.requested() {
             break;
         }
@@ -79,7 +64,7 @@ pub(super) fn walker_worker(
         let matcher_root = if root == Path::new("-") {
             Path::new("./-")
         } else {
-            &root
+            root
         };
         let mut builder = WalkBuilder::new(matcher_root);
         builder
@@ -88,21 +73,12 @@ pub(super) fn walker_worker(
             .require_git(true)
             .ignore_file_reader(ignore_reader.clone())
             .add_custom_ignore_filename(".rgignore");
-        if !inner.respect_gitignore {
-            builder
-                .git_ignore(false)
-                .git_global(false)
-                .git_exclude(false);
-        }
-        if let Some(overrides) = overrides {
-            builder.overrides(overrides);
-        }
-        // Reuse ignore's hierarchy/override parser, but own the raw advance:
+        // Reuse ignore's hierarchy parser, but own the raw advance:
         // ignore::Walk::next may otherwise consume an entire ignored directory
         // without returning to our cancellation observation.
         let mut ignore = builder.build_matchers().remove(0);
-        let depth_probe = limits.max_depth.saturating_add(1);
-        let mut walk = walkdir::WalkDir::new(&root)
+        let depth_probe = FILE_SEARCH_MAX_WALK_DEPTH.saturating_add(1);
+        let mut walk = walkdir::WalkDir::new(root)
             .follow_links(true)
             .max_depth(depth_probe)
             // Keep one handle per level so reaching the depth cap never drains
@@ -121,18 +97,18 @@ pub(super) fn walker_worker(
             }
             // Charge raw work before filters can discard an entry. Looking one
             // past the allowance distinguishes a cutoff from exact exhaustion.
-            if !reserve_walk_slot(&raw_entries_seen, limits.max_raw_entries) {
+            if !reserve_walk_slot(&raw_entries_seen, FILE_SEARCH_MAX_RAW_WALK_ENTRIES) {
                 let path = match &entry {
                     Ok(entry) => entry.path(),
-                    Err(error) => error.path().unwrap_or(&root),
+                    Err(error) => error.path().unwrap_or(root),
                 };
-                inner.diagnostics().record_limit(Limit::RawEntries, limits.max_raw_entries, path);
+                inner.diagnostics().record_limit(Limit::RawEntries, FILE_SEARCH_MAX_RAW_WALK_ENTRIES, path);
                 break 'roots;
             }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    let path = error.path().unwrap_or(&root);
+                    let path = error.path().unwrap_or(root);
                     let depth = error.depth();
                     match error.io_error() {
                         Some(source) => inner.diagnostics().record(
@@ -148,8 +124,8 @@ pub(super) fn walker_worker(
                             format_args!("depth {depth}: {error}"),
                         ),
                     }
-                    if !reserve_walk_slot(&entries_seen, limits.max_entries) {
-                        inner.diagnostics().record_limit(Limit::Entries, limits.max_entries, path);
+                    if !reserve_walk_slot(&entries_seen, FILE_SEARCH_MAX_WALK_ENTRIES) {
+                        inner.diagnostics().record_limit(Limit::Entries, FILE_SEARCH_MAX_WALK_ENTRIES, path);
                         break 'roots;
                     }
                     continue;
@@ -188,7 +164,7 @@ pub(super) fn walker_worker(
                 }
             }
             let explicit_file = depth == 0 && !is_dir;
-            let Ok(relative) = entry.path().strip_prefix(&root) else {
+            let Ok(relative) = entry.path().strip_prefix(root) else {
                 inner.diagnostics().record(
                     Reason::TraversalError,
                     None,
@@ -232,19 +208,19 @@ pub(super) fn walker_worker(
                 }
                 relative
             };
-            if depth > limits.max_depth.saturating_add(usize::from(!is_dir)) {
-                inner.diagnostics().record_limit(Limit::Depth, limits.max_depth, entry.path());
+            if depth > FILE_SEARCH_MAX_WALK_DEPTH.saturating_add(usize::from(!is_dir)) {
+                inner.diagnostics().record_limit(Limit::Depth, FILE_SEARCH_MAX_WALK_DEPTH, entry.path());
                 if is_dir {
                     walk.skip_current_dir();
                 }
                 continue;
             }
-            if depth > 0 && !reserve_walk_slot(&entries_seen, limits.max_entries) {
-                inner.diagnostics().record_limit(Limit::Entries, limits.max_entries, entry.path());
+            if depth > 0 && !reserve_walk_slot(&entries_seen, FILE_SEARCH_MAX_WALK_ENTRIES) {
+                inner.diagnostics().record_limit(Limit::Entries, FILE_SEARCH_MAX_WALK_ENTRIES, entry.path());
                 break 'roots;
             }
-            if is_dir && !reserve_walk_slot(&directories_seen, limits.max_directories) {
-                inner.diagnostics().record_limit(Limit::Directories, limits.max_directories, entry.path());
+            if is_dir && !reserve_walk_slot(&directories_seen, FILE_SEARCH_MAX_WALK_DIRECTORIES) {
+                inner.diagnostics().record_limit(Limit::Directories, FILE_SEARCH_MAX_WALK_DIRECTORIES, entry.path());
                 break 'roots;
             }
             let Some(full_path) = entry.path().to_str() else {
@@ -293,7 +269,7 @@ pub(super) fn walker_worker(
 /// with `/` separators so that queries typed with either separator match; the
 /// one-for-one replacement keeps match indices valid for the native path.
 fn match_text(relative_path: &str) -> Cow<'_, str> {
-    if cfg!(windows) && relative_path.contains('\\') {
+    if relative_path.contains('\\') {
         Cow::Owned(relative_path.replace('\\', "/"))
     } else {
         Cow::Borrowed(relative_path)

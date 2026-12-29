@@ -1,3 +1,5 @@
+//! Owns the result of a command call.
+
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
@@ -13,7 +15,6 @@ use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
 
 use super::ExecCommandToolOutput;
-use super::ExecOutputEncoding;
 use super::ExecSessionCapabilities;
 use codex_code_mode::command_outcome::{CommandExit, CommandResult, ExecutionState};
 use super::function_tool_response;
@@ -161,13 +162,9 @@ impl ToolOutput for ExecCommandToolOutput {
         #[derive(Serialize)]
         struct UnifiedExecCodeModeResult {
             #[serde(skip_serializing_if = "Option::is_none")]
-            validation_receipt_id: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
             process_resources: Option<codex_utils_pty::ProcessResources>,
             #[serde(skip_serializing_if = "Option::is_none")]
             stream_digests: Option<StreamDigests>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
             #[serde(skip_serializing_if = "Option::is_none")]
             environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,10 +188,6 @@ impl ToolOutput for ExecCommandToolOutput {
             stream_chunks_complete: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             streams_complete: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            output_encoding: Option<ExecOutputEncoding>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            stream_decode_error: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             chunk_id: Option<String>,
             wall_time_seconds: f64,
@@ -250,8 +243,6 @@ impl ToolOutput for ExecCommandToolOutput {
             recovery: Option<JsonValue>,
             #[serde(skip_serializing_if = "Option::is_none")]
             recovery_scope: Option<super::exec_recovery::RecoveryScope>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            validation: Option<JsonValue>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             pending_deferred_completions: Vec<String>,
             // A printed result names these scopes in place of `output_reduced`
@@ -284,17 +275,13 @@ impl ToolOutput for ExecCommandToolOutput {
         // The original arguments distinguish an explicit small cap from a
         // learned/default command limit. Neither defaults nor the direct-call
         // ceiling should defeat a deliberately raised cell budget.
-        let args = match payload {
-            ToolPayload::Function { arguments } => serde_json::from_str::<JsonValue>(arguments).ok(),
+        let requested = match payload {
+            ToolPayload::Function { arguments } => serde_json::from_str::<JsonValue>(arguments)
+                .ok()
+                .and_then(|args| args["max_output_tokens"].as_u64())
+                .and_then(|limit| usize::try_from(limit).ok()),
             _ => None,
         };
-        let requested = args
-            .as_ref()
-            .and_then(|args| args["max_output_tokens"].as_u64())
-            .and_then(|limit| usize::try_from(limit).ok());
-        let encoding = args.as_ref().and_then(|args| {
-            serde_json::from_value::<ExecOutputEncoding>(args.get("output_encoding")?.clone()).ok()
-        });
         let limits = resolve_projected_output_limits(
             Some(requested.unwrap_or(budget)),
             OutputOutcome::Success,
@@ -324,33 +311,7 @@ impl ToolOutput for ExecCommandToolOutput {
             && matches!(payload, ToolPayload::Function { arguments } if serde_json::from_str::<JsonValue>(arguments)
                 .is_ok_and(|args| args["artifact_only_on_success"].as_bool() == Some(true)
                     && args["tty"].as_bool() != Some(true) && args["pipe_stdin"].as_bool() != Some(true)));
-        // Only decode finalized per-pipe bytes consumed by this receipt.
-        // Never reinterpret the merged transcript or replay prior poll bytes.
-        let decoded = encoding.filter(|_| !locator_only).and_then(|encoding| {
-            let snapshot = self.process_output.as_ref()?;
-            let ranges = self.stream_ranges.as_ref()?;
-            if !(self.process_exited
-                && self.process_id.is_none()
-                && self.error.is_none()
-                && snapshot.output_closed
-                && snapshot.streams_are_exact
-                && ranges[0] == (0..snapshot.stdout.len() as u64)
-                && ranges[1] == (0..snapshot.stderr.len() as u64)
-                && snapshot.stdout.len() + snapshot.stderr.len()
-                    <= crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES)
-            {
-                return None;
-            }
-            Some([
-                encoding.decode(&snapshot.stdout)?,
-                encoding.decode(&snapshot.stderr)?,
-            ])
-        });
-        let streams = if encoding.is_some() {
-            decoded.as_ref()
-        } else {
-            self.stream_chunks.as_ref().filter(|_| !locator_only)
-        };
+        let streams = self.stream_chunks.as_ref().filter(|_| !locator_only);
         let stream_chunks_complete = streams.is_some();
         let streams_complete = Some(stream_chunks_complete && self.process_exited && self.process_id.is_none() && self.stream_ranges.as_ref()
             .is_some_and(|ranges| ranges.iter().all(|range| range.start == 0)));
@@ -361,7 +322,7 @@ impl ToolOutput for ExecCommandToolOutput {
             .raw_output_artifact
             .as_ref()
             .and_then(RawOutputArtifact::retention_limit);
-        let retained_output = (!locator_only).then(|| self.retained_terminal_output(limits.applied_limit)).flatten().map(str::to_owned);
+        let retained_output = (!locator_only).then(|| self.retained_terminal_output(limits.applied_limit)).flatten();
         let exact_view_count = |count: Option<usize>| {
             if count == Some(0) {
                 return Some(0);
@@ -386,7 +347,6 @@ impl ToolOutput for ExecCommandToolOutput {
         let terminal_stderr_preview = self.process_output.as_ref()
             .filter(|snapshot| {
                 streams_complete != Some(true)
-                    && encoding.is_none()
                     && self.exit_code.is_some_and(|exit| exit != 0)
                     && facts.closed()
                     && facts.success() == Some(false)
@@ -402,7 +362,6 @@ impl ToolOutput for ExecCommandToolOutput {
         let terminal = self.process_output.as_deref()
             .filter(|_| facts.closed() && facts.drained == Some(true));
         let result = UnifiedExecCodeModeResult {
-            validation_receipt_id: self.validation_receipt_id.clone(),
             process_resources: terminal.and_then(|snapshot| snapshot.process_resources),
             stream_digests: terminal
                 .filter(|_| !facts.failure && facts.shutdown.is_none())
@@ -413,7 +372,6 @@ impl ToolOutput for ExecCommandToolOutput {
                     stdout_bytes: stdout.bytes,
                     stderr_bytes: stderr.bytes,
                 }),
-            criterion_evidence: self.criterion_evidence.clone(),
             output_reference: RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()),
             environment_receipt: self.environment_receipt.clone(),
             quiet_success: self.quiet_success_applied().then_some(true),
@@ -455,9 +413,6 @@ impl ToolOutput for ExecCommandToolOutput {
             stream_ranges: self.stream_ranges.clone(),
             stream_chunks_complete,
             streams_complete,
-            output_encoding: encoding,
-            stream_decode_error: (encoding.is_some() && decoded.is_none() && !locator_only)
-                .then_some("complete separate streams are unavailable or invalid in the selected encoding"),
             recovery_selector,
             chunk_id: (!self.chunk_id.is_empty()).then(|| self.chunk_id.clone()),
             wall_time_seconds: self.wall_time.as_secs_f64(),
@@ -500,7 +455,6 @@ impl ToolOutput for ExecCommandToolOutput {
             raw_output_artifact_retention_limit_reason,
             repair: self.repair_notice.clone(),
             output_decoding_notice: self.output_decoding_notice(),
-            validation: self.declared_validation_metadata(),
             output,
             pending_deferred_completions: self.pending_deferred_completions.clone(),
         };

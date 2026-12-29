@@ -35,6 +35,10 @@ pub enum ThreadStoreError {
         reason: String,
     },
 
+    /// The thread's rollout file is there, but its bytes cannot be read as a session.
+    #[error("session file `{}` cannot be read: {}", .0.path.display(), .0.cause)]
+    RolloutUnreadable(codex_state::UnreadableRollout),
+
     /// The caller supplied invalid request data.
     #[error("invalid thread-store request: {message}")]
     InvalidRequest {

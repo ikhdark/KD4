@@ -1,5 +1,4 @@
 use super::*;
-use codex_utils_pty::ProcessSignal as PtyProcessSignal;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use super::UnifiedExecProcess;
@@ -167,22 +166,6 @@ impl UnifiedExecProcess {
         Ok(())
     }
 
-    /// An interrupt is not a termination request: the process may handle it and
-    /// keep running, so stall notices and observations stay live.
-    pub(in crate::unified_exec) async fn interrupt(&self) -> Result<(), UnifiedExecError> {
-        let process_handle = Arc::clone(&self.process_handle);
-        tokio::task::spawn_blocking(move || {
-            process_handle.signal(PtyProcessSignal::Interrupt)
-        })
-        .await
-        .map_err(|err| {
-            UnifiedExecError::process_failed(format!(
-                "process interrupt worker failed: {err}"
-            ))
-        })?
-        .map_err(|err| UnifiedExecError::process_failed(err.to_string()))
-    }
-
     pub(in crate::unified_exec) fn session_capabilities(
         &self,
         tty: bool,
@@ -198,8 +181,6 @@ impl UnifiedExecProcess {
         let running = !state.has_exited;
         let pending = state.shutdown_is_pending();
         let output_drained = self.output_is_closed();
-        // Non-PTY Windows does not guarantee interrupt delivery.
-        let interrupt = tty || !cfg!(windows);
         let silent_for_ms = self.silent_for_ms.load(Ordering::Acquire);
         let silent_for_ms = if silent_for_ms == 0 { 0 } else {
             self.silence_notice_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -210,7 +191,8 @@ impl UnifiedExecProcess {
             output_drained,
             stdin: running && !pending && !self.stdin_closed.load(Ordering::Acquire),
             close_stdin: !tty,
-            interrupt: running && !pending && interrupt,
+            // Windows cannot interrupt one child without a terminal.
+            interrupt: running && !pending && tty,
             cancellation: running || pending || !output_drained,
             polling: true,
             shutdown: state.shutdown,
@@ -257,28 +239,9 @@ impl UnifiedExecProcess {
     /// Called while the manager still holds its store gate, before handing
     /// confirmation to an async worker. Retirement cannot race that handoff.
     pub(in crate::unified_exec) fn request_cancellation(&self) {
-        self.request_cancellation_inner(None);
-    }
-
-    pub(in crate::unified_exec) fn request_validation_cancellation(&self) {
-        self.request_cancellation_inner(Some(ValidationInterruption::ExplicitCancellation));
-    }
-
-    pub(in crate::unified_exec) fn request_executor_cancellation(&self) {
-        self.request_cancellation_inner(Some(ValidationInterruption::ExecutorCancellation));
-    }
-
-    fn request_cancellation_inner(&self, interruption: Option<ValidationInterruption>) {
-        let was_live = interruption.is_some() && !self.has_exited();
         self.process_handle.begin_termination();
         self.state_tx.send_if_modified(|state| {
             if state.shutdown.is_some() { return false; }
-            if was_live && !state.has_exited
-                && state.failure_message.is_none()
-                && let Some(interruption) = interruption
-            {
-                let _ = self.validation_interruption.set(interruption);
-            }
             state.shutdown = Some(crate::tools::context::ExecShutdownStatus::CancellationRequested);
             true
         });
@@ -293,57 +256,6 @@ impl UnifiedExecProcess {
             let _ = tokio::time::timeout(CONFIRMED_TERMINATION_TIMEOUT,
                 state.wait_for(|state| state.shutdown != Some(ExecShutdownStatus::CancellationRequested))
             ).await;
-        }
-    }
-
-    /// A root exit or cancellation request alone is not retry authority.
-    pub(in crate::unified_exec) fn confirmed_validation_interruption(&self) -> bool {
-        use crate::tools::context::ExecShutdownStatus;
-        let Some(interruption) = self.validation_interruption.get().copied() else {
-            return false;
-        };
-        let state = self.observed_state();
-        state.shutdown == Some(ExecShutdownStatus::ShutdownConfirmed)
-            && state.has_exited
-            && match interruption {
-                ValidationInterruption::ExplicitCancellation => {
-                    state.exit_code != Some(0) && state.failure_message.is_none()
-                }
-                // The executor's typed cancellation branch also sets its
-                // existing compatibility failure message.
-                ValidationInterruption::ExecutorCancellation => state.exit_code != Some(0),
-                ValidationInterruption::LocalExitObservationLost => {
-                    state.exit_code.is_none()
-                }
-            }
-    }
-
-    pub(in crate::unified_exec) fn native_validation_passed(&self) -> bool {
-        let state = self.state_rx.borrow();
-        state.has_exited && state.exit_code == Some(0) && state.shutdown.is_none()
-            && state.failure_message.is_none()
-    }
-
-    pub(in crate::unified_exec) fn retain_native_validation_proof(
-        &self,
-        proof: crate::validation_task::ExecCompilationProof,
-    ) {
-        let inserted = self.native_validation_proof.set(proof).is_ok();
-        debug_assert!(inserted, "only the original exit watcher can publish validation proof");
-    }
-
-    pub(in crate::unified_exec) fn attach_native_validation_proof(
-        &self,
-        response: &mut crate::tools::context::ExecCommandToolOutput,
-    ) {
-        if self.native_validation_passed() && response.process_id.is_none()
-            && response.process_exited && response.exit_code == Some(0) && response.error.is_none()
-            && response.process_output.as_ref().is_some_and(|output| {
-                output.output_closed && output.aggregated_output_is_exact && output.streams_are_exact
-            })
-            && let Some(proof) = self.native_validation_proof.get()
-        {
-            proof.attach(response);
         }
     }
 
@@ -375,13 +287,6 @@ impl UnifiedExecProcess {
     pub(in crate::unified_exec) fn failure_message(&self) -> Option<String> {
         self.state_rx.borrow().failure_message.clone()
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ValidationInterruption {
-    ExplicitCancellation,
-    ExecutorCancellation,
-    LocalExitObservationLost,
 }
 
 /// Dropping a confirmation future is not a successful shutdown receipt.

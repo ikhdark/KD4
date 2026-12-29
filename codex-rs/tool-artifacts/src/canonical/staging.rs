@@ -12,11 +12,9 @@ use codex_tools::CanonicalByteRange;
 
 use crate::{
     LogicalArtifactSegment, MAX_RAW_OUTPUT_ARTIFACT_BYTES, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
-    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, ToolOutputArtifactId, artifact_residency_file,
+    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, ToolOutputArtifactId,
     configure_no_follow_open, logical_segment_path, open_regular_artifact,
-    sync_parent_directory,
 };
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 pub(crate) use admission::ARTIFACT_STAGE_ADMISSION_WAIT;
 pub(crate) use admission::admit_artifact_stage;
@@ -77,7 +75,7 @@ impl StageOwner {
     ) -> std::io::Result<Self> {
         let mut owner = Self::open(directory, id, uuid::Uuid::new_v4(), true)?;
         // A write may start only once this generation is recoverable under
-        // the native slot lock. Recovery opens old markers without a new slot.
+        // the native slot lock. Recovery opens existing markers without a new slot.
         slot.record(&owner.directory, owner.id, owner.tag)?;
         owner.shared_slot = Some(slot);
         Ok(owner)
@@ -151,41 +149,6 @@ pub(crate) fn recover_abandoned_stages(directory: &Path) {
             if let Ok(owner) = StageOwner::open(directory.to_owned(), id, tag, false) {
                 drop(owner);
             }
-        }
-    }
-    // Upgrade cleanup for pre-manifest stages is allowed only when the whole
-    // thread has no live reader/writer, including another process's session.
-    let Some(home) = directory.parent().and_then(Path::parent) else {
-        return;
-    };
-    let Some(thread) = directory.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    let Ok(_exclusive) = artifact_residency_file(home, thread, true) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name
-            .strip_prefix('.')
-            .and_then(|name| name.split_once(".segment-"))
-            .is_some_and(|(owner, suffix)| {
-                owner.split_once(".stage-").map_or_else(
-                    || owner.parse::<ToolOutputArtifactId>().is_ok(),
-                    |(id, tag)| {
-                        id.parse::<ToolOutputArtifactId>().is_ok()
-                            && uuid::Uuid::parse_str(tag).is_ok()
-                    },
-                ) && suffix.strip_suffix(".pending").is_some_and(|index| {
-                    index.len() == 6 && index.bytes().all(|b| b.is_ascii_digit())
-                })
-            })
-        {
-            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -355,7 +318,6 @@ pub(crate) fn install_staged_logical_segments_blocking(
             }
         }
         let destination = logical_segment_path(final_path, segment.index);
-        #[cfg(windows)]
         let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&destination);
         if let Err(err) = std::fs::rename(&segment.path, &destination) {
             for installed_segment in &installed {
@@ -365,12 +327,6 @@ pub(crate) fn install_staged_logical_segments_blocking(
             return Err((retained_prefix, segment.path, err));
         }
         installed.push(retained_segment);
-    }
-    if let Err(err) = sync_parent_directory(final_path) {
-        for installed_segment in &installed {
-            let _ = std::fs::remove_file(logical_segment_path(final_path, installed_segment.index));
-        }
-        return Err((retained_prefix, final_path.to_path_buf(), err));
     }
     Ok(installed)
 }

@@ -7,6 +7,8 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_tool_environment;
 
 use super::MAX_FILE_BYTES;
+use super::acquisition::SourceOwner;
+use super::acquisition::SourceSnapshot;
 use super::arguments::ReadFileArgs;
 use super::read_cancelled;
 
@@ -15,19 +17,13 @@ pub(super) async fn read_revision(
     invocation: &ToolInvocation,
     args: &ReadFileArgs,
     revision: &str,
-) -> Result<((String, String, String, String), serde_json::Value), FunctionCallError> {
-    let turn = &invocation.step_context.turn;
+) -> Result<(SourceSnapshot, serde_json::Value), FunctionCallError> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
         &invocation.cancellation_token,
     ).await?.ok_or_else(|| FunctionCallError::RespondToModel(
-        "historical reads require a selected local environment".into(),
+        "historical reads require an execution environment".into(),
     ))?;
-    if !turn.file_system_sandbox_policy().has_full_disk_read_access() {
-        return Err(FunctionCallError::RespondToModel(
-            "historical reads require a local environment with full disk read access".into(),
-        ));
-    }
     crate::tools::parallel::wait_for_workspace_baseline().await;
     let cwd = environment.native_cwd();
     let source = tokio::select! {
@@ -40,5 +36,8 @@ pub(super) async fn read_revision(
     let locator = format!("git:{}:{}:{}", source.repository_root.display(), source.commit_oid, source.path);
     let git_source = json!({"repository_root":source.repository_root, "path":source.path,
         "commit_oid":source.commit_oid, "blob_oid":source.blob_oid});
-    Ok(((source.contents, locator, environment.environment_id.clone(), uri), git_source))
+    let snapshot = SourceSnapshot {
+        contents: source.contents, resolved_path: locator, owner: SourceOwner::Workspace, canonical_uri: uri,
+    };
+    Ok((snapshot, git_source))
 }

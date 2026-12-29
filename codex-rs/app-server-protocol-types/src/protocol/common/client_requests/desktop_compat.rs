@@ -24,9 +24,9 @@ pub enum HarmlessValues {
     Null,
     NullOrFalse,
     NullOrEmptyArray,
-    /// A legacy permission field. The exports name `value`, the only one that
+    /// A sandbox field. The exports name `value`, the only one that
     /// describes KD4. Unless `enforced`, every other value is dropped as well.
-    LegacyPermission { value: fn() -> Value, enforced: bool },
+    SandboxWord { value: fn() -> Value, enforced: bool },
     /// The default collaboration mode; its settings are translated.
     DefaultCollaborationMode,
 }
@@ -38,7 +38,7 @@ impl HarmlessValues {
                 Self::Null => false,
                 Self::NullOrFalse => value == &Value::Bool(false),
                 Self::NullOrEmptyArray => value.as_array().is_some_and(Vec::is_empty),
-                Self::LegacyPermission { value: harmless, enforced } => !enforced || *value == harmless(),
+                Self::SandboxWord { value: harmless, enforced } => !enforced || *value == harmless(),
                 Self::DefaultCollaborationMode => {
                     value["mode"] == serde_json::json!(v2::ModeKind::Default)
                         && value["settings"].is_object()
@@ -57,13 +57,13 @@ pub struct UnsupportedField {
 /// The decoder and both schema exporters follow this table. A request with
 /// several refused fields reports the first one here.
 static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
-    // KD4 has no sandbox, so legacy sandbox values are meaningless here.
+    // KD4 has no sandbox, so sandbox values mean nothing here.
     // Discard them. Do not turn them into a named profile override: that
     // can change project trust or replace a managed selection.
     UnsupportedField {
         name: "sandbox",
         requests: PERMISSION_REQUESTS,
-        harmless: HarmlessValues::LegacyPermission {
+        harmless: HarmlessValues::SandboxWord {
             value: || serde_json::json!(v2::SandboxMode::DangerFullAccess),
             enforced: false,
         },
@@ -72,8 +72,8 @@ static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
     UnsupportedField {
         name: "sandboxPolicy",
         requests: PERMISSION_REQUESTS,
-        harmless: HarmlessValues::LegacyPermission {
-            value: || serde_json::json!(v2::LegacySandboxPolicy::DangerFullAccess),
+        harmless: HarmlessValues::SandboxWord {
+            value: || serde_json::json!(v2::ClientSandboxPolicy::DangerFullAccess),
             enforced: false,
         },
         refusal: "",
@@ -81,7 +81,7 @@ static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
     UnsupportedField {
         name: "approvalsReviewer",
         requests: PERMISSION_REQUESTS,
-        harmless: HarmlessValues::LegacyPermission {
+        harmless: HarmlessValues::SandboxWord {
             value: || serde_json::json!(v2::ApprovalsReviewer::User),
             enforced: true,
         },

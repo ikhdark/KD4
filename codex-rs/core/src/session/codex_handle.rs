@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_channel::Receiver;
 use async_channel::Sender;
-use codex_features::Feature;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -13,7 +12,6 @@ use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::Op;
 use codex_protocol::user_input::UserInput;
-use codex_rollout::state_integration;
 use codex_utils_path_uri::PathUri;
 use futures::future::BoxFuture;
 use futures::future::Shared;
@@ -127,7 +125,7 @@ impl Codex {
     /// event could not be delivered; `None` for shutdown or consumer close.
     pub(crate) fn delivery_incomplete_reason(&self) -> Option<&'static str> {
         codex_mcp::event_queue::delivery_incomplete(&self.session.tx_event)
-            .map(codex_mcp::event_queue::DeliveryIncomplete::as_str)
+            .then_some(codex_mcp::event_queue::CONSUMER_STALLED)
     }
 
     pub async fn steer_input(
@@ -196,14 +194,6 @@ impl Codex {
             .await
             .primary()
             .map(|_| true)
-    }
-
-    pub(crate) fn state_db(&self) -> Option<state_integration::StateDbHandle> {
-        self.session.state_db()
-    }
-
-    pub(crate) fn enabled(&self, feature: Feature) -> bool {
-        self.session.enabled(feature)
     }
 }
 

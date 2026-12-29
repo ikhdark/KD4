@@ -27,7 +27,7 @@ import type { TurnTimingUnions } from "./TurnTimingUnions";
  */
 export type TurnTiming = {
 /**
- * Scheduling cause, not an acceptance verdict. Absent on older records.
+ * Scheduling cause, not an acceptance verdict.
  */
 stopCause?: TurnExecutionStopCause,
 /**
@@ -43,7 +43,7 @@ dependencyGraph?: TurnTimingDependencyGraph,
 /**
  * Accepted answer identity frozen after completion hooks and pending-input
  * admission. Some with no message explicitly means no accepted answer;
- * absence is legacy unknown. This is not the last visible/partial message.
+ * absence means unknown. This is not the last visible/partial message.
  */
 finalAnswer?: TurnFinalAnswer,
 /**
@@ -59,7 +59,7 @@ completionAssessment?: TurnCompletionAssessment,
 creditDelta?: string,
 /**
  * Versioned identity-backed output/context evidence and explicit request
- * classifications. Absence is legacy unknown, never a measured zero.
+ * classifications. Absence means unknown, never a measured zero.
  */
 measurementEvidence?: unknown,
 /**
@@ -83,7 +83,7 @@ machineDurationNs: number, machineDurationMs: number, exclusive: TurnTimingExclu
 modelRequests: Array<TurnTimingModelRequest>,
 /**
  * True qualifies all history-derived purpose, failure, wait-signature and
- * nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.
+ * nonprogress aggregates as retained-tail lower bounds. None means unknown.
  */
 modelRequestHistoryTruncated?: boolean,
 /**

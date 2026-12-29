@@ -16,17 +16,12 @@ pub(super) async fn resolve_launch_approval(
 ) {
     let direct_argv_analysis = async {
         if request.shell_wrapper_is_owned {
-            match request.normalization_cwd.as_ref() {
-                Some(cwd) => {
-                    prove_noprofile_powershell_direct_argv_async(
-                        &request.command_for_safety,
-                        cwd,
-                        env,
-                    )
-                    .await
-                }
-                None => None,
-            }
+            prove_noprofile_powershell_direct_argv_async(
+                &request.command_for_safety,
+                &request.normalization_cwd,
+                env,
+            )
+            .await
         } else {
             None
         }
@@ -44,14 +39,8 @@ pub(super) async fn resolve_launch_approval(
                         .create_exec_approval_requirement_for_command(ExecApprovalRequest {
                             command: proof.command_for_policy(),
                             command_for_safety: None,
-                            execution_context: request.normalization_cwd.as_deref().map(|cwd| (cwd, env)),
+                            execution_context: (&request.normalization_cwd, env),
                             approval_policy: context.turn.approval_policy.value(),
-                            permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
-                            sandbox_permissions: if request.additional_permissions_preapproved {
-                                codex_protocol::models::SandboxPermissions::UseDefault
-                            } else {
-                                request.sandbox_permissions
-                            },
                             prefix_rule: None,
                         })
                         .await,
@@ -64,14 +53,8 @@ pub(super) async fn resolve_launch_approval(
     let exec_approval_request = ExecApprovalRequest {
         command: &request.command,
         command_for_safety: Some(&request.command_for_safety),
-        execution_context: request.normalization_cwd.as_deref().map(|cwd| (cwd, env)),
+        execution_context: (&request.normalization_cwd, env),
         approval_policy: context.turn.approval_policy.value(),
-        permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
-        sandbox_permissions: if request.additional_permissions_preapproved {
-            codex_protocol::models::SandboxPermissions::UseDefault
-        } else {
-            request.sandbox_permissions
-        },
         prefix_rule: request.prefix_rule.clone(),
     };
     let original_approval = async {
@@ -117,9 +100,8 @@ pub(super) async fn resolve_launch_approval(
     let approved_powershell_direct_argv = if let (Some(proof), Some(canonical_requirement)) =
         (proven_direct_argv, canonical_exec_approval_requirement)
         && same_exec_authorization_envelope(&exec_approval_requirement, &canonical_requirement)
-        && let Some(cwd) = request.normalization_cwd.as_ref()
         && let Some(command) =
-            proof.into_command_for_state(&request.command_for_safety, cwd, env)
+            proof.into_command_for_state(&request.command_for_safety, &request.normalization_cwd, env)
     {
         Some(command)
     } else {

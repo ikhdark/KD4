@@ -96,7 +96,7 @@ pub(crate) fn matches(row: &Value, filter: &Filter) -> Result<bool, String> {
         Operator::Missing => field.is_none(),
         // Equality and contains compare JSON representations (for example,
         // 1 and 1.0 need not be equal). Relational operators instead order
-        // numeric values by magnitude. Preserve existing filter compatibility.
+        // numeric values by magnitude.
         Operator::Eq => field
             .zip(filter.value.as_ref())
             .is_some_and(|(a, b)| a == b),

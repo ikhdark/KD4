@@ -27,6 +27,7 @@ use payload_charge::payload_bytes;
 pub const EVENT_EXCEEDS_PAYLOAD_LIMIT: &str = "decoded response event exceeds the queue payload limit";
 
 pub const RESPONSE_EVENT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const _: () = assert!(RESPONSE_EVENT_QUEUE_BYTES <= u32::MAX as usize);
 
 struct QueuedEvent<E> {
     event: Result<ResponseEvent, E>,
@@ -102,7 +103,6 @@ impl EnqueueTiming {
 pub struct ResponseEventSender<E> {
     tx: mpsc::Sender<QueuedEvent<E>>,
     bytes: Arc<Semaphore>,
-    limit: usize,
     timing: Arc<EnqueueTiming>,
 }
 
@@ -117,16 +117,13 @@ pub struct ResponseEventReceiver<E> {
 pub fn response_event_channel<E>(
     capacity: usize,
 ) -> (ResponseEventSender<E>, ResponseEventReceiver<E>) {
-    let limit = RESPONSE_EVENT_QUEUE_BYTES;
-    assert!(limit > 0 && limit <= u32::MAX as usize);
     let (tx, rx) = mpsc::channel(capacity);
-    let bytes = Arc::new(Semaphore::new(limit));
+    let bytes = Arc::new(Semaphore::new(RESPONSE_EVENT_QUEUE_BYTES));
     let timing = Arc::new(EnqueueTiming::default());
     (
         ResponseEventSender {
             tx,
             bytes: bytes.clone(),
-            limit,
             timing: Arc::clone(&timing),
         },
         ResponseEventReceiver {
@@ -144,16 +141,12 @@ impl<E> Clone for ResponseEventSender<E> {
         Self {
             tx: self.tx.clone(),
             bytes: self.bytes.clone(),
-            limit: self.limit,
             timing: Arc::clone(&self.timing),
         }
     }
 }
 
 impl<E> ResponseEventSender<E> {
-    pub fn capacity(&self) -> usize {
-        self.tx.capacity()
-    }
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
@@ -172,10 +165,9 @@ impl<E> ResponseEventSender<E> {
 
     pub async fn send_charged(&self, charged: ChargedResponseEvent<E>) -> Result<(), ApiError> {
         let ChargedResponseEvent { event, payload_bytes: size, delivery_tag } = charged;
-        if size > self.limit {
+        if size > RESPONSE_EVENT_QUEUE_BYTES {
             return Err(ApiError::invalid_response(format!(
-                "decoded response event exceeds the {}-byte payload limit",
-                self.limit,
+                "decoded response event exceeds the {RESPONSE_EVENT_QUEUE_BYTES}-byte payload limit",
             )));
         }
         let started = Instant::now();
@@ -196,34 +188,6 @@ impl<E> ResponseEventSender<E> {
             event,
             payload_bytes: size,
             delivery_tag,
-            _bytes: permit,
-            enqueued_at,
-        });
-        Ok(())
-    }
-
-    pub fn try_send(&self, event: Result<ResponseEvent, E>) -> Result<(), ApiError> {
-        let size = payload_bytes(&event);
-        if size > self.limit {
-            return Err(ApiError::invalid_response(
-                EVENT_EXCEEDS_PAYLOAD_LIMIT,
-            ));
-        }
-        let permit = self
-            .bytes
-            .clone()
-            .try_acquire_many_owned(size as u32)
-            .map_err(|_| ApiError::Stream("response event queue has no byte capacity".into()))?;
-        let slot = self
-            .tx
-            .try_reserve()
-            .map_err(|_| ApiError::Stream("response event queue is full or closed".into()))?;
-        let enqueued_at = Instant::now();
-        self.timing.record(0);
-        slot.send(QueuedEvent {
-            event,
-            payload_bytes: size,
-            delivery_tag: None,
             _bytes: permit,
             enqueued_at,
         });
@@ -273,18 +237,6 @@ impl<E> ResponseEventReceiver<E> {
                 self.enqueue_timing.max_wait_ns.load(Ordering::Relaxed);
             observer(self.timing.clone());
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.rx.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.rx.is_empty()
-    }
-
-    pub async fn recv(&mut self) -> Option<Result<ResponseEvent, E>> {
-        let queued = self.rx.recv().await?;
-        Some(self.receive(queued).into_event())
     }
 
     pub fn poll_recv_charged(&mut self, cx: &mut Context<'_>) -> Poll<Option<ChargedResponseEvent<E>>> {

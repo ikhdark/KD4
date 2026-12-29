@@ -10,6 +10,7 @@ use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
+use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
@@ -83,7 +84,7 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
                 && result["outcome"] == codex_code_mode::PatchOutcome::Committed.as_str() && result["operation_id"].is_string()
                 && result["manifest"].is_array() =>
         {
-            &["operation_id", "outcome", "environment_id", "changes_exact"]
+            &["operation_id", "outcome", "changes_exact"]
         }
         (Some(false), Some(tool))
             if codex_code_mode::is_command_name(tool)
@@ -110,7 +111,6 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
         {
             &[
                 "path",
-                "environment_id",
                 "read_mode",
                 "complete",
                 "file_bytes",
@@ -122,41 +122,19 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
             if is_complete_text_read(result) =>
         {
             &[
-                "path", "environment_id", "source_sha256", "canonical_bytes", "total_lines",
+                "path", "source_sha256", "canonical_bytes", "total_lines",
                 "complete", "file_complete", "source_encoding", "module_resolution", "git_source",
             ]
         }
         (Some(false), Some("read_file"))
             if is_complete_structured_read(result) =>
         {
-            &["path", "environment_id", "source_sha256", "complete", "file_complete"]
-        }
-        (Some(true), Some(tool))
-            if effect_free_failure(&result["tool_failure"]).is_some_and(|(code, execution)| {
-                (codex_code_mode::is_read_name(tool) || tool == "list_files")
-                    && matches!(code, ToolFailureCode::InvalidInput | ToolFailureCode::Failed)
-                    && matches!(execution, ToolExecutionState::NotStarted | ToolExecutionState::Completed)
-                    || result["payload_authority"] == "requested"
-                        && code == ToolFailureCode::InvalidInput
-                        && execution == ToolExecutionState::NotStarted
-            }) && result["tool_failure"]["live_operations"].as_array().is_some_and(Vec::is_empty) =>
-        {
-            &["tool_failure", "payload_authority"]
+            &["path", "source_sha256", "complete", "file_complete"]
         }
         _ => return,
     };
     let canonical = codex_tools::CanonicalToolResult::json(result.clone());
-    // The operation-history envelope can push a plain NotFound beyond the
-    // generic spill threshold. Keep its small exact receipt in the packet
-    // rather than blocking error delivery on an artifact transaction.
-    let inline_limit = if entry["tool_name"] == "read_file"
-        && result["tool_failure"]["details"]["kind"] == "native_read_not_found"
-    {
-        4 * 1024
-    } else {
-        INLINE_RECOVERY_BYTES
-    };
-    if canonical.exact_bytes <= inline_limit {
+    if canonical.exact_bytes <= INLINE_RECOVERY_BYTES {
         return;
     }
     let mut summary: serde_json::Map<String, JsonValue> = summary_keys
@@ -175,16 +153,6 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
                 summary.insert("first_endpoints".into(), endpoints.into());
             }
         }
-    }
-    // Keep the typed cause, correction, and any actionable retry history
-    // inline. Spill only if the normal failure projection pays for the locator.
-    if entry["failed"] == true
-        && (!codex_code_mode::omit_first_failure_history(&mut summary)
-            || serde_json::to_vec(&summary).map_or(true, |bytes| {
-                (bytes.len() as u64).saturating_add(1024) >= canonical.exact_bytes
-            }))
-    {
-        return;
     }
     let Some((id, _, _)) = store_canonical_result(
         exec, entry["call_id"].as_str(), &canonical, ToolOutputArtifactId::new(), None,
@@ -259,7 +227,7 @@ fn retained_settlement(mut entry: JsonValue, dispatch_aborted: bool) -> JsonValu
     entry
 }
 
-pub(in crate::tools::code_mode) async fn settle_packet_recovery(
+pub(in crate::tools::code_mode) fn settle_packet_recovery(
     exec: &ExecContext,
     cell_id: &CellId,
     packet_ordinal: usize,
@@ -270,13 +238,9 @@ pub(in crate::tools::code_mode) async fn settle_packet_recovery(
     if !exec.session.services.code_mode_service.record_packet_recovery(
         cell_id, packet_ordinal, settlement.clone(),
     ) {
-        // Do not recreate a closed runtime cell. The already-issued
-        // artifact id resolves successful storage; failures get an
-        // explicit terminal settlement rather than permanent pending.
-        exec.session.send_event(&exec.turn,
-            codex_protocol::protocol::EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                message: format!("Settled retained result for closed Code Mode cell {cell_id}: {settlement}. Do not replay effects."),
-            })).await;
+        // The cell is closed. The model has the artifact id, and reading it tells whether the
+        // result was stored.
+        tracing::info!(%cell_id, %settlement, "nested result settled after its cell had closed");
     }
 }
 
@@ -418,7 +382,7 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
                         "outcome":recovery});
                 settle_packet_recovery(
                     &exec, &cell_id, packet_ordinal, settlement, dispatch_aborted,
-                ).await;
+                );
             }
             if let Some(parent_call_id) = source_parent {
                 let evidence_output = if result_bytes <= 4_096 {
@@ -474,7 +438,7 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
         && failure["details"]["handler_refusal"] == "powershell_syntax";
     // A rejected plan transition already describes the conflict and remedy
     // in its script error. Preserve the exact receipt without echoing it.
-    let settled_plan_refusal = tool_name == &ToolName::plain("update_plan")
+    let settled_plan_refusal = tool_name == &ToolName::plain(UPDATE_PLAN_TOOL_NAME)
         && refusal == Some((ToolFailureCode::Failed, ToolExecutionState::Completed))
         && failure["live_operations"].as_array().is_some_and(Vec::is_empty);
     let exact_recovery_for_compact_display = syntax_refusal || settled_plan_refusal;
@@ -542,7 +506,7 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
             "failed":true, "outcome":outcome});
         settle_packet_recovery(
             &retention_exec, &retention_cell, packet_ordinal, settlement, dispatch_aborted,
-        ).await;
+        );
     };
     Some(FailedDispatchRetention {
         work: retention.boxed(),

@@ -22,6 +22,7 @@ use super::run_auto_compact;
 use crate::session::turn::pending_plan::MAINTENANCE_OBSERVATION;
 
 #[instrument(target = "codex_core::session::turn", level = "trace", skip_all)]
+/// Returns true when a model transition compacted the history.
 pub(in crate::session::turn) async fn run_history_pre_sampling_compact(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -29,7 +30,7 @@ pub(in crate::session::turn) async fn run_history_pre_sampling_compact(
     check_previous_model: bool,
     completed_model_transition: &mut Option<(PreviousTurnSettings, PreviousTurnSettings)>,
     cancellation_token: &CancellationToken,
-) -> CodexResult<Option<PreSamplingCompactionReason>> {
+) -> CodexResult<bool> {
     if check_previous_model
         && maybe_run_model_transition_compact(
             sess,
@@ -40,12 +41,12 @@ pub(in crate::session::turn) async fn run_history_pre_sampling_compact(
         )
         .await?
     {
-        return Ok(Some(PreSamplingCompactionReason::ModelTransition));
+        return Ok(true);
     }
     if check_previous_model && turn_context.config.completed_tool_history_projection {
         retire_consumed_tool_outputs_before_cold_start(sess, turn_context, cancellation_token).await;
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Returns true only when both turns declare compaction compatibility hashes and they differ.
@@ -104,7 +105,6 @@ async fn maybe_run_model_transition_compact(
             .get_model_info(
                 &previous_model,
                 &config.to_models_manager_config(),
-                config.http_client_factory(),
             )
             .await?;
         turn_context.model_context_window().filter(|new_window| {
@@ -205,9 +205,4 @@ async fn validate_downshift_compaction_budget(
         )));
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::session::turn) enum PreSamplingCompactionReason {
-    ModelTransition,
 }

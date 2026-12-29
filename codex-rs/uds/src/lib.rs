@@ -19,15 +19,6 @@ pub async fn prepare_private_socket_directory(socket_dir: impl AsRef<Path>) -> I
     platform::prepare_private_socket_directory(socket_dir.as_ref()).await
 }
 
-/// Returns whether `socket_path` is an AF_UNIX socket rendezvous file.
-///
-/// Regular files, directories, links and other reparse points return `false`,
-/// as does a missing path. Despite the historical name, this does not establish
-/// that the listener is dead; callers must check liveness before removing it.
-pub async fn is_stale_socket_path(socket_path: impl AsRef<Path>) -> IoResult<bool> {
-    platform::is_stale_socket_path(socket_path.as_ref()).await
-}
-
 /// An AF_UNIX rendezvous generation pinned against rename/unlink on Windows.
 /// Deletion is authorized on this handle, never on a subsequently resolved path.
 pub struct SocketFile(std::fs::File);

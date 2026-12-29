@@ -64,8 +64,18 @@ pub struct DeclaredChange {
     pub summary: String,
 }
 
+/// Distinct current files behind the assignment's exact inputs and reported line citations.
+/// This measures acquisition at handoff, not review, execution or correctness.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReportReads {
+    pub files: usize,
+    pub whole_files: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReceiptDraft {
+    #[serde(skip)]
+    pub report_reads: Option<ReportReads>,
     pub status: AgentStatusClaim,
     pub summary: String,
     pub criterion_results: Vec<CriterionResult>,
@@ -78,16 +88,18 @@ pub struct ReceiptDraft {
     /// patches wrote. `None` when the host cannot vouch for a complete ledger.
     #[serde(skip)]
     pub host_written_paths: Option<Vec<String>>,
+    /// Populated only from the bound worker's tracker, never from receipt arguments.
+    #[serde(skip)]
+    pub host_layouts: HostLayouts,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_reads: Option<ReportReads>,
     pub assignment_id: AssignmentId,
     pub attempt_id: AttemptId,
     pub status: AgentStatusClaim,
-    /// Host admission provenance for a seal made under additive typed semantics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preserved_amendment_contract: Option<bool>,
     pub summary: String,
     pub criterion_results: Vec<CriterionResult>,
     pub declared_changes: Vec<DeclaredChange>,
@@ -95,17 +107,28 @@ pub struct AgentReceipt {
     pub blockers: Vec<String>,
     pub risks: Vec<String>,
     pub next_action: Option<String>,
-    #[serde(default)]
-    pub evidence_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_source_manifest: Option<crate::SourceManifest>,
+    #[serde(default, skip_serializing_if = "HostLayouts::is_empty")]
+    pub host_layouts: HostLayouts,
     pub sealed_at: DateTime<Utc>,
 }
 
+pub type HostLayouts = std::collections::BTreeMap<String, codex_verification::runs::Layout>;
+
+impl ReceiptDraft {
+    /// A pure source_inspection contract already has its own stronger proof.
+    pub fn needs_report_reads(&self, assignment: &Assignment, amendment: Option<&AttemptAmendment>) -> bool {
+        self.status == AgentStatusClaim::Completed && assignment.write_scope.is_empty()
+            && assignment.effective_criteria(amendment).iter()
+                .any(|row| row.evidence_policy.kind == CriterionEvidenceRequirement::ReportOnly)
+    }
+}
+
 impl AgentReceipt {
-    /// The caller supplies its current attempt, not an exact historical lookup.
+    /// The caller supplies the current attempt of the assignment.
     pub fn supports_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
         self.assignment_id == assignment.assignment_id
             && current.assignment_id == self.assignment_id
@@ -113,7 +136,6 @@ impl AgentReceipt {
             && current.sealed_at == Some(self.sealed_at)
             && !matches!(current.state, AttemptState::Abandoned | AttemptState::Violated)
             && !matches!(self.status, AgentStatusClaim::Abandoned | AgentStatusClaim::Violated)
-            && (current.amendment.is_none() || self.preserved_amendment_contract == Some(true))
     }
 
     /// Check the immutable claim against the whole current typed contract.

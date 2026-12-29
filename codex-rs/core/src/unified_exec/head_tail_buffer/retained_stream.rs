@@ -7,7 +7,7 @@ use super::display_bytes;
 use super::omitted_output_marker;
 
 /// Producer coordinates of a stream snapshot taken with
-/// `to_bytes_with_loss_notice(&[])`, so a retired process rescans it exactly.
+/// `to_bytes_with_loss_notice()`, so a retired process rescans it exactly.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct StreamLayout {
     pub(super) capture_incomplete: bool,

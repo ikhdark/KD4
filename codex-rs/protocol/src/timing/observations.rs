@@ -49,7 +49,6 @@ struct Journal {
     lanes: [Option<SynchronousLane>; 4],
     unavailable_lanes: Vec<&'static str>,
     directory: PathBuf,
-    rollover: bool,
 }
 
 const LANE_SUFFIXES: [&str; 4] = ["", "-mobile", "-lifecycle", "-request"];
@@ -75,7 +74,6 @@ struct Lane {
 #[serde(rename_all = "snake_case")]
 enum GapReason {
     RowTooLarge,
-    ByteLimit,
     RowExceedsSegmentCapacity,
     SegmentLimit,
     RowSerializationFailed,
@@ -89,7 +87,6 @@ struct LaneTarget<'a> {
     name: &'static str,
     suffix: &'static str,
     limit: usize,
-    rollover: bool,
 }
 
 fn journal() -> Option<&'static Journal> {
@@ -124,7 +121,6 @@ fn journal() -> Option<&'static Journal> {
                 })),
                 unavailable_lanes,
                 directory,
-                rollover: rollover_enabled(),
             })
         })
         .as_ref()
@@ -221,7 +217,6 @@ pub fn record_at(
         name: LANES[index],
         suffix: LANE_SUFFIXES[index],
         limit: LANE_LIMITS[index],
-        rollover: journal.rollover,
     };
     let written = lane.write(row, sequence, &receipt, &target, &journal.unavailable_lanes);
     if lane.stopped {
@@ -234,11 +229,6 @@ pub fn record_at(
 pub fn next_instance() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-fn rollover_enabled() -> bool {
-    // An explicit non-"1" value preserves the original one-segment budget.
-    std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_ROLLOVER").is_none_or(|value| value == "1")
 }
 
 fn occurrence_now() -> Option<u64> {
@@ -281,8 +271,6 @@ impl Lane {
             Some(GapReason::RowTooLarge)
         } else if self.fits(row.buffer.bytes.len(), OVERFLOW_RESERVE, target.limit) {
             None
-        } else if !target.rollover {
-            Some(GapReason::ByteLimit)
         } else if self.sequence == 0 {
             // An oversized first row cannot link a successor to an empty file.
             Some(GapReason::RowExceedsSegmentCapacity)

@@ -161,7 +161,7 @@ pub struct UpdateFileChunk {
     pub old_lines: Vec<String>,
     pub new_lines: Vec<String>,
     /// Original marker intent, retained because equal repeated lines can have
-    /// different physical endings. Empty for legacy programmatic chunks.
+    /// different physical endings.
     pub line_kinds: Vec<UpdateLineKind>,
 
     /// If set to true, `old_lines` must occur at the end of the source file.

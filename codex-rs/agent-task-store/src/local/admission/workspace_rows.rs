@@ -2,58 +2,26 @@
 
 use super::super::*;
 
-/// Marks a workspace row whose canonical-root claim was moved aside. The original
-/// root follows the row's own workspace ID, so the marker stays unique and recoverable.
-const RETIRED_FOLDED_ROOT_PREFIX: &str = "retired-folded-identity:";
-
-// Compatibility metadata for durable task identities, not a workspace scanner.
+// Ties durable task identities to their checkout; not a workspace scanner.
 pub(super) async fn ensure_task_workspace_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     repository: &RepositoryIdentity,
 ) -> StoreResult<()> {
     let now = Utc::now();
-    // Rows written before exact identities hold this root under its case-folded
-    // ID, and `canonical_root` is UNIQUE, so the exact row could never be added:
-    // every admission in that checkout failed. Move only that historical claim
-    // aside; the row and everything referencing its ID stay intact, unmerged.
-    let holder = sqlx::query_scalar::<_, String>(
-        "SELECT workspace_id FROM workspace_repositories
-         WHERE canonical_root = ? AND workspace_id <> ?",
+    // `canonical_root` is UNIQUE. Name the conflict instead of failing on the constraint.
+    let bound_elsewhere = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM workspace_repositories
+         WHERE canonical_root = ? AND workspace_id <> ?)",
     )
     .bind(&repository.canonical_path)
     .bind(&repository.workspace_id)
-    .fetch_optional(&mut **transaction)
+    .fetch_one(&mut **transaction)
     .await?;
-    if let Some(holder) = holder {
-        if !crate::scope::is_legacy_workspace_id(&repository.canonical_root, &holder) {
-            return Err(StoreError::CorruptData(format!(
-                "workspace root {} is already bound to another workspace identity",
-                repository.canonical_path
-            )));
-        }
-        let retired = sqlx::query(
-            "UPDATE workspace_repositories SET canonical_root = ?
-             WHERE workspace_id = ? AND canonical_root = ?",
-        )
-        .bind(format!(
-            "{RETIRED_FOLDED_ROOT_PREFIX}{holder}:{}",
+    if bound_elsewhere {
+        return Err(StoreError::CorruptData(format!(
+            "workspace root {} is already bound to another workspace identity",
             repository.canonical_path
-        ))
-        .bind(&holder)
-        .bind(&repository.canonical_path)
-        .execute(&mut **transaction)
-        .await?;
-        if retired.rows_affected() != 1 {
-            return Err(StoreError::CorruptData(
-                "legacy workspace root changed during retirement".to_string(),
-            ));
-        }
-        tracing::info!(
-            target: LOCAL_TRACE_TARGET,
-            legacy_workspace_id = %holder,
-            root = %repository.canonical_path,
-            "retired a case-folded legacy workspace root claim; its history is retained"
-        );
+        )));
     }
     sqlx::query(
         "INSERT INTO workspace_repositories (
@@ -83,6 +51,7 @@ pub(super) async fn ensure_task_workspace_tx(
         ));
     }
     if stored_repository_id != repository.id {
+        // A folder that became a Git repository keeps its row and gains the lineage.
         if stored_repository_id != repository.workspace_id {
             return Err(StoreError::CorruptData(
                 "workspace identity resolved to a different repository lineage".to_string(),
@@ -100,7 +69,7 @@ pub(super) async fn ensure_task_workspace_tx(
         .await?;
         if updated.rows_affected() != 1 {
             return Err(StoreError::CorruptData(
-                "legacy workspace lineage changed during upgrade".to_string(),
+                "workspace lineage changed during its update".to_string(),
             ));
         }
     }

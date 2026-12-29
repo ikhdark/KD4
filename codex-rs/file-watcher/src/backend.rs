@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-#[cfg(windows)]
 use notify::RecommendedWatcher;
 use notify::RecursiveMode;
 use notify::Watcher;
@@ -18,7 +17,6 @@ use super::FileWatcherInner;
 use super::TRACE_TARGET;
 use super::WatchState;
 use super::ingress::create_backend;
-use super::paths::path_namespaces_overlap;
 
 pub(crate) const OBSERVER_TERMINATED: &str = "filesystem observer has terminated";
 
@@ -26,29 +24,11 @@ impl FileWatcherInner {
     pub(super) fn observer_live(&self) -> bool {
         self.raw_tx.upgrade().is_some_and(|tx| !tx.is_closed())
     }
-
-    // Acquisition and post-rescan probes must agree about native coverage.
-    // Pending logical requests are scoped separately by each caller.
-    pub(super) fn coverage_needs_refresh<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a Path>,
-    ) -> bool {
-        self.needs_rebuild
-            || paths.into_iter().any(|path| {
-                #[cfg(windows)]
-                if self.native_reattach.iter().any(|root| path.starts_with(root)) {
-                    return true;
-                }
-                self.degraded_paths
-                    .iter()
-                    .any(|root| path_namespaces_overlap(root, path))
-            })
-    }
 }
 
 impl FileWatcher {
     pub(super) fn reconfigure_watch_inner<'a>(
-        inner: Option<&'a Arc<Mutex<FileWatcherInner>>>,
+        inner: &'a Mutex<FileWatcherInner>,
         path: &Path,
         next_mode: Option<RecursiveMode>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
@@ -58,25 +38,15 @@ impl FileWatcher {
     }
 
     pub(super) fn reconfigure_watches_inner<'a>(
-        inner: Option<&'a Arc<Mutex<FileWatcherInner>>>,
+        inner: &'a Mutex<FileWatcherInner>,
         modes: &HashMap<PathBuf, Option<RecursiveMode>>,
         inner_guard: &mut Option<std::sync::MutexGuard<'a, FileWatcherInner>>,
     ) -> notify::Result<()> {
         if modes.is_empty() {
             return Ok(());
         }
-        let Some(inner) = inner else {
-            return Ok(());
-        };
-        if inner_guard.is_none() {
-            let guard = inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *inner_guard = Some(guard);
-        }
-        let Some(guard) = inner_guard.as_mut() else {
-            return Ok(());
-        };
+        let guard = inner_guard
+            .get_or_insert_with(|| inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
 
         let mut changed = false;
         for (path, next_mode) in modes {
@@ -110,15 +80,12 @@ impl FileWatcher {
             .native_paths
             .iter()
             .any(|(path, mode)| effective.get(path) != Some(mode));
-        // The injected failure models stopping a native root that leaves the
-        // effective set. A mode change stages the root's replacement instead.
+        // Stop a native root exactly where that is safe. Otherwise, and for a
+        // changed mode, stage a complete replacement.
         if guard.needs_rebuild || retires_coverage {
-            #[cfg(windows)]
             let retired_in_place = modes.iter().all(|(path, mode)| {
                 mode.is_none() || guard.watched_paths.get(path) == mode.as_ref()
             }) && Self::retire_disjoint_native_paths(guard, &effective)?;
-            #[cfg(not(windows))]
-            let retired_in_place = false;
             if !retired_in_place {
                 Self::rebuild_backend(guard, &effective)?;
             }
@@ -150,7 +117,6 @@ impl FileWatcher {
     }
 
     /// Windows acknowledges exact retirement. Keep the fast path disjoint.
-    #[cfg(windows)]
     fn retire_disjoint_native_paths(
         guard: &mut FileWatcherInner,
         remaining: &HashMap<PathBuf, RecursiveMode>,
@@ -212,31 +178,23 @@ impl FileWatcher {
             .upgrade()
             .ok_or_else(|| notify::Error::generic(OBSERVER_TERMINATED))?;
         let mut watcher = create_backend(tx, Arc::clone(&guard.raw_ingress))?;
-        #[cfg(windows)]
         let mut native_ids = HashMap::with_capacity(roots.len());
         for (root, mode) in namespace_ordered_native_paths(roots) {
-            #[cfg(windows)]
             native_ids.insert(
                 root.clone(),
                 Self::watch_with_native_id(&mut watcher, &mut guard.next_native_id, root, mode)?,
             );
-            #[cfg(not(windows))]
-            watcher.watch(root, mode)?;
         }
         guard.watcher = watcher;
         guard.native_paths = roots.clone();
         guard.needs_rebuild = false;
-        #[cfg(windows)]
-        {
-            guard.native_ids = native_ids;
-            // Keep the retry obligation for surviving roots so a subscriber
-            // that already consumed a loss hint learns coverage was restored.
-            guard.native_reattach.retain(|path| roots.contains_key(path));
-        }
+        guard.native_ids = native_ids;
+        // Keep the retry obligation for surviving roots so a subscriber
+        // that already consumed a loss hint learns coverage was restored.
+        guard.native_reattach.retain(|path| roots.contains_key(path));
         Ok(())
     }
 
-    #[cfg(windows)]
     pub(super) fn queue_native_reattach(
         guard: &mut FileWatcherInner,
         lost_roots: &HashSet<&Path>,
@@ -259,7 +217,6 @@ impl FileWatcher {
         );
     }
 
-    #[cfg(windows)]
     pub(super) fn reconcile_native_reattach(
         state: &WatchState,
         guard: &mut FileWatcherInner,
@@ -312,18 +269,12 @@ impl FileWatcher {
         path: &Path,
         mode: RecursiveMode,
     ) -> notify::Result<()> {
-        #[cfg(windows)]
-        {
-            let id =
-                Self::watch_with_native_id(&mut guard.watcher, &mut guard.next_native_id, path, mode)?;
-            guard.native_ids.insert(path.to_path_buf(), id);
-            Ok(())
-        }
-        #[cfg(not(windows))]
-        guard.watcher.watch(path, mode)
+        let id =
+            Self::watch_with_native_id(&mut guard.watcher, &mut guard.next_native_id, path, mode)?;
+        guard.native_ids.insert(path.to_path_buf(), id);
+        Ok(())
     }
 
-    #[cfg(windows)]
     fn watch_with_native_id(
         watcher: &mut RecommendedWatcher,
         next_id: &mut u64,

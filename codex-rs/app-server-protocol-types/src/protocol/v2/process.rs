@@ -14,10 +14,6 @@ use super::base64_schema::ExactOutputBase64;
 pub struct ProcessTerminalSize(pub PtyTerminalSize);
 
 impl ProcessTerminalSize {
-    pub const fn new(rows: u16, cols: u16) -> Self {
-        Self(PtyTerminalSize { rows, cols })
-    }
-
     pub const fn into_inner(self) -> PtyTerminalSize {
         self.0
     }
@@ -223,7 +219,7 @@ pub struct ProcessExitedNotification {
     /// Whether `outputBytesCap` truncated stderr. Check this terminal flag even if no final delta reported truncation.
     pub stderr_cap_reached: bool,
     /// Exact undelivered stdout suffix, appended after streamed raw deltas.
-    /// When present use these bytes, not the lossy legacy text projection.
+    /// When present use these bytes, not the lossy text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional)]

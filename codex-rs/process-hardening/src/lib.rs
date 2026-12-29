@@ -1,20 +1,9 @@
 mod execution_speed;
+mod standard_handles;
+mod windows_cache_preference;
 
 pub use execution_speed::disable_execution_speed_throttling;
-
-/// Applies startup process hardening before runtime threads are created.
-///
-/// # Safety
-/// Call during single-threaded startup.
-pub unsafe fn pre_main_hardening() {
-    harden_process();
-}
-
-/// Applies native process policy without mutating the environment.
-pub fn harden_process() {
-    #[cfg(windows)]
-    pre_main_hardening_windows();
-}
+pub use standard_handles::stop_standard_handle_inheritance;
 
 /// Result of [`prefer_largest_last_level_cache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +15,8 @@ pub enum LastLevelCachePreference {
         cache_bytes: u64,
     },
     /// Nothing changed: a single or uniform last-level cache, an existing
-    /// affinity or CPU Set restriction, an unavailable cache domain, an
-    /// unsupported topology, or a non-Windows platform.
+    /// affinity or CPU Set restriction, an unavailable cache domain, or an
+    /// unsupported topology.
     NotApplicable,
 }
 
@@ -42,23 +31,7 @@ pub enum LastLevelCachePreference {
 /// process affinity mask or existing CPU Set assignment is left untouched, as
 /// is every system whose last-level caches are uniform. If any processor in
 /// the chosen cache domain is unavailable, leave scheduling to Windows rather
-/// than restricting the process to the remaining subset. Other platforms are
-/// unchanged.
+/// than restricting the process to the remaining subset.
 pub fn prefer_largest_last_level_cache() -> std::io::Result<LastLevelCachePreference> {
-    #[cfg(windows)]
-    {
-        windows_cache_preference::prefer_largest_last_level_cache()
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(LastLevelCachePreference::NotApplicable)
-    }
-}
-
-#[cfg(windows)]
-mod windows_cache_preference;
-
-#[cfg(windows)]
-pub(crate) fn pre_main_hardening_windows() {
-    // TODO(mbolin): Perform the appropriate configuration for Windows.
+    windows_cache_preference::prefer_largest_last_level_cache()
 }

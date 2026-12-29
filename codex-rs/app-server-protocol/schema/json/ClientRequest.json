@@ -5,13 +5,6 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
-    "AddCreditsNudgeCreditType": {
-      "enum": [
-        "credits",
-        "usage_limit"
-      ],
-      "type": "string"
-    },
     "AdditionalContextEntry": {
       "properties": {
         "kind": {
@@ -429,7 +422,7 @@
         "processId": {
           "allOf": [
             {
-              "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+              "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write` and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
               "type": [
                 "string",
                 "null"
@@ -476,28 +469,6 @@
       },
       "required": [
         "command"
-      ],
-      "type": "object"
-    },
-    "CommandExecResizeParams": {
-      "description": "Resize a running PTY-backed `command/exec` session.",
-      "properties": {
-        "processId": {
-          "description": "Client-supplied, connection-scoped `processId` from the original `command/exec` request.",
-          "type": "string"
-        },
-        "size": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/PtyTerminalSize"
-            }
-          ],
-          "description": "New PTY size in character cells."
-        }
-      },
-      "required": [
-        "processId",
-        "size"
       ],
       "type": "object"
     },
@@ -626,18 +597,6 @@
           "description": "Optional working directory to resolve project config layers. If specified, return the effective config as seen from that directory (i.e., including any project layers between `cwd` and the project/repo root).",
           "type": [
             "string",
-            "null"
-          ]
-        },
-        "explainPaths": {
-          "description": "Explain 1–16 dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 16,
-          "minItems": 1,
-          "type": [
-            "array",
             "null"
           ]
         },
@@ -866,7 +825,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -892,7 +851,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -925,7 +884,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -964,7 +923,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1034,7 +993,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1076,7 +1035,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1122,7 +1081,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1170,7 +1129,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1223,7 +1182,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1278,7 +1237,7 @@
             {
               "anyOf": [
                 {
-                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
                 },
                 {
                   "pattern": "^[Ff][Ii][Ll][Ee]:"
@@ -1624,7 +1583,7 @@
               "type": "null"
             }
           ],
-          "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full` for compatibility. Use `toolsOnly` if resources and resource templates are not needed."
+          "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full`. Use `toolsOnly` if resources and resource templates are not needed."
         },
         "limit": {
           "description": "Maximum servers per page, from 0 to 100. Omission or null means 100; zero is accepted as a one-server page so pagination still makes progress.",
@@ -1838,7 +1797,7 @@
       "type": "string"
     },
     "MessagePhase": {
-      "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models.",
+      "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and judge by position in the turn.",
       "oneOf": [
         {
           "description": "Mid-turn assistant text (for example preamble/progress narration).\n\nAdditional tool calls or assistant output may follow before turn completion.",
@@ -1978,7 +1937,7 @@
               ]
             },
             {
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -2020,19 +1979,9 @@
             },
             {
               "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
-          ]
-        },
-        "installSuggestionPluginNames": {
-          "description": "Additional uninstalled plugin names that should be returned when present locally. This is used by mention surfaces that intentionally expose install entrypoints.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
           ]
         }
       },
@@ -2064,20 +2013,13 @@
             },
             {
               "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           ]
         },
-        "forceRefetch": {
-          "description": "Refresh the global remote directory rather than serving a cached snapshot.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "marketplaceKinds": {
-          "description": "Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus the default remote catalog when backend authentication is available.",
+          "description": "Optional marketplace kind filter. When omitted, only local marketplaces are queried.",
           "items": {
             "$ref": "#/definitions/PluginListMarketplaceKind"
           },
@@ -2129,7 +2071,7 @@
               ]
             },
             {
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -2153,19 +2095,6 @@
           }
         }
       },
-      "type": "object"
-    },
-    "PluginShareCheckoutParams": {
-      "properties": {
-        "remotePluginId": {
-          "minLength": 1,
-          "pattern": "^[A-Za-z0-9_~-]+$",
-          "type": "string"
-        }
-      },
-      "required": [
-        "remotePluginId"
-      ],
       "type": "object"
     },
     "PluginShareDeleteParams": {
@@ -2221,7 +2150,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             },
             {
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         },
@@ -2532,20 +2461,13 @@
             },
             {
               "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
                 "type": "string"
               },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
             }
           ]
         }
@@ -3352,61 +3274,6 @@
         }
       ]
     },
-    "SelectedCapabilityRoot": {
-      "additionalProperties": false,
-      "description": "A user-selected local root that can expose one or more runtime capabilities.",
-      "properties": {
-        "id": {
-          "description": "Stable identifier supplied by the capability selection platform.",
-          "type": "string"
-        },
-        "path": {
-          "allOf": [
-            {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/AbsolutePathBuf"
-                }
-              ],
-              "description": "Absolute path on the Windows host."
-            },
-            {
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-            }
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "path"
-      ],
-      "type": "object"
-    },
-    "SendAddCreditsNudgeEmailParams": {
-      "properties": {
-        "creditType": {
-          "$ref": "#/definitions/AddCreditsNudgeCreditType"
-        }
-      },
-      "required": [
-        "creditType"
-      ],
-      "type": "object"
-    },
     "SortDirection": {
       "enum": [
         "asc",
@@ -3539,24 +3406,6 @@
       ],
       "type": "object"
     },
-    "ThreadDecrementElicitationParams": {
-      "description": "Parameters for `thread/decrementElicitation`.",
-      "properties": {
-        "leaseId": {
-          "description": "`leaseId` returned by the successful increment on this same connection.",
-          "type": "string"
-        },
-        "threadId": {
-          "description": "Thread on which the lease was acquired.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "leaseId",
-        "threadId"
-      ],
-      "type": "object"
-    },
     "ThreadDeleteParams": {
       "properties": {
         "archivedOnly": {
@@ -3670,7 +3519,7 @@
             },
             {
               "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           ]
@@ -3708,24 +3557,6 @@
             }
           ],
           "description": "Optional client-supplied analytics source classification for this forked thread."
-        }
-      },
-      "required": [
-        "threadId"
-      ],
-      "type": "object"
-    },
-    "ThreadIncrementElicitationParams": {
-      "description": "Parameters for `thread/incrementElicitation`.",
-      "properties": {
-        "holdDispatch": {
-          "default": false,
-          "description": "Also hold new tool handler admissions until this lease is released.",
-          "type": "boolean"
-        },
-        "threadId": {
-          "description": "Thread on which a connection-owned out-of-band elicitation lease should be acquired. A new request acquires a distinct lease. If the result cannot be recovered, close the logical connection to release its leases before trying again.",
-          "type": "string"
         }
       },
       "required": [
@@ -4316,7 +4147,7 @@
           ]
         },
         "omitEchoedInput": {
-          "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",
+          "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Omitted, null or false echoes the input.",
           "type": [
             "boolean",
             "null"
@@ -4644,7 +4475,7 @@
             },
             {
               "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           ]
@@ -4679,7 +4510,7 @@
       "type": "object"
     },
     "ThreadRollbackParams": {
-      "description": "Deprecated: `thread/rollback`.",
+      "description": "Drops the newest instruction turns of a thread.",
       "properties": {
         "expectedTurnId": {
           "allOf": [
@@ -4831,9 +4662,7 @@
         "appServer",
         "custom",
         "subAgent",
-        "subAgentCompact",
         "subAgentThreadSpawn",
-        "subAgentOther",
         "unknown"
       ],
       "type": "string"
@@ -4937,7 +4766,7 @@
             },
             {
               "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           ]
@@ -4954,16 +4783,6 @@
               "type": "dangerFullAccess"
             },
             null
-          ]
-        },
-        "selectedCapabilityRoots": {
-          "description": "Capability roots selected for this thread by the hosting platform.",
-          "items": {
-            "$ref": "#/definitions/SelectedCapabilityRoot"
-          },
-          "type": [
-            "array",
-            "null"
           ]
         },
         "serviceName": {
@@ -5412,7 +5231,7 @@
             },
             {
               "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
               }
             }
           ]
@@ -5797,7 +5616,6 @@
       "type": "object"
     },
     {
-      "description": "NEW APIs",
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"
@@ -5939,56 +5757,6 @@
         "params"
       ],
       "title": "Thread/unsubscribeRequest",
-      "type": "object"
-    },
-    {
-      "description": "Acquire a connection-owned out-of-band elicitation lease for the thread.\n\nThis is used by external helpers to pause timeout accounting while a user approval or other elicitation is pending outside the app-server request flow. The response token can only be released by this connection.",
-      "properties": {
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "enum": [
-            "thread/incrementElicitation"
-          ],
-          "title": "Thread/incrementElicitationRequestMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/ThreadIncrementElicitationParams"
-        }
-      },
-      "required": [
-        "id",
-        "method",
-        "params"
-      ],
-      "title": "Thread/incrementElicitationRequest",
-      "type": "object"
-    },
-    {
-      "description": "Idempotently release a connection-owned out-of-band elicitation lease.\n\nThe caller must provide the server-issued lease token. When the count reaches zero, timeout accounting resumes for the thread.",
-      "properties": {
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "enum": [
-            "thread/decrementElicitation"
-          ],
-          "title": "Thread/decrementElicitationRequestMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/ThreadDecrementElicitationParams"
-        }
-      },
-      "required": [
-        "id",
-        "method",
-        "params"
-      ],
-      "title": "Thread/decrementElicitationRequest",
       "type": "object"
     },
     {
@@ -7007,30 +6775,6 @@
         },
         "method": {
           "enum": [
-            "plugin/share/checkout"
-          ],
-          "title": "Plugin/share/checkoutRequestMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/PluginShareCheckoutParams"
-        }
-      },
-      "required": [
-        "id",
-        "method",
-        "params"
-      ],
-      "title": "Plugin/share/checkoutRequest",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "enum": [
             "plugin/share/delete"
           ],
           "title": "Plugin/share/deleteRequestMethod",
@@ -7948,61 +7692,6 @@
       "type": "object"
     },
     {
-      "properties": {
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "enum": [
-            "account/workspaceMessages/read"
-          ],
-          "title": "Account/workspaceMessages/readRequestMethod",
-          "type": "string"
-        },
-        "params": {
-          "anyOf": [
-            {
-              "type": "null"
-            },
-            {
-              "maxProperties": 0,
-              "type": "object"
-            }
-          ]
-        }
-      },
-      "required": [
-        "id",
-        "method"
-      ],
-      "title": "Account/workspaceMessages/readRequest",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "enum": [
-            "account/sendAddCreditsNudgeEmail"
-          ],
-          "title": "Account/sendAddCreditsNudgeEmailRequestMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/SendAddCreditsNudgeEmailParams"
-        }
-      },
-      "required": [
-        "id",
-        "method",
-        "params"
-      ],
-      "title": "Account/sendAddCreditsNudgeEmailRequest",
-      "type": "object"
-    },
-    {
       "description": "Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.",
       "properties": {
         "id": {
@@ -8075,31 +7764,6 @@
         "params"
       ],
       "title": "Command/exec/terminateRequest",
-      "type": "object"
-    },
-    {
-      "description": "Resize a running PTY-backed `command/exec` session by client-supplied `processId`.",
-      "properties": {
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "enum": [
-            "command/exec/resize"
-          ],
-          "title": "Command/exec/resizeRequestMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/CommandExecResizeParams"
-        }
-      },
-      "required": [
-        "id",
-        "method",
-        "params"
-      ],
-      "title": "Command/exec/resizeRequest",
       "type": "object"
     },
     {

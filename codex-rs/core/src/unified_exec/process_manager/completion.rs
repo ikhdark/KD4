@@ -34,12 +34,13 @@ pub(super) fn process_response(
 ) -> ExecCommandToolOutput {
     ExecCommandToolOutput {
         environment_receipt: process.environment_receipt(),
-        validation: process.validation(),
+        checks: process.checks().cloned(),
         event_call_id,
         chunk_id: generate_chunk_id(),
         wall_time,
         truncation_policy,
         max_output_tokens,
+        quiet_on_success: false,
         exit_code,
         process_exited,
         search_no_match: classified_search && exit_code == Some(1),
@@ -53,15 +54,12 @@ pub(super) fn process_response(
         collector_complete: None,
         stream_ranges: None,
         stream_chunks: None,
-        quiet_on_success: false,
         original_token_count: None,
         hook_command: None,
         tool_cwd: None,
         raw_output_artifact: None,
         repair_notice: None,
         end_publication: None,
-        validation_receipt_id: None,
-        criterion_evidence: None,
         pending_deferred_completions: Vec::new(),
     }
 }
@@ -253,7 +251,6 @@ impl UnifiedExecProcessManager {
             response.process_id = None;
             response.session_capabilities = process.shutdown_status().map(|_| process.session_capabilities(tty));
             response.process_output = terminal_output;
-            process.attach_native_validation_proof(response);
             store.retire(id, response);
         }
     }
@@ -268,7 +265,7 @@ impl UnifiedExecProcessManager {
         max_output_tokens: Option<usize>,
     ) -> Option<ExecCommandToolOutput> {
         let entry = {
-            let store = self.process_store.try_lock().ok()?;
+            let mut store = self.process_store.try_lock().ok()?;
             if let Some(entry) = store.processes.get(&process_id) {
                 if entry.process.incarnation() != incarnation
                     || entry.initial_exec_command_active.load(Ordering::Acquire)
@@ -280,10 +277,11 @@ impl UnifiedExecProcessManager {
                 if store.issued_process_incarnation(process_id) != Some(incarnation) {
                     return None;
                 }
-                let (_, response, _) = store.finished.iter().find(|(id, _, _)| *id == process_id)?;
+                let finished = store.finished.iter_mut().find(|finished| finished.id == process_id)?;
+                finished.announced = true;
                 // Replay the lifecycle facts without re-delivering consumed
                 // output; the finished cache already cleared those ranges.
-                let mut response = response.clone();
+                let mut response = finished.response.clone();
                 response.truncation_policy = truncation_policy;
                 response.max_output_tokens = max_output_tokens;
                 return Some(response);
@@ -310,7 +308,7 @@ impl UnifiedExecProcessManager {
         // This recovery response carries process lifetime, not handler
         // elapsed. End-to-end comparisons use codex.exec.handler_completed.
         let wall_time = snapshot.process_duration.unwrap_or_default();
-        let mut response = ExecCommandToolOutput {
+        let response = ExecCommandToolOutput {
             stream_chunks: snapshot.stream_chunks(stream_ranges.as_ref()),
             process_output: Some(snapshot), error: process.failure_message(),
             original_token_count: Some(approx_token_count(&String::from_utf8_lossy(&raw_output))),
@@ -331,8 +329,10 @@ impl UnifiedExecProcessManager {
             )
         };
         buffer.acknowledge_pending_output();
-        process.attach_native_validation_proof(&mut response);
         store.retire(process_id, &response);
+        if let Some(finished) = store.finished.back_mut() {
+            finished.announced = true;
+        }
         Some(response)
     }
 

@@ -22,9 +22,6 @@ use crate::request_processors::invalid_request;
 use super::super::TurnRequestProcessor;
 use super::uncertain_submission;
 
-// Bound a re-sent start's wait for the start it repeats to reach core.
-const TURN_START_RESEND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
 impl TurnRequestProcessor {
     pub(in crate::request_processors) async fn replay_turn_start(
         &self,
@@ -46,7 +43,7 @@ impl TurnRequestProcessor {
         client_submission: Option<(&str, &str)>,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
         self.thread_state_manager
-            .wait_turn_start_answered(thread_id, &turn_id, TURN_START_RESEND_WAIT_TIMEOUT)
+            .wait_turn_start_answered(thread_id, &turn_id)
             .await;
         let turn = self.reconcile_turn_start(thread_id, thread, &turn_id).await
             .map_err(|error| uncertain_submission(error, Some(&turn_id)))?;
@@ -130,7 +127,7 @@ async fn recorded_turn_error(thread: &CodexThread, turn_id: &str) -> Option<Opti
         }
     };
     // Replay assigns an error to the turn that is open at its position, but another submission
-    // can be refused meanwhile. Records of older builds do not name an owner.
+    // can be refused meanwhile. A record without an owner is kept.
     let items = history.items.iter().enumerate().filter(|(index, item)| {
         !matches!(item, RolloutItem::EventMsg(EventMsg::Error(_)))
             || history

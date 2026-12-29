@@ -13,28 +13,18 @@ pub(crate) use host_observation::NO_COMPLETION_DIAGNOSTICS;
 pub(crate) use host_observation::completion_diagnostics_from_task;
 use crate::agent::receipt_text::receipt_error_status;
 use host_observation::terminal_host_observation;
-use host_observation::terminal_host_observation_summary;
-use host_observation::without_host_observation;
-
-/// Projects the durable typed-task outcome used by parent notifications.
-pub(crate) fn agent_status_from_task(
-    task: &AgentTask,
-    observed_status: Option<(codex_agent_task_store::AttemptId, &AgentStatus)>,
-) -> Option<AgentStatus> {
-    agent_status_and_handoff_from_task(task, observed_status).map(|(status, _)| status)
-}
 
 /// A current, admitted attempt with no loaded actor and no receipt can still
 /// accept work. Do not project it as nonexistent or as a terminal notification.
 pub(crate) fn cold_agent_status_from_task(task: &AgentTask) -> Option<AgentStatus> {
-    agent_status_from_task(task, None).or_else(|| {
+    agent_status_and_handoff_from_task(task, None).map(|(status, _)| status).or_else(|| {
         (task.receipt.is_none() && !task.current_attempt.state.is_terminal())
             .then_some(AgentStatus::Interrupted)
     })
 }
 
-/// Needs intervention, not a failure of the worker's turn. Keep the legacy
-/// AgentStatus projection for wire clients; the completion envelope has the
+/// Needs intervention, not a failure of the worker's turn. Wire clients read
+/// the AgentStatus projection; the completion envelope has the
 /// authoritative disposition from the same attempt as the projected report.
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,9 +103,7 @@ fn agent_status_from_task_inner(
     if receipt.attempt_id != task.current_attempt.attempt_id {
         return None;
     }
-    // Strip legacy host decorations without altering the authored report.
-    let host_observation = terminal_host_observation_summary(task);
-    let receipt_summary = without_host_observation(&receipt.summary, host_observation);
+    let receipt_summary = receipt.summary.as_str();
     let needs_main = task.current_attempt.state == codex_agent_task_store::AttemptState::NeedsMain;
     if receipt.status == AgentStatusClaim::Completed && needs_main {
         return Some((
@@ -129,16 +117,9 @@ fn agent_status_from_task_inner(
     match receipt.status {
         AgentStatusClaim::Completed => {
             let status = match observed_status {
-                Some(AgentStatus::CompletedWithSurface { last_agent_message, surfaced_result }) => {
-                    AgentStatus::CompletedWithSurface {
-                        last_agent_message: last_agent_message.as_deref()
-                            .map(|message| without_host_observation(message, host_observation).to_string()),
-                        surfaced_result: surfaced_result.clone(),
-                    }
+                Some(status @ (AgentStatus::CompletedWithSurface { .. } | AgentStatus::Completed(Some(_)))) => {
+                    status.clone()
                 }
-                Some(AgentStatus::Completed(Some(message))) => AgentStatus::Completed(Some(
-                    without_host_observation(message, host_observation).to_string(),
-                )),
                 _ => AgentStatus::Completed(Some(receipt_summary.to_string())),
             };
             Some((status, None))

@@ -6,10 +6,11 @@ pub mod bash;
 pub mod cmd_lexer;
 pub(crate) mod command_safety;
 pub mod git;
+pub mod launch;
 pub mod parse_command;
 pub mod powershell;
-pub mod validation;
 mod quoting;
+mod script_commands;
 
 pub use command_safety::is_dangerous_command;
 pub use command_safety::is_safe_command;

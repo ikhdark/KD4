@@ -40,23 +40,22 @@ fn unchanged_wait_receipt(
     let resource_identity_hash = hex::encode(Sha256::digest(
         format!("code-mode-cell\0{}", cell_id.as_str()).as_bytes(),
     ));
-    TurnTimingDeterministicContinuationReceipt {
-        class: DeterministicContinuationClass::UnchangedWait,
-        wire_identity: String::new(),
+    TurnTimingDeterministicContinuationReceipt::new(
+        DeterministicContinuationClass::UnchangedWait,
         resource_identity_hash,
         // Cell ids are allocated from a never-reused lifecycle namespace by
         // the code-mode owner. Pair that lifecycle identity with its running
         // phase instead of reporting one constant revision for every cell.
-        state_revision: hex::encode(Sha256::digest(format!(
+        hex::encode(Sha256::digest(format!(
             "code-mode-cell-lifecycle\0{}\0running",
             cell_id.as_str()
         ))),
-        host_action: DeterministicContinuationHostAction::AwaitStateChange,
-        action_bounds_hash: hex::encode(Sha256::digest(
+        DeterministicContinuationHostAction::AwaitStateChange,
+        hex::encode(Sha256::digest(
             b"operation-lifetime:cell-terminal-or-turn-cancellation",
         )),
         suppressed_continuation_count,
-    }
+    )
 }
 
 pub(in crate::tools::code_mode) fn attach_drained_wait_evidence(

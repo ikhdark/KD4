@@ -44,9 +44,8 @@ outcome?: string, generationIndex: number | null, acceptedAtMs: number | null, f
  */
 outputCollectedAtMs: number | null, processSpawnedAtMs: number | null, processExitedAtMs: number | null,
 /**
- * Historical relay-completion boundary. This predates persistence timing
- * and therefore does not prove that the output reached conversation
- * history or the rollout recorder.
+ * The relay finished with the output. This does not prove that the output
+ * reached conversation history or the rollout recorder.
  */
 deliveredAtMs: number | null,
 /**
@@ -64,17 +63,7 @@ modelResumedAtMs: number | null,
  * Monotonic latency from the host proving that sampling is unblocked to
  * the provider request reaching its transport dispatch boundary.
  */
-readyToSampleToDispatchNs: number | null, itemToFirstPollMs: number | null, parallelGateWaitMs: number | null, authorizationStateCoordinationMs: number | null, handlerDurationMs: number | null, workspaceEvidenceBeforeMs: number | null,
-/**
- * Whether the pre-handler workspace identity came from the latest
- * authoritative capture instead of running a fresh capture.
- */
-workspaceEvidenceBeforeCacheHit: boolean | null,
-/**
- * Git dependencies that crossed the bounded capture deadline during a
- * fresh pre-handler workspace capture.
- */
-workspaceEvidenceBeforeTimedOutGitDependencies: Array<string>, workspaceEvidenceAfterMs: number | null, preToolHookMs: number | null, postToolHookMs: number | null, outputProjectionMs: number | null, historyPersistenceMs: number | null, postHandlerMs: number | null, totalDurationMs: number | null, eager: boolean, processAliveAtDelivery: boolean,
+readyToSampleToDispatchNs: number | null, itemToFirstPollMs: number | null, parallelGateWaitMs: number | null, authorizationStateCoordinationMs: number | null, handlerDurationMs: number | null, workspaceEvidenceAfterMs: number | null, preToolHookMs: number | null, postToolHookMs: number | null, outputProjectionMs: number | null, historyPersistenceMs: number | null, postHandlerMs: number | null, totalDurationMs: number | null, eager: boolean, processAliveAtDelivery: boolean,
 /**
  * The exec handler reached its post-cleanup process-store observation.
  */
@@ -89,7 +78,7 @@ backgroundProcessExpected: boolean,
  */
 runningProcessAfterCleanup: boolean,
 /**
- * Exact event-site lifecycle records. Older timestamp fields remain as
- * compatibility projections of these boundaries.
+ * Exact event-site lifecycle records. The timestamp fields above
+ * are the same boundaries, one value each.
  */
 lifecycleEvents: Array<TurnTimingToolLifecycleEvent>, timerWaits: Array<ToolLifecycleTimerWait>, retryCount: number, reentryCount: number, nextSampleBlockReason: NextSampleBlockReason, };

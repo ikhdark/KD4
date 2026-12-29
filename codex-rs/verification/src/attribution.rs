@@ -3,7 +3,6 @@
 mod intervals;
 mod recovery;
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -14,7 +13,7 @@ use intervals::Tick;
 use intervals::timestamp;
 
 type Turn<'a> = (&'a str, &'a str);
-type Scope<'a> = (Option<u64>, Turn<'a>);
+type Scope<'a> = (u64, Turn<'a>);
 type Identity<'a> = (Scope<'a>, &'a str);
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -65,7 +64,6 @@ fn rows<'a>(population: &'a Value, field: &str) -> &'a [Value] {
 fn collect<'a>(
     rows: &'a [Value],
     kind: Option<Lane>,
-    sources: &BTreeMap<Turn<'a>, BTreeSet<u64>>,
 ) -> (Vec<Event<'a>>, Value) {
     let mut seen = BTreeSet::new();
     let mut duplicate = BTreeSet::new();
@@ -77,17 +75,9 @@ fn collect<'a>(
             invalid_identity += 1;
             continue;
         };
-        // Legacy attempt/stage rows need not carry the file index. Never guess
-        // between two recordings of the same turn.
-        let source = match row["source"].as_u64() {
-            Some(source) => Some(source),
-            None if row["source"].is_null() && sources.get(&turn).is_none_or(|s| s.len() == 1) => {
-                sources.get(&turn).and_then(|s| s.first().copied())
-            }
-            None => {
-                invalid_identity += 1;
-                continue;
-            }
+        let Some(source) = row["source"].as_u64() else {
+            invalid_identity += 1;
+            continue;
         };
         let lane = match kind {
             Some(lane) => lane,
@@ -138,19 +128,11 @@ fn collect<'a>(
 /// Analyze normalized, physically dispatched attempts, terminal commands and
 /// positioned stages. No inference of dispatch from pre-send markers or elapsed gaps.
 pub fn analyze(population: &Value) -> Value {
-    let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
-    for field in ["commands", "requests", "stages"] {
-        for row in rows(population, field) {
-            if let (Some(turn), Some(source)) = (turn(row), row["source"].as_u64()) {
-                sources.entry(turn).or_default().insert(source);
-            }
-        }
-    }
     let (commands, command_coverage) =
-        collect(rows(population, "commands"), Some(Lane::Command), &sources);
+        collect(rows(population, "commands"), Some(Lane::Command));
     let (requests, request_coverage) =
-        collect(rows(population, "requests"), Some(Lane::Request), &sources);
-    let (stages, stage_coverage) = collect(rows(population, "stages"), None, &sources);
+        collect(rows(population, "requests"), Some(Lane::Request));
+    let (stages, stage_coverage) = collect(rows(population, "stages"), None);
     let absent: Vec<_> = ["commands", "requests", "stages"]
         .into_iter()
         .filter(|field| !population[*field].is_array())

@@ -288,7 +288,7 @@ impl TurnTimingStateInner {
             self.attributed_client_union_ns =
                 self.attributed_client_union_ns.saturating_add(elapsed_ns);
         }
-        self.legacy.advance(now_ns);
+        self.sampling_profile.advance(now_ns);
     }
 
     fn add_unions(&mut self, elapsed_ns: u128) {

@@ -12,9 +12,7 @@ use crate::plan_store::PlanState;
 use crate::plan_store::PlanStatusUpdate;
 use crate::plan_store::PlanStepArg;
 use crate::plan_store::PlanStore;
-use crate::plan_store::SupersededStep;
 use crate::plan_store::checklist::step_id_matches;
-use crate::plan_store::checklist_completion_authority;
 use crate::plan_store::repair_rows::PlanRepairRows;
 use crate::plan_store::repair_rows::quoted_step;
 
@@ -26,11 +24,11 @@ impl PlanStore {
         statuses: Option<&[PlanStatusUpdate]>,
         inventory: Option<&InventoryUpdate>,
         resolve: &[String],
-        superseded: &[SupersededStep],
+        withdrawn: &[String],
     ) -> serde_json::Value {
         let requested_steps = replacement.into_iter().flatten()
             .flat_map(|row| row.continues.iter().map(String::as_str))
-            .chain(superseded.iter().map(|row| row.step_id.as_str()))
+            .chain(withdrawn.iter().map(String::as_str))
             .collect::<HashSet<_>>();
         let resolved = resolve.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let statuses = statuses.unwrap_or_default();
@@ -50,9 +48,8 @@ impl PlanStore {
                 ))
                 || (activates && row.status == StepStatus::InProgress);
             if is_requested || replacement.is_some() {
-                let version = state.lineage.step_revision(&id);
                 let mut view = serde_json::json!({
-                    "index": index, "step_id": id, "step_revision": version, "status": row.status,
+                    "index": index, "step_id": id, "status": row.status,
                 });
                 if row.step.len() <= 160 {
                     view["step"] = serde_json::json!(row.step);
@@ -70,12 +67,12 @@ impl PlanStore {
         }
         let mut obligations = PlanRepairRows::default();
         let mut requested = resolved;
-        requested.extend(superseded.iter().map(|row| row.step_id.as_str()));
+        requested.extend(withdrawn.iter().map(String::as_str));
         for id in &requested {
             if let Some(row) = state.lineage.requirements.get(*id) {
                 obligations.push(serde_json::json!({
                     "id": id, "status": row.status, "source": row.source,
-                    "superseded": state.lineage.authorized_supersession(id).is_some(),
+                    "withdrawn": state.lineage.is_withdrawn(id),
                 }));
             }
         }
@@ -96,7 +93,7 @@ impl PlanStore {
                     let disposition = item.disposition.as_ref()
                         .map(|value| item.display_disposition(&key, value));
                     obligations.push(serde_json::json!({
-                        "inventory_id": id, "active": state.lineage.authorized_supersession(&key).is_none(), "status": row.status,
+                        "inventory_id": id, "active": !state.lineage.is_withdrawn(&key), "status": row.status,
                         "disposition_status": disposition.as_ref().map(|(status, _)| status),
                         "evidence_scope": disposition.map(|(_, scope)| scope),
                     }));
@@ -130,12 +127,11 @@ impl PlanStore {
             "repair_steps_omitted": steps.omitted, "other_steps_omitted": other_steps.omitted,
             "obligations": {
                 "unresolved_count": summary.unresolved.len(),
-                "completed": summary.completed, "superseded": summary.superseded,
+                "completed": summary.completed, "withdrawn": summary.withdrawn,
                 "requested": obligations.rows, "requested_omitted": obligations.omitted,
                 "carried": carried.rows, "carried_omitted": carried.omitted,
                 "other_open_ids": other_open.rows, "other_open_omitted": other_open.omitted,
             },
-            "completion_authority": checklist_completion_authority(),
         })
     }
 }

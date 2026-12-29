@@ -1,4 +1,4 @@
-use codex_protocol::validation::NONBLANK_TEXT_SCHEMA_PATTERN;
+use codex_protocol::nonblank_text::NONBLANK_TEXT_SCHEMA_PATTERN;
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 

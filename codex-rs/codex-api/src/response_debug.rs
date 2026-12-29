@@ -1,12 +1,11 @@
 //! Owns what telemetry may say about a failed response: request identities and an error label.
 
 use crate::X_OPENAI_AUTHORIZATION_ERROR_HEADER;
+use crate::api_bridge::CF_RAY_HEADER;
 use crate::api_bridge::extract_x_error_json_code;
 use crate::error::ApiError;
 use crate::requests::headers::request_id;
 use codex_http_client::TransportError;
-
-const CF_RAY_HEADER: &str = "cf-ray";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ResponseDebugContext {
@@ -49,7 +48,6 @@ pub fn extract_response_debug_context_from_api_error(error: &ApiError) -> Respon
 pub fn telemetry_transport_error_message(error: &TransportError) -> String {
     match error {
         TransportError::Http { status, .. } => format!("http {}", status.as_u16()),
-        TransportError::RetryLimit => "retry limit reached".to_string(),
         TransportError::Timeout => "timeout".to_string(),
         TransportError::ConnectionTimeout => "connection establishment timeout".to_string(),
         TransportError::Connection(err) => err.to_string(),
@@ -63,7 +61,6 @@ pub fn telemetry_transport_error_message(error: &TransportError) -> String {
 pub fn telemetry_api_error_message(error: &ApiError) -> String {
     match error {
         ApiError::Transport(transport) => telemetry_transport_error_message(transport),
-        ApiError::Api { status, .. } => format!("api error {}", status.as_u16()),
         ApiError::Stream(err) | ApiError::WebsocketStreamInterrupted(err) => err.to_string(),
         ApiError::WebsocketConnect(_) => "websocket connection failed".to_string(),
         ApiError::WebsocketClosed { code, .. } => format!("websocket closed: {code:?}"),

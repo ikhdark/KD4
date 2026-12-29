@@ -24,18 +24,16 @@ impl Session {
             thread_settings: ThreadSettingsSnapshot {
                 model: snapshot.model,
                 model_provider_id: OPENAI_PROVIDER_ID.to_owned(),
-                service_tier: Some(snapshot.service_tier),
+                service_tier: snapshot.service_tier,
                 developer_instructions: Some(snapshot.developer_instructions),
                 approval_policy: snapshot.approval_policy,
-                permission_profile: snapshot.permission_profile,
-                active_permission_profile: Some(snapshot.active_permission_profile),
-                workspace_roots: Some(snapshot.workspace_roots),
-                profile_workspace_roots: Some(snapshot.profile_workspace_roots),
-                windows_sandbox_level: Some(snapshot.windows_sandbox_level),
+                permission_profile: PermissionProfile::Disabled,
+                active_permission_profile: snapshot.active_permission_profile,
+                workspace_roots: snapshot.workspace_roots,
                 cwd: snapshot.cwd,
-                reasoning_effort: Some(snapshot.reasoning_effort),
-                reasoning_summary: Some(snapshot.reasoning_summary),
-                personality: Some(snapshot.personality),
+                reasoning_effort: snapshot.reasoning_effort,
+                reasoning_summary: snapshot.reasoning_summary,
+                personality: snapshot.personality,
             },
         })
     }
@@ -111,7 +109,7 @@ impl Session {
         let _refresh_guard = if notify_config_contributors || serialize_turn
             || updates.model.is_some()
             || updates.reasoning_effort.is_some()
-            || updates.permission_profile.is_some()
+            || updates.active_permission_profile.is_some()
             || updates.cwd.is_some()
             || updates.workspace_roots.is_some()
         {
@@ -166,13 +164,9 @@ impl Session {
             }
             // Publish live policy at the accepted settings boundary, never from
             // an async context builder (including speculative startup previews).
-            let mcp_runtime = self.services.latest_mcp_runtime();
-            mcp_runtime
+            self.services.latest_mcp_runtime()
                 .manager()
                 .set_approval_policy(&updated.approval_policy);
-            mcp_runtime
-                .manager()
-                .set_permission_profile(updated.permission_profile());
             // Restating the same cwd must not invalidate the tool router.
             if updates.cwd.is_some()
                 && self.services.turn_environments.update_cwd(updated.cwd())
@@ -254,7 +248,6 @@ impl Session {
         }
         for contributor in self.services.extensions.config_contributors() {
             contributor.on_config_changed(
-                &self.services.session_extension_data,
                 &self.services.thread_extension_data,
                 previous_config,
                 new_config,

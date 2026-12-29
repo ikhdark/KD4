@@ -245,7 +245,6 @@ pub(super) async fn prepare(
     environment: &TurnEnvironment,
     cancellation: &CancellationToken,
     checkout: Option<Checkout>,
-    untracked: bool,
 ) -> Result<(ApplyPatchAction, Reconciliation), ToolFailure> {
     let mut state = Reconciliation {
         gap: None,
@@ -257,26 +256,11 @@ pub(super) async fn prepare(
         reference_inventory: false,
         unrelated: Vec::new(),
     };
-    let managed = completion::managed(ctx.turn.as_ref());
-    let changes_existing = action.changes().iter().any(|(path, change)| match change {
-        ApplyPatchFileChange::Add { .. } => action.destination_preimage(path).is_some(),
-        ApplyPatchFileChange::Delete { .. } | ApplyPatchFileChange::Update { .. } => true,
-    });
-    if action.is_empty() || (!changes_existing && !managed) {
-        return Ok((action, state));
-    }
-    state.active = true;
-    let Some(checkout) = checkout else {
-        if untracked {
-            // No single checkout owns this patch: it is an ordinary patch.
-            state.active = false;
-        } else {
-            state.diagnostics.push(
-                "checkout reconciliation requires a local environment with unrestricted reads".into(),
-            );
-        }
+    // Without one checkout that owns every endpoint this is an ordinary patch.
+    let Some(checkout) = checkout.filter(|_| !action.is_empty()) else {
         return Ok((action, state));
     };
+    state.active = true;
     let root = checkout.root.as_path();
     let analyzed = tokio::select! {
         biased;
@@ -292,7 +276,7 @@ pub(super) async fn prepare(
                 std::iter::once(path.clone()).chain(destination.cloned())
             }).collect();
             checkout.validate_endpoints(endpoints).await?;
-            transitions::derive(root, &action, managed)
+            transitions::derive(root, &action)
         }) => analysis.unwrap_or(Err("checkout or operation analysis timed out")),
     };
     let mut impact = match analyzed {
@@ -302,10 +286,6 @@ pub(super) async fn prepare(
             return Ok((action, state));
         }
     };
-    if impact.projected.is_empty() && !managed {
-        state.active = false;
-        return Ok((action, state));
-    }
     state.diagnostics.append(&mut impact.diagnostics);
 
     state.reference_inventory = !impact.transitions.is_empty();
@@ -366,7 +346,7 @@ pub(super) async fn prepare(
     } else {
         Ok(())
     };
-    if managed && let Some(first) = scan.skipped_repairs.first() {
+    if let Some(first) = scan.skipped_repairs.first() {
         // Only refuse an otherwise admissible automatic repair. An edit that
         // the caller, hook, lease or assignment owns exclusively stays so.
         let authority = match generation {
@@ -405,17 +385,15 @@ pub(super) async fn prepare(
             }
         }
     }
-    if managed {
-        state.gap = scan.gap.clone().or(impact.gap);
-        match completion::prepare(
-            root.to_path_buf(), impact.transitions, std::mem::take(&mut scan.proven_directories),
-            impact.rust_consumers, scan.scope.clone(),
-        ).await {
-            Ok(preparation) => state.completion = Some(preparation),
-            Err(reason) => {
-                state.gap.get_or_insert_with(|| CoverageGap::new(reason));
-                state.diagnostics.push(reason.into());
-            }
+    state.gap = scan.gap.clone().or(impact.gap);
+    match completion::prepare(
+        root.to_path_buf(), impact.transitions, std::mem::take(&mut scan.proven_directories),
+        impact.rust_consumers, scan.scope.clone(),
+    ).await {
+        Ok(preparation) => state.completion = Some(preparation),
+        Err(reason) => {
+            state.gap.get_or_insert_with(|| CoverageGap::new(reason));
+            state.diagnostics.push(reason.into());
         }
     }
     let mut candidate = None;

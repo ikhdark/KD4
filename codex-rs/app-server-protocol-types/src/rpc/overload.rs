@@ -20,8 +20,6 @@ pub enum OverloadReason {
     SerializedRequestQueue,
     InProcessRequestQueue,
     InProcessServerRequestQueue,
-    RemoteAppServerEventQueue,
-    InProcessAppServerEventQueue,
     InFlightTaskCapacity,
 }
 

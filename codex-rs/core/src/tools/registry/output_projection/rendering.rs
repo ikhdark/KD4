@@ -210,7 +210,6 @@ pub(super) fn render_projection_with_exact_metrics(envelope: &mut ToolProjection
         "raw_output_artifact_bytes",
         "raw_output_artifact_id",
         "changes_count",
-        "environment_id",
         "nested_commands",
     ] {
         fields.remove(key);

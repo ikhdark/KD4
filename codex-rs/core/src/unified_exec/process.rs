@@ -5,7 +5,6 @@
 pub(super) mod events;
 mod output;
 pub(super) mod shutdown_receipt;
-mod spawn_lifecycle;
 mod termination;
 
 use std::sync::Arc;
@@ -23,6 +22,7 @@ use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
+use codex_command_analysis::checks::CommandChecks;
 use codex_utils_pty::ProcessHandle;
 use codex_utils_pty::SpawnedProcess;
 
@@ -37,9 +37,6 @@ pub(crate) use output::OutputBuffer;
 pub(crate) use output::OutputHandles;
 pub(crate) use output::ProcessOutputChunk;
 pub(crate) use output::ProcessOutputSnapshot;
-pub(crate) use spawn_lifecycle::ObservedSpawnLifecycle;
-pub(crate) use spawn_lifecycle::SpawnLifecycleHandle;
-use termination::ValidationInterruption;
 
 type TerminalCompletionReceiver = watch::Receiver<Option<Result<(), String>>>;
 
@@ -52,7 +49,7 @@ pub(crate) struct UnifiedExecProcess {
     pub(super) launch_observed_at: std::time::Instant,
     incarnation: std::sync::OnceLock<uuid::Uuid>,
     pub(super) result_scope: std::sync::OnceLock<Arc<crate::tools::context::BoundSearch>>,
-    validation: std::sync::OnceLock<crate::validation::CommandValidation>,
+    checks: std::sync::OnceLock<CommandChecks>,
     process_handle: Arc<ProcessHandle>,
     owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     published_owner: std::sync::OnceLock<shutdown_receipt::PublishedOwner>,
@@ -67,8 +64,6 @@ pub(crate) struct UnifiedExecProcess {
     output_closed: Arc<AtomicBool>,
     output_closed_notify: Arc<Notify>,
     cancellation_token: CancellationToken,
-    validation_interruption: std::sync::OnceLock<ValidationInterruption>,
-    interrupted_check: std::sync::Mutex<Option<(Arc<crate::session::turn_context::TurnContext>, String)>>,
     silent_for_ms: AtomicU64,
     silence_notice_at: StdMutex<Option<std::time::Instant>>,
     stdin_closed: AtomicBool,
@@ -79,11 +74,9 @@ pub(crate) struct UnifiedExecProcess {
     state_tx: watch::Sender<ProcessState>,
     state_rx: watch::Receiver<ProcessState>,
     terminal_completion: StdMutex<Option<TerminalCompletionReceiver>>,
-    native_validation_proof: std::sync::OnceLock<crate::validation_task::ExecCompilationProof>,
     raw_output_artifact: Option<Arc<Mutex<RawOutputArtifact>>>,
     raw_output_target: Option<RawOutputArtifact>,
     artifact_ready: CancellationToken,
-    _spawn_lifecycle: Arc<StdMutex<Option<SpawnLifecycleHandle>>>,
 }
 
 impl std::fmt::Debug for UnifiedExecProcess {
@@ -101,15 +94,20 @@ impl UnifiedExecProcess {
         let _ = self.owner_runtime.set(runtime);
     }
 
-    pub(super) fn set_validation(&self, context: Option<crate::validation::CommandValidation>) {
-        if let Some(context) = context {
-            let _ = self.validation.set(context);
+    pub(super) fn set_checks(&self, checks: Option<CommandChecks>) {
+        if let Some(checks) = checks {
+            let _ = self.checks.set(checks);
         }
     }
 
-    pub(super) fn validation(&self) -> Option<crate::validation::CommandValidation> {
-        self.validation.get().cloned()
+    pub(super) fn checks(&self) -> Option<&CommandChecks> {
+        self.checks.get()
     }
+
+    pub(super) fn is_check(&self) -> bool {
+        self.checks().is_some_and(CommandChecks::has_checks)
+    }
+
     pub(super) fn take_cargo(&self) -> Option<codex_utils_pty::process_observation::CargoObservation> {
         self.launch_observation.as_ref()?.take_cargo()
     }
@@ -120,7 +118,6 @@ impl UnifiedExecProcess {
 
     fn new(
         process_handle: Arc<ProcessHandle>,
-        spawn_lifecycle: Option<SpawnLifecycleHandle>,
         raw_output_artifact: Option<RawOutputArtifact>,
     ) -> Self {
         let launch_observed_at = std::time::Instant::now();
@@ -136,53 +133,12 @@ impl UnifiedExecProcess {
         let (output_tx, output_rx) = broadcast::channel(64);
         let (output_progress, _) = watch::channel(launch_observed_at);
         let (state_tx, state_rx) = watch::channel(ProcessState::default());
-        let owns_execution_resources = spawn_lifecycle.as_ref()
-            .is_some_and(|lifecycle| lifecycle.owns_execution_resources());
-        let spawn_lifecycle = Arc::new(StdMutex::new(spawn_lifecycle));
-        if owns_execution_resources {
-            let lifecycle = Arc::clone(&spawn_lifecycle);
-            let mut state = state_rx.clone();
-            let closed = Arc::clone(&output_closed);
-            let closed_notify = Arc::clone(&output_closed_notify);
-            // Retained process handles outlive execution for output recovery.
-            // Release only after native exit AND output custody have settled,
-            // without waiting for those retained handles to be dropped.
-            tokio::spawn(async move {
-                loop {
-                    let output_ready = closed_notify.notified();
-                    tokio::pin!(output_ready);
-                    output_ready.as_mut().enable();
-                    let exited = {
-                        let state = state.borrow();
-                        state.has_exited && !state.shutdown_is_pending()
-                    };
-                    let drained = closed.load(Ordering::Acquire);
-                    if exited && drained {
-                        let released = lifecycle.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                        drop(released);
-                        break;
-                    }
-                    tokio::select! {
-                        _ = output_ready, if !drained => {},
-                        changed = state.changed(), if !exited => {
-                            if changed.is_err() {
-                                // Lost observation is not a proven child exit.
-                                // Keep resource custody rather than admit an
-                                // overlapping test with an unknown live owner.
-                                std::future::pending::<()>().await;
-                            }
-                        },
-                    }
-                }
-            });
-        }
 
         Self {
             launch_observed_at,
             launch_observation: codex_utils_pty::process_observation::ProcessObservationContext::current(),
             environment: std::sync::OnceLock::new(),
-            validation: std::sync::OnceLock::new(),
+            checks: std::sync::OnceLock::new(),
             incarnation: std::sync::OnceLock::new(),
             result_scope: std::sync::OnceLock::new(),
             process_handle,
@@ -199,8 +155,6 @@ impl UnifiedExecProcess {
             output_closed,
             output_closed_notify,
             cancellation_token,
-            validation_interruption: std::sync::OnceLock::new(),
-            interrupted_check: std::sync::Mutex::new(None),
             silent_for_ms: AtomicU64::new(0),
             silence_notice_at: StdMutex::new(None),
             stdin_closed: AtomicBool::new(false),
@@ -211,11 +165,9 @@ impl UnifiedExecProcess {
             state_tx,
             state_rx,
             terminal_completion: StdMutex::new(None),
-            native_validation_proof: std::sync::OnceLock::new(),
             raw_output_target: raw_output_artifact.clone(),
             raw_output_artifact: raw_output_artifact.map(|artifact| Arc::new(Mutex::new(artifact))),
             artifact_ready: CancellationToken::new(),
-            _spawn_lifecycle: spawn_lifecycle,
         }
     }
 
@@ -248,7 +200,6 @@ impl UnifiedExecProcess {
     }
 
     pub(super) async fn wait_for_terminal_completion(&self) -> Result<(), String> {
-        self.release_finished_execution_resources();
         let receiver = self
             .terminal_completion
             .lock()
@@ -261,20 +212,13 @@ impl UnifiedExecProcess {
         let result = receiver.wait_for(Option::is_some).await.map_err(|_| {
             "unified exec exit watcher closed before terminal finalization".to_string()
         })?;
-        self.release_finished_execution_resources();
         result
             .clone()
             .ok_or_else(|| "unified exec terminal completion is missing".to_string())?
     }
 
-    fn release_finished_execution_resources(&self) {
-        // An exited root cannot release its execution lease while tree cleanup
-        // is still pending or uncertain; match the background lifecycle owner.
-        if self.has_exited() && !self.shutdown_is_pending() && self.output_closed.load(Ordering::Acquire) {
-            let released = self._spawn_lifecycle.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            drop(released);
-        }
+    pub(crate) fn programs(&self) -> Option<Arc<codex_utils_pty::JobPrograms>> {
+        self.process_handle.programs()
     }
 
     pub(super) fn set_stdin_enabled(&self, enabled: bool) {
@@ -383,7 +327,6 @@ impl UnifiedExecProcess {
 
     pub(super) async fn from_spawned(
         spawned: SpawnedProcess,
-        spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<Self>, UnifiedExecError> {
@@ -396,7 +339,6 @@ impl UnifiedExecProcess {
         let capture = process_handle.output_capture();
         let managed = Self::new(
             Arc::new(process_handle),
-            Some(spawn_lifecycle),
             raw_output_artifact,
         );
         let output_handles = managed.output_handles();
@@ -444,7 +386,6 @@ impl UnifiedExecProcess {
                         // The waiter independently owns the native console.
                         // Session release closes input and schedules native close
                         // without waiting on the blocking pool.
-                        #[cfg(windows)]
                         managed.process_handle.release_pty_after_exit();
                     }
                     Err(_) => {
@@ -465,9 +406,6 @@ impl UnifiedExecProcess {
     }
 
     fn signal_exit_failure(&self, message: String) {
-        // This private path is fed only by a closed local exit-status channel.
-        // Cleanup must independently confirm termination before enabling retry.
-        let _ = self.validation_interruption.set(ValidationInterruption::LocalExitObservationLost);
         self.state_tx.send_modify(|state| {
             *state = state.failed(message);
             self.process_handle.record_exit_observation_lost();

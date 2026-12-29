@@ -14,10 +14,12 @@ use sha2::Sha256;
 use super::AuthoritativeWaitDisposition;
 use super::AuthoritativeWaitObservation;
 use super::AuthoritativeWaitOwnerResult;
+use super::SamplingRequestBaselines;
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
+use super::TurnExecutionControl;
 use super::WaitOwnerAdapter;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::canonical_tool_payload;
@@ -157,40 +159,6 @@ impl SamplingRequestSignalCollector {
         }
     }
 
-    pub(crate) fn has_native_completion_candidate(&self) -> bool {
-        self.explicit_completion().is_some()
-            || self.artifact_handoff_completion().is_some()
-            || self.authoritative_wait_observation().is_some_and(|observation| {
-                observation.disposition == AuthoritativeWaitDisposition::Terminal
-                    && observation.result.surfaceable_message.is_some()
-            })
-    }
-
-    pub(super) fn artifact_handoff_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (ordinal, message) = state.artifact_handoff_completion.as_ref()?;
-        let [outcome] = state.outcomes.as_slice() else {
-            return None;
-        };
-        // The native handoff is terminal only when it has no sibling or
-        // nested action in the sample that could require interpretation.
-        if state.registered_count != 1 || state.code_mode_nested_tool_count != 0
-            || outcome.ordinal != *ordinal
-            || outcome.kind != SamplingToolOutcomeKind::Success
-            || outcome.nested_in_code_mode || outcome.background_process_id.is_some()
-        {
-            return None;
-        }
-        let source_call_id = state.call_for_ordinal(*ordinal).cloned()?;
-        Some(AuthoritativeWaitOwnerResult {
-            source_call_id: Some(source_call_id),
-            adapter: WaitOwnerAdapter::ArtifactHandoff,
-            value: serde_json::from_str(message).ok()?,
-            surfaceable_message: Some(message.clone()),
-            surfaceable_text_tokens: None,
-        })
-    }
-
     /// Once sibling calls have drained, the answer must still describe the
     /// candidate admitted by the specific delivering exec or wait call.
     pub(crate) async fn settle_delivery_scope(
@@ -215,7 +183,14 @@ impl SamplingRequestSignalCollector {
         None
     }
 
-    pub(crate) fn explicit_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
+    pub(crate) fn explicit_completion(
+        &self,
+        execution: &TurnExecutionControl,
+        baselines: &SamplingRequestBaselines,
+    ) -> Option<AuthoritativeWaitOwnerResult> {
+        if execution.has_running_checks() || execution.input_revision != baselines.input_revision {
+            return None;
+        }
         let state = self
             .state
             .lock()
@@ -259,13 +234,6 @@ impl SamplingRequestSignalCollector {
                                 && (!later.canonical_artifact_required || admitted_cell(later))
                         })
                     });
-                // Reuse settles a nested lookup in this exact cell. Keep it
-                // skipped for validation; it cannot settle a live process or
-                // prove a fresh check.
-                let settled_reuse = outcome.kind == SamplingToolOutcomeKind::Skipped
-                    && outcome.compilation_evidence_reused
-                    && outcome.background_process_id.is_none()
-                    && admitted_cell(outcome);
                 // Only the verified answer from this cell can use the cell
                 // owner's exact-range recovery proof. Keep the original read
                 // failure for accounting and other completion paths.
@@ -279,7 +247,7 @@ impl SamplingRequestSignalCollector {
                 let settled_wait = *delivery_verified && outcome.scoped_wait_recovery
                     && matches!(outcome.kind, SamplingToolOutcomeKind::RecoverableCancellation
                         | SamplingToolOutcomeKind::Failure) && admitted_cell(outcome);
-                (!successful_terminal && !consumed_process && !settled_reuse && !settled_read && !settled_wait)
+                (!successful_terminal && !consumed_process && !settled_read && !settled_wait)
                         // The cell owner admits nested evidence using recovered
                         // coverage, which survives empty-yield packet rollover.
                         || (outcome.canonical_artifact_required && !admitted_cell(outcome))
@@ -399,7 +367,7 @@ pub(super) fn authoritative_wait_observation(
 /// Child progress that the agent wait owner delivered in `typed_deltas`. The
 /// task store owns which observation kinds are meaningful progress: admission,
 /// start and host-only diagnostics are lifecycle bookkeeping. Wake event IDs
-/// let an explicit-cursor re-read of the same events stay non-novel.
+/// keep a repeated delivery of the same events non-novel.
 pub(super) fn delivered_agent_progress(result: &Value) -> Vec<String> {
     result
         .get("typed_deltas")
@@ -433,19 +401,15 @@ impl SamplingRequestSignalCollector {
         let evidence = state
             .outcomes
             .iter()
-
             // Unrelated reads are not progress against a completion blocker.
             // The turn owner separately keys the actual candidate and revisions.
-            .filter(|outcome| {
-                state.validation_ordinals.contains(&outcome.ordinal)
-            })
+            .filter(|outcome| state.is_check(outcome.ordinal))
             .map(|outcome| {
                 format!(
-                    "{:?}:{:?}:{:?}:{}:{:?}",
+                    "{:?}:{:?}:{:?}:{:?}",
                     outcome.kind,
                     outcome.source_evidence,
                     outcome.failure_fingerprint,
-                    outcome.tests_executed,
                     state.evidence_items.get(&outcome.ordinal)
                 )
             })

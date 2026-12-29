@@ -12,7 +12,6 @@ use crate::session::step_context::StepContext;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::handlers::ToolSearchHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
-use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use crate::tools::registry::ToolExposure;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::router::ToolRouter;
@@ -27,7 +26,6 @@ use tracing::instrument;
 use tracing::warn;
 
 use code_mode::prepend_code_mode_executors;
-use collaboration::wait_agent_timeout_options;
 use sources::add_tool_sources;
 pub(crate) use sources::shell_approval_surface;
 pub(crate) use namespaces::apply_fair_description_budget;
@@ -53,11 +51,9 @@ struct CoreToolPlanContext<'a> {
     step_context: &'a StepContext,
     mcp_tools: Option<&'a [ToolInfo]>,
     deferred_mcp_tools: Option<&'a [ToolInfo]>,
-    tool_suggest_candidates: Option<&'a [codex_tools::DiscoverablePluginInfo]>,
     extension_tool_executors: &'a [Arc<dyn ToolExecutor<ExtensionToolCall>>],
     dynamic_tools: &'a [DynamicToolSpec],
     tool_search_handler_cache: &'a ToolSearchHandlerCache,
-    wait_agent_timeouts: WaitAgentTimeoutOptions,
     exposure_identity: &'a ToolExposureIdentity,
 }
 
@@ -71,10 +67,9 @@ pub(crate) fn build_tool_router(
     params.exposure_identity.shell_approval_surface =
         shell_approval_surface(step_context.turn.as_ref());
     let exposure_identity = params.exposure_identity.clone();
-    let tool_suggest_candidates = params.tool_suggest_candidates.clone();
     let (model_visible_specs, registry, warnings, search_sources) =
         build_tool_specs_and_registry(step_context, params, tool_search_handler_cache)?;
-    let mut router = ToolRouter::from_parts_with_prepared_search_sources(
+    let router = ToolRouter::from_parts_with_prepared_search_sources(
         registry,
         model_visible_specs,
         warnings,
@@ -82,7 +77,6 @@ pub(crate) fn build_tool_router(
         search_sources,
     )
     .with_planning_context(step_context.turn.as_ref());
-    router.tool_suggest_candidates = tool_suggest_candidates;
     Ok(router)
 }
 
@@ -104,7 +98,6 @@ fn build_tool_specs_and_registry(
     let ToolRouterParams {
         mcp_tools,
         deferred_mcp_tools,
-        tool_suggest_candidates,
         extension_tool_executors,
         dynamic_tools,
         exposure_identity,
@@ -113,11 +106,9 @@ fn build_tool_specs_and_registry(
         step_context,
         mcp_tools: mcp_tools.as_deref(),
         deferred_mcp_tools: deferred_mcp_tools.as_deref(),
-        tool_suggest_candidates: tool_suggest_candidates.as_deref(),
         extension_tool_executors: &extension_tool_executors,
         dynamic_tools,
         tool_search_handler_cache,
-        wait_agent_timeouts: wait_agent_timeout_options(turn_context),
         exposure_identity: &exposure_identity,
     };
     let mut phases = crate::StartupPhaseLog::start("router_specs");

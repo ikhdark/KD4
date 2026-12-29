@@ -1,6 +1,7 @@
 use codex_code_mode_protocol::DEFAULT_IMAGE_DETAIL;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::ImageDetail;
+use codex_protocol::models::CODEX_IMAGE_DETAIL_META_KEY;
 
 use super::bounded_string;
 use super::copy_string;
@@ -14,7 +15,6 @@ const IMAGE_HELPER_EXPECTS_MESSAGE: &str = "image expects a non-empty image URL 
 const REMOTE_IMAGE_URL_ERROR: &str = "Tool call failed: remote image URLs are not supported in tool outputs. Pass a base64 data URI instead";
 const INVALID_IMAGE_URL_ERROR: &str =
     "Tool call failed: invalid image output. Pass a base64 data URI instead";
-const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
 
 enum ImageOutputError {
     Discarded,

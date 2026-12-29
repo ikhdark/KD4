@@ -10,9 +10,4 @@ startedAtMs: number,
 /**
  * Optional explanatory reason (e.g. request for extra write access).
  */
-reason?: string | null,
-/**
- * Legacy root hint. Current patch approvals do not grant directory-wide
- * writes; `acceptForSession` applies only to the approved files.
- */
-grantRoot?: string | null, };
+reason?: string | null, };

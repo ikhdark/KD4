@@ -158,10 +158,7 @@ fn verify_replay(item: &mut Value, max_bytes: u64) -> io::Result<()> {
     }
     if let Some(marker) = capture.get("marker") {
         if marker != "pre_send_marker_v1"
-            || !matches!(
-                capture.get("transport").and_then(Value::as_str),
-                Some("responses_http" | "responses_websocket")
-            )
+            || capture.get("transport").and_then(Value::as_str) != Some("responses_websocket")
             || capture.keys().any(|key| {
                 key.starts_with("logical_request_") || key.starts_with("transport_request_")
             })
@@ -190,21 +187,10 @@ fn verify_replay(item: &mut Value, max_bytes: u64) -> io::Result<()> {
         Ok(())
     };
     verify_request("logical_request_json", "logical_request_sha256")?;
-    match capture.get("transport").and_then(Value::as_str) {
-        Some("responses_websocket") => {
-            verify_request("transport_request_json", "transport_request_sha256")
-        }
-        // Legacy HTTP has no separately retained wire. Its digest repeats the
-        // logical digest; preserve the explicit null, never synthesize a send.
-        Some("responses_http")
-            if matches!(capture.get("transport_request_json"), Some(Value::Null))
-                && capture.get("transport_request_sha256")
-                    == capture.get("logical_request_sha256") =>
-        {
-            Ok(())
-        }
-        _ => Err(invalid()),
+    if capture.get("transport").and_then(Value::as_str) != Some("responses_websocket") {
+        return Err(invalid());
     }
+    verify_request("transport_request_json", "transport_request_sha256")
 }
 
 // Stop during encoding: restoring a splice can grow the escaped record beyond

@@ -17,6 +17,7 @@ pub(crate) enum ProposedEndpoint {
     PreimageChanged,
     PriorTurnEdit,
     PriorNetZero,
+    RemovesCreatedFile,
     RestoresBaseline,
     ReversesLastWrite,
     RevisesPriorChange,
@@ -36,7 +37,7 @@ impl TurnDiffTracker {
     /// Inspect every repeat, including a second edit whose span evidence is
     /// incomplete. The committed audit alone attributes actual overlap: a
     /// prepared change can still be cancelled, rebased or partially published.
-    pub(crate) fn review_reedit<'a>(&self, environment: &str, action: &'a ApplyPatchAction) -> Option<Value> {
+    pub(crate) fn review_reedit<'a>(&self, action: &'a ApplyPatchAction) -> Option<Value> {
         if !self.valid {
             return None;
         }
@@ -53,7 +54,7 @@ impl TurnDiffTracker {
         // None means no snapshot; Some(None) is an observed absent destination.
         let mut review = |uri: &PathUri, source: Option<Option<&'a str>>, proposed: Option<&str>| {
             let endpoint = endpoints.get(uri).copied().unwrap_or(uri);
-            let path = &TrackedPath::new(environment, &endpoint.to_path_buf());
+            let path = &TrackedPath::new(&endpoint.to_path_buf());
             let prior = history.get(path);
             let this_turn = self.native_patch_paths.contains_key(path);
             if !this_turn && prior.is_none() {
@@ -72,6 +73,8 @@ impl TurnDiffTracker {
                 ProposedEndpoint::PreimageChanged
             } else if proposed == tracked {
                 ProposedEndpoint::Unchanged
+            } else if proposed.is_none() && baseline.is_none() {
+                ProposedEndpoint::RemovesCreatedFile
             } else if proposed == baseline {
                 ProposedEndpoint::RestoresBaseline
             } else if edits.is_some_and(|prior| {

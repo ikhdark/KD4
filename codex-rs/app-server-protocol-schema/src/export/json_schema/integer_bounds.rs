@@ -32,7 +32,7 @@ pub(in crate::export) fn constrain_fixed_width_integers(schema: &mut Value) {
             enforce_integer_bound(object, "maximum", Value::from(max), std::cmp::Ordering::is_lt);
         }
     }
-    for_each_schema_child_mut(schema, true, &mut constrain_fixed_width_integers);
+    for_each_schema_child_mut(schema, &mut constrain_fixed_width_integers);
 }
 
 fn enforce_integer_bound(

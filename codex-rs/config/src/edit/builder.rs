@@ -10,7 +10,6 @@ use toml_edit::Item as TomlItem;
 
 use crate::CONFIG_TOML_FILE;
 use crate::fingerprint::version_for_toml;
-use crate::types::ToolSuggestDisabledTool;
 use super::document::ConfigDocument;
 use super::locked_file::Edited;
 use super::locked_file::LockedConfigFile;
@@ -19,8 +18,6 @@ use super::locked_file::stage_edit;
 /// Discrete config mutations supported by the persistence engine.
 #[derive(Clone, Debug)]
 pub enum ConfigEdit {
-    /// Add a disabled tool suggestion under `[tool_suggest].disabled_tools`.
-    AddToolSuggestDisabledTool(ToolSuggestDisabledTool),
     /// Set trust_level under `[projects."<path>"]`,
     /// migrating inline tables to explicit tables.
     SetProjectTrustLevel { path: PathBuf, level: TrustLevel },

@@ -1,9 +1,6 @@
 //! Apply root-authorized corrections and abandonment to the current attempt.
 use super::*;
 
-const AMENDMENT_NEEDS_SEALED_ATTEMPT: &str = "the original attempt must be sealed before amendment";
-const CORRECTION_NEEDS_CHANGES_REQUESTED: &str =
-    "a correction attempt requires a changes_requested review gate";
 const CORRECTION_NEEDS_NEW_VERDICT: &str = "correction attempt requires a new current-attempt verdict";
 
 impl LocalAgentTaskStore {
@@ -37,23 +34,12 @@ impl LocalAgentTaskStore {
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         amendment.preserve_assignment_contract(&assignment)?;
-        if assignment.assignment_kind != AssignmentKind::ScopedWrite {
-            return Err(StoreError::WorkerCorrectionRequired(assignment_id));
-        }
         let current = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        if current.ordinal != 0 {
-            return Err(StoreError::AmendmentLimitReached(assignment_id));
-        }
-        if !current.state.is_terminal() {
-            return Err(StoreError::InvalidAssignment(
-                AMENDMENT_NEEDS_SEALED_ATTEMPT.to_string(),
-            ));
-        }
-        if !gates::review_requests_changes_tx(&mut transaction, assignment_id).await? {
-            return Err(StoreError::InvalidAssignment(
-                CORRECTION_NEEDS_CHANGES_REQUESTED.to_string(),
-            ));
-        }
+        let review = gates::load_current_gates_tx(&mut transaction, assignment_id, &current).await?
+            .iter()
+            .find(|gate| gate.kind == GateKind::Review)
+            .map(|gate| gate.status);
+        assignment.require_correctable(&current, review)?;
         amendment.source_manifest = if !assignment.write_scope.is_empty() {
             let root: String = sqlx::query_scalar("SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?")
                 .bind(assignment_id.to_string()).fetch_one(&mut *transaction).await?;
@@ -105,8 +91,7 @@ impl LocalAgentTaskStore {
         }
         move_actor_to_attempt_tx(&mut transaction, current.attempt_id, &next).await?;
         let gate_now = Utc::now();
-        let gate_epoch = 0;
-        for kind in GateKind::ATTEMPT_SCOPED {
+        for &kind in GateKind::ALL {
             let correction_gate = AgentGate {
                 assignment_id,
                 kind,
@@ -114,7 +99,6 @@ impl LocalAgentTaskStore {
                 sealed_receipt_attempt_id: None,
                 reason: CORRECTION_NEEDS_NEW_VERDICT.to_string(),
                 waiver_reason: None,
-                evidence_epoch: gate_epoch,
                 updated_at: gate_now,
                 sealed_at: None,
             };
@@ -126,7 +110,6 @@ impl LocalAgentTaskStore {
             next.attempt_id,
             ObservationKind::Accepted,
             "single correction attempt accepted".to_string(),
-            None,
         )
         .await?;
         // Read the committed binding inside the same transaction. No fallible
@@ -163,10 +146,8 @@ impl LocalAgentTaskStore {
         if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
             return Err(StoreError::AttemptSealed(attempt.attempt_id));
         }
-        let receipt = receipts::abandoned_receipt(
-            &assignment, &attempt, reason, Vec::new(), Utc::now(),
-        );
-        receipts::seal_active_receipt_tx(&mut transaction, &receipt, AttemptState::Abandoned).await?;
+        let receipt = receipts::abandoned_receipt(&assignment, &attempt, reason, Utc::now());
+        receipts::seal_active_receipt_tx(&mut transaction, &receipt).await?;
         finish_task_actor(&mut transaction, assignment_id).await?;
         append_observation_tx(
             &mut transaction,
@@ -174,25 +155,11 @@ impl LocalAgentTaskStore {
             attempt.attempt_id,
             ObservationKind::Abandoned,
             "agent task abandoned by root".to_string(),
-            None,
         )
         .await?;
 
         transaction.commit().await?;
         Ok(receipt)
-    }
-
-    pub fn amend_agent_task(
-        &self,
-        actor: TaskActor,
-        assignment_id: AssignmentId,
-        amendment: AttemptAmendment,
-    ) -> TaskStoreFuture<'_, Attempt> {
-        Box::pin(async move {
-            self.amend_agent_task_with_binding(actor, assignment_id, amendment)
-                .await
-                .map(|(attempt, _)| attempt)
-        })
     }
 
     pub fn amend_agent_task_with_binding(
@@ -210,15 +177,6 @@ impl LocalAgentTaskStore {
             }
             result
         })
-    }
-
-    pub fn abandon_agent_task(
-        &self,
-        actor: TaskActor,
-        assignment_id: AssignmentId,
-        reason: String,
-    ) -> TaskStoreFuture<'_, AgentReceipt> {
-        self.abandon_agent_task_checked(actor, assignment_id, None, reason)
     }
 
     pub fn abandon_agent_task_checked(

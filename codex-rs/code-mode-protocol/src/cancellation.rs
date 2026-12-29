@@ -1,9 +1,8 @@
 //! Provenance for a cancelled nested tool call.
 //!
-//! A [`CancellationToken`] carries no reason, so every cancelled call used to
-//! read as "aborted by user" whoever actually stopped it. A user interrupt, a
-//! turn shutdown, and a runtime wrapper reaching its own hard deadline are
-//! different events and must stay distinguishable in the text the model sees.
+//! A [`CancellationToken`] carries no reason. A user interrupt, a turn
+//! shutdown, and a runtime wrapper reaching its own hard deadline are different
+//! events and must stay distinguishable in the text the model sees.
 //!
 //! The cause is recorded at the origin, *before* the cancellation is signalled,
 //! into a write-once cell that travels next to the token. Deadline arithmetic
@@ -60,8 +59,6 @@ fn turn_abort_reason_label(reason: &TurnAbortReason) -> &'static str {
     match reason {
         TurnAbortReason::Interrupted => "interrupted",
         TurnAbortReason::Replaced => "replaced",
-        TurnAbortReason::ReviewEnded => "review ended",
-        TurnAbortReason::BudgetLimited => "budget limited",
         TurnAbortReason::InternalError => "internal error",
         TurnAbortReason::ProcessLost => "process lost",
         TurnAbortReason::SessionShutdown => "session shutdown",
@@ -228,9 +225,5 @@ impl NestedCancellation {
 
     pub fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
-    }
-
-    pub async fn cancelled(&self) {
-        self.token.cancelled().await;
     }
 }

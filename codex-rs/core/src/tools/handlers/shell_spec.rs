@@ -15,10 +15,7 @@ pub(crate) use interaction::create_write_stdin_tool_with_max_timeout;
 use output::unified_exec_output_schema;
 pub(crate) use output::unified_exec_eager_output_schema;
 
-use crate::tools::context::ExecOutputEncoding;
 pub(crate) use command_guidance::eager_exec_command_description;
-pub(crate) use command_guidance::omit_windows_shell_guidance;
-pub(crate) use command_guidance::has_windows_shell_guidance;
 use command_guidance::CARGO_LAUNCH;
 use command_guidance::COMMAND_LAUNCH;
 use command_guidance::DEPENDENT_LAUNCH_GUIDANCE;
@@ -27,17 +24,16 @@ use command_guidance::FILESYSTEM_SAFETY;
 use command_guidance::rg_search_admission_guidance;
 use command_guidance::windows_shell_guidance;
 
-const SHELL_QUIET_ON_SUCCESS_DESCRIPTION: &str =
-    "Opt in to a compact, explicit success receipt only after exit code 0, complete capture and recoverable output. Defaults to false. Failures, signals, running/unknown outcomes and retention failures keep normal diagnostics. Applies to this call only; request it again on manage_process/interact when collecting a long-running command.";
+const SHELL_QUIET_ON_SUCCESS_DESCRIPTION: &str = concat!(
+    "Opt in to a compact, explicit success receipt only after exit code 0, complete capture and recoverable output. ",
+    "Defaults to false. ",
+    "Failures, signals, running/unknown outcomes and retention failures keep normal diagnostics. ",
+    "Applies to this call only; request it again on manage_process/interact when collecting a long-running command.",
+);
 const SHELL_SCRIPT_BODY_DESCRIPTION: &str =
     "Explicit PowerShell 7 source that Codex encodes at runtime, for multiline scripts or nested quoting. Use `program`/`args` for executables.";
-const SHELL_OUTPUT_ENCODING_DESCRIPTION: &str = concat!(
-    "Code Mode only: explicitly decode exact terminal stdout and stderr. ",
-    "Requires complete non-PTY streams in this call. ",
-    "Raw output and artifacts are unchanged.",
-);
 const SHELL_ENV_DESCRIPTION: &str =
-    "Environment overrides scoped to this command only; values are literal strings, never shell-expanded. Use with standalone program/args when shell assignments prevent command admission. Does not change the session or global environment.";
+    "Environment overrides scoped to this command only; values are literal strings, never shell-expanded. Use it instead of assignments in shell source, so that the command can run through program/args. Does not change the session or global environment.";
 const SHELL_WORKDIR_DESCRIPTION: &str =
     "Working directory; defaults to the session cwd, so omit it when working there.";
 const SHELL_TTY_DESCRIPTION: &str =
@@ -55,18 +51,18 @@ const SHELL_JUSTIFICATION_DESCRIPTION: &str =
     "Short user-facing approval question, shown only if this command requires approval.";
 const SHELL_PREFIX_RULE_DESCRIPTION: &str =
     r#"Reusable approval prefix proposed if this command requires approval; for example ["git", "pull"]."#;
-const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the environment's PowerShell 7 executable, for pipelines, redirection, expansion, compound statements, or builtins. Use `program`/`args` for executables; never concatenate executable arguments into shell source.";
+const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the PowerShell 7 executable, for pipelines, redirection, expansion, compound statements, or builtins. Use `program`/`args` for executables; never concatenate executable arguments into shell source.";
 const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; PowerShell cmdlets and Windows batch files require explicit PowerShell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
 const ARGUMENTS_DESCRIPTION: &str = "Literal arguments for `program`, excluding the program name. Pass each argument separately without shell quoting; the process owner handles Windows argument serialization. Shell operators and expansions remain literal data unless a shell is explicitly invoked.";
 
 fn yield_time_ms_description() -> String {
     format!(
-        "Wait before yielding output; inside `exec`, noninteractive commands default to {nested} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {search} ms), so omit it unless the command must outlive the cell. \
+        "Wait before yielding output; inside `exec`, noninteractive commands default to {nested} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {search} ms). Omit it when the cell needs the result; pass 1000 to leave a long command running while other work continues. \
          For independent non-writing commands, use Promise.allSettled in the same cell to overlap work and preserve each outcome. \
          Interactive commands default to {interactive} ms or {validation} ms for recognized validation, build, install and discovery commands (including command chains). \
          Explicit values are clamped to {minimum}-{maximum} ms. \
          On Windows, the session's first command may wait up to {windows_floor} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. \
-         Nested calls may yield up to {margin} ms before their wrapper deadline to return a live session handle.",
+         A shorter call option {{timeout_ms}} also yields the live session handle.",
         nested = super::unified_exec::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS,
         search = super::unified_exec::NESTED_SEARCH_EXEC_YIELD_TIME_MS,
         validation = crate::unified_exec::MAX_YIELD_TIME_MS,
@@ -74,7 +70,6 @@ fn yield_time_ms_description() -> String {
         minimum = crate::unified_exec::MIN_YIELD_TIME_MS,
         maximum = crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
         windows_floor = crate::unified_exec::WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS,
-        margin = crate::unified_exec::NESTED_POLL_MARGIN.as_millis(),
     )
 }
 
@@ -107,11 +102,8 @@ fn bounded_integer(description: String, minimum: u64, maximum: u64) -> JsonSchem
 
 fn command_parameters_schema(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
     // The runtime decoder (`CommandInvocation::from_parts`) infers the branch
-    // from whichever command field is populated, so `kind` only ever restates
-    // what the arguments already say. Advertising it made every call carry a
-    // discriminator and a choice the caller does not need to make; the decoder
-    // still accepts it from existing callers. Require a command field, and
-    // leave conflicting combinations to the decoder's field-level messages.
+    // from whichever command field is populated. Require one, and leave
+    // conflicting combinations to the decoder's field-level messages.
     JsonSchema {
         any_of: Some(
             ["cmd", "program", "script_body"]
@@ -148,7 +140,7 @@ pub struct CommandToolOptions {
 
 pub(crate) fn create_exec_command_tool_for_policy(
     options: CommandToolOptions,
-    allow_escalated_sandbox_permissions: bool,
+    offer_approval_hints: bool,
 ) -> ToolSpec {
     let mut properties = BTreeMap::from([
         (
@@ -173,13 +165,6 @@ pub(crate) fn create_exec_command_tool_for_policy(
             JsonSchema::string(Some(SHELL_SCRIPT_BODY_DESCRIPTION.to_string())),
         ),
         (
-            "output_encoding".to_string(),
-            JsonSchema::string_enum(
-                ExecOutputEncoding::ALL.map(|encoding| serde_json::json!(encoding)).into(),
-                Some(SHELL_OUTPUT_ENCODING_DESCRIPTION.into()),
-            ),
-        ),
-        (
             "env".to_string(),
             JsonSchema {
                 description: Some(SHELL_ENV_DESCRIPTION.to_string()),
@@ -199,8 +184,8 @@ pub(crate) fn create_exec_command_tool_for_policy(
             JsonSchema::boolean(Some(SHELL_PIPE_STDIN_DESCRIPTION.into())),
         ),
         ("stall_timeout_ms".to_string(), stall_timeout_schema()),
-        ("artifact_only_on_success".into(), JsonSchema::boolean(Some(SHELL_ARTIFACT_ONLY_ON_SUCCESS_DESCRIPTION.into()))),
         ("quiet_on_success".to_string(), quiet_on_success_schema()),
+        ("artifact_only_on_success".into(), JsonSchema::boolean(Some(SHELL_ARTIFACT_ONLY_ON_SUCCESS_DESCRIPTION.into()))),
         (
             "yield_time_ms".to_string(),
             bounded_integer(
@@ -221,7 +206,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
         login_parameter(options.allow_login_shell),
     );
     properties.extend(create_approval_parameters(
-        allow_escalated_sandbox_permissions,
+        offer_approval_hints,
     ));
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
@@ -234,12 +219,11 @@ pub(crate) fn create_exec_command_tool_for_policy(
 }
 
 fn create_approval_parameters(
-    allow_escalated_sandbox_permissions: bool,
+    offer_approval_hints: bool,
 ) -> BTreeMap<String, JsonSchema> {
-    // KD4 runs every command with full access, so per-command sandbox
-    // overrides and additional-permission requests are not advertised.
-    // Approval hints remain when the active policy can prompt for a command.
-    if !allow_escalated_sandbox_permissions {
+    // KD4 runs every command with full access; the hints only help when the
+    // active policy can prompt for a command.
+    if !offer_approval_hints {
         return BTreeMap::new();
     }
     BTreeMap::from([

@@ -40,20 +40,16 @@ impl CatalogState {
         request_id: RequestId,
         tools: &ToolDefinitions,
         bytes: usize,
-        catalog: Option<WireToolCatalog>,
-    ) -> Result<Option<(WireToolCatalog, CatalogTurn)>, String> {
+    ) -> Result<CatalogTurn, String> {
         if self.sessions.get(session_id).is_some_and(|entry| entry.closing) {
             return Err(Self::CLOSING.to_string());
         }
         if bytes != 0 {
-            // Bound even legacy inline definitions and pending revisions.
+            // Bound even pending revisions.
             self.charge(session_id, tools, bytes)?;
         }
-        Ok(catalog.map(|catalog| {
-            let entry = self.sessions.entry(session_id.clone()).or_default();
-            let turn = CatalogTurn::enqueue(Arc::clone(&entry.order), request_id);
-            (catalog, turn)
-        }))
+        let entry = self.sessions.entry(session_id.clone()).or_default();
+        Ok(CatalogTurn::enqueue(Arc::clone(&entry.order), request_id))
     }
 
     pub(super) fn resolve(

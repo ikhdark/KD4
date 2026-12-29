@@ -15,6 +15,8 @@ use std::sync::TryLockError;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::script_commands::ScriptCommands;
+use crate::script_commands::Statement;
 use crate::shell_detect::installed_pwsh_path;
 use crate::shell_detect::is_pwsh_executable;
 use process::PowershellParserProcess;
@@ -29,7 +31,6 @@ use trusted_host::windows_path_is_remote_or_device;
 mod process;
 
 const POWERSHELL_PARSER_SCRIPT: &str = include_str!("powershell_parser.ps1");
-#[cfg(windows)]
 mod windows_process;
 mod blocking_work;
 mod syntax_error;
@@ -428,21 +429,14 @@ pub(crate) fn try_parse_powershell_ast_commands(
     try_parse_powershell_ast_analysis(executable, script).map(|analysis| analysis.commands)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PossiblePowershellCommands {
-    pub commands: Vec<Vec<String>>,
-    pub validation_argv: Option<Vec<String>>,
-}
-
-/// Literal command prefixes from valid source that could not be lowered.
-/// Never use these candidates for safety, direct execution or receipt proof.
-pub(crate) fn possible_powershell_ast_commands(
-    executable: &str,
-    script: &str,
-) -> PossiblePowershellCommands {
+/// What a valid script starts, for recognition. Never use it for safety or direct execution.
+pub(crate) fn powershell_script_commands(executable: &str, script: &str) -> Option<ScriptCommands> {
     match parse_with_powershell_ast(executable, script) {
-        PowershellParseOutcome::Unsupported(possible) => possible,
-        _ => PossiblePowershellCommands::default(),
+        PowershellParseOutcome::Analysis(PowershellParseAnalysis { commands, statements, .. }) => {
+            Some(ScriptCommands { commands, statements })
+        }
+        PowershellParseOutcome::Unsupported(script) => Some(script),
+        PowershellParseOutcome::SyntaxError(_) | PowershellParseOutcome::Failed => None,
     }
 }
 
@@ -456,6 +450,7 @@ pub struct PowershellDirectArgvCandidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PowershellParseAnalysis {
     pub commands: Vec<Vec<String>>,
+    pub statements: Vec<Statement>,
     pub direct_argv: Option<PowershellDirectArgvCandidate>,
     /// Resource inspection only; not a direct-execution or runner-receipt proof.
     pub inspection_argv: Option<Vec<String>>,
@@ -504,7 +499,7 @@ pub(crate) fn try_parse_powershell_ast_analysis_with_resolution(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PowershellParseOutcome {
     Analysis(PowershellParseAnalysis),
-    Unsupported(PossiblePowershellCommands),
+    Unsupported(ScriptCommands),
     SyntaxError(String),
     Failed,
 }
@@ -523,6 +518,7 @@ impl PowershellParseOutcome {
         match self {
             Self::Analysis(analysis) => {
                 commands_size(&analysis.commands)
+                    + analysis.statements.capacity() * std::mem::size_of::<Statement>()
                     + analysis.inspection_argv.as_ref().map_or(0, argv_size)
                     + analysis.direct_argv.as_ref().map_or(0, |candidate| {
                         argv_size(&candidate.argv) + candidate.native_argument_mode.capacity()
@@ -530,9 +526,9 @@ impl PowershellParseOutcome {
                     })
                     + analysis.resolved_application.as_ref().map_or(0, String::capacity)
             }
-            Self::Unsupported(possible) => {
-                commands_size(&possible.commands)
-                    + possible.validation_argv.as_ref().map_or(0, argv_size)
+            Self::Unsupported(script) => {
+                commands_size(&script.commands)
+                    + script.statements.capacity() * std::mem::size_of::<Statement>()
             }
             Self::SyntaxError(diagnostic) => diagnostic.capacity(),
             Self::Failed => 0,

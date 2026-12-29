@@ -14,11 +14,9 @@ pub(crate) fn model_from_preset(preset: ModelPreset) -> Model {
     Model {
         id: preset.id.to_string(),
         model: preset.model.to_string(),
-        upgrade: preset.upgrade.as_ref().map(|upgrade| upgrade.id.clone()),
+        upgrade: preset.upgrade.as_ref().map(|upgrade| upgrade.model.clone()),
         upgrade_info: preset.upgrade.as_ref().map(|upgrade| ModelUpgradeInfo {
-            model: upgrade.id.clone(),
-            upgrade_copy: upgrade.upgrade_copy.clone(),
-            model_link: upgrade.model_link.clone(),
+            model: upgrade.model.clone(),
             migration_markdown: upgrade.migration_markdown.clone(),
             retirement_at: upgrade.retirement_at.map(|date| date.timestamp()),
         }),
@@ -55,7 +53,6 @@ pub(crate) fn model_from_preset(preset: ModelPreset) -> Model {
         default_reasoning_effort: preset.default_reasoning_effort,
         input_modalities: preset.input_modalities,
         supports_personality: preset.supports_personality,
-        additional_speed_tiers: preset.additional_speed_tiers,
         service_tiers: preset
             .service_tiers
             .into_iter()

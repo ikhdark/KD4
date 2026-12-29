@@ -168,7 +168,6 @@ fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
         check.summary = "Git executable found but could not be run".to_string();
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "Git executable was found on PATH but did not return a version",
             )
             .measured(inputs.git_version_error.clone().unwrap_or_else(|| "version unavailable".to_string()))
@@ -182,27 +181,11 @@ fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
         check.summary = GIT_EXECUTABLE_MISSING.to_string();
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 GIT_EXECUTABLE_MISSING,
             )
             .expected("git available on PATH")
             .remedy("Install Git or fix PATH so Codex can inspect repository metadata.")
             .field(SELECTED_GIT_LABEL),
-        );
-    } else if let Some(cause) =
-        old_windows_git_warning(inputs.git_version.as_deref(), cfg!(windows))
-    {
-        check.status = CheckStatus::Warning;
-        check.summary = cause.clone();
-        check = check.issue(
-            DoctorIssue::new(CheckStatus::Warning, cause)
-                .measured(inputs.git_version.unwrap_or_else(|| "unknown".to_string()))
-                .expected("current Git for Windows")
-                .remedy(
-                    "Update Git for Windows or the bundled Git executable Codex resolves first.",
-                )
-                .field(GIT_VERSION_LABEL)
-                .field(SELECTED_GIT_LABEL),
         );
     }
 
@@ -304,43 +287,5 @@ async fn git_entry_summary(repo_root: &Path) -> String {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
         Err(err) => format!("unreadable ({err})"),
     }
-}
-
-fn old_windows_git_warning(version: Option<&str>, is_windows: bool) -> Option<String> {
-    if !is_windows {
-        return None;
-    }
-    let version = version?;
-    if version.to_ascii_lowercase().contains("msysgit") {
-        return Some("old msysgit installation may corrupt Windows TUI rendering".to_string());
-    }
-    let parsed = parse_git_version(version)?;
-    if parsed.major < 2 || (parsed.major == 2 && parsed.minor <= 34) {
-        return Some("old Git for Windows may corrupt Windows TUI rendering".to_string());
-    }
-    None
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ParsedGitVersion {
-    major: u32,
-    minor: u32,
-    patch: u32,
-}
-
-fn parse_git_version(version: &str) -> Option<ParsedGitVersion> {
-    let version = version.strip_prefix("git version ")?;
-    let numeric = version
-        .split_whitespace()
-        .next()?
-        .split(".windows.")
-        .next()
-        .unwrap_or(version);
-    let mut parts = numeric.split('.');
-    Some(ParsedGitVersion {
-        major: parts.next()?.parse().ok()?,
-        minor: parts.next()?.parse().ok()?,
-        patch: parts.next().unwrap_or("0").parse().ok()?,
-    })
 }
 

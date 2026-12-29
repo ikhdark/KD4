@@ -25,7 +25,6 @@ use std::thread;
 use std::time::Duration;
 
 use crate::auth::PreparedAuthCommit;
-use crate::callback_params::LoginCallbackResult;
 use crate::default_client::originator;
 use crate::oauth_login::DEFAULT_PORT;
 use crate::oauth_login::LoginAdmission;
@@ -68,8 +67,8 @@ type CallbackResponse = Response<Full<Bytes>>;
 pub struct LoginServer {
     pub auth_url: String,
     pub actual_port: u16,
-    _server_handle: tokio::task::JoinHandle<io::Result<LoginCallbackResult>>,
-    completion: tokio::sync::oneshot::Receiver<io::Result<LoginCallbackResult>>,
+    server_handle: tokio::task::JoinHandle<io::Result<()>>,
+    completion: tokio::sync::oneshot::Receiver<io::Result<()>>,
     cancel_on_drop: CancelUnfinishedLogin,
 }
 
@@ -78,23 +77,17 @@ impl LoginServer {
     pub async fn block_until_done(mut self) -> io::Result<()> {
         // The CLI owns the runtime: credential commit alone is too early to
         // exit while the browser still needs the local redirect/success page.
-        // App-server callers keep the commit-only callback-metadata API below.
-        (&mut self._server_handle)
+        // App-server callers use the commit-only wait below.
+        (&mut self.server_handle)
             .await
             .map_err(server_thread_panicked)?
-            .map(|_| ())
     }
 
-    /// Waits for login to finish and returns allowlisted callback metadata.
-    pub async fn block_until_done_with_callback_result(mut self) -> io::Result<LoginCallbackResult> {
+    /// Waits until the credentials are committed or the login failed.
+    pub async fn block_until_committed(mut self) -> io::Result<()> {
         (&mut self.completion)
             .await
             .map_err(server_thread_panicked)?
-    }
-
-    /// Requests shutdown of the callback server.
-    pub fn cancel(&self) {
-        self.cancel_on_drop.0.shutdown();
     }
 
     /// Returns a cloneable cancel handle for the running server.
@@ -108,8 +101,8 @@ struct CancelUnfinishedLogin(ShutdownHandle);
 impl Drop for CancelUnfinishedLogin {
     fn drop(&mut self) {
         // The admission gate leaves committed (or committing) logins alone,
-        // including the browser grace after a callback-result waiter returns.
-        self.0.shutdown();
+        // including the browser grace after a commit waiter returns.
+        self.0.try_cancel();
     }
 }
 
@@ -121,12 +114,8 @@ pub struct ShutdownHandle {
 }
 
 impl ShutdownHandle {
-    /// Signals the login loop to terminate.
-    pub fn shutdown(&self) {
-        self.try_cancel();
-    }
-
-    /// Cancellation is accepted only before the credential commit is admitted.
+    /// Signals the login loop to terminate. Cancellation is accepted only before
+    /// the credential commit is admitted.
     pub fn try_cancel(&self) -> bool {
         if self.admission.try_claim() {
             self.shutdown_notify.notify_one();
@@ -166,7 +155,7 @@ fn start_login_server(
     let admission = Arc::new(LoginAdmission::default());
     let (completion_tx, completion) = oneshot::channel();
     let pkce = generate_pkce();
-    let state = opts.force_state.clone().unwrap_or_else(generate_state);
+    let state = generate_state();
 
     let redirect_uri = format!("http://localhost:{actual_port}/auth/callback");
     let auth_url = build_authorize_url(
@@ -186,16 +175,16 @@ fn start_login_server(
             let (requests, mut incoming) = mpsc::channel::<CallbackRequest>(MAX_CONNECTIONS);
             let mut connections = JoinSet::new();
             let mut completion_tx = Some(completion_tx);
-            let mut callback_result: Option<LoginCallbackResult> = None;
+            let mut committed = false;
             let mut display_deadline = None;
             let result = loop {
                 tokio::select! {
                     biased;
-                    exit = wait_for_login_exit(&shutdown_notify, display_deadline, callback_result) => break exit,
+                    exit = wait_for_login_exit(&shutdown_notify, display_deadline, committed) => break exit,
                     Some(req) = incoming.recv() => {
                         let response = tokio::select! {
                             biased;
-                            exit = wait_for_login_exit(&shutdown_notify, display_deadline, callback_result) => break exit,
+                            exit = wait_for_login_exit(&shutdown_notify, display_deadline, committed) => break exit,
                             response = process_request(
                                 &req.url,
                                 &opts,
@@ -203,7 +192,7 @@ fn start_login_server(
                                 &pkce,
                                 actual_port,
                                 &state,
-                                callback_result.is_some(),
+                                committed,
                                 prepared.clone(),
                                 admission.clone(),
                             ) => response,
@@ -211,27 +200,27 @@ fn start_login_server(
 
                         let (response, exit, local_redirect) = match response {
                             HandledRequest::Response(response) => (response, None, false),
-                            HandledRequest::Redirect { location, result, local } => {
+                            HandledRequest::Redirect { location, local } => {
                                 if let Some(tx) = completion_tx.take() {
-                                    let _ = tx.send(Ok(result));
+                                    let _ = tx.send(Ok(()));
                                 }
-                                callback_result = Some(result);
+                                committed = true;
                                 if local {
                                     display_deadline = Some(Instant::now() + DISPLAY_GRACE);
                                 }
                                 let mut response = callback_response(StatusCode::FOUND, Bytes::new());
                                 response.headers_mut().insert(LOCATION, location);
-                                (response, (!local).then_some(Ok(result)), local)
+                                (response, (!local).then_some(Ok(())), local)
                             }
                             HandledRequest::ResponseAndExit { response, result } => {
-                                let result = result.and_then(|()| completed_login(callback_result));
+                                let result = result.and_then(|()| completed_login(committed));
                                 (response, Some(result), false)
                             }
                         };
 
                         let delivered = tokio::select! {
                             biased;
-                            exit = wait_for_login_exit(&shutdown_notify, display_deadline, callback_result) => break exit,
+                            exit = wait_for_login_exit(&shutdown_notify, display_deadline, committed) => break exit,
                             result = req.send(response) => result,
                         };
                         if let Err(err) = delivered {
@@ -239,7 +228,7 @@ fn start_login_server(
                             // A committed login does not need to wait for /success
                             // when the local redirect could not be written.
                             if local_redirect {
-                                break completed_login(callback_result);
+                                break completed_login(committed);
                             }
                         }
                         if let Some(result) = exit {
@@ -293,7 +282,7 @@ fn start_login_server(
     Ok(LoginServer {
         auth_url,
         actual_port,
-        _server_handle: server_handle,
+        server_handle,
         completion,
         cancel_on_drop: CancelUnfinishedLogin(ShutdownHandle {
             shutdown_notify,
@@ -302,19 +291,19 @@ fn start_login_server(
     })
 }
 
-fn completed_login(result: Option<LoginCallbackResult>) -> io::Result<LoginCallbackResult> {
-    result.ok_or_else(|| io::Error::other(LOGIN_INCOMPLETE))
+fn completed_login(committed: bool) -> io::Result<()> {
+    if committed { Ok(()) } else { Err(io::Error::other(LOGIN_INCOMPLETE)) }
 }
 
 async fn wait_for_login_exit(
     shutdown: &tokio::sync::Notify,
     deadline: Option<Instant>,
-    result: Option<LoginCallbackResult>,
-) -> io::Result<LoginCallbackResult> {
+    committed: bool,
+) -> io::Result<()> {
     tokio::select! {
         biased;
         _ = shutdown.notified() => Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled")),
-        _ = wait_for_display_deadline(deadline) => completed_login(result),
+        _ = wait_for_display_deadline(deadline) => completed_login(committed),
     }
 }
 

@@ -5,22 +5,16 @@ use serde_json::Value;
 
 use super::wrap_property;
 
-// Shape only: the selected runtime still owns its platform rules and
-// normalizes native paths. POSIX, drive-rooted, UNC and device paths are
-// permitted here; a drive-relative path is never absolute on either OS.
-const ABSOLUTE: &str = r"^(?:/|[A-Za-z]:[\\/]|\\\\(?:[^\\/]+)[\\/](?:[^\\/]+))";
+// Shape only: the runtime normalizes native paths. Drive-rooted, UNC and device
+// paths are permitted here; a drive-relative path is never absolute.
+const ABSOLUTE: &str = r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)";
 
 /// Rejects ordinary dot segments in an absolute path. Native verbatim paths keep theirs.
 fn dot_segments() -> Value {
     serde_json::json!({
         "type": "string",
-        "anyOf": [
-            { "pattern": r"^/(?:[\s\S]*/)?\.{1,2}(?:/|$)" },
-            {
-                "pattern": r"^(?:[A-Za-z]:[\\/]|\\\\)(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
-                "not": { "pattern": r"^\\\\\?\\" }
-            }
-        ]
+        "pattern": r"^(?:[A-Za-z]:[\\/]|[\\/]{2})(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
+        "not": { "pattern": r"^\\\\\?\\" }
     })
 }
 
@@ -66,15 +60,10 @@ pub(super) fn constrain_path_contract(name: &str, object: &mut Map<String, Value
             }
             return;
         }
-        "SelectedCapabilityRoot" => &["path"],
         "InitializeResponse" => &["codexHome"],
         "ServerPackageLayout" => &["packageDir", "binDir", "resourcesDir", "pathDir"],
         "ServerRuntimeInfo" => &["executablePath", "expectedLocalBinaryPath"],
         "ProjectRoot" => &["path"],
-        "PermissionsRequestApprovalParams" => {
-            wrap_property(object, "cwdUri", json!({"format": "uri", "pattern": "^[Ff][Ii][Ll][Ee]:"}));
-            &["cwd"]
-        }
         "ThreadBackgroundTerminal" => &["cwd"],
         "ConfigWriteResponse" => &["filePath"],
         _ => return,

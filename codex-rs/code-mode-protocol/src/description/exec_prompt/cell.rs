@@ -1,10 +1,10 @@
 //! Cell execution, completion, and state.
 
-pub(super) const LANGUAGE: &str = r#"Run raw JavaScript as an ES module, not JSON/Markdown. Top-level await works; a top-level return ends the cell and prints a returned value. No browser/Node globals or filesystem/network."#;
+pub(super) const LANGUAGE: &str = r#"Run raw JavaScript as an ES module, not JSON/Markdown. Top-level await works; a top-level return ends the cell and prints a returned value. No filesystem or network, and no browser/Node globals except TextEncoder/TextDecoder."#;
 
 pub(super) const FIRST_STEPS: &str = r#"Read named paths directly instead of listing them. When discovery is needed, start searches alongside independent named-input reads and metadata in the first cell.
 - Batch every known lookup that is ready, including searches, file sections and history needed later in the task. Wait for prerequisites where results can change the scope or next action.
-- Construct, preview, apply and review each fully decided edit in one cell, with all coupled changes in the same patch. Run dependent checks only against the final source after successful publication.
+- Build, apply and review each fully decided edit in one cell, with all coupled changes in the same patch. Run dependent checks only against the final source after successful publication.
 - In the cell that acquires evidence, print together the excerpts and fields you expect to need, within the output limit, not the read receipts or whole corpus. Storing a value does not show it to you; return to the model when a result needs judgment or changes the next action, not just to print saved values."#;
 
 pub(super) const DELIVERY: &str = r#"- When a short final answer follows mechanically from complete results, use final_answer(answerString, {name: actual === expected, ...}) as the only output.
@@ -15,63 +15,26 @@ It checks caller-supplied booleans, not evidence or coverage. Establish result i
 - If delivery is refused, follow delivery_refused.category and its evidence; see `/workflows/declared_workflows/delivery`. Print no failure answer in the cell.
 - Use a normal final for long reports, genuine blockers or answers needing judgment."#;
 
-pub(super) const SETTLEMENT: &str = r#"- Await every call. Effects made before a failure remain: recover receipts, never replay. Use `Promise.allSettled` for independent calls that can fail. Command and search results and failures already print compactly, so use `text(result)` or `text(results)` instead of unpacking `.output`, `.files` or `.reason` yourself; select fields only to show less, and show full file reads with `show_source`."#;
+pub(super) const SETTLEMENT: &str = r#"- Await every call; for a background command, its launch. Effects made before a failure remain: recover receipts, never replay. Use `Promise.allSettled` for independent calls that can fail. Command and search results and failures already print compactly, so use `text(result)` or `text(results)` instead of unpacking `.output`, `.files` or `.reason` yourself; select fields only to show less, and show full file reads with `show_source`."#;
 
 pub(super) const FAILURES: &str = r#"- A native failure carries `tool_failure` (also on caught exceptions): follow its safe_next_actions, and retry only if retry_safe. Resume live_operations through their handle instead of starting a duplicate. {timeout_ms} overrides a nested call's deadline; expiry does not stop the process."#;
 
-pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 16 MiB. Reuse a key when its value is superseded; listKeys().usage shows what is used and deleteStored(key) frees it. An uncaught quota error rolls back stored keys, not completed tools."#;
-
-/// Shared by the workflow index and the root update_plan closing-steps section.
-#[macro_export]
-macro_rules! checked_plan_delivery {
-    () => {
-        concat!(
-            "Only a root cell with first line // @exec: {\"deliver\": true} can also resolve a simple checklist's sole original current input automatically. ",
-            "To attest final completion, call require_checks on the completed checks before awaiting set_plan_status with completed statuses and omitted or undefined resolveIds; [] explicitly prevents automatic closure. ",
-            "Let the helper select the receipt and the host check eligibility; do not infer closure. ",
-            "When the root must reconcile pins explicitly, pass every ready verified pin ID. ",
-            "Pass [] on that explicit path only if no pin is ready; do not resolve an unverified pin. ",
-            "Before answering, inspect unresolved and verification_gap; a gap prevents automatic resolution. ",
-            "Resolve actionable gaps; report genuine blockers or uncertainty without closing the affected obligations. ",
-            "Inventory and independent evidence gates still apply."
-        )
-    };
-}
-
-/// Accepted-input provenance is not the plan's compare-and-set revision or retirement consent.
-#[macro_export]
-macro_rules! earlier_plan_pin_provenance {
-    () => {
-        concat!(
-            "For a pin citing earlier accepted input, reconcile later user instructions first. ",
-            "Use the exact {input_id, sha256} from request_user_input.scope_input_provenance.scope_change_refs as pin[].source. ",
-            "Pass scope_input_provenance.scope_change_reviewed_revision separately in update_plan. ",
-            "On a pin rejection with Available input provenance, use those same two fields from its JSON. ",
-            "If the reference is omitted, do not invent it. Neither field refreshes stale scope-reduction approval."
-        )
-    };
-}
+pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 16 MiB. Reuse a key when its value is superseded; listKeys() returns an object with keys and usage, and deleteStored(key) frees a key. An uncaught quota error rolls back stored keys, not completed tools."#;
 
 const PLAN_WORKFLOW: &str = concat!(
-    "For a step handoff use await advance_plan_step(prior,completedIndex,nextIndex); otherwise await set_plan_status(prior,[[index,status],...],resolveIds?). ",
-    "For resolve-only, use set_plan_status(prior, [], verifiedIds) with nonempty IDs and the current plan receipt. ",
-    "For root-only retirement fields, see update_plan section('scope_change'). ",
-    earlier_plan_pin_provenance!(),
-    " ",
-    checked_plan_delivery!(),
+    "await set_plan_status(prior,[[index,status],...],resolveIds?) changes and closes steps; prior is the latest update_plan result. ",
+    "await advance_plan_step(prior,completedIndex,nextIndex) completes one step and starts the next. ",
+    "Both send the revision and return the new result; keep it as the next prior. ",
+    "To drop steps that the user withdrew, see update_plan section('withdrawal').",
 );
 
-const PLAN_INVENTORY: &str = concat!(
-    "For registration or disposition including validation receipts and root-only worker_evidence/worker_proof, read resolve_tool('update_plan').section('inventory'). ",
-    "Keep inventory separate from checklist actions and resolve; use the current expected_revision."
-);
+const PLAN_INVENTORY: &str = "Read resolve_tool('update_plan').section('inventory').";
 
 const REQUIRE_CHECKS: &str = concat!(
     "require_checks({name:actual===expected,...}) takes a nonempty object with a separately named boolean for each required fact; anything but true throws. ",
     "The helper checks the supplied booleans, not whether they cover the contract or use complete evidence for the intended population. ",
     "Derive expectations from the contract or authoritative inputs, not guessed counts or formatting. ",
-    "The error names each failed check with what it received: undefined usually means a misread field. Inspect it against retained evidence; do not weaken the criteria or replay completed work. ",
-    "For checked plan delivery see plan."
+    "The error names each failed check with what it received: undefined usually means a misread field. Inspect it against retained evidence; do not weaken the criteria or replay completed work."
 );
 
 const DELIVERY_WORKFLOW: &str = concat!(
@@ -93,24 +56,19 @@ const DELIVERY_WORKFLOW: &str = concat!(
 pub(super) fn declared_workflows() -> serde_json::Value {
     serde_json::json!({
         "plan": PLAN_WORKFLOW,
-        "helpers": ["run_graph", "run_graph.each", "run_graph.frontier", "advance_plan_step",
-            "set_plan_status", "require_checks"],
-        "native": {"update_plan": ["inventory", "measurements", "report_blocked", "scope_change"]},
+        "helpers": ["advance_plan_step", "set_plan_status", "require_checks", "final_answer"],
+        "native": {"update_plan": ["inventory", "withdrawal"]},
         "inventory": PLAN_INVENTORY,
-        "run_graph": "await run_graph(nodes,{concurrency:4,targets?}) runs 1–256 nodes with concurrency 1–16. Each {id,deps?,run,accept?,requires?,resources?,estimated_ms?,step_id?} has a unique nonblank string id and optional array of dependency IDs. run({depId:value,...}) receives fulfilled values, not result wrappers. Example: [{id:'read',run:()=>tools.read_file({path}),accept:r=>r.file_complete===true},{id:'report',deps:['read'],run:({read})=>read.source_sha256}]. A custom accept(value) replaces the default, must return true (may be async) and must preserve all required success, identity and coverage checks. The default rejects recognized failed or unsettled receipts, failed nested settled batches and pending or failed graph outcomes, not arbitrary domain errors.",
-        "scheduling": "Validate the full graph before work. Nonempty targets select only those IDs and their prerequisites. requires lists admitted tool names checked for that closure before dispatch, not permissions. resources:{read:[keys],write:[keys]} prevents conflicting graph-local overlap on shared string keys; not filesystem locks. estimated_ms affects priority only. Results keyed by ID include input_index, optional step_id and status/value. On node failure independent work settles, dependents are skipped, and error.results retains rows including reason and blocked_by where applicable. No retry or rollback.",
-        "each": "await run_graph.each(items,(item,index)=>value,{concurrency}) returns settled rows in input order (1–256 items); inspect every status. Unlike run_graph, individual node failures do not reject the batch.",
-        "frontier": "await run_graph.frontier(steps,decisions,{concurrency}) adds up to 32 decision leaves within the same 256-node limit. Each {id,reason,deps?,collect} depends only on step IDs. collect(inputs) returns evidence to request a decision or null to omit it, never undefined. Returns {state:'decision_required'|'settled',decisions:[{id,reason,evidence}],results}. Collection is not acceptance; inspect evidence. Graph failures reject with results including decision_reason on fulfilled decision leaves.",
         "delivery": DELIVERY_WORKFLOW,
         "require_checks": REQUIRE_CHECKS,
-        "boundary": "Declare dependencies, custom observation predicates and decision frontiers. Reports and successful calls alone do not satisfy the requested outcome."
+        "boundary": "Reports and successful calls alone do not satisfy the requested outcome."
     })
 }
 
 const PERSIST: &str = concat!(
     "Eligible sessions automatically persist committed JSON values and restore them before execution after restart. ",
     "Live JS closures and processes are not stored. Check notices and listKeys() before relying on restored state. ",
-    "Legacy persist:false skips activation for that cell, not writes to an already active snapshot; persist:true requires host support.",
+    "No option is needed for this. A first line // @exec: {\"persist\": false} starts no saved snapshot in that cell; one already active is still written.",
 );
 const STATE_BOUNDARY: &str = concat!(
     "Store compact exact identities, not replay instructions. ",
@@ -119,10 +77,10 @@ const STATE_BOUNDARY: &str = concat!(
 
 pub(super) fn cell_state() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["store", "load", "listKeys", "deleteStored", "notify", "image", "setTimeout", "clearTimeout", "yield_control"],
+        "helpers": ["store", "load", "listKeys", "deleteStored", "image", "yield_control"],
         "return": "A top-level return runs the cell as the body of an async function: it ends the cell, and a returned value other than undefined is printed. Static export does not compile in such a cell.",
         "storage": concat!(
-            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 16 MiB, saved drafts included. ",
+            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 16 MiB, drafts of refused plans included. ",
             "Retain parsed inputs that fit so later edits, checks and new questions can reuse them with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
             "Keep related fields in one value, overwrite a key when its value is superseded and retire stale copies with deleteStored(key). ",
             "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes, .next_after (pass it as after; null ends) and .usage. ",
@@ -135,7 +93,7 @@ pub(super) fn cell_state() -> serde_json::Value {
             "Outstanding unawaited calls cause a cell error and cancellation, not rollback, and an uncaught rejection ends the cell. ",
             "Earlier effects survive failure; recover receipts, never replay them. ",
             "Prefer read_files for independent file reads and Promise.allSettled, not Promise.all, for other independent fallible calls. ",
-            "Run builds and other commands that may write outside such batches; admission may serialize them on a resource or the workspace."
+            "Commands can run at the same time; start one only after another when it reads or writes what the other writes."
         ),
         "failures": concat!(
             "tool_failure (also on caught exceptions) has code, execution_state, effects, retry_safe, safe_next_actions and live_operations. ",
@@ -145,7 +103,7 @@ pub(super) fn cell_state() -> serde_json::Value {
         ),
         "wait": concat!(
             "exec buffers output while an awaited continuation runs, and returns a live cell for example after yield_control() or an input interruption. ",
-            "The separate wait tool buffers output until an explicit yield, input activity, final completion or termination, or 10 minutes without output, nested-call completion or notification completion. ",
+            "The separate wait tool buffers output until an explicit yield, input activity, final completion or termination, or 10 minutes without output or nested-call completion. ",
             "An idle handoff leaves the cell running; inspect before waiting again. ",
             "New user steering, internal completions and agent messages with trigger_turn: true end a wait without terminating a valid cell. ",
             "A pending explicit yield may precede a finished cell's retained terminal result: follow the live cell ID until wait returns the terminal result and closes it."

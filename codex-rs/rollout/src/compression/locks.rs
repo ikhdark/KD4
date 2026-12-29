@@ -77,7 +77,6 @@ pub(super) fn open_lock_file(lock_path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
 
-    #[cfg(windows)]
     for _ in 0..3 {
         match options.open(lock_path) {
             // An orphan-lock cleanup briefly holds a no-sharing delete handle.
@@ -90,7 +89,6 @@ pub(super) fn open_lock_file(lock_path: &Path) -> io::Result<File> {
     options.open(lock_path)
 }
 
-#[cfg(windows)]
 pub(super) fn cleanup_orphan_rollout_lock(lock_path: &Path) -> io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     let Some(name) = lock_path.file_name().and_then(OsStr::to_str) else {
@@ -116,7 +114,7 @@ pub(super) fn cleanup_orphan_rollout_lock(lock_path: &Path) -> io::Result<bool> 
     }
     // Windows denies this open while *any* read/write handle exists, even
     // one waiting for an OS lock. Delete-on-close excludes new opens until the
-    // name is removed. Never unlink POSIX lock inodes: waiters may still own them.
+    // name is removed.
     const DELETE: u32 = 0x0001_0000;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;

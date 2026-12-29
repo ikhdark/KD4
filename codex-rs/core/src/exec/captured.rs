@@ -53,8 +53,6 @@ impl CapturedCommand<'_> {
             args,
             cwd: self.cwd.as_path(),
             env: self.env,
-            arg0: &None,
-            inherited_fds: &[],
             terminal: None,
             pipe_stdin: false,
         };

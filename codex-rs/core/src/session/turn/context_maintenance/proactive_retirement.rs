@@ -62,7 +62,6 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         turn_context,
         crate::tool_history::PressureRetirementTrigger::Proactive,
         false,
-        CONTEXT_PRESSURE_KEPT_GENERATIONS,
     );
     let status = context_window::context_window_token_status(sess, turn_context).await;
     observation.observe_status(&status, status.active_context_tokens);
@@ -142,11 +141,10 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     // A truncated continuation with less room than a recovery notice
     // cannot pay down rent by repeatedly asking for its omitted output.
     // Only bypass the economic deferral for observed physical pressure,
-    // not for an explicitly tiny configured cap or ordinary short replies.
+    // not for ordinary short replies.
     let notice = crate::tools::code_mode::CELL_RECOVERY_NOTICE_RESERVE_TOKENS;
     let recovery_pressure = cell_output_starved
-        && physical_headroom.is_some_and(|room| room / 2 < notice as u64)
-        && turn_context.config.tool_output_token_limit.is_none_or(|limit| limit >= notice);
+        && physical_headroom.is_some_and(|room| room / 2 < notice as u64);
     let (cached_cost_numerator, cached_cost_denominator) =
         cached_input_cost_ratio(turn_context);
     observation.supporting_state = serde_json::json!({

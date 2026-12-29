@@ -13,42 +13,28 @@ pub(crate) type WorkspaceAdmission = (
 );
 
 /// Native dependency expansion may read Cargo/configuration files. Use only the
-/// frozen selected executor whose filesystem and complete read policy authorize
-/// host-native reads; matching path syntax alone does not prove local custody.
+/// frozen ready workspace.
 pub(crate) fn native_workspace_analysis_cwd(
     step: &StepContext,
     payload: &ToolPayload,
 ) -> Option<codex_utils_absolute_path::AbsolutePathBuf> {
-    if !step.turn.file_system_sandbox_policy().has_full_disk_read_access() {
-        return None;
-    }
     let ToolPayload::Function { arguments } = payload else {
         return None;
     };
-    let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
-    let arguments = arguments.as_object()?;
-    if arguments.contains_key("environment_id") {
-        // Stale selectors are rejected by the native decoder. Do not inspect
-        // a workspace on behalf of an invalid native request.
+    if !serde_json::from_str::<serde_json::Value>(arguments).ok()?.is_object() {
         return None;
     }
-    let environment = step.environments.primary()?;
-    environment.environment.get_filesystem().uses_host_native_paths()
-        .then(|| environment.native_cwd().clone())
+    step.environments.primary().map(|environment| environment.native_cwd().clone())
 }
 
-/// A freeform payload cannot name an executor, so the analysis above never
-/// certifies it and an owner-declared native footprint could only take the
-/// global exclusive gate. The frozen primary executor owns such a call; require
-/// the same host-native filesystem and complete read policy before probing
-/// repository markers for it. This admits root discovery only: every endpoint
-/// must still be proven by `NativeAdditions`, or admission stays exclusive.
+/// The analysis above never certifies a freeform payload, so an owner-declared
+/// native footprint could only take the global exclusive gate. Require the same
+/// ready workspace before probing repository markers for it. This admits root
+/// discovery only: every endpoint must still be proven by `NativeFootprint`,
+/// or admission stays exclusive.
 pub(in crate::tools::parallel) fn native_footprint_custody(step: &StepContext, payload: &ToolPayload) -> bool {
     matches!(payload, ToolPayload::Custom { .. })
-        && step.turn.file_system_sandbox_policy().has_full_disk_read_access()
-        && step.environments.primary().is_some_and(|environment| {
-            environment.environment.get_filesystem().uses_host_native_paths()
-        })
+        && step.environments.primary().is_some()
 }
 
 pub(in crate::tools::parallel) async fn classify_workspace_call_at_admission(

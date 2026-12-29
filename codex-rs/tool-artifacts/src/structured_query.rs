@@ -1,5 +1,4 @@
 //! Bounded analytical projections. A prefix digest is never an edit guard.
-mod correlation;
 mod groups;
 mod limits;
 mod predicate;
@@ -18,7 +17,6 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use correlation::PreviousEvents;
 use groups::Groups;
 use limits::QueryPlan;
 use predicate::Predicate;
@@ -27,7 +25,7 @@ use projection::finite_number;
 use projection::project_fields;
 use record_framing::RecordFraming;
 use record_framing::Step;
-use row_decode::RowDecoder;
+use row_decode::decode_row;
 use top_rows::TopRows;
 
 const MIB: usize = 1 << 20;
@@ -44,24 +42,17 @@ pub struct Query {
     format: Format,
     select: BTreeMap<String, Expression>,
     filter: Option<Predicate>,
-    correlate_by: Option<String>,
     group_by: Option<Vec<String>>,
-    measures: Option<Vec<String>>,
     top_k: Option<Top>,
     limit: Option<usize>,
     malformed_rows: Option<MalformedRows>,
-    after: Option<BTreeMap<String, Pin>>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Top {
     field: String,
     k: usize,
-}
-#[derive(Deserialize)]
-struct Pin {
-    pinned_bytes: usize,
-    prefix_sha256: String,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -100,10 +91,10 @@ const ROW_OUTPUT_OVER_BUDGET: &str = concat!(
     "Returned rows exceed the output budget. ",
     "Use a smaller limit only to match a smaller row count specified by the original request. ",
     "Use limit:0 only when the request requires no ordinary returned rows. ",
-    "For required rows, acquire the original population in bounded batches and preserve the requested rows, filters, order and correlation. Report rows that cannot be recovered.",
+    "For required rows, acquire the original population in bounded batches and preserve the requested rows, filters and order. Report rows that cannot be recovered.",
 );
 const QUERY_OUTPUT_OVER_BUDGET: &str =
-    "Separate only independent outputs. For results that depend on the full population, process bounded batches only if the original filters, order, groups, top rows and correlation can be preserved across batches. Report any result that cannot be recovered.";
+    "Separate only independent outputs. For results that depend on the full population, process bounded batches only if the original filters, order, groups and top rows can be preserved across batches. Report any result that cannot be recovered.";
 
 impl Query {
     pub const DEFAULT_ROW_LIMIT: usize = 20;
@@ -114,12 +105,11 @@ impl Query {
     }
 
     pub fn execute(
-        mut self,
+        self,
         sources: Vec<(String, Source)>,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        let mut after = self.after.take().unwrap_or_default();
-        let QueryPlan { paths, patterns, by, measures, limit } = self.plan()?;
+        let QueryPlan { paths, patterns, by, limit } = self.plan()?;
         let paths: Vec<_> = paths.iter().map(String::as_str).collect();
         let mut groups = Groups::default();
         let mut pins = json!({});
@@ -129,7 +119,6 @@ impl Query {
         let mut errors = vec![];
         let mut matched = 0;
         let mut scanned = 0;
-        let mut pairs = 0;
         let mut bytes = 0u64;
         let mut retained = 0;
         for (name, source) in &sources {
@@ -139,41 +128,17 @@ impl Query {
                 return Err(format!("duplicate source or scan over {MAX_SCAN_MIB} MiB"));
             }
             let mut framing = RecordFraming::new(name, self.format, reader, size);
-            let prior = after.remove(name);
-            let start = prior.as_ref().map_or(0, |p| p.pinned_bytes);
-            let mut verified = prior.is_none();
-            let mut decoder = RowDecoder::new(self.format, &paths);
-            let mut previous_events = PreviousEvents::default();
             loop {
                 if cancel.is_cancelled() {
                     return Err("cancelled".into());
-                }
-                if !verified && framing.offset == start {
-                    if framing.prefix_sha256() != prior.as_ref().unwrap().prefix_sha256
-                    {
-                        return Err(format!("{name} prefix changed"));
-                    }
-                    verified = true;
                 }
                 let (begin, end, first) = match framing.step()? {
                     Step::Record { begin, end, first } => (begin, end, first),
                     Step::Continue => continue,
                     Step::End => break,
                 };
-                // Re-hash the prior prefix, but don't deserialize the old
-                // records. Delimited projections still need their header.
-                if begin < start && decoder.can_skip() {
-                    framing.clear_record();
-                    continue;
-                }
-                let parsed = decoder.decode(&framing.buf, begin)?;
+                let parsed = decode_row(&framing.buf, begin, &paths);
                 framing.clear_record();
-                let Some(parsed) = parsed else {
-                    continue;
-                };
-                if !verified {
-                    return Err("cursor not on record boundary".into());
-                }
                 scanned += 1;
                 let loc = json!({"source":name,"line":first,"byte_start":begin,"byte_end":end});
                 let row = match parsed {
@@ -195,13 +160,8 @@ impl Query {
                 }
                 let fields = project_fields(&self.select, &row, first)?;
                 matched += 1;
-                groups.add(by, measures, &fields)?;
-                let mut event = json!({"locator":loc,"fields":fields});
-                if let Some(p) = &self.correlate_by
-                    && previous_events.link(p, &row, fields.len(), &mut event)?
-                {
-                    pairs += 1;
-                }
+                groups.add(by, &fields)?;
+                let event = json!({"locator":loc,"fields":fields});
                 if rows.len() < limit {
                     retained += serialized_len(&event).map_err(|err| err.to_string())?;
                     if retained > MIB {
@@ -210,25 +170,21 @@ impl Query {
                     rows.push(event.clone());
                 }
                 if let Some(t) = &self.top_k
-                    && let Some(x) = finite_number(&fields[&t.field])
+                    && let Some(x) = finite_number(&event["fields"][&t.field])
                 {
                     top.offer(t.k, x, event)?;
                 }
             }
-            if !verified || !framing.covered(size as usize) {
-                return Err("invalid or stale prefix".into());
+            if !framing.covered(size as usize) {
+                return Err(format!("{name} changed during the query"));
             }
-            pins[name] = json!({"prefix_sha256":framing.prefix_sha256(),"pinned_bytes":framing.offset,"tail_bytes":size as usize-framing.offset,"from":start});
+            pins[name] = json!({"prefix_sha256":framing.prefix_sha256(),"pinned_bytes":framing.offset,"tail_bytes":size as usize-framing.offset});
         }
-        if !after.is_empty() {
-            return Err("unknown cursor source".into());
-        }
-        let stats = groups.finish()?;
+        let groups = groups.finish()?;
         let evidence = json!({
             "feature":"structured_query.population",
             "source_sha256":hex::encode(Sha256::digest(concat!(
                 include_str!("structured_query.rs"),
-                include_str!("structured_query/correlation.rs"),
                 include_str!("structured_query/groups.rs"),
                 include_str!("structured_query/limits.rs"),
                 include_str!("structured_query/predicate.rs"),
@@ -242,7 +198,7 @@ impl Query {
             "files":sources.len(), "bytes":bytes, "reduced_rows":matched,
             "status":codex_protocol::artifact::FeatureStatus::ExercisedButUnverified
         });
-        let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"pairs":pairs,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":stats,"top":top.top});
+        let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":groups,"top":top.top});
         if serialized_len(&result).map_err(|err| err.to_string())? > MIB {
             return Err(format!("result over {} MiB. {QUERY_OUTPUT_OVER_BUDGET}", MIB >> 20));
         }

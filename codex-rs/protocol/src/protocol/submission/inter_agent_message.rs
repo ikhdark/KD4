@@ -11,27 +11,13 @@ use crate::models::AgentMessageInputContent;
 use crate::models::InternalChatMessageMetadataPassthrough;
 use crate::models::ResponseItem;
 
-/// Explicitly replaceable state, never a result, error, blocker or control message.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-pub struct AgentProgressSnapshot {
-    pub task_id: String,
-    pub attempt_id: String,
-    pub revision: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct InterAgentCommunication {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub id: Option<ResponseItemId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub progress: Option<AgentProgressSnapshot>,
     pub author: AgentPath,
     pub recipient: AgentPath,
-    #[serde(default)]
-    pub other_recipients: Vec<AgentPath>,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -46,16 +32,13 @@ impl InterAgentCommunication {
     pub fn new(
         author: AgentPath,
         recipient: AgentPath,
-        other_recipients: Vec<AgentPath>,
         content: String,
         trigger_turn: bool,
     ) -> Self {
         Self {
             id: None,
-            progress: None,
             author,
             recipient,
-            other_recipients,
             content,
             encrypted_content: None,
             internal_chat_message_metadata_passthrough: None,
@@ -66,20 +49,16 @@ impl InterAgentCommunication {
     pub fn new_encrypted(
         author: AgentPath,
         recipient: AgentPath,
-        other_recipients: Vec<AgentPath>,
         encrypted_content: String,
-        trigger_turn: bool,
     ) -> Self {
         Self {
             id: None,
-            progress: None,
             author,
             recipient,
-            other_recipients,
             content: String::new(),
             encrypted_content: Some(encrypted_content),
             internal_chat_message_metadata_passthrough: None,
-            trigger_turn,
+            trigger_turn: true,
         }
     }
 

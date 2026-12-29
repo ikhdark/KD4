@@ -9,10 +9,9 @@ use super::super::command_owns_work;
 
 pub(crate) const RUNNING_COMMAND_SESSION_ID: &str = "Running command session_id: ";
 const CLOSED_INPUT_COMPLETION: &str = concat!(
-    "Continue independent work without status polls. A ready result may accompany a later tool result. ",
-    "If still needed, use await_command(r) on the original receipt, not a relaunch. ",
-    "For one observation use await tools.manage_process(r.continuation.arguments); ",
-    "put any yield_time_ms inside r.continuation.arguments.arguments.",
+    "Continue other work; the result normally arrives by itself with a later tool result. Do not poll, start it again or edit files it reads. ",
+    "When nothing else can proceed without it, pass this receipt to await_command. ",
+    "For one look at its output so far, pass continuation.arguments to tools.manage_process.",
 );
 const OPEN_INPUT_COMPLETION: &str =
     "Input is open. Supply any required input or EOF through this owner before waiting for exit.";

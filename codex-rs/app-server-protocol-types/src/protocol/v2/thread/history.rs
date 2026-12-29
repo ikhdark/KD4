@@ -8,7 +8,6 @@ use crate::protocol::v2::SurfacedToolResult;
 use crate::protocol::v2::ThreadItem;
 use crate::protocol::v2::TurnStatus;
 use crate::protocol::v2::TurnTiming;
-use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SessionSource as CoreSessionSource;
 use codex_protocol::protocol::SubAgentSource as CoreSubAgentSource;
@@ -78,12 +77,6 @@ impl From<SessionSource> for CoreSessionSource {
     }
 }
 
-/// Extra app-server data for a thread.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase", export_to = "v2/")]
-pub struct ThreadExtra {}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -93,14 +86,15 @@ pub struct GitInfo {
     pub origin_url: Option<String>,
 }
 
-/// History contract reported to clients that predate the single durable store.
+/// How the history of a thread is stored. KD4 has one way; the frontend
+/// compares this value with others that only its own servers use.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(rename_all = "lowercase", export_to = "v2/")]
 pub enum ThreadHistoryMode {
     #[default]
-    Legacy,
-    Paginated,
+    #[serde(rename = "legacy")]
+    Full,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -130,7 +124,7 @@ pub enum ThreadActiveFlag {
     WaitingOnUserInput,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct Thread {
@@ -142,11 +136,6 @@ pub struct Thread {
     pub project_id: Option<String>,
     /// Identifier for this thread. Codex-generated thread IDs are UUIDv7.
     pub id: String,
-    /// Optional implementation-specific thread data.
-    #[experimental("thread.extra")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub extra: Option<ThreadExtra>,
     /// Session id shared by threads that belong to the same session tree.
     pub session_id: String,
     /// Source thread id when this thread was created by forking another thread.
@@ -211,7 +200,7 @@ pub struct Thread {
     pub turns: Vec<Turn>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct Turn {

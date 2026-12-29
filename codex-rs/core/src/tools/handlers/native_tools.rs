@@ -35,9 +35,9 @@ type Group = (
 
 const SPAWN: &str = "spawn";
 const SET_GATE: &str = "set_gate";
-const ROOT_TASK_DESCRIPTION: &str = "Read tasks and evidence, group findings and set gates.";
+const ROOT_TASK_DESCRIPTION: &str = "Read tasks and evidence and set gates.";
 const WORKER_TASK_DESCRIPTION: &str =
-    "Read tasks and evidence, group findings, publish results and submit receipts.";
+    "Read tasks and evidence, publish results and submit receipts.";
 const ROOT_CONTROL_DESCRIPTION: &str =
     "Spawn or interrupt agents, amend or abandon tasks, or waive pending soft gates.";
 const CONTROL_WITHOUT_SPAWN: &str =
@@ -49,51 +49,23 @@ const CONTROL_WITHOUT_SPAWN: &str =
 const GROUPS: &[Group] = &[
     (
         "inspect_files",
-        "List/search paths, wait for local file state, and inspect checksums, line endings, freshness, classification and prior read coverage.",
+        "List/search paths, wait until a path exists or is absent, query structured files, and inspect checksums, freshness and verification evidence.",
         TypedToolClass::ReadSearch,
         &[
             ("list", "list_files"),
             ("search", "file_search"),
             ("wait", "wait_for_file"),
-            ("paths", "canonical_paths"),
             ("checksum", "checksum_file"),
             ("query_structured", "query_structured"),
             ("verification", "observe_verification"),
-            ("line_endings", "line_ending_diagnostics"),
             ("freshness", "check_snapshot_freshness"),
-            ("read_history", "read_status"),
-            ("classify", "classify_paths"),
-        ],
-    ),
-    (
-        "inspect_environment",
-        "Inspect backend capabilities, executable resolution and host process inventory.",
-        TypedToolClass::ReadSearch,
-        &[
-            ("capabilities", "backend_capabilities"),
-            ("executable", "lookup_executable"),
-            ("processes", "list_processes"),
         ],
     ),
     (
         "inspect_git",
-        "Inspect Git differences/history, working-tree status, conflicts and line attribution.",
+        "Inspect Git line history and compare tracked changes in the index, working tree or revisions.",
         TypedToolClass::ReadSearch,
-        &[
-            ("diff", "git_diff"),
-            ("status", "git_status"),
-            ("conflicts", "git_conflicts"),
-            ("blame", "git_blame"),
-        ],
-    ),
-    (
-        "inspect_artifacts",
-        "Compare retained artifact bytes or align authenticated source lines.",
-        TypedToolClass::ReadSearch,
-        &[
-            ("compare", "compare_artifacts"),
-            ("align_lines", "line_map"),
-        ],
+        &[("blame", "git_blame"), ("diff", "git_diff")],
     ),
     (
         "mcp_resources",
@@ -112,12 +84,11 @@ const GROUPS: &[Group] = &[
     ),
     (
         "agent_team",
-        "List or wait for agents and manage cooperation locks.",
+        "List or wait for agents.",
         TypedToolClass::AgentCommunication,
         &[
             ("list", "list_agents"),
             ("wait", "wait_agent"),
-            ("lock", "agent_lock"),
         ],
     ),
     (
@@ -127,11 +98,9 @@ const GROUPS: &[Group] = &[
         &[
             ("get", "get_agent_task"),
             ("partial_result", "get_agent_partial_result"),
-            ("group_findings", "group_agent_findings"),
             (SET_GATE, "set_agent_gate"),
             ("publish", "publish_agent_partial_result"),
             ("submit_receipt", "submit_agent_receipt"),
-            ("edit_intents", "declare_edit_intents"),
         ],
     ),
     (
@@ -148,12 +117,12 @@ const GROUPS: &[Group] = &[
     ),
 ];
 
-/// Runtimes that a thread from an older build may still call through its group.
-/// The group accepts them without offering them.
-const ACCEPTED_ONLY: &[&str] = &["declare_edit_intents"];
-
-fn is_offered(tool: &ToolName) -> bool {
-    !ACCEPTED_ONLY.contains(&tool.name.as_str())
+/// The name a model calls a grouped runtime by. Refusals name this, never the runtime.
+pub(crate) fn operation_name(runtime: &str) -> Option<String> {
+    GROUPS.iter()
+        .find_map(|(group, _, _, operations)| operations.iter()
+            .find(|(_, name)| *name == runtime)
+            .map(|(operation, _)| format!("{group}/{operation}")))
 }
 
 pub(crate) fn consolidate_native_tools(
@@ -251,7 +220,6 @@ impl NativeToolGroup {
         let mut outputs = Vec::new();
         let mut operations = BTreeMap::new();
         let mut parallel = true;
-        let mut offered = 0;
         let mut namespace_description: &str = "";
         for &(operation, tool) in members {
             let function = match tool.spec() {
@@ -281,10 +249,6 @@ impl NativeToolGroup {
                 return None;
             }
             parallel &= tool.runtime().supports_parallel_tool_calls();
-            if !is_offered(tool.tool_name()) {
-                continue;
-            }
-            offered += 1;
             direct.push((
                 operation,
                 function.description.as_str(),
@@ -308,7 +272,7 @@ impl NativeToolGroup {
             // No new result envelope: retain the union of declared original
             // shapes, or unknown when any operation has no output contract.
             // Use anyOf, not oneOf: valid operation outputs may overlap.
-            output_schema: if outputs.len() == offered {
+            output_schema: if outputs.len() == members.len() {
                 Some(merge_output_schemas(outputs)?.into())
             } else {
                 None
@@ -385,9 +349,8 @@ impl CoreToolRuntime for NativeToolGroup {
                 args.operation,
                 self.name,
                 self.operations
-                    .iter()
-                    .filter(|(_, (name, _))| is_offered(name))
-                    .map(|(operation, _)| operation.as_str())
+                    .keys()
+                    .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(", ")
             ), "group_operation")

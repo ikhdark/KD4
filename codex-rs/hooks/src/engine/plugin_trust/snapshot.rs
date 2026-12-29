@@ -48,9 +48,10 @@ impl PluginSnapshot {
         snapshot.root_pin = Some(root_pin);
 
         super::fingerprint::copy_bundle(source, snapshot.root.as_path(), cancelled)?;
-        // Re-open only this sealed execution root for the approval digest.
-        // Mark each directory before visiting its children so ordinary writes
-        // cannot add or replace entries while descendants are being sealed.
+        // Open every entry before sealing the first one: sealing a directory
+        // takes the inherited access from its children, and only a handle from
+        // before that can seal and later release them. An open entry cannot be
+        // written, renamed or deleted.
         let mut pending = vec![snapshot.root.to_path_buf()];
         while let Some(path) = pending.pop() {
             super::ensure_active(cancelled)?;
@@ -60,7 +61,6 @@ impl PluginSnapshot {
                 open_for_sealing(&path)?
             };
             let is_directory = pin.metadata()?.is_dir();
-            set_owner_dacl(&pin, OWNER_READ_EXECUTE)?;
             snapshot.sealed.push((path.clone(), pin));
             if is_directory {
                 for entry in fs::read_dir(path)? {
@@ -69,7 +69,11 @@ impl PluginSnapshot {
                 }
             }
         }
+        for (_, pin) in &snapshot.sealed {
+            set_owner_dacl(pin, OWNER_READ_EXECUTE)?;
+        }
 
+        // Taken from the sealed copy: an entry added in between is not approved.
         let digest = super::fingerprint::plugin_content_hash(&snapshot.root, cancelled)?;
         Ok((snapshot, digest))
     }

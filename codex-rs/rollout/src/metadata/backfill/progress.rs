@@ -12,12 +12,10 @@ use super::memo::BackfillMemoEntry;
 pub(super) struct PassProgress {
     pub(super) stats: BackfillStats,
     pub(super) report: BackfillPassReport,
-    pub(super) payload_gaps: usize,
     pub(super) memo_updates: Vec<(PathBuf, Option<BackfillMemoEntry>)>,
     pub(super) contiguous_watermark: Option<String>,
     checkpointed_watermark: Option<String>,
     pub(super) last_checkpoint: std::time::Instant,
-    pub(super) coverage_revoked: bool,
     pub(super) unresolved_failures: bool,
     pub(super) stopped: bool,
 }
@@ -31,12 +29,10 @@ impl PassProgress {
                 failed: 0,
             },
             report: BackfillPassReport::default(),
-            payload_gaps: 0,
             memo_updates: Vec::new(),
             contiguous_watermark: last_watermark.clone(),
             checkpointed_watermark: last_watermark,
             last_checkpoint: std::time::Instant::now(),
-            coverage_revoked: false,
             unresolved_failures: false,
             stopped: false,
         }

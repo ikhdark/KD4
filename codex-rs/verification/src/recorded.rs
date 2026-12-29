@@ -1,10 +1,8 @@
 //! Streaming acquisition for rollouts, journals, and branch/consumer traces.
 //! Only the environment adapter resolves paths and opens external artifacts.
 mod projection;
-mod workloads;
 use codex_file_system::file_identity;
 use codex_file_system::open_guarded_regular_file_for_read;
-pub(crate) use projection::analysis;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -31,24 +29,6 @@ pub struct Selection {
     pub length: Option<usize>,
 }
 
-/// Keep the digest-only input compatible, and accept a returned native
-/// locator verbatim. A page for one selected source carries just its own pin.
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub enum SourcePin {
-    Digest(String),
-    Locator(serde_json::Map<String, Value>),
-}
-
-impl SourcePin {
-    fn matches(&self, pin: &Value) -> bool {
-        match self {
-            Self::Digest(digest) => pin["prefix_sha256"] == digest.as_str(),
-            Self::Locator(value) => pin.as_object() == Some(value),
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
@@ -59,10 +39,10 @@ pub struct Query {
     pub offset: usize,
     pub limit: Option<usize>,
     pub selection: Option<Selection>,
+    /// The pins of an earlier result, unchanged. A page for one selected source
+    /// carries just its own.
     #[serde(default)]
-    pub pins: Vec<SourcePin>,
-    #[serde(default)]
-    pub required_threads: Vec<String>,
+    pub pins: Vec<serde_json::Map<String, Value>>,
     #[serde(default)]
     pub hydrate: Vec<Locator>,
 }
@@ -178,7 +158,7 @@ impl Query {
             || paths.len() != self.paths.len()
             || (!self.pins.is_empty() && !single_selection && self.pins.len() != paths.len())
         {
-            return Err("provide recording paths and one digest per pinned source".into());
+            return Err("provide recording paths and, if pinned, one returned pin per source".into());
         }
         let mut requested = std::collections::BTreeSet::new();
         for loc in &self.hydrate {
@@ -208,9 +188,7 @@ impl Query {
             let mut selected = None;
             let prior = self.pins.get(if single_selection { 0 } else { source });
             let end = match prior {
-                Some(SourcePin::Locator(p)) if p.get("complete") == Some(&Value::Bool(true)) => {
-                    None
-                }
+                Some(p) if p.get("complete") == Some(&Value::Bool(true)) => None,
                 _ => selection.map(|s| s.line),
             };
             let mut pin = lines(path, end, &cancelled, |line, raw| {
@@ -259,9 +237,9 @@ impl Query {
                 Ok(())
             })?;
             pin["source"] = source.into();
-            if prior.is_some_and(|v| !v.matches(&pin)) {
+            if prior.is_some_and(|prior| pin.as_object() != Some(prior)) {
                 return Err(format!(
-                    "recording {source} does not match its pinned digest"
+                    "recording {source} does not match its pin"
                 ));
             }
             if pin["tail_bytes"] != 0 || pin["lines"] == 0 {
@@ -283,14 +261,6 @@ impl Query {
             return Err("missing requested payload row".into());
         }
         let mut population = population.finish();
-        for thread in &self.required_threads {
-            if !population["commands"].as_array().is_some_and(|v| {
-                v.iter()
-                    .any(|r| r["thread"] == thread.as_str() && r["complete"] == true)
-            }) {
-                issues.push(json!({"reason":"missing_thread_execution","thread":thread}));
-            }
-        }
         population["gaps"]
             .as_array_mut()
             .ok_or("missing population integrity")?

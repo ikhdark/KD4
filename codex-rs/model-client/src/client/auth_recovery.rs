@@ -121,7 +121,7 @@ pub(super) async fn recover_connection_error(
         let mode = recovery.mode_name();
         let phase = recovery.step_name();
         let result = match request_auth.auth_recovery_revision() {
-            Some(revision) => recovery.next_with_auth_revision(revision, rejected_auth).await,
+            Some(revision) => recovery.next_with_auth_revision(revision).await,
             None => match rejected_auth {
                 Some(auth) => recovery.next_with_auth(auth).await,
                 None => recovery.next().await,

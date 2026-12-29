@@ -24,19 +24,16 @@ use crate::codex_thread::StoppedThreadRetirement;
 use crate::config::Config;
 use crate::mcp::McpManager;
 use crate::session::Codex;
-use crate::tasks::InterruptedTurnHistoryMarker;
 use codex_analytics::AnalyticsEventsClient;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_core_plugins::PluginsManager;
 use codex_exec_server::EnvironmentManager;
-use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ExtensionRegistry;
 use codex_extension_api::UserInstructionsProvider;
 use codex_login::AuthManager;
 use codex_model_provider::create_model_provider;
 use codex_models_manager::manager::SharedModelsManager;
-use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -61,7 +58,6 @@ use codex_thread_store::ThreadStoreError;
 use codex_thread_store::UpdateThreadMetadataParams;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::Weak;
@@ -70,9 +66,7 @@ use tokio::sync::RwLock;
 use tokio::sync::broadcast;
 use tracing::warn;
 
-use fork_history::fork_history_from_snapshot;
-pub use fork_history::ForkSnapshot;
-pub use fork_history::interrupted_fork_history_for_display;
+use fork_history::fork_history;
 pub(crate) use fork_history::resumed_rollout_unfinished_turn;
 pub use registry::ThreadCreatedThreadGuard;
 pub(crate) use registry::ThreadRegistryLease;
@@ -81,12 +75,10 @@ pub(crate) use registry::V2ResidencyRegistration;
 use registry::THREAD_CREATED_CHANNEL_CAPACITY;
 pub use stored_thread::missing_persisted_history;
 pub(crate) use stored_thread::resumable_history;
-use stored_thread::stored_thread_to_initial_history;
-use stored_thread::thread_store_rollout_read_error;
 
 const RESUMED_THREAD_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Represents a newly created Codex thread (formerly called a conversation), including the first event
+/// Represents a newly created Codex thread, including the first event
 /// (which is [`EventMsg::SessionConfigured`]).
 pub struct NewThread {
     pub thread_id: ThreadId,
@@ -138,13 +130,7 @@ pub struct StartThreadOptions {
     pub dynamic_tools: Vec<codex_protocol::dynamic_tools::DynamicToolSpec>,
     pub metrics_service_name: Option<String>,
     pub parent_trace: Option<W3cTraceContext>,
-    pub thread_extension_init: ExtensionDataInit,
     pub supports_openai_form_elicitation: bool,
-}
-
-struct ResumedRuntimeSetup {
-    settings: PersistedThreadSettings,
-    recover_descendants: bool,
 }
 
 pub(crate) struct ResumeThreadWithHistoryOptions {
@@ -256,10 +242,7 @@ impl ThreadManager {
             restriction_product,
             auth_manager.auth_mode(),
         ));
-        let mcp_manager = Arc::new(McpManager::new_with_extensions(
-            Arc::clone(&plugins_manager),
-            Arc::clone(&extensions),
-        ));
+        let mcp_manager = Arc::new(McpManager::new(Arc::clone(&plugins_manager)));
         Self {
             state: Arc::new(ThreadManagerState {
                 threads: Arc::new(RwLock::new(HashMap::new())),
@@ -373,12 +356,8 @@ impl ThreadManager {
                     .await,
             );
         }
-        for ((pending_config, config), thread) in pending_configs.iter_mut().zip(configs).zip(&threads) {
-            let pending = Arc::new(crate::mcp::PendingMcpRefresh::from(config));
-            if crate::session::plugin_refresh_trace_enabled() {
-                tracing::info!(target: "codex_plugin_refresh", phase = "pending", thread_id = %thread.session_configured().thread_id, pending_id = Arc::as_ptr(&pending) as usize as u64, configured_server_count = pending.configured_server_count());
-            }
-            **pending_config = Some(pending);
+        for (pending_config, config) in pending_configs.iter_mut().zip(configs) {
+            **pending_config = Some(Arc::new(crate::mcp::PendingMcpRefresh::from(config)));
         }
         Ok(())
     }
@@ -451,7 +430,6 @@ impl ThreadManagerState {
 
     pub(crate) async fn enqueue_queue_only_communication(
         &self,
-        _thread_id: ThreadId,
         queue: &Arc<crate::session::InputQueue>,
         communication: codex_protocol::protocol::InterAgentCommunication,
         task_message: Option<crate::agent::control::MailboxTaskMessage>,
@@ -507,23 +485,13 @@ impl ThreadManagerState {
         }
     }
 
-    pub(crate) async fn send_op_with_instance(
+    pub(crate) async fn interrupt_with_instance(
         &self,
         thread_id: ThreadId,
-        op: Op,
     ) -> CodexResult<(Arc<CodexThread>, CodexResult<String>)> {
         let thread = self.get_thread(thread_id).await?;
-        let result = self.send_op_to_instance(thread_id, &thread, op).await;
+        let result = thread.submit(Op::Interrupt).await;
         Ok((thread, result))
-    }
-
-    pub(crate) async fn send_op_to_instance(
-        &self,
-        _thread_id: ThreadId,
-        thread: &Arc<CodexThread>,
-        op: Op,
-    ) -> CodexResult<String> {
-        thread.submit(op).await
     }
 
 }

@@ -194,7 +194,6 @@ impl ThreadManagerState {
             .filter(|notified_thread| Arc::ptr_eq(notified_thread, &loaded_thread))?;
         drop(created_instances);
         Some(ThreadCreatedThreadGuard {
-            thread_id,
             thread: notified_thread,
             _thread_registry_lease: thread_registry_lease,
         })
@@ -287,16 +286,11 @@ pub(super) struct ThreadRegistryLeaseEntry {
 
 /// Keeps the exact notified thread instance loaded while a consumer registers it.
 pub struct ThreadCreatedThreadGuard {
-    thread_id: ThreadId,
     thread: Arc<CodexThread>,
     _thread_registry_lease: ThreadRegistryLease,
 }
 
 impl ThreadCreatedThreadGuard {
-    pub fn thread_id(&self) -> ThreadId {
-        self.thread_id
-    }
-
     pub fn thread(&self) -> &Arc<CodexThread> {
         &self.thread
     }

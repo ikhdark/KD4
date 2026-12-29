@@ -137,7 +137,6 @@ async fn refresh_backfill_once(
     metadata::backfill_sessions_until(
         runtime,
         codex_home,
-        metadata::BACKFILL_LEASE_SECONDS,
         memo,
         stop_at,
     )

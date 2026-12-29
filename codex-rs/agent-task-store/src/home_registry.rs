@@ -28,7 +28,7 @@ static STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<Initialization>>>> = OnceLock
 impl LocalAgentTaskStore {
     /// Shares the pool, startup repair, and wake poller, never root/task authorization.
     /// Failed or cancelled initialization is not cached. The final owner releases
-    /// the service; explicit `close` shuts down that entire shared service.
+    /// the service.
     pub async fn initialize_shared(state: &StateRuntime) -> StoreResult<Arc<Self>> {
         let home = tokio::fs::canonicalize(state.codex_home()).await?;
         let initialization = {
@@ -61,9 +61,7 @@ impl LocalAgentTaskStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .upgrade();
-        if let Some(store) = cached
-            && !store.is_closed()
-        {
+        if let Some(store) = cached {
             return Ok(store);
         }
         let store = Arc::new(Self::initialize(state).await?);

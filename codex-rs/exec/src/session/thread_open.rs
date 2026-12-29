@@ -29,8 +29,7 @@ pub(super) async fn open_thread(
     mode: SessionMode<'_>,
     state_db: Option<&StateDbHandle>,
 ) -> anyhow::Result<SessionConfiguredEvent> {
-    // Handle resume subcommand through existing `thread/list` + `thread/resume`
-    // APIs so exec no longer reaches into rollout storage directly.
+    // Resume through `thread/list` and `thread/resume`, never through rollout storage.
     if let SessionMode::Resume { target, all } = mode {
         let thread_id = resolve_resume_thread_id(client, config, state_db, target, all).await?;
         let response: ThreadResumeResponse = send_bootstrap_request_with_response(

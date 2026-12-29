@@ -39,14 +39,14 @@ impl ToolCallCompletion {
 
 /// Use registry-owned settlement for this exact invocation, never the model-facing
 /// response or a synthetic cancellation. A successful carrier is only the cell
-/// observer's outcome; it does not attest to every nested execution or effect.
+/// observer's outcome; it does not attest that every nested call and command has ended.
 fn settles_interrupted_tool_call(
     call: &ToolCall,
     settlement: Option<&ToolDispatchSettlement>,
     outcome: ToolOutputOutcome,
-    nested_effects_settled: bool,
+    nested_calls_ended: bool,
 ) -> bool {
-    if outcome == ToolOutputOutcome::Yielded || !nested_effects_settled {
+    if outcome == ToolOutputOutcome::Yielded || !nested_calls_ended {
         return false;
     }
     let Some(settlement) = settlement.filter(|settlement| {

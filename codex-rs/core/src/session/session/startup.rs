@@ -7,8 +7,6 @@ mod telemetry;
 mod thread_identity;
 mod thread_persistence;
 
-use codex_extension_api::ExtensionDataInit;
-use codex_protocol::capabilities::SelectedCapabilityRoot;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 
@@ -48,7 +46,6 @@ impl SessionRuntimeInitGuard {
     pub(super) fn cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         let session = self.0.take()?;
         session.startup_cancellation.cancel();
-        session.services.agent_control.registry().resource_locks.fence_session(&session);
         session.services.turn_environments.shutdown();
         Some(tokio::spawn(async move {
             super::super::handlers::shutdown_unpublished_session(&session).await;
@@ -96,7 +93,6 @@ impl Session {
         mcp_manager: Arc<McpManager>,
         code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
         extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
-        mut thread_extension_init: ExtensionDataInit,
         supports_openai_form_elicitation: bool,
         agent_control: AgentControl,
         environment_manager: Arc<EnvironmentManager>,
@@ -138,22 +134,8 @@ impl Session {
         );
         let initial_auto_compact_window_ids = AutoCompactWindowIds::new_initial();
         let agent_control = agent_control.with_session_id(session_id);
-        let selected_capability_roots =
-            match thread_extension_init.get::<Vec<SelectedCapabilityRoot>>() {
-                Some(roots) => roots.as_ref().clone(),
-                None => {
-                    let roots = initial_history.get_selected_capability_roots();
-                    if !roots.is_empty() {
-                        thread_extension_init.insert(roots.clone());
-                    }
-                    roots
-                }
-            };
-        let mcp_thread_init = thread_extension_init.clone();
-        let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
-            thread_id.to_string(),
-            thread_extension_init,
-        );
+        let thread_extension_data =
+            codex_extension_api::ExtensionData::new(thread_id.to_string());
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
         // - initialize thread persistence with new or resumed session info
@@ -165,7 +147,6 @@ impl Session {
             &session_configuration,
             session_id,
             &lineage,
-            &selected_capability_roots,
             &initial_auto_compact_window_ids,
         )
         .instrument(info_span!(
@@ -189,9 +170,6 @@ impl Session {
             &auth_manager,
             &mcp_manager,
             &config,
-            &mcp_thread_init,
-            &thread_extension_data,
-            &session_configuration.originator,
         )
         .instrument(info_span!(
             target: super::LOG_TARGET, "session_init.auth_mcp",
@@ -216,15 +194,10 @@ impl Session {
             (thread_persistence_result, initial_tool_history),
             state_db_ctx,
             (auth, mcp_launch),
-            config_validation,
         ) = tokio::join!(
             persistence_and_history_fut,
             phases.observe_branch("state_db", state_db_fut),
             phases.observe_branch("auth_and_mcp", auth_and_mcp_fut),
-            phases.observe_branch(
-                "config_lock",
-                validate_config_lock_if_configured(&session_configuration),
-            ),
         );
         phases.mark("persistence_state_auth_mcp");
 
@@ -235,10 +208,6 @@ impl Session {
         adopt_opened_history(&mut initial_history, resume_snapshot).await?;
         let mut runtime_init = SessionRuntimeInitGuard::default();
         let session_result: anyhow::Result<Arc<Self>> = async {
-            // Already settled by the join above. A rejected config lock fails
-            // the start here, through the same rollback as any later error,
-            // instead of after coordination, Git, instruction and hook work.
-            config_validation?;
             agent_control
                 .task_coordinator()
                 .initialize(state_db_ctx.clone(), session_id.to_string())
@@ -322,7 +291,6 @@ impl Session {
             );
         phases.mark("git_agents_md_hooks");
             session_configuration.thread_name = thread_name.clone();
-            export_config_lock_if_configured(&session_configuration, thread_id).await?;
             let mut state = SessionState::new_with_auto_compact_window_ids(
                 session_configuration.clone(),
                 initial_auto_compact_window_ids,
@@ -342,7 +310,7 @@ impl Session {
                 config.codex_home.to_path_buf(),
                 thread_id.to_string(),
             );
-            phases.mark("config_lock_state");
+            phases.mark("session_state");
             let plugin_outcome = plugins_manager
                 .plugins_for_config(&config.plugins_config_input())
                 .await;
@@ -361,7 +329,6 @@ impl Session {
                     Arc::clone(&auth_manager),
                     config.chatgpt_base_url.clone(),
                     config.analytics_enabled,
-                    config.http_client_factory(),
                 )
             });
             let mcp_runtime: Arc<arc_swap::ArcSwapOption<McpRuntimeSnapshot>> =
@@ -373,10 +340,6 @@ impl Session {
                     contributor
                         .on_thread_start(codex_extension_api::ThreadStartInput {
                             config: config.as_ref(),
-                            session_source: &session_configuration.session_source,
-                            persistent_thread_state_available: state_db_ctx.is_some(),
-                            cwd: session_configuration.cwd(),
-                            session_store: &session_extension_data,
                             thread_store: &thread_extension_data,
                         })
                         .await;
@@ -384,7 +347,7 @@ impl Session {
             })
             .await?;
             let unified_exec_manager =
-                UnifiedExecProcessManager::new(config.background_terminal_max_timeout);
+                UnifiedExecProcessManager::default();
             let command_execution =
                 crate::tools::command_execution::CommandExecutionLedger::new(
                     session_configuration.cwd().as_path(),
@@ -426,8 +389,6 @@ impl Session {
                 // TODO(jif): extract session to share between sub-agents
                 session_extension_data,
                 thread_extension_data,
-                selected_capability_roots,
-                mcp_thread_init,
                 supports_openai_form_elicitation: std::sync::atomic::AtomicBool::new(
                     supports_openai_form_elicitation,
                 ),
@@ -441,9 +402,7 @@ impl Session {
                     session_configuration.session_source.clone(),
                     session_configuration.originator.clone(),
                     config.model_verbosity,
-                    Self::build_model_client_beta_features_header(config.as_ref()),
                     attestation_provider,
-                    config.http_client_factory(),
                 )
                 .with_models_manager(Arc::clone(&models_manager))
                 .with_startup_timing(Arc::clone(&startup_timing))
@@ -463,12 +422,12 @@ impl Session {
                 git_workspace,
             };
             let tool_history_io_gate = Arc::new(Semaphore::new(/*permits*/ 1));
-            let tool_history_persistence = ToolHistoryPersistenceQueue::new_with_owner(
+            let tool_history_persistence = ToolHistoryPersistenceQueue::new(
                 Arc::clone(&tool_history_io_gate),
                 config.codex_home.to_path_buf(),
                 thread_id,
                 state.tool_history_state(),
-                Some(Arc::clone(&storage_ownership)),
+                Arc::clone(&storage_ownership),
                 tool_history_read_only,
             );
             let sess = Arc::new_cyclic(|self_weak| Session {
@@ -559,9 +518,6 @@ impl Session {
                 ))
                 .await;
             let initial_messages = startup_rollout_facts.initial_messages.take();
-            sess.input_queue.seed_mailbox_progress(std::mem::take(
-                &mut startup_rollout_facts.mailbox_progress,
-            )).await;
             let session_configured = session_configured_event(
                 session_id,
                 &lineage,

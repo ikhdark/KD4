@@ -1,3 +1,6 @@
+//! Owns which processes of the loaded recording a resumed or forked session cannot control, and
+//! the notice that says so.
+
 use super::*;
 
 const UNIFIED_EXEC_RESUME_INVALIDATION_START: &str = "<unified_exec_resume_invalidated>";
@@ -28,7 +31,6 @@ fn recorded_native_command_process(
 pub(in crate::session) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
     fn text_ids(text: &str, ids: &mut HashSet<u32>) {
         for prefix in [
-            // If this label ever changes, saved sessions still need the old one here.
             crate::tools::code_mode::RUNNING_COMMAND_SESSION_ID,
             "\"session_id\"",
             "\"polled_session_id\"",
@@ -289,7 +291,7 @@ fn record_resume_handle(
         retained.observed_at = observed_at;
     }
     // A start event has neither field. It must not erase a terminal
-    // observation, nor may a legacy artifact borrow an unrelated UUID.
+    // observation, nor may an artifact without a UUID borrow an unrelated one.
     if incarnation == retained.incarnation {
         if artifact.is_some() && (newer || retained.artifact.is_none()) {
             retained.artifact = artifact;

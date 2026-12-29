@@ -39,8 +39,8 @@ pub(crate) fn normalized_unavailable_ranges(
     normalized
 }
 
-// The legacy dense format is retained for compatibility, but it must never
-// allocate an unbounded second representation of a newline-dense result.
+// The dense line index must never become an unbounded second representation
+// of a newline-dense result.
 pub(crate) const MAX_CANONICAL_LINE_OFFSETS: usize = 1024 * 1024;
 pub(crate) const MAX_CANONICAL_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const METADATA_TOO_LARGE: &str = "artifact metadata exceeds its bounded representation";

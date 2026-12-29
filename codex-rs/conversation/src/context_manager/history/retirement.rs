@@ -1,10 +1,8 @@
 use super::ContextManager;
-use super::is_user_turn_boundary;
 use super::SamplingHistoryExtent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ReasoningGenerationItem;
-use crate::context_manager::turn_advice::is_turn_local_advice;
 use crate::tool_history::ModelGenerationId;
 use crate::tool_history::PressureRetirementTrigger;
 use sha2::Digest;
@@ -168,25 +166,6 @@ impl ContextManager {
     }
 }
 
-fn is_resolved_reasoning(
-    index: usize,
-    item: &ResponseItem,
-    last_instruction_boundary: Option<usize>,
-) -> bool {
-    last_instruction_boundary.is_some_and(|boundary| index < boundary)
-        && (matches!(item, ResponseItem::Reasoning { .. }) || is_turn_local_advice(item))
-}
-
-pub(super) fn evict_resolved_reasoning(items: &mut Vec<ResponseItem>) {
-    let last_instruction_boundary = items.iter().rposition(is_user_turn_boundary);
-    let mut index = 0usize;
-    items.retain(|item| {
-        let retain = !is_resolved_reasoning(index, item, last_instruction_boundary);
-        index = index.saturating_add(1);
-        retain
-    });
-}
-
 fn reasoning_fingerprint(item: &ResponseItem) -> Option<String> {
     if !matches!(item, ResponseItem::Reasoning { .. }) {
         return None;
@@ -210,7 +189,7 @@ pub(super) fn reasoning_span_digest(items: &[ResponseItem], start: usize, end: u
 }
 
 /// Checkpoints are native durable receipts, not hints inferred from neighboring
-/// model items. A stale, shifted, or legacy proof cannot evict an item.
+/// model items. A stale or shifted proof cannot evict an item.
 pub(super) fn retired_reasoning_indices(items: &[ResponseItem]) -> HashSet<usize> {
     let mut retired = HashSet::new();
     for (checkpoint, item) in items.iter().enumerate() {

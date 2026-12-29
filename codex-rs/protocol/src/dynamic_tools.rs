@@ -1,11 +1,28 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
-use serde::de::Error as _;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use ts_rs::TS;
+
+/// Namespaces the Responses API keeps for itself; no KD4 namespace may use one.
+pub const RESERVED_RESPONSES_NAMESPACES: &[&str] = &[
+    "api_tool",
+    "browser",
+    "computer",
+    "collaboration",
+    "container",
+    "file_search",
+    "functions",
+    "image_gen",
+    "multi_tool_use",
+    "python",
+    "python_user_visible",
+    "submodel_delegator",
+    "terminal",
+    "tool_search",
+    "web",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -21,8 +38,8 @@ pub enum DynamicToolSpec {
 pub struct DynamicToolFunctionSpec {
     pub name: String,
     pub description: String,
-    /// JSON Schema object describing the function's arguments. The legacy
-    /// `true` spelling is accepted and normalized like an empty object.
+    /// JSON Schema object describing the function's arguments. The JSON
+    /// Schema value `true` is accepted and normalized like an empty object.
     #[schemars(schema_with = "dynamic_tool_input_schema")]
     #[ts(as = "DynamicToolInputSchemaShape")]
     pub input_schema: JsonValue,
@@ -100,104 +117,4 @@ pub enum DynamicToolCallOutputContentItem {
     InputText { text: String },
     #[serde(rename_all = "camelCase")]
     InputImage { image_url: String },
-}
-
-/// Former flat `SessionMeta` shape, including the old `exposeToContext` flag.
-/// Kept so new builds can resume sessions written before explicit namespaces.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LegacyDynamicToolSpec {
-    namespace: Option<String>,
-    name: String,
-    description: String,
-    input_schema: JsonValue,
-    defer_loading: Option<bool>,
-    expose_to_context: Option<bool>,
-}
-
-pub fn normalize_dynamic_tool_specs(
-    values: Vec<JsonValue>,
-) -> Result<Vec<DynamicToolSpec>, serde_json::Error> {
-    let has_legacy_fields = |value: &JsonValue| {
-        value.get("namespace").is_some()
-            || value.get("exposeToContext").is_some()
-            || value.get("type").is_none()
-    };
-    let has_legacy_format = values.iter().any(|value| {
-        has_legacy_fields(value)
-            || value
-                .get("tools")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|tools| tools.iter().any(&has_legacy_fields))
-    });
-    let has_canonical_format = values.iter().any(|value| value.get("type").is_some());
-    if has_legacy_format && has_canonical_format {
-        return Err(serde_json::Error::custom(
-            "dynamic tools must use either canonical or legacy format consistently",
-        ));
-    }
-    if !has_legacy_format {
-        return values.into_iter().map(serde_json::from_value).collect();
-    }
-
-    let tools = values
-        .into_iter()
-        .map(|value| {
-            let tool: LegacyDynamicToolSpec = serde_json::from_value(value)?;
-            let function = DynamicToolFunctionSpec {
-                name: tool.name,
-                description: tool.description,
-                input_schema: tool.input_schema,
-                defer_loading: tool.defer_loading.unwrap_or_else(|| {
-                    tool.expose_to_context
-                        .map(|visible| !visible)
-                        .unwrap_or(false)
-                }),
-            };
-            Ok((tool.namespace, function))
-        })
-        .collect::<Result<Vec<_>, serde_json::Error>>()?;
-    Ok(group_dynamic_tools_by_namespace(tools))
-}
-
-pub fn group_dynamic_tools_by_namespace(
-    tools: Vec<(Option<String>, DynamicToolFunctionSpec)>,
-) -> Vec<DynamicToolSpec> {
-    let mut grouped_tools = Vec::with_capacity(tools.len());
-    let mut namespace_indices = HashMap::<String, usize>::new();
-    for (namespace, function) in tools {
-        let Some(namespace) = namespace else {
-            grouped_tools.push(DynamicToolSpec::Function(function));
-            continue;
-        };
-        let function = DynamicToolNamespaceTool::Function(function);
-        if let Some(index) = namespace_indices.get(&namespace).copied() {
-            let DynamicToolSpec::Namespace(namespace) = &mut grouped_tools[index] else {
-                unreachable!("namespace index must point to a namespace");
-            };
-            namespace.tools.push(function);
-            continue;
-        }
-        namespace_indices.insert(namespace.clone(), grouped_tools.len());
-        grouped_tools.push(DynamicToolSpec::Namespace(DynamicToolNamespaceSpec {
-            name: namespace,
-            description: String::new(),
-            tools: vec![function],
-        }));
-    }
-    grouped_tools
-}
-
-pub fn deserialize_dynamic_tool_specs<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<DynamicToolSpec>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let Some(values) = Option::<Vec<JsonValue>>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    normalize_dynamic_tool_specs(values)
-        .map(Some)
-        .map_err(D::Error::custom)
 }

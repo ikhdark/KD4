@@ -29,58 +29,10 @@ pub(in crate::runtime) fn image_callback<'s>(
         Ok(image_item) => image_item,
         Err(()) => return,
     };
-    let crop_notice = image_crop_notice(scope, value);
     if let Some(state) = scope.get_slot::<RuntimeState>() {
-        if let Some(text) = crop_notice {
-            state.emit_crop(
-                FunctionCallOutputContentItem::InputText { text },
-                image_item,
-            );
-        } else {
-            state.emit_output(image_item);
-        }
+        state.emit_output(image_item);
     }
     retval.set(v8::undefined(scope).into());
-}
-
-// Native view_image crops carry a short notice with stored-pixel coordinates,
-// source dimensions, and any relevant orientation or animation qualification.
-// Do not invoke getters or add metadata to raw MCP or whole-image inputs.
-fn image_crop_notice<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-) -> Option<String> {
-    fn own_data<'s>(
-        scope: &mut v8::PinScope<'s, '_>,
-        object: v8::Local<'s, v8::Object>,
-        name: &str,
-    ) -> Option<v8::Local<'s, v8::Value>> {
-        let key = v8::String::new(scope, name)?;
-        super::super::causal::descriptor_field(scope, object, key.into(), "value")
-    }
-
-    if value.is_proxy() || value.is_array() {
-        return None;
-    }
-    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
-    let region = own_data(scope, object, "region")?;
-    if !region.is_object() || region.is_proxy() {
-        return None;
-    }
-    let region = v8::Local::<v8::Object>::try_from(region).ok()?;
-    if !["x", "y", "width", "height"]
-        .into_iter()
-        .all(|name| own_data(scope, region, name).is_some_and(|v| v.is_uint32()))
-        || !["source_width", "source_height"]
-            .into_iter()
-            .all(|name| own_data(scope, object, name).is_some_and(|v| v.is_uint32()))
-    {
-        return None;
-    }
-    let notice = v8::Local::<v8::String>::try_from(own_data(scope, object, "notice")?).ok()?;
-    super::super::value::bounded_string(scope, notice, 512)
-        .ok()
-        .filter(|notice| !notice.is_empty())
 }
 
 pub(in crate::runtime) fn generated_image_callback(

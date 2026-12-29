@@ -194,9 +194,6 @@ pub(crate) async fn run_turn_stop_hooks(
                 Some(*parent_thread_id),
             )
         }
-        SessionSource::SubAgent(_) => {
-            return TurnStopHookOutcome::default();
-        }
         _ => (StopHookTarget::Stop, None),
     };
     let mut request = codex_hooks::StopRequest {
@@ -460,7 +457,7 @@ fn thread_spawn_subagent_hook_context(
 fn subagent_hook_context(sess: &Arc<Session>, agent_role: &Option<String>) -> SubagentHookContext {
     SubagentHookContext {
         agent_id: sess.thread_id().to_string(),
-        // Preserve the hook wire value for untyped agents and historical metadata on resume.
+        // Hooks get this value for an agent without a role.
         agent_type: agent_role.clone().unwrap_or_else(|| "default".to_string()),
     }
 }

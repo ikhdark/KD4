@@ -33,7 +33,6 @@ use crate::token_data::validate_chatgpt_tokens;
 
 const CREDENTIALS_CHANGED: &str = "managed credentials changed during refresh";
 
-const CHATGPT_TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGED_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error)]
@@ -383,9 +382,7 @@ impl AuthManager {
     ) -> Result<(), RefreshTokenError> {
         let response = request_chatgpt_token_refresh(
             key.tokens.refresh_token.clone(),
-            &self.state.auth_route_config,
             &key.authority,
-            CHATGPT_TOKEN_REFRESH_TIMEOUT,
         ).await;
         let response = match response {
             Ok(response) => response,

@@ -37,6 +37,8 @@ pub(super) fn network_recovery_eligible(session_source: &SessionSource) -> bool 
 /// request whose outcome is unknown. Only positive before-send or provider
 /// rejection evidence can override the model client's conservative send flag.
 pub(crate) fn response_stream_failure(err: CodexErr, may_have_dispatched: bool) -> CodexErr {
+    // The failure's usage is already accounted; what remains is a refusal without work.
+    let err = if err.is_overload_refusal() { err.into_response_error() } else { err };
     if !may_have_dispatched
         || matches!(
             &err,
@@ -48,6 +50,7 @@ pub(crate) fn response_stream_failure(err: CodexErr, may_have_dispatched: bool) 
                 | CodexErr::WebsocketRejected { .. }
         )
         || matches!(&err, CodexErr::UnexpectedStatus(error) if error.refused_before_acceptance)
+        || err.is_overload_refusal()
     {
         return err;
     }

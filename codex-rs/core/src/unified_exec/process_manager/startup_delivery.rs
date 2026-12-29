@@ -98,26 +98,22 @@ impl PendingStartupCompletion {
             self.call_id,
             self.command,
             self.cwd,
-            Some(append.process_id.to_string()),
+            append.process_id,
             process.as_ref(),
             self.tty,
             false,
             Some("unified exec startup was abandoned before registration".to_string()),
-            false,
             self.started_at.elapsed(),
             self.source,
             self.tracker,
             None,
-            Some(&record_append),
+            &record_append,
         );
         // Preserve the original Begin's dispatch identity without taking on
         // the promoted watcher's command-execution ledger responsibilities.
-        let result = match self.timing {
+        match self.timing {
             Some(timing) => scope_tool_dispatch_timing(timing, emit).await,
             None => emit.await,
-        };
-        if let Err(error) = result {
-            append.record_unknown(error.to_string());
         }
     }
 }
@@ -158,12 +154,12 @@ pub(super) fn start_direct_completion(
     let turn = Arc::clone(&context.turn);
     let call_id = context.call_id.clone();
     // An exited direct reply can beat the durable End when the relay drain
-    // exceeds its deadline. Queue the observation before returning custody.
+    // exceeds its deadline. Record the end before returning custody.
     if drain_relay && let Some(environment) = process.environment.get() {
-        crate::tools::handlers::workspace::compilation::schedule(&turn, &session, &call_id, environment);
+        crate::tools::handlers::workspace::edits_during_run::ended(&turn, &session, &call_id, environment);
     }
     let command = request.command_for_safety.clone();
-    let process_id = request.process_id.to_string();
+    let process_id = request.process_id;
     let tty = request.tty;
     let source = context.source.clone();
     let tracker = context.tracker.clone();
@@ -192,25 +188,24 @@ pub(super) fn start_direct_completion(
             call_id,
             command,
             cwd,
-            Some(process_id),
+            process_id,
             process.as_ref(),
             tty,
             classified_search,
             failure,
-            false,
             wall_time,
             source,
             tracker,
             None,
-            Some(&record_append),
+            &record_append,
         );
         // Preserve the accepted Begin's dispatch execution identity. Passing it
         // as a registered watcher execution id would incorrectly touch the ledger.
-        let emitted = match timing {
+        match timing {
             Some(timing) => scope_tool_dispatch_timing(timing, emit).await,
             None => emit.await,
-        };
-        let result = publication.settle(emitted);
+        }
+        let result = publication.settle();
         if let Err(Err(message)) = completed.send(result) {
             // A caller that already yielded cannot report a late durability
             // failure. The session remains the owner of that failure.

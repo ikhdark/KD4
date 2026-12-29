@@ -14,10 +14,7 @@ workspace = true
 
 [dependencies]
 codex-runtime-config = { workspace = true }
-codex-exec-server = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-image-generation-extension = { workspace = true }
 codex-login = { workspace = true }
-codex-mcp-extension = { workspace = true }
-codex-protocol = { workspace = true }
 codex-web-search-extension = { workspace = true }

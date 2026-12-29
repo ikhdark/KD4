@@ -31,7 +31,7 @@ pub(super) fn assignment_deltas(
             }
             return Err(
                 FunctionCallError::RespondToModel(format!(
-                    "wait_agent lost hydrated assignment {}",
+                    "agent_team/wait lost hydrated assignment {}",
                     event.assignment_id
                 ))
             );

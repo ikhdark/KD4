@@ -31,7 +31,7 @@ pub type PluginManifestMcpServers =
     codex_plugin::manifest::PluginManifestMcpServers<AbsolutePathBuf>;
 pub type PluginManifestPaths = codex_plugin::manifest::PluginManifestPaths<AbsolutePathBuf>;
 
-pub(crate) type UriPluginManifest = codex_plugin::manifest::PluginManifest<PathUri>;
+type UriPluginManifest = codex_plugin::manifest::PluginManifest<PathUri>;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,7 +167,11 @@ pub(crate) fn parse_plugin_manifest(
     contents: &str,
 ) -> Result<PluginManifest, serde_json::Error> {
     parse_host_plugin_manifest(plugin_root, manifest_path, |root, path| {
-        parse_plugin_manifest_uri(root, path, contents)
+        Ok(resolve_plugin_manifest_uri(
+            root,
+            path,
+            serde_json::from_str(contents)?,
+        ))
     })
 }
 
@@ -196,18 +200,6 @@ fn parse_host_plugin_manifest(
         PathUri::from_host_native_path(manifest_path).map_err(serde_json::Error::io)?;
     parse(&plugin_root_uri, &manifest_path_uri)?
         .try_map_resources(|path| path.to_abs_path().map_err(serde_json::Error::io))
-}
-
-pub(crate) fn parse_plugin_manifest_uri(
-    plugin_root: &PathUri,
-    manifest_path: &PathUri,
-    contents: &str,
-) -> Result<UriPluginManifest, serde_json::Error> {
-    Ok(resolve_plugin_manifest_uri(
-        plugin_root,
-        manifest_path,
-        serde_json::from_str(contents)?,
-    ))
 }
 
 fn resolve_plugin_manifest_uri(

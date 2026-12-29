@@ -12,7 +12,6 @@ use codex_code_mode_protocol::NestedCancellation;
 use serde_json::Value as JsonValue;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
 
 use super::CellEvent;
 use super::NestedToolCall;
@@ -81,18 +80,6 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 },
                 cancellation,
             )
-            .await
-    }
-
-    async fn notify(
-        &self,
-        call_id: String,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> Result<(), String> {
-        self.inner
-            .delegate
-            .notify(call_id, self.cell_id.clone(), text, cancellation_token)
             .await
     }
 

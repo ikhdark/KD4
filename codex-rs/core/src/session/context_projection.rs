@@ -70,16 +70,14 @@ impl Session {
         // permissions/capabilities. Keep conservative stable classification intact.
         let multi_agent_v2_usage_hint_text = (turn::agent_surface_stage(self, turn_context)
             != crate::tools::exposure::AgentSurfaceStage::Prohibited)
-            .then(|| multi_agents::usage_hint_text(turn_context, &session_source))
-            .flatten();
+            .then(|| multi_agents::usage_hint_text(turn_context, &session_source));
         let multi_agent_v2_usage_hint_sections = multi_agent_v2_usage_hint_text.as_deref().map(|text|
             crate::stable_context::multi_agent_usage_hint_sections(Some(text))
         );
 
-        let delegation_policy = multi_agents::policy_instructions(&turn_context.session_source)
-            .map(ContextualUserFragment::into);
-        let mut stable_items = Vec::new();
-        stable_items.extend(delegation_policy.iter().cloned());
+        let delegation_policy: ResponseItem =
+            ContextualUserFragment::into(crate::context::MultiAgentModeInstructions);
+        let mut stable_items = vec![delegation_policy.clone()];
         stable_items.extend(
             Self::build_context_contribution_items_from_rendered_fragments(
                 unavailable_items.clone(),
@@ -107,7 +105,6 @@ impl Session {
                     crate::context_manager::updates::render_permissions(
                         turn_context,
                         self.services.exec_policy.current().as_ref(),
-                        turn_context.cwd(),
                     )
                 });
         let fragment_digests = fingerprint_fragments(
@@ -137,8 +134,7 @@ impl Session {
             || represented_context.is_none()
             // A context snapshot without provenance cannot attest to the
             // canonical policy. The stable-item writer still deduplicates it.
-            || (delegation_policy.is_some() && represented_digests.is_none())
-            || represented_digests.is_some_and(|represented| {
+            || represented_digests.is_none_or(|represented| {
                 !represented
                     .iter()
                     .filter(|digest| !digest.key.starts_with(CONTRIBUTION_KEY_PREFIX))
@@ -190,7 +186,7 @@ impl Session {
         {
             items.push(usage_hint_message);
         }
-        items.extend(delegation_policy);
+        items.push(delegation_policy);
         if let Some(contextual_user_message) =
             crate::context_manager::updates::build_contextual_user_message(contextual_user_sections)
         {

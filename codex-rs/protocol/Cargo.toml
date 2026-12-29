@@ -23,7 +23,6 @@ codex-utils-image = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 codex-utils-string = { workspace = true }
 encoding_rs = { workspace = true }
-globset = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 icu_decimal = { workspace = true }
@@ -41,7 +40,7 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 sys-locale = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 ts-rs = { workspace = true, features = [
     "uuid-impl",
@@ -50,9 +49,6 @@ ts-rs = { workspace = true, features = [
 ] }
 uuid = { workspace = true, features = ["serde", "v7", "v4"] }
 wildmatch = { workspace = true }
-
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Globalization"] }
 
 [package.metadata.cargo-shear]

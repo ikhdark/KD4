@@ -132,7 +132,6 @@ impl UnifiedExecProcessManager {
             process_id: entry.process_id,
             search_exit_one_is_no_match: entry.search_exit_one_is_no_match,
             tty: entry.tty,
-            validation_launch: entry.validation_launch,
             terminal_tasks,
         })
     }

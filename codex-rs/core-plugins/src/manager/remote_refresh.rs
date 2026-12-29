@@ -12,7 +12,6 @@ use codex_login::CodexAuth;
 use codex_protocol::auth::AuthMode;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::watch;
 use tracing::warn;
 
 struct RemoteInstalledPluginsCacheRefreshRequest {
@@ -26,7 +25,7 @@ struct RemoteInstalledPluginsCacheRefreshRequest {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum RemoteInstalledPluginsCacheRefreshNotify {
+enum RemoteInstalledPluginsCacheRefreshNotify {
     IfCacheChanged,
     // Remote mutations may change local bundles or active MCP state even when the installed set is
     // unchanged. Notify after `/installed` succeeds so MCP refreshes are ordered after the remote
@@ -36,21 +35,20 @@ pub(super) enum RemoteInstalledPluginsCacheRefreshNotify {
 
 #[derive(Default)]
 pub(super) struct RemoteInstalledPluginsCacheRefreshState {
-    requested: Option<(RemoteInstalledPluginsCacheRefreshRequest, watch::Sender<Option<u64>>)>,
+    requested: Option<RemoteInstalledPluginsCacheRefreshRequest>,
     active: Option<ActiveInstalledPluginsRefresh>,
     in_flight: bool,
 }
 
 struct ActiveInstalledPluginsRefresh {
     authority: RemoteRefreshAuthority,
-    completion: watch::Sender<Option<u64>>,
     ticket: u64,
     notify: RemoteInstalledPluginsCacheRefreshNotify,
     callback: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct RemoteRefreshAuthority {
+struct RemoteRefreshAuthority {
     scope: ChatgptAccountScope,
     auth_mode: Option<AuthMode>,
     lifecycle_id: Option<String>,
@@ -58,7 +56,7 @@ pub(super) struct RemoteRefreshAuthority {
 }
 
 impl RemoteRefreshAuthority {
-    pub(super) fn new(config: &RemotePluginServiceConfig, auth: Option<&CodexAuth>, generation: u64) -> Self {
+    fn new(config: &RemotePluginServiceConfig, auth: Option<&CodexAuth>, generation: u64) -> Self {
         Self {
             scope: chatgpt_account_scope(&config.chatgpt_base_url, auth),
             auth_mode: auth.map(CodexAuth::auth_mode),
@@ -69,77 +67,6 @@ impl RemoteRefreshAuthority {
 }
 
 impl PluginsManager {
-    pub(crate) async fn remote_installed_plugin_marketplaces_for_suggestions(
-        self: &Arc<Self>,
-        config: &PluginsConfigInput,
-        auth: Option<&CodexAuth>,
-        visible_marketplaces: &[&str],
-    ) -> Option<Vec<crate::remote::RemoteMarketplace>> {
-        let plugins = self.remote_installed_plugins_for_suggestions(config, auth).await?;
-        Some(crate::remote::group_remote_installed_plugins_by_marketplaces(
-            &plugins,
-            visible_marketplaces,
-        ))
-    }
-
-    /// Cold tool suggestions need a complete installed inventory to exclude
-    /// already installed plugins. Join the account's refresh rather than
-    /// treating a missing observation as empty or starting a parallel GET.
-    pub(super) async fn remote_installed_plugins_for_suggestions(
-        self: &Arc<Self>,
-        config: &PluginsConfigInput,
-        auth: Option<&CodexAuth>,
-    ) -> Option<Arc<[RemoteInstalledPlugin]>> {
-        let auth = auth?;
-        if auth.get_account_id().is_none_or(|id| id.is_empty()) {
-            return None;
-        }
-
-        let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
-        if let Some(plugins) = self.remote_installed_plugins_at_observation(Some(generation), None) {
-            return Some(plugins);
-        }
-
-        let ticket = if let Some(mut completion) =
-            self.enqueue_missing_remote_installed_plugins(config, auth, generation)
-        {
-            // This bounds the caller's wait, including queue time. The refresh
-            // continues under its existing owner if the caller stops waiting.
-            tokio::time::timeout(
-                crate::remote::REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT,
-                completion.changed(),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            // Do not consume a different request's published result if this
-            // observation has since been superseded within the same generation.
-            Some((*completion.borrow())?)
-        } else {
-            // Admission found the cache filled or the generation invalidated.
-            None
-        };
-        self.remote_installed_plugins_at_observation(Some(generation), ticket)
-    }
-
-    pub(super) fn enqueue_missing_remote_installed_plugins(
-        self: &Arc<Self>,
-        config: &PluginsConfigInput,
-        auth: &CodexAuth,
-        generation: u64,
-    ) -> Option<watch::Receiver<Option<u64>>> {
-        self.enqueue_remote_installed_plugins_cache_refresh(
-            RemoteInstalledPluginsCacheRefreshRequest {
-                service_config: remote_plugin_service_config(config),
-                auth: Some(auth.clone()),
-                generation,
-                notify: RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
-                on_effective_plugins_changed: None,
-            },
-            /*only_if_missing*/ true,
-        )
-    }
-
     pub fn maybe_start_remote_installed_plugins_cache_refresh_after_mutation(
         self: &Arc<Self>,
         config: &PluginsConfigInput,
@@ -162,11 +89,10 @@ impl PluginsManager {
         }
     }
 
-    pub(super) fn maybe_start_remote_installed_plugins_cache_refresh_with_notify(
+    pub fn maybe_start_remote_installed_plugins_cache_refresh(
         self: &Arc<Self>,
         config: &PluginsConfigInput,
         auth: Option<CodexAuth>,
-        notify: RemoteInstalledPluginsCacheRefreshNotify,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
         self.schedule_remote_installed_plugins_cache_refresh(
@@ -176,7 +102,7 @@ impl PluginsManager {
                 generation: self
                     .remote_installed_plugins_cache_generation
                     .load(Ordering::Acquire),
-                notify,
+                notify: RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
                 on_effective_plugins_changed,
             },
         );
@@ -251,19 +177,9 @@ impl PluginsManager {
 
     fn schedule_remote_installed_plugins_cache_refresh(
         self: &Arc<Self>,
-        request: RemoteInstalledPluginsCacheRefreshRequest,
-    ) {
-        let _ = self.enqueue_remote_installed_plugins_cache_refresh(
-            request, /*only_if_missing*/ false,
-        );
-    }
-
-    fn enqueue_remote_installed_plugins_cache_refresh(
-        self: &Arc<Self>,
         mut request: RemoteInstalledPluginsCacheRefreshRequest,
-        only_if_missing: bool,
-    ) -> Option<watch::Receiver<Option<u64>>> {
-        let (should_spawn, receiver) = {
+    ) {
+        let should_spawn = {
             let mut state = match self.remote_installed_plugins_cache_refresh_state.write() {
                 Ok(state) => state,
                 Err(err) => err.into_inner(),
@@ -276,15 +192,7 @@ impl PluginsManager {
                     .remote_installed_plugins_cache_generation
                     .load(Ordering::Acquire)
             {
-                return None;
-            }
-            // Recheck after acquiring the coordinator lock in case a complete
-            // observation was published after the caller saw a miss.
-            if only_if_missing && self.remote_installed_plugins_cache.read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
-            {
-                return None;
+                return;
             }
             let authority = RemoteRefreshAuthority::new(
                 &request.service_config, request.auth.as_ref(), request.generation,
@@ -302,9 +210,9 @@ impl PluginsManager {
                 if matches!(request.notify, RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh) {
                     active.notify = request.notify;
                 }
-                return Some(active.completion.subscribe());
+                return;
             }
-            let completion = if let Some((existing_request, completion)) = state.requested.as_ref()
+            if let Some(existing_request) = state.requested.as_ref()
                 && RemoteRefreshAuthority::new(
                     &existing_request.service_config, existing_request.auth.as_ref(), existing_request.generation,
                 ) == authority
@@ -320,17 +228,12 @@ impl PluginsManager {
                     request.on_effective_plugins_changed =
                         existing_request.on_effective_plugins_changed.clone();
                 }
-                completion.clone()
-            } else {
-                watch::channel(None).0
-            };
-            let receiver = completion.subscribe();
-            // A different authority replaces the queued request. Dropping its
-            // sender wakes the old waiters without granting access to the new one.
-            state.requested = Some((request, completion));
+            }
+            // A different authority replaces the queued request.
+            state.requested = Some(request);
             let should_spawn = !state.in_flight;
             state.in_flight = true;
-            (should_spawn, receiver)
+            should_spawn
         };
         if should_spawn {
             let manager = Arc::clone(self);
@@ -338,7 +241,6 @@ impl PluginsManager {
                 manager.run_remote_installed_plugins_cache_refresh_loop().await;
             });
         }
-        Some(receiver)
     }
 
     async fn run_remote_installed_plugins_cache_refresh_loop(self: Arc<Self>) {
@@ -346,13 +248,12 @@ impl PluginsManager {
             let (request, ticket) = {
                 let mut state = self.remote_installed_plugins_cache_refresh_state.write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some((mut request, completion)) = state.requested.take() else {
+                let Some(mut request) = state.requested.take() else {
                     state.in_flight = false;
                     return;
                 };
                 let ticket = self.begin_remote_installed_plugins_fetch();
                 state.active = Some(ActiveInstalledPluginsRefresh {
-                    completion,
                     authority: RemoteRefreshAuthority::new(
                         &request.service_config, request.auth.as_ref(), request.generation,
                     ),
@@ -365,7 +266,7 @@ impl PluginsManager {
             let installed_plugins = crate::remote::fetch_remote_installed_plugins(
                 &request.service_config, request.auth.as_ref(),
             ).await;
-            // Keep the attempt joinable through publication, but hold no
+            // Later requests may join this attempt through publication, but hold no
             // coordinator lock while updating the cache.
             let (changed, accepted_success) = match installed_plugins {
                 Ok(plugins) => {
@@ -391,12 +292,6 @@ impl PluginsManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active.take();
             let Some(active) = active else { continue; };
-            // Only publication returns a ticket. Closing without one wakes
-            // waiters on failure, invalidation or queued-request replacement.
-            if accepted_success {
-                active.completion.send_replace(Some(ticket));
-            }
-            drop(active.completion);
             let should_notify = changed || (accepted_success
                 && matches!(active.notify, RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh));
             if should_notify && let Some(callback) = active.callback {

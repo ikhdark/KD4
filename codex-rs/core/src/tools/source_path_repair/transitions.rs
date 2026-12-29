@@ -20,10 +20,9 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 const OUTSIDE_MOVE: &str = "move destination is outside the checkout";
 const MAX_TRANSITIONS: usize = 128;
 
-/// Keep the large-image allowance local to in-place JS. A workspace
-/// manifest may accompany its JS sources in the same bounded transaction;
-/// it never inherits their per-image allowance.
-fn large_js_sources(root: &Path, action: &ApplyPatchAction) -> Option<BTreeSet<String>> {
+/// Keep the large allowance local to in-place JS. A workspace manifest may
+/// accompany its JS sources in the same bounded transaction.
+fn edits_js_in_place(root: &Path, action: &ApplyPatchAction) -> Option<bool> {
     let mut manifest = None;
     let mut sources = BTreeSet::new();
     for (endpoint, change) in action.changes() {
@@ -48,7 +47,7 @@ fn large_js_sources(root: &Path, action: &ApplyPatchAction) -> Option<BTreeSet<S
             return None;
         }
     }
-    (!sources.is_empty()).then_some(sources)
+    Some(!sources.is_empty())
 }
 
 #[derive(Default)]
@@ -62,7 +61,7 @@ pub(super) struct Impact {
     pub omitted_names: bool,
 }
 
-pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> Result<Impact, &'static str> {
+pub(super) fn derive(root: &Path, action: &ApplyPatchAction) -> Result<Impact, &'static str> {
     super::check_endpoint_count(action.changes().len())?;
     let args = codex_apply_patch::parse_patch(&action.patch)
         .map_err(|_| "cannot recover the verified operation endpoints")?;
@@ -89,10 +88,6 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
     let mut impact = Impact::default();
     let mut added = BTreeMap::<&str, Vec<String>>::new();
     let mut deleted = BTreeMap::<&str, Vec<String>>::new();
-    if managed {
-        impact.scope.large_js = large_js_sources(root, action).unwrap_or_default();
-    }
-    impact.scope.checkout_census = true;
     let generated = super::inventory::GENERATED_RESULTS;
     let requested = |path: &str| case.strip_prefix(path, generated).is_some();
     impact.scope.prune_results = !endpoints.iter().any(|path| requested(path))
@@ -101,7 +96,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
             guard.path.to_str().and_then(|path| action.cwd.join(path).ok())
                 .and_then(|path| relative_path(root, &path)).is_some_and(|path| requested(&path))
         });
-    let max_bytes = if !impact.scope.large_js.is_empty() {
+    let max_bytes = if edits_js_in_place(root, action) == Some(true) {
         2 * super::inventory::LARGE_JS_IMAGE_LIMIT
     } else {
         MAX_BYTES
@@ -178,7 +173,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
         {
             // Only an in-place edit can later prove net restoration. Include
             // changed names in the reference inventory regardless of project type.
-            let in_place = managed && matches!(change,
+            let in_place = matches!(change,
                 ApplyPatchFileChange::Update { move_path: None, .. });
             declaration_changes(
                 &path, old, new, declaration_deadline, in_place, &mut impact,

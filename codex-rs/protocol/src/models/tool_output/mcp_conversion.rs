@@ -7,6 +7,7 @@ use serde::ser::SerializeMap;
 use serde::ser::Serializer;
 
 use crate::mcp::CallToolResult;
+use super::CODEX_IMAGE_DETAIL_META_KEY;
 use super::FunctionCallOutputBody;
 use super::FunctionCallOutputContentItem;
 use super::FunctionCallOutputPayload;
@@ -224,7 +225,6 @@ fn convert_mcp_content_item(
     content: &serde_json::Value,
 ) -> FunctionCallOutputContentItem {
     const CODEX_ENCRYPTED_CONTENT_META_KEY: &str = "codex/encryptedContent";
-    const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
 
     match parsed {
         Some(McpContent::Text { text, meta }) => {

@@ -1,3 +1,6 @@
+//! Owns the shape of one command call: a shell script, a program with arguments, or a
+//! PowerShell script, and what a hook may change in it.
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::Map;
@@ -8,8 +11,10 @@ use std::path::Path;
 
 use codex_tools::FunctionCallError;
 
-const ALTERNATIVE_COMMAND_SHAPES: &str =
-    " Alternatively use `program` with optional `args`, or `script_body`, without `kind`.";
+const BLANK_COMMAND_FIELD: &str = "the field is blank.";
+const NO_COMMAND: &str = "the call holds no command.";
+const ARGS_WITHOUT_PROGRAM: &str = "`args` needs a `program`.";
+const TWO_COMMAND_SHAPES: &str = "it was supplied together with a field of another shape.";
 const ENCODED_SCRIPT_TOO_LONG: &str =
     "powershell_script exceeds Windows' 32767-character command-line limit after UTF-16/base64 encoding; split the script into smaller calls or save it to a .ps1 file and invoke PowerShell with -File.";
 const MEASURE_OBJECT_HINT: &str =
@@ -27,26 +32,6 @@ pub trait CommandShell {
     -> anyhow::Result<Vec<String>>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandKind {
-    Script,
-    Argv,
-    PowerShellScript,
-}
-
-impl CommandKind {
-    fn parse(value: &str) -> Result<Self, FunctionCallError> {
-        match value {
-            "script" => Ok(Self::Script),
-            "argv" => Ok(Self::Argv),
-            "powershell_script" => Ok(Self::PowerShellScript),
-            other => Err(FunctionCallError::RespondToModel(format!(
-                "command schema error in branch selection at `$.kind`: actual value `{other}` is unsupported; omit `kind` and use exactly one advertised shape: the script command field, `program` with optional `args`, or `script_body`."
-            ))),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandInvocation {
     Script(String),
@@ -62,94 +47,43 @@ fn command_argv(program: &str, args: &[String]) -> Vec<String> {
 }
 
 impl CommandInvocation {
+    /// The shape that the supplied fields describe. A refusal names every shape, so that
+    /// one correction is enough.
     pub fn from_parts(
         tool_name: &str,
         script_field: &str,
         script: Option<&str>,
-        kind: Option<&str>,
         program: Option<&str>,
         args: Option<&[String]>,
         script_body: Option<&str>,
     ) -> Result<Self, FunctionCallError> {
-        for (branch, field, value) in [
-            ("script", script_field, script),
-            ("argv", "program", program),
-            ("powershell_script", "script_body", script_body),
-        ] {
-            if value.is_some_and(|value| value.trim().is_empty()) {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "{tool_name} schema error in `{branch}` branch at `$.{field}`: the supplied field was blank; provide a non-blank string, or omit this field when using another command branch."
-                )));
-            }
-        }
-        let has_argv_fields = program.is_some() || args.is_some();
-        let has_powershell_script_fields = script_body.is_some();
-        let kind = match kind {
-            Some(kind) => Some(CommandKind::parse(kind)?),
-            None if script.is_none() && has_argv_fields => Some(CommandKind::Argv),
-            None if script.is_none() && has_powershell_script_fields => {
-                Some(CommandKind::PowerShellScript)
-            }
-            None => None,
-        };
-
-        let missing_field = |branch: &str, field: &str, advice: &str| {
+        let refused = |field: &str, problem: &str| {
             FunctionCallError::RespondToModel(format!(
-                "{tool_name} schema error in `{branch}` branch at `$.{field}`: the field is required and must be a non-blank string.{advice}"
+                "{tool_name} schema error at `$.{field}`: {problem} Supply exactly one command shape: `{script_field}`, `program` with optional `args`, or `script_body`."
             ))
         };
-        match kind.unwrap_or(CommandKind::Script) {
-            CommandKind::Script => {
-                if has_argv_fields {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `script` branch at `$.program`/`$.args`: argv fields were supplied with `{script_field}` or `kind: \"script\"`; omit them, or use only `program` and optional `args`, without `kind`."
-                    )));
-                }
-                if has_powershell_script_fields {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `script` branch at `$.script_body`: this field selects the PowerShell script shape; omit it, or use only `script_body` without `kind`."
-                    )));
-                }
-                let Some(script) = script else {
-                    return Err(missing_field(
-                        "script",
-                        script_field,
-                        ALTERNATIVE_COMMAND_SHAPES,
-                    ));
-                };
-                Ok(Self::Script(script.to_string()))
+        for (field, value) in [
+            (script_field, script),
+            ("program", program),
+            ("script_body", script_body),
+        ] {
+            if value.is_some_and(|value| value.trim().is_empty()) {
+                return Err(refused(field, BLANK_COMMAND_FIELD));
             }
-            CommandKind::Argv => {
-                let script_conflict = |field: &str, prefix: &str| {
-                    FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `argv` branch at `$.{field}`: {prefix}script text cannot be mixed with `kind: \"argv\"`; omit `$.{field}`."
-                    ))
-                };
-                if script.is_some() {
-                    return Err(script_conflict(script_field, ""));
-                }
-                if has_powershell_script_fields {
-                    return Err(script_conflict("script_body", "PowerShell "));
-                }
-                let Some(program) = program else {
-                    return Err(missing_field("argv", "program", ""));
-                };
-                Ok(Self::Argv {
-                    program: program.to_string(),
-                    args: args.map_or_else(Vec::new, ToOwned::to_owned),
-                })
-            }
-            CommandKind::PowerShellScript => {
-                if script.is_some() || has_argv_fields {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `powershell_script` branch at `$.{script_field}`/`$.program`/`$.args`: those fields cannot be mixed with this branch; use only `script_body` without `kind`."
-                    )));
-                }
-                let Some(script_body) = script_body else {
-                    return Err(missing_field("powershell_script", "script_body", ""));
-                };
+        }
+        match (script, program, args, script_body) {
+            (Some(script), None, None, None) => Ok(Self::Script(script.to_string())),
+            (None, Some(program), args, None) => Ok(Self::Argv {
+                program: program.to_string(),
+                args: args.map_or_else(Vec::new, ToOwned::to_owned),
+            }),
+            (None, None, None, Some(script_body)) => {
                 Ok(Self::PowerShellScript(script_body.to_string()))
             }
+            (None, None, None, None) => Err(refused(script_field, NO_COMMAND)),
+            (None, None, Some(_), None) => Err(refused("program", ARGS_WITHOUT_PROGRAM)),
+            (Some(_), ..) => Err(refused(script_field, TWO_COMMAND_SHAPES)),
+            (None, ..) => Err(refused("script_body", TWO_COMMAND_SHAPES)),
         }
     }
 
@@ -287,9 +221,8 @@ impl CommandInvocation {
                             tool_name,
                             "command",
                             None,
-                            Some("argv"),
                             program,
-                            args.as_deref(),
+                            Some(args.as_deref().unwrap_or_default()),
                             None,
                         )?;
                         if command.is_some_and(|command| command != updated.display_command()) {
@@ -309,10 +242,6 @@ impl CommandInvocation {
         matches!(self, Self::Argv { .. })
     }
 
-    pub fn to_direct_argv(&self) -> Option<Vec<String>> {
-        self.direct_argv()
-    }
-
     pub fn is_powershell_script(&self) -> bool {
         matches!(self, Self::PowerShellScript(_))
     }
@@ -328,14 +257,13 @@ impl CommandInvocation {
         command.extend(encoded_command_args(&script));
         // CreateProcessW counts UTF-16 units including separators, executable
         // quoting and the terminating NUL. Flags and base64 need no quoting.
-        if cfg!(windows)
-            && command
-                .iter()
-                .map(|arg| arg.encode_utf16().count())
-                .sum::<usize>()
-                + command.len()
-                + 2
-                > 32_767
+        if command
+            .iter()
+            .map(|arg| arg.encode_utf16().count())
+            .sum::<usize>()
+            + command.len()
+            + 2
+            > 32_767
         {
             return Err(FunctionCallError::RespondToModel(
                 ENCODED_SCRIPT_TOO_LONG.to_string(),
@@ -423,12 +351,11 @@ fn shape_change_error(tool_name: &str, original_kind: &str) -> FunctionCallError
 }
 
 pub fn powershell_script_failure_advisory(
-    shell_wrapper_is_owned: bool,
     exit_code: Option<i32>,
     is_powershell_script: bool,
     output: &str,
 ) -> Option<&'static str> {
-    if !shell_wrapper_is_owned || exit_code.is_none() {
+    if exit_code.is_none() {
         return None;
     }
 

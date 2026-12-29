@@ -21,10 +21,13 @@ $ProgressPreference = 'SilentlyContinue'
 #     "resolution": { "cwd": "...", "path": "...", "pathext": "..." } }
 # Syntax replies describe AST evidence, never executable lookup:
 #   { "id": <same>, "status": "ok", "commands": [["git", "status"]],
+#     "statements": [{ "commands": 1, "leaves": "no", "keeps_exit": false }],
 #     "standalone_command": true, "direct_argv": ["git", "status"],
 #     "inspection_argv": ["git", "status"], "native_argument_mode": "Standard",
 #     "powershell_version": "7.5.2" }
-#   { "id": <same>, "status": "parse_failed" | "parse_errors" | "unsupported",
+#   { "id": <same>, "status": "unsupported", "commands": [["pytest", "$folder"]],
+#     "statements": [{ "commands": 1, "leaves": "last_code", "keeps_exit": true }] }
+#   { "id": <same>, "status": "parse_failed" | "parse_errors",
 #     "syntax_error": "bounded parser diagnostics, only for parse_errors" }
 # Resolution replies contain only the current application result (or null):
 #   { "id": <same>, "status": "resolved", "resolved_application": "C:\\Git\\bin\\git.exe" }
@@ -141,10 +144,13 @@ function Invoke-ParseRequest {
     }
     # Anything more dynamic than that becomes "unsupported" instead of being guessed at.
     $commands = [System.Collections.ArrayList]::new()
+    $counts = [System.Collections.Generic.List[int]]::new()
     $localConstants = @{}
     $commandOutputVariables = @{}
 
     foreach ($statement in $ast.EndBlock.Statements) {
+        # The number of commands after each statement; the last one is added below.
+        if ($statement -ne $ast.EndBlock.Statements[0]) { $counts.Add($commands.Count) }
         # Exit-code propagation is process-local control flow, not a write.
         # Inspect the complete AST extent; no arbitrary condition or body is
         # discarded just because it starts with "if" or "exit".
@@ -231,21 +237,9 @@ function Invoke-ParseRequest {
     }
 
     if ($commands -eq $null) {
-        $response = New-UnsupportedResponse $RequestId $ast
-        # Only this late fallback passed the script-wide structural checks.
-        # Literal PowerShell call-operator invocations of an absolute .exe
-        # can prove a single validation workload without enabling argv rewrite.
-        $standaloneCall = Get-StandaloneCommand $ast $true
-        if ($null -ne $standaloneCall -and
-            $standaloneCall.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and
-            $PSNativeCommandArgumentPassing -in @('Standard', 'Windows')) {
-            $argv = Get-DirectArgvCandidate $standaloneCall $true
-            if ($null -ne $argv -and $argv[0] -match '^(?:[a-z]:[\\/]|\\\\).+\.exe$') {
-                $response['validation_argv'] = $argv
-            }
-        }
-        return $response
+        return (New-UnsupportedResponse $RequestId $ast)
     }
+    $counts.Add($commands.Count)
 
     $standaloneCommand = Get-StandaloneCommand $ast
     $directArgv = Get-DirectArgvCandidate $standaloneCommand
@@ -279,6 +273,7 @@ function Invoke-ParseRequest {
         id = $RequestId
         status = 'ok'
         commands = $commands
+        statements = @(Get-StatementEnds $ast.EndBlock.Statements $counts @{})
         standalone_command = $standaloneCommand -ne $null
         direct_argv = $directArgv
         inspection_argv = $inspectionArgv
@@ -287,28 +282,131 @@ function Invoke-ParseRequest {
     }
 }
 
-# For validation admission only. No values are evaluated, and a dynamic
-# argument ends the literal prefix rather than being dropped or substituted.
+# What can decide the exit code of the script: the statements that start commands, that can end
+# the script, or that succeed by themselves. Of the last kind, the first in a row is enough.
+# $counts holds the number of listed commands after each statement, and $functions the names of
+# the functions that the script defines.
+function Get-StatementEnds {
+    param($statements, $counts, $functions)
+
+    $before = 0
+    $succeeded = $false
+    for ($index = 0; $index -lt $statements.Count; $index++) {
+        $statement = $statements[$index]
+        $exit = $statement.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.ExitStatementAst] -or
+            $node -is [System.Management.Automation.Language.ThrowStatementAst]
+        }, $true)
+        $leaves = if ($null -eq $exit) { 'no' }
+            elseif ($statement.Extent.Text -match '\$LASTEXITCODE|\$\?') { 'last_code' }
+            else { 'chosen' }
+        # It may skip its body, or its commands are listed with the function that it calls.
+        $keepsExit = $statement -is [System.Management.Automation.Language.LoopStatementAst] -or
+            $statement -is [System.Management.Automation.Language.SwitchStatementAst] -or
+            $statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+            ($statement -is [System.Management.Automation.Language.IfStatementAst] -and
+                $null -eq $statement.ElseClause) -or
+            $null -ne $statement.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.CommandAst] -and
+                $functions.ContainsKey([string]$node.GetCommandName())
+            }, $true)
+        $startsNothing = $leaves -eq 'no' -and $counts[$index] -eq $before
+        if (-not $startsNothing -or -not ($keepsExit -or $succeeded)) {
+            @{ commands = $counts[$index]; leaves = $leaves; keeps_exit = $keepsExit }
+        }
+        $succeeded = $startsNothing -and ($succeeded -or -not $keepsExit)
+        $before = $counts[$index]
+    }
+}
+
+# What a script that is no list of literal commands starts, for recognition only. No value is
+# evaluated: a word that PowerShell would compute stands in its source form.
 function New-UnsupportedResponse {
     param($requestId, $ast)
 
-    $commands = [System.Collections.Generic.List[object]]::new()
-    foreach ($command in $ast.FindAll({
+    $nodes = @($ast.FindAll({
         param($node)
-        $node -is [System.Management.Automation.Language.CommandAst]
-    }, $true)) {
-        $name = $command.GetCommandName()
-        if ([string]::IsNullOrEmpty($name)) { continue }
-        $words = [System.Collections.Generic.List[string]]::new()
-        $words.Add($name)
-        foreach ($element in ($command.CommandElements | Select-Object -Skip 1)) {
-            $converted = @(Convert-CommandElement $element @{})
-            if ($converted.Count -eq 0 -or $null -eq $converted[0]) { break }
-            foreach ($word in $converted) { $words.Add([string]$word) }
+        $node -is [System.Management.Automation.Language.CommandBaseAst] -or
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -or
+        $node -is [System.Management.Automation.Language.ForEachStatementAst] -or
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+    }, $true))
+    # A variable that is written once, with a constant, reads the same everywhere.
+    $constants = @{}
+    $written = @{}
+    $functions = @{}
+    foreach ($node in $nodes) {
+        if ($node -is [System.Management.Automation.Language.CommandBaseAst]) { continue }
+        if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
+            $functions[$node.Name] = $true
+            continue
         }
-        $commands.Add($words.ToArray())
+        $isAssignment = $node -is [System.Management.Automation.Language.AssignmentStatementAst]
+        $key = Get-LocalVariableKey $(if ($isAssignment) { $node.Left } else { $node.Variable })
+        if ($null -eq $key) { continue }
+        if ($written.ContainsKey($key)) {
+            $constants.Remove($key)
+        } elseif ($isAssignment -and $node.Operator -eq [System.Management.Automation.Language.TokenKind]::Equals) {
+            $null = Add-LocalScalarConstant $node $constants
+        }
+        $written[$key] = $true
     }
-    return @{ id = $requestId; status = 'unsupported'; commands = $commands.ToArray() }
+
+    $statements = @(foreach ($block in @($ast.BeginBlock, $ast.ProcessBlock, $ast.EndBlock)) {
+        if ($null -ne $block) { $block.Statements }
+    })
+    $counts = [System.Collections.Generic.List[int]]::new()
+    $commands = [System.Collections.Generic.List[object]]::new()
+    foreach ($node in $nodes) {
+        while ($counts.Count -lt $statements.Count -and
+            $node.Extent.StartOffset -ge $statements[$counts.Count].Extent.EndOffset) {
+            $counts.Add($commands.Count)
+        }
+        if ($node -is [System.Management.Automation.Language.CommandAst]) {
+            # A function of the script, or a block that is called at once, is listed with
+            # its own commands.
+            $elements = $node.CommandElements
+            if ($elements[0] -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+                $functions.ContainsKey([string]$node.GetCommandName())) { continue }
+            $words = @()
+        } elseif ($node -is [System.Management.Automation.Language.CommandExpressionAst] -and
+            $node.Parent -is [System.Management.Automation.Language.PipelineAst] -and
+            ($node.Parent.PipelineElements.Count -gt 1 -or $node.Redirections.Count -gt 0)) {
+            $elements = @($node.Expression)
+            $words = @('Write-Output')
+        } else { continue }
+        foreach ($element in $elements) { $words += @(ConvertTo-RecognizedWord $element $constants) }
+        if ([string]::IsNullOrEmpty($words[0])) { continue }
+        $commands.Add([string[]]$words)
+        # What goes into a file by a redirection is written as Out-File writes it.
+        foreach ($redirection in $node.Redirections) {
+            if ($redirection -isnot [System.Management.Automation.Language.FileRedirectionAst] -or
+                $redirection.FromStream -notin 'Output', 'All') { continue }
+            $words = @('Out-File') + @(ConvertTo-RecognizedWord $redirection.Location $constants)
+            if ($redirection.Append) { $words += '-Append' }
+            $commands.Add([string[]]$words)
+        }
+    }
+    while ($counts.Count -lt $statements.Count) { $counts.Add($commands.Count) }
+    return @{
+        id = $requestId
+        status = 'unsupported'
+        commands = $commands.ToArray()
+        statements = @(Get-StatementEnds $statements $counts $functions)
+    }
+}
+
+function ConvertTo-RecognizedWord {
+    param($element, $constants)
+
+    $words = @(Convert-CommandElement $element $constants)
+    if ($words.Count -gt 0 -and $null -ne $words[0]) { return $words }
+    if ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return $element.Value }
+    if ($element -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { return '{}' }
+    $text = $element.Extent.Text
+    return $text.Substring(0, [Math]::Min(200, $text.Length))
 }
 
 function Test-NativeExitGuard {
@@ -447,8 +545,9 @@ function Write-Response {
     param($Response)
 
     # Budget before allocating JSON, not after. The reply schema contains
-    # scalar fields and at most two nested arrays. Charge a worst-case six
-    # bytes per UTF-16 code unit plus separators; keys have a fixed small size.
+    # scalar fields, at most two nested arrays and small fixed records. Charge a
+    # worst-case six bytes per UTF-16 code unit plus separators; keys have a
+    # fixed small size.
     # This also bounds expansion from repeated local constants on the wire.
     $remaining = $maxFrameBytes - 512
     foreach ($value in $Response.Values) {
@@ -465,6 +564,8 @@ function Write-Response {
                         $remaining -= 6 * ([string]$argument).Length + 4
                         if ($remaining -lt 0) { break }
                     }
+                } else {
+                    $remaining -= 48
                 }
                 if ($remaining -lt 0) { break }
             }
@@ -705,6 +806,23 @@ function Convert-CommandElement {
         return $words.ToArray()
     }
 
+    # `("text")` and `@("a", "b")` stand for the literals inside.
+    $inner = $null
+    if ($element -is [System.Management.Automation.Language.ParenExpressionAst]) {
+        $inner = $element.Pipeline
+    } elseif ($element -is [System.Management.Automation.Language.ArrayExpressionAst] -and
+        $element.SubExpression.Statements.Count -eq 1 -and $element.SubExpression.Traps.Count -eq 0) {
+        $inner = $element.SubExpression.Statements[0]
+    }
+    if ($inner -is [System.Management.Automation.Language.PipelineAst] -and
+        -not $inner.Background -and $inner.PipelineElements.Count -eq 1) {
+        $value = $inner.PipelineElements[0]
+        if ($value -is [System.Management.Automation.Language.CommandExpressionAst] -and
+            $value.Redirections.Count -eq 0) {
+            return Convert-CommandElement $value.Expression $localConstants
+        }
+    }
+
     return $null
 }
 
@@ -891,6 +1009,8 @@ function Convert-PipelineElement {
 
         if (Test-PureLocalExpression $element.Expression) {
             # A value expression emits data but invokes no command.
+            $values = @(Convert-CommandElement $element.Expression $localConstants)
+            if ($values.Count -gt 0 -and $null -ne $values[0]) { return @('Write-Output') + $values }
             return @('Write-Output')
         }
 

@@ -1,15 +1,14 @@
 //! Whether and how a shell output is summarized.
 
-use crate::validation::ValidationClassification;
-use crate::validation::classify_validation_script;
-
 mod ascii_case;
 mod compiler;
+mod first_diagnosis;
 mod layout;
 mod selection;
 mod source_output;
 
 use compiler::structured_compiler_summary_with_streams;
+pub use first_diagnosis::first_diagnosis;
 use selection::classify_line;
 use selection::diagnostic_text;
 pub use crate::shell_output_summary::ascii_case::find_ascii_case_bytes;
@@ -41,13 +40,13 @@ pub const FOCUS_CONTEXT_LINES: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShellOutputSummaryOptions<'a> {
-    pub enabled: bool,
     /// Summarize when output exceeds the actual projection budget, including
     /// outputs below the default large-output threshold.
     pub applied_token_limit: Option<usize>,
-    /// Optional command text may classify output shape, such as validation/build
-    /// output. Do not add extra plumbing just to carry this value.
+    /// Tells whether the output is source text that has to stay in order.
     pub command_text: Option<&'a str>,
+    /// The launch builds, checks or tests, so that its success needs only a short report.
+    pub is_check: bool,
 }
 
 /// Model text plus recovery coordinates owned by the summary producer.
@@ -60,17 +59,6 @@ pub struct ShellOutputSummary {
     pub is_structured: bool,
 }
 
-pub fn summarize_shell_output_for_model_with_streams(
-    output: &str,
-    exit_code: i32,
-    timed_out: bool,
-    options: ShellOutputSummaryOptions<'_>,
-    streams: Option<(&str, &str)>,
-) -> Option<String> {
-    summarize_shell_output_with_source(output, exit_code, timed_out, options, streams)
-        .map(|summary| summary.text)
-}
-
 /// `streams` must be complete, producer-owned stdout/stderr for this output,
 /// not a cumulative snapshot paired with a later polling chunk.
 pub fn summarize_shell_output_with_source(
@@ -80,9 +68,6 @@ pub fn summarize_shell_output_with_source(
     options: ShellOutputSummaryOptions<'_>,
     streams: Option<(&str, &str)>,
 ) -> Option<ShellOutputSummary> {
-    if !options.enabled {
-        return None;
-    }
     let exceeds_token_budget = options
         .applied_token_limit
         .is_some_and(|limit| codex_utils_string::approx_token_count_exceeds(output, limit));
@@ -99,12 +84,7 @@ pub fn summarize_shell_output_with_source(
         return None;
     }
     let failed = timed_out || exit_code != 0;
-    let validation = options.command_text.is_some_and(|command| {
-        matches!(
-            classify_validation_script(command),
-            ValidationClassification::Validation { leaves, .. } if !leaves.is_empty()
-        )
-    });
+    let validation = options.is_check;
     let summary_after_lines = if validation && !failed {
         VALIDATION_SUCCESS_SUMMARY_AFTER_LINES
     } else {
@@ -266,10 +246,11 @@ pub fn summarize_shell_output_with_source(
     )
 }
 
-fn selected_diagnostic_indexes(selected: &[(usize, &str)]) -> Vec<usize> {
+fn selected_diagnostic_indexes(selected: &[(usize, &str)], first_diagnosis: &[usize]) -> Vec<usize> {
     selected
         .iter()
-        .filter_map(|(index, line)| classify_line(line).is_diagnostic().then_some(*index))
+        .filter(|(index, line)| first_diagnosis.contains(index) || classify_line(line).is_diagnostic())
+        .map(|(index, _)| *index)
         .collect()
 }
 

@@ -20,7 +20,6 @@ use crate::ToolPayload;
 pub struct JsonToolOutput {
     value: JsonValue,
     model_value: Option<JsonValue>,
-    canonical_artifact_required: bool,
     sampling_signal: Option<JsonValue>,
     success: Option<bool>,
     outcome: Option<ToolOutputOutcome>,
@@ -34,10 +33,6 @@ impl std::fmt::Debug for JsonToolOutput {
             .debug_struct("JsonToolOutput")
             .field("value", &self.value)
             .field("model_value", &self.model_value)
-            .field(
-                "canonical_artifact_required",
-                &self.canonical_artifact_required,
-            )
             .field("sampling_signal", &self.sampling_signal)
             .field("success", &self.success)
             .field("outcome", &self.outcome)
@@ -50,7 +45,6 @@ impl PartialEq for JsonToolOutput {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
             && self.model_value == other.model_value
-            && self.canonical_artifact_required == other.canonical_artifact_required
             && self.sampling_signal == other.sampling_signal
             && self.success == other.success
             && self.outcome == other.outcome
@@ -72,7 +66,6 @@ impl JsonToolOutput {
         Self {
             value,
             model_value: None,
-            canonical_artifact_required: false,
             sampling_signal: None,
             success,
             outcome: None,
@@ -102,12 +95,6 @@ impl JsonToolOutput {
         self
     }
 
-    /// Keep omitted producer content recoverable even when its preview fits inline.
-    pub fn with_recoverable_model_value(mut self, value: JsonValue) -> Self {
-        self.canonical_artifact_required = value != self.value;
-        self.with_model_value(value)
-    }
-
     /// Private evidence metadata, independent of presentation and artifact IDs.
     pub fn with_sampling_request_signal(mut self, signal: JsonValue) -> Self {
         self.sampling_signal = Some(signal);
@@ -121,11 +108,10 @@ impl JsonToolOutput {
 }
 
 impl ToolOutputProjectionMetadata {
-    pub fn from_json(value: &JsonValue, success: bool, requested_limit: Option<usize>) -> Self {
+    pub fn from_json(value: &JsonValue, success: bool) -> Self {
         Self::from_json_with_serialized(
             value,
             ToolOutputOutcome::from_success(success),
-            requested_limit,
             Arc::from(value.to_string()),
         )
     }
@@ -133,7 +119,6 @@ impl ToolOutputProjectionMetadata {
     fn from_json_with_serialized(
         value: &JsonValue,
         outcome: ToolOutputOutcome,
-        requested_limit: Option<usize>,
         serialized: Arc<str>,
     ) -> Self {
         Self {
@@ -142,7 +127,7 @@ impl ToolOutputProjectionMetadata {
             fragments: Vec::new(),
             spillable_text: vec![serialized],
             essential_inline: essential_projection_fields(value),
-            requested_limit,
+            requested_limit: None,
             predetermined_ranges: Vec::new(),
             predetermined_json_pointers: Vec::new(),
         }
@@ -170,10 +155,6 @@ impl ToolOutput for JsonToolOutput {
 
     fn code_mode_failure_is_error(&self) -> bool {
         !self.code_mode_failure_as_data
-    }
-
-    fn requires_canonical_artifact(&self) -> bool {
-        self.canonical_artifact_required
     }
 
     fn log_preview(&self) -> String {
@@ -219,7 +200,6 @@ impl ToolOutput for JsonToolOutput {
         Some(ToolOutputProjectionMetadata::from_json_with_serialized(
             &self.value,
             self.outcome_for_logging(),
-            None,
             Arc::clone(self.serialized()),
         ))
     }

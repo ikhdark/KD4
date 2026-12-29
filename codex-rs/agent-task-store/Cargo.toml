@@ -11,18 +11,14 @@ doctest = false
 
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
-codex-exec-server = { workspace = true }
 codex-file-system = { workspace = true }
-codex-protocol = { workspace = true }
 codex-verification = { workspace = true }
 codex-state = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
-codex-utils-path-uri = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-shlex = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }

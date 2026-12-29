@@ -28,15 +28,8 @@ pub(crate) fn parse_timestamp_uuid_from_filename(name: &str) -> Option<(OffsetDa
     Some((ts, uuid))
 }
 
-// Keep bulk absence checks equivalent to the single-ID lookup, including
-// alternate UUID spellings and legacy timestamp/prefix forms.
 pub(super) fn rollout_filename_uuid(name: &str) -> Option<Uuid> {
-    let stem = name.strip_suffix(".jsonl")?;
-    parse_timestamp_uuid_from_filename(name)
-        .map(|(_, id)| id)
-        .or_else(|| stem.char_indices()
-            .filter(|(_, c)| *c == '-')
-            .find_map(|(i, _)| Uuid::parse_str(&stem[i + 1..]).ok()))
+    parse_timestamp_uuid_from_filename(name).map(|(_, id)| id)
 }
 
 /// Extract the `YYYY/MM/DD` directory components from a rollout filename.

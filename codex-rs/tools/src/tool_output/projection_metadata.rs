@@ -25,6 +25,8 @@ pub enum ToolOutputProjectionFragmentKind {
 pub struct ShellOutputProjectionSource {
     pub exit_code: i32,
     pub command_text: Option<String>,
+    /// The command builds, checks or tests.
+    pub is_check: bool,
     /// Exact producer streams, only when they cover the same aggregate chunk.
     pub streams: Option<(String, String)>,
 }

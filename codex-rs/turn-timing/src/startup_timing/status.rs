@@ -34,11 +34,6 @@ pub enum PrewarmStatus {
     RouterPrepared,
     RouterDiscarded,
     InProgressAtCutoff,
-    PrewarmWinner,
-    PrewarmTransportWinner,
-    StaleIncompatible,
-    Disabled,
-    OrdinaryDispatchWinner,
 }
 
 impl PrewarmStatus {
@@ -55,21 +50,6 @@ impl PrewarmStatus {
             Self::RouterPrepared => "router_prepared",
             Self::RouterDiscarded => "router_discarded",
             Self::InProgressAtCutoff => "in_progress_at_cutoff",
-            Self::PrewarmWinner => "prewarm_winner",
-            Self::PrewarmTransportWinner => "prewarm_transport_winner",
-            Self::StaleIncompatible => "stale_incompatible",
-            Self::Disabled => "disabled",
-            Self::OrdinaryDispatchWinner => "ordinary_dispatch_winner",
-        }
-    }
-}
-
-impl PrewarmStatus {
-    pub const fn claim_label(self) -> &'static str {
-        match self {
-            Self::PrewarmWinner => "ready_compatible_reuse",
-            Self::PrewarmTransportWinner => "ready_transport_reuse",
-            other => other.as_str(),
         }
     }
 }

@@ -84,7 +84,6 @@ fn checked_add(left: u64, right: u64) -> std::io::Result<u64> {
 
 // Query the opened object, never content hashes, path identity or file lengths
 // as a proxy for physical allocation. No handles survive this observation.
-#[cfg(windows)]
 pub(super) fn allocation(path: &Path) -> std::io::Result<Allocation> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
@@ -130,12 +129,4 @@ pub(super) fn allocation(path: &Path) -> std::io::Result<Allocation> {
         allocated: standard.AllocationSize as u64,
         links: standard.NumberOfLinks,
     })
-}
-
-#[cfg(not(windows))]
-pub(super) fn allocation(_path: &Path) -> std::io::Result<Allocation> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "physical allocation observation is Windows-only",
-    ))
 }

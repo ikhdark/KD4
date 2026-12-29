@@ -20,7 +20,6 @@ use crate::client_common::ResponseAttemptIdentity;
 pub struct RetainedRequestIdentity {
     pub attempt: ResponseAttemptIdentity,
     pub turn_id: Option<String>,
-    pub selected_representation: &'static str,
     pub has_sampling_boundary: bool,
 }
 

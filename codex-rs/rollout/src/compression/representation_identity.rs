@@ -2,10 +2,16 @@
 
 use std::fs::File;
 use std::io;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::path::PathBuf;
 
 use codex_file_system::file_identity;
+use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
+use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
+use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
 
 use super::path;
 
@@ -121,47 +127,26 @@ pub fn open_regular_rollout_identity_file(path: &Path) -> io::Result<File> {
     open_regular_identity_file(path)
 }
 
-/// Identity, not equal content, makes an interrupted hard-link restore safe.
-pub fn rollout_files_same_identity(first: &Path, second: &Path) -> io::Result<bool> {
-    let first = open_regular_identity_file(first)?;
-    let second = open_regular_identity_file(second)?;
-    rollout_handles_same_identity(&first, &second)
-}
-
 fn open_regular_identity_file(path: &Path) -> io::Result<File> {
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::other(
             NOT_AN_ORDINARY_FILE,
         ));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options.open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(path)?;
     validate_regular_identity_file(&file)?;
-    // Also reject a substituted symlink on platforms without a no-follow std open.
-    if !std::fs::symlink_metadata(path)?.is_file() {
-        return Err(io::Error::other(
-            "rollout identity path changed to a non-file",
-        ));
-    }
     Ok(file)
 }
 
 fn validate_regular_identity_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other(
-                "rollout identity cannot follow a reparse point",
-            ));
-        }
+    if metadata.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other(
+            "rollout identity cannot follow a reparse point",
+        ));
     }
     if !metadata.is_file() {
         return Err(io::Error::other(
@@ -183,18 +168,12 @@ pub(in crate::compression) fn require_rollout_identity(file: &File) -> io::Resul
 
 /// Settle only the object this compressor published, never a substituted name.
 pub(in crate::compression) fn remove_owned_rollout_file(path: &Path, published: &File) -> io::Result<()> {
-    #[cfg(windows)]
-    let current = {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Exclude rename/delete while checking and deleting this exact handle.
-        std::fs::OpenOptions::new()
-            .access_mode(0x0001_0080)
-            .share_mode(0x0000_0003)
-            .custom_flags(0x0020_0000)
-            .open(path)
-    };
-    #[cfg(not(windows))]
-    let current = open_regular_identity_file(path);
+    // Exclude rename/delete while checking and deleting this exact handle.
+    let current = std::fs::OpenOptions::new()
+        .access_mode(0x0001_0080)
+        .share_mode(0x0000_0003)
+        .custom_flags(0x0020_0000)
+        .open(path);
     let current = match current {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -207,30 +186,19 @@ pub(in crate::compression) fn remove_owned_rollout_file(path: &Path, published: 
             "compressed rollout was replaced; replacement retained",
         ));
     }
-    #[cfg(windows)]
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: current owns the delete-capable handle and disposition has
+    // exactly the layout and size required by FileDispositionInfo.
+    if unsafe {
+        SetFileInformationByHandle(
+            current.as_raw_handle() as _,
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    } == 0
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
-        use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
-        use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // SAFETY: current owns the delete-capable handle and disposition has
-        // exactly the layout and size required by FileDispositionInfo.
-        if unsafe {
-            SetFileInformationByHandle(
-                current.as_raw_handle() as _,
-                FileDispositionInfo,
-                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                std::mem::size_of_val(&disposition) as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        return Err(io::Error::last_os_error());
     }
-    #[cfg(not(windows))]
-    {
-        std::fs::remove_file(path)
-    }
+    Ok(())
 }

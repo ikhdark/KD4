@@ -69,11 +69,11 @@ pub(super) async fn hydrate_wait_owner_assignments(
         return Ok(HydratedAssignments::default());
     };
     let assignment_ids = store
-        .list_agent_task_bindings(root_session_id.to_string(), None)
+        .list_agent_task_bindings(root_session_id.to_string())
         .await
         .map_err(|error| {
             format!(
-                "wait_agent could not list its durable task owners: {}",
+                "agent_team/wait could not list its durable task owners: {}",
                 task_store_error_detail("wait_agent", error)
             )
         })?
@@ -85,13 +85,12 @@ pub(super) async fn hydrate_wait_owner_assignments(
 }
 
 fn settled_disposition(
-    states: impl Iterator<Item = (AttemptState, bool)>,
+    states: impl Iterator<Item = AttemptState>,
 ) -> Option<AuthoritativeWaitDisposition> {
     let mut disposition = None;
-    for (state, has_pending_gates) in states {
+    for state in states {
         match state {
             AttemptState::Active => return None,
-            AttemptState::Completed if has_pending_gates => return None,
             AttemptState::NeedsMain => disposition = Some(AuthoritativeWaitDisposition::Blocked),
             AttemptState::Completed | AttemptState::Violated | AttemptState::Abandoned => {
                 disposition.get_or_insert(AuthoritativeWaitDisposition::Terminal);
@@ -103,16 +102,7 @@ fn settled_disposition(
 
 pub(super) fn wait_owner_is_settled(assignments: &HydratedAssignments) -> bool {
     assignments.failures.is_empty()
-        && settled_disposition(assignments.tasks.values().map(|task| {
-            (task.current_attempt.state, has_pending_required_gates(task))
-        })).is_some()
-}
-
-pub(super) fn has_pending_required_gates(task: &AgentTask) -> bool {
-    task.workspace_status
-        .pending_gates
-        .iter()
-        .any(|gate| !gate.is_waivable())
+        && settled_disposition(assignments.tasks.values().map(|task| task.current_attempt.state)).is_some()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,7 +112,6 @@ pub(super) struct AuthoritativeWaitState {
     state: AttemptState,
     next_required_action: Option<String>,
     receipt_available: bool,
-    has_pending_gates: bool,
     task_revision: String,
 }
 
@@ -160,7 +149,6 @@ fn authoritative_wait_state(task: &AgentTask, task_revision: String) -> Authorit
         state: task.current_attempt.state,
         next_required_action: task.workspace_status.next_required_action.clone(),
         receipt_available: task.receipt.is_some(),
-        has_pending_gates: has_pending_required_gates(task),
         task_revision,
     }
 }
@@ -171,9 +159,7 @@ pub(super) fn authoritative_wait_signal(
     states: &[AuthoritativeWaitState],
     surfaceable_message: Option<&str>,
 ) -> Option<JsonValue> {
-    let disposition = settled_disposition(
-        states.iter().map(|state| (state.state, state.has_pending_gates)),
-    )?;
+    let disposition = settled_disposition(states.iter().map(|state| state.state))?;
     let snapshot = authoritative_wait_snapshot(root_session_id, consuming_agent_path, states)?;
     let receipt_identity = sha256_text(
         &serde_json::to_string(

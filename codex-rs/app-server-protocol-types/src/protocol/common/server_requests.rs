@@ -25,7 +25,6 @@ macro_rules! server_request_definitions {
     };
     (
         $(
-            $(#[experimental($reason:expr)])?
             $(#[doc = $variant_doc:literal])*
             $variant:ident => $wire:literal {
                 params: $params:ty,
@@ -135,25 +134,6 @@ macro_rules! server_request_definitions {
             }
         }
 
-        #[doc(hidden)]
-        pub const EXPERIMENTAL_SERVER_METHODS: &[&str] = &[
-            $(
-                experimental_method_entry!($(#[experimental($reason)])? => $wire),
-            )*
-        ];
-        #[doc(hidden)]
-        pub const EXPERIMENTAL_SERVER_METHOD_PARAM_TYPES: &[&str] = &[
-            $(
-                experimental_type_entry!($(#[experimental($reason)])? $params),
-            )*
-        ];
-        #[doc(hidden)]
-        pub const EXPERIMENTAL_SERVER_METHOD_RESPONSE_TYPES: &[&str] = &[
-            $(
-                experimental_type_entry!($(#[experimental($reason)])? $response),
-            )*
-        ];
-
         response_ts_export!(export_server_responses; $($response),*);
 
         server_request_definitions!(@schemas
@@ -168,7 +148,6 @@ macro_rules! server_request_definitions {
 }
 
 server_request_definitions! {
-    /// NEW APIs
     /// Sent when approval is requested for a specific command execution.
     /// This request is used for Turns started via turn/start.
     CommandExecutionRequestApproval => "item/commandExecution/requestApproval" {
@@ -195,18 +174,11 @@ server_request_definitions! {
         response: v2::McpServerElicitationRequestResponse,
     },
 
-    /// Request approval for additional permissions from the user.
-    PermissionsRequestApproval => "item/permissions/requestApproval" {
-        params: v2::PermissionsRequestApprovalParams,
-        response: v2::PermissionsRequestApprovalResponse,
-    },
-
     /// Execute a dynamic tool call on the client.
     DynamicToolCall => "item/tool/call" {
         params: v2::DynamicToolCallParams,
         response: v2::DynamicToolCallResponse,
     },
-
 
     /// Generate a fresh upstream attestation result on demand.
     AttestationGenerate => "attestation/generate" {

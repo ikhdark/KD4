@@ -83,7 +83,7 @@ impl PendingDelegation {
             let _commit = in_flight;
             let store = &session.services.plan_store;
             let _publication = store.publication_guard().await;
-            let (_history, _inputs) = session.plan_scope_inputs_for_turn(Some(&binding.turn_id)).await?;
+            let _history = session.history_commit_guard().await?;
             let staged = store.stage_spawn_binding(binding).await?;
             session.publish_delegation_coverage(Some(staged), None).await
         }).await.map_err(std::io::Error::other)?
@@ -177,16 +177,14 @@ impl Session {
         let session = Arc::clone(self);
         let turn_id = turn.sub_id.clone();
         let call_id = call_id.to_string();
-        let worker = turn.session_source.is_non_root_agent();
         let in_flight = self.retain_tool_dispatch_commit();
         let coverage = self.terminal_tasks.spawn(async move {
             let store = &session.services.plan_store;
             let _publication = store.publication_guard().await;
-            let (_history, inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
-            // Forked root messages are not the worker's scope.
-            let inputs = if worker { Default::default() } else { inputs };
+            let _history = session.history_commit_guard().await?;
+            // The row tracks the worker. The user's input is no new obligation because of it.
             let (id, fresh, staged) = store.stage_delegation_dispatch(
-                &turn_id, &call_id, inputs, followup.is_some(),
+                &turn_id, &call_id, followup.is_some(),
             ).await?;
             if let Some((receiver, attempt, message_id)) = followup {
                 // A missing owner or refused binding drops the unpublished
@@ -353,9 +351,7 @@ impl Session {
                 let prepare = async {
                     let store = &session.services.plan_store;
                     let _publication = store.publication_guard().await;
-                    let (_history, _inputs) = session
-                        .plan_scope_inputs_for_turn(Some(&staged_dispatch.turn_id))
-                        .await?;
+                    let _history = session.history_commit_guard().await?;
                     // Re-observe the exact eligible attempt after publication and
                     // history waits. A superseding correction or stale source
                     // must not settle the original parent's durable row.
@@ -433,8 +429,7 @@ impl Session {
             let ready = store.pending_followup_settlements(&root, &sender)
                 .await.map_err(std::io::Error::other)?;
             for candidate in ready {
-                let (_history, _inputs) = session
-                    .plan_scope_inputs_for_turn(Some(&candidate.turn_id)).await?;
+                let _history = session.history_commit_guard().await?;
                 let settlement_turn = session.settlement_turn().await;
                 let Some((settlement, guard)) = store.guard_followup_settlement(&root, &sender, &candidate)
                     .await.map_err(std::io::Error::other)? else { continue; };
@@ -456,30 +451,23 @@ impl Session {
         }
     }
 
-    /// Pinning and scope retirement need input provenance. Hold the existing history
-    /// gate through the plan commit so steering/rollback cannot replace the
-    /// authorization boundary between checking it and publishing the revision.
-    pub(crate) async fn plan_scope_inputs(
-        &self,
-    ) -> std::io::Result<(tokio::sync::SemaphorePermit<'_>, crate::plan_store::PlanScopeInputs)> {
-        self.plan_scope_inputs_for_turn(None).await
+    /// Hold it through a plan commit, so that steering or rollback cannot replace
+    /// the history a revision relies on before that revision is published.
+    async fn history_commit_guard(&self) -> std::io::Result<tokio::sync::SemaphorePermit<'_>> {
+        self.durable_history_commit_gate.acquire().await
+            .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))
     }
 
-    pub(crate) async fn plan_scope_inputs_for_turn(
+    /// New work and a withdrawal need the accepted inputs, read under the history guard.
+    pub(crate) async fn plan_scope_inputs(
         &self,
-        turn_id: Option<&str>,
+        turn_id: &str,
+        quote: Option<&str>,
     ) -> std::io::Result<(tokio::sync::SemaphorePermit<'_>, crate::plan_store::PlanScopeInputs)> {
-        let guard = self.durable_history_commit_gate.acquire().await
-            .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))?;
-        let mut inputs = {
-            let state = self.state.lock().await;
-            let items = state.history.raw_items();
-            match turn_id {
-                Some(turn_id) => crate::plan_store::PlanScopeInputs::for_turn(items, turn_id),
-                None => crate::plan_store::PlanScopeInputs::from_history(items),
-            }
-        };
-        self.services.plan_store.include_retained_input_sources(&mut inputs).await;
+        let guard = self.history_commit_guard().await?;
+        let inputs = crate::plan_store::PlanScopeInputs::for_turn(
+            self.state.lock().await.history.raw_items(), turn_id, quote,
+        );
         Ok((guard, inputs))
     }
 }
@@ -493,7 +481,7 @@ impl UnlaunchedDispatch {
             let Self { session, turn_id, call_id, followup } = self;
             let store = &session.services.plan_store;
             let _publication = store.publication_guard().await;
-            let (_history, _inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
+            let _history = session.history_commit_guard().await?;
             let staged = if followup.is_some() {
                 store.stage_unlaunched_followup(
                     &turn_id, &call_id,
@@ -512,7 +500,7 @@ impl UnlaunchedDispatch {
 }
 
 /// Coverage rows this session opened for a known assignment and has not closed.
-/// Cache of durable sender-bound spawn rows; legacy unbound rows remain parent-owned.
+/// Cache of durable sender-bound spawn rows; rows without a binding remain parent-owned.
 #[derive(Default)]
 pub(crate) struct DelegationDispatches(std::sync::Mutex<Vec<DelegationDispatch>>);
 

@@ -12,7 +12,6 @@ use serde::Serialize;
 use crate::ToolOutputArtifactId;
 use crate::configure_no_follow_open;
 use crate::remaining_admission_time;
-use crate::sync_parent_directory;
 use super::admission::StageAdmission;
 use super::cleanup_stage_generation;
 
@@ -39,7 +38,7 @@ impl NativeStageSlot {
         remaining_admission_time(deadline)?;
         let directory = home.join("tool-output-staging");
         match std::fs::create_dir(&directory) {
-            Ok(()) => sync_parent_directory(&directory)?,
+            Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -56,7 +55,6 @@ impl NativeStageSlot {
             let file = match open(true) {
                 Ok(file) => {
                     file.sync_all()?;
-                    sync_parent_directory(&path)?;
                     file
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => open(false)?,
@@ -170,24 +168,18 @@ impl NativeStageSlot {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&self.next_path, &self.record_path)?;
-        sync_parent_directory(&self.record_path)
+        std::fs::rename(&self.next_path, &self.record_path)
     }
 
     pub(super) fn clear(&mut self) -> std::io::Result<()> {
-        let mut changed = false;
         for path in [&self.record_path, &self.next_path] {
             match std::fs::remove_file(path) {
-                Ok(()) => changed = true,
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        if changed {
-            sync_parent_directory(&self.record_path)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 }
 

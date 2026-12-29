@@ -47,9 +47,7 @@ use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::JSONRPCError;
 use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCResponse;
-use codex_arg0::Arg0DispatchPaths;
 use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
-use codex_builtin_extensions::BuiltinExtensionDependencies;
 use codex_chatgpt::workspace_settings;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
@@ -61,6 +59,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_rollout::StateDbHandle;
 use codex_state::log_db::LogDbLayer;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
 use crate::models_refresh_worker::ModelsRefreshWorker;
@@ -113,6 +112,7 @@ pub struct MessageProcessor {
     draining: AtomicBool,
     outgoing: Arc<OutgoingMessageSender>,
     models_refresh_worker: ModelsRefreshWorker,
+    _unreadable_rollout_notices: Option<AbortOnDropHandle<()>>,
     pub(crate) account_processor: AccountRequestProcessor,
     apps_processor: AppsRequestProcessor,
     catalog_processor: CatalogRequestProcessor,
@@ -140,7 +140,6 @@ use codex_app_server_rpc::connection_session::ConnectionSessionState;
 pub struct MessageProcessorArgs {
     pub outgoing: Arc<OutgoingMessageSender>,
     pub analytics_events_client: AnalyticsEventsClient,
-    pub arg0_paths: Arg0DispatchPaths,
     pub config: Arc<Config>,
     pub config_manager: ConfigManager,
     pub environment_manager: Arc<EnvironmentManager>,
@@ -152,7 +151,6 @@ pub struct MessageProcessorArgs {
     pub installation_id: String,
     pub rpc_transport: AppServerRpcTransport,
     pub remote_control_handle: Option<RemoteControlHandle>,
-    pub plugin_startup_tasks: crate::PluginStartupTasks,
 }
 
 impl MessageProcessor {
@@ -217,7 +215,6 @@ impl MessageProcessor {
         let MessageProcessorArgs {
             outgoing,
             analytics_events_client,
-            arg0_paths: _,
             config,
             config_manager,
             environment_manager,
@@ -229,7 +226,6 @@ impl MessageProcessor {
             installation_id,
             rpc_transport,
             remote_control_handle,
-            plugin_startup_tasks,
         } = args;
         let thread_state_manager = ThreadStateManager::new();
         // The thread store is intentionally process-scoped. Config reloads can
@@ -237,19 +233,13 @@ impl MessageProcessor {
         // resumed, or forked threads to a different persistence backend/root.
         let thread_store = codex_core::local_thread_store(config.as_ref(), state_db.clone());
         let environment_manager_for_requests = Arc::clone(&environment_manager);
-        let environment_manager_for_extensions = Arc::clone(&environment_manager);
         let thread_manager = Arc::new({
             ThreadManager::new(
                 config.as_ref(),
                 auth_manager.clone(),
                 session_source.clone(),
                 environment_manager,
-                thread_extensions(
-                    BuiltinExtensionDependencies {
-                        auth_manager: auth_manager.clone(),
-                        environment_manager: Arc::clone(&environment_manager_for_extensions),
-                    },
-                ),
+                thread_extensions(auth_manager.clone()),
                 Arc::new(CodexHomeUserInstructionsProvider::new(
                     config.codex_home.clone(),
                 )),
@@ -263,9 +253,12 @@ impl MessageProcessor {
                 )),
             )
         });
+        let unreadable_rollout_notices = state_db.as_ref().map(|state_db| {
+            crate::unreadable_rollout_notice::spawn(state_db.unreadable_rollouts(), outgoing.clone())
+        });
         let models_manager = thread_manager.get_models_manager();
         let models_refresh_worker =
-            crate::models_refresh_worker::spawn(&models_manager, config.http_client_factory());
+            crate::models_refresh_worker::spawn(&models_manager);
         thread_manager
             .plugins_manager()
             .set_analytics_events_client(analytics_events_client.clone());
@@ -348,6 +341,7 @@ impl MessageProcessor {
             Arc::clone(&config),
             config_manager.clone(),
             config_warnings.clone(),
+            state_db.clone(),
             rpc_transport,
         );
         let marketplace_processor = MarketplaceRequestProcessor::new(
@@ -397,22 +391,14 @@ impl MessageProcessor {
         );
         thread_queue_processor.start_shared_revision_observer();
         thread_processor.thread_queue_processor = Some(thread_queue_processor.clone());
-        if matches!(plugin_startup_tasks, crate::PluginStartupTasks::Start) {
-            let plugins = thread_manager.plugins_manager();
-            let input = config.plugins_config_input();
-            if config.isolated_exec_inputs() {
-                // Project already committed bundles for this account, but don't
-                // start downloads or auto-upgrades.
-                plugins.arm_remote_installed_plugins_seed(&input, auth_manager.auth_cached().as_ref());
-            } else {
-                plugins.maybe_start_plugin_startup_tasks_for_config(
-                    &input,
-                    auth_manager,
-                    config_manager.plugin_config_reload_for_cwd(config.cwd.clone()),
-                    Some(plugins_changed),
-                );
-            }
-        }
+        thread_manager
+            .plugins_manager()
+            .maybe_start_plugin_startup_tasks_for_config(
+                &config.plugins_config_input(),
+                auth_manager,
+                config_manager.plugin_config_reload_for_cwd(config.cwd.clone()),
+                Some(plugins_changed),
+            );
         let config_processor = ConfigRequestProcessor::new(
             outgoing.clone(),
             config_manager,
@@ -428,6 +414,7 @@ impl MessageProcessor {
             outgoing,
             draining: AtomicBool::new(false),
             models_refresh_worker,
+            _unreadable_rollout_notices: unreadable_rollout_notices,
             account_processor,
             apps_processor,
             catalog_processor,

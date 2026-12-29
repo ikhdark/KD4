@@ -170,14 +170,10 @@ pub struct CommandExecutionOutputDeltaNotification {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
-    /// Origin of this delta; absent only for legacy producers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub stream: Option<codex_protocol::protocol::ExecOutputStream>,
+    /// Origin of this delta.
+    pub stream: codex_protocol::protocol::ExecOutputStream,
     /// Whether invalid UTF-8 was replaced while decoding this delta.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub decoding_lossy: Option<bool>,
+    pub decoding_lossy: bool,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

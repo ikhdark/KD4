@@ -4,14 +4,9 @@ use std::sync::Arc;
 
 use codex_code_mode::command_outcome::CommandExit;
 use codex_code_mode::command_outcome::CommandOutcome;
-use codex_command_analysis::command_preflight::cargo_operation;
-use codex_protocol::error::Result as CodexResult;
+use codex_command_analysis::command_preflight::is_cargo_build;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
-use codex_protocol::protocol::CodexErrorInfo;
-use codex_protocol::protocol::ErrorEvent;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ExecCommandSource;
 use codex_shell_command::bash::extract_bash_command;
 use codex_shell_command::powershell::UTF8_OUTPUT_PREFIX;
 use codex_shell_command::powershell::extract_powershell_command;
@@ -24,14 +19,14 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::command_execution::EndAppendObservation;
-use crate::tools::command_execution::END_APPEND_UNCONFIRMED;
 use crate::tools::command_execution::EndPublication;
+use crate::tools::command_execution::RetainedStreams;
 use crate::tools::context::CommandExitEvidence;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
-use crate::tools::events::ToolEmitter;
+use crate::tools::events::CommandEvents;
+use crate::tools::events::CommandResult;
 use crate::tools::events::ToolEventCtx;
-use crate::tools::events::ToolEventStage;
 use crate::unified_exec::process::UnifiedExecProcess;
 use crate::unified_exec::process_manager::BackgroundTerminalAppend;
 
@@ -47,11 +42,10 @@ pub(super) async fn emit_process_terminal_event(
     failure_message: Option<&str>,
     tty: bool,
     classified_search: bool,
-    timed_out: bool,
     duration: Duration,
     source: &ToolCallSource,
     tracker: Option<&SharedTurnDiffTracker>,
-    execution_id: Option<&str>,
+    execution_id: &str,
     append: &BackgroundTerminalAppend,
 ) -> Result<EndPublication, String> {
     let publication = EndAppendObservation::default();
@@ -59,44 +53,25 @@ pub(super) async fn emit_process_terminal_event(
         publication.record(&receipt);
         append.record(receipt);
     };
-    let persistence_result = emit_exec_end_for_unified_exec(
+    emit_exec_end_for_unified_exec(
         Arc::clone(session_ref),
         Arc::clone(turn_ref),
         call_id.to_string(),
         command.to_vec(),
         cwd.clone(),
-        Some(process_id.to_string()),
+        process_id,
         process.as_ref(),
         tty,
         classified_search,
         failure_message.map(str::to_owned),
-        timed_out,
         duration,
         source.clone(),
         tracker.cloned(),
-        execution_id,
-        Some(&record_append),
+        Some(execution_id),
+        &record_append,
     )
     .await;
-    if let Err(error) = &persistence_result {
-        append.record_unknown(error.to_string());
-        // Completion describes the process that actually ran. Report the failed
-        // durability barrier separately, then let the watcher finish cleanup.
-        // The session also rejects model dispatch while this failure is pending.
-        session_ref
-            .send_event(
-                turn_ref,
-                EventMsg::Error(ErrorEvent {
-                    message: error.to_string(),
-                    codex_error_info: Some(CodexErrorInfo::Other),
-                }),
-            )
-            .await;
-    }
-    if persistence_result.is_ok() && !publication.observed() {
-        append.record_unknown(END_APPEND_UNCONFIRMED.to_owned());
-    }
-    publication.settle(persistence_result)
+    publication.settle()
 }
 
 /// Emit a unified exec completion using the process-owned output snapshot.
@@ -107,27 +82,23 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     call_id: String,
     command: Vec<String>,
     cwd: PathUri,
-    process_id: Option<String>,
+    process_id: u32,
     process: &UnifiedExecProcess,
     tty: bool,
     classified_search: bool,
     failure_cause: Option<String>,
-    timed_out: bool,
     duration: Duration,
     source: ToolCallSource,
     tracker: Option<SharedTurnDiffTracker>,
     execution_id: Option<&str>,
-    record_background_append: Option<&(dyn Fn(BackgroundCommandAppendReceipt) + Sync)>,
-) -> CodexResult<()> {
+    record_append: &(dyn Fn(BackgroundCommandAppendReceipt) + Sync),
+) {
     // Public command lifetime uses the same process-owned host observations for
     // quick and background completion, not collection/drain/publication time.
-    // Without confirmed exit, retain the explicitly non-exited legacy interval.
+    // Without a confirmed exit, keep the caller's interval, which is marked as such.
     let lifetime = process.observed_lifetime();
     let duration = lifetime.unwrap_or(duration);
-    let owner = process_id.as_deref().and_then(|id| id.parse::<u32>().ok())
-        .map(|id| (id, process.observe_shutdown(&session_ref, id)))
-        .zip(execution_id)
-        .map(|((id, receipt), parent)| (id, parent, receipt));
+    let shutdown_receipt = process.observe_shutdown(&session_ref, process_id);
     process.settle_shutdown().await;
     let snapshot = process.snapshot_completion_output().await;
     let exit_code = process.exit_code();
@@ -143,12 +114,12 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     if !tty && process_exited && shutdown.is_none() && let Some(elapsed) = lifetime {
         let script = extract_bash_command(&command).or_else(|| extract_powershell_command(&command))
             .map(|(_, script)| script.strip_prefix(UTF8_OUTPUT_PREFIX).unwrap_or(script));
-        let wrote_program = exit_code == Some(0) && cargo_operation(&command) == Some("build");
+        let wrote_program = exit_code == Some(0) && is_cargo_build(&command);
         turn_ref.interventions.observe_command(TimedCommand::new(
             process.launch_observed_at, elapsed, &command, script, wrote_program,
         ));
     }
-    let failure = failure_cause.is_some() || timed_out;
+    let failure = failure_cause.is_some();
     let eligible = process_exited && output_drained && !tty && !failure && shutdown.is_none();
     let evidence = CommandExitEvidence {
         code: exit_code,
@@ -174,9 +145,27 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     } else {
         process.try_raw_output_artifact()
     };
+    let ledger = turn_ref.extension_data.get::<codex_verification::ledger::Ledger>();
+    let expected_exit = match (&source, &ledger) {
+        (ToolCallSource::CodeMode { cell_id, .. }, Some(ledger)) => ledger.expected_exit(cell_id, &call_id),
+        _ => None,
+    };
+    // Capture wakes the workload owner, which can immediately request uncovered edits.
+    let changed = match &tracker {
+        Some(tracker) => crate::tools::command_edits::ended(&session_ref, &turn_ref, tracker, &call_id).await,
+        None => Vec::new(),
+    };
+    crate::tools::runs::ended(
+        &session_ref,
+        &call_id,
+        &command,
+        exit_code.filter(|_| process_exited && shutdown.is_none()),
+        expected_exit,
+        &snapshot.aggregated_output,
+        changed,
+    ).await;
     let observed = match &source {
-        ToolCallSource::CodeMode { cell_id, .. } => turn_ref.extension_data
-            .get::<codex_verification::ledger::Ledger>()
+        ToolCallSource::CodeMode { cell_id, .. } => ledger
             .is_some_and(|ledger| ledger.capture(cell_id, &call_id, process.launch_observed_at, || {
                 if !eligible {
                     return Err("unsettled, interrupted or terminal capture unavailable".into());
@@ -208,7 +197,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         &call_id,
         exit_code.zip(lifetime).filter(|_| eligible && streams_are_exact),
         &snapshot,
-    ).await;
+    );
     let mut metadata = codex_protocol::items::CommandExecutionOutputMetadata {
         incarnation: Some(process.incarnation().to_string()),
         process_exited,
@@ -220,7 +209,6 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         display_reduced: false,
         search_no_match: facts.exit == CommandExit::SearchMiss,
         outcome: facts.result.map(|result| result.as_str().to_owned()),
-        sandbox_denied: None,
         failure_cause,
         // Preserve a readable partial command-log locator too. Recovery
         // still reports incomplete capture; the id is not a completeness claim.
@@ -228,14 +216,14 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             .and_then(|artifact| artifact.model_projection().0)
             .map(|id| id.to_string()),
     };
-    if let Some((process_id, parent, shutdown_receipt)) = owner {
+    if let Some(parent) = execution_id {
         // The mixed log cannot authenticate the original stream routing.
         // Retain only the terminal owner's exact bounded separate snapshot.
         let exact_streams = if process_exited && output_drained && !tty && snapshot.output_closed {
             snapshot.stream_chunks(Some(&[
                 0..snapshot.stdout.len() as u64,
                 0..snapshot.stderr.len() as u64,
-            ]))
+            ])).map(|streams| RetainedStreams::new(streams, || snapshot.transcript()))
         } else {
             None
         };
@@ -258,10 +246,9 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             if let Some(passed) = facts.validation_passed() {
                 signal["collected_command_passed"] = passed.into();
             }
-            let validation = process.validation();
-            crate::tools::context::attach_command_validation(&mut signal,
-                snapshot.aggregated_output.as_slice(),
-                validation.as_ref(), exit_code, true);
+            crate::tools::context::attach_checks(
+                &mut signal, snapshot.aggregated_output.as_slice(), process.checks(), exit_code, facts,
+            );
             session_ref.services.command_execution.retain_terminal_validation_signal(
                 process_id, parent, process.session_capabilities(tty).incarnation, signal).await;
         }
@@ -273,22 +260,18 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     });
     let [aggregated_output, stdout, stderr] =
         display.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    // The legacy formatting helper requires a number. Never publish that sentinel
-    // as process evidence: canonical items and their compatibility events are nullable.
+    // The formatting helper requires a number. Never publish that sentinel as
+    // process evidence: canonical items and their events are nullable.
     let output = ExecToolCallOutput {
         exit_code: exit_code.unwrap_or(-1),
         stdout: StreamOutput::new(stdout),
         stderr: StreamOutput::new(stderr),
         aggregated_output: StreamOutput::new(aggregated_output),
         duration,
-        timed_out,
+        timed_out: false,
     };
-    let projected = crate::tools::project_exec_output_for_model_with_budget(
-        &output,
-        turn_ref.model_info.truncation_policy.into(),
-        None,
-        None,
-    );
+    let projected =
+        crate::tools::project_exec_output_for_model(&output, turn_ref.model_info.truncation_policy.into());
     metadata.display_reduced = projected.reduced;
     let mut formatted_output = projected.text;
     if exit_code.is_none() {
@@ -297,46 +280,37 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     if let Some(failure) = &metadata.failure_cause {
         formatted_output = append_failure_message(formatted_output, failure);
     }
-    let mut event_ctx = ToolEventCtx::new(
-        session_ref.as_ref(),
-        turn_ref.as_ref(),
-        &call_id,
-        tracker.as_ref(),
-    )
-    .with_call_source(&source);
     if process_exited && let Some(trace) = process.take_cargo() {
+        let (parent_call_id, cell_id, runtime_tool_call_id) = match &source {
+            ToolCallSource::Direct => (None, None, None),
+            ToolCallSource::CodeMode { cell_id, parent_call_id, runtime_tool_call_id, .. } =>
+                (parent_call_id.as_deref(), Some(cell_id), Some(runtime_tool_call_id)),
+        };
         session_ref.record_diagnostic("cargo_execution", serde_json::json!({
-            "turn_id": turn_ref.sub_id, "call_id": call_id, "process_id": process_id,
-            "parent_call_id": event_ctx.parent_call_id, "cell_id": event_ctx.parent_cell_id,
-            "runtime_tool_call_id": event_ctx.runtime_tool_call_id,
-            "exit_code": exit_code, "timed_out": timed_out, "output_drained": output_drained,
+            "turn_id": turn_ref.sub_id, "call_id": call_id, "process_id": process_id.to_string(),
+            "parent_call_id": parent_call_id, "cell_id": cell_id,
+            "runtime_tool_call_id": runtime_tool_call_id,
+            "exit_code": exit_code, "output_drained": output_drained,
             "process_us": process.observed_lifetime().map(|t| t.as_micros() as u64),
             "trace": trace,
         })).await;
     }
-    event_ctx.observed_exit_code = Some(exit_code);
-    event_ctx.execution_id = execution_id;
-    event_ctx.output_metadata = Some(&metadata);
-    event_ctx.record_background_append = record_background_append;
-    let mut emitter = ToolEmitter::unified_exec(
-        &command,
-        cwd,
-        ExecCommandSource::UnifiedExecStartup,
+    CommandEvents {
+        ctx: ToolEventCtx {
+            session: session_ref.as_ref(),
+            turn: turn_ref.as_ref(),
+            call_id: &call_id,
+            turn_diff_tracker: tracker.as_ref(),
+        },
+        source: &source,
+        execution_id,
+        environment: process.environment.get(),
+        command: &command,
+        cwd: &cwd,
         process_id,
-    );
-    if let Some(environment) = process.environment.get() {
-        emitter = emitter.with_captured_environment(environment);
     }
-    emitter
-        .emit(
-            event_ctx,
-            ToolEventStage::Success {
-                output,
-                applied_patch_delta: None,
-                formatted_output: Some(formatted_output),
-            },
-        )
-        .await
+    .ended(CommandResult { output, exit_code, formatted_output, metadata: &metadata }, record_append)
+    .await;
 }
 
 fn append_failure_message(mut output: String, message: &str) -> String {

@@ -78,7 +78,7 @@ pub async fn read_retained_command_output_page(
             (bytes, parsed.canonical_bytes, parsed.canonical_sha256, parsed.capture_complete)
         }
         Ok(None) => {
-            // Legacy raw logs use the indexed artifact owner's authenticated
+            // Raw logs use the indexed artifact owner's authenticated
             // snapshot path, not an unverified read from the command directory.
             let snapshot = match load_tool_output_snapshot_with_limit(
                 home,
@@ -88,7 +88,7 @@ pub async fn read_retained_command_output_page(
                     max_bytes: MAX_RAW_OUTPUT_ARTIFACT_BYTES,
                     cancellation: CancellationToken::new(),
                     cancelled_message: "command output retrieval cancelled",
-                    oversized_message: "legacy command output exceeds its capture limit",
+                    oversized_message: "command output exceeds the capture limit",
                 }),
             )
             .await

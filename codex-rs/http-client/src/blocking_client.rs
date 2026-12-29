@@ -14,11 +14,11 @@ use http::StatusCode;
 use crate::BuildCustomCaTransportError;
 use crate::ClientRouteClass;
 use crate::HttpClientBuilder;
-use crate::HttpClientFactory;
 use crate::HttpError;
 use crate::OutboundProxyRoute;
 use crate::RouteAwareClientPoolError;
 use crate::RouteAwareRequestError;
+use crate::outbound_proxy::resolve_proxy_route_blocking;
 use crate::route_aware_redirect::MAX_REDIRECTS;
 use crate::route_aware_redirect::Redirect;
 use crate::route_aware_redirect::apply_redirect_headers;
@@ -36,17 +36,6 @@ pub struct BlockingHttpClientBuilder {
 impl BlockingHttpClientBuilder {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn without_redirects(mut self) -> Self {
-        self.inner = self.inner.without_redirects();
-        self
-    }
-
-    /// Limits only connection establishment, not the response stream.
-    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.inner = self.inner.connect_timeout(timeout);
-        self
     }
 
     /// Sets the client-wide request timeout. `None` disables the transport default timeout.
@@ -78,10 +67,9 @@ impl BlockingHttpClientBuilder {
         self
     }
 
-    /// Builds a client that resolves each request and redirect with the supplied factory.
+    /// Builds a client that resolves each request and redirect through the system route.
     pub fn build(
         self,
-        factory: HttpClientFactory,
         route_class: ClientRouteClass,
     ) -> Result<BlockingHttpClient, BuildCustomCaTransportError> {
         // Keep invalid CA and TLS settings visible at construction, without creating an
@@ -90,7 +78,6 @@ impl BlockingHttpClientBuilder {
 
         Ok(BlockingHttpClient {
             inner: Arc::new(BlockingClientState {
-                factory,
                 route_class,
                 settings: self.inner,
                 transport: Mutex::new(None),
@@ -100,7 +87,6 @@ impl BlockingHttpClientBuilder {
 }
 
 struct BlockingClientState {
-    factory: HttpClientFactory,
     route_class: ClientRouteClass,
     settings: HttpClientBuilder,
     // Keep one pooled transport, as before. Route changes replace it; in-flight
@@ -153,8 +139,7 @@ impl BlockingClientState {
         let mut destination = url.clone();
         let _ = destination.set_username("");
         let _ = destination.set_password(None);
-        let route = self.factory
-            .resolve_proxy_route_blocking(destination.as_str(), deadline)
+        let route = resolve_proxy_route_blocking(destination.as_str(), deadline)
             .map_err(RouteAwareRequestError::from_proxy_resolution)?;
         remaining_timeout(deadline)?;
         self.transport(route)
@@ -179,14 +164,6 @@ pub struct BlockingHttpClient {
 }
 
 impl BlockingHttpClient {
-    pub fn get(&self, url: impl AsRef<str>) -> BlockingRequestBuilder {
-        self.request(Method::GET, url)
-    }
-
-    pub fn post(&self, url: impl AsRef<str>) -> BlockingRequestBuilder {
-        self.request(Method::POST, url)
-    }
-
     pub fn request(&self, method: Method, url: impl AsRef<str>) -> BlockingRequestBuilder {
         BlockingRequestBuilder {
             client: self.clone(),
@@ -219,10 +196,6 @@ impl BlockingRequestBuilder {
         }
         self.headers.extend(headers);
         self
-    }
-
-    pub fn body(self, body: impl Into<Vec<u8>>) -> Self {
-        self.body_bytes(bytes::Bytes::from(body.into()))
     }
 
     /// Reuses an immutable encoded payload without copying it into a Vec.
@@ -320,29 +293,6 @@ impl BlockingHttpResponse {
 
     pub fn headers(&self) -> &HeaderMap {
         self.inner.headers()
-    }
-
-    pub fn content_length(&self) -> Option<u64> {
-        self.inner.content_length()
-    }
-
-    pub fn url(&self) -> &str {
-        self.inner.url().as_str()
-    }
-
-    pub fn error_for_status(self) -> Result<Self, HttpError> {
-        self.inner
-            .error_for_status()
-            .map(|inner| BlockingHttpResponse { inner })
-            .map_err(reqwest::Error::without_url)
-    }
-
-    pub fn text(self) -> Result<String, HttpError> {
-        self.inner.text().map_err(reqwest::Error::without_url)
-    }
-
-    pub fn bytes(self) -> Result<bytes::Bytes, HttpError> {
-        self.inner.bytes().map_err(reqwest::Error::without_url)
     }
 }
 

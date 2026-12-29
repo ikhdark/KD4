@@ -10,9 +10,6 @@ use super::push_thread_select_columns;
 use super::push_thread_select_columns_with_parent;
 use super::super::*;
 
-const LEGACY_NAME_ELIGIBLE: &str = "NOT threads.title_is_explicit AND
-    (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))";
-
 impl StateRuntime {
     /// Find threads whose user-facing title exactly matches `title`, newest first.
     ///
@@ -21,8 +18,6 @@ impl StateRuntime {
     pub async fn find_threads_by_exact_title(
         &self,
         title: &str,
-        allowed_sources: &[String],
-        archived_only: bool,
     ) -> anyhow::Result<Vec<crate::ThreadMetadata>> {
         let mut builder = QueryBuilder::<Sqlite>::new("");
         push_thread_select_columns(&mut builder);
@@ -31,8 +26,8 @@ impl StateRuntime {
             &mut builder,
             ThreadFilterOptions {
                 project_id: None,
-                archived_only,
-                allowed_sources,
+                archived_only: false,
+                allowed_sources: &[],
                 cwd_filters: None,
                 anchor: None,
                 sort_key: crate::SortKey::UpdatedAt,
@@ -42,13 +37,9 @@ impl StateRuntime {
             /*include_empty_preview*/ false,
             /*include_thread_id_tiebreaker*/ false,
         );
-        builder.push(" AND (threads.title = ");
+        builder.push(" AND threads.title = ");
         builder.push_bind(title);
-        builder.push(" OR (");
-        builder.push(LEGACY_NAME_ELIGIBLE);
-        builder.push(" AND threads.legacy_name = ");
-        builder.push_bind(title);
-        builder.push(")) ORDER BY threads.updated_at_ms DESC, threads.id DESC");
+        builder.push(" ORDER BY threads.updated_at_ms DESC, threads.id DESC");
 
         let mut tx = self.pool.begin().await?;
         Self::ensure_thread_index_coverage_on_reader(&mut tx).await?;
@@ -258,8 +249,7 @@ pub(in crate::runtime) fn push_thread_filters<'a>(
     if !include_empty_preview && !archived_only {
         builder.push(" AND threads.preview <> ''");
     }
-    // One SQLite variable per collection, independent of duplicate filters
-    // and the number of legacy source spellings.
+    // One SQLite variable per collection, however many filters it holds.
     if !allowed_sources.is_empty() {
         builder
             .push(" AND threads.source IN (SELECT value FROM json_each(")
@@ -287,11 +277,7 @@ pub(in crate::runtime) fn push_thread_filters<'a>(
         builder.push_bind(search_term);
         builder.push(") > 0 OR instr(threads.preview, ");
         builder.push_bind(search_term);
-        builder.push(") > 0 OR (");
-        builder.push(LEGACY_NAME_ELIGIBLE);
-        builder.push(" AND instr(threads.legacy_name, ");
-        builder.push_bind(search_term);
-        builder.push(") > 0))");
+        builder.push(") > 0)");
     }
     if let Some(anchor) = anchor {
         let anchor_ts = datetime_to_epoch_millis(anchor.ts);

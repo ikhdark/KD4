@@ -78,12 +78,3 @@ pub fn replace_model_visible_output_text(body: &mut FunctionCallOutputBody, repl
         }
     }
 }
-
-pub(super) fn textual_output_identity(item: &ResponseItem) -> Option<(&str, &str)> {
-    let (call_id, body) = textual_output_body(item)?;
-    model_visible_output_text(body).map(|text| (call_id, text))
-}
-
-fn model_visible_output_text(body: &FunctionCallOutputBody) -> Option<&str> {
-    body.single_text()
-}

@@ -1,26 +1,62 @@
-//! Owns settling validation checks from their launch to their terminal result.
+//! Owns settling the commands of a turn, and the checks in them, from their launch to their
+//! terminal result.
 
+use codex_command_analysis::checks::CommandChecks;
 use codex_tools::ToolOutput;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::session::turn_execution::SamplingRequestSignalState;
 use crate::session::turn_execution::SamplingToolOutcome;
 use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::session::turn_execution::TurnExecutionControl;
+use super::turn_checks::FIRST_REQUEST;
+use super::turn_checks::LaunchedChecks;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ValidationLaunch {
-    process: u64,
-    execution_order: (u64, u64),
+/// A launched command whose result this turn has not collected.
+pub(super) struct RunningCommand {
+    reads_source: bool,
+    checks: Option<LaunchedChecks>,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct PendingValidation {
-    execution_order: (u64, u64),
-    pub(super) check: String,
-    compilation_scope: Option<crate::validation::CompilationCheckScope>,
+impl RunningCommand {
+    fn launched(request: u64, state: &SamplingRequestSignalState, outcome: &SamplingToolOutcome) -> Self {
+        let ordinal = outcome.ordinal;
+        Self {
+            reads_source: state.structured_actions.get(&ordinal).is_some_and(|action| action.class.reads_source()),
+            checks: state.command_checks.get(&ordinal).map(|checks| LaunchedChecks {
+                order: (request, ordinal),
+                call_id: state.call_for_ordinal(ordinal).cloned(),
+                checks: checks.clone(),
+            }),
+        }
+    }
+
+    fn left_by_earlier_turn(place: u64, call_id: String, checks: Option<CommandChecks>) -> Self {
+        let order = (FIRST_REQUEST - 1, place);
+        Self {
+            reads_source: false,
+            checks: checks.map(|checks| LaunchedChecks { order, call_id: Some(call_id), checks }),
+        }
+    }
+
+    fn checks(&self) -> Option<&CommandChecks> {
+        self.checks.as_ref().map(|launch| &launch.checks).filter(|checks| checks.has_checks())
+    }
 }
 
 impl TurnExecutionControl {
+    /// `commands` in the order of their launch: process, call and checks of each.
+    pub(crate) fn with_earlier_commands(
+        mut self,
+        commands: Vec<(u32, String, Option<CommandChecks>)>,
+    ) -> Self {
+        self.earlier_commands = (0..).zip(commands)
+            .map(|(place, (process, call_id, checks))| {
+                (u64::from(process), RunningCommand::left_by_earlier_turn(place, call_id, checks))
+            })
+            .collect();
+        self
+    }
+
     pub(crate) fn settle(
         &mut self,
         collector: &SamplingRequestSignalCollector,
@@ -42,7 +78,6 @@ impl TurnExecutionControl {
                 ))
             })
             .collect::<Vec<_>>();
-        // Keep only the latest terminal observation for each check in this turn.
         let mut state = collector.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.settled = true;
         let fresh_failure = self.settle_late_commands();
@@ -63,6 +98,7 @@ impl TurnExecutionControl {
         fresh_failure
     }
 
+    /// Whether a command failed in a way that nothing before it had shown.
     fn settle_outcomes<'a>(
         &mut self,
         request: u64,
@@ -71,163 +107,79 @@ impl TurnExecutionControl {
     ) -> bool {
         let mut fresh_failure = false;
         for outcome in outcomes {
-            let source_read = state.structured_actions.get(&outcome.ordinal).is_some_and(|action| {
-                matches!(action.class, crate::session::turn_execution::StructuredActionClass::BroadSource
-                    | crate::session::turn_execution::StructuredActionClass::PreciseSource)
-            });
-            if let Some(id) = outcome.background_process_id
-                && !state.process_monitor_ordinals.contains(&outcome.ordinal)
-            {
-                self.pending_command_collections.insert(id, source_read);
-            }
-            // A nonterminal poll carries the launch's validation metadata
-            // too. It must not move that launch past a newer execution.
-            if outcome.background_process_id.is_some_and(|id| self.pending_validation_processes.contains_key(&id)) {
+            if let Some(id) = outcome.background_process_id {
+                // A poll of a command that still runs does not launch it again.
+                if !state.process_monitor_ordinals.contains(&outcome.ordinal) {
+                    self.running_commands.entry(id)
+                        .or_insert_with(|| RunningCommand::launched(request, state, outcome));
+                }
                 continue;
             }
-            let pending = outcome.observed_process_id
-                .and_then(|id| self.pending_validation_processes.get(&id).cloned());
-            // Only the first collection of a launch in this turn can
-            // establish new failure evidence. Ordinary commands count
-            // for rework, but never acquire a validation identity here.
-            let original_source = outcome.observed_process_id
-                .and_then(|id| self.pending_command_collections.remove(&id));
-            if outcome.observed_process_id.is_some() && original_source.is_none() && pending.is_none()
+            let command = match outcome.observed_process_id {
+                // Only the first collection of a launch can establish new
+                // failure evidence.
+                Some(id) => match self.running_commands.remove(&id)
+                    .or_else(|| self.earlier_commands.remove(&id))
+                {
+                    Some(command) => command,
+                    None => continue,
+                },
+                None => RunningCommand::launched(request, state, outcome),
+            };
+            let Some(launch) = command.checks else {
+                fresh_failure |= outcome.kind == SamplingToolOutcomeKind::Failure
+                    && outcome.collected_command_passed == Some(false)
+                    && !command.reads_source
+                    && outcome.is_fresh_failure();
+                continue;
+            };
+            if !matches!(outcome.kind, SamplingToolOutcomeKind::Success
+                | SamplingToolOutcomeKind::Failure | SamplingToolOutcomeKind::Timeout
+                | SamplingToolOutcomeKind::RecoverableCancellation)
             {
                 continue;
             }
-            // A search miss, rejected patch or repeated diagnosis is not
-            // external evidence that a previous edit needs correction.
-            let fresh = !outcome.failure_diagnosis_reused
-                && !outcome.failure_repeats_unchanged_attempt
-                && !outcome.compilation_evidence_reused;
-            // Only ordinary commands bypass the validation launch-order
-            // and covering-pass checks below when establishing rework.
-            let check = pending.as_ref().map(|pending| pending.check.clone()).or_else(|| {
-                if outcome.observed_process_id.is_some()
-                    || !state.validation_ordinals.contains(&outcome.ordinal)
-                {
-                    return None;
-                }
-                state.validation_check_identities.get(&outcome.ordinal).cloned()
-            });
-            if check.is_none() && fresh && outcome.kind == SamplingToolOutcomeKind::Failure
-                && outcome.collected_command_passed == Some(false)
-                && !original_source.unwrap_or(source_read)
-            {
-                fresh_failure = true;
-            }
-            if let Some(check) = check {
-                // A covering pass may settle a failed check, but it cannot
-                // reconstruct the earlier command log in this turn.
-                self.validation_log_capture_incomplete |= outcome.command_log_capture_incomplete;
-                let order = pending.as_ref().map(|pending| pending.execution_order)
-                    .unwrap_or((request, outcome.ordinal));
-                if pending.is_none()
-                    && self.validation_check_orders.get(&check).is_none_or(|previous| *previous <= order)
-                    && let Some(description) = state.validation_check_descriptions.get(&outcome.ordinal)
-                {
-                    let call = state.call_for_ordinal(outcome.ordinal).map(String::as_str).unwrap_or("unavailable");
-                    self.validation_check_descriptions.insert(check.clone(), format!("call {call}; {description}"));
-                    if let Some(label) = state.validation_check_labels.get(&outcome.ordinal) {
-                        self.validation_check_labels.insert(check.clone(), label.clone());
-                    }
-                }
-                let compilation_scope = pending.as_ref()
-                    .map(|pending| pending.compilation_scope.clone())
-                    .unwrap_or_else(|| state.compilation_check_scopes.get(&outcome.ordinal).cloned());
-                if let Some(id) = outcome.background_process_id {
-                    self.pending_validation_processes.insert(id, PendingValidation {
-                        execution_order: order,
-                        check,
-                        compilation_scope,
-                    });
-                    continue;
-                }
-                if self.validation_check_orders.get(&check).is_none_or(|previous| *previous <= order)
-                    && matches!(outcome.kind, SamplingToolOutcomeKind::Success
-                        | SamplingToolOutcomeKind::Failure | SamplingToolOutcomeKind::Timeout
-                        | SamplingToolOutcomeKind::RecoverableCancellation)
-                {
-                    self.validation_check_orders.insert(check.clone(), order);
-                    if let Some(scope) = compilation_scope.as_ref() {
-                        self.compilation_check_scopes.insert(check.clone(), scope.clone());
-                    } else {
-                        self.compilation_check_scopes.remove(&check);
-                    }
-                    let passed = outcome.collected_command_passed
-                        .unwrap_or(outcome.kind == SamplingToolOutcomeKind::Success);
-                    if passed {
-                        self.failed_validation_checks.remove(&check);
-                        if let Some(scope) = compilation_scope.as_ref() {
-                            self.successful_compilation_scopes.entry(scope.clone())
-                                .and_modify(|previous| *previous = (*previous).max(order))
-                                .or_insert(order);
-                            // Only a later covering terminal pass resolves
-                            // this obligation. Exact failures/receipts stay
-                            // in tool history and replay remains unchanged.
-                            self.failed_validation_checks.retain(|failed| {
-                                !self.compilation_check_scopes.get(failed)
-                                    .is_some_and(|earlier| scope.covers(earlier)
-                                        && self.validation_check_orders.get(failed)
-                                            .is_some_and(|previous| *previous <= order))
-                            });
-                        }
-                    } else {
-                        // A delayed poll of an older launch must not
-                        // resurrect a failure covered by a later pass.
-                        let covered = compilation_scope.as_ref().is_some_and(|scope|
-                            self.successful_compilation_scopes.iter().any(|(successful, previous)|
-                                successful.covers(scope) && *previous >= order));
-                        if !covered {
-                            fresh_failure |= fresh;
-                            self.failed_validation_checks.insert(check.clone());
-                        }
-                        if let Some(excerpt) = &outcome.validation_failure_excerpt {
-                            self.validation_check_descriptions.entry(check).or_default()
-                                .push_str(&format!("; result: {excerpt}"));
-                        }
-                    }
-                }
-            }
-            if outcome.kind != SamplingToolOutcomeKind::Yielded
-                && let Some(id) = outcome.observed_process_id
-            {
-                self.pending_validation_processes.remove(&id);
-            }
+            // A later pass settles a failed check, but it does not bring back
+            // the part of an earlier log that is missing.
+            self.checks.log_incomplete |= outcome.command_log_capture_incomplete && launch.checks.has_checks();
+            let passed = outcome.collected_command_passed
+                .unwrap_or(outcome.kind == SamplingToolOutcomeKind::Success);
+            let failure = (!passed).then(|| outcome.check_failure.clone().unwrap_or_default());
+            fresh_failure |= self.checks.finish(launch, failure) && outcome.is_fresh_failure();
         }
         fresh_failure
     }
-}
 
-impl TurnExecutionControl {
-    pub(crate) fn has_pending_validation_for_stop(&self) -> bool {
-        !self.pending_validation_processes.is_empty()
+    fn running_checks(&self) -> impl Iterator<Item = (u64, &CommandChecks)> {
+        self.running_commands.iter().filter_map(|(id, command)| Some((*id, command.checks()?)))
     }
 
-    pub(crate) fn pending_validation_launches(&self) -> Vec<ValidationLaunch> {
-        self.pending_validation_processes.iter().map(|(&process, pending)| ValidationLaunch {
-            process,
-            execution_order: pending.execution_order,
-        }).collect()
+    pub(crate) fn has_running_checks(&self) -> bool {
+        self.running_checks().next().is_some()
     }
 
-    pub(crate) fn pending_validation_process_ids(&self) -> Vec<u32> {
-        self.pending_validation_processes.keys().filter_map(|id| u32::try_from(*id).ok()).collect()
+    pub(crate) fn running_check_ids(&self) -> Vec<u32> {
+        self.running_checks().filter_map(|(id, _)| u32::try_from(id).ok()).collect()
     }
 
-    pub(crate) fn has_pending_command_collections(&self) -> bool {
-        !self.pending_command_collections.is_empty() || !self.pending_validation_processes.is_empty()
+    /// The commands as a reader knows them, each one once.
+    pub(crate) fn running_check_names(&self) -> Vec<String> {
+        let names = self.running_checks().map(|(_, checks)| checks.to_string());
+        names.collect::<std::collections::BTreeSet<_>>().into_iter().collect()
     }
 
-    pub(crate) fn pending_command_process_ids(&self) -> Vec<u32> {
-        self.pending_validation_processes
-            .keys()
-            .chain(self.pending_command_collections.keys())
-            .filter_map(|id| u32::try_from(*id).ok())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+    pub(crate) fn has_running_commands(&self) -> bool {
+        !self.running_commands.is_empty()
+    }
+
+    pub(crate) fn running_command_ids(&self) -> Vec<u32> {
+        self.running_commands.keys().filter_map(|id| u32::try_from(*id).ok()).collect()
+    }
+
+    /// Of this turn and of earlier ones.
+    pub(crate) fn uncollected_command_ids(&self) -> Vec<u32> {
+        self.running_commands.keys().chain(self.earlier_commands.keys())
+            .filter_map(|id| u32::try_from(*id).ok()).collect()
     }
 
     pub(crate) fn settle_pre_capture_commands(

@@ -8,8 +8,6 @@ pub struct ImageGenerationRequest {
     pub background: Option<ImageBackground>,
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub n: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<ImageQuality>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
@@ -22,8 +20,6 @@ pub struct ImageEditRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<ImageBackground>,
     pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub n: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<ImageQuality>,
     #[serde(skip_serializing_if = "Option::is_none")]

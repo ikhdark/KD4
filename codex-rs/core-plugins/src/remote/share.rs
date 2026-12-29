@@ -11,18 +11,14 @@ use std::time::Duration;
 use tracing::warn;
 
 mod access;
-mod checkout;
 mod listing;
 mod local_paths;
-mod personal_marketplace;
 mod upload;
 
 // Keep the common immediate mapping visibility without making remote
 // mutations wait indefinitely on best-effort local cache persistence.
 const LOCAL_PATH_UPDATE_WAIT: Duration = Duration::from_millis(100);
 
-pub use checkout::checkout_remote_plugin_share;
-pub use checkout::share_path_mapping_failed;
 pub use access::RemotePluginShareAccessPolicy;
 pub use access::RemotePluginShareDiscoverability;
 pub use access::RemotePluginSharePrincipal;

@@ -27,13 +27,12 @@ pub(super) async fn failed_process_receipt(
     // failure path that watcher owns completion, the final process
     // artifact and repository observation. Re-entering those owners
     // here can strand bytes the manager has already acknowledged.
-    output.quiet_on_success = launched.quiet_on_success;
     prepend_notice(&mut output.repair_notice, launched.repair_notice);
     output.raw_output_artifact.get_or_insert(launched.raw_output_artifact);
     attach_command_failure_advisory(&mut output, &launched.command_invocation);
     let _ = bounded_failure_read(
         Some(bound),
-        attach_search_advisories(&mut output, launched.site.native_cwd.as_path(), turn, /*workspace*/ None),
+        attach_search_advisories(&mut output, launched.site.native_cwd.as_path(), /*workspace*/ None),
     )
     .await;
     retain_nested_failure_output(&mut output, session, turn, call_id, false);

@@ -15,7 +15,7 @@ use crate::store::PluginStoreError;
 use codex_config::ConfigLayerStack;
 use codex_config::clear_user_plugin_config_blocking;
 use codex_config::restore_user_plugin_enabled_blocking;
-use codex_config::set_user_plugin_enabled_blocking_with_restore;
+use codex_config::enable_user_plugin_blocking;
 use codex_plugin::PluginId;
 use codex_plugin::PluginIdError;
 use codex_plugin::PluginTelemetryMetadata;
@@ -213,10 +213,9 @@ impl PluginsManager {
             drop(snapshot);
             drop(marketplace_snapshot);
             pending_install.prepare_config_enable(codex_home.as_path())?;
-            let enabled_restore = set_user_plugin_enabled_blocking_with_restore(
+            let enabled_restore = enable_user_plugin_blocking(
                 codex_home.as_path(),
                 pending_install.result().plugin_id.as_key(),
-                true,
             )
             .map_err(anyhow::Error::from)?;
             // A failed commit rolls the files back, so undo the enable first
@@ -418,10 +417,6 @@ pub enum PluginUninstallError {
 impl PluginUninstallError {
     fn join(source: tokio::task::JoinError) -> Self {
         Self::Join(source)
-    }
-
-    pub fn is_invalid_request(&self) -> bool {
-        matches!(self, Self::InvalidPluginId(_))
     }
 }
 

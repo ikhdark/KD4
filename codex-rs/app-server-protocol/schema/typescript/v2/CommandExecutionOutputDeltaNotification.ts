@@ -5,10 +5,10 @@ import type { ExecOutputStream } from "../ExecOutputStream";
 
 export type CommandExecutionOutputDeltaNotification = { threadId: string, turnId: string, itemId: string, delta: string,
 /**
- * Origin of this delta; absent only for legacy producers.
+ * Origin of this delta.
  */
-stream?: ExecOutputStream,
+stream: ExecOutputStream,
 /**
  * Whether invalid UTF-8 was replaced while decoding this delta.
  */
-decodingLossy?: boolean, };
+decodingLossy: boolean, };

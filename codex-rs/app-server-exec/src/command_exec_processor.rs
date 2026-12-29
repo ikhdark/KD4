@@ -4,7 +4,6 @@ use std::sync::Arc;
 use codex_app_server_config::config_manager::ConfigManager;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::CommandExecParams;
-use codex_app_server_protocol_types::CommandExecResizeParams;
 use codex_app_server_protocol_types::CommandExecTerminateParams;
 use codex_app_server_protocol_types::CommandExecWriteParams;
 use codex_app_server_protocol_types::JSONRPCErrorError;
@@ -126,17 +125,6 @@ impl CommandExecRequestProcessor {
             .write_with_gate(Arc::clone(&self.outgoing), request_id, params, rpc_gate)
             .await
             .map(|()| None)
-    }
-
-    pub async fn command_exec_resize(
-        &self,
-        request_id: ConnectionRequestId,
-        params: CommandExecResizeParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.command_exec_manager
-            .resize(request_id, params)
-            .await
-            .map(|response| Some(response.into()))
     }
 
     pub async fn command_exec_terminate(
@@ -266,10 +254,6 @@ impl CommandExecRequestProcessor {
         let outgoing = self.outgoing.clone();
         let request_for_task = request.clone();
 
-        codex_sandboxing::ensure_permission_profile_supported(
-            &config.permissions.effective_permission_profile(),
-        )
-        .map_err(|err| internal_error(format!("exec failed: {err}")))?;
         self.command_exec_manager
             .start_with_gate(
                 StartCommandExecParams {

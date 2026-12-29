@@ -13,7 +13,7 @@ import type { TurnTimingToolCallIdentity } from "./TurnTimingToolCallIdentity";
  */
 export type TurnTimingToolClosure = {
 /**
- * False when a legacy record omitted the entire closure ledger. Its zero
+ * False when a record has no closure ledger at all. Its zero
  * counts and incomplete verdict are unavailable evidence, not observations.
  */
 measurementAvailable: boolean, acceptedCount: number, timingPairedCount: number, terminalCount: number, persistedCount: number, duplicateCallIdCount: number, duplicateAcceptanceCount: number, duplicateTimingCount: number, duplicatePersistenceCount: number, orphanTimingCount: number, orphanPersistenceCount: number, overflowCount: number, unresolvedCalls?: Array<TurnTimingToolCallIdentity>, orphanCalls?: Array<TurnTimingToolCallIdentity>, complete: boolean, };

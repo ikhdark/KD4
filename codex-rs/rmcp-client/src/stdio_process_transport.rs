@@ -148,7 +148,7 @@ impl Transport<RoleClient> for StdioProcessTransport {
                 stdin
                     .send_slice(chunk)
                     .await
-                    .map_err(|_| io::Error::other(StdioProcessError::stdin_closed()))?;
+                    .map_err(|_| io::Error::other(StdioProcessError::StdinClosed))?;
             }
             writer.at_boundary.store(true, Ordering::Release);
             Ok(())

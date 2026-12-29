@@ -6,8 +6,6 @@ use super::projection::build_thread_from_snapshot;
 use super::super::projects::PROJECT_ID_EMPTY;
 use super::super::projects::project_not_read;
 use super::unsupported_thread_store_operation;
-use codex_app_server_protocol_types::SelectedCapabilityRoot;
-use codex_extension_api::ExtensionDataInit;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_thread_store::LocalThreadStore;
 use codex_tools::validate_dynamic_tools;
@@ -72,7 +70,6 @@ impl ThreadRequestProcessor {
             base_instructions,
             developer_instructions,
             dynamic_tools,
-            selected_capability_roots,
             experimental_raw_events,
             personality,
             session_start_source,
@@ -118,7 +115,6 @@ impl ThreadRequestProcessor {
         let thread_store = Arc::clone(&self.thread_store);
         let thread_start_task = async move {
             let thread_start_started_at = std::time::Instant::now();
-            let selected_capability_roots = selected_capability_roots.unwrap_or_default();
             for attempt in 1..=MAX_THREAD_START_CONFIG_ATTEMPTS {
                 let result = Self::thread_start_task(
                     listener_task_context.clone(),
@@ -131,7 +127,6 @@ impl ThreadRequestProcessor {
                     config.clone(),
                     typesafe_overrides.clone(),
                     dynamic_tools.clone(),
-                    selected_capability_roots.clone(),
                     session_start_source,
                     thread_source.clone(),
                     project_id.clone(),
@@ -179,7 +174,6 @@ impl ThreadRequestProcessor {
         config_overrides: Option<HashMap<String, serde_json::Value>>,
         typesafe_overrides: ConfigOverrides,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
-        selected_capability_roots: Vec<SelectedCapabilityRoot>,
         session_start_source: Option<codex_app_server_protocol_types::ThreadStartSource>,
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
@@ -240,10 +234,6 @@ impl ThreadRequestProcessor {
                 DynamicToolSpec::Namespace(namespace) => namespace.tools.len(),
             })
             .sum();
-        let mut thread_extension_init = ExtensionDataInit::new();
-        if !selected_capability_roots.is_empty() {
-            thread_extension_init.insert(selected_capability_roots);
-        }
         let create_thread_started_at = std::time::Instant::now();
         config_manager
             .validate_policy_generation(policy_generation)
@@ -297,7 +287,6 @@ impl ThreadRequestProcessor {
                     dynamic_tools,
                     metrics_service_name: service_name,
                     parent_trace: request_trace,
-                    thread_extension_init,
                     supports_openai_form_elicitation,
                 })
                 .instrument(tracing::info_span!(target: "codex_app_server_handlers::request_processors::thread_processor",
@@ -413,7 +402,7 @@ impl ThreadRequestProcessor {
                 .register_dynamic_tool_owner(thread_id, request_id.connection_id)
                 .await;
         }
-        let instruction_sources = thread.legacy_instruction_sources().await;
+        let instruction_sources = thread.instruction_source_paths().await;
         let config_snapshot = thread
             .config_snapshot()
             .instrument(tracing::info_span!(target: "codex_app_server_handlers::request_processors::thread_processor",
@@ -455,7 +444,6 @@ impl ThreadRequestProcessor {
         let cwd = config_snapshot.cwd().clone();
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
-        let permission_profile = config_snapshot.permission_profile.clone();
         let thread_originator = config_snapshot.originator.clone();
 
         let notif = thread_started_notification(&mut thread);
@@ -470,7 +458,7 @@ impl ThreadRequestProcessor {
             approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
             sandbox: None,
-            permission_profile,
+            permission_profile: codex_protocol::models::PermissionProfile::Disabled,
             active_permission_profile,
             reasoning_effort,
         };

@@ -8,7 +8,6 @@ use codex_http_client::BlockingHttpClient;
 use codex_http_client::BlockingHttpClientBuilder;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientBuilder;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use http::HeaderMap;
@@ -112,7 +111,7 @@ fn build_http_client_inner(
     }
 
     builder
-        .build(HttpClientFactory::new(), ClientRouteClass::Other)
+        .build(ClientRouteClass::Other)
         .map(|client| OtlpBlockingHttpClient(client, timeout))
         .map_err(|error| Box::new(error) as Box<dyn Error>)
 }
@@ -144,7 +143,6 @@ pub(crate) fn build_async_http_client(
 
     builder.clone().validate_transport_configuration()?;
     Ok(OtlpAsyncHttpClient(RouteAwareClientPool::with_builder(
-        HttpClientFactory::new(),
         ClientRouteClass::Other,
         builder,
     )))

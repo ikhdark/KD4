@@ -63,24 +63,3 @@ impl ToolExposureIdentity {
         }
     }
 }
-
-impl Default for ToolExposureIdentity {
-    fn default() -> Self {
-        // Callers without session state retain the historical surface.
-        Self {
-            agent_surface_stage: AgentSurfaceStage::TypedAdministration,
-            spawn_batch_available: true,
-            extension_tool_surface_revision: 0,
-            mcp_tool_catalog_revision: 0,
-            mcp_resources_available: true,
-            tool_search_available: false,
-            request_user_input_eligible: true,
-            environment_starting: false,
-            environment_ready: true,
-            shell_approval_surface: false,
-            worker_patch_exposed: true,
-            scoped_read_only_assignment: false,
-        }
-    }
-}
-

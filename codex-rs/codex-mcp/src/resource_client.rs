@@ -3,7 +3,6 @@ use anyhow::Result;
 use codex_protocol::mcp::Resource;
 use codex_protocol::mcp::ResourceContent;
 use async_channel::unbounded;
-use codex_protocol::models::PermissionProfile;
 use crate::connection_manager::McpConnectionManager;
 use crate::mcp::McpConfig;
 use crate::mcp::plugin_provenance::ToolPluginProvenance;
@@ -124,9 +123,7 @@ pub async fn read_mcp_resource(
         String::new(),
         tx_event,
         cancel_token.clone(),
-        PermissionProfile::default(),
         runtime_context,
-        config.prefix_mcp_tool_names,
         config.client_elicitation_capability.clone(),
         /*supports_openai_form_elicitation*/ false,
         ToolPluginProvenance::for_servers(config, Some(&mcp_servers)).with_workspace_access(workspace_access),

@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use codex_protocol::protocol::TurnTiming;
 use codex_protocol::protocol::TurnTimingCounters;
-use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_protocol::protocol::TurnTimingModelRequest;
 use codex_protocol::timing::prompt_token_residual;
 
@@ -17,8 +16,8 @@ mod measurement_evidence;
 mod milestones;
 
 use generation_diagnostics::{
-    diagnostic_latency_aggregate, diagnostic_token_aggregate, generation_owner_count,
-    purpose_aggregates, unique_generation_failure_signature_count,
+    diagnostic_latency_aggregate, diagnostic_token_aggregate, failure_diagnosis_count,
+    failure_signature_count, purpose_aggregates,
     wait_generations_with_same_revision_count,
 };
 use super::ModelRequestTiming;
@@ -80,14 +79,8 @@ impl TurnTimingSnapshot {
         );
         let wait_generations_with_same_revision_count =
             wait_generations_with_same_revision_count(&profile.model_requests);
-        let failure_diagnosis_count = generation_owner_count(
-            &profile.model_requests,
-            TurnTimingGenerationPurpose::FailureDiagnosis,
-        );
-        let failure_signature_count = unique_generation_failure_signature_count(
-            &profile.model_requests,
-            TurnTimingGenerationPurpose::FailureDiagnosis,
-        );
+        let failure_diagnosis_count = failure_diagnosis_count(&profile.model_requests);
+        let failure_signature_count = failure_signature_count(&profile.model_requests);
         let profile_valid =
             profile.profile_valid && saturation_count == profile.counters.saturation_count;
         let counters = TurnTimingCounters {
@@ -129,7 +122,6 @@ impl TurnTimingSnapshot {
             model_retry_count: profile.counters.model_retry_count,
             tool_call_count: profile.counters.tool_call_count,
             approval_wait_count: profile.counters.approval_wait_count,
-            permission_wait_count: profile.counters.permission_wait_count,
             user_input_wait_count: profile.counters.user_input_wait_count,
             mcp_elicitation_wait_count: profile.counters.mcp_elicitation_wait_count,
             wait_only_generation_count: profile.counters.wait_only_generation_count,
@@ -137,7 +129,6 @@ impl TurnTimingSnapshot {
             no_progress_directive_count: profile.counters.no_progress_directive_count,
             proven_loop_activation_count: profile.counters.proven_loop_activation_count,
             progress_assessment_count: profile.counters.progress_assessment_count,
-            batching_advice_count: profile.counters.batching_advice_count,
             wait_advice_count: profile.counters.wait_advice_count,
             tool_router_reuse_count: profile.counters.tool_router_reuse_count,
             tool_router_rebuild_count: profile.counters.tool_router_rebuild_count,

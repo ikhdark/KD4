@@ -1,7 +1,6 @@
 mod additional_context;
 pub use additional_context::additional_context_rendered_bytes;
 mod auto_compact_window;
-mod permission_grants;
 mod service;
 mod session;
 mod turn;
@@ -32,8 +31,7 @@ pub(crate) use crate::state::terminal_claim::ToolCallAcceptanceGate;
 pub(crate) use turn::TurnState;
 pub(crate) use crate::state::terminal_claim::TurnTerminalCoordinator;
 pub(crate) use crate::state::terminal_claim::TurnTerminalPermit;
-pub(crate) use crate::state::pending_requests::UserInputDismissal;
-pub(crate) use crate::state::pending_requests::UserInputOutcome;
+pub(crate) use crate::state::pending_requests::AcceptedUserInput;
 
 fn lock_recovering_poison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -52,7 +52,6 @@ pub(super) fn normalize_path_for_platform(path: &Path) -> Cow<'_, Path> {
     if must_preserve_namespace(path) {
         return Cow::Borrowed(path);
     }
-    #[cfg(windows)]
     if matches!(path.components().next(),
         Some(std::path::Component::Prefix(prefix))
             if matches!(prefix.kind(), std::path::Prefix::VerbatimUNC(_, _)))
@@ -142,7 +141,6 @@ fn is_windows_drive_absolute_path(path: &str) -> bool {
 /// Check literal operands without treating the question mark in a Windows
 /// verbatim drive or UNC prefix as a glob. Never rewrite the actual operand.
 pub fn has_path_wildcards(path: &str) -> bool {
-    #[cfg(windows)]
     if let Some(tail) = path.strip_prefix(r"\\?\")
         // Verbatim paths never translate '/' into a separator. In particular,
         // it cannot form part of a server or share name in a UNC prefix.

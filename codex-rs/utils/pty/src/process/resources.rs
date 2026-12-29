@@ -27,7 +27,6 @@ pub fn only_printed(
     })
 }
 
-#[cfg(windows)]
 impl ProcessResources {
     pub(crate) fn observe(
         process: &std::os::windows::io::OwnedHandle,

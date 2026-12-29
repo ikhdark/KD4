@@ -2,56 +2,55 @@
 mod source_manifest;
 
 use crate::{Assignment, AttemptAmendment, CapabilityProfile,
-    RepoScope, StoreError, StoreResult};
+    DeclaredScope, RepoScope, StoreError, StoreResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub use source_manifest::SourceManifest;
 pub use source_manifest::capture_source_manifest;
 pub use source_manifest::dispatch_manifest;
 pub(crate) use source_manifest::capture_assignment_write_manifest;
-pub(crate) use source_manifest::intent_manifest;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WriteProhibition {
-    Paths { scopes: Vec<RepoScope> },
-    Create,
-    Delete,
-    Move,
+pub enum WriteProhibition<Scope = RepoScope> {
+    Paths { scopes: Vec<Scope> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SourceWriteOperation { Create, Update, Delete, Move }
+pub enum SourceWriteOperation { Create, Update, Delete }
 
 const PATHS_PROHIBITION_NEEDS_SCOPES: &str = "paths prohibition requires explicit scopes";
 
-pub fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition])
+pub(crate) fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition<DeclaredScope>])
     -> StoreResult<Vec<WriteProhibition>>
 {
-    values.iter().map(|value| Ok(match value {
-        WriteProhibition::Paths { scopes } => {
-            if scopes.is_empty() {
-                return Err(StoreError::InvalidAssignment(PATHS_PROHIBITION_NEEDS_SCOPES.into()));
-            }
-            WriteProhibition::Paths {
-                scopes: crate::normalize_repo_scopes(root, scopes)?,
-            }
+    values.iter().map(|WriteProhibition::Paths { scopes }| {
+        if scopes.is_empty() {
+            return Err(StoreError::InvalidAssignment(PATHS_PROHIBITION_NEEDS_SCOPES.into()));
         }
-        other => other.clone(),
-    })).collect()
+        Ok(WriteProhibition::Paths { scopes: crate::scope::normalize_declared_scopes(root, scopes)? })
+    }).collect()
 }
 
 const READ_ONLY_DECLARES_NO_WRITE_SCOPE: &str = "read-only assignments cannot declare write scopes";
 const WRITABLE_NEEDS_WRITE_SCOPE: &str =
     "writable assignments require a non-empty write_scope; omit writes for read-only work";
-const WRITABLE_NEEDS_SOURCE_INSPECTION: &str = concat!(
-    "Writable assignments require at least one acceptance_criteria entry with evidence_policy.kind=source_inspection ",
-    "and evidence_policy.required_evidence=inspect:<normalized repository-relative file>. ",
-    "Use source_inspection for new required_evidence entries; for other worker verification use evidence_policy.kind=report_only without required_evidence. ",
-    "Existing current native check bindings can be retained unchanged.",
-);
 
-/// Source-write authority requires explicit scopes and an owned evidence contract.
+fn folder_without_content(path: &str) -> String {
+    format!("write_scope {path} is a folder, and recursive:false leaves out everything in it. Omit recursive to include it, or name the files")
+}
+
+/// A folder without its content would admit a worker that cannot write anything.
+pub(crate) fn normalize_write_scope(root: &Path, scopes: &[DeclaredScope]) -> StoreResult<Vec<RepoScope>> {
+    let scopes = crate::scope::normalize_declared_scopes(root, scopes)?;
+    match scopes.iter().find(|scope| !scope.recursive && root.join(&scope.path).is_dir()) {
+        Some(scope) => Err(StoreError::InvalidScope(folder_without_content(&scope.path))),
+        None => Ok(scopes),
+    }
+}
+
+/// Source-write authority requires explicit scopes. The host hashes every file in them at
+/// dispatch and at handoff, so a criterion binds native evidence only where root asks for it.
 pub fn require_write_contract(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
     -> StoreResult<()>
 {
@@ -61,27 +60,10 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
         }
         return Ok(());
     }
-    let invalid = |reason: &str| StoreError::InvalidAssignment(reason.into());
     if assignment.write_scope.is_empty() {
-        return Err(invalid(WRITABLE_NEEDS_WRITE_SCOPE));
+        return Err(StoreError::InvalidAssignment(WRITABLE_NEEDS_WRITE_SCOPE.into()));
     }
-    let criteria = assignment.effective_criteria(amendment);
-    assignment.require_evidence_bindings(&criteria)?;
-    use crate::CriterionEvidenceRequirement as Kind;
-    // Retained native check evidence can complement owned source acquisition,
-    // but cannot authorize a write on its own.
-    let source_policy = |policy: &crate::CriterionEvidencePolicy| policy.kind == Kind::SourceInspection;
-    let syntax_policy = |policy: &crate::CriterionEvidencePolicy|
-        policy.kind == Kind::ValidationExecution && policy.freshness == crate::EvidenceFreshness::Current;
-    if !criteria.iter().any(|criterion| source_policy(&criterion.evidence_policy))
-        || criteria.iter().any(|criterion| {
-            let policy = &criterion.evidence_policy;
-            !(source_policy(policy) || syntax_policy(policy) || policy.kind == Kind::ReportOnly)
-        })
-    {
-        return Err(invalid(WRITABLE_NEEDS_SOURCE_INSPECTION));
-    }
-    Ok(())
+    assignment.require_evidence_bindings(&assignment.effective_criteria(amendment))
 }
 
 fn contains_git_directory(path: &str) -> bool {
@@ -95,7 +77,7 @@ fn outside_write_authority(path: &str) -> StoreError {
 /// Authorize a normalized repository-relative endpoint against the actual
 /// directory lookup policy. Absolute paths and traversal are never authority.
 pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: Option<&AttemptAmendment>,
-    path: &str, operation: SourceWriteOperation) -> StoreResult<()>
+    path: &str) -> StoreResult<()>
 {
     let mut authorizer = SourceWriteAuthorizer::new(root, assignment, amendment)?;
     crate::scope::require_normalized_write_path(path)?;
@@ -108,11 +90,11 @@ pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: O
     if canonical != path {
         return Err(StoreError::InvalidScope(format!("source endpoint changed: {path}")));
     }
-    authorizer.authorize(path, operation)
+    authorizer.authorize(path)
 }
 
-/// A validated contract can authorize multiple manifest operations without
-/// reparsing its evidence policy for each path.
+/// A validated contract can authorize many paths without reparsing its
+/// evidence policy for each one.
 pub(crate) struct SourceWriteAuthorizer<'a> {
     assignment: &'a Assignment,
     paths: crate::scope::CaseObserver,
@@ -129,26 +111,24 @@ impl<'a> SourceWriteAuthorizer<'a> {
         })
     }
 
-    pub(crate) fn authorize(&mut self, path: &str, operation: SourceWriteOperation) -> StoreResult<()> {
+    pub(crate) fn authorize(&mut self, path: &str) -> StoreResult<()> {
         crate::scope::require_normalized_write_path(path)?;
         let assignment = self.assignment;
         if assignment.capability_profile != CapabilityProfile::ScopedSourceWrite
             || contains_git_directory(path)
-            || !assignment.write_scope.iter().any(|scope| self.paths.covers(scope, path, false))
+            || !(crate::scope::is_worker_scratch(assignment, path)
+                || assignment.write_scope.iter().any(|scope| {
+                    crate::scope::is_scratch(&scope.path) == crate::scope::is_scratch(path)
+                        && self.paths.covers(scope, path, false)
+                }))
         {
             return Err(outside_write_authority(path));
         }
-        for prohibition in &assignment.prohibited_changes {
-            let denied = match prohibition {
-                WriteProhibition::Paths { scopes } =>
-                    scopes.iter().any(|scope| self.paths.covers(scope, path, true)),
-                WriteProhibition::Create => operation == SourceWriteOperation::Create,
-                WriteProhibition::Delete => operation == SourceWriteOperation::Delete,
-                WriteProhibition::Move => operation == SourceWriteOperation::Move,
-            };
-            if denied {
-                return Err(StoreError::InvalidScope(format!("declared prohibition rejects {operation:?}: {path}")));
-            }
+        let prohibited = assignment.prohibited_changes.iter()
+            .flat_map(|WriteProhibition::Paths { scopes }| scopes)
+            .any(|scope| self.paths.covers(scope, path, true));
+        if prohibited {
+            return Err(StoreError::InvalidScope(format!("prohibited_changes excludes this path: {path}")));
         }
         Ok(())
     }

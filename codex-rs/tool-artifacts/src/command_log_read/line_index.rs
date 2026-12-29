@@ -110,15 +110,7 @@ pub(super) fn retain_command_log_index(identity: CommandLogIdentity, mut index: 
 // A cache hit requires an actual file identity and its change generation, not
 // path/mtime or the unauthenticated status digest. Deny writes only during this
 // read; retain no file handles in the cache and do not block rename/cleanup.
-#[cfg(not(windows))]
-pub(super) fn command_log_identity(
-    _file: &File, _path: &Path, _bytes: u64,
-) -> Option<CommandLogIdentity> {
-    // Advisory-lock platforms do not share Windows' file cache pin contract.
-    None
-}
 
-#[cfg(windows)]
 pub(super) fn command_log_identity(
     file: &File, path: &Path, bytes: u64,
 ) -> Option<CommandLogIdentity> {

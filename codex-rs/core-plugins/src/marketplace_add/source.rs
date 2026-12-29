@@ -183,7 +183,7 @@ fn expand_tilde_path(source: &str) -> PathBuf {
     let Some(rest) = source.strip_prefix("~/") else {
         return PathBuf::from(source);
     };
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+    let Some(home) = std::env::var_os("USERPROFILE") else {
         return PathBuf::from(source);
     };
     PathBuf::from(home).join(rest)

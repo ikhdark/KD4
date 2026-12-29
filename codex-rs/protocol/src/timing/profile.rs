@@ -1,4 +1,4 @@
-//! Terminal turn profile, evidence schemas and wire compatibility rules.
+//! Terminal turn profile, evidence schemas and wire rules.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -31,7 +31,7 @@ pub use tools::{
     TurnTimingToolCallIdentity, TurnTimingToolCallSource, TurnTimingToolClosure,
     TurnTimingToolDurationsNs, TurnTimingToolLifecycleEvent,
 };
-use evidence_schema::TurnTimingMeasurementEvidenceSchema;
+use evidence_schema::TurnTimingMeasurementEvidenceV1Schema;
 use evidence_schema::TurnTimingPerformanceObservationsSchema;
 use evidence_schema::TurnTimingRecoveryTelemetrySchema;
 
@@ -43,7 +43,7 @@ use evidence_schema::TurnTimingRecoveryTelemetrySchema;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct TurnTiming {
-    /// Scheduling cause, not an acceptance verdict. Absent on older records.
+    /// Scheduling cause, not an acceptance verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub stop_cause: Option<TurnExecutionStopCause>,
@@ -59,7 +59,7 @@ pub struct TurnTiming {
     pub dependency_graph: Option<crate::timing::TurnTimingDependencyGraph>,
     /// Accepted answer identity frozen after completion hooks and pending-input
     /// admission. Some with no message explicitly means no accepted answer;
-    /// absence is legacy unknown. This is not the last visible/partial message.
+    /// absence means unknown. This is not the last visible/partial message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub final_answer: Option<TurnFinalAnswer>,
@@ -75,9 +75,9 @@ pub struct TurnTiming {
     #[ts(optional)]
     pub credit_delta: Option<String>,
     /// Versioned identity-backed output/context evidence and explicit request
-    /// classifications. Absence is legacy unknown, never a measured zero.
+    /// classifications. Absence means unknown, never a measured zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<TurnTimingMeasurementEvidenceSchema>")]
+    #[schemars(with = "Option<TurnTimingMeasurementEvidenceV1Schema>")]
     #[ts(optional, type = "unknown")]
     pub measurement_evidence: Option<serde_json::Value>,
     /// Versioned physical-attempt capture and referenced recovery attribution.
@@ -116,7 +116,7 @@ pub struct TurnTiming {
     #[serde(default)]
     pub model_requests: Vec<TurnTimingModelRequest>,
     /// True qualifies all history-derived purpose, failure, wait-signature and
-    /// nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.
+    /// nonprogress aggregates as retained-tail lower bounds. None means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub model_request_history_truncated: Option<bool>,
@@ -335,10 +335,9 @@ pub struct TurnTimingMilestones {
 #[ts(export_to = "v2/")]
 pub struct TurnTimingCounters {
     /// Logical workflow generations. `model_request_count` remains the
-    /// authoritative physical transport-attempt aggregate in timing schema 34+:
-    /// each identity is counted once at transport entry, including internal auth
-    /// retries. This does not prove provider receipt. Older schemas may count
-    /// only the first dispatch/readiness in a sampling row.
+    /// authoritative physical transport-attempt aggregate: each identity is
+    /// counted once at transport entry, including internal auth retries.
+    /// This does not prove provider receipt.
     #[serde(default)]
     pub logical_generation_count: u32,
     #[serde(default)]
@@ -408,7 +407,6 @@ pub struct TurnTimingCounters {
     pub model_retry_count: u32,
     pub tool_call_count: u32,
     pub approval_wait_count: u32,
-    pub permission_wait_count: u32,
     pub user_input_wait_count: u32,
     pub mcp_elicitation_wait_count: u32,
     #[serde(default)]
@@ -422,8 +420,6 @@ pub struct TurnTimingCounters {
     /// Cross-continuation guard notices; each is also a no-progress directive.
     #[serde(default)]
     pub progress_assessment_count: u32,
-    #[serde(default)]
-    pub batching_advice_count: u32,
     #[serde(default)]
     pub wait_advice_count: u32,
     #[serde(default)]

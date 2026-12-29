@@ -17,14 +17,14 @@ use super::process_clock::process_clock_domain_id;
 #[ts(export_to = "v2/")]
 pub struct TurnTimingTimeline {
     pub version: u16,
-    /// Absent for clocks without proven alignment (including legacy records).
+    /// Absent for clocks without proven alignment.
     pub clock_domain_id: Option<String>,
     /// Turn start in the named process domain; intervals below are turn-relative.
     pub started_at_ns: u64,
     pub duration_ns: u64,
     pub intervals: Vec<TurnTimingActivityInterval>,
     /// Observed await suspensions and explicit dependency edges, not a complete
-    /// task DAG. Absence is legacy unknown; idle time is never a blocking wait.
+    /// task DAG. Absence means unknown; idle time is never a blocking wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub blocking: Option<TurnTimingBlockingEvidence>,
@@ -36,7 +36,7 @@ pub struct TurnTimingTimeline {
     pub dropped_intervals: u64,
     pub coverage_complete: bool,
     /// Complete elapsed coverage including coarse summaries, not exact ordering.
-    /// Absent for legacy records; independent of exact `coverage_complete`.
+    /// Absent when not recorded; independent of exact `coverage_complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub coverage_including_coarse_complete: Option<bool>,

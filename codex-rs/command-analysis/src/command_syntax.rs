@@ -1,37 +1,10 @@
 //! Argv syntax shared by preflight, search scope checks and Cargo admission.
 
-use std::borrow::Cow;
-
+use codex_shell_command::cmd_lexer;
 use codex_shell_command::is_safe_command::RIPGREP_PROGRAMS;
 
 const SEARCH_NOT_PARSEABLE: &str =
     "`rg` search rejected because the shell command could not be parsed precisely enough to verify its search scope. Use direct argv or a statically parseable shell command.";
-
-pub(super) fn extract_cmd_command(command: &[String]) -> Option<Cow<'_, str>> {
-    for (index, arg) in command.iter().skip(1).enumerate() {
-        let trimmed = arg.trim();
-        if trimmed.eq_ignore_ascii_case("/c") || trimmed.eq_ignore_ascii_case("/k") {
-            return command_tail(command, index + 2);
-        }
-        if let Some(script) = codex_shell_command::cmd_lexer::cmd_switch_inline_script(trimmed) {
-            // Inline /c and /k start the same command-line tail as a separate
-            // switch. Later launch arguments remain part of that source.
-            return Some(match command_tail(command, index + 2) {
-                Some(tail) => Cow::Owned(format!("{script} {tail}")),
-                None => Cow::Borrowed(script),
-            });
-        }
-    }
-    None
-}
-
-fn command_tail(command: &[String], start: usize) -> Option<Cow<'_, str>> {
-    match command.get(start..) {
-        Some([]) | None => None,
-        Some([script]) => Some(Cow::Borrowed(script.as_str())),
-        Some(args) => Some(Cow::Owned(args.join(" "))),
-    }
-}
 
 /// Parser dispatch for actual argv. This never selects a launch executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +33,7 @@ pub(super) fn argv_commands(command: &[String], syntax: Option<CommandSyntax>) -
         Some(CommandSyntax::PowerShell) => {
             codex_shell_command::powershell::parse_powershell_command_into_plain_commands(command)
         }
-        Some(CommandSyntax::Cmd) => parse_cmd_plain_commands(command),
+        Some(CommandSyntax::Cmd) => cmd_lexer::plain_commands(&cmd_lexer::inline_script(&command[1..])?),
         None => {
             if command.is_empty() {
                 Some(Vec::new())
@@ -95,11 +68,6 @@ fn command_may_invoke_rg(command: &[String]) -> bool {
             .map(|token| token.trim_matches([',', '`']))
             .any(is_rg_program)
     })
-}
-
-fn parse_cmd_plain_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
-    let script = extract_cmd_command(command)?;
-    split_cmd_plain_commands(script.as_ref())
 }
 
 /// Conservative PowerShell source ownership for admission, not argv or exit
@@ -198,66 +166,6 @@ pub(super) fn possible_powershell_commands(script: &str) -> Vec<Vec<String>> {
         }
     }
     commands
-}
-
-fn split_cmd_plain_commands(script: &str) -> Option<Vec<Vec<String>>> {
-    split_cmd_commands(script, true)
-}
-
-/// Keep CMD command boundaries for possible-build admission even when shell
-/// state cannot be lowered precisely. This is not an argv or environment proof.
-pub(super) fn possible_cmd_commands(script: &str) -> Option<Vec<Vec<String>>> {
-    split_cmd_commands(script, false)
-}
-
-fn split_cmd_commands(script: &str, require_plain: bool) -> Option<Vec<Vec<String>>> {
-    use codex_shell_command::cmd_lexer::{self, Action, Context};
-
-    let mut commands = cmd_lexer::split(script, |ch, context, chars| {
-        match (context, ch) {
-            (Context::Escaped, '\r' | '\n') => {
-                if require_plain {
-                    return None;
-                }
-                if ch == '\r' {
-                    chars.next_if_eq(&'\n');
-                }
-                Some(Action::Skip)
-            }
-            (Context::Escaped, _) => Some(Action::Literal),
-            // Expansion and blocks need native grammar/state proof even when
-            // quoted. A possible build is not authority to lower plain argv.
-            (_, '%' | '!' | '(' | ')') if require_plain => None,
-            (Context::Plain, '(' | ')') => Some(Action::Boundary),
-            (Context::Plain, '<' | '>') if require_plain => None,
-            (Context::Plain, '<' | '>') => {
-                chars.next_if_eq(&ch);
-                cmd_lexer::skip_cmd_redirection_target(chars)?;
-                Some(Action::Redirect)
-            }
-            _ => Some(Action::Literal),
-        }
-    })?;
-    if require_plain
-        && commands.iter().any(|argv| {
-            argv.first().is_some_and(|program| {
-                matches!(
-                    program.to_ascii_lowercase().as_str(),
-                    "call" | "for" | "if" | "rem" | "set" | "cmd"
-                ) || program.starts_with('@')
-            })
-        })
-    {
-        return None;
-    }
-    if !require_plain {
-        for argv in &mut commands {
-            if let Some(program) = argv.first_mut() {
-                *program = program.trim_start_matches('@').to_string();
-            }
-        }
-    }
-    Some(commands)
 }
 
 pub(super) fn is_rg_program(program: &str) -> bool {

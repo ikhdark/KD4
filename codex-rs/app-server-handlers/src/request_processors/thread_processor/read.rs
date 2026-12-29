@@ -30,7 +30,7 @@ use crate::request_processors::ThreadState;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::Turn;
 use crate::request_processors::TurnItemsView;
-use crate::request_processors::build_legacy_api_turns_from_rollout_items;
+use crate::request_processors::build_turns_from_persisted_items;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::path_utils;
@@ -329,7 +329,7 @@ async fn project_thread_read_turns(items: Vec<RolloutItem>) -> Result<Vec<Turn>,
     tokio::task::spawn_blocking(move || {
         codex_rollout::ensure_rollout_source_integrity(&items)
             .map_err(|error| ThreadReadViewError::Internal(error.to_string()))?;
-        Ok(build_legacy_api_turns_from_rollout_items(&items))
+        Ok(build_turns_from_persisted_items(&items))
     })
     .await
     .map_err(|error| ThreadReadViewError::Internal(history_projection_failed(&error)))?

@@ -590,23 +590,16 @@ where
         let sock = if let Some(addrs) = dns::SocketAddrs::try_parse(host, port) {
             ConnectingTcp::new(addrs, config).connect().await?
         } else {
-            let observation = crate::kd4_timing::Span::start("dns_lookup");
             let explicit_port = dst.port().is_some();
             // Consume a resolver-specific error before awaiting either lookup path.
             // Custom resolvers need not make their error or address iterator Send.
-            let resolution = match resolve(&mut self.resolver, dns::Name::new(host.into())).await {
-                Ok(resolution) => resolution,
-                Err(error) => {
-                    observation.finish(false);
-                    return Err(ConnectError::dns(error));
-                }
-            };
+            let resolution = resolve(&mut self.resolver, dns::Name::new(host.into()))
+                .await
+                .map_err(ConnectError::dns)?;
             match resolution {
                 Resolution::Complete(lookup) => {
                     let addrs = {
-                        let result = lookup.await;
-                        observation.finish(result.is_ok());
-                        let addrs = result.map_err(ConnectError::dns)?.map(|mut addr| {
+                        let addrs = lookup.await.map_err(ConnectError::dns)?.map(|mut addr| {
                             set_port(&mut addr, port, explicit_port);
                             addr
                         });
@@ -615,7 +608,7 @@ where
                     connect_resolved(addrs, config).await?
                 }
                 Resolution::Streaming(batches) => {
-                    connect_batches(batches, observation, config, port, explicit_port).await?
+                    connect_batches(batches, config, port, explicit_port).await?
                 }
             }
         };
@@ -624,7 +617,7 @@ where
             warn!("tcp set_nodelay error: {}", e);
         }
 
-        Ok(TokioIo::new_observed_socket(sock))
+        Ok(TokioIo::new(sock))
     }
 }
 
@@ -1043,8 +1036,7 @@ async fn connect(
     }
 
     let connect = socket.connect(*addr);
-    let observation = crate::kd4_timing::Span::start("tcp_connect");
-    let result = match connect_timeout {
+    match connect_timeout {
         Some(dur) => match tokio::time::timeout(dur, connect).await {
             Ok(Ok(s)) => Ok(s),
             Ok(Err(e)) => Err(e),
@@ -1052,9 +1044,7 @@ async fn connect(
         },
         None => connect.await,
     }
-    .map_err(ConnectError::m("tcp connect error"));
-    observation.finish(result.is_ok());
-    result
+    .map_err(ConnectError::m("tcp connect error"))
 }
 
 impl ConnectingTcp<'_> {
@@ -1095,24 +1085,13 @@ impl ConnectingTcp<'_> {
 // batch against arrival of the other without dropping either future.
 async fn connect_batches(
     mut batches: AddressBatches,
-    observation: crate::kd4_timing::Span,
     config: &Config,
     port: u16,
     explicit_port: bool,
 ) -> Result<TcpStream, ConnectError> {
-    let mut observation = Some(observation);
     let mut next = async || {
         loop {
-            let batch = batches.next().await;
-            // A batch makes some addresses available, not the whole lookup
-            // complete. If TCP wins before the resolver terminates, dropping
-            // the span records an abandoned lookup without delaying the dial.
-            if matches!(&batch, None | Some(Err(_))) {
-                if let Some(observation) = observation.take() {
-                    observation.finish(batch.is_none());
-                }
-            }
-            let Some(batch) = batch else {
+            let Some(batch) = batches.next().await else {
                 return Ok::<_, ConnectError>(None);
             };
             let addrs = batch.map_err(ConnectError::dns)?.map(|mut addr| {

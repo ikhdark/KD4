@@ -80,7 +80,6 @@ impl ResponsesWebsocketConnection {
         let idle_timeout = self.idle_timeout;
         let response_idle_timeout = response_idle_timeout.unwrap_or(idle_timeout);
         let metadata = self.metadata.clone();
-        let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
         let telemetry = request_telemetry.or_else(|| self.telemetry.clone());
         // The serialized size is not known without traversing the request (an
         // individual item may carry a large tool result or data URL). Admit the
@@ -91,7 +90,7 @@ impl ResponsesWebsocketConnection {
         let small = run_small_blocking_json(|| {
             let request = request.clone();
             move || {
-                websocket_request_fits(&request, SMALL_JSON_REQUEST_BYTES)
+                websocket_request_fits(&request)
                     .then(|| serialize_websocket_request(&request, capture_digest))
                     .transpose()
             }
@@ -262,10 +261,7 @@ impl ResponsesWebsocketConnection {
             .await
             .map_err(|_| websocket_response_task_failed(/*send_may_have_started*/ true))??;
 
-        Ok(ResponseStream {
-            rx_event,
-            upstream_request_id,
-        })
+        Ok(ResponseStream { rx_event })
     }
 }
 
@@ -313,7 +309,7 @@ async fn send_websocket_request(
 /// bytes scanned: one long escape-free string is scanned whole before that
 /// write. An encoding error also reports `false`, leaving the bulk path to
 /// produce the request or its error.
-fn websocket_request_fits(request: &ResponsesWsRequest, limit: usize) -> bool {
+fn websocket_request_fits(request: &ResponsesWsRequest) -> bool {
     struct Budget(usize);
 
     impl std::io::Write for Budget {
@@ -330,7 +326,7 @@ fn websocket_request_fits(request: &ResponsesWsRequest, limit: usize) -> bool {
         }
     }
 
-    serde_json::to_writer(Budget(limit), request).is_ok()
+    serde_json::to_writer(Budget(SMALL_JSON_REQUEST_BYTES), request).is_ok()
 }
 
 fn serialize_websocket_request(

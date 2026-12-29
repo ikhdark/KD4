@@ -308,7 +308,7 @@ pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<Device
     .await
     .map_err(io::Error::other)??;
     let base_url = opts.issuer.trim_end_matches('/');
-    let client = create_raw_auth_client_pool(&opts.auth_route_config);
+    let client = create_raw_auth_client_pool();
     let api_base_url = format!("{base_url}/api/accounts");
     let uc = request_user_code(&client, &api_base_url, &opts.client_id).await?;
     let acquired_at = Instant::now();
@@ -345,37 +345,12 @@ impl PendingDeviceCodeLogin {
     }
 }
 
-pub async fn complete_device_code_login(
-    opts: ServerOptions,
-    device_code: DeviceCode,
-) -> std::io::Result<()> {
-    prepare_device_code_login(opts, device_code)
-        .await?
-        .persist()
-        .await
-}
-
 pub async fn prepare_device_code_login(
-    mut opts: ServerOptions,
     device_code: DeviceCode,
 ) -> std::io::Result<PendingDeviceCodeLogin> {
-    normalize_login_options(&mut opts)?;
-    let acquired = &device_code.options;
-    if opts.codex_home != acquired.codex_home
-        || opts.issuer != acquired.issuer
-        || opts.client_id != acquired.client_id
-        || opts.forced_chatgpt_workspace_id != acquired.forced_chatgpt_workspace_id
-
-        || opts.auth_route_config != acquired.auth_route_config
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "device login options changed; request a new device code",
-        ));
-    }
-    let opts = acquired;
+    let opts = &device_code.options;
     let base_url = opts.issuer.trim_end_matches('/');
-    let client = create_raw_auth_client_pool(&opts.auth_route_config);
+    let client = create_raw_auth_client_pool();
     let api_base_url = format!("{base_url}/api/accounts");
 
     let code_resp = poll_for_token(&client, &api_base_url, &device_code).await?;
@@ -392,7 +367,6 @@ pub async fn prepare_device_code_login(
         &redirect_uri,
         &pkce,
         &code_resp.authorization_code,
-        &opts.auth_route_config,
     )
     .await
     .map_err(|err| std::io::Error::other(format!("device code exchange failed: {err}")))?;
@@ -414,6 +388,6 @@ pub async fn prepare_device_code_login(
 pub async fn run_device_code_login(opts: ServerOptions) -> std::io::Result<()> {
     let device_code = request_device_code(&opts).await?;
     print_device_code_prompt(&device_code);
-    complete_device_code_login(opts, device_code).await
+    prepare_device_code_login(device_code).await?.persist().await
 }
 

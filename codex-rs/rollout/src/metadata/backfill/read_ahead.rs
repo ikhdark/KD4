@@ -84,8 +84,7 @@ impl<'a> OrderedReads<'a> {
                 && ((attempts.is_empty() && ready.is_empty()) || !limit.reached())
                 && let Some((next_index, next)) = unread.next()
             {
-                let start =
-                    start_backfill_read(runtime, next, memo_view, limit.read_stop).await;
+                let start = start_backfill_read(runtime, next, memo_view).await;
                 if limit.read_stop.requested() {
                     return Err(ReadsEnded::Stopped);
                 }

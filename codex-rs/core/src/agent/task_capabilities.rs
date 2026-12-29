@@ -9,10 +9,6 @@ const NO_PERMITTED_WORK: &str =
     "and no permitted work followed, so the report may not establish the assignment.";
 const EDIT_TARGETS_OMITTED: &str =
     "Additional edit targets were refused; target details exceeded the reporting limit.";
-const WORK_TARGETS_OMITTED: &str =
-    "Additional operation targets were refused and no permitted work followed; target details exceeded the reporting limit.";
-const FOLLOWED_TARGETS_OMITTED: &str =
-    "Additional operation targets were refused; permitted work followed, but target details exceeded the reporting limit.";
 const CAPABILITY_REFUSAL_DISPOSITION: &str =
     "host_capability_refusal; not independent task acceptance";
 const UNBOUND_WRITE_REFUSAL: &str =
@@ -81,8 +77,6 @@ pub(crate) struct CapabilityRefusals(std::sync::Mutex<CapabilityRefusalLog>);
 struct CapabilityRefusalLog {
     entries: Vec<CapabilityRefusal>,
     undisplayed_edit: bool,
-    undisplayed_work_refusal: bool,
-    unresolved_undisplayed_work: bool,
 }
 
 struct CapabilityRefusal {
@@ -106,9 +100,9 @@ impl CapabilityRefusals {
         self.record_refusal(tool, class, None);
     }
 
-    /// A refusal of one target; the assignment keeps the tool for permitted targets.
-    pub(crate) fn record_target(&self, tool: &str, class: TypedToolClass, target: &str) {
-        self.record_refusal(tool, class, Some(target));
+    /// A refusal of one edit target; the assignment keeps the tool for permitted targets.
+    pub(crate) fn record_edit_target(&self, tool: &str, target: &str) {
+        self.record_refusal(tool, TypedToolClass::StructuredEdit, Some(target));
     }
 
     fn record_refusal(&self, tool: &str, class: TypedToolClass, target: Option<&str>) {
@@ -123,12 +117,7 @@ impl CapabilityRefusals {
         if target.is_some()
             && log.entries.iter().filter(|refusal| refusal.target.is_some()).count() >= Self::TARGET_LIMIT
         {
-            if is_edit {
-                log.undisplayed_edit = true;
-            } else {
-                log.undisplayed_work_refusal = true;
-                log.unresolved_undisplayed_work = true;
-            }
+            log.undisplayed_edit = true;
             return;
         }
         log.entries.push(CapabilityRefusal {
@@ -144,7 +133,6 @@ impl CapabilityRefusals {
         for refusal in &mut log.entries {
             refusal.followed_by_work = true;
         }
-        log.unresolved_undisplayed_work = false;
     }
 
     /// Bound assignments use exact-attempt criteria; unbound sessions have
@@ -192,17 +180,6 @@ impl CapabilityRefusals {
             } else {
                 Self::record_gap(assessment, detail.into(), "native:capability_refusal:edit_target_overflow".into());
             }
-        }
-        if log.unresolved_undisplayed_work {
-            Self::record_gap(
-                assessment,
-                WORK_TARGETS_OMITTED.into(),
-                "native:capability_refusal:target_overflow".into(),
-            );
-        } else if log.undisplayed_work_refusal {
-            assessment.advisories.push(
-                FOLLOWED_TARGETS_OMITTED.into(),
-            );
         }
     }
 

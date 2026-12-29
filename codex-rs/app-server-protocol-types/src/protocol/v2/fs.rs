@@ -226,9 +226,7 @@ pub struct FsReadDirectoryPageParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadDirectoryEntry {
-    /// Direct child entry name only, not an absolute or relative path. Names
-    /// follow the server filesystem's rules (for example, on POSIX a backslash
-    /// is a literal character, not a separator).
+    /// Direct child entry name only, not an absolute or relative path.
     #[schemars(schema_with = "directory_child_name_schema")]
     pub file_name: String,
     /// Whether this entry resolves to a directory.
@@ -239,10 +237,7 @@ pub struct FsReadDirectoryEntry {
 
 fn directory_child_name_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = String::json_schema(generator).into_object();
-    // The shared schema describes names possible on any supported host.
-    // In particular, do not exclude Windows separators or drive-prefix
-    // spellings from POSIX names.
-    schema.string().pattern = Some(r"^[^/\u0000]+$".to_owned());
+    schema.string().pattern = Some(r"^[^/\\\u0000]+$".to_owned());
     let dot_components = SchemaObject {
         enum_values: Some(vec![serde_json::Value::from("."), serde_json::Value::from("..")]),
         ..Default::default()

@@ -192,7 +192,7 @@ impl AgentControl {
             .flatten();
         let result = if let Some(queue) = queue {
             state
-                .enqueue_queue_only_communication(agent_id, &queue, communication, task_message)
+                .enqueue_queue_only_communication(&queue, communication, task_message)
                 .await
         } else {
             let receiver = state.get_thread(agent_id).await?;
@@ -241,7 +241,7 @@ impl AgentControl {
         self.handle_thread_request_result(
             agent_id,
             &state,
-            state.send_op_with_instance(agent_id, Op::Interrupt).await,
+            state.interrupt_with_instance(agent_id).await,
         )
         .await
     }

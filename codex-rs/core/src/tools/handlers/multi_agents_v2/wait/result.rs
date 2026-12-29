@@ -20,13 +20,12 @@ use serde_json::Value as JsonValue;
 use serde_json::json;
 use tokio::time::Instant;
 
-const RECEIPT_BATCH_NOTE: &str = " The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. \
+const RECEIPT_BATCH_NOTE: &str = " The first outcome with receipt_available but neither delivered_as_message nor an inline receipt has receipt_batch_recovery for all omitted sealed receipts. \
     Match by assignment_id and attempt_id; \
     result_recovery remains the individual fallback.";
-const DEFERRED_RESULT_WAKE: &str = "A deferred MCP result is waiting in your next response.";
 const DURABLE_PROGRESS_WAKE: &str = "Durable typed-task progress is available.";
 const MAINTENANCE_WAKE: &str = "Wait maintenance produced a state change.";
-const STEERED_WAKE: &str = "Wait interrupted by new input.";
+pub(super) const STEERED_WAKE: &str = "Wait interrupted by new input.";
 const BOUNDARY_WAKE: &str = "Wait maintenance boundary elapsed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +56,8 @@ pub(crate) struct WaitAgentResult {
     pub(crate) timed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) completion: Option<ChildCompletionWait>,
+    /// The position this result publishes. The store keeps it for the caller.
+    #[serde(skip)]
     pub(crate) cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_delivery: Option<JsonValue>,
@@ -75,7 +76,7 @@ pub(crate) struct WaitAgentResult {
 const SELECTED_WAIT_MESSAGE: &str = "Selected-child wait ended.";
 
 pub(super) fn wait_cancelled() -> FunctionCallError {
-    FunctionCallError::RespondToModel("wait_agent cancelled".to_string())
+    FunctionCallError::RespondToModel("agent_team/wait cancelled".to_string())
 }
 
 pub(super) fn decode_previous_delivery(
@@ -85,14 +86,13 @@ pub(super) fn decode_previous_delivery(
         .map(|value| serde_json::from_str(&value))
         .transpose()
         .map_err(|error| FunctionCallError::RespondToModel(format!(
-            "wait_agent prior delivery is invalid: {error}"
+            "agent_team/wait prior delivery is invalid: {error}"
         )))
 }
 
 pub(super) fn unopened_wait_result(
     turn: &crate::session::turn_context::TurnContext,
     args: &WaitArgs,
-    cursor: Option<WakeEventId>,
     started: Instant,
     reason: CompletionReason,
 ) -> Result<WaitAgentResult, FunctionCallError> {
@@ -107,7 +107,7 @@ pub(super) fn unopened_wait_result(
     if reason == CompletionReason::Cancelled {
         return Err(wait_cancelled());
     }
-    Ok(input_only_result(turn, WaitOutcome::TimedOut, cursor, started))
+    Ok(input_only_result(turn, WaitOutcome::TimedOut, None, started))
 }
 
 pub(super) fn record_delivered_wait(
@@ -122,7 +122,6 @@ pub(super) fn record_delivered_wait(
             "outcome",
             match outcome {
                 WaitOutcome::MailboxActivity => "mailbox",
-                WaitOutcome::DeferredCompletion => "deferred_completion",
                 WaitOutcome::DurableActivity => "durable_progress",
                 WaitOutcome::MaintenanceActivity => "maintenance_activity",
                 WaitOutcome::Steered => "steered",
@@ -207,18 +206,6 @@ pub(super) fn nudge_sentence(nudged_assignment_ids: &[String]) -> String {
     )
 }
 
-fn admission_fold_note(count: usize) -> String {
-    format!(
-        " Skipped {count} admission-only (accepted) event(s) without waking; admission is not progress."
-    )
-}
-
-fn completion_fold_note(count: usize) -> String {
-    format!(
-        " Skipped {count} completion event(s) whose agent results were already delivered as messages."
-    )
-}
-
 impl WaitAgentResult {
     pub(super) fn selected(
         mut completion: ChildCompletionWait,
@@ -238,15 +225,6 @@ impl WaitAgentResult {
         }
     }
 
-    pub(super) fn append_fold_notes(&mut self, admissions: usize, completions: usize) {
-        if admissions > 0 {
-            self.message.push_str(&admission_fold_note(admissions));
-        }
-        if completions > 0 {
-            self.message.push_str(&completion_fold_note(completions));
-        }
-    }
-
     pub(super) fn from_outcome(
         outcome: WaitOutcome,
         cursor: Option<String>,
@@ -256,7 +234,6 @@ impl WaitAgentResult {
     ) -> Self {
         let mut message = match outcome {
             WaitOutcome::MailboxActivity => MAILBOX_WAKE_MESSAGE,
-            WaitOutcome::DeferredCompletion => DEFERRED_RESULT_WAKE,
             WaitOutcome::DurableActivity => DURABLE_PROGRESS_WAKE,
             WaitOutcome::MaintenanceActivity => MAINTENANCE_WAKE,
             WaitOutcome::Steered => STEERED_WAKE,

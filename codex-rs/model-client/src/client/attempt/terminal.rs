@@ -25,7 +25,6 @@ use crate::client::request_measurements::SelectedOutputTools;
 use crate::client::request_measurements::cache_coverage_below_matched_task_baseline;
 use crate::client::request_measurements::selected_tool_schema_breakdown;
 use crate::client_common::ResponseAttemptIdentity;
-use crate::client_common::SelectedInputRepresentation;
 use super::{ModelAttemptClock, ModelAttemptOffsets};
 
 pub(in crate::client) struct ModelAttemptGuard {
@@ -36,7 +35,6 @@ pub(in crate::client) struct ModelAttemptGuard {
     generation: Option<ModelAttemptGenerationMetadata>,
     sampling_request_id: String,
     attempt_id: String,
-    retry_index: u32,
     request_kind: ModelAttemptRequestKind,
     connection_reused: Option<bool>,
     measurements: ModelRequestMeasurements,
@@ -61,7 +59,6 @@ impl ModelAttemptGuard {
     pub(in crate::client) fn new(
         session_telemetry: SessionTelemetry,
         identity: ResponseAttemptIdentity,
-        retry_index: u32,
         request_kind: ModelAttemptRequestKind,
         connection_reused: Option<bool>,
         measurements: ModelRequestMeasurements,
@@ -77,7 +74,6 @@ impl ModelAttemptGuard {
             generation,
             sampling_request_id: identity.sampling_request_id,
             attempt_id: identity.physical_attempt_id,
-            retry_index,
             request_kind,
             connection_reused,
             measurements,
@@ -217,7 +213,6 @@ impl ModelAttemptGuard {
             physical_attempt_id = %physical_identity.physical_attempt_id,
             transport = "responses_websocket",
             outcome = ?outcome,
-            input_representation = self.measurements.selected_representation.map(SelectedInputRepresentation::as_str),
             diagnostics_available,
             prompt_context_categories = %local_prompt_context_categories,
             prompt_token_accounting_basis = "full_logical_prompt",
@@ -315,14 +310,11 @@ impl ModelAttemptGuard {
                     .and_then(|metadata| metadata.relevant_state_fingerprint.clone()),
                 sampling_request_id: self.sampling_request_id.clone(),
                 attempt_id: physical_identity.physical_attempt_id.clone(),
-                retry_index: self.retry_index,
                 outcome,
                 request_kind: self.request_kind,
                 connection_reused: self.connection_reused,
-                baseline_generation: self.measurements.baseline_generation,
                 provider_baseline: self.measurements.provider_baseline,
                 previous_response_id_present: self.measurements.previous_response_id_present,
-                local_projection_policy_active: self.measurements.local_projection_policy_active,
                 fresh_response_id_established,
                 input_tokens,
                 cached_input_tokens,

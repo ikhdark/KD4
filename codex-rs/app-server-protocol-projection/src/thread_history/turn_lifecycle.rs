@@ -21,8 +21,6 @@ pub fn turn_abort_status(reason: &TurnAbortReason) -> TurnStatus {
         TurnAbortReason::InternalError | TurnAbortReason::ProcessLost => TurnStatus::Failed,
         TurnAbortReason::Interrupted
         | TurnAbortReason::Replaced
-        | TurnAbortReason::ReviewEnded
-        | TurnAbortReason::BudgetLimited
         | TurnAbortReason::SessionShutdown => TurnStatus::Interrupted,
     }
 }
@@ -88,7 +86,7 @@ impl ThreadHistoryBuilder {
         if payload.turn_id.is_none() && payload.reason != TurnAbortReason::ProcessLost {
             self.implicit_raw_boundaries.inputs.clear();
         }
-        // Only an open occurrence may inherit an unscoped legacy abort.
+        // An abort that names no turn closes only an open occurrence.
         let index = match payload.turn_id.as_deref() {
             Some(id) => self.turn_index(id),
             None => self.current_turn.as_ref().filter(|pending| !pending.closed_by_abort)
@@ -212,23 +210,6 @@ impl ThreadHistoryBuilder {
             opened_explicitly,
             closed_by_abort: false,
             rollout_start_index: self.current_rollout_index,
-        }
-    }
-}
-
-impl ThreadHistoryBuilder {
-    pub(super) fn handle_imported_turn_closed(&mut self, payload: &codex_protocol::protocol::TurnCompleteEvent) {
-        if let Some(index) = self.close_turn(&payload.turn_id) {
-            // The stable wire status stays `completed`; completion facts
-            // the imported source never asserted remain absent.
-            let turn = &mut self.turns[index];
-            turn.status = TurnStatus::Completed;
-            turn.error = None;
-            turn.completed_at = None;
-            turn.duration_ms = None;
-            turn.timing = None;
-            turn.surfaced_result = None;
-            self.record_changed_turn(index);
         }
     }
 }

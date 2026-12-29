@@ -10,7 +10,7 @@ use ts_rs::TS;
 use crate::models::ResponseItem;
 
 /// Half-open positions in the active source history, not the original rollout.
-/// Null turn IDs explicitly preserve unknown ownership in older histories.
+/// A null turn ID is an item that no turn owns.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
 pub struct CompactionTurnRange {
     pub start_index: usize,
@@ -30,7 +30,7 @@ pub struct CompactionSummarySource {
     pub source_index: usize,
     pub item_id: Option<String>,
     pub sha256: String,
-    /// None for summaries predating provenance; never invent an ancestor.
+    /// None for a summary without its own provenance; never invent an ancestor.
     pub operation_id: Option<String>,
 }
 
@@ -63,20 +63,16 @@ pub struct CompactedItem {
     /// Replacement history carrying exactly one provider-native checkpoint.
     #[serde(deserialize_with = "deserialize_compaction_replacement")]
     pub replacement_history: Vec<ResponseItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provenance: Option<CompactionProvenance>,
+    pub provenance: CompactionProvenance,
     /// Monotonic position of this context window within the thread.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_number: Option<u64>,
+    pub window_number: u64,
     /// UUIDv7 identity of the first context window in this thread's window chain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_window_id: Option<String>,
+    pub first_window_id: String,
     /// UUIDv7 identity of the context window immediately before this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_window_id: Option<String>,
     /// UUIDv7 identity of this context window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_id: Option<String>,
+    pub window_id: String,
 }
 
 fn deserialize_compaction_replacement<'de, D>(

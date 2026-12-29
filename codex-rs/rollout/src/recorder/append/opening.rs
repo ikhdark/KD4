@@ -13,12 +13,16 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 use crate::compression;
+use crate::wire::decode_rollout_line;
+use crate::wire::is_unwritten_tail;
+use crate::wire::rollout_record_tag;
 use std::fs;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::time::Instant;
+use tracing::warn;
 use super::JsonlWriter;
 use super::super::RolloutRecorder;
 
@@ -79,10 +83,10 @@ pub(in crate::recorder) fn open_log_file_with_options(
     let mut options = std::fs::OpenOptions::new();
     options.read(true).append(true).create(create);
 
-    let mut file = options.open(&path)?;
+    let file = options.open(&path)?;
 
     if repair_tail {
-        let _ = ensure_rollout_is_newline_terminated(&mut file)?;
+        settle_rollout_tail(&path)?;
     }
     let locked_file = LockedRolloutFile {
         path: path.clone(),
@@ -99,7 +103,7 @@ pub(in crate::recorder) async fn open_rollout_for_append(path: &Path) -> std::io
     Ok((path, writer))
 }
 
-type AppendReplayIntegrity = (Option<ThreadId>, usize, usize, usize);
+type AppendReplayIntegrity = (Option<ThreadId>, usize, usize);
 
 pub(in crate::recorder) async fn open_rollout_for_append_with_replay<F>(
     path: &Path,
@@ -131,8 +135,7 @@ where
                 "outcome": if result.is_ok() { "ok" } else { "error" },
                 "total_ns": total_ns,
                 "parse_errors": integrity.map(|(_, errors, ..)| errors),
-                "partial_tail": integrity.map(|(_, _, partial, _)| partial),
-                "unresolved_payloads": integrity.map(|(_, _, _, unresolved)| unresolved),
+                "unresolved_payloads": integrity.map(|(_, _, unresolved)| unresolved),
                 "lock_ns": timing.lock.as_nanos(),
                 "preflight_ns": timing.preflight.as_nanos(),
                 "payload_candidates": timing.payload.candidates,
@@ -224,8 +227,8 @@ where
             if error.kind() == ErrorKind::InvalidData
                 && error.to_string() == crate::recorder::EMPTY_SESSION_FILE => None,
         result => {
-            let (id, errors, partial, unresolved, _) = result?;
-            Some((id, errors, partial, unresolved))
+            let (id, errors, unresolved, _) = result?;
+            Some((id, errors, unresolved))
         }
     };
     if let Some(expected) = expected_thread {
@@ -244,14 +247,14 @@ where
     let revision = timing.as_mut().and_then(|timing| timing.source_revision.take());
     let materialized = tokio::task::spawn_blocking(move || {
         let path = compression::materialize_rollout_for_append_locked(&path)?;
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
             .open(&path)?;
         // The existing preflight read and materialization share the byte lock.
         // A repaired final line no longer has the observed framing.
         let index_checkpoint = if checkpoint_recipient.is_none() {
-            ensure_rollout_is_newline_terminated(&mut file)?.zip(revision)
+            settle_rollout_tail(&path)?.zip(revision)
         } else {
             None
         };
@@ -276,20 +279,64 @@ where
     Ok((path, writer, integrity, write_lock))
 }
 
-/// Return the unmodified physical end only if the original framing survived.
-pub(in crate::recorder) fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::Result<Option<u64>> {
-    let len = file.metadata()?.len();
-    if len == 0 {
-        return Ok(Some(0));
-    }
+/// Make the next append start behind the last record that readers accept: remove what an
+/// interrupted append left, or end a complete last line. The caller holds the byte lock.
+/// Return the physical end only if the file already ended that way.
+pub(in crate::recorder) fn settle_rollout_tail(path: &Path) -> std::io::Result<Option<u64>> {
+    // Enough for the envelope that names the record type.
+    const RECORD_HEAD_BYTES: u64 = 1024;
 
-    file.seek(SeekFrom::End(-1))?;
-    let mut final_byte = [0];
-    file.read_exact(&mut final_byte)?;
-    if final_byte[0] != b'\n' {
-        file.write_all(b"\n")?;
-        file.flush()?;
-        return Ok(None);
+    // An append handle cannot truncate.
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut end = len;
+    let tail_start = line_start(&mut file, len)?;
+    let mut terminated = tail_start == len;
+    if !terminated {
+        let mut tail = Vec::new();
+        file.seek(SeekFrom::Start(tail_start))?;
+        file.read_to_end(&mut tail)?;
+        if is_unwritten_tail(&decode_rollout_line(tail)) {
+            end = tail_start;
+            terminated = true;
+        }
     }
-    Ok(Some(len))
+    let last_start = line_start(&mut file, end.saturating_sub(u64::from(terminated)))?;
+    let mut head = Vec::new();
+    file.seek(SeekFrom::Start(last_start))?;
+    (&mut file).take(RECORD_HEAD_BYTES.min(end - last_start)).read_to_end(&mut head)?;
+    // The writer appends a checkpoint together with the record after it.
+    if matches!(rollout_record_tag(&head), Some((b"compacted", _))) {
+        end = last_start;
+        terminated = true;
+    }
+    if end != len {
+        warn!(target: super::super::LOG_TARGET, path = %path.display(), bytes = len - end,
+            "removed an interrupted append from the end of the rollout");
+        file.set_len(end)?;
+    } else if !terminated {
+        file.seek(SeekFrom::Start(end))?;
+        file.write_all(b"\n")?;
+    } else {
+        return Ok(Some(len));
+    }
+    Ok(None)
+}
+
+/// Offset of the line that holds the last byte before `end`, or `end` behind a line ending.
+fn line_start(file: &mut File, end: u64) -> std::io::Result<u64> {
+    let mut buffer = [0; 8 * 1024];
+    let mut upper = end;
+    while upper != 0 {
+        let count = upper.min(buffer.len() as u64);
+        let lower = upper - count;
+        let chunk = &mut buffer[..count as usize];
+        file.seek(SeekFrom::Start(lower))?;
+        file.read_exact(chunk)?;
+        if let Some(index) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(lower + index as u64 + 1);
+        }
+        upper = lower;
+    }
+    Ok(0)
 }

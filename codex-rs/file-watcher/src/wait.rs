@@ -1,3 +1,5 @@
+//! Waits until a state check passes, repeating it whenever a watched path changes.
+
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
@@ -25,7 +27,7 @@ pub enum WaitOutcome {
 
 // Native registration and teardown can block. Keep both off async workers,
 // including when a cancelled setup finishes after its caller has gone away.
-pub struct Subscription {
+struct Subscription {
     handles: Option<(WatchRegistration, FileWatcherSubscriber)>,
     receiver: Receiver,
 }
@@ -48,7 +50,7 @@ impl Subscription {
     /// Install coverage before capturing a baseline. Events received during
     /// capture remain queued. This grants no filesystem read authority and
     /// does not make a multi-file baseline atomic.
-    pub async fn new(paths: Vec<WatchPath>) -> io::Result<Self> {
+    async fn new(paths: Vec<WatchPath>) -> io::Result<Self> {
         if paths.is_empty() || paths.iter().any(|path| !path.path.is_absolute()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -78,33 +80,10 @@ impl Subscription {
     /// A notification is only a reason to recheck authoritative state. In
     /// particular, rescan_required means paths may have been lost to overflow
     /// or degraded coverage, not that any particular file changed.
-    pub async fn recv(&mut self) -> io::Result<crate::FileWatcherEvent> {
+    async fn recv(&mut self) -> io::Result<crate::FileWatcherEvent> {
         self.receiver.recv().await.ok_or_else(|| io::Error::new(
             io::ErrorKind::BrokenPipe, "filesystem watcher closed",
         ))
-    }
-
-    /// Whether the shared watcher still has every native watch behind this
-    /// subscription installed. Read it after a rescan notification and before
-    /// rechecking authoritative state: losing coverage later publishes another
-    /// rescan notification, so a live answer followed by an unchanged recheck
-    /// leaves the subscription where a fresh one would be. A closed watcher or
-    /// a failed probe is reported as not live. The watcher locks can block
-    /// behind native registration, so the probe stays off async workers. The
-    /// returned future does not borrow this subscription.
-    pub fn coverage_live(&self) -> impl Future<Output = bool> + Send + 'static {
-        let probe = self
-            .handles
-            .as_ref()
-            .map(|(_, subscriber)| (Arc::clone(&subscriber.file_watcher), subscriber.id));
-        async move {
-            let Some((watcher, subscriber_id)) = probe else {
-                return false;
-            };
-            tokio::task::spawn_blocking(move || watcher.subscriber_coverage_live(subscriber_id))
-                .await
-                .unwrap_or(false)
-        }
     }
 }
 

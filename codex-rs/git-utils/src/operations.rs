@@ -9,11 +9,9 @@ use std::path::Path;
 use std::process::Command;
 
 pub(crate) use process::DEFAULT_GIT_OUTPUT_LIMIT;
-pub(crate) use process::GIT_COMMAND_TIMEOUT;
 pub(crate) use process::GIT_STDERR_LIMIT;
 pub(crate) use process::GitCommandControl;
 pub(crate) use process::run_git_output;
-pub(crate) use process::run_git_output_with_input;
 
 /// Variables that point Git at another repository or inject configuration.
 /// Callers that select a working directory must not inherit them. Explicit

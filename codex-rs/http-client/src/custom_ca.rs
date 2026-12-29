@@ -180,32 +180,10 @@ impl From<BuildCustomCaTransportError> for io::Error {
     }
 }
 
-/// Builds a rustls client config when a Codex custom CA bundle is configured.
-///
-/// When
-/// `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` selects a CA bundle, the returned config starts from
-/// the platform native roots and then adds the configured custom CA certificates. When no custom
-/// CA env var is set, this returns `Ok(None)` so websocket callers can keep using their ordinary
-/// default connector path.
-/// An empty SSL_CERT_FILE is rejected; unset it to select system roots.
-///
-/// Callers that let tungstenite build its default TLS connector directly bypass this policy
-/// entirely. That bug only shows up in environments where secure websocket traffic needs the same
-/// enterprise root CA bundle as HTTPS traffic.
-pub fn maybe_build_rustls_client_config_with_custom_ca()
--> Result<Option<Arc<ClientConfig>>, BuildCustomCaTransportError> {
-    validate_rustls_ca_environment(&ProcessEnv)?;
-    let Some(bundle) = ProcessEnv.configured_ca_bundle() else {
-        return Ok(None);
-    };
-    cached_rustls_client_config(Some(&bundle)).map(Some)
-}
-
 /// Builds a rustls client config using native roots and any configured Codex custom CA bundle.
 ///
-/// Unlike [`maybe_build_rustls_client_config_with_custom_ca`], this always returns a config. Use
-/// this when the caller must perform TLS itself instead of delegating default configuration to a
-/// transport library.
+/// Use this when the caller must perform TLS itself instead of delegating default configuration to
+/// a transport library.
 /// An empty SSL_CERT_FILE is rejected; unset it to select system roots.
 pub fn build_rustls_client_config_with_custom_ca()
 -> Result<Arc<ClientConfig>, BuildCustomCaTransportError> {

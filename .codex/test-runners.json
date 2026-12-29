@@ -29,9 +29,6 @@
       "prefixes": [
         [
           "fmt-check"
-        ],
-        [
-          "fmt-check-fast"
         ]
       ],
       "allow_extra_args": true,
@@ -46,9 +43,6 @@
       "prefixes": [
         [
           "clippy-lane"
-        ],
-        [
-          "lint-rust"
         ]
       ],
       "allow_extra_args": true,
@@ -97,9 +91,6 @@
       "prefixes": [
         [
           "cargo-lane"
-        ],
-        [
-          "cargo-lane-isolated-home"
         ]
       ],
       "allow_extra_args": true,

@@ -13,8 +13,6 @@ const COMMAND_FINGERPRINT_VERSION: &str = "v3";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct CommandAttemptKey {
-    tool_name: String,
-    environment_id: String,
     cwd: String,
     command: Vec<String>,
     execution_context: BTreeMap<String, String>,
@@ -31,14 +29,10 @@ impl CommandAttemptKey {
     }
 
     pub(crate) fn new(
-        tool_name: &str,
-        environment_id: &str,
         cwd: impl Into<String>,
         command: &[String],
     ) -> Self {
         Self {
-            tool_name: tool_name.to_string(),
-            environment_id: environment_id.to_string(),
             cwd: cwd.into(),
             command: command.to_vec(),
             execution_context: BTreeMap::new(),
@@ -46,18 +40,8 @@ impl CommandAttemptKey {
         }
     }
 
-
-
     pub(crate) fn with_environment_fingerprint(self, fingerprint: &str) -> Self {
         self.with_context_fingerprint("environment", fingerprint)
-    }
-
-    pub(crate) fn with_timeout_ms(self, timeout_ms: Option<u64>) -> Self {
-        self.with_context_fingerprint("timeout_ms", &timeout_ms)
-    }
-
-    pub(crate) fn with_sandbox_context<T: Serialize + ?Sized>(self, context: &T) -> Self {
-        self.with_context_fingerprint("sandbox", context)
     }
 
     pub(crate) fn with_permission_context<T: Serialize + ?Sized>(self, context: &T) -> Self {
@@ -96,8 +80,8 @@ impl CommandAttemptKey {
         })
     }
 
-    pub(crate) fn is_search_no_match(&self, exit_code: Option<i32>) -> bool {
-        exit_code == Some(1) && self.search_no_match_eligible
+    pub(crate) fn search_no_match_eligible(&self) -> bool {
+        self.search_no_match_eligible
     }
 
     pub(crate) fn fingerprint(&self) -> String {
@@ -132,19 +116,27 @@ fn fingerprint_value<T: Serialize + ?Sized>(value: &T) -> String {
     )
 }
 
-fn workspace_identity_hash(identity: &crate::git_workspace::WorkspaceEvidenceIdentity) -> String {
-    let bytes = match serde_json::to_vec(identity) {
-        Ok(bytes) => bytes,
-        Err(error) => unreachable!("workspace evidence identity must serialize: {error}"),
-    };
-    hex::encode(Sha256::digest(bytes))
+/// The repository that a workspace belongs to. It identifies native command
+/// attempts; it is no source freshness and no authority to reuse results.
+struct WorkspaceIdentity {
+    /// None for a workspace outside every repository.
+    repository_root: Option<PathBuf>,
+}
+
+impl WorkspaceIdentity {
+    fn hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        if let Some(root) = &self.repository_root {
+            hasher.update(root.as_os_str().as_encoded_bytes());
+        }
+        hex::encode(hasher.finalize())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct CommandRepositoryState {
     epoch: u64,
-    observed_workspace_identity: Option<(u64, crate::git_workspace::WorkspaceEvidenceIdentity)>,
-    observed_workspace_identity_hash: Option<(u64, String)>,
+    observed_workspace_identity: Option<(u64, WorkspaceIdentity)>,
     observed_turn_mutation_revisions: HashMap<String, u64>,
 }
 
@@ -160,7 +152,6 @@ impl CommandExecutionLedger {
         if delta == 0 { return; }
         state.repository.epoch = state.repository.epoch.saturating_add(delta);
         state.repository.observed_workspace_identity = None;
-        state.repository.observed_workspace_identity_hash = None;
     }
 
     pub(crate) async fn observe_repository_revision(
@@ -184,21 +175,20 @@ impl CommandExecutionLedger {
             }
             if state
                 .repository
-                .observed_workspace_identity_hash
+                .observed_workspace_identity
                 .as_ref()
                 .is_some_and(|(observed_epoch, _)| *observed_epoch == epoch)
             {
                 return epoch;
             }
         }
-        let Some(identity) = self
+        let Ok(repository_root) = self
             .workspace_cache
-            .command_receipt_workspace_identity(&self.workspace_cwd)
+            .resolve_workspace_root(&self.workspace_cwd)
             .await
         else {
             return epoch;
         };
-        let identity_hash = workspace_identity_hash(&identity);
         // Filesystem work never holds state, and a retired turn cannot
         // publish a late capture.
         let mut state = self.state.lock().await;
@@ -208,8 +198,8 @@ impl CommandExecutionLedger {
         {
             return state.repository.epoch;
         }
-        state.repository.observed_workspace_identity = Some((epoch, identity));
-        state.repository.observed_workspace_identity_hash = Some((epoch, identity_hash));
+        state.repository.observed_workspace_identity =
+            Some((epoch, WorkspaceIdentity { repository_root }));
         epoch
     }
 
@@ -217,10 +207,8 @@ impl CommandExecutionLedger {
         let command_root = if self.workspace_cwd != cwd {
             {
                 let state = self.state.lock().await;
-                let (epoch, _) = state.repository.observed_workspace_identity_hash.as_ref()?;
-                if *epoch != state.repository.epoch
-                    || state.repository.observed_workspace_identity.is_none()
-                {
+                let (epoch, _) = state.repository.observed_workspace_identity.as_ref()?;
+                if *epoch != state.repository.epoch {
                     return None;
                 }
             }
@@ -237,17 +225,13 @@ impl CommandExecutionLedger {
             None
         };
         let state = self.state.lock().await;
-        if let Some(root) = command_root {
-            let (_, identity) = state.repository.observed_workspace_identity.as_ref()?;
-            if identity.repository_root.as_deref() != root.to_str() {
-                return None;
-            }
-        }
-        let (epoch, identity_hash) = state.repository.observed_workspace_identity_hash.as_ref()?;
-        if *epoch != state.repository.epoch {
+        let (epoch, identity) = state.repository.observed_workspace_identity.as_ref()?;
+        if *epoch != state.repository.epoch
+            || command_root.is_some_and(|root| identity.repository_root.as_ref() != Some(&root))
+        {
             return None;
         }
-        Some(identity_hash.clone())
+        Some(identity.hash())
     }
 
     /// Candidate handles only, never evidence that results or consumed inputs
@@ -262,8 +246,7 @@ impl CommandExecutionLedger {
         let state = self.state.lock().await;
         state.process.running.iter().filter_map(|(id, running)| {
             let other = &running.key;
-            (key.environment_id == other.environment_id
-                && key.cwd == other.cwd
+            (key.cwd == other.cwd
                 && key.command == other.command
                 && other.execution_context.get("environment") == Some(environment))
                 .then_some((*id, running.incarnation))

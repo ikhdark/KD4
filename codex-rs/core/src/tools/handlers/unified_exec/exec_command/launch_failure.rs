@@ -1,10 +1,11 @@
 //! Owns which typed tool failure each unsuccessful launch reports to the model.
 
 use crate::FunctionCallError;
+use crate::tools::handlers::call_not_started;
 use crate::unified_exec::UnifiedExecError;
 
 pub(in crate::tools::handlers::unified_exec::exec_command) fn analysis_failure(stage: &str, error: impl std::fmt::Display) -> FunctionCallError {
-    crate::tools::handlers::unified_exec::exec_command::command_not_started(format!("command {stage} worker failed: {error}"))
+    call_not_started(format!("command {stage} worker failed: {error}"))
 }
 
 pub(in crate::tools::handlers::unified_exec::exec_command) fn exec_command_error_output(
@@ -60,7 +61,7 @@ pub(in crate::tools::handlers::unified_exec::exec_command) fn exec_command_error
             ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)
         }
         UnifiedExecError::ProcessCapacity { .. } if no_process_registered => {
-            return Err(crate::tools::handlers::unified_exec::exec_command::command_not_started(message));
+            return Err(call_not_started(message));
         }
         // The process owner cancelled before its launch boundary; nothing ran.
         UnifiedExecError::CancelledBeforeLaunch if no_process_registered => {

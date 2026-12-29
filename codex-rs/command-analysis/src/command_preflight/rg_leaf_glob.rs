@@ -45,10 +45,9 @@ pub(super) fn repair_powershell_rg_leaf_glob(
         cwd,
         /*rg_configured*/ true,
     )? else { return None; };
-    let argv = repaired.invocation.to_direct_argv()?;
+    let argv = repaired.invocation.direct_argv()?;
     let rewritten = powershell_invocation(invocation, &argv)?;
     Some(CommandPreflightOutcome {
-        validation_invocations: repaired.validation_invocations,
         repair_notice: Some(read_only_repair_notice(
             CommandPreflightIssueCode::RgLiteralGlobPath,
             invocation,
@@ -102,7 +101,7 @@ pub(super) fn resolve_rg_leaf_glob(
     cwd: &Path,
     rg_configured: bool,
 ) -> Option<LeafResolution> {
-    let argv = invocation.to_direct_argv()?;
+    let argv = invocation.direct_argv()?;
     if !argv.first().is_some_and(|program| is_rg_program(program))
         || lints::rg_glob_option_after_separator(&argv).is_some()
     {
@@ -207,7 +206,6 @@ pub(super) fn resolve_rg_leaf_glob(
         args: repaired_argv[1..].to_vec(),
     };
     Some(LeafResolution::Repair(CommandPreflightOutcome {
-        validation_invocations: vec![repaired.clone()],
         repair_notice: Some(read_only_repair_notice(
             CommandPreflightIssueCode::RgLiteralGlobPath,
             invocation,

@@ -7,7 +7,7 @@ use tracing::warn;
 
 use crate::tools::code_mode::ExecContext;
 
-// The runtime may spend two seconds draining already-issued notifications.
+// The runtime may spend two seconds draining nested calls that already started.
 // Give it time to commit the terminal response and retained output afterward;
 // matching that inner deadline races cleanup and discards recoverable evidence.
 const INTERRUPTED_CELL_TERMINATION_GRACE: Duration = Duration::from_secs(5);

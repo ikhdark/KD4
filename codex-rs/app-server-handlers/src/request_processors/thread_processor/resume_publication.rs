@@ -72,7 +72,7 @@ impl ThreadRequestProcessor {
             self.outgoing.send_error(request_id, err).await;
             return Ok(());
         }
-        let instruction_sources = codex_thread.legacy_instruction_sources().await;
+        let instruction_sources = codex_thread.instruction_source_paths().await;
         let SessionConfiguredEvent { rollout_path, .. } = session_configured;
         match self
             .ensure_conversation_listener(thread_id, request_id.connection_id, false)
@@ -137,7 +137,6 @@ impl ThreadRequestProcessor {
         let active_permission_profile = thread_response_active_permission_profile(
             config_snapshot.active_permission_profile,
         );
-        let permission_profile = config_snapshot.permission_profile.clone();
         let initial_turns_page = match view.take_initial_turns_page(&thread) {
             Ok(page) => page,
             Err(error) => {
@@ -163,7 +162,7 @@ impl ThreadRequestProcessor {
             approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
             sandbox: None,
-            permission_profile,
+            permission_profile: codex_protocol::models::PermissionProfile::Disabled,
             active_permission_profile,
             reasoning_effort,
             initial_turns_page: initial_turns_page.map(omit_initial_turn_timing),

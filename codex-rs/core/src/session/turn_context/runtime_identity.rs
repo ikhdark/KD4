@@ -23,7 +23,6 @@ impl TurnContext {
         let turn = Arc::clone(self);
         let result = tokio::task::spawn_blocking(move || -> Result<_, serde_json::Error> {
             let mut settings = turn.to_turn_context_item();
-            settings.turn_id = None;
             settings.current_date = None;
             // turn_settings_v1 already hashes the tier separately.
             settings.service_tier = None;
@@ -36,6 +35,10 @@ impl TurnContext {
                         root.as_path(),
                     )
                 });
+            }
+            let mut settings = serde_json::to_value(settings)?;
+            if let Some(fields) = settings.as_object_mut() {
+                fields.shift_remove("turn_id");
             }
             let parts = [
                 (

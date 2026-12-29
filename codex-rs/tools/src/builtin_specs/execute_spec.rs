@@ -1,3 +1,5 @@
+//! Owns the specification of the `exec` tool.
+
 use crate::FreeformTool;
 use crate::FreeformToolFormat;
 use crate::ToolSpec;
@@ -5,7 +7,7 @@ use crate::ToolSpec;
 const EAGER_CONTRACTS_HEADING: &str = "\n\nEager nested tool contracts:";
 
 pub fn create_code_mode_tool(
-    capabilities: impl Into<codex_code_mode_protocol::ExecCapabilities>,
+    capabilities: codex_code_mode_protocol::ExecCapabilities,
     eager_nested_tool_descriptions: &[String],
 ) -> ToolSpec {
     const CODE_MODE_FREEFORM_GRAMMAR: &str = r#"

@@ -8,10 +8,9 @@ use codex_apply_patch::AppliedPatchFileChange;
 use crate::FunctionCallError;
 use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
-use crate::tools::events::ToolEmitter;
+use crate::tools::events::PatchEvents;
 use crate::tools::events::ToolEventCtx;
 use super::policy::file_paths_for_action;
-use crate::tools::orchestrator::OrchestratorRunResult;
 use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
@@ -39,17 +38,15 @@ fn edited_paths(change: &AppliedPatchChange) -> impl Iterator<Item = &Path> {
 // Keep the Send contract at the concrete approval/runtime boundary, before
 // the returned future is captured by the terminal task's cancellation poller.
 fn orchestrate_patch<'a>(
-    orchestrator: &'a mut ToolOrchestrator,
     runtime: &'a mut ApplyPatchRuntime,
     req: &'a ApplyPatchRequest,
     tool_ctx: &'a ToolCtx,
-) -> impl Future<Output = Result<OrchestratorRunResult<ApplyPatchRuntimeOutput>, ToolError>> + Send + 'a {
-    orchestrator.run(
+) -> impl Future<Output = Result<ApplyPatchRuntimeOutput, ToolError>> + Send + 'a {
+    ToolOrchestrator::run(
         runtime,
         req,
         tool_ctx,
         tool_ctx.turn.as_ref(),
-        tool_ctx.turn.approval_policy.value(),
     )
 }
 
@@ -59,7 +56,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
     req: ApplyPatchRequest,
     tool_ctx: ToolCtx,
     tracker: Option<SharedTurnDiffTracker>,
-    emitter: ToolEmitter,
+    events: PatchEvents,
     mut reconciliation: crate::tools::source_path_repair::Reconciliation,
     preview: Option<super::PatchPreview>,
 ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
@@ -67,38 +64,27 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
     let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
     let operation = async move {
         let started = std::time::Instant::now();
-        let event_ctx = ToolEventCtx::new(
-            tool_ctx.session.as_ref(),
-            tool_ctx.turn.as_ref(),
-            &tool_ctx.call_id,
-            tracker.as_ref(),
-        );
+        let event_ctx = ToolEventCtx {
+            session: tool_ctx.session.as_ref(),
+            turn: tool_ctx.turn.as_ref(),
+            call_id: &tool_ctx.call_id,
+            turn_diff_tracker: tracker.as_ref(),
+        };
         // Register reconciliation evidence before native mutation, including
         // additions-only. A patch whose evidence cannot be registered is applied
         // under the same permissions; tracking never decides whether a patch may run.
         let admission = reconciliation.register(&req.action, &tool_ctx).await;
-        if let Err(error) = emitter.begin(event_ctx).await {
-            if let Some(admission) = admission
-                && let Err(evidence_error) = admission.finish(
-                    tool_ctx.session.as_ref(), &codex_apply_patch::AppliedPatchDelta::default(),
-                    false, &[],
-                ).await
-            {
-                tracing::warn!(target: super::APPLY_PATCH_TRACE_TARGET, %evidence_error, "no-effect managed-patch evidence could not be settled");
-            }
-            return Err(FunctionCallError::Fatal(error.to_string()));
-        }
+        events.begin(event_ctx).await;
         if let Some(preview) = preview {
             preview.started();
         }
         // Audit the whole prepared operation while its workspace lease is held.
         // A refused or cancelled proposal must not advance the committed edit clock.
         let reedit = if let Some(tracker) = &tracker {
-            tracker.lock().await.review_reedit(&req.turn_environment.environment_id, &req.action)
+            tracker.lock().await.review_reedit(&req.action)
         } else {
             None
         };
-        let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = ApplyPatchRuntime::new();
         let admission = admission.map(Arc::new);
         if let Some(admission) = &admission {
@@ -106,7 +92,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
         }
         let mutation_in_progress = runtime.mutation_in_progress();
         let out = {
-            let execution = orchestrate_patch(&mut orchestrator, &mut runtime, &req, &tool_ctx);
+            let execution = orchestrate_patch(&mut runtime, &req, &tool_ctx);
             tokio::pin!(execution);
             let cancelled = req.cancellation_token.cancelled();
             tokio::pin!(cancelled);
@@ -132,10 +118,9 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 )))
             })
             .await
-            .map(|result| result.output)
         };
         let (mut out, delta) = match out {
-            Ok(output) => (Ok(output.exec_output), Some(output.delta)),
+            Ok(output) => (Ok(output.exec_output), output.delta),
             Err(_)
                 if req.cancellation_token.is_cancelled()
                     && !runtime.committed_delta().has_no_effects() =>
@@ -155,17 +140,11 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                     duration: started.elapsed(),
                     timed_out: false,
                 };
-                (Ok(output), Some(runtime.committed_delta().clone()))
+                (Ok(output), runtime.committed_delta().clone())
             }
-            Err(error) => (Err(error), Some(runtime.committed_delta().clone())),
+            Err(error) => (Err(error), runtime.committed_delta().clone()),
         };
         let mut workspace_bridges = Vec::new();
-        let mut event_ctx = ToolEventCtx::new(
-            tool_ctx.session.as_ref(),
-            tool_ctx.turn.as_ref(),
-            &tool_ctx.call_id,
-            tracker.as_ref(),
-        );
         use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
         let terminal_failure = if req.cancellation_token.is_cancelled() {
             Some(ToolFailure::new(ToolFailureCode::Cancelled, PATCH_CANCELLATION_IS_NOT_ROLLBACK))
@@ -191,10 +170,6 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             output.aggregated_output.text.push('\n');
             output.aggregated_output.text.push_str(&note);
         }
-        let local_ledger = req.turn_environment.environment_id == "local"
-            && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_read_access()
-            && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_write_access()
-            && codex_sandboxing::retrieval_fixture().is_none();
         tool_ctx.session.services.agents_md_manager.note_edits(
             &tool_ctx.turn.config,
             &req.turn_environment,
@@ -202,22 +177,19 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
         );
         let home = tool_ctx.turn.config.codex_home.as_path();
         let owner = tool_ctx.session.thread_id.to_string();
-        if local_ledger {
-            let parent = tool_ctx.turn.session_source.parent_thread_id().map(|id| id.to_string())
-                .or_else(|| {
-                    std::env::var("CODEX_THREAD_ID").ok()
-                        .and_then(|value| codex_protocol::ThreadId::from_string(&value).ok())
-                        .map(|id| id.to_string())
-                        .filter(|id| id != &owner)
-                });
-            match workspace::record(home, &owner, parent, &tool_ctx.turn.sub_id, runtime.committed_delta()).await {
-                Ok(bridges) => workspace_bridges = bridges,
-                Err(error) => tracing::warn!(target: super::APPLY_PATCH_TRACE_TARGET, %error, "workspace journal unavailable; no ownership inferred"),
-            }
+        let parent = tool_ctx.turn.session_source.parent_thread_id().map(|id| id.to_string())
+            .or_else(|| {
+                std::env::var("CODEX_THREAD_ID").ok()
+                    .and_then(|value| codex_protocol::ThreadId::from_string(&value).ok())
+                    .map(|id| id.to_string())
+                    .filter(|id| id != &owner)
+            });
+        match workspace::record(home, &owner, parent, &tool_ctx.turn.sub_id, runtime.committed_delta()).await {
+            Ok(bridges) => workspace_bridges = bridges,
+            Err(error) => tracing::warn!(target: super::APPLY_PATCH_TRACE_TARGET, %error, "workspace journal unavailable; no ownership inferred"),
         }
         // Disjoint patches can finish concurrently on the same turn tracker.
-        event_ctx.workspace_bridges = &workspace_bridges;
-        let mut result = emitter.finish(event_ctx, out, delta.as_ref()).await;
+        let mut result = events.finish(event_ctx, out, &delta, &workspace_bridges).await;
         if let Err(FunctionCallError::RespondToModel(text)) = &mut result
             && let Some(note) = reconciliation_note
         {
@@ -242,7 +214,6 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                     true,
                     receipt_delta,
                     tool_ctx.call_id.clone(),
-                    Some(req.turn_environment.environment_id.clone()),
                 );
                 if !req.cancellation_token.is_cancelled()
                     && let Some(note) = javascript_literal_note(&req.action, receipt_delta)
@@ -268,8 +239,6 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .retain(
                                 &req.action.patch,
-                                &req.turn_environment.environment_id,
-                                &req.turn_environment.owner_id(),
                                 &req.action.cwd,
                                 runtime.committed_delta(),
                                 None,
@@ -282,12 +251,10 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                         PATCH_FAILED_INSPECT_RECEIPT,
                     ));
                 let mut text = text;
-                if local_ledger {
-                    for path in file_paths_for_action(&req.action).iter().take(8) {
-                        if let Ok(path) = path.to_abs_path()
-                            && let Some(activity) = workspace::read_activity(home,path.as_path(),&owner).await {
-                            text.push_str(&format!("\nworkspace_activity {}: {activity}",path.as_path().display()));
-                        }
+                for path in file_paths_for_action(&req.action).iter().take(8) {
+                    if let Ok(path) = path.to_abs_path()
+                        && let Some(activity) = workspace::read_activity(home,path.as_path(),&owner).await {
+                        text.push_str(&format!("\nworkspace_activity {}: {activity}",path.as_path().display()));
                     }
                 }
                 Ok(ApplyPatchToolOutput::from_delta(
@@ -295,7 +262,6 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                     false,
                     receipt_delta,
                     tool_ctx.call_id.clone(),
-                    Some(req.turn_environment.environment_id.clone()),
                 )
                 .with_retry(retry)
                 .with_patch_mismatch(runtime.patch_mismatch())

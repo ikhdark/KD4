@@ -59,7 +59,7 @@ pub(super) fn try_project(line: &str, authenticated_body: &[u8]) -> Option<Value
     Some(result)
 }
 
-// Absence selects the legacy format; a present field must be a manifest, not null.
+// Absence selects the plain format; a present field must be a manifest, not null.
 fn deserialize_present_chunks<'de, D>(
     parser: D,
 ) -> Result<Option<Vec<replay_chunks::Block>>, D::Error>

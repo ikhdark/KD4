@@ -6,20 +6,6 @@ use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum ModelRerouteReason {
-    HighRiskCyberActivity,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct ModelRerouteEvent {
-    pub from_model: String,
-    pub to_model: String,
-    pub reason: ModelRerouteReason,
-}
-
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]

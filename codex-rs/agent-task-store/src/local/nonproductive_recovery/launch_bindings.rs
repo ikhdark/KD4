@@ -21,8 +21,8 @@ pub(super) async fn delete_provisional_binding_tx(
 }
 
 impl LocalAgentTaskStore {
-    /// Retired launches cannot be sealed by this build. Current launches
-    /// qualify only after rollback sealed abandonment but lost the unbind.
+    /// A launch qualifies only after rollback sealed its abandonment but lost
+    /// the unbind.
     pub async fn release_stale_launch_bindings<F>(
         &self,
         root: &str,
@@ -37,7 +37,6 @@ impl LocalAgentTaskStore {
         let now = comparison_now();
         let cutoff = encode(&(now - chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)))?;
         let as_of = encode(&now)?;
-        let active = encode(&AttemptState::Active)?;
         let abandoned = encode(&AttemptState::Abandoned)?;
         let stale = |path: Option<String>| {
             sqlx::query_as::<_, (String, String, String, Option<String>)>(
@@ -50,13 +49,10 @@ impl LocalAgentTaskStore {
                  WHERE b.root_session_id = ? AND (? IS NULL OR b.agent_path = ?)
                    AND b.thread_id IS NULL
                    AND CASE WHEN json_valid(a.body_json)
-                            THEN json_type(a.body_json, '$.assignment_record_version') = 'integer'
-                             AND (json_extract(a.body_json, '$.assignment_record_version') = ?
-                               OR (json_extract(a.body_json, '$.assignment_record_version') = ? AND t.state = ?))
+                            THEN json_extract(a.body_json, '$.assignment_record_version') = ?
                             ELSE 0 END
                    AND t.ordinal = (SELECT MAX(ordinal) FROM attempts WHERE assignment_id = b.assignment_id)
-                   AND ((t.state = ? AND t.sealed_at IS NULL AND w.state = ?)
-                     OR (t.state = ? AND t.sealed_at IS NOT NULL AND w.state = ?))
+                   AND t.state = ? AND t.sealed_at IS NOT NULL AND w.state = ?
                    AND julianday(json_extract(b.updated_at, '$')) <= julianday(json_extract(?, '$'))
                    AND julianday(json_extract(w.last_progress_at, '$')) <= julianday(json_extract(?, '$'))
                    AND (w.lease_expires_at IS NULL
@@ -65,11 +61,7 @@ impl LocalAgentTaskStore {
             .bind(root)
             .bind(path.clone())
             .bind(path)
-            .bind(RETIRED_ASSIGNMENT_RECORD_VERSION)
             .bind(ASSIGNMENT_RECORD_VERSION)
-            .bind(&abandoned)
-            .bind(&active)
-            .bind(WorkspaceActorState::Active.as_str())
             .bind(&abandoned)
             .bind(WorkspaceActorState::Terminal.as_str())
             .bind(&cutoff)
@@ -91,8 +83,7 @@ impl LocalAgentTaskStore {
             let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             let current = stale(Some(path.clone())).fetch_optional(&mut *transaction).await?;
             if current.as_ref() == Some(&candidate)
-                && !retained_terminal_exists_tx(&mut transaction, attempt, None).await?
-                && active_validation_leases_tx(&mut transaction, attempt, now).await? == 0
+                && !retained_terminal_exists_tx(&mut transaction, attempt).await?
             {
                 sqlx::query(
                     "INSERT INTO released_launch_bindings

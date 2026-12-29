@@ -1,26 +1,24 @@
-//! Decode tool signals and derive stable outcome and validation evidence.
+//! Decode tool signals and derive stable outcome evidence.
 
 use std::borrow::Cow;
 
 use codex_config::schema::canonicalize as canonicalize_json;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::plan_tool::PlanUpdateEffect;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
-use codex_tools::ToolOutputSkipDisposition;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::plan_store::PlanUpdateEffect;
+use crate::tools::context::CheckFailure;
 use crate::unified_exec::process_inventory::ProcessWaitStatus;
 
 use super::AuthoritativeWaitDisposition;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
-use crate::tool_history::SourceDependencyV1;
-use std::collections::BTreeSet;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::tool_name_matches;
 
@@ -49,17 +47,12 @@ impl SamplingToolOutcome {
         Self {
             ordinal,
             kind,
-            skip_disposition: outcome_context.skip_disposition,
-            compilation_evidence_reused: signal
-                .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
+            blocks_required_operation: outcome_context.blocks_required_operation,
             plan: plan.filter(|_| !refused),
             verification_gap: signal.is_some_and(|value| is_plan_update(value) && value["verification_gap"] == true),
             plan_status_revision: signal
-                .filter(|signal| is_plan_update(signal))
-                .filter(|signal| {
-                    signal["effect"] == PlanUpdateEffect::StatusOnly.as_str()
-                        && signal["no_progress"] != true
-                })
+                .filter(|signal| is_plan_update(signal)
+                    && signal["effect"] == serde_json::json!(PlanUpdateEffect::StatusOnly))
                 .and_then(|signal| signal["revision"].as_str())
                 .map(str::to_owned),
             quiet_code_mode_result: signal.is_some_and(|signal| signal["quiet_code_mode_result"] == true),
@@ -81,8 +74,7 @@ impl SamplingToolOutcome {
                 .and_then(|signal| signal.get("nested_ordinal"))
                 .and_then(Value::as_u64)
                 .is_some(),
-            tests_executed: signal.is_some_and(|signal| signal["command_validation"]["tests"] == true),
-            validation_failure_excerpt: None,
+            check_failure: signal.and_then(crate::tools::context::check_failure_in),
             command_log_capture_incomplete: signal
                 .is_some_and(|signal| signal["command_log_capture_incomplete"] == true),
             process_observation_progress: signal
@@ -98,8 +90,6 @@ impl SamplingToolOutcome {
                 })
                 .filter_map(serialized_evidence_identity)
                 .collect(),
-            validation_mutation_revision: signal
-                .and_then(|signal| signal["validation_mutation_revision"].as_u64()),
             background_process_id: signal
                 .and_then(|signal| signal["background_process_id"].as_u64()),
             observed_process_id: signal.and_then(|signal| signal["observed_process_id"].as_u64()),
@@ -111,23 +101,12 @@ impl SamplingToolOutcome {
         }
     }
 
-    pub(super) fn plain(ordinal: u64, kind: SamplingToolOutcomeKind, plan: Option<UpdatePlanArgs>) -> Self {
-        let outcome = match kind {
-            SamplingToolOutcomeKind::Success => ToolOutputOutcome::Success,
-            SamplingToolOutcomeKind::Yielded => ToolOutputOutcome::Yielded,
-            SamplingToolOutcomeKind::Timeout => ToolOutputOutcome::TimedOut,
-            SamplingToolOutcomeKind::Skipped => ToolOutputOutcome::Skipped,
-            SamplingToolOutcomeKind::Failure
-            | SamplingToolOutcomeKind::Blocked
-            | SamplingToolOutcomeKind::Unknown
-            | SamplingToolOutcomeKind::RecoverableCancellation => ToolOutputOutcome::Failure,
-        };
-        let mut sampling_outcome =
-            Self::from_signal(ordinal, ToolOutputOutcomeContext::new(outcome), plan, None);
-        // A plain outcome has already been classified by its caller. Preserve
-        // distinctions that cannot be reconstructed from the coarse protocol
-        // outcome alone (blocked and recoverable cancellation both serialize
-        // as generic failures).
+    /// A failure that its caller has already classified. A blocked call
+    /// serializes as a generic failure, so `kind` keeps the distinction.
+    pub(super) fn plain(ordinal: u64, kind: SamplingToolOutcomeKind) -> Self {
+        let mut sampling_outcome = Self::from_signal(
+            ordinal, ToolOutputOutcomeContext::new(ToolOutputOutcome::Failure), None, None,
+        );
         sampling_outcome.kind = kind;
         sampling_outcome
     }
@@ -143,25 +122,22 @@ impl SamplingToolOutcome {
     }
 
     pub(super) fn is_failure_evidence(&self) -> bool {
-        outcome_reopens_failure_evidence(self.kind, self.skip_disposition)
-    }
-}
-
-fn outcome_reopens_failure_evidence(
-    kind: SamplingToolOutcomeKind,
-    skip_disposition: Option<ToolOutputSkipDisposition>,
-) -> bool {
-    match kind {
-        SamplingToolOutcomeKind::Success
-        | SamplingToolOutcomeKind::Yielded
-        | SamplingToolOutcomeKind::Unknown => false,
-        SamplingToolOutcomeKind::Skipped => {
-            skip_disposition == Some(ToolOutputSkipDisposition::BlockingRequiredOperation)
+        match self.kind {
+            SamplingToolOutcomeKind::Success
+            | SamplingToolOutcomeKind::Yielded
+            | SamplingToolOutcomeKind::Unknown => false,
+            SamplingToolOutcomeKind::Skipped => self.blocks_required_operation,
+            SamplingToolOutcomeKind::Failure
+            | SamplingToolOutcomeKind::Blocked
+            | SamplingToolOutcomeKind::Timeout
+            | SamplingToolOutcomeKind::RecoverableCancellation => true,
         }
-        SamplingToolOutcomeKind::Failure
-        | SamplingToolOutcomeKind::Blocked
-        | SamplingToolOutcomeKind::Timeout
-        | SamplingToolOutcomeKind::RecoverableCancellation => true,
+    }
+
+    /// A search miss, a rejected patch or a repeated diagnosis does not show that an earlier
+    /// edit needs correction.
+    pub(super) fn is_fresh_failure(&self) -> bool {
+        !self.failure_diagnosis_reused && !self.failure_repeats_unchanged_attempt
     }
 }
 
@@ -261,7 +237,7 @@ fn failure_recovery_from_value(value: &Value) -> Option<Value> {
 
 pub(super) fn unstructured_failure_recovery(text: &str) -> Value {
     serde_json::json!({
-        "blocker": bounded_validation_detail(text),
+        "blocker": bounded_detail(text),
         "supported_alternative": null,
         "recovery_evidence": NO_STRUCTURED_RECOVERY,
     })
@@ -299,29 +275,7 @@ pub(super) fn value_evidence_identity(value: &Value) -> Option<String> {
     serialized_evidence_identity(&canonicalize_json(value))
 }
 
-pub(super) fn validation_command_label(argv: &[Value]) -> Option<String> {
-    let (program, args) = argv.split_first()?;
-    let program = std::path::Path::new(program.as_str()?).file_name()?.to_str()?;
-    // Shell payloads can be multiline or encoded. Name the launcher without
-    // copying the script, environment, or raw execution context into the notice.
-    match program.to_ascii_lowercase().as_str() {
-        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => return Some("PowerShell command".into()),
-        "cmd" | "cmd.exe" => return Some("Command Prompt command".into()),
-        _ => {}
-    }
-    let mut label = program.to_string();
-    for arg in args.iter().map_while(Value::as_str) {
-        if arg == "--" || arg.contains(['\n', '\r']) || label.len() + arg.len() > 124 {
-            label.push_str(" …");
-            break;
-        }
-        label.push(' ');
-        label.push_str(arg);
-    }
-    Some(label)
-}
-
-pub(super) fn bounded_validation_detail(text: &str) -> String {
+fn bounded_detail(text: &str) -> String {
     let mut end = text.len().min(1024);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -331,42 +285,6 @@ pub(super) fn bounded_validation_detail(text: &str) -> String {
         detail.push('…');
     }
     detail
-}
-
-pub(super) fn validation_failure_excerpt(value: &Value) -> Option<String> {
-    let texts = ["stderr", "error", "output", "message"]
-        .into_iter()
-        .filter_map(|key| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-        })
-        .collect::<Vec<_>>();
-    // Reuse the command owner's diagnostic classifier before bounding text;
-    // dependency build chatter must not crowd out the primary failure.
-    let diagnostic = texts.iter().find_map(|text| {
-        let mut lines = text.lines();
-        let primary = lines.find(|line| codex_command_analysis::shell_output_summary::is_critical_output_line(line))?;
-        Some(std::iter::once(primary).chain(lines.take(3)).collect::<Vec<_>>().join("\n"))
-    });
-    let excerpt = diagnostic.as_deref().or_else(|| texts.first().copied()).map(bounded_validation_detail)
-        .map(|text| match value.get("exit_code").and_then(Value::as_i64) {
-            Some(code) => format!("exit {code}; {text}"),
-            None => text,
-        });
-    // Name where the complete output is, so it is read rather than sought
-    // through a guessed status tool (audit 2026-10-22 #29).
-    let artifact = value
-        .get("raw_output_artifact_id")
-        .and_then(Value::as_str)
-        .or_else(|| value.get("output_reference")?.get("artifact_id")?.as_str())
-        .filter(|id| !id.is_empty())
-        .map(|id| format!("full output: read_tool_output artifact_id {id}"));
-    match (excerpt, artifact) {
-        (Some(excerpt), Some(artifact)) => Some(format!("{excerpt}; {artifact}")),
-        (excerpt, artifact) => excerpt.or(artifact),
-    }
 }
 
 fn value_failure_is_terminal(value: &Value) -> bool {
@@ -463,8 +381,7 @@ impl SamplingToolOutcomeKind {
 pub(super) struct SamplingToolOutcome {
     pub(super) ordinal: u64,
     pub(super) kind: SamplingToolOutcomeKind,
-    skip_disposition: Option<ToolOutputSkipDisposition>,
-    pub(super) compilation_evidence_reused: bool,
+    blocks_required_operation: bool,
     pub(super) plan: Option<UpdatePlanArgs>,
     pub(super) plan_status_revision: Option<String>,
     pub(super) verification_gap: bool,
@@ -484,13 +401,11 @@ pub(super) struct SamplingToolOutcome {
     pub(super) scoped_wait_recovery: bool,
     pub(super) code_mode_cell_id: Option<String>,
     pub(super) wraps_nested_terminal: bool,
-    pub(super) tests_executed: bool,
-    pub(super) validation_failure_excerpt: Option<String>,
+    pub(super) check_failure: Option<CheckFailure>,
     pub(super) command_log_capture_incomplete: bool,
     pub(super) process_observation_progress: bool,
     /// Per-handle observations from a settled group, never proof of collection.
     pub(super) settled_process_wait: Vec<String>,
-    pub(super) validation_mutation_revision: Option<u64>,
     pub(super) background_process_id: Option<u64>,
     pub(super) observed_process_id: Option<u64>,
     pub(super) collected_command_passed: Option<bool>,
@@ -498,25 +413,18 @@ pub(super) struct SamplingToolOutcome {
     pub(super) owner_wait_terminal: bool,
 }
 
-/// Bind validation settlement to a command owner's definitive collection, never
-/// to successful status/event subscriptions, input acknowledgements or stale handles.
-pub(crate) fn validation_scope_signal(
+/// Binds the result of a launch to its definitive collection, never to successful
+/// status/event subscriptions, input acknowledgements or stale handles.
+pub(crate) fn collection_signal(
     tool_name: &ToolName,
     payload: &ToolPayload,
     signal: Option<Value>,
-    _dependencies: Option<&BTreeSet<SourceDependencyV1>>,
-    _default_cwd: &std::path::Path,
-    _environment_id: &str,
 ) -> Option<Value> {
     if !tool_name_matches(tool_name, "write_stdin") {
         return signal;
     }
     let mut signal = signal?;
-    // A collection may carry the original command's public validation
-    // metadata, but cannot register a fresh launch (even across turns).
-    if let Some(fields) = signal.as_object_mut() {
-        fields.remove("command_validation");
-    }
+    crate::tools::context::detach_checks(&mut signal);
     if signal["collected_command_passed"].is_boolean()
         && let Some(process_id) = canonical_tool_action(payload).value["session_id"].as_u64()
     {

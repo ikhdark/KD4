@@ -13,9 +13,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::ManagedRootProcess;
-#[cfg(windows)]
 use super::WINDOWS_PROCESS_OPERATION_TIMEOUT;
-#[cfg(windows)]
 use super::run_windows_process_operation_before;
 
 const MANAGED_ROOT_WARNING_THRESHOLD: usize = 384;
@@ -36,17 +34,11 @@ static ADMISSION_RECLAIM_PERMIT: OnceLock<tokio::sync::Semaphore> = OnceLock::ne
 pub(super) enum RootCustody {
     Preparing,
     Reserved,
-    #[cfg(windows)]
     Attaching,
-    #[cfg(windows)]
     Contained,
-    #[cfg(windows)]
     RootExited,
-    #[cfg(windows)]
     ReplayControlCloned,
-    #[cfg(windows)]
     CleanupWait,
-    #[cfg(windows)]
     CleanupReconciliation,
 }
 
@@ -66,17 +58,11 @@ impl AdmissionEvent {
         match self {
             Self::Custody(RootCustody::Preparing) => "reserved",
             Self::Custody(RootCustody::Reserved) => "ready",
-            #[cfg(windows)]
             Self::Custody(RootCustody::Attaching) => "attach_started",
-            #[cfg(windows)]
             Self::Custody(RootCustody::Contained) => "contained",
-            #[cfg(windows)]
             Self::Custody(RootCustody::RootExited) => "root_exited",
-            #[cfg(windows)]
             Self::Custody(RootCustody::ReplayControlCloned) => "replay_control_cloned",
-            #[cfg(windows)]
             Self::Custody(RootCustody::CleanupWait) => "cleanup_wait",
-            #[cfg(windows)]
             Self::Custody(RootCustody::CleanupReconciliation) => "cleanup_reconciliation",
             Self::AtLimit => "at_limit",
             Self::Released => "released",
@@ -90,7 +76,6 @@ impl AdmissionEvent {
 }
 
 struct AdmissionObserver {
-    sample_at: usize,
     roots: BTreeMap<u64, RootCustody>,
     sequence: usize,
     samples: usize,
@@ -101,14 +86,7 @@ fn admission_observer() -> std::sync::MutexGuard<'static, AdmissionObserver> {
     static OBSERVER: OnceLock<Mutex<AdmissionObserver>> = OnceLock::new();
     OBSERVER
         .get_or_init(|| {
-            // The override tunes the census threshold, never admission or log filtering.
-            let sample_at = std::env::var("CODEX_MANAGED_ROOT_OBSERVE_AT")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .filter(|sample_at| (1..=MANAGED_ROOT_LIMIT).contains(sample_at))
-                .unwrap_or(MANAGED_ROOT_WARNING_THRESHOLD);
             Mutex::new(AdmissionObserver {
-                sample_at,
                 roots: BTreeMap::new(),
                 sequence: 0,
                 samples: 0,
@@ -225,7 +203,7 @@ impl AdmissionReservation {
         let count = current + 1;
         let stage = RootCustody::Preparing;
         observer.roots.insert(id, stage);
-        let census = count >= observer.sample_at && observer.samples < ADMISSION_CENSUS_LIMIT;
+        let census = count >= MANAGED_ROOT_WARNING_THRESHOLD && observer.samples < ADMISSION_CENSUS_LIMIT;
         if census {
             observer.samples += 1;
         }
@@ -369,20 +347,15 @@ impl ManagedRootProcess {
 
     /// Reserve one of the process-wide managed-root slots before spawning.
     pub fn reserve() -> io::Result<Self> {
-        Self::reserve_inner(None, None)
+        Self::reserve_inner_checked(None, None, || Ok(()))
     }
 
     /// Contain a short probe that must also run while every slot is taken.
-    #[cfg(windows)]
     pub(crate) fn contain_uncharged() -> io::Result<Self> {
         Ok(Self {
             admission: AdmissionReservation::uncharged(),
             job: Arc::new(crate::win::JobObject::create_contained()?),
         })
-    }
-
-    fn reserve_inner(reclaim_id: Option<u64>, deadline: Option<Instant>) -> io::Result<Self> {
-        Self::reserve_inner_checked(reclaim_id, deadline, || Ok(()))
     }
 
     fn reserve_inner_checked(
@@ -392,7 +365,6 @@ impl ManagedRootProcess {
     ) -> io::Result<Self> {
         let admission = AdmissionReservation::acquire(reclaim_id, deadline)?;
         before_native_setup()?;
-        #[cfg(windows)]
         let job = {
             // Admission observation can take time. Do not begin native setup if the
             // cutoff passed after the charge; the owned reservation unwinds it.
@@ -407,7 +379,6 @@ impl ManagedRootProcess {
         admission.observe(RootCustody::Reserved);
         Ok(Self {
             admission,
-            #[cfg(windows)]
             job: Arc::new(job),
         })
     }
@@ -415,42 +386,31 @@ impl ManagedRootProcess {
     /// Reserve a root, attempting one deadline-bounded serialized cross-layer
     /// reclaim pass before rejecting a launch at the hard limit.
     pub async fn reserve_with_reclaim() -> io::Result<Self> {
-        Self::reserve_with_reclaim_timeout(MANAGED_ROOT_RECLAIM_TIMEOUT, None).await
+        Self::reserve_with_reclaim_until(None).await
     }
 
     /// Apply the caller's absolute cutoff to every capacity attempt and to
     /// starting Job creation. The caller still bounds its own wait; native
     /// operations already started cannot be interrupted by this cutoff.
-    #[cfg(windows)]
     pub async fn reserve_with_reclaim_before(deadline: Instant) -> io::Result<Self> {
-        Self::reserve_with_reclaim_timeout(MANAGED_ROOT_RECLAIM_TIMEOUT, Some(deadline)).await
+        Self::reserve_with_reclaim_until(Some(deadline)).await
     }
 
     async fn reserve_on_worker(
         reclaim_id: Option<u64>,
         deadline: Option<Instant>,
     ) -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            let operation_deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
-            let operation_deadline = deadline.map_or(operation_deadline, |deadline| {
-                deadline.min(operation_deadline)
-            });
-            run_windows_process_operation_before(operation_deadline, move |operation| {
-                Self::reserve_inner_checked(reclaim_id, Some(operation_deadline), || operation.check())
-            })
-            .await
-        }
-        #[cfg(not(windows))]
-        {
-            Self::reserve_inner(reclaim_id, deadline)
-        }
+        let operation_deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
+        let operation_deadline = deadline.map_or(operation_deadline, |deadline| {
+            deadline.min(operation_deadline)
+        });
+        run_windows_process_operation_before(operation_deadline, move |operation| {
+            Self::reserve_inner_checked(reclaim_id, Some(operation_deadline), || operation.check())
+        })
+        .await
     }
 
-    async fn reserve_with_reclaim_timeout(
-        reclaim_timeout: Duration,
-        deadline: Option<Instant>,
-    ) -> io::Result<Self> {
+    async fn reserve_with_reclaim_until(deadline: Option<Instant>) -> io::Result<Self> {
         static NEXT_RECLAIM_REQUEST: AtomicU64 = AtomicU64::new(1);
         let reclaim_id = Some(NEXT_RECLAIM_REQUEST.fetch_add(1, Ordering::Relaxed));
         if let Some(root) = reclaimable_reservation(Self::reserve_on_worker(reclaim_id, deadline).await)? {
@@ -463,7 +423,7 @@ impl ManagedRootProcess {
         };
         check_reservation_deadline(deadline)?;
         observe_reclaim(AdmissionEvent::ReclaimStarted);
-        let reclaim_deadline = Instant::now() + reclaim_timeout;
+        let reclaim_deadline = Instant::now() + MANAGED_ROOT_RECLAIM_TIMEOUT;
         let reclaim_deadline = deadline.map_or(reclaim_deadline, |deadline| {
             deadline.min(reclaim_deadline)
         });
@@ -541,7 +501,7 @@ impl ManagedRootProcess {
                 io::ErrorKind::TimedOut,
                 format!(
                     "managed root process reclamation timed out after {} ms at the hard limit ({MANAGED_ROOT_LIMIT})",
-                    reclaim_timeout.as_millis()
+                    MANAGED_ROOT_RECLAIM_TIMEOUT.as_millis()
                 ),
             )
         };
@@ -573,9 +533,5 @@ impl ManagedRootProcess {
             Err(_) => AdmissionEvent::ReclaimTimedOut,
         });
         result?
-    }
-
-    pub fn id(&self) -> u64 {
-        self.admission.id
     }
 }

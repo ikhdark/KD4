@@ -20,7 +20,7 @@ pub use runtime_response::WireImageDetail;
 pub use runtime_response::WireRuntimeResponse;
 pub use runtime_response::WireWaitOutcome;
 
-/// A cell identifier with a wire representation owned by protocol V1.
+/// A cell identifier with a wire representation owned by the protocol.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct WireCellId(String);
@@ -53,33 +53,30 @@ impl From<WireCellId> for CellId {
     }
 }
 
-/// The complete execute request shape supported by protocol V1.
+/// The complete execute request on the wire.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireExecuteRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalog: Option<WireToolCatalog>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: WireToolCatalog,
     pub state_path: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_scratch: Option<String>,
     pub tool_call_id: String,
     pub enabled_tools: WireToolDefinitions,
     pub source: String,
     pub yield_time_ms: Option<u64>,
     pub max_output_tokens: Option<i32>,
-    /// Absent on peers that predate the per-cell nested-tool deadline; the
-    /// runtime then falls back to `DEFAULT_TOOL_TIMEOUT_MS`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Without one the runtime uses `DEFAULT_TOOL_TIMEOUT_MS`.
     pub default_tool_timeout_ms: Option<u64>,
 }
 
-impl TryFrom<ExecuteRequest> for WireExecuteRequest {
-    type Error = TryFromIntError;
-
-    fn try_from(value: ExecuteRequest) -> Result<Self, Self::Error> {
+impl WireExecuteRequest {
+    pub fn new(value: ExecuteRequest, catalog: WireToolCatalog) -> Result<Self, TryFromIntError> {
         let max_output_tokens = value.max_output_tokens.map(i32::try_from).transpose()?;
         Ok(Self {
-            catalog: None,
+            catalog,
             state_path: value.state_path,
+            worker_scratch: value.worker_scratch,
             tool_call_id: value.tool_call_id,
             enabled_tools: WireToolDefinitions::Shared(value.enabled_tools),
             source: value.source,
@@ -97,6 +94,7 @@ impl TryFrom<WireExecuteRequest> for ExecuteRequest {
         let max_output_tokens = value.max_output_tokens.map(usize::try_from).transpose()?;
         Ok(Self {
             state_path: value.state_path,
+            worker_scratch: value.worker_scratch,
             tool_call_id: value.tool_call_id,
             enabled_tools: value.enabled_tools.into_runtime(),
             source: value.source,
@@ -107,13 +105,12 @@ impl TryFrom<WireExecuteRequest> for ExecuteRequest {
     }
 }
 
-/// The complete wait request shape supported by protocol V1.
+/// The complete wait request on the wire.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireWaitRequest {
     pub cell_id: WireCellId,
     pub yield_time_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<crate::ReceiptRecovery>,
 }
 

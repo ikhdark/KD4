@@ -1,4 +1,5 @@
 // Search result parsing and coverage; the native search owner supplies exact streams.
+const maxHydratedFiles = 8;
 
 function installSearchFiles({fail, integer, capped, bytes, capability}) {
   Object.defineProperty(globalThis, "search_files", {
@@ -16,10 +17,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         hydrate = false,
         enclosing = false,
         context_lines = 3,
-        max_hydrated_files = 8,
-        preferred_paths = [],
         count_only = false,
-        overlapping = false,
         match_context = 0,
       } = {},
       paged = false,
@@ -27,12 +25,12 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       // The native search operation uses fixed ripgrep argv, never a shell.
       // Structured results stay in the cell until printed.
       const multi = Array.isArray(pattern);
-      const semantics = __codex_search_semantics(pattern, { fixed, ignore_case, overlapping });
+      const semantics = __codex_search_semantics(pattern, { fixed, ignore_case });
       const patterns = (multi ? pattern : [pattern]).map((value, index) => {
         const item = typeof value === "string" ? { id: String(index), pattern: value } : value;
         if (!item || typeof item.id !== "string" || !item.id ||
           typeof item.pattern !== "string" || !item.pattern ||
-          ((multi || overlapping) && bytes(item.pattern) > 1024))
+          (multi && bytes(item.pattern) > 1024))
           throw new TypeError("patterns require a nonempty id and 1–1024 UTF-8 bytes, without newlines or lone surrogates");
         if (item.pattern.includes("\0") ||
           /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(item.pattern))
@@ -62,15 +60,14 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         );
       }
       context_lines = capped(context_lines, 20);
-      if (!Array.isArray(preferred_paths) || preferred_paths.length > 32 ||
-          preferred_paths.some(path => typeof path !== "string" || !path.trim()))
-        throw new TypeError("preferred_paths must be an array of at most 32 nonempty search-result paths");
       hydrate ||= enclosing;
       lines ||= hydrate || match_context > 0;
       const excerpts = match_context ? createMatchExcerpts(match_context) : undefined;
-      const jsonSearch = lines || multi || count_only || overlapping;
-      const literal = fixed && (multi || overlapping);
-      const classify = createLiteralClassifier(patterns, literal, ignore_case, overlapping);
+      // rg's own totals cover one pattern in one path. Overlapping paths and
+      // pattern unions need the matching lines to count each only once.
+      const jsonSearch = lines || multi || (count_only && new Set(paths).size > 1);
+      const literal = fixed && multi;
+      const classify = createLiteralClassifier(patterns, literal, ignore_case);
       // Extend the existing authorized snapshot/structure owner, not rg's
       // previews: one bounded read per file, normalized/deduplicated selectors,
       // whole-source hashes and immutable recovery for oversized selections.
@@ -96,7 +93,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       if (no_ignore) args.push("--no-ignore");
       for (const g of globs) args.push("--glob", g);
       // One lookahead distinguishes an exact limit from omitted matches; it is
-      // never included in legacy counts, previews or hydration selections.
+      // never included in counts, previews or hydration selections.
       args.push(...(jsonSearch
         ? ["--json", ...(lines && !paged ? ["--max-count", String(max_per_file + 1)] : [])]
         : ["--count", "--stats"]));
@@ -122,7 +119,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         throw __codex_search_failure(cause, "search_files", scopeOptions, evidence);
       }
       const result = evidence.result;
-      if (result?.execution_suppressed === true || result?.session_id != null)
+      if (result?.session_id != null)
         fail("native search did not return a fresh search receipt", evidence);
       // 1 is ripgrep's no-match status; 2 reports errors, possibly beside partial results.
       const code = result?.exit_code;
@@ -171,9 +168,9 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       if (!jsonSearch) {
         // Keep the compact NUL-delimited count stream. Only a terminal
         // --stats block, not exit 1 alone, establishes traversal on a miss.
-        const stats = /\r?\n\d+ matches\r?\n(\d+) matched lines\r?\n(\d+) files contained matches\r?\n(\d+) files searched\r?\n\d+ bytes printed\r?\n\d+ bytes searched\r?\n\d+\.\d+ seconds spent searching\r?\n\d+\.\d+ seconds total\r?\n$/.exec(result.stdout);
-        if (stats) summary = { matched_lines: Number(stats[1]),
-          searches_with_match: Number(stats[2]), searches: Number(stats[3]) };
+        const stats = /\r?\n(\d+) matches\r?\n(\d+) matched lines\r?\n(\d+) files contained matches\r?\n(\d+) files searched\r?\n\d+ bytes printed\r?\n\d+ bytes searched\r?\n\d+\.\d+ seconds spent searching\r?\n\d+\.\d+ seconds total\r?\n$/.exec(result.stdout);
+        if (stats) summary = { matches: Number(stats[1]), matched_lines: Number(stats[2]),
+          searches_with_match: Number(stats[3]), searches: Number(stats[4]) };
         let offset = 0;
         while (offset < (stats?.index ?? result.stdout.length)) {
           const nul = result.stdout.indexOf("\0", offset);
@@ -405,51 +402,46 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       // Exhaustion describes traversal, not successful reads or full delivery.
       const scopeExhausted = validSummary && !limitHit && !unparsed && !binary;
       const searchComplete = scopeExhausted && filesSearched > 0 && !readErrors.present;
-      const counts = jsonSearch ? {
-        occurrences: sorted.reduce((sum, entry) => sum + entry.pattern_counts.reduce((n, p) => n + p.occurrences, 0), 0),
+      const counted = jsonSearch || count_only;
+      const totals = {
         matching_lines: sorted.reduce((sum, entry) => sum + entry.count, 0),
         matching_files: sorted.filter(entry => entry.count > 0).length,
         complete: searchComplete,
         lower_bound: !searchComplete,
-      } : undefined;
-      const pattern_counts = jsonSearch ? patterns.map((item, index) => ({
+      };
+      const pattern_counts = !counted ? undefined : patterns.map((item, index) => jsonSearch ? {
         ...item,
         occurrences: sorted.reduce((sum, entry) => sum + entry.pattern_counts[index].occurrences, 0),
         matching_lines: sorted.reduce((sum, entry) => sum + entry.pattern_counts[index].matching_lines, 0),
         matching_files: sorted.filter(entry => entry.pattern_counts[index].matching_lines > 0).length,
         complete: searchComplete,
         lower_bound: !searchComplete,
-      })) : undefined;
+      } : { ...item, occurrences: summary?.matches ?? totals.matching_lines, ...totals });
+      const counts = counted ? {
+        occurrences: pattern_counts.reduce((sum, item) => sum + item.occurrences, 0),
+        ...totals,
+      } : undefined;
       let hydration;
       if (hydrate) {
         hydration = { complete: true, truncated: false, files_read: 0,
-          max_files: max_hydrated_files, max_matches_per_file: 32,
+          max_files: maxHydratedFiles, max_matches_per_file: 32,
           max_bytes_per_file: 1024 * 1024 };
         const encoder = new TextEncoder();
-        // Reserve priority-ordered slots before dispatch. A failed read
-        // never discards a sibling or changes the selected file set.
-        const rank = new Map();
-        const priorityKey = path => keyFor(path).replaceAll("\\", "/");
-        for (const path of preferred_paths) {
-          const key = priorityKey(path);
-          if (!rank.has(key)) rank.set(key, rank.size);
-        }
-        const priority = entry => entry.path === undefined ? rank.size : rank.get(priorityKey(entry.path)) ?? rank.size;
-        const order = rank.size ? [...sorted].sort((left, right) =>
-          priority(left) - priority(right)) : sorted;
+        // Reserve slots before dispatch. A failed read never discards a
+        // sibling or changes the selected file set.
         const hydrateFile = createSearchHydrator({hydrationHits, enclosing, context_lines, read, encoder});
         const selected = new Set();
-        for (const entry of order) {
-          if (selected.size >= max_hydrated_files) break;
+        for (const entry of sorted) {
+          if (selected.size >= maxHydratedFiles) break;
           if (!entry.binary && entry.path && hydrationHits.get(entry)?.length) selected.add(entry);
         }
         hydration.files_read = selected.size;
         // All started native calls settle before propagating an unexpected
         // processing error. Ordinary per-file read errors remain in the rows.
         // At most eight are in flight; a slot refills as soon as its read ends.
-        await __codex_bounded_in_order(order, 8,
+        await __codex_bounded_in_order(sorted, 8,
           entry => hydrateFile(entry, selected.has(entry)));
-        for (const entry of order) {
+        for (const entry of sorted) {
           hydration.complete &&= entry.hydration.complete;
           hydration.truncated ||= entry.hydration.truncated;
         }
@@ -479,7 +471,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
             ...(filesSearched === 0 ? ["no_files_searched"] : []),
             ...(unparsed ? ["unrepresentable_output"] : []), ...(binary ? ["binary"] : []) ] },
         semantics: { ...semantics, ...(counts ? {
-            overlapping, cross_pattern_overlaps: "independent",
+            cross_pattern_overlaps: "independent",
             occurrences: "sum_per_pattern", matching_lines: "union", matching_files: "union" } : {}) },
         ...(counts ? { counts, pattern_counts } : {}),
         ...(excerpts ? { match_excerpts: excerpts.summary } : {}),

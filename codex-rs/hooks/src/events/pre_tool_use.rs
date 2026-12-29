@@ -113,7 +113,7 @@ pub(crate) async fn run(
         return outcome_without_execution(Vec::new());
     }
 
-    // Command hooks receive the full legacy stdin payload. MCP hooks only
+    // Command hooks receive the full stdin payload. MCP hooks only
     // receive their declared inputs, so omit the history when no placeholder
     // can observe it.
     let needs_tool_history = matched.iter().any(|claimed| {

@@ -23,7 +23,6 @@ pub(super) fn metadata_record_needs_parse(line: &[u8]) -> bool {
         | b"reasoning_generation"
         | b"session_diagnostics"
         | b"context_replay"
-        | b"inter_agent_communication"
         | b"inter_agent_communication_metadata"
         | b"additional_context_state" => false,
         b"event_msg" => event_record_needs_parse(rest),

@@ -9,10 +9,7 @@ use crate::search::SearchRequest;
 use crate::search::SearchResponse;
 use codex_http_client::EncodedJsonBody;
 use codex_http_client::HttpTransport;
-use codex_http_client::RequestTelemetry;
 use http::HeaderMap;
-use http::Method;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -29,27 +26,8 @@ impl<T: HttpTransport> SearchClient<T> {
         }
     }
 
-    pub fn with_telemetry(self, request: Option<Arc<dyn RequestTelemetry>>) -> Self {
-        Self {
-            session: self.session.with_request_telemetry(request),
-        }
-    }
-
     fn path() -> &'static str {
         "alpha/search"
-    }
-
-    pub async fn search(
-        &self,
-        request: &SearchRequest,
-        extra_headers: HeaderMap,
-    ) -> Result<SearchResponse, ApiError> {
-        self.search_with_deadline(
-            request,
-            extra_headers,
-            Instant::now() + Self::DEFAULT_OPERATION_TIMEOUT,
-        )
-        .await
     }
 
     /// Uses the caller's existing budget, including any setup before this call.
@@ -68,7 +46,6 @@ impl<T: HttpTransport> SearchClient<T> {
             .session
             // Includes encrypted output and JSON overhead, not a model token cap.
             .execute_non_idempotent_with_deadline(
-                Method::POST,
                 Self::path(),
                 extra_headers,
                 body,

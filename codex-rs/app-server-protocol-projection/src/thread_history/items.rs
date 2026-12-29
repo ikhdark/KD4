@@ -108,7 +108,7 @@ impl ThreadHistoryBuilder {
             CoreItem::CollabAgentToolCall(call) => ThreadItem::CollabAgentToolCall {
                 id: call.id.clone(), tool: call.tool.into(), status: call.status.into(),
                 sender_thread_id: String::new(), receiver_thread_ids: Vec::new(),
-                prompt: None, model: None, reasoning_effort: None, agents_states: HashMap::new(),
+                prompt: None, agents_states: HashMap::new(),
             },
             _ => Self::omitted_tool_item(item.id()),
         }

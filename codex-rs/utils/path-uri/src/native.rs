@@ -10,7 +10,6 @@ use super::PathUri;
 use super::PathUriParseError;
 use super::absolute_path_normalization::path_uri_from_segments;
 use super::has_windows_drive_root;
-use super::is_posix_drive_like;
 use super::is_windows_separator_byte;
 use super::is_windows_separator_char;
 use super::windows_drive_uri_letter;
@@ -20,14 +19,14 @@ impl PathUri {
     ///
     /// Paths without a valid URI representation are replaced by
     /// `file:///%00/bad/path/<base64>`, where `<base64>` is the URL-safe, unpadded
-    /// encoding of the original path (Unix bytes or Windows UTF-16LE). This
-    /// uses `file:///%00/bad/path/windows/<base64>` for slash-leading Windows
-    /// payloads, so legacy POSIX bytes cannot be mistaken for UTF-16 paths.
-    /// Fallbacks include paths containing nulls and, on Windows, unsupported prefix
+    /// encoding of the original path in UTF-16LE. This uses
+    /// `file:///%00/bad/path/windows/<base64>` for slash-leading payloads, so
+    /// POSIX bytes cannot be mistaken for UTF-16 paths.
+    /// Fallbacks include paths containing nulls, unsupported prefix
     /// kinds such as device and generic verbatim namespaces, non-Unicode path
     /// or UNC components, and UNC server names that are not valid URL hosts.
     /// The encoded null reserves a URI namespace that cannot collide with a
-    /// real path on Unix or Windows.
+    /// real path.
     pub fn from_abs_path(path: &AbsolutePathBuf) -> Self {
         // Checked native normalization already simplifies safe extended aliases.
         // A surviving namespace prefix is significant even when `url` accepts it.
@@ -38,13 +37,8 @@ impl PathUri {
             Some(std::path::Component::Prefix(prefix))
                 if matches!(prefix.kind(), std::path::Prefix::UNC(host, _) | std::path::Prefix::VerbatimUNC(host, _)
                     if host.to_str().is_some_and(|host| host.eq_ignore_ascii_case("localhost"))));
-        let posix_drive_like = PathConvention::native() == PathConvention::Posix
-            && path.as_path().components().nth(1).is_some_and(|component| {
-                is_posix_drive_like(component.as_os_str().as_encoded_bytes())
-            });
         if !namespace
             && !localhost_unc
-            && !posix_drive_like
             && !path.as_path().as_os_str().as_encoded_bytes().contains(&0)
             && let Ok(url) = Url::from_file_path(path.as_path())
             && let Ok(uri) = Self::try_from(url)
@@ -53,23 +47,15 @@ impl PathUri {
             return uri;
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            Self::from_opaque_path_bytes(path.as_path().as_os_str().as_bytes())
-        }
-        #[cfg(windows)]
-        {
-            let path_bytes = {
-                use std::os::windows::ffi::OsStrExt;
-                path.as_path()
-                    .as_os_str()
-                    .encode_wide()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>()
-            };
-            Self::from_windows_opaque_path_bytes(&path_bytes)
-        }
+        let path_bytes = {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_path()
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        Self::from_windows_opaque_path_bytes(&path_bytes)
     }
 
     /// Parses an absolute native path using the specified path convention.
@@ -93,29 +79,12 @@ impl PathUri {
         }
         // An opaque child can have an ordinary, representable parent. Reuse
         // native producer eligibility instead of forging an opaque spelling.
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStringExt;
-            let path = PathBuf::from(std::ffi::OsString::from_wide(&wide));
-            let Ok(uri) = Self::from_host_native_path(path) else {
-                unreachable!("validated ordinary UNC components form an absolute path");
-            };
-            uri
-        }
-        #[cfg(not(windows))]
-        {
-            if let Ok(path) = String::from_utf16(&wide)
-                && let Some(uri) = parse_windows_path(&path)
-            {
-                return uri;
-            }
-            Self::from_windows_opaque_path_bytes(
-                &wide
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            )
-        }
+        use std::os::windows::ffi::OsStringExt;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+        let Ok(uri) = Self::from_host_native_path(path) else {
+            unreachable!("validated ordinary UNC components form an absolute path");
+        };
+        uri
     }
 
     /// Converts a path on the current host to a `file:` URI.
@@ -146,12 +115,6 @@ impl PathUri {
         };
         if let Some(opaque) = self.decode_opaque_path() {
             let decoded_path = match opaque {
-                #[cfg(unix)]
-                OpaquePath::Posix(bytes) => {
-                    use std::os::unix::ffi::OsStringExt;
-                    PathBuf::from(std::ffi::OsString::from_vec(bytes))
-                }
-                #[cfg(windows)]
                 OpaquePath::Windows(wide) => {
                     use std::os::windows::ffi::OsStringExt;
                     PathBuf::from(std::ffi::OsString::from_wide(&wide))
@@ -160,8 +123,8 @@ impl PathUri {
             };
             if let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(&decoded_path)
                 && (Self::from_abs_path(&path).eq(self)
-                    // Legacy safe extended aliases were emitted opaquely. Accept
-                    // only the checked, safely simplified namespace form.
+                    // An extended spelling such as `\\?\C:\x` can arrive opaque.
+                    // Accept only the checked, safely simplified namespace form.
                     || path.as_path() != decoded_path.as_path()
                         && codex_utils_absolute_path::normalize_for_native_workdir(&decoded_path)
                             == path.as_path())
@@ -262,7 +225,7 @@ fn parse_windows_path(path: &str) -> Option<PathUri> {
             .flatten();
         return ordinary.or_else(|| {
             // Preserve the explicitly slash-leading native convention, but
-            // normalize ordinary UNC suffixes even on a non-Windows host.
+            // normalize ordinary UNC suffixes.
             // Never apply this normalization to the namespaces handled above.
             let separator = if path.starts_with('/') { '/' } else { '\\' };
             let mut normalized = String::new();
@@ -301,7 +264,6 @@ fn windows_opaque_path_uri(path: &str) -> PathUri {
     // Exceptional string ingress must use the same checked lexical spelling
     // as native ingress, including mixed UNC separators and the share root.
     // Otherwise the native inverse correctly rejects a noncanonical fallback.
-    #[cfg(windows)]
     if let Ok(native) = AbsolutePathBuf::from_absolute_path_checked(path) {
         return PathUri::from_abs_path(&native);
     }

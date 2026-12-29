@@ -18,23 +18,17 @@ mod structured;
 mod tool_names;
 
 pub use commands::available_capture;
+pub use commands::SCRIPT_ONLY_COMMAND_FACTS;
 pub use commands::routine_launch_receipt;
 use routine::RoutineSuccess;
-pub use evidence_sequence::EVIDENCE_SEQUENCE_COLUMNS;
-pub use evidence_sequence::EVIDENCE_SEQUENCE_MAX_ROWS;
-pub use evidence_sequence::EVIDENCE_SEQUENCE_VALUES;
 pub use evidence_sequence::pack_evidence_sequence;
-pub use failure_history::model_visible_error_text;
 pub use patches::PATCH_VERIFICATION_FAILED;
-pub use failure_history::omit_first_attempt_history;
-pub use failure_history::omit_first_failure_history;
 pub use tool_names::is_command_launch_name;
 pub use tool_names::is_command_name;
 pub use tool_names::is_read_name;
 pub use tool_names::is_workspace_read_name;
 use failure_history::compact_failed_action_echoes;
 use failure_history::failure_without_effects;
-use failure_history::first_attempt_history_is_redundant;
 use listings::compact_listing_cutoffs;
 use listings::compact_listing_entries;
 use listings::is_listing;
@@ -55,12 +49,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
         return patches::patch_without_repeated_summary(raw);
     }
     if tool.namespace.is_none()
-        && matches!(
-            tool.name.as_str(),
-            "mcp_resources"
-                | "list_mcp_resources"
-                | "read_mcp_resource"
-        )
+        && matches!(tool.name.as_str(), "list_mcp_resources" | "read_mcp_resource")
         && let Some(preview) = raw.get("mcp_resource_preview").and_then(Value::as_object)
     {
         // The native owner already bounded this preview and removed encoded
@@ -71,33 +60,19 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
                 preview.insert(key.into(), value.clone());
             }
         }
-        omit_first_attempt_history(&mut preview);
         return Some(Value::Object(preview));
-    }
-    if let Some(projected) = agent_tasks::grouped_findings_without_repeated_evidence(tool, raw) {
-        return Some(projected);
     }
     // The task capsule projection composes with the generic rules below; a
     // result it does not apply to keeps exactly the generic projection.
-    let task_read = agent_tasks::is_get_agent_task(tool);
-    let capsule = task_read
+    let capsule = agent_tasks::is_get_agent_task(tool)
         .then(|| agent_tasks::task_without_repeated_capsule_values(raw))
         .flatten();
     let command = is_command_tool(tool);
     let read = is_read_tool(tool);
     let local_text_tool = command || read;
     if !local_text_tool && tool.namespace.is_none() && !tool.name.starts_with("mcp__") {
-        // Plain-named task reads get the same first-attempt history rule as
-        // namespaced ones; other plain tools stay unprojected.
-        let mut projected = capsule.or_else(|| {
-            // Do not introduce a new recipe for arbitrary flattened tool names.
-            (task_read && first_attempt_history_is_redundant(raw.as_object()?))
-                .then(|| raw.clone())
-        })?;
-        if let Some(object) = projected.as_object_mut() {
-            omit_first_attempt_history(object);
-        }
-        return Some(projected);
+        // Do not introduce a new recipe for arbitrary flattened tool names.
+        return capsule;
     }
     let raw = capsule.as_ref().unwrap_or(raw);
     let object = raw.as_object()?;
@@ -172,23 +147,19 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
     } else if read {
         reads::project_read(tool, raw, object, &mut projected);
     }
-    omit_first_attempt_history(&mut projected);
-    if local_text_tool {
-        omit_first_failure_history(&mut projected);
-    }
     (raw_text || mcp_text || capsule.is_some() || projected != *object)
         .then_some(Value::Object(projected))
 }
 
 /// Whether `printed_tool_result` may rewrite an object this tool returned. The
 /// runtime asks before it registers a lazy display, so name a tool here when
-/// it gains a projection.
+/// it gains a projection. A group's result carries the name of its operation.
 pub fn has_display_projection(tool: &ToolName) -> bool {
     tool.namespace.is_some() || tool.name.starts_with("mcp__")
         || is_read_name(&tool.name) || is_command_name(&tool.name)
-        || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "inspect_files" | "list_files"
-            | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
-            | "read_mcp_resource")
+        || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "list_files"
+            | "get_agent_task" | "submit_agent_receipt"
+            | "list_mcp_resources" | "read_mcp_resource")
 }
 
 /// Code Mode printing may use references that are not native schema fields.

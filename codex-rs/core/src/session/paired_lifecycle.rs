@@ -302,7 +302,7 @@ impl PairedLifecycle {
             let _ = metrics.histogram("codex.event_channel.occupancy", channel.len() as i64, &[]);
         }
         let _send_wait_timer =
-            codex_otel::start_global_timer("codex.event_channel.send_wait.duration_ms", &[]);
+            codex_otel::start_global_timer("codex.event_channel.send_wait.duration_ms");
         let mut send = std::pin::pin!(codex_mcp::event_queue::send_event(
             channel,
             Event {

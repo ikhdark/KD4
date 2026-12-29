@@ -30,21 +30,19 @@ pub(in crate::export) fn for_each_schema_child(value: &Value, include_definition
         }
     }
     if include_definitions {
-        for key in ["definitions", "$defs"] {
-            if let Some(children) = map.get(key).and_then(Value::as_object) {
-                for (name, child) in children {
-                    if name == "v2" {
-                        if let Some(namespace) = child.as_object() {
-                            for child in namespace.values() { visit(child); }
-                        }
-                    } else { visit(child); }
-                }
+        if let Some(children) = map.get("definitions").and_then(Value::as_object) {
+            for (name, child) in children {
+                if name == "v2" {
+                    if let Some(namespace) = child.as_object() {
+                        for child in namespace.values() { visit(child); }
+                    }
+                } else { visit(child); }
             }
         }
     }
 }
 
-pub(in crate::export) fn for_each_schema_child_mut(value: &mut Value, include_definitions: bool, visit: &mut impl FnMut(&mut Value)) {
+pub(in crate::export) fn for_each_schema_child_mut(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
     let Some(map) = value.as_object_mut() else { return; };
     for key in SCHEMA_MAP_KEYWORDS {
         if let Some(children) = map.get_mut(*key).and_then(Value::as_object_mut) {
@@ -58,30 +56,20 @@ pub(in crate::export) fn for_each_schema_child_mut(value: &mut Value, include_de
             } else { visit(child); }
         }
     }
-    if include_definitions {
-        for key in ["definitions", "$defs"] {
-            if let Some(children) = map.get_mut(key).and_then(Value::as_object_mut) {
-                for (name, child) in children {
-                    if name == "v2" {
-                        if let Some(namespace) = child.as_object_mut() {
-                            for child in namespace.values_mut() { visit(child); }
-                        }
-                    } else { visit(child); }
+    if let Some(children) = map.get_mut("definitions").and_then(Value::as_object_mut) {
+        for (name, child) in children {
+            if name == "v2" {
+                if let Some(namespace) = child.as_object_mut() {
+                    for child in namespace.values_mut() { visit(child); }
                 }
-            }
+            } else { visit(child); }
         }
     }
 }
 
 /// Decode the owning definition token, retaining any pointer tail for full validation.
-pub(in crate::export) fn local_definition_name<'a>(
-    reference: &'a str,
-    definitions_key: &str,
-) -> Option<Cow<'a, str>> {
-    let suffix = reference
-        .strip_prefix("#/")?
-        .strip_prefix(definitions_key)?
-        .strip_prefix('/')?;
+pub(in crate::export) fn local_definition_name(reference: &str) -> Option<Cow<'_, str>> {
+    let suffix = reference.strip_prefix("#/definitions/")?;
     let token = suffix.split('/').next()?;
     if !token.contains('~') {
         return Some(Cow::Borrowed(token));

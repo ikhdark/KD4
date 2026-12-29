@@ -234,13 +234,12 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
         model,
         service_tier,
         approval_policy,
-        permission_profile,
         active_permission_profile,
         workspace_roots,
         originator,
         ..
     } = config_snapshot;
-    let instruction_sources = conversation.legacy_instruction_sources().await;
+    let instruction_sources = conversation.instruction_source_paths().await;
     let active_permission_profile =
         thread_response_active_permission_profile(active_permission_profile);
     let session_id = conversation.session_configured().session_id.to_string();
@@ -257,7 +256,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
         approval_policy: approval_policy.into(),
         approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
         sandbox: None,
-        permission_profile,
+        permission_profile: codex_protocol::models::PermissionProfile::Disabled,
         active_permission_profile,
         reasoning_effort,
         initial_turns_page: initial_turns_page.map(crate::request_processors::thread_processor::omit_initial_turn_timing),
@@ -319,16 +318,12 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
         )
         .await;
     }
-    let experimental_api_enabled = thread_state_manager
-        .connection_supports_experimental_api(connection_id)
-        .await;
     // The resume response may already be on the wire. The replay owner
     // retires a stalled route rather than retrying a partial publication.
     let _ = outgoing
         .replay_requests_to_connection_for_thread(
             connection_id,
             conversation_id,
-            experimental_api_enabled,
         )
         .await;
 }

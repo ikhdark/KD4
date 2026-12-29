@@ -79,10 +79,6 @@ impl AutoCompactWindow {
         self.window_number
     }
 
-    pub(super) fn ids(&self) -> AutoCompactWindowIds {
-        self.ids
-    }
-
     pub(super) fn restore(&mut self, window_number: u64, ids: AutoCompactWindowIds) {
         self.window_number = window_number;
         self.ids = ids;

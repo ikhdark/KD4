@@ -208,7 +208,7 @@ impl<'a> Operations<'a> {
         }
         if !unresolved.is_empty() {
             for operation in &mut tools {
-                // An ambiguous older wrapper cannot be counted alongside
+                // An ambiguous wrapper cannot be counted alongside
                 // its possible child as definite leaf work.
                 if operation.call.source == TurnTimingToolCallSource::Direct
                     && unresolved.contains(operation.call.call_id.as_str())
@@ -253,56 +253,47 @@ impl<'a> Operations<'a> {
 fn sampling_ready_spans(
     timing: &TurnTiming, duration: u64, gaps: &mut BTreeSet<&'static str>,
 ) -> Vec<Span> {
-    if let Some(packet) = timing.measurement_evidence.as_ref()
+    // A turn without a ready request has no packet.
+    let Some(packet) = timing.measurement_evidence.as_ref()
         .and_then(|evidence| evidence.get("samplingReadySpans"))
-    {
-        if packet["complete"] != true {
-            gaps.insert("sampling_ready_inventory_incomplete");
-        }
-        let Some(rows) = packet["rows"].as_array() else {
-            gaps.insert("sampling_ready_inventory_incomplete");
-            return Vec::new();
-        };
-        let mut requests = HashMap::new();
-        for request in &timing.model_requests {
-            if let Some(id) = request.sampling_request_id.as_deref() {
-                requests.entry(id).and_modify(|row| *row = None).or_insert(Some(request));
-            }
-        }
-        let mut dispatches = BTreeMap::new();
-        for row in rows {
-            let Some((request_id, attempt_id)) = row["samplingRequestId"].as_str()
-                .zip(row["physicalAttemptId"].as_str())
-            else {
-                gaps.insert("sampling_ready_dispatch_ambiguous_or_invalid");
-                continue;
-            };
-            let endpoints = requests.get(request_id).copied().flatten().and_then(|request| {
-                let ready = span(row["readyAtNs"].as_u64(), row["dispatchedAtNs"].as_u64())?;
-                (ready.1 <= duration
-                    && request.dispatch_ms == Some(ready.1 / 1_000_000)
-                    && request.physical_attempt_ids.iter().any(|id| id == attempt_id))
-                    .then_some(ready)
-            });
-            if dispatches.entry((request_id, attempt_id)).and_modify(|entry| *entry = None)
-                .or_insert(endpoints).is_none()
-            {
-                gaps.insert("sampling_ready_dispatch_ambiguous_or_invalid");
-            }
-        }
-        return dispatches.into_values().flatten().collect();
+    else {
+        return Vec::new();
+    };
+    if packet["complete"] != true {
+        gaps.insert("sampling_ready_inventory_incomplete");
     }
-    // Historical packets had only tool-carried readiness for continuations.
+    let Some(rows) = packet["rows"].as_array() else {
+        gaps.insert("sampling_ready_inventory_incomplete");
+        return Vec::new();
+    };
+    let mut requests = HashMap::new();
+    for request in &timing.model_requests {
+        if let Some(id) = request.sampling_request_id.as_deref() {
+            requests.entry(id).and_modify(|row| *row = None).or_insert(Some(request));
+        }
+    }
     let mut dispatches = BTreeMap::new();
-    for call in &timing.tool_calls {
-        if let (Some(resumed), Some(wait)) =
-            (ns(call.model_resumed_at_ms), call.ready_to_sample_to_dispatch_ns)
+    for row in rows {
+        let Some((request_id, attempt_id)) = row["samplingRequestId"].as_str()
+            .zip(row["physicalAttemptId"].as_str())
+        else {
+            gaps.insert("sampling_ready_dispatch_ambiguous_or_invalid");
+            continue;
+        };
+        let endpoints = requests.get(request_id).copied().flatten().and_then(|request| {
+            let ready = span(row["readyAtNs"].as_u64(), row["dispatchedAtNs"].as_u64())?;
+            (ready.1 <= duration
+                && request.dispatch_ms == Some(ready.1 / 1_000_000)
+                && request.physical_attempt_ids.iter().any(|id| id == attempt_id))
+                .then_some(ready)
+        });
+        if dispatches.entry((request_id, attempt_id)).and_modify(|entry| *entry = None)
+            .or_insert(endpoints).is_none()
         {
-            dispatches.entry(resumed).or_insert(wait);
+            gaps.insert("sampling_ready_dispatch_ambiguous_or_invalid");
         }
     }
-    dispatches.into_iter().map(|(resumed, wait)|
-        (resumed.saturating_sub(wait).min(duration), resumed.min(duration))).collect()
+    dispatches.into_values().flatten().collect()
 }
 
 fn share(numerator: u64, exclusive: u64, duration: u64, valid: bool) -> Value {

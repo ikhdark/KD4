@@ -22,10 +22,6 @@ pub(super) struct LogicalArtifactSegment {
     pub(crate) range: CanonicalByteRange,
 }
 
-fn known_capture_complete() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct LogicalArtifactMetadata {
     pub(crate) version: u8,
@@ -38,7 +34,6 @@ pub(super) struct LogicalArtifactMetadata {
     pub(crate) retained_bytes: u64,
     // Persisted logical metadata authenticates canonical completeness; a raw
     // log without it cannot establish whether producer output was lost.
-    #[serde(default = "known_capture_complete")]
     pub(crate) capture_complete: bool,
     pub(crate) complete: bool,
     pub(crate) unavailable_ranges: Vec<CanonicalByteRange>,
@@ -49,8 +44,8 @@ pub(super) struct LogicalArtifactMetadata {
 }
 
 impl LogicalArtifactMetadata {
-    // The loader validates the logical format version. Version zero is the
-    // legacy raw observation with no producer-time authentication.
+    // The loader validates the logical format version. Version zero is a raw log
+    // whose producer has not, or not yet, recorded a digest.
     pub(super) fn authenticity(&self) -> HistoricalAuthenticity {
         if self.version == 0 {
             HistoricalAuthenticity::Unverified

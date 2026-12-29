@@ -1,4 +1,4 @@
-//! Persisted rollout records, provenance and wire compatibility.
+//! Persisted rollout records and their provenance.
 
 mod compaction;
 mod line_codec;
@@ -15,7 +15,6 @@ use serde::Serialize;
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::AgentPath;
 use crate::ThreadId;
 use crate::config_types::Personality;
 use crate::models::PermissionProfile;
@@ -23,13 +22,11 @@ use crate::models::ResponseItem;
 use crate::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use crate::timing::profile::TurnTiming;
 
-use super::AgentProgressSnapshot;
 use super::AskForApproval;
 use super::EventMsg;
 use super::SessionBuildInfo;
 use super::SessionMetaLine;
 use super::deserialize_native_cwd;
-use super::deserialize_present_option;
 pub use compaction::CompactedItem;
 pub use compaction::CompactionOperation;
 pub use compaction::CompactionProvenance;
@@ -71,8 +68,6 @@ pub enum RolloutItem {
     /// Local delivery metadata that is not part of the Responses API item.
     InterAgentCommunicationMetadata {
         trigger_turn: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        progress: Option<(AgentPath, AgentPath, AgentProgressSnapshot)>,
     },
     Compacted(CompactedItem),
     TurnContext(TurnContextItem),
@@ -113,9 +108,7 @@ pub struct SessionDiagnosticsItem {
 pub struct SamplingBoundaryItem {
     pub sampling_request_id: String,
     pub physical_attempt_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
-    #[serde(default)]
+    pub turn_id: String,
     pub unresolved_context: bool,
     /// Model-invisible observation before dispatch, never a terminal result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,8 +151,8 @@ pub struct SamplingTimingCheckpoint {
     /// new or changed blocking intervals and the dependency edges added since.
     /// Readers rebuild those arrays by merging the turn's checkpoints in order,
     /// replacing intervals that start at or after the first one carried,
-    /// upserting blocking intervals by ID and appending edges. Older rollouts
-    /// hold full snapshots and omit this field.
+    /// upserting blocking intervals by ID and appending edges. A full snapshot
+    /// omits this field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incremental: bool,
 }
@@ -186,7 +179,6 @@ pub struct AcceptedAttemptProvenance {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
 pub struct TurnContextProvenance {
     pub accepted_attempt: AcceptedAttemptProvenance,
-    #[serde(default)]
     pub fragment_digests: Vec<ContextFragmentDigest>,
 }
 
@@ -208,30 +200,16 @@ impl WorldStateItem {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
-pub struct TurnContextNetworkItem {
-    pub allowed_domains: Vec<String>,
-    pub denied_domains: Vec<String>,
-}
-
-/// An admission selection and its opaque source checkpoint. The revision may
-/// contain a large fingerprint map, so overlapping context snapshots share its
-/// immutable bytes. The persisted tuple still contains two JSON strings.
-pub type ValidationAttempt = (String, Arc<String>);
-
 /// Persist once per real user turn after computing that turn's model-visible
 /// context updates, and again after mid-turn compaction when replacement
 /// history re-establishes full context, so resume/fork replay can recover the
 /// latest durable baseline.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
 pub struct TurnContextItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
+    pub turn_id: String,
     #[serde(deserialize_with = "deserialize_native_cwd")]
     pub cwd: AbsolutePathBuf,
-    /// Effective workspace roots used to materialize symbolic
-    /// `:workspace_roots` filesystem permissions in `permission_profile`.
+    /// Workspace roots of the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,10 +217,7 @@ pub struct TurnContextItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     pub approval_policy: AskForApproval,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_profile: Option<PermissionProfile>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub network: Option<TurnContextNetworkItem>,
+    pub permission_profile: PermissionProfile,
     pub model: String,
     /// Resolved turn setting, not evidence of the tier sent or billed. A worker
     /// has none of its own, so it records what its root had.
@@ -251,34 +226,12 @@ pub struct TurnContextItem {
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comp_hash: Option<String>,
-    /// A missing legacy field supplies no evidence; `null` clears the setting.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub personality: Option<Option<Personality>>,
-    /// Authoritative validation policy. Legacy contexts inherit configured defaults.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validation_mode: Option<crate::validation::ValidationMode>,
-    /// Root thread and turn whose validation attempts this context shares.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validation_root_turn: Option<(String, String)>,
-    /// Settled admission identities, retained across compaction and recovery.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub validation_attempts: Vec<ValidationAttempt>,
-    /// A missing legacy field supplies no evidence; `null` clears the setting.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[ts(optional)]
-    pub effort: Option<Option<ReasoningEffortConfig>>,
+    pub personality: Option<Personality>,
+    /// Root thread and turn that this work belongs to.
+    pub validation_root_turn: (String, String),
+    pub effort: Option<ReasoningEffortConfig>,
     /// Durable proof that this baseline was transmitted and accepted by the
-    /// exact physical request named here. Legacy items omit this field and are
-    /// reconstructed as an unknown baseline.
+    /// exact physical request named here. Without it the baseline is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_provenance: Option<TurnContextProvenance>,
 }
@@ -292,7 +245,6 @@ impl EventMsg {
             Self::Warning(_)
                 | Self::Error(_)
                 | Self::StreamError(_)
-                | Self::ModelReroute(_)
                 | Self::ModelVerification(_)
                 | Self::TurnPhaseChanged(_)
                 | Self::SafetyBuffering(_)
@@ -300,7 +252,6 @@ impl EventMsg {
                 | Self::McpToolCallProgress(_)
                 | Self::McpStartupUpdate(_)
                 | Self::McpStartupComplete(_)
-                | Self::DeprecationNotice(_)
         )
     }
 }

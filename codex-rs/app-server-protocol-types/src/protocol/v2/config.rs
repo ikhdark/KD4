@@ -17,7 +17,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use ts_rs::TS;
 pub use apps::AppConfig;
@@ -35,9 +34,6 @@ pub use requirements::ConfiguredHookHandler;
 pub use requirements::ConfiguredHookMatcherGroup;
 pub use requirements::ManagedHooksRequirements;
 pub use requirements::ModelsRequirements;
-pub use requirements::NetworkDomainPermission;
-pub use requirements::NetworkRequirements;
-pub use requirements::NetworkUnixSocketPermission;
 pub use requirements::NewThreadModelDefaults;
 pub use requirements::ResidencyRequirement;
 pub use warning::ConfigWarningNotification;
@@ -57,7 +53,7 @@ pub use write::WriteStatus;
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
 pub enum ConfigLayerSource {
-    /// Managed config layer from a file (usually `managed_config.toml`).
+    /// Machine-wide config layer. User and project config override it.
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     System {
@@ -105,13 +101,10 @@ pub enum ConfigLayerSource {
     /// Session-layer overrides supplied via `-c`/`--config`.
     SessionFlags,
 
-    /// `managed_config.toml` was designed to be a config that was loaded
-    /// as the last layer on top of everything else. This scheme did not quite
-    /// work out as intended, but we keep this variant as a "best effort" while
-    /// we phase out `managed_config.toml` in favor of `requirements.toml`.
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    LegacyManagedConfigTomlFromFile {
+    /// Config layer from `managed_config.toml`. It overrides every other layer.
+    #[serde(rename = "legacyManagedConfigTomlFromFile", rename_all = "camelCase")]
+    #[ts(rename = "legacyManagedConfigTomlFromFile", rename_all = "camelCase")]
+    ManagedConfigToml {
         file: AbsolutePathBuf,
     },
 }
@@ -132,7 +125,7 @@ pub struct AnalyticsConfig {
     pub additional: HashMap<String, JsonValue>,
 }
 
-/// Backward-compatible API shape for ChatGPT workspace login restrictions.
+/// The ChatGPT workspaces that may log in: one workspace ID, or a list of them.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(untagged)]
 #[ts(export_to = "v2/")]
@@ -141,21 +134,11 @@ pub enum ForcedChatgptWorkspaceIds {
     Multiple(Vec<String>),
 }
 
-impl ForcedChatgptWorkspaceIds {
-    pub fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::Single(value) => vec![value],
-            Self::Multiple(values) => values,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "v2/")]
 pub struct Config {
     pub model: Option<String>,
-    pub review_model: Option<String>,
     pub model_auto_compact_token_limit_scope: Option<AutoCompactTokenLimitScope>,
     #[experimental(nested)]
     pub approval_policy: Option<AskForApproval>,
@@ -209,13 +192,6 @@ pub struct ConfigReadParams {
     /// project layers between `cwd` and the project/repo root).
     #[ts(optional = nullable)]
     pub cwd: Option<String>,
-    /// Explain 1–16 dotted key paths instead of returning config values and layers.
-    /// Only allowlisted scalar settings can expose raw values; environment values
-    /// and layer filenames are not returned.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 16))]
-    #[ts(optional = nullable)]
-    pub explain_paths: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
@@ -225,13 +201,9 @@ pub struct ConfigReadResponse {
     #[experimental(nested)]
     pub config: Config,
     /// Origin metadata for each effective configuration path. Entries can share
-    /// the same layer. For selected-path diagnostics, request `explainPaths` instead.
+    /// the same layer.
     pub origins: HashMap<String, ConfigLayerMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub layers: Option<Vec<ConfigLayer>>,
-    /// Present only for an explainPaths request. Keys are the requested paths.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub provenance: Option<BTreeMap<String, JsonValue>>,
 }

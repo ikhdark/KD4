@@ -5,8 +5,6 @@ use std::sync::Arc;
 
 use codex_config::McpServerConfig;
 use codex_exec_server::EnvironmentManager;
-use codex_extension_api::ExtensionData;
-use codex_extension_api::ExtensionDataInit;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_mcp::McpRuntimeContext;
@@ -48,18 +46,10 @@ pub(super) async fn load_auth_and_mcp(
     auth_manager: &AuthManager,
     mcp_manager: &McpManager,
     config: &Config,
-    mcp_thread_init: &ExtensionDataInit,
-    thread_extension_data: &ExtensionData,
-    mcp_originator: &str,
 ) -> (Option<CodexAuth>, McpLaunch) {
     let (auth, mcp_projection) = tokio::join!(
         auth_manager.auth(),
-        mcp_manager.runtime_config_for_step(
-            config,
-            mcp_thread_init,
-            thread_extension_data,
-            mcp_originator,
-        ),
+        mcp_manager.runtime_projection(config),
     );
     let mcp_config = &mcp_projection.config;
     let mcp_servers = codex_mcp::configured_mcp_servers(mcp_config);
@@ -92,7 +82,6 @@ impl McpLaunch {
             &mcp_servers,
             &mcp_projection.config,
             &session_configuration.approval_policy,
-            session_configuration.permission_profile(),
             codex_mcp::McpStartupOrigin::from(INITIAL_SUBMIT_ID.to_owned()),
             mcp_startup_cancellation_token,
             mcp_runtime_context.clone(),

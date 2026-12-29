@@ -10,12 +10,6 @@ pub(super) fn corrupt_ledger_quarantine_path(path: &std::path::Path) -> std::pat
     path.with_extension(format!("corrupt-{}-{nonce}", std::process::id()))
 }
 
-#[cfg(not(windows))]
-pub(super) fn rename_tool_history_for_quarantine(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
-}
-
-#[cfg(windows)]
 pub(super) fn rename_tool_history_for_quarantine(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 

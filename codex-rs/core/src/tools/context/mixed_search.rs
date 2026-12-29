@@ -4,6 +4,7 @@ use crate::unified_exec::ProcessOutputSnapshot;
 use codex_code_mode::command_outcome::{CommandExit, CommandResult};
 use codex_command_analysis::command_search::RgRecordKind;
 use codex_command_analysis::command_search::RgRecordScope;
+use codex_utils_pty::environment_receipt::LauncherKind;
 use codex_utils_pty::environment_receipt::SearchRoot;
 use codex_utils_pty::process_observation::ProcessStartSnapshot;
 use serde_json::Value;
@@ -91,7 +92,7 @@ impl BoundSearch {
             .file_name()?
             .to_str()?;
         let environment = launch.environment.as_ref()?;
-        if environment.launcher_kind != "direct_executable" || environment.shell.is_some() {
+        if environment.launcher_kind != LauncherKind::DirectExecutable || environment.shell.is_some() {
             return None;
         }
         let Some(scope) = scope else {

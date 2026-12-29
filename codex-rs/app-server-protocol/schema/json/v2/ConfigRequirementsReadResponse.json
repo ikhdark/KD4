@@ -96,19 +96,9 @@
           ]
         },
         "allowedSandboxModes": {
-          "description": "Legacy requirements field. KD4 rejects requirements that mandate sandbox modes.",
+          "description": "Contains full access whenever it is present: KD4 refuses other requirements.",
           "items": {
             "$ref": "#/definitions/SandboxMode"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "allowedWindowsSandboxImplementations": {
-          "description": "Legacy field. KD4 rejects Windows sandbox implementation requirements.",
-          "items": {
-            "$ref": "#/definitions/WindowsSandboxSetupMode"
           },
           "type": [
             "array",
@@ -221,13 +211,6 @@
         "read-only",
         "workspace-write",
         "danger-full-access"
-      ],
-      "type": "string"
-    },
-    "WindowsSandboxSetupMode": {
-      "enum": [
-        "elevated",
-        "unelevated"
       ],
       "type": "string"
     }

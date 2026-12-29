@@ -11,6 +11,10 @@ use std::collections::HashSet;
 
 const MAX_PREFIX_BYTES: usize = 1024 * 1024;
 const MAX_PREFIX_EVENTS: usize = 256;
+const PLAN_OR_DIFF_NOT_REPLAYED: &str =
+    "The plan or the diff of the running turn is too large to show here after reconnecting. Its next update shows it again.";
+const OUTPUT_PARTLY_REPLAYED: &str =
+    "Part of the running output was too long to keep for reconnecting and is missing here. Each item shows its full text once it completes.";
 
 #[derive(Default)]
 pub(super) struct ActiveStreamReplay {
@@ -243,13 +247,13 @@ impl ActiveStreamReplay {
         }
         if partial_snapshot {
             notifications.push(ServerNotification::ConfigWarning(codex_app_server_protocol_types::ConfigWarningNotification {
-                summary: "An active plan or diff exceeded the replay limit and was not restored.".into(),
+                summary: PLAN_OR_DIFF_NOT_REPLAYED.into(),
                 details: self.turn_id.as_ref().map(|id| format!("turn_id: {id}")), path: None, range: None,
             }));
         }
         if self.untracked_incomplete || !self.incomplete_items.is_empty() {
             notifications.push(ServerNotification::ConfigWarning(codex_app_server_protocol_types::ConfigWarningNotification {
-                summary: "Active stream recovery is partial: the bounded prefix retention limit was exceeded. Wait for canonical item completion; do not treat the visible prefix as the complete result.".into(),
+                summary: OUTPUT_PARTLY_REPLAYED.into(),
                 details: self.turn_id.as_ref().map(|id| format!("turn_id: {id}")), path: None, range: None,
             }));
         }

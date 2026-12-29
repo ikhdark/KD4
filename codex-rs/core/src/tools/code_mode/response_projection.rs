@@ -6,7 +6,6 @@ use codex_code_mode::RuntimeResponse;
 use codex_code_mode::SCRIPT_RUNNING;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_tools::ToolOutputOutcome;
-use codex_tools::ToolOutputSkipDisposition;
 use codex_tools::sanitize_original_image_detail as sanitize_image_detail_items;
 use codex_utils_output_truncation::OutputOutcome;
 use serde_json::Value as JsonValue;
@@ -67,7 +66,7 @@ fn fold_nested_required_terminal(
 ) -> FunctionToolOutput {
     let (output, outcome) = match terminal.cause {
         RequiredToolTerminalCause::Blocked => (
-            output.with_skip_disposition(ToolOutputSkipDisposition::BlockingRequiredOperation),
+            output.with_blocked_required_operation(),
             SamplingToolOutcomeKind::Blocked.as_str(),
         ),
         RequiredToolTerminalCause::Failure => {

@@ -53,10 +53,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::outgoing_message::ConnectionId;
-use crate::transport::CHANNEL_CAPACITY;
 use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
-use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::InitializeParams;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::RequestId;
@@ -64,16 +62,11 @@ use codex_app_server_protocol_types::Result;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_transport::ControlReserveSender;
-use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
-use codex_config::ThreadConfigLoader;
-use codex_core::check_execpolicy_for_warnings;
 use codex_core::config::Config;
 use codex_exec_server::EnvironmentManager;
-use codex_protocol::protocol::SessionSource;
-pub use codex_rollout::StateDbHandle;
-pub use codex_state::log_db::LogDbLayer;
+use codex_rollout::StateDbHandle;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use toml::Value as TomlValue;
@@ -85,8 +78,10 @@ const TRACE_TARGET: &str = module_path!();
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_CAPACITY: usize = 8;
 const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
-/// Default bounded channel capacity for in-process runtime queues.
-pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
+/// Slots of each runtime queue and dispatched requests awaiting replies. Excess requests
+/// receive a retryable overload error. Rendering can fall this far behind before
+/// best-effort events are dropped.
+const IN_PROCESS_CHANNEL_CAPACITY: usize = 2 * crate::transport::CHANNEL_CAPACITY;
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
@@ -103,8 +98,6 @@ fn in_process_request_is_control(request: &ClientRequest) -> bool {
 /// websocket transports normally assemble before `MessageProcessor` starts.
 #[derive(Clone)]
 pub struct InProcessStartArgs {
-    /// Resolved argv0 dispatch paths used by command execution internals.
-    pub arg0_paths: Arg0DispatchPaths,
     /// Shared base config used to initialize core components.
     pub config: Arc<Config>,
     /// CLI config overrides that are already parsed into TOML values.
@@ -115,24 +108,12 @@ pub struct InProcessStartArgs {
     pub strict_config: bool,
     /// Preloaded cloud config bundle provider.
     pub cloud_config_bundle: CloudConfigBundleLoader,
-    /// Loader used to fetch typed thread config sources before a thread starts.
-    pub thread_config_loader: Arc<dyn ThreadConfigLoader>,
-    /// SQLite log writer shared with thread deletion.
-    pub log_db: Option<LogDbLayer>,
     /// Process-wide SQLite state handle shared with embedded app-server consumers.
     pub state_db: Option<StateDbHandle>,
     /// Environment manager used by core execution and filesystem operations.
     pub environment_manager: Arc<EnvironmentManager>,
-    /// Startup warnings emitted after initialize succeeds.
-    pub config_warnings: Vec<ConfigWarningNotification>,
-    /// Session source stamped into thread/session metadata.
-    pub session_source: SessionSource,
     /// Initialize params used for initial handshake.
     pub initialize: InitializeParams,
-    /// Capacity used for runtime queues and dispatched requests awaiting replies
-    /// (clamped to at least 1). Excess requests receive a retryable overload error.
-    /// Zero selects one. Startup rejects capacities above Tokio's MAX_PERMITS minus the eight control slots.
-    pub channel_capacity: usize,
 }
 
 /// Event emitted from the app-server to the in-process client.
@@ -379,10 +360,7 @@ impl InProcessClientHandle {
 /// This function sends `initialize` followed by `initialized` before returning
 /// the handle, so callers receive a ready-to-use runtime. If initialize fails,
 /// the runtime is shut down and an `InvalidData` error is returned.
-pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHandle> {
-    if let Ok(Some(err)) = check_execpolicy_for_warnings(&args.config.config_layer_stack).await {
-        args.config_warnings.push(crate::exec_policy_config_warning(&err));
-    }
+pub async fn start(args: InProcessStartArgs) -> IoResult<InProcessClientHandle> {
     let initialize = args.initialize.clone();
     let mut client = runtime::start_uninitialized(args).await?;
     let sender = client.sender();

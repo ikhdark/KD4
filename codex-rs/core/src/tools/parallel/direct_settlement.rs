@@ -98,7 +98,6 @@ impl ReturnedDirectCall<'_> {
         // A recovery locator does not invalidate the command owner's
         // independent settlement proof on an interrupt.
         let failure_detail = failure_detail.or_else(|| response.take_cell_recovery_receipt());
-        response.reconcile_settled_history_candidate(&self.runtime.session).await;
         let producer_response = (self.runtime.sampling_request_signals.is_some()
             && self.signal_ordinal.is_some()
             && response.operation_history.is_some())

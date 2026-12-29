@@ -28,7 +28,7 @@ pub struct PermissionProfileListParams {
 pub struct PermissionProfileSummary {
     /// Available permission profile identifier.
     pub id: String,
-    /// Optional user-facing description for display in clients.
+    /// Always null.
     pub description: Option<String>,
     /// Whether both the effective requirements and the Windows execution backend allow this profile.
     pub allowed: bool,
@@ -48,42 +48,18 @@ pub struct PermissionProfileListResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ActivePermissionProfile {
-    /// Identifier from `default_permissions` or the implicit built-in default,
-    /// such as `:workspace` or a user-defined `[permissions.<id>]` profile.
+    /// Name of the built-in profile.
     pub id: String,
-    /// Parent profile identifier from the selected permissions profile's
-    /// `extends` setting, when present.
+    /// Always null.
     #[serde(default)]
     pub extends: Option<String>,
-}
-
-impl ActivePermissionProfile {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            extends: None,
-        }
-    }
-
-    pub fn read_only() -> Self {
-        CoreActivePermissionProfile::read_only().into()
-    }
 }
 
 impl From<CoreActivePermissionProfile> for ActivePermissionProfile {
     fn from(value: CoreActivePermissionProfile) -> Self {
         Self {
             id: value.id,
-            extends: value.extends,
-        }
-    }
-}
-
-impl From<ActivePermissionProfile> for CoreActivePermissionProfile {
-    fn from(value: ActivePermissionProfile) -> Self {
-        Self {
-            id: value.id,
-            extends: value.extends,
+            extends: None,
         }
     }
 }

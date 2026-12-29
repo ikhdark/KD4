@@ -1,25 +1,16 @@
 //! Nonterminal evidence uses the task store, not ancestor progress mail or a
 //! worker-private artifact. Reads retain the existing team boundary.
 
-mod grouping;
 mod source_hashes;
-mod status_reconstruction;
 
 use super::*;
 use crate::agent::control::completion::Acceptance;
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::PartialResultDraft;
-use grouping::group;
-use grouping::group_spec;
-use status_reconstruction::ReconstructedStatuses;
-use status_reconstruction::may_contain_status_publication;
-use status_reconstruction::reconstruct_statuses;
-use status_reconstruction::status_recovery_error;
 
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
 const PARTIAL_VALIDATION: &str = "partial_result_validation";
 const GET_TOOL: &str = "get_agent_partial_result";
-const GROUP_TOOL: &str = "group_agent_findings";
 const PUBLISH_PARTIAL_RESULT: &str = "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. \
     Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; \
     conflicting publications are rejected and an identical immediate retry is idempotent. \
@@ -43,14 +34,6 @@ const PARTIAL_SOURCE_HASH: &str = concat!(
 const PARTIAL_SOURCES: &str = "1-128 worker-declared source identities; retain original hashes.";
 const PARTIAL_LIMITATIONS: &str =
     "Explicit limitations and unverified portions; use [] only when none are known.";
-const FINDING_ID: &str = "Original finding ID; unique within this report.";
-const FINDING_LOCATIONS: &str = "All original locations; nonempty.";
-const FINDING_OCCURRENCES: &str =
-    "Positive original reported count; never infer unique-defect count.";
-const FINDING_EVIDENCE: &str =
-    "All distinct original evidence, not only a representative; nonempty.";
-const PARTIAL_FINDINGS: &str =
-    "Optional structured findings for lossless agent_task/group_findings. Uncertain overlap must retain separate occurrences.";
 const PARTIAL_ATTEMPT_ID: &str =
     "Optional exact producer attempt; omitted selects the current attempt.";
 const PARTIAL_VERSION: &str =
@@ -58,7 +41,6 @@ const PARTIAL_VERSION: &str =
 
 pub(crate) struct PublishAgentPartialResultHandler;
 pub(crate) struct GetAgentPartialResultHandler;
-pub(crate) struct GroupAgentFindingsHandler;
 
 define_handler!(
     PublishAgentPartialResultHandler,
@@ -68,7 +50,6 @@ define_handler!(
     false
 );
 define_handler!(GetAgentPartialResultHandler, GET_TOOL, get_spec, get, true);
-define_handler!(GroupAgentFindingsHandler, GROUP_TOOL, group_spec, group, true);
 
 // A valid canonical artifact is not proof the parent acquired these
 // reports. Check the direct spill threshold as well as the history policy.
@@ -98,8 +79,6 @@ struct GetArgs {
     assignment_id: String,
     attempt_id: Option<String>,
     version: Option<u32>,
-    #[serde(default)]
-    reconstruct_statuses: bool,
 }
 
 #[derive(Serialize)]
@@ -108,8 +87,6 @@ struct PartialResultOutput {
     acceptance: Acceptance,
     completes_assignment: bool,
     retrieval: JsonValue,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reconstructed_statuses: Option<ReconstructedStatuses>,
 }
 
 // Use the existing complete JSON retention/projection path for both direct
@@ -138,9 +115,6 @@ fn output(
     {
         arguments["version"] = json!(version);
     }
-    if request.is_some_and(|args| args.reconstruct_statuses) {
-        arguments["reconstruct_statuses"] = json!(true);
-    }
     let retrieval = json!({
         "tool": "agent_task",
         "arguments": {"operation": "partial_result", "arguments": arguments},
@@ -150,7 +124,6 @@ fn output(
         acceptance: Acceptance::NotEvaluated,
         completes_assignment: false,
         retrieval,
-        reconstructed_statuses: None,
     }
 }
 
@@ -166,9 +139,7 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
     let binding = coordinator
         .binding_for_turn(&step_context.turn)
         .ok_or_else(|| {
-            FunctionCallError::RespondToModel(format!(
-                "{PUBLISH_TOOL}: caller has no bound assignment"
-            ))
+            FunctionCallError::RespondToModel(super::refusal(PUBLISH_TOOL, "caller has no bound assignment"))
         })?;
     // The store checks active/current ownership and team identity atomically
     // with publication. Never retarget a stale binding to a correction attempt.
@@ -208,9 +179,6 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .map(AttemptId::parse)
         .transpose()
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    if args.reconstruct_statuses && (attempt_id.is_none() || args.version != Some(2)) {
-        return Err(status_recovery_error("supply an exact attempt_id and version 2"));
-    }
     let store = coordinator.store().ok_or_else(|| task_store_unavailable(GET_TOOL))?;
     let root = coordinator.root_session_id().ok_or_else(|| task_store_unavailable(GET_TOOL))?;
     // Authorize and resolve the selected attempt in the partial store's snapshot.
@@ -219,40 +187,7 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         .get_agent_partial_result(&root, assignment_id, attempt_id, args.version)
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    let mut response = output(assignment_id, observed_attempt, result, Some(&args));
-    if let Some(next) = &response.partial_result {
-        if args.reconstruct_statuses || may_contain_status_publication(next) {
-            let base = store
-                .get_agent_partial_result(&root, assignment_id, Some(next.attempt_id), Some(1))
-                .await;
-            let base = match base {
-                Ok((_, base)) => base,
-                Err(error) if args.reconstruct_statuses => {
-                    return Err(task_store_error(GET_TOOL, error));
-                }
-                Err(_) => None,
-            };
-            let reconstruction = base
-                .as_ref()
-                .ok_or("version 1 is unavailable")
-                .and_then(|base| reconstruct_statuses(base, next));
-            // Generic partial evidence is not a status contract. Do not let
-            // automatic enrichment prevent exact delivery of the raw report.
-            response.reconstructed_statuses = if args.reconstruct_statuses {
-                Some(reconstruction.map_err(status_recovery_error)?)
-            } else {
-                reconstruction.ok()
-            };
-            if !args.reconstruct_statuses
-                && response.reconstructed_statuses.is_some()
-                && !reports_fit(&response, &invocation).await
-            {
-                response.reconstructed_statuses = None;
-            }
-        }
-    } else if args.reconstruct_statuses {
-        return Err(status_recovery_error("version 2 is unavailable"));
-    }
+    let response = output(assignment_id, observed_attempt, result, Some(&args));
     if let Some(result) = &response.partial_result
         && reports_fit(&response, &invocation).await
     {
@@ -299,15 +234,6 @@ fn publish_spec() -> ToolSpec {
                     ("sha256", JsonSchema::string(Some(PARTIAL_SOURCE_HASH.into()))),
                 ], &["identity", "sha256"]), Some(PARTIAL_SOURCES.into()))),
                 ("limitations", string_array_schema(PARTIAL_LIMITATIONS)),
-                ("findings", JsonSchema::array(object_schema([
-                    ("id", JsonSchema::string(Some(FINDING_ID.into()))),
-                    ("defect", JsonSchema::string(None)),
-                    ("trigger", JsonSchema::string(None)),
-                    ("remedy", JsonSchema::string(None)),
-                    ("locations", string_array_schema(FINDING_LOCATIONS)),
-                    ("occurrence_count", JsonSchema::integer(Some(FINDING_OCCURRENCES.into()))),
-                    ("evidence", string_array_schema(FINDING_EVIDENCE)),
-                ], &["id", "defect", "trigger", "remedy", "locations", "occurrence_count", "evidence"]), Some(PARTIAL_FINDINGS.into()))),
             ], &["summary", "evidence", "sources", "limitations"])),
         ], &["expected_version", "result"]),
     )
@@ -320,11 +246,6 @@ const GET_PARTIAL_RESULT: &str = concat!(
     "Null means no publication for the attempt in retrieval.arguments.arguments.attempt_id, not success. ",
     "Partial results never establish acceptance or completion.",
 );
-const RECONSTRUCT_STATUSES: &str = concat!(
-    "Require reconstructed_statuses for an exact attempt_id and version 2, or an explicit refusal. ",
-    "Without it they are included when the version-1 baseline is valid and the result fits.",
-);
-
 fn get_spec() -> ToolSpec {
     function_spec(
         GET_TOOL,
@@ -333,7 +254,6 @@ fn get_spec() -> ToolSpec {
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(Some(PARTIAL_ATTEMPT_ID.into()))),
             ("version", JsonSchema::integer(Some(PARTIAL_VERSION.into()))),
-            ("reconstruct_statuses", JsonSchema::boolean(Some(RECONSTRUCT_STATUSES.into()))),
         ], &["assignment_id"]),
     )
 }

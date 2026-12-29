@@ -14,7 +14,7 @@ pub fn is_workspace_read_name(name: &str) -> bool {
 
 /// Bare native names only. Callers must verify namespace and ownership first.
 pub fn is_command_launch_name(name: &str) -> bool {
-    matches!(name, "exec_command" | "cargo_workspace")
+    name == "exec_command"
 }
 
 /// Include subsequent polls, not just the initial launch.

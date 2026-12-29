@@ -1,7 +1,6 @@
 //! Owns settling a nested call whose owner returned a result.
 
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use codex_tools::ToolOutputOutcome;
@@ -14,6 +13,7 @@ use crate::tools::code_mode::delivery::cancelled_passive_delivery_wait;
 use crate::tools::code_mode::delivery_recovery;
 use crate::tools::code_mode::nested_results;
 use crate::tools::code_mode::nested_results::retained_nested_output;
+use crate::tools::code_mode::nested_results::script::FailureDelivery;
 use crate::tools::code_mode::operation_evidence;
 use crate::tools::code_mode::operation_evidence::CallIdentity;
 use crate::tools::context::ToolPayload;
@@ -30,7 +30,6 @@ pub(super) async fn settle_returned_call(
     call: AdmittedCall<'_>,
     tool: SelectedTool,
     payload: ToolPayload,
-    admitted_revision: &Mutex<Option<u64>>,
     dispatch_started_at: Instant,
     mut result: AnyToolResult,
 ) -> Result<JsonValue, FunctionCallError> {
@@ -49,14 +48,7 @@ pub(super) async fn settle_returned_call(
         && payload == result.payload;
     let payload = result.payload.clone();
     let outcome_context = result.outcome_context();
-    let mut signal = result.sampling_request_signal();
-    if let Some(revision) = *admitted_revision
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        signal.get_or_insert_with(|| serde_json::json!({}))["validation_mutation_revision"] =
-            serde_json::json!(revision);
-    }
+    let signal = result.sampling_request_signal();
     let canonical_artifact_required = result.requires_canonical_artifact();
     let retained_artifact = result.canonical_delivery_artifact();
     let delivery_artifact = canonical_artifact_required
@@ -75,13 +67,8 @@ pub(super) async fn settle_returned_call(
     }
     let post_tool_use_feedback = result.take_code_mode_feedback();
     let failure_is_error = result.code_mode_failure_is_error();
-    // Aborted reads may still carry an unresolved handler settlement. That is
-    // missing evidence, not an unfinished external effect.
-    let native_read_without_effects = native_read_without_hooks
-        && result.result.tool_failure().is_none_or(|failure| {
-            failure.live_operations.is_empty()
-                && failure.effects != codex_protocol::tool_failure::ToolEffectsState::Reported
-        });
+    let failure_delivery = FailureDelivery::of(outcome_context.outcome, failure_is_error);
+    let settled_without_effects = tool.settled_without_effects(result.result.tool_failure().as_ref());
     let budget = exec.session.services.code_mode_service.nested_result_budget(cell_id.as_str());
 
     // Wrapper cancellation is an ordinary response carrying the same
@@ -102,7 +89,7 @@ pub(super) async fn settle_returned_call(
         semantic_outcome = ?outcome_context.outcome,
         exit_code = result_value.get("exit_code").and_then(JsonValue::as_i64),
     }, "owning tool classified nested result independently of transport completion");
-    let scoped_artifact_recovery = native_read_without_effects
+    let scoped_artifact_recovery = native_read_without_hooks && settled_without_effects
         && outcome_context.outcome == ToolOutputOutcome::Failure
         && !recovery_only
         && !failure_is_error
@@ -194,6 +181,7 @@ pub(super) async fn settle_returned_call(
             result_value: &result_value,
             script_result: &script_result,
             nested_failed,
+            failure_delivery,
             cancelled_wait,
             scoped_artifact_recovery,
         },
@@ -211,7 +199,7 @@ pub(super) async fn settle_returned_call(
         .complete_packet_call(
             cell_id,
             packet_ordinal,
-            native_read_without_effects,
+            settled_without_effects,
             post_tool_use_feedback,
             Some((nested_result, unobserved)),
             required_terminal,
@@ -237,8 +225,7 @@ pub(super) async fn settle_returned_call(
 
     nested_results::script::deliver_result(
         tool_name,
-        outcome_context.outcome,
-        failure_is_error,
+        failure_delivery,
         oversized,
         &result_value,
         script_result,

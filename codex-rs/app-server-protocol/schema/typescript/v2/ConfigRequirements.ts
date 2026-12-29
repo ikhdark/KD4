@@ -6,14 +6,9 @@ import type { ComputerUseRequirements } from "./ComputerUseRequirements";
 import type { ModelsRequirements } from "./ModelsRequirements";
 import type { ResidencyRequirement } from "./ResidencyRequirement";
 import type { SandboxMode } from "./SandboxMode";
-import type { WindowsSandboxSetupMode } from "./WindowsSandboxSetupMode";
 
 export type ConfigRequirements = {allowedApprovalPolicies: Array<AskForApproval> | null,
 /**
- * Legacy requirements field. KD4 rejects requirements that mandate sandbox modes.
+ * Contains full access whenever it is present: KD4 refuses other requirements.
  */
-allowedSandboxModes: Array<SandboxMode> | null,
-/**
- * Legacy field. KD4 rejects Windows sandbox implementation requirements.
- */
-allowedWindowsSandboxImplementations: Array<WindowsSandboxSetupMode> | null, allowedPermissionProfiles: { [key in string]: boolean } | null, defaultPermissions: string | null, allowManagedHooksOnly: boolean | null, allowAppshots: boolean | null, allowRemoteControl: boolean | null, computerUse: ComputerUseRequirements | null, features: { [key in string]: boolean } | null, enforceResidency: ResidencyRequirement | null, models: ModelsRequirements | null};
+allowedSandboxModes: Array<SandboxMode> | null, allowedPermissionProfiles: { [key in string]: boolean } | null, defaultPermissions: string | null, allowManagedHooksOnly: boolean | null, allowAppshots: boolean | null, allowRemoteControl: boolean | null, computerUse: ComputerUseRequirements | null, features: { [key in string]: boolean } | null, enforceResidency: ResidencyRequirement | null, models: ModelsRequirements | null};

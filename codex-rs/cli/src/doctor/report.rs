@@ -8,7 +8,6 @@ use serde::Serialize;
 pub(super) enum CheckHighlight {
     UpdateAvailable,
     DatabasesHealthy,
-    SandboxAccess,
 }
 
 /// Machine-readable doctor output shared by human and JSON renderers.
@@ -16,10 +15,8 @@ pub(super) enum CheckHighlight {
 /// The schema is intentionally flat: each check carries its own category,
 /// status, details, remediation, and duration so support tooling can filter or
 /// redact individual rows without understanding the renderer's section layout.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub(super) struct DoctorReport {
-    pub(super) schema_version: u32,
     pub(super) generated_at: String,
     pub(super) overall_status: CheckStatus,
     pub(super) codex_version: String,
@@ -30,13 +27,11 @@ pub(super) struct DoctorReport {
 ///
 /// Summaries are safe for compact human output. Details may include local paths
 /// or command output and are redacted before rendering or JSON serialization.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub(super) struct DoctorCheck {
     pub(super) id: String,
     pub(super) category: String,
     pub(super) status: CheckStatus,
-    #[serde(skip)]
     pub(super) highlight: Option<CheckHighlight>,
     pub(super) summary: String,
     pub(super) details: Vec<String>,
@@ -62,9 +57,9 @@ pub(super) struct DoctorIssue {
 }
 
 impl DoctorIssue {
-    pub(super) fn new(severity: CheckStatus, cause: impl Into<String>) -> Self {
+    pub(super) fn new(cause: impl Into<String>) -> Self {
         Self {
-            severity,
+            severity: CheckStatus::Warning,
             cause: cause.into(),
             measured: None,
             expected: None,

@@ -1,7 +1,6 @@
 //! Shared output schema wire representation and prompt calibration basis.
 
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use codex_api::ResponsesInput;
 use codex_api::TextControls;
@@ -15,22 +14,18 @@ use super::Prompt;
 use crate::client::websocket_history_items_match;
 
 impl Prompt {
-    fn output_schema_representation(&self) -> Option<&OutputSchemaRepresentation> {
+    pub(crate) fn request_output_schema_identity(&self) -> serde_json::Result<Option<[u8; 32]>> {
         self.output_schema
             .as_deref()
-            .map(|schema| schema.representation(self.output_schema_strict))
-    }
-
-    pub(crate) fn request_output_schema_identity(&self) -> serde_json::Result<Option<[u8; 32]>> {
-        self.output_schema_representation()
-            .map(OutputSchemaRepresentation::identity)
+            .map(RequestOutputSchema::identity)
             .transpose()
     }
 
     pub(crate) fn request_text_controls(&self, verbosity: Option<Verbosity>) -> Option<TextControls> {
         let verbosity = verbosity.map(Into::into);
         let format = self
-            .output_schema_representation()
+            .output_schema
+            .as_deref()
             .and_then(|schema| schema.text.format.clone());
         (verbosity.is_some() || format.is_some()).then_some(TextControls { verbosity, format })
     }
@@ -62,15 +57,13 @@ impl Prompt {
     pub fn calibration_basis_for_provider(
         &self,
         input: Arc<[ResponseItem]>,
-        input_start: usize,
     ) -> PromptCalibrationBasis {
-        self.calibration_basis_for_provider_view(input.into(), input_start)
+        self.calibration_basis_for_provider_view(input.into())
     }
 
     pub fn calibration_basis_for_provider_view(
         &self,
         mut input: ResponsesInput,
-        input_start: usize,
     ) -> PromptCalibrationBasis {
         input.rewrite_items(|item| {
             if !crate::client::omit_response_item_id_from_wire(item) {
@@ -80,16 +73,7 @@ impl Prompt {
             replacement.set_id(None);
             Some(replacement)
         });
-        self.calibration_basis_for_view(input, input_start)
-    }
-
-    fn calibration_basis_for_view(
-        &self,
-        input: ResponsesInput,
-        input_start: usize,
-    ) -> PromptCalibrationBasis {
-        let input_start = input_start.min(input.len());
-        let schema = self.output_schema_representation();
+        let schema = self.output_schema.as_deref();
         let output_schema_wire = match schema {
             None => CalibrationSchemaWire::Absent,
             Some(schema) => schema
@@ -100,17 +84,15 @@ impl Prompt {
                 }),
         };
         let local_tokens = self
-            .budget_tokens_without_output_schema(input.iter().skip(input_start))
-            .saturating_add(schema.map_or(0, OutputSchemaRepresentation::tokens));
+            .budget_tokens_without_output_schema(input.iter())
+            .saturating_add(schema.map_or(0, RequestOutputSchema::tokens));
         PromptCalibrationBasis {
             local_tokens,
             input,
-            input_start,
             tools: self.tools.digest(),
             base_instructions: Arc::clone(&self.base_instructions),
             output_schema_wire,
             tool_choice: self.responses_tool_choice(),
-            strict: self.output_schema_strict,
         }
     }
 }
@@ -118,46 +100,6 @@ impl Prompt {
 /// Immutable provider format shared by prompt admission, calibration and dispatch.
 #[derive(Debug)]
 pub struct RequestOutputSchema {
-    strict: bool,
-    original: OutputSchemaRepresentation,
-    alternative_strictness: OnceLock<OutputSchemaRepresentation>,
-}
-
-impl RequestOutputSchema {
-    pub fn new(schema: Value, strict: bool) -> Self {
-        let text = codex_api::create_text_param_for_request(None, &Some(schema), strict)
-            .unwrap_or_else(|| unreachable!("an output schema always produces text controls"));
-        Self {
-            strict,
-            original: OutputSchemaRepresentation::new(text),
-            alternative_strictness: OnceLock::new(),
-        }
-    }
-
-    /// Final response format is prompt input, unlike internal tool output metadata.
-    pub fn tokens(&self) -> i64 {
-        self.original.tokens()
-    }
-
-    fn representation(&self, strict: bool) -> &OutputSchemaRepresentation {
-        if strict == self.strict {
-            &self.original
-        } else {
-            // Prompt strictness is independently configurable. Reuse its
-            // alternate form without recanonicalizing an unchanged schema.
-            self.alternative_strictness.get_or_init(|| {
-                let mut text = self.original.text.clone();
-                if let Some(format) = &mut text.format {
-                    format.strict = strict;
-                }
-                OutputSchemaRepresentation::new(text)
-            })
-        }
-    }
-}
-
-#[derive(Debug)]
-struct OutputSchemaRepresentation {
     text: TextControls,
     wire: Option<MeasuredOutputSchemaWire>,
 }
@@ -169,8 +111,9 @@ struct MeasuredOutputSchemaWire {
     tokens: i64,
 }
 
-impl OutputSchemaRepresentation {
-    fn new(text: TextControls) -> Self {
+impl RequestOutputSchema {
+    pub fn new(schema: Value) -> Self {
+        let text = codex_api::output_schema_text(schema);
         let wire = serde_json::to_vec(&text).ok().map(|bytes| MeasuredOutputSchemaWire {
             digest: Sha256::digest(&bytes).into(),
             tokens: i64::try_from(bytes.len().div_ceil(4)).unwrap_or(i64::MAX),
@@ -179,7 +122,8 @@ impl OutputSchemaRepresentation {
         Self { text, wire }
     }
 
-    fn tokens(&self) -> i64 {
+    /// Final response format is prompt input, unlike internal tool output metadata.
+    pub fn tokens(&self) -> i64 {
         self.wire.as_ref().map_or(0, |wire| wire.tokens)
     }
 
@@ -215,30 +159,25 @@ impl CalibrationSchemaWire {
 pub struct PromptCalibrationBasis {
     pub local_tokens: i64,
     input: ResponsesInput,
-    input_start: usize,
     tools: [u8; 32],
     base_instructions: Arc<str>,
     output_schema_wire: CalibrationSchemaWire,
     tool_choice: &'static str,
-    strict: bool,
 }
 
 impl PromptCalibrationBasis {
     pub fn extends(&self, previous: &Self) -> bool {
         // Equivalent schema syntax uses one basis, but a changed output
         // property order is provider-visible. Unknown wire state cannot match.
-        let previous_len = previous.input.len() - previous.input_start;
         self.tools == previous.tools
             && self.base_instructions == previous.base_instructions
             && self.output_schema_wire.matches(&previous.output_schema_wire)
-            && self.strict == previous.strict
             && self.tool_choice == previous.tool_choice
-            && self.input.len() - self.input_start >= previous_len
+            && self.input.len() >= previous.input.len()
             && previous
                 .input
                 .iter()
-                .skip(previous.input_start)
-                .zip(self.input.iter().skip(self.input_start))
+                .zip(self.input.iter())
                 .all(|(previous, current)| websocket_history_items_match(previous, current))
     }
 }

@@ -1,13 +1,12 @@
 //! The domain types of the remote plugin service and its shared client configuration.
 
+use codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::PluginAuthPolicy;
 use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_app_server_protocol_types::PluginInstallPolicySource;
 use codex_app_server_protocol_types::PluginInterface;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
@@ -19,7 +18,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod catalog;
-mod catalog_cache;
 mod catalog_error;
 mod directory_wire;
 mod installed_inventory;
@@ -28,22 +26,15 @@ mod marketplace_names;
 mod plugin;
 mod plugin_mutations;
 mod plugin_summary;
-mod recommended;
 mod remote_installed_plugin_sync;
 mod share;
 mod transport;
 
-pub use crate::remote::catalog_cache::cached_global_remote_discoverable_plugins;
-pub use crate::remote::catalog_cache::fetch_and_cache_global_remote_plugin_catalog;
-pub use catalog::fetch_openai_curated_remote_collection_marketplace;
-pub use crate::remote::recommended::fetch_recommended_plugins;
 pub(crate) use crate::remote::installed_inventory::fetch_remote_installed_plugins;
 pub(crate) use crate::remote::installed_inventory::fetch_remote_installed_plugins_partial;
-pub use catalog::fetch_remote_marketplaces_with_global_cache_observation;
+pub use catalog::fetch_remote_marketplaces;
 pub use crate::remote::installed_inventory::group_remote_installed_plugins_by_marketplaces;
-pub use crate::remote::catalog_cache::observe_cached_global_remote_plugin_catalog;
 pub(crate) use crate::remote::marketplace_names::is_remote_marketplace;
-pub(crate) use crate::remote::catalog_cache::refresh_global_remote_plugin_catalog;
 use crate::remote::installed_inventory::sort_remote_installed_plugins_by_marketplace;
 pub use plugin::fetch_remote_plugin_detail;
 pub use plugin::fetch_remote_plugin_detail_with_download_urls;
@@ -61,8 +52,6 @@ use transport::fetch_installed_plugins_for_scope_with_download_url;
 pub(crate) use transport::read_plugin_http_response;
 use transport::remote_plugin_service_url;
 use transport::send_and_decode;
-
-pub use catalog_cache::GlobalRemotePluginCatalogObservation;
 
 /// Names the files of this module in the error for one that is too large.
 const REMOTE_PLUGIN_CACHE_LABEL: &str = "remote plugin cache";
@@ -87,12 +76,10 @@ pub use share::RemotePluginShareTarget;
 pub use share::RemotePluginShareTargetRole;
 pub use share::RemotePluginShareUpdateDiscoverability;
 pub use share::RemotePluginShareUpdateTargetsResult;
-pub use share::checkout_remote_plugin_share;
 pub use share::delete_remote_plugin_share;
 pub use share::list_remote_plugin_shares;
 pub use share::load_plugin_share_remote_ids_by_local_path;
 pub use share::save_remote_plugin_share;
-pub use share::share_path_mapping_failed;
 pub use share::update_remote_plugin_share_targets;
 pub use catalog_error::RemotePluginCatalogError;
 pub use marketplace_names::REMOTE_CREATED_BY_ME_MARKETPLACE_DISPLAY_NAME;
@@ -113,13 +100,11 @@ use directory_wire::RemotePluginInstalledItem;
 use directory_wire::RemotePluginInstalledResponse;
 use directory_wire::RemotePluginListResponse;
 use directory_wire::RemotePluginMutationResponse;
-use directory_wire::RemotePluginStatus;
 use marketplace_names::remote_plugin_canonical_marketplace_name;
 use marketplace_names::workspace_plugin_discoverability;
 use plugin_summary::build_remote_plugin_summary;
 use plugin_summary::non_empty_string;
 use plugin_summary::remote_installed_plugin_to_cache_entry;
-use plugin_summary::remote_plugin_config_id;
 use plugin_summary::remote_plugin_share_context;
 use plugin_summary::sort_remote_plugin_summaries_by_display_name;
 
@@ -127,13 +112,12 @@ const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
 const REMOTE_PLUGIN_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_PLUGIN_LIST_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
+const REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_PLUGIN_LIST_PAGE_LIMIT: u32 = 200;
 /// Upper bound on pages followed for one aggregate catalog listing.
 const MAX_REMOTE_PLUGIN_LIST_PAGES: usize = 100;
 /// Aggregate response body budget per directory, shared, or installed listing.
 const MAX_REMOTE_PLUGIN_LIST_BYTES: usize = 64 * 1024 * 1024;
-const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 
 #[derive(Debug, Clone)]
 pub struct RemotePluginServiceConfig {
@@ -142,14 +126,11 @@ pub struct RemotePluginServiceConfig {
 }
 
 impl RemotePluginServiceConfig {
-    pub fn new(chatgpt_base_url: String, http_client_factory: HttpClientFactory) -> Self {
+    pub fn new(chatgpt_base_url: String) -> Self {
         Self {
             chatgpt_base_url,
             http_clients:
-                RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging(
-                    http_client_factory,
-                    ClientRouteClass::Api,
-                ),
+                RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_request_logging(),
         }
     }
 
@@ -240,7 +221,6 @@ pub struct RemotePluginShareSummary {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemotePluginDetail {
     pub marketplace_name: String,
-    pub marketplace_display_name: String,
     pub summary: RemotePluginSummary,
     pub share_url: Option<String>,
     pub description: Option<String>,
@@ -270,31 +250,6 @@ pub struct RemoteAppTemplate {
 pub enum RemoteAppTemplateUnavailableReason {
     NotConfiguredForWorkspace,
     NoActiveWorkspace,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteDiscoverablePlugin {
-    pub config_id: String,
-    pub remote_plugin_id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub app_ids: Vec<String>,
-    pub install_policy: PluginInstallPolicy,
-    pub availability: PluginAvailability,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecommendedPlugin {
-    pub config_id: String,
-    pub remote_plugin_id: String,
-    pub display_name: String,
-    pub app_connector_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecommendedPluginsMode {
-    Legacy,
-    Endpoint { plugins: Vec<RecommendedPlugin> },
 }
 
 pub fn is_valid_remote_plugin_id(plugin_id: &str) -> bool {

@@ -7,7 +7,7 @@ import type { TurnTimingBlockingEvidence } from "./TurnTimingBlockingEvidence";
 
 export type TurnTimingTimeline = { version: number,
 /**
- * Absent for clocks without proven alignment (including legacy records).
+ * Absent for clocks without proven alignment.
  */
 clockDomainId: string | null,
 /**
@@ -16,7 +16,7 @@ clockDomainId: string | null,
 startedAtNs: number, durationNs: number, intervals: Array<TurnTimingActivityInterval>,
 /**
  * Observed await suspensions and explicit dependency edges, not a complete
- * task DAG. Absence is legacy unknown; idle time is never a blocking wait.
+ * task DAG. Absence means unknown; idle time is never a blocking wait.
  */
 blocking?: TurnTimingBlockingEvidence,
 /**
@@ -27,7 +27,7 @@ blocking?: TurnTimingBlockingEvidence,
 coarseIntervals?: Array<TurnTimingActivitySummary>, droppedIntervals: number, coverageComplete: boolean,
 /**
  * Complete elapsed coverage including coarse summaries, not exact ordering.
- * Absent for legacy records; independent of exact `coverage_complete`.
+ * Absent when not recorded; independent of exact `coverage_complete`.
  */
 coverageIncludingCoarseComplete?: boolean,
 /**

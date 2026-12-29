@@ -78,7 +78,7 @@ pub(super) fn shorten_eager_contract(
         .then(crate::tools::handlers::shell_spec::unified_exec_eager_output_schema);
     // Eager prompt projection only: registration and resolve_tool keep
     // the full contract, and the handlers still decode these fields.
-    // Keep legacy and specialized fields off the eager surface.
+    // Keep specialized fields off the eager surface.
     let is_read = matches!(kind, EagerBuiltin::ReadFile | EagerBuiltin::ReadToolOutput);
     let withdrawn: &[&str] = match kind {
         EagerBuiltin::ReadFile => &[
@@ -126,10 +126,9 @@ pub(super) fn shorten_eager_contract(
     }
     definition.description = match kind {
         EagerBuiltin::ApplyPatch => codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.into(),
-        EagerBuiltin::ExecCommand => crate::tools::handlers::shell_spec::eager_exec_command_description(
-            crate::tools::handlers::shell_spec::has_windows_shell_guidance(&definition.description),
-        )
-        .into(),
+        EagerBuiltin::ExecCommand => {
+            crate::tools::handlers::shell_spec::eager_exec_command_description().into()
+        }
         EagerBuiltin::ReadToolOutput => {
             crate::tools::handlers::read_tool_output_spec::EAGER_READ_TOOL_OUTPUT_DESCRIPTION.into()
         }

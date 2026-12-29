@@ -15,8 +15,6 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ToolContributor;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_model_provider::SharedModelProvider;
@@ -33,14 +31,12 @@ struct WebSearchExtension {
 #[derive(Clone, PartialEq)]
 struct WebSearchSettings {
     request_settings: SearchSettings,
-    http_client_factory: HttpClientFactory,
 }
 
 impl From<&Config> for WebSearchSettings {
     fn from(config: &Config) -> Self {
         Self {
             request_settings: search_settings(config),
-            http_client_factory: config.http_client_factory(),
         }
     }
 }
@@ -71,8 +67,7 @@ impl WebSearchThreadState {
             // An existing client retains its TLS roots, so process trust overrides
             // still trigger refreshes, including in-place certificate rotation.
             let reuse = !previous.mutable_tls_roots
-                && !mutable_tls_roots
-                && previous.settings.http_client_factory == settings.http_client_factory;
+                && !mutable_tls_roots;
             if same_settings && reuse {
                 return;
             }
@@ -84,7 +79,7 @@ impl WebSearchThreadState {
             (settings, None)
         };
         let http_clients = reused_pool.unwrap_or_else(|| {
-            RouteAwareClientPool::new(settings.http_client_factory.clone(), ClientRouteClass::Api)
+            RouteAwareClientPool::new()
         });
         *current = Some(Arc::new(WebSearchExtensionConfig {
             settings,
@@ -141,7 +136,6 @@ impl ThreadLifecycleContributor<Config> for WebSearchExtension {
 impl ConfigContributor<Config> for WebSearchExtension {
     fn on_config_changed(
         &self,
-        _session_store: &ExtensionData,
         thread_store: &ExtensionData,
         previous_config: &Config,
         new_config: &Config,

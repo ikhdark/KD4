@@ -18,7 +18,6 @@ use super::ActivePermissionProfile;
 use super::ApprovalsReviewer;
 use super::AskForApproval;
 use codex_experimental_api_macros::ExperimentalApi;
-pub use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::config_types::Personality;
 pub use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 pub use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
@@ -27,15 +26,14 @@ pub use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
-use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::ApiPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use ts_rs::TS;
-pub use crate::protocol::v2::legacy_sandbox::LegacySandboxPolicy;
+pub use crate::protocol::v2::client_sandbox::ClientSandboxPolicy;
 pub use fork::ThreadForkParams;
 pub use fork::ThreadForkResponse;
 pub use request_error::ThreadErrorData;
@@ -44,8 +42,8 @@ pub use resume::ThreadResumeInitialTurnsPageParams;
 pub use resume::ThreadResumeParams;
 pub use resume::ThreadResumeResponse;
 pub use resume::TurnsPage;
-pub use settings::LegacyCollaborationMode;
-pub use settings::LegacyCollaborationSettings;
+pub use settings::ClientCollaborationMode;
+pub use settings::ClientCollaborationSettings;
 pub use settings::ThreadSettings;
 pub use settings::ThreadSettingsUpdateParams;
 pub use settings::ThreadSettingsUpdateRejectedNotification;
@@ -107,15 +105,9 @@ pub struct ThreadStartParams {
     #[ts(optional = nullable)]
     pub project_id: Option<String>,
     #[experimental("thread/start.dynamicTools")]
-    #[serde(
-        default,
-        deserialize_with = "codex_protocol::dynamic_tools::deserialize_dynamic_tool_specs"
-    )]
+    #[serde(default)]
     #[ts(optional = nullable)]
     pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
-    /// Capability roots selected for this thread by the hosting platform.
-    #[ts(optional = nullable)]
-    pub selected_capability_roots: Option<Vec<SelectedCapabilityRoot>>,
     /// If true, opt into emitting raw Responses API items on the event stream.
     /// This is for internal use only (e.g. Codex Cloud).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -133,14 +125,13 @@ pub struct ThreadStartResponse {
     pub model_provider: String,
     pub service_tier: Option<String>,
     pub cwd: AbsolutePathBuf,
-    /// Thread-scoped runtime workspace roots used to materialize
-    /// `:workspace_roots`.
+    /// Thread-scoped runtime workspace roots.
     #[experimental("thread/start.runtimeWorkspaceRoots")]
     #[serde(default)]
     pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
-    pub instruction_sources: Vec<LegacyAppPathString>,
+    pub instruction_sources: Vec<ApiPathString>,
     #[experimental(nested)]
     pub approval_policy: AskForApproval,
     /// Reviewer currently used for approval requests on this thread.
@@ -148,7 +139,7 @@ pub struct ThreadStartResponse {
     pub approvals_reviewer: ApprovalsReviewer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub sandbox: Option<LegacySandboxPolicy>,
+    pub sandbox: Option<ClientSandboxPolicy>,
     /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
@@ -156,28 +147,4 @@ pub struct ThreadStartResponse {
     #[serde(default)]
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub reasoning_effort: Option<ReasoningEffort>,
-}
-
-impl ThreadStartResponse {
-    /// Parses valid absolute instruction source paths and omits malformed legacy values.
-    pub fn instruction_source_path_uris(&self) -> Vec<PathUri> {
-        instruction_source_path_uris(&self.instruction_sources)
-    }
-}
-
-fn instruction_source_path_uris(sources: &[LegacyAppPathString]) -> Vec<PathUri> {
-    // Instruction sources are advisory diagnostics. Warn and fail open so a malformed legacy
-    // path cannot fail thread start, resume, or fork.
-    sources
-        .iter()
-        .filter_map(|source| {
-            source.to_inferred_path_uri().or_else(|| {
-                tracing::warn!(
-                    path = source.as_str(),
-                    "ignoring invalid instruction source path from app-server"
-                );
-                None
-            })
-        })
-        .collect()
 }

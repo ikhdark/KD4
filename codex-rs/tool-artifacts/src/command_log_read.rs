@@ -61,24 +61,7 @@ pub async fn read_command_log(
     home: &Path, thread_id: &str, artifact_id: &str,
     selectors: &[ToolOutputSelector], max_bytes: usize,
 ) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
-    read_command_log_cancellable(home, thread_id, artifact_id, selectors, max_bytes, None).await
-}
-
-pub async fn read_command_log_cancellable(
-    home: &Path, thread_id: &str, artifact_id: &str,
-    selectors: &[ToolOutputSelector], max_bytes: usize,
-    cancellation: Option<&CancellationToken>,
-) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
-    read_command_log_with_limits(home, thread_id, artifact_id, selectors, max_bytes, max_bytes, cancellation).await
-}
-
-/// Search metadata shares the delivery envelope, not the source-byte quota.
-pub async fn read_command_log_with_limits(
-    home: &Path, thread_id: &str, artifact_id: &str,
-    selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,
-    cancellation: Option<&CancellationToken>,
-) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
-    read_command_log_with_origin(home, thread_id, artifact_id, selectors, max_bytes, wire_bytes, cancellation)
+    read_command_log_with_origin(home, thread_id, artifact_id, selectors, max_bytes, max_bytes, None)
         .await.map(|selected| selected.map(|(output, _)| output))
 }
 
@@ -92,6 +75,7 @@ fn retained_prefix_note(note: impl std::fmt::Display) -> String {
 
 /// Return producer attribution separately from the unverified recovery
 /// envelope. It is diagnostic metadata, never authority to retrieve bytes.
+/// Search metadata shares the delivery envelope, not the source-byte quota.
 pub async fn read_command_log_with_origin(
     home: &Path, thread_id: &str, artifact_id: &str,
     selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,

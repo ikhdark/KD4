@@ -31,7 +31,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     asset!("scripts/remove_chroma_key.py"),
 ];
 
-pub(super) fn resolve(home: &Path, isolated: bool) -> io::Result<PathBuf> {
+pub(super) fn resolve(home: &Path) -> io::Result<PathBuf> {
     let mut hash = Sha256::new();
     for &(path, bytes) in ASSETS {
         hash.update(path);
@@ -39,7 +39,7 @@ pub(super) fn resolve(home: &Path, isolated: bool) -> io::Result<PathBuf> {
         hash.update(bytes);
     }
     let name = format!("imagegen-{}", hex::encode(hash.finalize()));
-    let root = home.join(&name);
+    let root = home.join(name);
     if !root.try_exists()? {
         // Publish the entire bundle at once. A concurrent reader may win the rename.
         let stage = tempfile::tempdir_in(home)?;
@@ -65,9 +65,5 @@ pub(super) fn resolve(home: &Path, isolated: bool) -> io::Result<PathBuf> {
             ));
         }
     }
-    Ok(if isolated {
-        Path::new("../home").join(name)
-    } else {
-        root
-    })
+    Ok(root)
 }

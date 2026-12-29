@@ -284,7 +284,7 @@ impl HeadTailBuffer {
         let Some(report) = self.pending_report.as_mut() else {
             return (Vec::new(), None);
         };
-        let raw = report.to_bytes_with_loss_notice(&[]);
+        let raw = report.to_bytes_with_loss_notice();
         let mut output = match report.display_bytes(&raw) {
             Cow::Borrowed(_) => raw,
             Cow::Owned(projected) => projected,
@@ -400,18 +400,19 @@ impl HeadTailBuffer {
         meaningful
     }
 
-
-
-
     /// Snapshot output, formatting a retention notice only when bytes were lost.
-    /// Reserve space for an optional trailing loss notice in the same allocation.
-    pub(crate) fn to_bytes_with_loss_notice(&self, suffix: &[u8]) -> Vec<u8> {
+    pub(crate) fn to_bytes_with_loss_notice(&self) -> Vec<u8> {
         let marker = if self.omitted_bytes > 0 {
             omitted_output_marker(self.omitted_bytes)
         } else {
             Vec::new()
         };
-        let mut output = self.to_bytes_with_markers(&marker, suffix);
+        let mut output = Vec::with_capacity(self.retained_bytes().saturating_add(marker.len()));
+        output.extend_from_slice(&self.head);
+        output.extend_from_slice(&marker);
+        let (front, back) = self.tail.as_slices();
+        output.extend_from_slice(front);
+        output.extend_from_slice(back);
         if self.capture_incomplete {
             output.extend_from_slice(INCOMPLETE_CAPTURE_MARKER);
         }
@@ -422,7 +423,7 @@ impl HeadTailBuffer {
     /// omission can leave on both sides of its marker.
     pub(crate) fn to_text_bytes(&self) -> Vec<u8> {
         if self.omitted_bytes == 0 {
-            return self.to_bytes_with_loss_notice(&[]);
+            return self.to_bytes_with_loss_notice();
         }
         let mut output = self.head[..complete_utf8_prefix_len(&self.head)].to_vec();
         output.extend_from_slice(&omitted_output_marker(self.omitted_bytes));
@@ -444,25 +445,6 @@ impl HeadTailBuffer {
         )
     }
 
-    fn to_bytes_with_markers(&self, omission_marker: &[u8], suffix: &[u8]) -> Vec<u8> {
-        let omission_marker = if self.omitted_bytes > 0 {
-            omission_marker
-        } else {
-            &[]
-        };
-        let mut out = Vec::with_capacity(
-            self.retained_bytes()
-                .saturating_add(omission_marker.len())
-                .saturating_add(suffix.len()),
-        );
-        out.extend_from_slice(&self.head);
-        out.extend_from_slice(omission_marker);
-        let (front, back) = self.tail.as_slices();
-        out.extend_from_slice(front);
-        out.extend_from_slice(back);
-        out.extend_from_slice(suffix);
-        out
-    }
 
 
 

@@ -22,9 +22,9 @@ use rollout_scan::scan_rollout_files;
 
 const COMPARISON_INCOMPLETE: &str = "rollout/state DB comparison is incomplete";
 const REBUILD_STATE_DB: &str =
-    "Start Codex with no state DB present so startup backfill can create it from rollout files.";
+    "Start Codex Desktop. It creates the state DB and fills it from the rollout files.";
 
-const MAX_PARITY_DB_ROWS: u32 = 10_000;
+const MAX_PARITY_DB_ROWS: u32 = 100_000;
 const SAMPLE_LIMIT: usize = 5;
 const SUMMARY_LIMIT: usize = 8;
 const CHECK_ID: &str = "state.rollout_db_parity";
@@ -101,7 +101,6 @@ async fn thread_inventory_check_for_roots(
             .details(details)
             .issue(
                 DoctorIssue::new(
-                    CheckStatus::Warning,
                     "state DB row cap exceeded; parity was not evaluated",
                 )
                 .measured(format!("at least {minimum_rows} rows"))
@@ -138,7 +137,6 @@ fn state_db_read_error(mut details: Vec<String>, error: String) -> DoctorCheck {
     .details(details)
     .issue(
         DoctorIssue::new(
-            CheckStatus::Warning,
             "state DB thread rows could not be queried",
         )
         .measured(error)
@@ -170,7 +168,6 @@ fn missing_state_db_check(scan: RolloutScan, details: Vec<String>) -> DoctorChec
         check = check
             .issue(
                 DoctorIssue::new(
-                    CheckStatus::Warning,
                     "rollout files exist but the state DB is missing",
                 )
                 .measured(format!(
@@ -356,7 +353,6 @@ fn parity_check_from_scan_and_rows(
     if !missing_active.is_empty() || !missing_archived.is_empty() {
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "rollout files are missing from the state DB",
             )
             .measured(format!(
@@ -370,7 +366,6 @@ fn parity_check_from_scan_and_rows(
     if !unverified_rows.is_empty() {
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "state DB references outside the scanned rollout roots are unverified",
             )
             .measured(format!("{} unverified rows", unverified_rows.len()))
@@ -380,7 +375,6 @@ fn parity_check_from_scan_and_rows(
     if !stale_rows.is_empty() {
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "state DB rows point at missing or unusable rollout files",
             )
             .measured(format!("{} stale rows{observed_suffix}", stale_rows.len()))
@@ -390,7 +384,6 @@ fn parity_check_from_scan_and_rows(
     if !archive_mismatches.is_empty() {
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "state DB archive flags disagree with rollout file locations",
             )
             .measured(format!(
@@ -405,7 +398,6 @@ fn parity_check_from_scan_and_rows(
     if !duplicate_rollout_thread_ids.is_empty() || !duplicate_db_paths.is_empty() {
         check = check.issue(
             DoctorIssue::new(
-                CheckStatus::Warning,
                 "duplicate thread inventory entries found",
             )
             .measured(format!(
@@ -414,7 +406,7 @@ fn parity_check_from_scan_and_rows(
                 duplicate_db_paths.len()
             ))
             .expected("one rollout path and thread id per thread")
-            .remedy("Attach the doctor report to a bug report so support can inspect samples."),
+            .remedy("Compare the listed files, keep one rollout per thread and move the extra copies out of the sessions folders."),
         );
     }
     if let Some(issue) = scan_issue {
@@ -487,9 +479,7 @@ fn source_category(source: &str) -> &'static str {
         SessionSource::Exec => "exec",
         SessionSource::Mcp => "mcp",
         SessionSource::Custom(_) => "custom",
-        SessionSource::SubAgent(SubAgentSource::Compact) => "subagent:compact",
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => "subagent:thread_spawn",
-        SessionSource::SubAgent(SubAgentSource::Other(_)) => "subagent:other",
         SessionSource::Unknown => "unknown",
     }
 }

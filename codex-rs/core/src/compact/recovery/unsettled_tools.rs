@@ -44,7 +44,7 @@ impl<'a> UnsettledTools<'a> {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                let (_, is_call, call_id) = crate::tool_occurrence::history_identity(item)?;
+                let (_, is_call, call_id) = crate::tool_occurrence::identity(item)?;
                 if matches!(item, ResponseItem::ToolSearchCall { execution, .. }
                     | ResponseItem::ToolSearchOutput { execution, .. } if execution == "server")
                 {
@@ -121,7 +121,7 @@ impl<'a> UnsettledTools<'a> {
             "retry_safe": false,
             "unresolved_count": self.operations.len(),
         });
-        // Keep the legacy notice field order with serde_json's preserve_order.
+        // The model reads the counts before the list, so the list goes in last.
         if let Some(omitted_count) = omitted_count {
             value["omitted_count"] = omitted_count.into();
         }

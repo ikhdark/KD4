@@ -9,14 +9,12 @@ use std::sync::Weak;
 
 use crate::agents_md::RepositoryStableContextBundle;
 use crate::client_common::Prompt;
-use crate::client_common::PromptDigests;
 use crate::client_common::ToolSchemaArtifact;
 use crate::context::PromptContextCategory;
 use crate::context_manager::PreparedPromptInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::stable_context::RequestScaffoldPrefix;
-use crate::stable_context::StableContextKind;
 use crate::tools::ToolRouter;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::protocol::SessionSource;
@@ -100,7 +98,6 @@ struct RequestScaffold {
     reused_stable_context_manifest: crate::stable_context::StableContextManifest,
     stable_input_bytes: u64,
     stable_input_tokens: i64,
-    digests: PromptDigests,
     exact_provenance_fragments: Vec<(String, PromptContextCategory)>,
 }
 
@@ -121,12 +118,7 @@ impl RequestScaffold {
                 &prefix.components,
                 prefix_reused,
             );
-        let digests = PromptDigests {
-            instructions: manifest.active_content_hash(StableContextKind::BaseModel),
-            tools: Some(prefix.tools.digest()),
-            history: None,
-        };
-        let reused_stable_context_manifest = manifest.with_local_reused(true);
+        let reused_stable_context_manifest = manifest.with_local_reused();
         let mut exact_provenance_fragments = Vec::with_capacity(3);
         if step_context.turn.config.include_permissions_instructions {
             let Some(exec_policy) = exec_policy else {
@@ -135,18 +127,16 @@ impl RequestScaffold {
             let permissions = crate::context_manager::updates::render_permissions(
                 &step_context.turn,
                 exec_policy,
-                step_context.turn.cwd(),
             );
             exact_provenance_fragments
                 .push((permissions, PromptContextCategory::EnvironmentPermissions));
         }
-        if let Some(role_policy) = crate::session::multi_agents::usage_hint_text(
+        let role_policy = crate::session::multi_agents::usage_hint_text(
             &step_context.turn,
             &step_context.turn.session_source,
-        ) {
-            exact_provenance_fragments
-                .push((role_policy.into_owned(), PromptContextCategory::AgentRole));
-        }
+        );
+        exact_provenance_fragments
+            .push((role_policy.into_owned(), PromptContextCategory::AgentRole));
         if matches!(step_context.turn.session_source, SessionSource::VSCode)
             && let Some(desktop_context) = step_context.turn.developer_instructions.as_deref()
         {
@@ -161,7 +151,6 @@ impl RequestScaffold {
             reused_stable_context_manifest,
             stable_input_bytes,
             stable_input_tokens,
-            digests,
             exact_provenance_fragments,
         }
     }
@@ -360,9 +349,7 @@ fn stable_context_owner_matches(
     left: &crate::stable_context::StableContextManifest,
     right: &crate::stable_context::StableContextManifest,
 ) -> bool {
-    left.projection_enabled() == right.projection_enabled()
-        && left.fail_open() == right.fail_open()
-        && left.components().len() == right.components().len()
+    left.components().len() == right.components().len()
         && left
             .components()
             .iter()
@@ -410,16 +397,7 @@ pub(super) fn build_projected_prompt_from_scaffold(
     resolved_scaffold: &ResolvedRequestScaffold,
 ) -> Prompt {
     let scaffold = resolved_scaffold.scaffold.as_ref();
-    let [
-        input,
-        fallback_input,
-        tool_history_fallback_input,
-        stable_context_tool_history_fallback_input,
-    ] = prepared.shared_prompt_projections();
-    let digests = PromptDigests {
-        history: prepared.fingerprint(),
-        ..scaffold.digests
-    };
+    let input = prepared.shared_items();
     let prompt_provenance = prepared.prompt_provenance().with_exact_fragments(
         &input,
         scaffold
@@ -431,12 +409,6 @@ pub(super) fn build_projected_prompt_from_scaffold(
         input,
         replay_snapshot: Some(prepared.sampling_replay_snapshot()),
         formatted_inputs: Default::default(),
-        stable_context_fallback_input: fallback_input,
-        tool_history_fallback_input,
-        stable_context_tool_history_fallback_input,
-        tool_history_substitutions: prepared.tool_history_substitutions(),
-        stable_context_fallback_tool_history_substitutions: prepared
-            .fallback_tool_history_substitutions(),
         stable_context_manifest: scaffold
             .manifest(resolved_scaffold.locally_reused)
             .clone()
@@ -448,7 +420,6 @@ pub(super) fn build_projected_prompt_from_scaffold(
             ),
         ),
         prompt_provenance,
-        digests,
         tools: Arc::clone(&scaffold.prefix.tools),
         tool_calls_disabled: false,
         tool_ban_local_only: false,
@@ -459,7 +430,6 @@ pub(super) fn build_projected_prompt_from_scaffold(
             .final_output_json_schema
             .as_ref()
             .map(|schema| Arc::clone(schema.request_schema())),
-        output_schema_strict: true,
         stream_progress_timeout: None,
     }
 }

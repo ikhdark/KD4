@@ -1,21 +1,19 @@
 //! Host side of the automatic repeat. `codex_verification::rerun` selects and
 //! judges; this module observes ordinary commands, starts the due ones at a
 //! request boundary and reports what they did. Nothing here can hold a turn.
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
 use codex_git_utils::get_git_repo_root;
+use codex_shell_command::launch::CommandClass;
+use codex_shell_command::launch::LaunchContents;
+use codex_shell_command::launch::starts_built_program;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::HookEventName;
-use codex_verification::changes;
 use codex_verification::rerun::Attempt;
-use codex_verification::rerun::Exercise;
 use codex_verification::rerun::Invocation;
 use codex_verification::rerun::Launch;
 use codex_verification::rerun::MAX_OUTPUT_BYTES;
@@ -25,7 +23,6 @@ use codex_verification::rerun::Repeat;
 use codex_verification::rerun::Unfinished;
 use codex_verification::rerun::Verdict;
 use codex_verification::rerun::Version;
-use codex_verification::rerun::exercise;
 use futures::StreamExt;
 use serde_json::Value;
 use serde_json::json;
@@ -36,10 +33,7 @@ use crate::context::AdditionalContextUserFragment;
 use crate::context::ContextualUserFragment;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::tools::context::SharedTurnDiffTracker;
 use crate::unified_exec::ProcessOutputSnapshot;
-
-const NOT_PROVEN_BY_CHECKS: &str = "Compiling or checking it does not show that it works.";
 
 /// Shared by every repeat at one boundary, so a slow program cannot stall a turn.
 const BUDGET: Duration = Duration::from_secs(10);
@@ -56,58 +50,46 @@ fn programs(session: &Session) -> Arc<Programs> {
     session.services.session_extension_data.get_or_init(Programs::default)
 }
 
-/// A worker can run what the root agent changed.
-async fn root_programs(session: &Session) -> Option<Arc<Programs>> {
-    let root = session.services.agent_control.root_session_for_permissions(session.thread_id).await?;
-    Some(programs(&root))
-}
-
-/// `exact` means KD4 can reproduce this launch from its argv alone.
-pub(crate) async fn launching(
+/// The host can reproduce this launch from its argv alone.
+pub(crate) fn launching(
     session: &Session,
     call_id: &str,
+    contents: &LaunchContents,
     command: &[String],
     cwd: &Path,
     environment: &HashMap<String, String>,
-    exact: bool,
 ) {
-    let exercise = exercise(command, cwd);
-    if exercise == Exercise::None {
+    let [found] = contents.commands.as_slice() else { return };
+    let Some((name, args)) = found.argv.split_first() else { return };
+    // Asking for a version or help shows nothing that a rebuild could change.
+    if found.class != CommandClass::Run || !starts_built_program(name, args) {
         return;
     }
-    // Installed tools are not the session's work, even when they update themselves.
-    let version = match &exercise {
-        Exercise::File { path, built: true } => get_git_repo_root(path).and_then(|_| version(path)),
-        _ => None,
-    };
-    let launch = Launch { exercise, at: SystemTime::now(), version, invocation: None };
-    if let Some(root) = root_programs(session).await {
-        root.launched(call_id, launch.clone());
+    let mut program = found.place.directory(cwd).join(name);
+    if program.extension().is_none() {
+        program.set_extension("exe");
     }
-    let invocation = version
-        .filter(|_| exact)
-        .and_then(|_| Invocation::local(command, cwd, environment));
-    programs(session).launched(call_id, Launch { invocation, ..launch });
+    // Installed tools are not the session's work, even when they update themselves.
+    let version = get_git_repo_root(&program).and_then(|_| version(&program));
+    if let Some(version) = version
+        && let Some(invocation) = Invocation::local(command, cwd, environment)
+    {
+        programs(session).launched(call_id, Launch { program, version, invocation });
+    }
 }
 
-pub(crate) async fn not_started(session: &Session, call_id: &str) {
-    if let Some(root) = root_programs(session).await {
-        root.abandoned(call_id);
-    }
+pub(crate) fn not_started(session: &Session, call_id: &str) {
     programs(session).abandoned(call_id);
 }
 
 /// Called once by the watcher that owns the terminal observation. `exact` is
 /// absent when the exit or either stream is not a complete ordinary result.
-pub(crate) async fn finished(
+pub(crate) fn finished(
     session: &Session,
     call_id: &str,
     exact: Option<(i32, Duration)>,
     snapshot: &ProcessOutputSnapshot,
 ) {
-    if let Some(root) = root_programs(session).await {
-        root.settled(call_id, None);
-    }
     let (stdout, stderr) = (&snapshot.stdout, &snapshot.stderr);
     let outcome = exact
         .filter(|_| stdout.len() + stderr.len() <= MAX_OUTPUT_BYTES)
@@ -154,7 +136,7 @@ pub(crate) async fn repeat_changed(
     if due.is_empty() {
         return Ok(());
     }
-    let started = Instant::now();
+    let (started, started_at) = (Instant::now(), SystemTime::now());
     let mut attempts = futures::stream::iter(due.into_iter().enumerate())
         .map(|(index, repeat)| async move {
             (index, attempt(repeat, started + BUDGET, cancellation).await)
@@ -169,7 +151,8 @@ pub(crate) async fn repeat_changed(
     // The shared deadline applies to active work, not result-order buffering.
     // Judge and report in the original due order.
     attempts.sort_unstable_by_key(|(index, _)| *index);
-    let mut rows = programs.judge(attempts.into_iter().map(|(_, attempt)| attempt).collect());
+    let (mut rows, repeated) = programs.judge(attempts.into_iter().map(|(_, attempt)| attempt).collect());
+    super::runs::repeated(session, started_at, repeated).await;
     let same = json!(Verdict::Same);
     rows.sort_by_key(|row| row["result"] == same);
     session.record_diagnostic(RERUN_ID, json!({
@@ -248,8 +231,6 @@ async fn run(
         args,
         cwd,
         env: environment,
-        arg0: &None,
-        inherited_fds: &[],
         terminal: None,
         pipe_stdin: false,
     }
@@ -305,55 +286,19 @@ async fn run(
     }
 }
 
-fn changed_code(patched: BTreeSet<PathBuf>) -> BTreeMap<PathBuf, SystemTime> {
-    let code = |path: PathBuf| {
-        let relative = path.strip_prefix(get_git_repo_root(&path)?).ok()?.to_path_buf();
-        let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-        changes::eligible_code(&relative).then_some((relative, modified))
-    };
-    patched.into_iter().filter_map(code).collect()
-}
-
-/// What the finish says about runs. Compiling and checking are not runs. Silent
-/// about a change that a shell or another agent of this tree may have run. A
-/// worker leaves this to the root agent.
-pub(crate) async fn completion_notes(
-    session: &Session,
-    turn: &TurnContext,
-    tracker: &SharedTurnDiffTracker,
-) -> Vec<String> {
-    let own = programs(session);
-    let root = root_programs(session).await;
-    let mut open = own.open(&turn.sub_id);
-    // The legacy timestamp advisory remains for other projects. It cannot
-    // prove or suppress a KD4 runtime obligation.
-    if !crate::session::candidate::requires_runtime(turn) {
-        let patched = tracker.lock().await.patched_paths();
-        open.edits.extend(
-            tokio::task::spawn_blocking(move || changed_code(patched)).await.unwrap_or_default(),
-        );
-        root.as_ref().unwrap_or(&own).retain_not_run(&mut open.edits);
-    }
-    // The root agent runs what its workers changed. It reports what is left.
+/// What the finish says about repeats with another result. A worker leaves this to the root agent.
+pub(crate) async fn completion_note(session: &Session, turn: &TurnContext) -> Option<String> {
+    let differing = programs(session).differing(&turn.sub_id);
+    let root = session.services.agent_control.root_session_for_permissions(session.thread_id).await;
     if let Some(root) = root {
-        root.hand_over(&turn.sub_id, open);
-        return Vec::new();
+        programs(&root).hand_over(&turn.sub_id, differing);
+        return None;
     }
-    let files = open.edits.keys().map(|path| path.to_string_lossy().replace('\\', "/"));
-    let mut notes = Vec::new();
-    if let Some(files) = shown(files) {
-        notes.push(format!(
-            "No run of the changed code was seen after its last edit: {files}. {NOT_PROVEN_BY_CHECKS}"
-        ));
-    }
-    if let Some(commands) = shown(open.differing.iter().cloned()) {
-        notes.push(format!(
-            "KD4 repeated earlier commands on the rebuilt program and got a different result, which can be intended: {commands}."
-        ));
-    }
-    notes
+    let commands = shown(differing.into_iter())?;
+    Some(format!(
+        "KD4 repeated earlier commands on the rebuilt program and got a different result, which can be intended: {commands}."
+    ))
 }
-
 fn shown(mut items: impl Iterator<Item = String>) -> Option<String> {
     let first = items.by_ref().take(3).collect::<Vec<_>>().join(", ");
     match items.count() {

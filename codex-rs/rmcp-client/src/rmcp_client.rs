@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_config::types::McpServerEnvVar;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use futures::future::BoxFuture;
 use rmcp::model::InitializeRequestParams;
 use rmcp::model::InitializeResult;
@@ -153,7 +153,7 @@ impl RmcpClient {
         args: Vec<String>,
         env: Option<HashMap<String, String>>,
         env_vars: &[McpServerEnvVar],
-        cwd: Option<LegacyAppPathString>,
+        cwd: Option<ApiPathString>,
         startup_deadline: Instant,
     ) -> Result<Self> {
         let transport = StdioServerLauncher { fallback_cwd }

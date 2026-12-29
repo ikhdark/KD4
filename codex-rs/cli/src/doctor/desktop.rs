@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use codex_app_server_protocol_types::DESKTOP_CLIENT_NAME;
 use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
+use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_VERSION;
 use codex_app_server_protocol_types::DesktopRuntimeReceipt;
 use codex_utils_absolute_path::paths_match_after_normalization;
 use serde::Deserialize;
@@ -167,7 +168,7 @@ pub(super) async fn desktop_runtime_chain_check(
         "Desktop GUI connection is unverified",
     )
     .details(details)
-    .remediation("Obtain a GUI-bound transport/peer receipt before claiming Desktop activation; a client name or another matching app-server is insufficient.")
+    .remediation("Set CODEX_DOCTOR_DESKTOP_PATH to the full path of the running ChatGPT.exe and rerun codex doctor. If that fails, restart Codex Desktop.")
 }
 
 fn verify_desktop_gui_binding(
@@ -175,10 +176,7 @@ fn verify_desktop_gui_binding(
     target_path: &Path,
     desktop_path: Option<&Path>,
 ) -> Result<Vec<String>, String> {
-    if receipt.schema_version != 3
-        || receipt.process_rpc_transport.as_deref() != Some("stdio")
-        || receipt.connection_id != Some(0)
-    {
+    if receipt.process_rpc_transport != "stdio" || receipt.connection_id != 0 {
         return Err("receipt has no connection-scoped Windows stdio identity".to_string());
     }
     let peer = receipt
@@ -187,39 +185,31 @@ fn verify_desktop_gui_binding(
         .ok_or_else(|| "receipt has no OS-reported stdio peer".to_string())?;
     let desktop_path =
         desktop_path.ok_or_else(|| "installed Desktop executable is unavailable".to_string())?;
-    #[cfg(windows)]
-    {
-        use codex_utils_build_info::windows_process::{StdioPeer, verify_stdio_peer};
-        verify_stdio_peer(
-            receipt.pid,
-            StdioPeer {
-                backend_creation_time: peer.backend_creation_time,
-                input_handle: peer.input_handle,
-                output_handle: peer.output_handle,
-                peer_pid: peer.peer_pid,
-                peer_creation_time: peer.peer_creation_time,
-            },
-            target_path,
-            desktop_path,
-        )
-        .map_err(|err| err.to_string())?;
-        Ok(vec![
-            "Desktop GUI proof version: 1".to_string(),
-            "Desktop GUI binding: verified live stdio peer".to_string(),
-            format!("Desktop GUI executable: {}", desktop_path.display()),
-            format!("Desktop GUI PID: {}", peer.peer_pid),
-            format!("Desktop GUI creation time: {}", peer.peer_creation_time),
-            format!(
-                "Desktop backend creation time: {}",
-                peer.backend_creation_time
-            ),
-        ])
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (peer, target_path, desktop_path);
-        Err("Windows stdio peer verification is unavailable on this platform".to_string())
-    }
+    use codex_utils_build_info::windows_process::{StdioPeer, verify_stdio_peer};
+    verify_stdio_peer(
+        receipt.pid,
+        StdioPeer {
+            backend_creation_time: peer.backend_creation_time,
+            input_handle: peer.input_handle,
+            output_handle: peer.output_handle,
+            peer_pid: peer.peer_pid,
+            peer_creation_time: peer.peer_creation_time,
+        },
+        target_path,
+        desktop_path,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(vec![
+        "Desktop GUI proof version: 1".to_string(),
+        "Desktop GUI binding: verified live stdio peer".to_string(),
+        format!("Desktop GUI executable: {}", desktop_path.display()),
+        format!("Desktop GUI PID: {}", peer.peer_pid),
+        format!("Desktop GUI creation time: {}", peer.peer_creation_time),
+        format!(
+            "Desktop backend creation time: {}",
+            peer.backend_creation_time
+        ),
+    ])
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -245,7 +235,7 @@ fn validate_desktop_runtime_receipt(
     current_pid: u32,
     expected_codex_home: &Path,
 ) -> Result<(), String> {
-    if !matches!(receipt.schema_version, 2 | 3) {
+    if receipt.schema_version != DESKTOP_RUNTIME_RECEIPT_VERSION {
         return Err(format!(
             "unsupported schema version {}",
             receipt.schema_version
@@ -303,9 +293,9 @@ fn push_desktop_runtime_receipt_details(
     details.push(format!("receipt client: {}", receipt.client_name));
     details.push(format!(
         "receipt process RPC transport (not connection peer proof): {}",
-        receipt.process_rpc_transport.as_deref().unwrap_or("<unavailable>")
+        receipt.process_rpc_transport
     ));
-    details.push(format!("receipt connection ID: {:?}", receipt.connection_id));
+    details.push(format!("receipt connection ID: {}", receipt.connection_id));
     details.push(format!(
         "receipt enabled features: {}",
         receipt.enabled_features.join(", ")

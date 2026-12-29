@@ -1,13 +1,17 @@
-//! What an unfinished plan has changed and run so far, across its turns and a restart.
+//! What unfinished work has changed and run so far, across its turns and a restart: that of an open
+//! plan, or of a turn that ended without an answer.
 
+mod recovery;
+
+pub(in crate::session) use recovery::restore_unfinished_work;
+pub(crate) use recovery::save_command_edits;
 use super::Session;
 use super::TurnContext;
+use super::beside::is_beside;
+use crate::content_digests::content_digests;
+use crate::turn_diff_tracker::CommandEdit;
 use crate::turn_diff_tracker::PlanEndpoints;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::RolloutItem;
-use codex_verification::adapter::FileChanges;
-use codex_verification::ledger::Ledger;
-use codex_verification::ledger::VerifiedBinding;
+use crate::plan_store::PlanExecutionSnapshot;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -18,8 +22,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
-const RECORD_KIND: &str = "unfinished_plan_work";
+const RECORD_KIND: &str = "unfinished_work";
 const RECORD_VERSION: u64 = 1;
 
 #[derive(Default)]
@@ -28,16 +34,27 @@ pub(super) struct UnfinishedWork {
     pub(super) endpoints: PlanEndpoints,
     /// The edits before a restart are not known, so the endpoints are incomplete.
     pub(super) missing_baseline: bool,
-    runs: Mutex<Runs>,
+    /// The user got an answer about it, with what had not run on record.
+    is_answered: AtomicBool,
+    seen: Mutex<Seen>,
 }
 
-/// Neither part vouches for a file that has changed since.
+pub(super) type Contents = BTreeMap<PathBuf, Option<String>>;
+
+/// Files by their content then. Neither part says anything about a file that changed since.
 #[derive(Default, Deserialize, Serialize)]
-struct Runs {
-    /// What finished turns proved, newest first.
-    proofs: Vec<VerifiedBinding>,
-    /// Files that the model was asked to run, by their content then.
-    asked: BTreeMap<PathBuf, Option<String>>,
+struct Seen {
+    /// What a run covered.
+    ran: Contents,
+    /// The same uninterrupted layout chain may span several restarts. Keep the actual run hash above.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    layout_origins: BTreeMap<PathBuf, String>,
+    /// What the model was asked to run.
+    asked: Contents,
+}
+
+fn unchanged<'a>(now: &'a Contents, then: &'a Contents) -> impl Iterator<Item = &'a PathBuf> {
+    now.iter().filter(|(path, content)| then.get(*path) == Some(*content)).map(|(path, _)| path)
 }
 
 impl UnfinishedWork {
@@ -50,28 +67,58 @@ impl UnfinishedWork {
         Self { missing_baseline: true, ..Self::new(previous_tasks) }
     }
 
-    fn runs(&self) -> MutexGuard<'_, Runs> {
-        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Another turn works on it, and nobody has been told about that one yet.
+    pub(super) fn go_on(&self) {
+        self.is_answered.store(false, Ordering::Relaxed);
     }
 
-    pub(super) fn proofs(&self) -> Vec<VerifiedBinding> {
-        self.runs().proofs.clone()
+    pub(super) fn is_answered(&self) -> bool {
+        self.is_answered.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn has_delegations(&self, plan: &PlanExecutionSnapshot) -> bool {
+        plan.repair_lineage().candidate_delegations(&self.previous_tasks).next().is_some()
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A restarted session does not know the commands before it.
+    pub(super) fn record_runs(&self, contents: Contents, mut origins: BTreeMap<PathBuf, String>) {
+        let mut seen = self.seen();
+        origins.retain(|path, _| contents.contains_key(path));
+        seen.layout_origins.retain(|path, _| !contents.contains_key(path));
+        seen.layout_origins.extend(origins);
+        seen.ran.extend(contents);
+    }
+
+    /// Those of the files that a run covered as they are now.
+    pub(super) fn ran(&self, contents: &Contents, origins: &BTreeMap<PathBuf, String>) -> BTreeSet<PathBuf> {
+        let seen = self.seen();
+        let prior = origins.iter().filter_map(|(path, sha)| {
+            let actual = seen.ran.get(path)?.as_ref()?;
+            (actual == sha || seen.layout_origins.get(path) == Some(sha)).then_some(path)
+        });
+        // A carried run also needs its layout proof, including after a classifier upgrade.
+        unchanged(contents, &seen.ran)
+            .filter(|path| !seen.layout_origins.contains_key(*path))
+            .chain(prior).cloned().collect()
     }
 
     /// Remember that the model was asked to run these files as they are now.
-    pub(super) async fn record_request(&self, files: &FileChanges) {
-        let now = contents(files).await;
-        self.runs().asked.extend(now);
+    pub(super) async fn record_request(&self, files: impl IntoIterator<Item = PathBuf>) {
+        let now = content_digests(files).await;
+        self.seen().asked.extend(now);
     }
 
     /// Whether the model was already asked to run all of these files as they are now.
-    pub(super) async fn asked_for(&self, files: &FileChanges) -> bool {
-        if self.runs().asked.is_empty() {
+    pub(super) async fn asked_for(&self, files: impl IntoIterator<Item = PathBuf>) -> bool {
+        if self.seen().asked.is_empty() {
             return false;
         }
-        let now = contents(files).await;
-        let runs = self.runs();
-        !now.is_empty() && now.iter().all(|(path, content)| runs.asked.get(path) == Some(content))
+        let now = content_digests(files).await;
+        !now.is_empty() && unchanged(&now, &self.seen().asked).count() == now.len()
     }
 
     fn saved(&self) -> Option<Value> {
@@ -79,7 +126,9 @@ impl UnfinishedWork {
             "version": RECORD_VERSION,
             "previous_tasks": self.previous_tasks,
             "endpoints": self.endpoints.saved()?,
-            "runs": serde_json::to_value(&*self.runs()).ok()?,
+            "is_answered": self.is_answered(),
+            "missing_baseline": self.missing_baseline,
+            "seen": serde_json::to_value(&*self.seen()).ok()?,
         }))
     }
 
@@ -90,72 +139,51 @@ impl UnfinishedWork {
         Some(Self {
             previous_tasks: serde_json::from_value(record["previous_tasks"].clone()).ok()?,
             endpoints: PlanEndpoints::restored(record["endpoints"].clone())?,
-            missing_baseline: false,
+            missing_baseline: record["missing_baseline"].as_bool().unwrap_or(false),
+            is_answered: record["is_answered"].as_bool()?.into(),
             // Without them the model is asked for a run once more.
-            runs: serde_json::from_value(record["runs"].clone()).unwrap_or_default(),
+            seen: serde_json::from_value(record["seen"].clone()).unwrap_or_default(),
         })
     }
 }
 
-/// The digest of each file, or None for one that is not there.
-async fn contents(files: &FileChanges) -> BTreeMap<PathBuf, Option<String>> {
-    let paths = files.changed.iter().chain(&files.removed).cloned().collect::<Vec<_>>();
-    let read = |path: PathBuf| {
-        let content = std::fs::read(&path).ok().map(|content| crate::tool_history::sha256(&content));
-        (path, content)
-    };
-    tokio::task::spawn_blocking(move || paths.into_iter().map(read).collect()).await.unwrap_or_default()
+/// The root agent answers for what a worker changed beside its assignment as well.
+pub(crate) fn record_worker_edits(root: &Session, edits: &[CommandEdit]) {
+    if let Some(work) = root.services.session_extension_data.get::<UnfinishedWork>() {
+        let _ = work.endpoints.record_command_edits(edits);
+    }
 }
 
 /// Called when a turn has ended and its tools have settled. Without this record a
-/// restarted session cannot tell which files the open plan already changed or ran.
-pub(crate) async fn save_unfinished_work(session: &Session, turn: &TurnContext) {
+/// restarted session cannot tell which files the open work already changed or ran.
+pub(crate) async fn save_unfinished_work(session: &Session, turn: &TurnContext, has_answer: bool) {
     if turn.session_source.is_non_root_agent() {
         return;
     }
     let Some(work) = session.services.session_extension_data.get::<UnfinishedWork>() else {
         return;
     };
-    if let Some(ledger) = turn.extension_data.get::<Ledger>() {
-        work.runs().proofs = ledger.proofs();
+    // An answer beside the work says nothing about it.
+    if has_answer && !is_beside(session, turn).await {
+        work.is_answered.store(true, Ordering::Relaxed);
     }
     let plan = session.services.plan_store.execution_snapshot().await;
-    if work.missing_baseline || plan.is_none_or(|plan| plan.obligations.unresolved.is_empty()) {
+    let delegated = plan.as_ref().filter(|plan| work.has_delegations(plan));
+    let pending = !work.is_answered() && (work.missing_baseline || !work.endpoints.is_empty() || delegated.is_some());
+    if !pending && plan.as_ref().is_none_or(|plan| plan.obligations.unresolved.is_empty()) {
         return;
+    }
+    // An interruption can bypass the normal assessment even after a successful run.
+    // Save its coverage while the session's command history is still available.
+    if !has_answer && pending && turn.extension_data.get::<super::Inherited>().is_some() {
+        let mut required = super::behavior::Required::of_edits(work.endpoints.behavior_edits());
+        if let Some(plan) = delegated {
+            let (mut paths, _) = super::delivered_paths(session, turn, plan.repair_lineage(), &[]).await;
+            required.include_workers(&mut paths);
+        }
+        let _ = required.assess(session, turn, true).await;
     }
     if let Some(record) = work.saved() {
         session.record_diagnostic(RECORD_KIND, record).await;
     }
-}
-
-/// Replace what this session knew with the record that the reconstructed history ends
-/// on. A rollback can reinstall an earlier plan, and the edits it dropped are still on
-/// disk. That history has no complete record, and neither has one that was cut off.
-pub(in crate::session) async fn restore_unfinished_work(session: &Session, rollout_items: &[RolloutItem]) {
-    let known = &session.services.session_extension_data;
-    known.remove::<UnfinishedWork>();
-    let Some(record) = last_record(session, rollout_items) else {
-        return;
-    };
-    // Restoring reads every listed file.
-    let work = tokio::task::spawn_blocking(move || UnfinishedWork::restored(&record)).await;
-    if let Ok(Some(work)) = work {
-        known.insert(work);
-    }
-}
-
-fn last_record(session: &Session, rollout_items: &[RolloutItem]) -> Option<Value> {
-    for item in rollout_items.iter().rev() {
-        match item {
-            RolloutItem::EventMsg(EventMsg::TurnStarted(_) | EventMsg::ThreadRolledBack(_)) => return None,
-            // A fork continues beside the thread that wrote its copied records.
-            RolloutItem::SessionDiagnostics(row) if row.thread_id == session.thread_id => {
-                if let Some(saved) = row.observations.iter().find(|saved| saved["kind"] == RECORD_KIND) {
-                    return Some(saved["data"].clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }

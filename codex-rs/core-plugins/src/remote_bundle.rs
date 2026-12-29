@@ -1,6 +1,5 @@
 //! Installing a validated remote bundle into the plugin store.
 
-mod checkout;
 mod download;
 mod release_metadata;
 
@@ -24,12 +23,9 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use url::Url;
-pub(crate) use checkout::download_and_extract_remote_plugin_bundle_to_path;
-pub(crate) use download::allow_test_loopback_http_bundle_downloads;
 pub(crate) use download::is_allowed_bundle_download_url;
 pub(crate) use download::safe_bundle_url;
-use download::REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES;
-use download::download_remote_plugin_bundle_with_limit;
+use download::download_remote_plugin_bundle;
 use release_metadata::prepare_extracted_remote_plugin_root;
 
 const EXTRACTION_DIRECTORY_NOT_CREATED: &str = "failed to create remote plugin bundle extraction directory";
@@ -218,10 +214,7 @@ pub fn validate_remote_plugin_bundle(
             source,
         }
     })?;
-    if !is_allowed_bundle_download_url(
-        &parsed_bundle_url,
-        allow_test_loopback_http_bundle_downloads(),
-    ) {
+    if !is_allowed_bundle_download_url(&parsed_bundle_url) {
         return Err(
             RemotePluginBundleInstallError::UnsupportedBundleDownloadUrlScheme {
                 remote_plugin_id: remote_plugin_id.to_string(),
@@ -274,12 +267,8 @@ pub(crate) async fn download_and_install_remote_plugin_bundle_with_guard(
     http_clients: &RouteAwareClientPool,
     mutation: crate::remote::RemotePluginCacheMutationGuard,
 ) -> Result<PluginInstallResult, RemotePluginBundleInstallError> {
-    let bundle_bytes = download_remote_plugin_bundle_with_limit(
-        &bundle.bundle_download_url,
-        /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
-        http_clients,
-    )
-    .await?;
+    let bundle_bytes =
+        download_remote_plugin_bundle(&bundle.bundle_download_url, http_clients).await?;
     install_downloaded_remote_plugin_bundle(codex_home, bundle, bundle_bytes, mutation).await
 }
 

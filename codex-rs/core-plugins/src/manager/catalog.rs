@@ -3,7 +3,6 @@
 use super::PluginMarketplaceScope;
 use super::PluginsConfigInput;
 use super::PluginsManager;
-use crate::discoverable::ToolSuggestPluginDiscoveryInput;
 use crate::is_openai_curated_marketplace_name;
 use crate::manifest::load_plugin_manifest;
 use crate::marketplace::ConfiguredMarketplaceRootObservation;
@@ -13,7 +12,6 @@ use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
 use crate::marketplace::MarketplaceListingMode;
 use crate::marketplace::MarketplacePluginSource;
-use crate::marketplace::git::is_full_git_sha;
 use crate::marketplace::home_dir;
 use crate::marketplace::list_configured_marketplaces_with_home;
 use crate::marketplace::plugin_interface_with_marketplace_category;
@@ -21,9 +19,7 @@ use crate::marketplace_policy::MarketplacePolicy;
 use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::startup_sync::curated_plugins_repo_path;
 use crate::startup_sync::lock_curated_plugins_catalog;
-use crate::startup_sync::read_curated_plugins_sha;
 use crate::store::PluginStore;
-use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
 use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -32,57 +28,23 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 use crate::manifest::PluginManifestInterface;
 use crate::marketplace::MarketplaceInterface;
 use crate::marketplace::MarketplacePluginManifestFallback;
 use crate::marketplace::MarketplacePluginPolicy;
 
-enum ListingPurpose<'a> {
-    Catalog,
-    Scoped(&'a mut HashMap<AbsolutePathBuf, String>),
-    Suggestions(&'a ToolSuggestPluginDiscoveryInput),
-}
-
 impl PluginsManager {
-    /// Blocking catalog listing. Async callers must use the async entry point.
-    pub fn list_marketplaces_for_config(
-        &self,
-        config: &PluginsConfigInput,
-        additional_roots: &[AbsolutePathBuf],
-        include_openai_curated: bool,
-    ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
-        let catalog = CuratedCatalogListing::acquire(
-            self.codex_home.as_path(),
-            include_openai_curated,
-        );
-        let mut outcome = Self::list_marketplaces_with_context(
-            (&self.store, self.codex_home.as_path()),
-            self.restriction_product,
-            config,
-            additional_roots,
-            catalog.as_ref(),
-            ListingPurpose::Catalog,
-            &mut MarketplaceDiscoveryCache::default(),
-        )?;
-        outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
-        Ok(outcome)
-    }
-
     /// Preserve request order and first source identity while combining activation
     /// state for the same plugin advertised by more than one repository.
     /// Call on a blocking thread.
     pub fn list_marketplaces_for_scopes(
         &self,
         scopes: &[PluginMarketplaceScope],
-        include_openai_curated: bool,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
         // One lease for all scopes: otherwise a swap between scopes can merge
         // rows from different curated checkouts into one response.
-        let catalog = CuratedCatalogListing::acquire(
-            self.codex_home.as_path(),
-            include_openai_curated && !scopes.is_empty(),
-        );
+        let catalog = (!scopes.is_empty())
+            .then(|| CuratedCatalogListing::acquire(self.codex_home.as_path()));
         let mut combined = ConfiguredMarketplaceListOutcome::default();
         let mut discovery_cache = MarketplaceDiscoveryCache::for_scope_count(scopes.len());
         let mut seen = HashMap::<String, (usize, usize)>::new();
@@ -95,7 +57,7 @@ impl PluginsManager {
                 &scope.config,
                 &scope.roots,
                 catalog.as_ref(),
-                ListingPurpose::Scoped(&mut scope_sources),
+                Some(&mut scope_sources),
                 &mut discovery_cache,
             )?;
             combined.errors.extend(outcome.errors);
@@ -145,34 +107,7 @@ impl PluginsManager {
     pub async fn list_marketplaces_for_config_async(
         &self,
         config: &PluginsConfigInput,
-        include_openai_curated: bool,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
-        self.list_marketplaces_async(config, include_openai_curated, None)
-            .await
-            .map(|(outcome, _)| outcome)
-    }
-
-    pub(crate) async fn list_tool_suggest_marketplaces(
-        &self,
-        input: &ToolSuggestPluginDiscoveryInput,
-        include_openai_curated: bool,
-    ) -> Result<
-        (ConfiguredMarketplaceListOutcome, Option<Arc<CuratedToolSuggestSnapshot>>),
-        MarketplaceError,
-    > {
-        self.list_marketplaces_async(&input.plugins, include_openai_curated, Some(input.clone()))
-            .await
-    }
-
-    async fn list_marketplaces_async(
-        &self,
-        config: &PluginsConfigInput,
-        include_openai_curated: bool,
-        suggestions: Option<ToolSuggestPluginDiscoveryInput>,
-    ) -> Result<
-        (ConfiguredMarketplaceListOutcome, Option<Arc<CuratedToolSuggestSnapshot>>),
-        MarketplaceError,
-    > {
         let store = self.store.clone();
         let codex_home = self.codex_home.clone();
         let restriction_product = self.restriction_product;
@@ -180,31 +115,18 @@ impl PluginsManager {
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatcher, || {
-                let catalog = CuratedCatalogListing::acquire(
-                    codex_home.as_path(),
-                    include_openai_curated,
-                );
+                let catalog = CuratedCatalogListing::acquire(codex_home.as_path());
                 let mut outcome = Self::list_marketplaces_with_context(
                     (&store, codex_home.as_path()),
                     restriction_product,
                     &config,
                     &[],
-                    catalog.as_ref(),
-                    match suggestions.as_ref() {
-                        Some(input) => ListingPurpose::Suggestions(input),
-                        None => ListingPurpose::Catalog,
-                    },
+                    Some(&catalog),
+                    /*source_identities*/ None,
                     &mut MarketplaceDiscoveryCache::default(),
                 )?;
-                let snapshot = if suggestions.is_some() {
-                    catalog.and_then(|catalog| {
-                        catalog.into_tool_suggest_snapshot(codex_home.as_path(), &mut outcome)
-                    })
-                } else {
-                    outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
-                    None
-                };
-                Ok((outcome, snapshot))
+                outcome.errors.extend(catalog.into_error());
+                Ok(outcome)
             })
         })
         .await
@@ -219,7 +141,7 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         additional_roots: &[AbsolutePathBuf],
         catalog: Option<&CuratedCatalogListing>,
-        mut purpose: ListingPurpose<'_>,
+        mut source_identities: Option<&mut HashMap<AbsolutePathBuf, String>>,
         discovery_cache: &mut MarketplaceDiscoveryCache,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
         let configured_plugins = configured_plugins_from_stack(&config.config_layer_stack, codex_home);
@@ -316,7 +238,7 @@ impl PluginsManager {
                     .collect::<Vec<_>>();
 
                 if !plugins.is_empty()
-                    && let ListingPurpose::Scoped(source_identities) = &mut purpose
+                    && let Some(source_identities) = &mut source_identities
                 {
                     source_identities.insert(marketplace.path.clone(), source_identity);
                 }
@@ -329,14 +251,10 @@ impl PluginsManager {
             })
             .collect();
 
-        let mut outcome = ConfiguredMarketplaceListOutcome {
+        Ok(ConfiguredMarketplaceListOutcome {
             marketplaces,
             errors: marketplace_outcome.errors,
-        };
-        if let ListingPurpose::Suggestions(input) = purpose {
-            input.retain_local_candidates(codex_home, &effective_config, &mut outcome);
-        }
-        Ok(outcome)
+        })
     }
 
     /// Blocking discovery with the configured-root facts used by the CLI to
@@ -352,38 +270,18 @@ impl PluginsManager {
         MarketplaceError,
     > {
         let mut observations = HashMap::new();
-        let catalog = CuratedCatalogListing::acquire(
-            self.codex_home.as_path(),
-            /*include*/ true,
-        );
+        let catalog = CuratedCatalogListing::acquire(self.codex_home.as_path());
         let mut outcome = Self::list_marketplaces_with_policy(
             self.codex_home.as_path(),
             config,
             &[],
-            catalog.as_ref().and_then(CuratedCatalogListing::available_root),
+            catalog.available_root(),
             Some(&mut observations),
             MarketplaceListingMode::Full,
             &mut MarketplaceDiscoveryCache::default(),
         );
-        outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
+        outcome.errors.extend(catalog.into_error());
         Ok((outcome, observations))
-    }
-
-    pub(crate) async fn tool_suggest_metadata_for_marketplace_plugin(
-        &self,
-        marketplace_name: &str,
-        plugin: &ConfiguredMarketplacePlugin,
-        curated_snapshot: Option<&Arc<CuratedToolSuggestSnapshot>>,
-    ) -> Result<PluginCapabilitySummary, MarketplaceError> {
-        let fragment = self
-            .tool_suggest_metadata_cache
-            .metadata_for_plugin(
-                marketplace_name,
-                plugin,
-                curated_snapshot,
-            )
-            .await?;
-        Ok(fragment.project())
     }
 
     pub(super) fn list_marketplaces_with_policy(
@@ -426,14 +324,11 @@ struct CuratedCatalogListing {
 }
 
 impl CuratedCatalogListing {
-    fn acquire(codex_home: &Path, include: bool) -> Option<Self> {
-        if !include {
-            return None;
-        }
-        Some(Self {
+    fn acquire(codex_home: &Path) -> Self {
+        Self {
             root: curated_plugins_repo_path(codex_home),
             lease: lock_curated_plugins_catalog(codex_home),
-        })
+        }
     }
 
     fn available_root(&self) -> Option<PathBuf> {
@@ -446,64 +341,6 @@ impl CuratedCatalogListing {
         // A lock failure affects the curated catalog, not the other marketplaces.
         let path = AbsolutePathBuf::try_from(self.root).ok()?;
         Some(MarketplaceListError { path, message })
-    }
-
-    fn into_tool_suggest_snapshot(
-        self,
-        codex_home: &Path,
-        outcome: &mut ConfiguredMarketplaceListOutcome,
-    ) -> Option<Arc<CuratedToolSuggestSnapshot>> {
-        if self.lease.is_err() {
-            outcome.errors.extend(self.into_error());
-            return None;
-        }
-        let lease = self.lease.ok()?;
-        let checkout = curated_plugins_repo_path(codex_home);
-        let canonical_checkout = std::fs::canonicalize(&checkout).ok();
-        let in_checkout = |path: &Path| {
-            path.starts_with(&checkout)
-                || canonical_checkout.as_ref().is_some_and(|root| {
-                    std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(root))
-                })
-        };
-        let mut plugin_ids = HashSet::new();
-        for marketplace in &outcome.marketplaces {
-            let curated_marketplace = in_checkout(marketplace.path.as_path());
-            for plugin in &marketplace.plugins {
-                if curated_marketplace
-                    || matches!(&plugin.source, MarketplacePluginSource::Local { path }
-                        if in_checkout(path.as_path()))
-                {
-                    plugin_ids.insert(plugin.id.clone());
-                }
-            }
-        }
-        if plugin_ids.is_empty() {
-            return None;
-        }
-        // The export bootstrap can record the non-unique "export-backup" label.
-        // Only a commit ID can safely identify content across requests.
-        let revision = read_curated_plugins_sha(codex_home)
-            .filter(|sha| is_full_git_sha(sha))
-            .map(Arc::<str>::from);
-        Some(Arc::new(CuratedToolSuggestSnapshot {
-            _lease: lease,
-            revision,
-            plugin_ids,
-        }))
-    }
-}
-
-/// The checkout and its recorded revision were read under the same publication lease.
-pub(crate) struct CuratedToolSuggestSnapshot {
-    _lease: File,
-    pub(crate) revision: Option<Arc<str>>,
-    plugin_ids: HashSet<String>,
-}
-
-impl CuratedToolSuggestSnapshot {
-    pub(crate) fn contains_plugin(&self, plugin_id: &str) -> bool {
-        self.plugin_ids.contains(plugin_id)
     }
 }
 

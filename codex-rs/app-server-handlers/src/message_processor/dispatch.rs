@@ -221,16 +221,6 @@ impl MessageProcessor {
                             .thread_delete(request_id.clone(), params)
                             .await
                     }
-                    ClientRequest::ThreadIncrementElicitation { params, .. } => self
-                        .thread_processor
-                        .thread_increment_elicitation(&request_id, params)
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::ThreadDecrementElicitation { params, .. } => self
-                        .thread_processor
-                        .thread_decrement_elicitation(&request_id, params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::ThreadSetName { params, .. } => {
                         self.thread_processor
                             .thread_set_name(request_id.clone(), params)
@@ -273,7 +263,7 @@ impl MessageProcessor {
                         .map(|response| Some(response.into())),
                     ClientRequest::ThreadRollback { params, .. } => {
                         self.thread_processor
-                            .thread_rollback(&request_id, params, app_server_client_name.as_deref())
+                            .thread_rollback(&request_id, params)
                             .await
                     }
                     ClientRequest::ThreadQueueList { params, .. } => self
@@ -432,9 +422,6 @@ impl MessageProcessor {
                     ClientRequest::PluginShareList { params, .. } => {
                         self.plugin_processor.plugin_share_list(params).await
                     }
-                    ClientRequest::PluginShareCheckout { params, .. } => {
-                        self.plugin_processor.plugin_share_checkout(params).await
-                    }
                     ClientRequest::PluginShareDelete { params, .. } => {
                         self.plugin_processor.plugin_share_delete(params).await
                     }
@@ -570,14 +557,6 @@ impl MessageProcessor {
                     ClientRequest::GetAccountTokenUsage { .. } => {
                         self.account_processor.get_account_token_usage().await
                     }
-                    ClientRequest::GetWorkspaceMessages { .. } => {
-                        self.account_processor.get_workspace_messages().await
-                    }
-                    ClientRequest::SendAddCreditsNudgeEmail { params, .. } => {
-                        self.account_processor
-                            .send_add_credits_nudge_email(params)
-                            .await
-                    }
                     ClientRequest::GitDiffToRemote { params, .. } => {
                         git_diff_to_remote_response(params).await
                     }
@@ -609,11 +588,6 @@ impl MessageProcessor {
                     ClientRequest::CommandExecWrite { params, .. } => {
                         self.command_exec_processor
                             .command_exec_write(request_id.clone(), params, &rpc_gate)
-                            .await
-                    }
-                    ClientRequest::CommandExecResize { params, .. } => {
-                        self.command_exec_processor
-                            .command_exec_resize(request_id.clone(), params)
                             .await
                     }
                     ClientRequest::CommandExecTerminate { params, .. } => {

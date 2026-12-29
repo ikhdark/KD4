@@ -13,7 +13,6 @@
             "unauthorized",
             "badRequest",
             "threadRollbackFailed",
-            "sandboxError",
             "other"
           ],
           "type": "string"
@@ -150,7 +149,6 @@
               "unauthorized",
               "badRequest",
               "threadRollbackFailed",
-              "sandboxError",
               "other",
               "httpConnectionFailed",
               "responseStreamConnectionFailed",
@@ -175,7 +173,6 @@
                 "unauthorized",
                 "badRequest",
                 "threadRollbackFailed",
-                "sandboxError",
                 "other",
                 "httpConnectionFailed",
                 "responseStreamConnectionFailed",
@@ -192,7 +189,6 @@
     },
     "NonSteerableTurnKind": {
       "enum": [
-        "review",
         "compact"
       ],
       "type": "string"

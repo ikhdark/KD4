@@ -64,12 +64,6 @@ fn write_spill(thread_dir: &Path, output: &[u8]) -> io::Result<PathBuf> {
     let path = thread_dir.join(format!("{}.txt", Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options.mode(0o600);
-    }
     let mut file = match options.open(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // Cross-process pruning can atomically remove only an empty

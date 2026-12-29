@@ -15,6 +15,9 @@ pub(crate) fn receipt_handoff(receipt: &AgentReceipt) -> String {
         receipt.status.as_str(),
         receipt.summary.trim()
     );
+    if let Some(reads) = &receipt.report_reads {
+        text.push_str(&read_summary(reads));
+    }
     let open = receipt
         .criterion_results
         .iter()
@@ -31,6 +34,18 @@ pub(crate) fn receipt_handoff(receipt: &AgentReceipt) -> String {
     append_receipt_list(&mut text, "\nRisks: ", receipt.risks.iter().map(String::as_str));
     append_receipt_next_action(&mut text, receipt.next_action.as_deref());
     text
+}
+
+const REPORT_ONLY: &str = "\nWorker report only; no source files matched for inspection.";
+
+fn read_summary(reads: &codex_agent_task_store::ReportReads) -> String {
+    if reads.files == 0 {
+        return REPORT_ONLY.to_owned();
+    }
+    format!(
+        "\nHost confirmed reads of {} files ({} complete). Conclusions are the worker's.",
+        reads.files, reads.whole_files,
+    )
 }
 
 pub(in crate::agent) fn append_receipt_list<'a>(

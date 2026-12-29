@@ -1,12 +1,10 @@
 use crate::backend::BackendBundleClient;
-use crate::service::CLOUD_CONFIG_BUNDLE_TIMEOUT;
 use crate::service::CloudConfigBundleService;
 use codex_config::CloudConfigBundleLoadError;
 use codex_config::CloudConfigBundleLoadErrorCode;
 use codex_config::CloudConfigBundleLoader;
-use codex_http_client::HttpClientFactory;
+use codex_login::AuthConfig;
 use codex_login::AuthManager;
-use codex_login::AuthRouteConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,16 +12,13 @@ pub fn cloud_config_bundle_loader(
     auth_manager: Arc<AuthManager>,
     chatgpt_base_url: String,
     codex_home: PathBuf,
-    http_client_factory: HttpClientFactory,
 ) -> CloudConfigBundleLoader {
     let service = CloudConfigBundleService::new(
         auth_manager,
         Arc::new(BackendBundleClient::new(
             chatgpt_base_url,
-            http_client_factory,
         )),
         codex_home,
-        CLOUD_CONFIG_BUNDLE_TIMEOUT,
     );
     retryable_service_loader(service)
 }
@@ -55,18 +50,16 @@ pub async fn cloud_config_bundle_loader_for_storage(
     codex_home: PathBuf,
     chatgpt_base_url: String,
 ) -> CloudConfigBundleLoader {
-    let http_client_factory = HttpClientFactory::new();
-    let auth_manager = AuthManager::shared(
-        codex_home.clone(),
-        /*forced_chatgpt_workspace_id*/ None,
-        Some(chatgpt_base_url.clone()),
-        AuthRouteConfig::from_http_client_factory(http_client_factory.clone()),
-    )
+    let auth_manager = AuthManager::shared_from_auth_config(AuthConfig {
+        codex_home: codex_home.clone(),
+        openai_base_url: None,
+        forced_chatgpt_workspace_id: None,
+        allow_chatgpt_login: true,
+    })
     .await;
     cloud_config_bundle_loader(
         auth_manager,
         chatgpt_base_url,
         codex_home,
-        http_client_factory,
     )
 }

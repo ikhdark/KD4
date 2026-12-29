@@ -80,9 +80,8 @@ pub(super) async fn ripgrep_rollout_paths(
 
 fn search_ripgrep_command(rg_command: &Path) -> Command {
     let mut command = Command::new(rg_command);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     command
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .arg("--no-config")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

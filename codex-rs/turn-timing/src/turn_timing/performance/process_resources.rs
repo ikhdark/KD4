@@ -11,12 +11,6 @@ pub(super) struct ResourceSample {
     pub(super) processors: u32,
 }
 
-#[cfg(not(windows))]
-pub(super) fn sample_resources() -> Option<ResourceSample> {
-    None
-}
-
-#[cfg(windows)]
 pub(super) fn sample_resources() -> Option<ResourceSample> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{

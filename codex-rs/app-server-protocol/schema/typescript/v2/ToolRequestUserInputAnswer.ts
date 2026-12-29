@@ -5,8 +5,4 @@
 /**
  * Captures a user's answer to a request_user_input question.
  */
-export type ToolRequestUserInputAnswer = { answers: Array<string>,
-/**
- * Zero-based index of an actual displayed choice, never of typed Other text.
- */
-selectedOptionIndex?: number | null, };
+export type ToolRequestUserInputAnswer = { answers: Array<string>, };

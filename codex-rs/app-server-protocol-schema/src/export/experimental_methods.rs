@@ -6,16 +6,12 @@ use codex_app_server_protocol_types as types;
 use types::schema_support::EXPERIMENTAL_CLIENT_METHODS;
 use types::schema_support::EXPERIMENTAL_CLIENT_METHOD_PARAM_TYPES;
 use types::schema_support::EXPERIMENTAL_CLIENT_METHOD_RESPONSE_TYPES;
-use types::schema_support::EXPERIMENTAL_SERVER_METHODS;
-use types::schema_support::EXPERIMENTAL_SERVER_METHOD_PARAM_TYPES;
-use types::schema_support::EXPERIMENTAL_SERVER_METHOD_RESPONSE_TYPES;
 use types::schema_support::EXPERIMENTAL_SERVER_NOTIFICATION_METHODS;
 use types::schema_support::EXPERIMENTAL_SERVER_NOTIFICATION_PAYLOAD_TYPES;
 
 pub(super) fn experimental_methods() -> HashSet<&'static str> {
     EXPERIMENTAL_CLIENT_METHODS
         .iter()
-        .chain(EXPERIMENTAL_SERVER_METHODS)
         .chain(EXPERIMENTAL_SERVER_NOTIFICATION_METHODS)
         .copied()
         .filter(|method| !method.is_empty())
@@ -26,8 +22,6 @@ pub(super) fn experimental_method_types() -> HashSet<String> {
     let mut type_names = HashSet::new();
     collect_experimental_type_names(EXPERIMENTAL_CLIENT_METHOD_PARAM_TYPES, &mut type_names);
     collect_experimental_type_names(EXPERIMENTAL_CLIENT_METHOD_RESPONSE_TYPES, &mut type_names);
-    collect_experimental_type_names(EXPERIMENTAL_SERVER_METHOD_PARAM_TYPES, &mut type_names);
-    collect_experimental_type_names(EXPERIMENTAL_SERVER_METHOD_RESPONSE_TYPES, &mut type_names);
     collect_experimental_type_names(
         EXPERIMENTAL_SERVER_NOTIFICATION_PAYLOAD_TYPES,
         &mut type_names,

@@ -11,37 +11,23 @@ use super::ScopedWorkspaceGate;
 use super::WorkspaceLease;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct NativeAdditions {
+pub(crate) struct NativeFootprint {
     root: PathBuf,
     cwd: PathBuf,
     paths: Vec<PathBuf>,
     directories: BTreeSet<PathBuf>,
 }
 
-#[cfg(unix)]
-fn is_single_link_file(_path: &Path, metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    metadata.nlink() == 1
-}
-
-#[cfg(windows)]
-fn is_single_link_file(path: &Path, _metadata: &std::fs::Metadata) -> bool {
+fn is_single_link_file(path: &Path) -> bool {
     codex_file_system::open_regular_file_no_follow(path)
         .and_then(|file| codex_file_system::file_link_count(&file))
         .is_ok_and(|links| links == 1)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn is_single_link_file(_path: &Path, _metadata: &std::fs::Metadata) -> bool {
-    false
-}
-
-impl NativeAdditions {
+impl NativeFootprint {
     /// Absent targets claim their parent; existing ordinary files claim their
     /// canonical endpoint. Renames, symlinks, directory creation, remote paths
-    /// and ambiguous Windows names retain the opaque workspace lease. The
-    /// historical type name also covers guarded in-place text updates.
+    /// and ambiguous Windows names retain the opaque workspace lease.
     pub(crate) async fn resolve(root: &Path, cwd: &Path, paths: &[PathBuf]) -> Option<Self> {
         if paths.is_empty() || paths.len() > 64 {
             return None;
@@ -71,19 +57,17 @@ impl NativeAdditions {
             if !name.is_ascii() || name.contains(':') {
                 return None;
             }
-            if cfg!(windows) {
-                let stem = name.split('.').next()?.to_ascii_uppercase();
-                if name.ends_with('.')
-                    || name.ends_with(' ')
-                    || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                    || ["COM", "LPT"].iter().any(|prefix| {
-                        stem.strip_prefix(*prefix).is_some_and(|suffix| {
-                            suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
-                        })
+            let stem = name.split('.').next()?.to_ascii_uppercase();
+            if name.ends_with('.')
+                || name.ends_with(' ')
+                || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || ["COM", "LPT"].iter().any(|prefix| {
+                    stem.strip_prefix(*prefix).is_some_and(|suffix| {
+                        suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
                     })
-                {
-                    return None;
-                }
+                })
+            {
+                return None;
             }
             let raw_parent = target.parent()?;
             let parent = match canonical_parents.entry(raw_parent.to_path_buf()) {
@@ -102,7 +86,7 @@ impl NativeAdditions {
                 return None;
             }
             let parent_text = parent.to_str()?;
-            if cfg!(windows) && !parent_text.is_ascii() {
+            if !parent_text.is_ascii() {
                 return None;
             }
             let endpoint = parent.join(name);
@@ -110,21 +94,17 @@ impl NativeAdditions {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => parent,
                 Ok(metadata) if metadata.is_file()
                     && !metadata.file_type().is_symlink()
-                    && is_single_link_file(&endpoint, &metadata) =>
+                    && is_single_link_file(&endpoint) =>
                 {
                     std::fs::canonicalize(&endpoint).ok()?
                 }
                 _ => return None,
             };
             let resource_text = resource.to_str()?;
-            if cfg!(windows) && !resource_text.is_ascii() {
+            if !resource_text.is_ascii() {
                 return None;
             }
-            directories.insert(if cfg!(windows) {
-                PathBuf::from(resource_text.to_ascii_lowercase())
-            } else {
-                resource
-            });
+            directories.insert(PathBuf::from(resource_text.to_ascii_lowercase()));
         }
         Some(Self {
             root,

@@ -1,12 +1,14 @@
 //! Owns starting a corrected attempt of a task.
 
-use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
+use codex_agent_task_store::StoreError;
 
 use super::AMEND_AGENT_TASK_TOOL;
 use super::parse_assignment_id;
 use super::super::*;
+use super::super::criteria::CriterionArgs;
+use super::refusal;
 use super::task_store_error;
 
 pub(super) async fn handle_amend_agent_task(
@@ -24,7 +26,14 @@ pub(super) async fn handle_amend_agent_task(
     let attempt = coordinator
         .amend_agent_task(assignment_id, args.into_amendment())
         .await
-        .map_err(|error| task_store_error(AMEND_AGENT_TASK_TOOL, error))?;
+        .map_err(|error| match error {
+            // The store decides these before it writes anything.
+            StoreError::InvalidAssignment(_)
+            | StoreError::AmendmentLimitReached(_)
+            | StoreError::CorrectionNeedsWriteScope(_) =>
+                argument_refusal(refusal(AMEND_AGENT_TASK_TOOL, error), "amend_agent_task"),
+            error => task_store_error(AMEND_AGENT_TASK_TOOL, error),
+        })?;
 
     Ok(boxed_tool_output(AmendAgentTaskResult { attempt }))
 }
@@ -35,7 +44,7 @@ struct AmendAgentTaskArgs {
     assignment_id: String,
     reason: String,
     objective: Option<String>,
-    acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+    acceptance_criteria: Option<Vec<CriterionArgs>>,
     stop_condition: Option<String>,
 }
 
@@ -45,7 +54,8 @@ impl AmendAgentTaskArgs {
             source_manifest: None,
             reason: self.reason,
             objective: self.objective,
-            acceptance_criteria: self.acceptance_criteria,
+            acceptance_criteria: self.acceptance_criteria
+                .map(|criteria| criteria.into_iter().map(Into::into).collect()),
             stop_condition: self.stop_condition,
         }
     }

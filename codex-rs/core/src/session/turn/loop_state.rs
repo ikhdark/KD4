@@ -10,7 +10,6 @@ use codex_protocol::protocol::TurnCompletionAssessment;
 use crate::session::step_context::StepContext;
 use crate::session::candidate::RuntimeGap;
 use crate::session::turn_execution::GenerationRequestDisposition;
-use crate::session::turn_execution::ValidationLaunch;
 use crate::tools::ToolRouter;
 use crate::turn_timing::ContinuationCause;
 use crate::session::session::Session;
@@ -29,8 +28,10 @@ use super::generation_budget::LogicalGenerationBudget;
 use super::input::RecordedInputOutcome;
 
 pub(super) struct TurnLoopState {
-    pub(super) seen_stop_repairs: Vec<(Vec<String>, String, Option<String>)>,
-    pub(super) nudged_validations: BTreeSet<ValidationLaunch>,
+    /// Feedback, state of the work, and the newest check result and run at that time.
+    pub(super) seen_stop_repairs: Vec<(Vec<String>, String, [Option<String>; 2])>,
+    /// The running checks that a deferred answer already named, by process.
+    pub(super) nudged_checks: BTreeSet<u32>,
     pub(super) open_work_repair: OpenWorkRepair,
     pub(super) stop_hook_bookkeeping_revisions: u64,
     pub(super) completion_evidence: Option<String>,
@@ -70,7 +71,7 @@ impl TurnLoopState {
     ) -> Self {
         Self {
             seen_stop_repairs: Vec::new(),
-            nudged_validations: BTreeSet::new(),
+            nudged_checks: BTreeSet::new(),
             open_work_repair: OpenWorkRepair::default(),
             stop_hook_bookkeeping_revisions: 0_u64,
             completion_evidence: None,
@@ -130,6 +131,7 @@ pub(super) async fn apply_accepted_input(
         state.stop_hook_bookkeeping_revisions = 0;
         state.completion_evidence = None;
         state.provider_overflow_recovery_attempted = false;
+        crate::session::candidate::may_continue_work(turn_context);
         turn_execution.accepted_context_input(recorded_input.instructions_changed);
         if recorded_input.instructions_changed {
             turn_diff_tracker.lock().await.reset_edit_audit();

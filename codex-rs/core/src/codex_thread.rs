@@ -5,8 +5,6 @@ mod submission;
 
 use crate::agent::AgentStatus;
 use crate::config::ConstraintResult;
-use crate::elicitation::OutOfBandElicitationLeaseId;
-use crate::elicitation::OutOfBandElicitationLeases;
 use crate::session::Codex;
 use crate::session::SessionSettingsUpdate;
 use codex_features::Feature;
@@ -14,12 +12,10 @@ use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::ActivePermissionProfile;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
@@ -30,21 +26,19 @@ use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
-use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_thread_store::StoredThread;
 use codex_thread_store::StoredThreadHistory;
 use codex_thread_store::ThreadMetadataPatch;
 use codex_thread_store::ThreadStoreResult;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use codex_utils_path_uri::PathUri;
 use rmcp::model::ReadResourceRequestParams;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-use codex_rollout::state_integration::StateDbHandle;
 pub(crate) use retirement::StoppedThreadRetirement;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,12 +47,9 @@ pub struct ThreadConfigSnapshot {
     pub service_tier: Option<String>,
     pub developer_instructions: Option<String>,
     pub approval_policy: AskForApproval,
-    pub permission_profile: PermissionProfile,
     pub active_permission_profile: Option<ActivePermissionProfile>,
-    pub windows_sandbox_level: WindowsSandboxLevel,
     pub cwd: AbsolutePathBuf,
     pub workspace_roots: Vec<AbsolutePathBuf>,
-    pub profile_workspace_roots: Vec<AbsolutePathBuf>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
     pub personality: Option<Personality>,
@@ -112,11 +103,8 @@ impl ThreadConfigSnapshot {
 pub struct CodexThreadSettingsOverrides {
     pub cwd: Option<AbsolutePathBuf>,
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     pub approval_policy: Option<AskForApproval>,
-    pub permission_profile: Option<PermissionProfile>,
     pub active_permission_profile: Option<ActivePermissionProfile>,
-    pub windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub model: Option<String>,
     pub effort: Option<Option<ReasoningEffort>>,
     pub summary: Option<ReasoningSummary>,
@@ -129,11 +117,8 @@ impl From<CodexThreadSettingsOverrides> for ThreadSettingsOverrides {
         let CodexThreadSettingsOverrides {
             cwd,
             workspace_roots,
-            profile_workspace_roots,
             approval_policy,
-            permission_profile,
             active_permission_profile,
-            windows_sandbox_level,
             model,
             effort,
             summary,
@@ -144,11 +129,8 @@ impl From<CodexThreadSettingsOverrides> for ThreadSettingsOverrides {
             open_remote_project: false,
             cwd,
             workspace_roots,
-            profile_workspace_roots,
             approval_policy,
-            permission_profile,
             active_permission_profile,
-            windows_sandbox_level,
             model,
             effort,
             summary,
@@ -165,7 +147,6 @@ pub struct CodexThread {
     session_configured: SessionConfiguredEvent,
     rollout_path: Option<PathBuf>,
     fallback_created_at: i64,
-    out_of_band_elicitations: OutOfBandElicitationLeases,
     residency_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -182,8 +163,7 @@ pub struct BackgroundTerminalInfo {
     pub cwd: PathUri,
 }
 
-/// Conduit for the bidirectional stream of messages that compose a thread
-/// (formerly called a conversation) in Codex.
+/// Conduit for the bidirectional stream of messages that compose a thread.
 impl CodexThread {
     pub(crate) fn new(
         codex: Codex,
@@ -191,8 +171,6 @@ impl CodexThread {
         rollout_path: Option<PathBuf>,
         session_source: SessionSource,
     ) -> Self {
-        let out_of_band_elicitations =
-            OutOfBandElicitationLeases::new(codex.session.services.elicitations.clone());
         let created_at = chrono::Utc::now().timestamp();
         let listed_status = std::sync::Mutex::new(ListedStatusObservation {
             receiver: codex.agent_status.clone(),
@@ -205,7 +183,6 @@ impl CodexThread {
             session_configured,
             rollout_path,
             fallback_created_at: created_at,
-            out_of_band_elicitations,
             residency_gate: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
@@ -220,13 +197,11 @@ impl CodexThread {
     }
 
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
-        self.out_of_band_elicitations.close();
         self.codex.shutdown_and_wait().await
     }
 
     /// Submit an irreversible shutdown request without waiting for session termination.
     pub async fn request_shutdown(&self) -> CodexResult<()> {
-        self.out_of_band_elicitations.close();
         self.codex.request_shutdown().await
     }
 
@@ -235,7 +210,6 @@ impl CodexThread {
     pub(crate) async fn request_agent_shutdown(&self) -> CodexResult<String> {
         self.codex.session.materialize_rollout_on_shutdown
             .store(true, std::sync::atomic::Ordering::Release);
-        self.out_of_band_elicitations.close();
         self.codex.submit(Op::Shutdown).await
     }
 
@@ -388,17 +362,6 @@ impl CodexThread {
         self.codex.agent_status.clone()
     }
 
-    /// Returns the complete token usage snapshot currently cached for this thread.
-    ///
-    /// This accessor is intentionally narrower than direct session access: it lets
-    /// app-server lifecycle paths replay restored usage after resume or fork without
-    /// exposing broader session mutation authority. A caller that only reads
-    /// `total_token_usage` would drop last-turn usage and make the v2
-    /// `thread/tokenUsage/updated` payload incomplete.
-    pub async fn token_usage_info(&self) -> Option<TokenUsageInfo> {
-        self.codex.session.token_usage_info().await
-    }
-
     pub fn rollout_path(&self) -> Option<PathBuf> {
         self.rollout_path.clone()
     }
@@ -439,10 +402,6 @@ impl CodexThread {
         live_thread.update_metadata(patch, include_archived).await
     }
 
-    pub fn state_db(&self) -> Option<StateDbHandle> {
-        self.codex.state_db()
-    }
-
     pub async fn config_snapshot(&self) -> ThreadConfigSnapshot {
         self.codex.thread_config_snapshot().await
     }
@@ -466,8 +425,8 @@ impl CodexThread {
         self.codex.instruction_sources().await
     }
 
-    /// Returns loaded instruction sources rendered as legacy app-server path strings.
-    pub async fn legacy_instruction_sources(&self) -> Vec<LegacyAppPathString> {
+    /// The same files as path text for app-server clients.
+    pub async fn instruction_source_paths(&self) -> Vec<ApiPathString> {
         self.instruction_sources()
             .await
             .into_iter()
@@ -510,38 +469,6 @@ impl CodexThread {
                 .elicitation_router()
                 .request_lifetime(server_name, request_id)
         })
-    }
-
-    /// Refresh the thread's layer-backed user config from a caller-supplied snapshot.
-    /// Thread-scoped layers and session-static settings remain unchanged.
-    pub async fn refresh_runtime_config(&self, next_config: crate::config::Config) {
-        self.codex.session.refresh_runtime_config(next_config).await;
-    }
-
-    /// Refreshes runtime config while also publishing the listed materialized feature gates.
-    pub async fn refresh_runtime_config_features(
-        &self,
-        next_config: crate::config::Config,
-        refreshed_features: &[Feature],
-    ) {
-        self.codex
-            .session
-            .refresh_runtime_config_features(next_config, refreshed_features)
-            .await;
-    }
-
-    /// Best-effort runtime refresh after the caller invalidated discovery.
-    pub async fn refresh_runtime_config_features_after_discovery_invalidation(
-        &self,
-        next_config: crate::config::Config,
-        refreshed_features: &[Feature],
-    ) {
-        let _ = self
-            .try_refresh_runtime_config_features_after_discovery_invalidation(
-                next_config,
-                refreshed_features,
-            )
-            .await;
     }
 
     /// Refresh after shared discovery invalidation, reporting a rejected publication.
@@ -594,41 +521,4 @@ impl CodexThread {
             .await
     }
 
-    pub fn enabled(&self, feature: Feature) -> bool {
-        self.codex.enabled(feature)
-    }
-
-    pub fn acquire_out_of_band_elicitation_lease(
-        &self,
-        lease_id: OutOfBandElicitationLeaseId,
-        hold_dispatch: bool,
-    ) -> CodexResult<i64> {
-        self.out_of_band_elicitations.acquire(lease_id, hold_dispatch)
-    }
-
-    pub fn release_out_of_band_elicitation_lease(
-        &self,
-        lease_id: &OutOfBandElicitationLeaseId,
-    ) -> i64 {
-        self.out_of_band_elicitations.release(lease_id)
-    }
-
-    pub async fn wait_for_pending_dispatches(&self, lease_id: &OutOfBandElicitationLeaseId) -> bool {
-        let Some(released) = self.out_of_band_elicitations.release_token(lease_id) else {
-            return false;
-        };
-        tokio::select! {
-            biased;
-            _ = released.cancelled() => false,
-            _ = self.codex.session.services.elicitations.wait_for_pending_dispatches() => !released.is_cancelled(),
-        }
-    }
-
-    pub fn has_out_of_band_elicitation_lease(&self, lease_id: &OutOfBandElicitationLeaseId) -> bool {
-        self.out_of_band_elicitations.contains(lease_id)
-    }
-
-    pub fn active_out_of_band_elicitation_lease_count(&self) -> i64 {
-        self.out_of_band_elicitations.active_count()
-    }
 }

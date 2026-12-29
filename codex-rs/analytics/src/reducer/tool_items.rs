@@ -27,7 +27,6 @@ use crate::events::ToolItemTerminalStatus;
 use crate::events::TrackEventRequest;
 use crate::events::WebSearchActionKind;
 use crate::option_i64_to_u64;
-use crate::serialize_enum_as_string;
 use crate::usize_to_u64;
 use codex_app_server_protocol_types::CollabAgentStatus;
 use codex_app_server_protocol_types::CollabAgentTool;
@@ -60,9 +59,6 @@ pub(crate) fn tracked_tool_item_id(item: &ThreadItem) -> Option<&str> {
         | ThreadItem::Reasoning { .. }
         | ThreadItem::SubAgentActivity { .. }
         | ThreadItem::ImageView { .. }
-        | ThreadItem::Sleep { .. }
-        | ThreadItem::EnteredReviewMode { .. }
-        | ThreadItem::ExitedReviewMode { .. }
         | ThreadItem::ContextCompaction { .. } => None,
     }
 }
@@ -83,8 +79,6 @@ enum ToolAnalyticsKind {
         tool: CollabAgentTool,
         sender_thread_id: String,
         receiver_thread_ids: Vec<String>,
-        model: Option<String>,
-        reasoning_effort: Option<String>,
         agent_state_count: u64,
         completed_agent_count: u64,
         failed_agent_count: u64,
@@ -119,7 +113,7 @@ pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem
             dynamic_tool_call_status(status), *duration_ms,
             ToolAnalyticsKind::Dynamic { tool: tool.clone(), success: *success, counts: content_items.as_deref().map(dynamic_content_counts) },
         ),
-        ThreadItem::CollabAgentToolCall { tool, status, sender_thread_id, receiver_thread_ids, model, reasoning_effort, agents_states, .. } => {
+        ThreadItem::CollabAgentToolCall { tool, status, sender_thread_id, receiver_thread_ids, agents_states, .. } => {
             let mut completed_agent_count = 0;
             let mut failed_agent_count = 0;
             for state in agents_states.values() {
@@ -133,8 +127,6 @@ pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem
                 tool: tool.clone(),
                 sender_thread_id: sender_thread_id.clone(),
                 receiver_thread_ids: receiver_thread_ids.clone(),
-                model: model.clone(),
-                reasoning_effort: reasoning_effort.as_ref().and_then(serialize_enum_as_string),
                 agent_state_count: usize_to_u64(agents_states.len()),
                 completed_agent_count,
                 failed_agent_count,
@@ -259,7 +251,7 @@ pub(super) fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEven
                 },
             ))
         }
-        ToolAnalyticsKind::Collab { tool, sender_thread_id, receiver_thread_ids, model, reasoning_effort, agent_state_count, completed_agent_count, failed_agent_count } => {
+        ToolAnalyticsKind::Collab { tool, sender_thread_id, receiver_thread_ids, agent_state_count, completed_agent_count, failed_agent_count } => {
             let base = tool_item_base(&input, collab_agent_tool_name(tool))?;
             Some(TrackEventRequest::CollabAgentToolCall(
                 CodexCollabAgentToolCallEventRequest {
@@ -269,8 +261,8 @@ pub(super) fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEven
                         sender_thread_id: sender_thread_id.clone(),
                         receiver_thread_count: usize_to_u64(receiver_thread_ids.len()),
                         receiver_thread_ids: Some(receiver_thread_ids.clone()),
-                        requested_model: model.clone(),
-                        requested_reasoning_effort: reasoning_effort.clone(),
+                        requested_model: None,
+                        requested_reasoning_effort: None,
                         agent_state_count: Some(*agent_state_count),
                         completed_agent_count: Some(*completed_agent_count),
                         failed_agent_count: Some(*failed_agent_count),
@@ -383,12 +375,12 @@ fn tool_item_base(
         execution_duration_ms: context.item.execution_duration_ms,
         review_history_complete: context.review_history_complete,
         review_count: review_summary.review_count,
-        user_review_count: review_summary.user_review_count,
+        user_review_count: review_summary.review_count,
         final_approval_outcome,
         terminal_status,
         failure_kind,
-        requested_additional_permissions: review_summary.requested_additional_permissions,
-        requested_network_access: review_summary.requested_network_access,
+        requested_additional_permissions: false,
+        requested_network_access: false,
     })
 }
 
@@ -419,10 +411,8 @@ fn reported_failure_kind(status: ToolItemTerminalStatus) -> Option<ToolItemFailu
 
 fn command_execution_tool_name(source: CommandExecutionSource) -> &'static str {
     match source {
-        CommandExecutionSource::UnifiedExecStartup
-        | CommandExecutionSource::UnifiedExecInteraction => "unified_exec",
+        CommandExecutionSource::UnifiedExecStartup => "unified_exec",
         CommandExecutionSource::UserShell => "user_shell",
-        CommandExecutionSource::Agent => "shell",
     }
 }
 
@@ -483,11 +473,7 @@ fn image_generation_status(status: &str) -> Option<ToolItemTerminalStatus> {
 
 fn collab_agent_tool_name(tool: &CollabAgentTool) -> &'static str {
     match tool {
-        CollabAgentTool::SpawnAgent => "spawn_agent",
-        CollabAgentTool::SendInput => "send_input",
-        CollabAgentTool::ResumeAgent => "resume_agent",
         CollabAgentTool::Wait => "wait_agent",
-        CollabAgentTool::CloseAgent => "close_agent",
     }
 }
 

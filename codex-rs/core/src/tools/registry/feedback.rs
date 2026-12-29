@@ -20,7 +20,6 @@ use serde_json::Value;
 
 use super::AnyToolResult;
 pub(crate) use crate::tools::registry::unavailable_delivery::model_delivery_unavailable_receipt;
-use crate::tools::registry::host_notice::with_model_delivery_notice;
 use crate::tools::registry::phase_timing::LifecyclePhase;
 use crate::tools::registry::phase_timing::record_lifecycle_phase;
 
@@ -143,10 +142,6 @@ impl ToolOutput for PostToolUseFeedbackOutput {
         self.original.code_mode_failure_is_error()
     }
 
-    fn model_delivery_notice(&self) -> Option<&str> {
-        self.original.model_delivery_notice()
-    }
-
     fn log_preview(&self) -> String {
         self.original.log_preview()
     }
@@ -237,11 +232,7 @@ impl ToolOutput for PostToolUseFeedbackOutput {
                 }
             }
         }
-        if matches!(&response, ResponseInputItem::McpToolCallOutput { .. }) {
-            with_model_delivery_notice(response, self.model_delivery_notice())
-        } else {
-            response
-        }
+        response
     }
 
     fn code_mode_result(&self, payload: &ToolPayload) -> Value {

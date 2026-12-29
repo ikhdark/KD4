@@ -40,8 +40,6 @@ pub(super) fn session_configured_event(
             model_provider_id: OPENAI_PROVIDER_ID.to_owned(),
             service_tier: session_configuration.service_tier.clone(),
             approval_policy: session_configuration.approval_policy.value(),
-            permission_profile: session_configuration.permission_profile(),
-            active_permission_profile: session_configuration.active_permission_profile(),
             cwd: session_configuration.cwd().clone(),
             reasoning_effort: session_reasoning_effort,
             initial_messages,

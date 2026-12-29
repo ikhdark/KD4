@@ -16,40 +16,35 @@ use crate::runtime::globals::tool_metadata::tool_metadata_callback;
 use crate::runtime::globals::tool_metadata::tool_section_callback;
 
 const RESOLVE_TOOL_OPTIONS: &str =
-    "resolve_tool options must be { diagnostic?: boolean, operation?: string, expect_section?: { name: string, text: string } }";
+    "resolve_tool options must be { diagnostic?: boolean, operation?: string }";
 const NAMESPACE_READ_FAILED: &str = "failed to read tool namespace";
 const TOOL_NAME_ALLOCATION_FAILED: &str = "failed to allocate tool name";
 const CALLBACK_INDEX_OUT_OF_RANGE: &str = "tool callback index exceeds u32";
 
-/// Bare call forms the model reaches for inside a cell. Each forwards to the
-/// native `exec_command` nested tool when enabled. Otherwise point to the
+/// The bare call form the model reaches for inside a cell. It forwards to the
+/// native `exec_command` nested tool when enabled. Otherwise it points to the
 /// same discovery names and resolution guidance as the public resolver.
-const EXEC_COMMAND_ALIASES: &[&str] = &["exec", "exec_command", "execTool", "shell"];
+const EXEC_COMMAND_ALIAS: &str = "exec";
 const EXEC_COMMAND_GLOBAL_NAME: &str = "exec_command";
 const MISSING_COMMAND: &str =
     "No native `exec_command` is enabled in this cell, so `exec(...)` cannot run a command.";
 const AVAILABLE_NAMES: &str = "Enabled names: ";
 
-pub(super) fn install_tool_aliases<'s>(
+pub(super) fn install_exec_alias<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: v8::Local<'s, v8::Object>,
     enabled_tools: &EnabledToolCatalog,
 ) -> Result<(), String> {
-    let exec_command_index = enabled_tools.native_index(EXEC_COMMAND_GLOBAL_NAME);
-    for alias in EXEC_COMMAND_ALIASES {
-        // A real nested tool that happens to share an alias name keeps its own
-        // identity on `tools`; only free names become forwarding aliases.
-        if *alias != EXEC_COMMAND_GLOBAL_NAME && enabled_tools.index_of(alias).is_some() {
-            continue;
-        }
-        if let Some(index) = exec_command_index {
-            install_tool_property(scope, global, alias, index)?;
-        } else {
-            let function = helper_function(scope, alias, missing_exec_alias_callback)?;
-            set_global(scope, global, alias, function.into())?;
-        }
+    // A real nested tool that happens to share the alias name keeps its own
+    // identity on `tools`; only a free name becomes a forwarding alias.
+    if enabled_tools.index_of(EXEC_COMMAND_ALIAS).is_some() {
+        return Ok(());
     }
-    Ok(())
+    if let Some(index) = enabled_tools.native_index(EXEC_COMMAND_GLOBAL_NAME) {
+        return install_tool_property(scope, global, EXEC_COMMAND_ALIAS, index);
+    }
+    let function = helper_function(scope, EXEC_COMMAND_ALIAS, missing_exec_alias_callback)?;
+    set_global(scope, global, EXEC_COMMAND_ALIAS, function.into())
 }
 
 fn missing_exec_alias_callback(
@@ -144,16 +139,6 @@ pub(super) fn resolve_tool_callback(
     } else {
         serde_json::Value::Null
     };
-    let expected_section = match options.get("expect_section") {
-        None => None,
-        Some(expected) => match (expected["name"].as_str(), expected["text"].as_str()) {
-            (Some(name), Some(text)) if !name.is_empty() => Some((name, text)),
-            _ => {
-                throw_type_error(scope, "expect_section requires a nonempty name and exact text");
-                return;
-            }
-        },
-    };
     let required_operation = match options.get("operation") {
         None => None,
         Some(value) => match value.as_str() {
@@ -164,7 +149,7 @@ pub(super) fn resolve_tool_callback(
             }
         },
     };
-    let diagnostic = options["diagnostic"] == true || expected_section.is_some();
+    let diagnostic = options["diagnostic"] == true;
     let requested_name = (args.length() > 0 && args.get(0).is_string())
         .then(|| args.get(0).to_rust_string_lossy(scope));
     let enabled_tools = scope
@@ -200,25 +185,6 @@ pub(super) fn resolve_tool_callback(
             retval.set(v8::undefined(scope).into());
         }
         return;
-    }
-    if let Some((name, expected)) = expected_section {
-        let Some(tool) = enabled_tools.as_deref().and_then(|catalog| catalog.get(index)) else {
-            throw_type_error(scope, "missing enabled tool");
-            return;
-        };
-        // Compare the admitted entry, not the callable's mutable properties.
-        // In particular, the prose listing available sections is not a section.
-        let observed = codex_code_mode_protocol::contract_section(&tool.description, name);
-        if observed != Some(expected) {
-            let value = serde_json::json!({
-                "status": ResolutionStatus::ContractChanged,
-                "name": requested_name,
-                "section": name,
-                "observed": observed,
-            });
-            return_diagnostic(scope, retval, &value, "section");
-            return;
-        }
     }
     match tool_function(scope, index) {
         Ok(function) => retval.set(function.into()),
@@ -368,7 +334,7 @@ fn tool_function<'s>(
         .get_function(scope)
         .ok_or_else(|| "failed to create tool section reader".to_string())?;
     set_global(scope, function.into(), "section", section.into())?;
-    // Keep JSON discovery receipts compatible while allowing direct invocation.
+    // Printing a callable shows its name and description instead of nothing.
     let to_json = v8::FunctionTemplate::builder(tool_metadata_callback)
         .data(metadata.into())
         .build(scope)

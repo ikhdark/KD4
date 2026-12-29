@@ -16,7 +16,7 @@ use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 fn priority(entry: &ProcessEntry) -> BackgroundPriority {
     let state = entry.process.observed_state();
     BackgroundPriority::classify(
-        entry.validation_launch,
+        entry.process.is_check(),
         state.failure_message.is_some() || state.shutdown.is_some(),
         state.exit_code,
         entry.search_exit_one_is_no_match || entry.search_scope.is_some(),
@@ -149,7 +149,8 @@ impl UnifiedExecProcessManager {
         limit: usize,
         results: &mut Vec<(u32, ExecCommandToolOutput)>,
     ) {
-        for (id, output, _) in &store.finished {
+        for finished in &store.finished {
+            let (id, output) = (&finished.id, &finished.response);
             if results.len() >= limit {
                 break;
             }

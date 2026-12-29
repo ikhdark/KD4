@@ -25,9 +25,9 @@ mod prompt_encoding;
 
 use container::PNG_SIGNATURE;
 use container::validated_png_profile;
-use prompt_encoding::load_selected_for_prompt_bytes;
 
 pub use crate::error::ImageProcessingError;
+pub use crate::prompt_encoding::load_for_prompt_bytes;
 
 /// Bounded local acquisition for synchronous protocol/clipboard callers. Core
 /// sessions use ExecutorFileSystem's cancellable stable-snapshot reader instead.
@@ -82,28 +82,6 @@ pub struct EncodedImage {
     pub source_dimensions: (u32, u32),
     /// A static decoder does not establish the contents of later frames.
     pub animation_present: bool,
-    /// Non-identity EXIF orientation (2..=8) retained with a region selection.
-    /// Region coordinates address stored pixels, before that orientation.
-    pub region_exif_orientation: Option<u8>,
-}
-
-/// A pixel rectangle in the stored source grid, origin at the top-left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PromptImageRegion {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl PromptImageRegion {
-    /// Non-empty and entirely inside a source of the given dimensions.
-    fn fits(self, (source_width, source_height): (u32, u32)) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.x.checked_add(self.width).is_some_and(|right| right <= source_width)
-            && self.y.checked_add(self.height).is_some_and(|bottom| bottom <= source_height)
-    }
 }
 
 impl EncodedImage {
@@ -147,25 +125,6 @@ fn validate_resize_mode(mode: PromptImageMode) -> Result<(), ImageProcessingErro
         return Err(ImageProcessingError::InvalidResizeLimits);
     }
     Ok(())
-}
-
-pub fn load_for_prompt_bytes(
-    path: &Path,
-    file_bytes: Vec<u8>,
-    mode: PromptImageMode,
-) -> Result<EncodedImage, ImageProcessingError> {
-    load_selected_for_prompt_bytes(path, file_bytes, mode, None)
-}
-
-/// Decode the source under the same guards, keep only `region`, then apply
-/// `mode` to that selection. The whole image is still decoded first.
-pub fn load_region_for_prompt_bytes(
-    path: &Path,
-    file_bytes: Vec<u8>,
-    mode: PromptImageMode,
-    region: PromptImageRegion,
-) -> Result<EncodedImage, ImageProcessingError> {
-    load_selected_for_prompt_bytes(path, file_bytes, mode, Some(region))
 }
 
 /// Keep dimension probes responsive without changing decoder formats or limits.

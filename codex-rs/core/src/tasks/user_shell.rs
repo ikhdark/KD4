@@ -384,7 +384,6 @@ async fn persist_user_shell_output(
         exit_code,
         duration,
         formatted_output,
-        turn_context.model_info.truncation_policy.into(),
     );
 
     if mode == UserShellCommandMode::StandaloneTurn {

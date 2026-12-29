@@ -1,4 +1,3 @@
-use codex_agent_task_store::CriterionEvidenceKind;
 use codex_tool_artifacts::HistoricalAuthenticity;
 use codex_tool_artifacts::SelectionStatus;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
@@ -14,13 +13,13 @@ const READ_TOOL_OUTPUT_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION: &str =
 const READ_TOOL_OUTPUT_OUTPUT_CANONICAL_SHA256_DESCRIPTION: &str =
     "Canonical snapshot digest, or null when the raw command log reader cannot supply a digest. A raw command log remains historically unverified even when it has a digest.";
 const READ_TOOL_OUTPUT_OUTPUT_HISTORICAL_AUTHENTICITY_DESCRIPTION: &str =
-    "Whether retained bytes match a producer-time digest. Independent of complete delivery, full capture, or current workspace freshness. Missing legacy receipts are unverified.";
+    "Whether retained bytes match a producer-time digest. Independent of complete delivery, full capture, or current workspace freshness. Bytes without a producer-time digest are unverified.";
 const READ_TOOL_OUTPUT_OUTPUT_SELECTION_STATUS_DESCRIPTION: &str =
     "Requested-page delivery, not transport success or whole-file coverage. Partial and failed batches retain all successful siblings.";
 const READ_TOOL_OUTPUT_OUTPUT_RETAINED_ARTIFACT_COMPLETE_DESCRIPTION: &str =
     "All canonical snapshot bytes are retained (decoded UTF-8 for UTF-16 read_file sources). This does not imply original encoded bytes are retained or the requested selection was delivered.";
 const READ_TOOL_OUTPUT_OUTPUT_DELIVERED_SELECTION_COMPLETE_DESCRIPTION: &str =
-    "All requested selectors were delivered completely; legacy complete has the same meaning.";
+    "All requested selectors were delivered completely; complete has the same meaning.";
 const READ_TOOL_OUTPUT_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION: &str =
     "Durable source_inspection evidence reference for the original active typed attempt's exact inspect:path obligation, after all exact native snapshot bytes were acquired and the authorized current file matched its hash. Also discoverable in agent_task/get's result.task.validation_calls (without attempt_id). Search hydration, listings and retained bytes alone are not acquisition; this is not semantic correctness or a continuing freshness guarantee.";
 const READ_TOOL_OUTPUT_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION: &str =
@@ -92,12 +91,8 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
             "criterion_evidence": {
                 "type": "object",
                 "description": READ_TOOL_OUTPUT_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION,
-                "properties": {
-                    "call_id": {"type": "string"}, "workspace_id": {"type": "string"},
-                    "evidence_epoch": {"type": "integer", "minimum": 0},
-                    "kind": {"const": CriterionEvidenceKind::SourceInspection}
-                },
-                "required": ["call_id", "workspace_id", "evidence_epoch", "kind"],
+                "properties": {"call_id": {"type": "string"}},
+                "required": ["call_id"],
                 "additionalProperties": false
             },
             "inspection_proof_error": {"type": "string", "description": READ_TOOL_OUTPUT_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION},

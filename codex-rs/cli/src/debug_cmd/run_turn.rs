@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use codex_arg0::Arg0DispatchPaths;
 use codex_utils_cli::CliConfigOverrides;
 use serde_json::json;
 
@@ -86,7 +85,6 @@ pub(crate) struct DebugRunTurnCommand {
 pub(crate) async fn run_debug_run_turn_command(
     command: DebugRunTurnCommand,
     config_overrides: CliConfigOverrides,
-    arg0_paths: Arg0DispatchPaths,
 ) -> anyhow::Result<()> {
     match command.child_home.clone() {
         Some(home) => {
@@ -101,7 +99,7 @@ pub(crate) async fn run_debug_run_turn_command(
             );
             // Before anything could resolve a route.
             codex_http_client::deny_network_for_process();
-            let end = session::run(command, home, config_overrides, arg0_paths).await?;
+            let end = session::run(command, home, config_overrides).await?;
             exit_for(end)
         }
         None => supervise(command, config_overrides).await,

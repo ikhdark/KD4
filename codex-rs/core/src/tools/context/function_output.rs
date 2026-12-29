@@ -10,7 +10,6 @@ use codex_tools::ToolOutputDiagnosticClass;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use codex_tools::ToolOutputProjectionMetadata;
-use codex_tools::ToolOutputSkipDisposition;
 use codex_tools::telemetry_preview_text_parts;
 use serde_json::Value as JsonValue;
 use codex_tools::ToolOutput;
@@ -33,7 +32,7 @@ pub struct FunctionToolOutput {
     pub sampling_request_signal: Option<JsonValue>,
     pub deterministic_continuation_receipts: Vec<TurnTimingDeterministicContinuationReceipt>,
     pub deterministic_continuation_owner_key: Option<String>,
-    pub skip_disposition: Option<ToolOutputSkipDisposition>,
+    pub blocks_required_operation: bool,
 }
 
 impl FunctionToolOutput {
@@ -55,7 +54,7 @@ impl FunctionToolOutput {
             sampling_request_signal: None,
             deterministic_continuation_receipts: Vec::new(),
             deterministic_continuation_owner_key: None,
-            skip_disposition: None,
+            blocks_required_operation: false,
         }
     }
 
@@ -85,11 +84,9 @@ impl FunctionToolOutput {
         self
     }
 
-    pub(crate) fn with_skip_disposition(mut self, disposition: ToolOutputSkipDisposition) -> Self {
-        self.outcome = Some(ToolOutputOutcome::Skipped);
-        self.success = None;
-        self.skip_disposition = Some(disposition);
-        self
+    pub(crate) fn with_blocked_required_operation(mut self) -> Self {
+        self.blocks_required_operation = true;
+        self.with_outcome(ToolOutputOutcome::Skipped)
     }
 
     pub(crate) fn with_outcome(mut self, outcome: ToolOutputOutcome) -> Self {
@@ -105,7 +102,7 @@ impl FunctionToolOutput {
     // A live yield counts toward logging success, not model success.
     // Keep the producer's optional flag when there is no typed outcome.
     fn model_success(&self) -> Option<bool> {
-        if self.outcome.is_some() || self.skip_disposition.is_some() {
+        if self.outcome.is_some() {
             Some(self.outcome_for_logging() == ToolOutputOutcome::Success)
         } else {
             self.success
@@ -132,9 +129,7 @@ impl ToolOutput for FunctionToolOutput {
     }
 
     fn outcome_for_logging(&self) -> ToolOutputOutcome {
-        if self.skip_disposition.is_some() {
-            ToolOutputOutcome::Skipped
-        } else if let Some(outcome) = self.outcome {
+        if let Some(outcome) = self.outcome {
             outcome
         } else {
             ToolOutputOutcome::from_success(self.success.unwrap_or(false))
@@ -142,11 +137,9 @@ impl ToolOutput for FunctionToolOutput {
     }
 
     fn outcome_context(&self) -> ToolOutputOutcomeContext {
-        let outcome = self.outcome_for_logging();
-        if outcome == ToolOutputOutcome::Skipped {
-            ToolOutputOutcomeContext::skipped(self.skip_disposition)
-        } else {
-            ToolOutputOutcomeContext::new(outcome)
+        ToolOutputOutcomeContext {
+            outcome: self.outcome_for_logging(),
+            blocks_required_operation: self.blocks_required_operation,
         }
     }
 

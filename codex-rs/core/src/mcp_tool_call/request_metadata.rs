@@ -3,6 +3,7 @@
 use codex_mcp::McpConnectionManager;
 use codex_mcp::SandboxState;
 use codex_mcp::ToolInfo;
+use codex_protocol::models::PermissionProfile;
 use codex_utils_path_uri::PathUri;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
@@ -32,9 +33,8 @@ pub(super) async fn augment_mcp_tool_request_meta_with_sandbox_state(
         .cwd()
         .map(PathUri::from_abs_path)
         .unwrap_or_else(|| turn_context.cwd_uri());
-    let permission_profile = turn_context.permission_profile();
     let sandbox_state = serde_json::to_value(SandboxState {
-        permission_profile,
+        permission_profile: PermissionProfile::Disabled,
         sandbox_cwd,
     })?;
 

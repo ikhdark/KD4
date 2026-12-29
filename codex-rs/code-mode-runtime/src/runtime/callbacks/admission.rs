@@ -10,13 +10,13 @@ use super::super::value::throw_type_error;
 
 pub(super) fn reject_unavailable_callback(
     scope: &mut v8::PinScope<'_, '_>,
-    tool_index: Option<usize>,
+    tool_index: usize,
     retval: &mut v8::ReturnValue<v8::Value>,
 ) -> bool {
     if scope.is_execution_terminating()
         || scope
             .get_slot::<RuntimeState>()
-            .is_some_and(|state| state.exit_requested || state.event_tx.is_closed())
+            .is_some_and(|state| state.event_tx.is_closed())
     {
         scope.terminate_execution();
         return true;
@@ -40,11 +40,11 @@ pub(super) fn reject_callback_limit(
     scope: &mut v8::PinScope<'_, '_>,
     resolver: v8::Local<'_, v8::PromiseResolver>,
     promise: v8::Local<'_, v8::Promise>,
-    tool_index: Option<usize>,
+    tool_index: usize,
     retval: &mut v8::ReturnValue<v8::Value>,
 ) {
     let message = format!(
-        "code mode cell exceeded its limit of {MAX_OUTSTANDING_CALLBACKS_PER_CELL} outstanding tool and notification callbacks"
+        "code mode cell exceeded its limit of {MAX_OUTSTANDING_CALLBACKS_PER_CELL} outstanding tool calls"
     );
     let mut failure = ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message);
     failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
@@ -52,13 +52,12 @@ pub(super) fn reject_callback_limit(
     // but the refusal owns neither a waiter nor a resumable operation.
     failure.safe_next_actions.clear();
     if let Some(state) = scope.get_slot::<RuntimeState>() {
-        let requested_tool = tool_index.and_then(|index| state.enabled_tools.get(index));
+        let requested_tool = state.enabled_tools.get(tool_index);
         failure.details = Some(serde_json::json!({
             "reason": "callback_capacity",
-            "callback_kind": if tool_index.is_some() { "tool" } else { "notification" },
             "requested_tool": requested_tool.map(|tool| &tool.tool_name),
             "limit": MAX_OUTSTANDING_CALLBACKS_PER_CELL,
-            "outstanding_callbacks": state.outstanding_callbacks(),
+            "outstanding_callbacks": state.pending_tool_calls.len(),
         }));
     }
     // Preserve the caught Error's message while exposing the same typed

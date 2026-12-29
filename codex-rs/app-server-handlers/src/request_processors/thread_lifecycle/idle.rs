@@ -1,5 +1,6 @@
 use super::EvictionCompletion;
 use super::ListenerTaskContext;
+use super::THREAD_UNLOADING_DELAY;
 use super::ensure_listener_task_running;
 use super::finish_thread_unload;
 use super::resume_listener_changed_error;
@@ -7,7 +8,6 @@ use super::retry_owned_thread_retirement;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionId;
-use crate::request_processors::Duration;
 use crate::request_processors::HashMap;
 use crate::request_processors::HashSet;
 use crate::request_processors::Instant;
@@ -317,7 +317,6 @@ fn listener_generation_is_newer(candidate: u64, current: u64) -> bool {
 pub(super) struct UnloadingState {
     thread_id: ThreadId,
     authority: Arc<PendingThreadUnloads>,
-    delay: Duration,
     has_subscribers_rx: watch::Receiver<bool>,
     has_subscribers: (bool, Instant),
     thread_status_rx: ThreadStatusSubscription,
@@ -336,7 +335,6 @@ impl UnloadingState {
     pub(super) async fn new(
         listener_task_context: &ListenerTaskContext,
         thread_id: ThreadId,
-        delay: Duration,
     ) -> Option<Self> {
         let has_subscribers_rx = listener_task_context
             .thread_state_manager
@@ -353,7 +351,6 @@ impl UnloadingState {
         let state = Self {
             thread_id,
             authority: listener_task_context.pending_thread_unloads.clone(),
-            delay,
             has_subscribers_rx,
             has_subscribers,
             thread_status_rx,
@@ -373,7 +370,7 @@ impl UnloadingState {
     fn unloading_target(&self) -> Option<Instant> {
         match (self.has_subscribers, self.is_active) {
             ((false, has_no_subscribers_since), (false, is_inactive_since)) => {
-                Some(std::cmp::max(has_no_subscribers_since, is_inactive_since) + self.delay)
+                Some(std::cmp::max(has_no_subscribers_since, is_inactive_since) + THREAD_UNLOADING_DELAY)
             }
             _ => None,
         }

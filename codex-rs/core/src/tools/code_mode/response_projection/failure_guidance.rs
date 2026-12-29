@@ -11,7 +11,6 @@ const NO_CALL_STARTED: &str = "No nested call started.";
 const NO_EFFECTS: &str = "Nested calls had no external effects.";
 const POSSIBLE_EFFECTS: &str = "Some nested calls may have taken effect; inspect them and resume only what is missing.";
 const EFFECTS_BEFORE_CHECK: &str = "Already ran before this check, so do not replay: ";
-const UNCHANGED_AUTHORITY: &str = " Failure grants no benchmark rerun or scope expansion. Honor the latest user pause or stop.";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,7 +68,6 @@ pub(super) fn next_step_after_failure(
         && !no_nested_calls
         && all_nested_calls_without_effects
         && !store_commit_failed;
-    let unchanged = |step: &str| format!("{step}{UNCHANGED_AUTHORITY}");
     // A failed check leaves nothing uncertain: the script saw its calls succeed.
     if let Some(finished) = finished_before_check {
         if finished.is_empty() {
@@ -80,9 +78,9 @@ pub(super) fn next_step_after_failure(
             format!("{EFFECTS_BEFORE_CHECK}{}.", counted_names(&finished)),
         )
     } else if failed_before_any_call {
-        (serde_json::json!({"nested_effects": NestedEffects::None}), unchanged(NO_CALL_STARTED))
+        (serde_json::json!({"nested_effects": NestedEffects::None}), NO_CALL_STARTED.to_owned())
     } else if without_nested_effects {
-        (serde_json::json!({"nested_effects": NestedEffects::None}), unchanged(NO_EFFECTS))
+        (serde_json::json!({"nested_effects": NestedEffects::None}), NO_EFFECTS.to_owned())
     } else {
         let mut recovery = serde_json::json!({
             "nested_effects": NestedEffects::Possible,
@@ -93,7 +91,7 @@ pub(super) fn next_step_after_failure(
             .filter(|state| command_owns_work(state))
             .filter_map(|state| u32::try_from(state["session_id"].as_u64()?).ok())
             .chain(process_handles.iter().map(|&(id, _)| id)));
-        (recovery, unchanged(POSSIBLE_EFFECTS))
+        (recovery, POSSIBLE_EFFECTS.to_owned())
     }
 }
 

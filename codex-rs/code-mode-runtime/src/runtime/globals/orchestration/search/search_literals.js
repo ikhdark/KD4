@@ -1,4 +1,5 @@
-function createLiteralClassifier(patterns, literal, ignore_case, overlapping) {
+// Count which literals occur in one matched line, including ones that overlap each other.
+function createLiteralClassifier(patterns, literal, ignore_case) {
   // rg visits the tree once and emits candidate lines. A bounded literal
   // automaton classifies each line once, retaining duplicate pattern ids
   // and matches hidden by rg's leftmost union (e.g. he / she / hers).
@@ -39,7 +40,7 @@ function createLiteralClassifier(patterns, literal, ignore_case, overlapping) {
       state = trie[state].next.get(char) ?? 0;
       for (const index of trie[state].output) {
         const start = end - patterns[index].pattern.length;
-        if (overlapping || start >= next[index]) {
+        if (start >= next[index]) {
           ++counts[index];
           next[index] = end;
           recordMatch?.(start, end);

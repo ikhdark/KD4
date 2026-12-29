@@ -57,7 +57,6 @@ pub(super) fn is_submission_control(op: &Op) -> bool {
             | Op::ExecApproval { .. }
             | Op::PatchApproval { .. }
             | Op::UserInputAnswer { .. }
-            | Op::RequestPermissionsResponse { .. }
             | Op::DynamicToolResponse { .. }
             | Op::ResolveElicitation { .. }
     )

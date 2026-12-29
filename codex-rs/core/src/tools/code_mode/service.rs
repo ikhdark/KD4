@@ -25,9 +25,16 @@ const UNAVAILABLE_CONSEQUENCE: &str =
 const UNOBSERVED_CELL_CAPACITY: &str =
     "Code Mode has 256 unobserved cells; use wait on returned cell IDs to collect their receipts before starting new work. No new cell started.";
 
-pub(super) const CANCELLED_BEFORE_CELL_START: &str = "Code Mode execution was cancelled; no cell was started.";
+const CANCELLED_BEFORE_CELL_START: &str = "Code Mode execution was cancelled; no cell was started.";
+use codex_code_mode::CellStartError;
 use codex_code_mode::SESSION_SHUTTING_DOWN;
+use crate::FunctionCallError;
+use crate::tools::handlers::call_not_started;
 const RUNTIME_REPLACED_EARLIER_IN_STEP: &str = "This cell did not run: an earlier `exec` call in this response reported that the Code Mode runtime was replaced. Follow that result's recovery guidance before retrying this unstarted cell if still needed.";
+
+pub(super) fn cancelled_before_cell_start() -> FunctionCallError {
+    FunctionCallError::cancelled_before_execution(CANCELLED_BEFORE_CELL_START)
+}
 
 impl CodeModeService {
     pub(crate) fn new(session_provider: Arc<dyn CodeModeSessionProvider>) -> Self {
@@ -74,20 +81,20 @@ impl CodeModeService {
     /// were written without seeing it, so they do not run either.
     pub(crate) async fn execute_for_step(
         &self,
-        request: codex_code_mode::ExecuteRequest,
-        persist: Option<bool>,
+        mut request: codex_code_mode::ExecuteRequest,
+        persist: bool,
         step_context: &Arc<StepContext>,
         owner: &Arc<Session>,
         cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<codex_code_mode::StartedCell, String> {
+    ) -> Result<codex_code_mode::StartedCell, FunctionCallError> {
         if cancellation.is_cancelled() {
-            return Err(CANCELLED_BEFORE_CELL_START.into());
+            return Err(cancelled_before_cell_start());
         }
         self.seal_completed_cells();
         // Terminal custody cannot grow without bound when callers abandon
         // yielded cells. Refuse only new execution; never evict known effects.
         let permit = Arc::clone(&self.receipt_capacity).try_acquire_owned().map_err(|_| {
-            UNOBSERVED_CELL_CAPACITY.to_string()
+            call_not_started(UNOBSERVED_CELL_CAPACITY.to_string())
         })?;
         let replaced_earlier_in_step = self
             .replacement_step
@@ -96,7 +103,7 @@ impl CodeModeService {
             .upgrade()
             .is_some_and(|step| Arc::ptr_eq(&step, step_context));
         if replaced_earlier_in_step {
-            return Err(RUNTIME_REPLACED_EARLIER_IN_STEP.to_string());
+            return Err(call_not_started(RUNTIME_REPLACED_EARLIER_IN_STEP.to_string()));
         }
         // Worker construction does not make the runtime ready. Measure the
         // actual shared initialization wait, including cancelled waiters.
@@ -115,42 +122,33 @@ impl CodeModeService {
             });
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => Err(CANCELLED_BEFORE_CELL_START.into()),
-                result = ready => result.map_err(|error| format!("Code Mode startup task failed: {error}"))?,
+                _ = cancellation.cancelled() => return Err(cancelled_before_cell_start()),
+                result = ready => result
+                    .unwrap_or_else(|error| Err(format!("Code Mode startup task failed: {error}"))),
             }
         };
         drop(readiness);
-        let result = match session {
-            Ok(_) if cancellation.is_cancelled() => Err(CANCELLED_BEFORE_CELL_START.into()),
-            // Once execution is submitted, keep polling to acquire its handle.
-            Ok(session) => {
-                let turn = &step_context.turn;
-                let path = self.recovery_path.as_ref().filter(|path| {
-                    turn.file_system_sandbox_policy().can_write_path_with_cwd(path.as_path(), turn.cwd().as_path())
-                });
-                match persist {
-                    None => session.execute_with_default_state(request, path.cloned()).await,
-                    Some(true) => {
-                        let mut request = request;
-                        request.state_path = path.cloned();
-                        session.execute(request).await
-                    }
-                    Some(false) => session.execute(request).await,
-                }
+        let session = session.map_err(call_not_started)?;
+        if cancellation.is_cancelled() {
+            return Err(cancelled_before_cell_start());
+        }
+        request.state_path = self.recovery_path.clone().filter(|_| persist);
+        // Once execution is submitted, keep polling to acquire its handle.
+        let started = session.execute(request).await.map_err(|error| {
+            if error == CellStartError::RuntimeReplaced {
+                *self
+                    .replacement_step
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(step_context);
             }
-            Err(error) => Err(error),
-        };
-        if matches!(&result, Err(error) if error == codex_code_mode::RUNTIME_REPLACED_NOTICE) {
-            *self
-                .replacement_step
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(step_context);
-        }
-        if let Ok(started) = &result {
-            self.lock_packets()
-                .cells.entry(started.cell_id.to_string()).or_default().receipt_permit = Some(Arc::new(permit));
-        }
-        result
+            match error {
+                CellStartError::Unconfirmed(message) => FunctionCallError::RespondToModel(message),
+                CellStartError::RuntimeReplaced | CellStartError::NotStarted(_) => call_not_started(error.to_string()),
+            }
+        })?;
+        self.lock_packets()
+            .cells.entry(started.cell_id.to_string()).or_default().receipt_permit = Some(Arc::new(permit));
+        Ok(started)
     }
 
     pub(crate) async fn wait(

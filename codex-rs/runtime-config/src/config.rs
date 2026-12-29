@@ -1,19 +1,12 @@
 //! The effective Config value and its projections for other subsystems.
 
 use codex_config::ConfigLayerStack;
-use codex_config::ManagedAuthPolicy;
 use codex_config::ResidencyRequirement;
-use codex_config::config_toml::ConfigLockfileToml;
 use codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES;
 use codex_config::config_toml::ProjectConfig;
 use codex_config::types::McpServerConfig;
-use codex_config::types::Notice;
-use codex_config::types::ToolSuggestConfig;
 use codex_core_plugins::PluginsConfigInput;
-use codex_features::Feature;
-use codex_http_client::HttpClientFactory;
 use codex_login::AuthManagerConfig;
-use codex_login::AuthRouteConfig;
 use codex_models_manager::ModelsManagerConfig;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
@@ -21,8 +14,6 @@ use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchConfig;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::validation::ValidationMode;
-pub use codex_thread_store::ExtraConfig;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -38,13 +29,12 @@ mod permission_profile_catalog;
 mod permissions;
 mod resolution;
 pub use resolution::validate_runtime_settings;
-mod resolved_permission_profile;
+mod permission_profile_state;
 mod runtime_permissions;
-mod isolated_exec;
 mod sqlite_home;
-mod tool_suggest;
 mod session_rebuild;
 mod permission_selection;
+pub use permission_selection::validate_default_permissions;
 mod permission_admission;
 mod approval_policy;
 mod active_project;
@@ -55,23 +45,17 @@ pub use codex_config::ConstraintResult;
 pub use codex_config::LoaderOverrides;
 pub use loading::ConfigBuilder;
 pub use loading::ConfigOverrides;
-pub use loading::ConfigTomlLoadResult;
 pub use loading::deserialize_config_toml_with_base;
-pub use loading::load_config_toml_with_layer_stack;
+pub use loading::load_bootstrap_config_toml;
 pub use managed_features::ManagedFeatures;
 pub use managed_features::resolve_configured_features;
 pub use managed_features::validate_feature_requirements_for_config_toml;
 pub use multi_agent_v2::MultiAgentV2Config;
 pub use permission_profile_catalog::PermissionProfileCatalogEntry;
 pub use permission_profile_catalog::permission_profile_catalog;
-pub(crate) use permissions::is_builtin_permission_profile_name;
-pub use resolved_permission_profile::PermissionProfileSnapshot;
-pub use resolved_permission_profile::PermissionProfileState;
+pub use permission_profile_state::PermissionProfileSnapshot;
+pub use permission_profile_state::PermissionProfileState;
 pub use runtime_permissions::Permissions;
-use crate::config::permission_admission::check_managed_profile_id;
-use crate::config::permission_admission::ensure_backend_supports_profile;
-use crate::config::permission_selection::merge_managed_permission_profiles;
-use crate::config::permission_admission::permission_profile_is_available;
 
 /// Maximum number of source bytes retained across project documentation files.
 /// Model-visible separators, provenance labels, and notices receive a separate
@@ -88,11 +72,7 @@ use crate::config::permission_admission::permission_profile_is_available;
 pub const AGENTS_MD_MAX_BYTES: usize = DEFAULT_PROJECT_DOC_MAX_BYTES; // 32 KiB
 
 pub use codex_config::CONFIG_TOML_FILE;
-pub use codex_config::resolve_profile_v2_config_path;
-pub use sqlite_home::sqlite_home_environment_applies;
-pub use tool_suggest::resolve_tool_suggest_config_from_layer_stack;
 use sqlite_home::resolve_sqlite_home_env;
-use tool_suggest::resolve_tool_suggest_config;
 
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,9 +112,6 @@ pub struct Config {
     /// request into trusting project-local configuration.
     pub explicit_permissions_trust_project: bool,
 
-    /// User-defined permission profiles available from effective config.
-    pub custom_permission_profiles: Vec<PermissionProfileCatalogEntry>,
-
     /// enforce_residency means web traffic cannot be routed outside of a
     /// particular geography. HTTP clients should direct their requests
     /// using backend-specific headers or URLs to enforce this.
@@ -163,18 +140,12 @@ pub struct Config {
     /// Whether to inject the `<environment_context>` user block.
     pub include_environment_context: bool,
 
-    /// Terminal title identifiers checked by `codex doctor`.
-    pub tui_terminal_title: Option<Vec<String>>,
-
     /// The absolute directory that should be treated as the current working
     /// directory for the session. All relative paths inside the business-logic
     /// layer are resolved against this path.
     pub cwd: AbsolutePathBuf,
 
-    /// Absolute runtime workspace roots for the session. Symbolic
-    /// `:workspace_roots` permission entries are materialized against these
-    /// roots while profile-defined workspace roots remain encoded directly in
-    /// the permission profile.
+    /// Absolute runtime workspace roots for the session.
     pub workspace_roots: Vec<AbsolutePathBuf>,
 
 
@@ -185,15 +156,6 @@ pub struct Config {
     /// Generated provenance and truncation notices do not consume this budget.
     pub project_doc_max_bytes: usize,
 
-    /// Additional filenames to try when looking for project-level docs.
-    pub project_doc_fallback_filenames: Vec<String>,
-
-    /// Token budget applied when storing tool/function outputs in the context manager.
-    pub tool_output_token_limit: Option<usize>,
-
-    /// Authoritative default validation execution policy.
-    pub validation_mode: ValidationMode,
-
     /// Project consumed completed textual tool outputs into retrievable receipts
     /// for manually managed history. Canonical rollout items are never changed.
     pub completed_tool_history_projection: bool,
@@ -203,9 +165,6 @@ pub struct Config {
     /// unchanged. The runtime policy always enables this behavior.
     pub pressure_reasoning_retirement: bool,
 
-    /// Whether to record a model-visible message when an agent turn is interrupted.
-    pub agent_interrupt_message_enabled: bool,
-
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).
     pub codex_home: AbsolutePathBuf,
@@ -213,35 +172,10 @@ pub struct Config {
     /// Directory where Codex stores the SQLite state DB.
     pub sqlite_home: PathBuf,
 
-    /// Directory where Codex writes log files (defaults to `$CODEX_HOME/log`).
-    pub log_dir: PathBuf,
-
-    /// Directory where Codex writes effective session config lock files.
-    pub config_lock_export_dir: Option<AbsolutePathBuf>,
-
-    /// Whether config lock replay ignores Codex version drift between the
-    /// lock metadata and the regenerated lock.
-    pub config_lock_allow_codex_version_mismatch: bool,
-
-    /// Whether config lock creation saves values resolved from the model
-    /// catalog/session configuration.
-    pub config_lock_save_fields_resolved_from_model_catalog: bool,
-
-    /// Effective config lock used for strict replay validation.
-    pub config_lock_toml: Option<Arc<ConfigLockfileToml>>,
-    pub(crate) config_lock_user_config_file: Option<AbsolutePathBuf>,
-
-    /// Optional extra configuration fields for the thread.
-    pub extra_config: Option<ExtraConfig>,
-
     /// Whether enabled hooks should run without requiring persisted hook trust for this session.
     ///
     /// This is a runtime-only knob populated from invocation overrides, not from config files.
     pub bypass_hook_trust: bool,
-
-    /// Path to the current Codex executable. This cannot be set in the config
-    /// file: it must be set in code via [`ConfigOverrides`].
-    pub codex_self_exe: Option<PathBuf>,
 
     /// Value to use for `reasoning.effort` when making a request using the
     /// Responses API.
@@ -261,19 +195,11 @@ pub struct Config {
     /// place of ChatGPT, if configured.
     pub openai_base_url: Option<String>,
 
-    /// Experimental / do not use. When set, app-server fetches thread-scoped
-    /// config from a remote service at this endpoint.
-    pub experimental_thread_config_endpoint: Option<String>,
-
     /// When set, restricts ChatGPT login to one or more workspace identifiers.
     pub forced_chatgpt_workspace_id: Option<Vec<String>>,
 
     /// Additional parameters for the standalone web search tool.
     pub web_search_config: Option<WebSearchConfig>,
-
-    /// Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds.
-    /// Default: `300000` (5 minutes).
-    pub background_terminal_max_timeout: u64,
 
     /// Settings specific to the task-path-based multi-agent tool surface.
     pub multi_agent_v2: MultiAgentV2Config,
@@ -281,22 +207,13 @@ pub struct Config {
     /// Centralized feature flags; source of truth for feature gating.
     pub features: ManagedFeatures,
 
-    /// When `true`, suppress warnings about unstable (under development) features.
-    pub suppress_unstable_features_warning: bool,
-
     /// The currently active project config, resolved by checking if cwd:
     /// is (1) part of a git repo, (2) a git worktree, or (3) just using the cwd
     pub active_project: ProjectConfig,
 
-    /// Collection of various notices we show the user
-    pub notices: Notice,
-
     /// When `false`, disables analytics across Codex product surfaces in this machine.
     /// Voluntarily left as Optional because the default value might depend on the client.
     pub analytics_enabled: Option<bool>,
-
-    /// Configured discoverable tools for tool suggestions.
-    pub tool_suggest: ToolSuggestConfig,
 
     /// OTEL configuration (exporter type, endpoint, headers, etc.).
     pub otel: codex_config::types::OtelConfig,
@@ -307,68 +224,46 @@ impl AuthManagerConfig for Config {
         self.codex_home.to_path_buf()
     }
 
-
     fn forced_chatgpt_workspace_id(&self) -> Option<Vec<String>> {
         self.forced_chatgpt_workspace_id.clone()
     }
 
-    fn managed_auth_policy(&self) -> ManagedAuthPolicy {
-        ManagedAuthPolicy {
-            allow_chatgpt_login: self
-                .config_layer_stack
-                .requirements()
-                .allow_chatgpt_login
-                .as_ref()
-                .is_none_or(|requirement| requirement.value),
-            ..ManagedAuthPolicy::default()
-        }
-    }
-
-    fn chatgpt_base_url(&self) -> String {
-        self.chatgpt_base_url.clone()
+    fn allow_chatgpt_login(&self) -> bool {
+        self.config_layer_stack
+            .requirements()
+            .allow_chatgpt_login
+            .as_ref()
+            .is_none_or(|requirement| requirement.value)
     }
 
     fn openai_base_url(&self) -> Option<String> {
         self.openai_base_url.clone()
     }
-
-    fn auth_route_config(&self) -> AuthRouteConfig {
-        Config::auth_route_config(self)
-    }
 }
 
 impl Config {
+    /// Directory where Codex writes log files.
+    pub fn log_dir(&self) -> AbsolutePathBuf {
+        self.codex_home.join("log")
+    }
+
     pub fn effective_workspace_roots(&self) -> Vec<AbsolutePathBuf> {
         let mut workspace_roots = self.workspace_roots.clone();
-        workspace_roots.extend(self.permissions.profile_workspace_roots().iter().cloned());
         dedupe_absolute_paths(&mut workspace_roots);
         workspace_roots
     }
 
     pub fn to_models_manager_config(&self) -> ModelsManagerConfig {
         ModelsManagerConfig {
-            tool_output_token_limit: self.tool_output_token_limit,
             base_instructions: self.base_instructions.clone(),
-            personality_enabled: self.features.enabled(Feature::Personality),
         }
-    }
-
-    /// Returns the application HTTP factory scoped to auth operations.
-    pub fn auth_route_config(&self) -> AuthRouteConfig {
-        AuthRouteConfig::from_http_client_factory(self.http_client_factory())
-    }
-
-    /// Creates the application HTTP factory for outbound system routing.
-    pub fn http_client_factory(&self) -> HttpClientFactory {
-        HttpClientFactory::new()
     }
 
     /// Build the plugin-manager input from the effective config.
     pub fn plugins_config_input(&self) -> PluginsConfigInput {
-        PluginsConfigInput::new_with_http_client_factory(
+        PluginsConfigInput::new(
             self.config_layer_stack.clone(),
             self.chatgpt_base_url.clone(),
-            self.http_client_factory(),
         )
     }
 }

@@ -9,28 +9,19 @@ mod convergence;
 mod cycle;
 mod dispatch;
 mod generation_request;
-mod obligations;
+mod plan_debt;
 mod response_settlement;
 mod stop_assessment;
 mod tool_outcomes;
+mod turn_checks;
 mod validation_settlement;
 mod wait_owner;
 
-use action_identity::validation_status_from_arguments;
-use tool_outcomes::bounded_validation_detail;
 use tool_outcomes::serialized_evidence_identity;
-use tool_outcomes::validation_command_label;
 use tool_outcomes::value_evidence_identity;
 
 pub(crate) use convergence::ConvergenceGuardKind;
 pub(crate) use convergence::SamplingConvergenceDecision;
-pub(crate) use obligations::check_exact_read_plan_closure;
-pub(crate) use obligations::load_plan_validation_receipt;
-pub(crate) use obligations::observe_plan_validation;
-pub(crate) use obligations::record_complete_obligation_read;
-pub(crate) use obligations::record_missing_prerequisite_read;
-pub(crate) use obligations::report_blocked_prerequisite;
-pub(crate) use obligations::verify_plan_validation_receipt;
 
 use convergence::DeliveredSourceCoverage;
 
@@ -43,6 +34,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
+use codex_command_analysis::checks::CommandChecks;
 use codex_tools::ToolName;
 use serde_json::Value;
 
@@ -56,10 +48,9 @@ pub(crate) use cycle::SamplingRequestAnalysis;
 pub(crate) use dispatch::SamplingToolCallRegistration;
 pub(crate) use generation_request::ContinuationDisposition;
 pub(crate) use generation_request::GenerationRequestDisposition;
-pub(crate) use stop_assessment::label_stale_validation_at_publication;
 pub(crate) use stop_assessment::warn_unverified_completion;
 pub(crate) use tool_outcomes::SamplingToolOutcomeKind;
-pub(crate) use tool_outcomes::validation_scope_signal;
+pub(crate) use tool_outcomes::collection_signal;
 pub(crate) use wait_owner::AuthoritativeWaitDisposition;
 pub(crate) use wait_owner::AuthoritativeWaitOwnerResult;
 pub(crate) use wait_owner::AuthoritativeWaitResolution;
@@ -74,8 +65,8 @@ use dispatch::BlockedWaitGate;
 use dispatch::DeterministicDispatchLedger;
 use dispatch::RepeatedFailureGate;
 use tool_outcomes::SamplingToolOutcome;
-use validation_settlement::PendingValidation;
-pub(crate) use validation_settlement::ValidationLaunch;
+use turn_checks::TurnChecks;
+use validation_settlement::RunningCommand;
 use wait_owner::AuthoritativeWaitObservation;
 
 #[derive(Default)]
@@ -85,16 +76,8 @@ struct SamplingRequestSignalState {
     settled: bool,
     structured_actions: BTreeMap<u64, StructuredActionIdentity>,
     evidence_items: BTreeMap<u64, String>,
-
-
-
-
-
-    validation_ordinals: BTreeSet<u64>,
-    validation_check_identities: BTreeMap<u64, String>,
-    compilation_check_scopes: BTreeMap<u64, crate::validation::CompilationCheckScope>,
-    validation_check_descriptions: BTreeMap<u64, String>,
-    validation_check_labels: BTreeMap<u64, String>,
+    /// Of the commands that were launched, as their own results tell.
+    command_checks: BTreeMap<u64, CommandChecks>,
     suppressed_blocked_wait: bool,
     deterministic_continuation_receipts: BTreeSet<String>,
     registered_count: usize,
@@ -104,13 +87,11 @@ struct SamplingRequestSignalState {
     saw_artifact_read: bool,
     cell_output_starved: bool,
     saw_canonical_artifact_requirement: bool,
-    saw_validation: bool,
     saw_mutation: bool,
     saw_coordination: bool,
     direct_wait_agent_count: usize,
     direct_code_mode_exec_count: usize,
     explicit_completion: Option<ExplicitCompletion>,
-    artifact_handoff_completion: Option<(u64, String)>,
     conflicting_explicit_completions: bool,
     code_mode_nested_tool_count: usize,
     code_mode_call_ordinals: BTreeMap<String, u64>,
@@ -125,69 +106,14 @@ struct SamplingRequestSignalState {
 }
 
 impl SamplingRequestSignalState {
-    fn record_validation_check(&mut self, ordinal: u64, tool_name: &ToolName, arguments: &Value) {
-        // Freshness requests and display controls do not identify a different
-        // check. Keep this separate from identities eligible for result replay.
-        let mut arguments = arguments.clone();
-        if let Some(arguments) = arguments.as_object_mut() {
-            for key in [
-                "force_fresh",
-                "max_output_tokens",
-                "yield_time_ms",
-                "validation",
-            ] {
-                arguments.remove(key);
-            }
-        }
-        if let Some(identity) = serialized_evidence_identity(&(tool_name, &arguments)) {
-            self.validation_check_identities.insert(ordinal, identity);
-        }
-        self.validation_check_descriptions.insert(
-            ordinal,
-            bounded_validation_detail(&format!("{}: {arguments}", tool_name.name)),
-        );
-        self.validation_check_labels
-            .insert(ordinal, tool_name.name.replace('_', " "));
+    fn is_check(&self, ordinal: u64) -> bool {
+        self.command_checks.get(&ordinal).is_some_and(CommandChecks::has_checks)
     }
 
-    fn observe_command_validation(&mut self, ordinal: u64, signal: Option<&Value>) {
-        let Some(validation) = signal.and_then(|signal| signal.get("command_validation")) else {
-            return;
-        };
-        if let Some(context) = validation.get("execution_context").filter(|context| {
-            context["cwd"].is_string()
-                && context["environment_id"].is_string()
-                && context["environment_fingerprint"].is_string()
-                && context["command"]
-                    .as_array()
-                    .is_some_and(|argv| !argv.is_empty())
-        }) && let Some(identity) = serialized_evidence_identity(context)
-        {
-            self.validation_check_identities.insert(ordinal, identity);
-            if let Some(mut scope) = validation.get("compilation_scope")
-                .and_then(|scope| serde_json::from_value::<crate::validation::CompilationCheckScope>(scope.clone()).ok())
-                .filter(|scope| !scope.identity.is_empty())
-                && let Some(identity) = serialized_evidence_identity(&(
-                    &context["cwd"], &context["environment_id"],
-                    &context["environment_fingerprint"], &scope.identity,
-                ))
-            {
-                scope.identity = identity;
-                self.compilation_check_scopes.insert(ordinal, scope);
-            }
-            self.validation_check_descriptions.insert(
-                ordinal,
-                bounded_validation_detail(&format!("Execution: {context}")),
-            );
-            if let Some(label) = context["command"].as_array().and_then(|argv| validation_command_label(argv)) {
-                self.validation_check_labels.insert(ordinal, label);
-            }
-        }
-        if validation["validation"] == true {
-            self.saw_validation = true;
-            self.validation_ordinals.insert(ordinal);
-        }
+    fn saw_check(&self) -> bool {
+        self.command_checks.values().any(CommandChecks::has_checks)
     }
+
     fn register_call_ordinal(&mut self, call_id: &str, ordinal: u64) {
         if let Some(previous) = self.call_ordinals.insert(call_id.to_owned(), ordinal)
             && previous != ordinal
@@ -238,10 +164,8 @@ impl SamplingRequestSignalState {
         for outcome in &self.outcomes {
             if !outcome.nested_in_code_mode
                 || outcome.kind != SamplingToolOutcomeKind::Success
-                || self.validation_ordinals.contains(&outcome.ordinal)
-                || !self.structured_actions.get(&outcome.ordinal).is_some_and(|action| {
-                    matches!(action.class, StructuredActionClass::BroadSource | StructuredActionClass::PreciseSource)
-                })
+                || self.is_check(outcome.ordinal)
+                || !self.structured_actions.get(&outcome.ordinal).is_some_and(|action| action.class.reads_source())
             {
                 continue;
             }
@@ -371,24 +295,10 @@ impl SamplingRequestSignalCollector {
         crate::tools::registry::ToolSemanticCapabilities::default()
     }
 
-    fn validation_semantics(
-        semantics: crate::tools::registry::ToolSemanticCapabilities,
-        arguments: &Value,
-    ) -> bool {
-        semantics.native_command
-            && validation_status_from_arguments(
-                &ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME),
-                arguments,
-            )
-    }
-
 }
 
 pub(crate) struct TurnExecutionControl {
     issued_directives: BTreeSet<String>,
-
-
-
     /// Delivered child event identities credited to this turn's evidence digest.
     /// Re-reading an event must not manufacture new evidence.
     delivered_agent_events: BTreeSet<String>,
@@ -409,18 +319,14 @@ pub(crate) struct TurnExecutionControl {
     evidence_fingerprint: OnceLock<String>,
     // Artifact identity -> source identity -> last imported coverage generation.
     artifact_source_coverage: BTreeMap<String, BTreeMap<String, u64>>,
-    /// Last terminal result for each check, retained only within this turn.
-    failed_validation_checks: BTreeSet<String>,
-    validation_check_descriptions: BTreeMap<String, String>,
-    validation_check_labels: BTreeMap<String, String>,
-    validation_check_orders: BTreeMap<String, (u64, u64)>,
-    compilation_check_scopes: BTreeMap<String, crate::validation::CompilationCheckScope>,
-    successful_compilation_scopes: BTreeMap<crate::validation::CompilationCheckScope, (u64, u64)>,
-    next_validation_request: AtomicU64,
-    pending_validation_processes: BTreeMap<u64, PendingValidation>,
-    pending_command_collections: BTreeMap<u64, bool>,
+    checks: TurnChecks,
+    next_request: AtomicU64,
+    /// By process. The owner of the processes never issues an ID twice.
+    running_commands: BTreeMap<u64, RunningCommand>,
+    /// What an earlier turn left running. The results still arrive here, but this turn does
+    /// not wait for them.
+    earlier_commands: BTreeMap<u64, RunningCommand>,
     late_commands: LateCommandResults,
-    validation_log_capture_incomplete: bool,
     /// Consecutive tool continuations that added no progress kind, plan or
     /// input change, delivered child event or process output.
     no_progress_streak: u32,

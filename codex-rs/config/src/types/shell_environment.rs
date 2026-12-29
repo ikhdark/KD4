@@ -13,16 +13,22 @@ use serde::Serialize;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ShellEnvironmentPolicyToml {
+    /// Which variables a process starts with. Defaults to `all`.
     pub inherit: Option<ShellEnvironmentPolicyInherit>,
 
+    /// When `false` (the default), inherited variables with KEY, SECRET or TOKEN
+    /// in their name are removed.
     pub ignore_default_excludes: Option<bool>,
 
-    /// Case-insensitive wildcard patterns for environment variable names, using `*` and `?`.
+    /// Inherited variables to remove, by name. Patterns ignore case and may use
+    /// `*` and `?`.
     pub exclude: Option<Vec<String>>,
 
+    /// Variables to add or replace after `exclude` is applied.
     pub r#set: Option<HashMap<String, String>>,
 
-    /// Case-insensitive wildcard patterns for environment variable names, using `*` and `?`.
+    /// If not empty, only variables whose names match are kept, including those
+    /// from `set`. Patterns ignore case and may use `*` and `?`.
     pub include_only: Option<Vec<String>>,
 }
 

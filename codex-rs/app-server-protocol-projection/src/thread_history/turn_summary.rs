@@ -13,18 +13,18 @@ pub(super) fn turn_summary_item_indices(
     // submission. Prefer the last verified start, then the first unmarked
     // user, then the first steer in a turn containing only steers.
     let mut start = None;
-    let mut legacy = None;
+    let mut unmarked = None;
     let mut steer = None;
     for (index, entry) in items.iter().enumerate() {
         if let ThreadItem::UserMessage { is_turn_start, .. } = entry {
             match is_turn_start {
                 Some(true) => start = Some(index),
-                None => legacy = legacy.or(Some(index)),
+                None => unmarked = unmarked.or(Some(index)),
                 Some(false) => steer = steer.or(Some(index)),
             }
         }
     }
-    let user = start.or(legacy).or(steer);
+    let user = start.or(unmarked).or(steer);
     let agent = items.iter()
         .rposition(|entry| matches!(entry, ThreadItem::AgentMessage { interruption: None, .. }))
         .filter(|&index| user.is_none_or(|user| items[user].id() != items[index].id()));

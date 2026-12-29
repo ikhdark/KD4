@@ -107,7 +107,6 @@ impl RawEventAdmission {
                     // A covered case-insensitive Windows guard must admit
                     // child spellings other than those in the request. The
                     // event worker still matches only the requested leaf.
-                    #[cfg(windows)]
                     if key.namespace_guard
                         && matches!(
                             codex_file_system::directory_case_sensitive(matched),
@@ -219,10 +218,7 @@ impl RawEventIngress {
                 // For example, Windows ReadDirectoryChangesW overflow
                 // discards changes without identifying their paths.
                 if event.need_rescan() {
-                    #[cfg(windows)]
                     let scoped_rescan = event.attrs.user_data().is_some();
-                    #[cfg(not(windows))]
-                    let scoped_rescan = false;
                     if !scoped_rescan {
                         self.mark_overflow(RawOverflowCause::BackendRescan);
                         return;

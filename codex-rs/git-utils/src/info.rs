@@ -42,7 +42,6 @@ const GIT_REMOTE_WORKFLOW_TIMEOUT: TokioDuration = TokioDuration::from_secs(30);
 pub struct RepositoryContext {
     pub repo_root: PathBuf,
     pub common_dir: PathBuf,
-    pub worktree_git_dir: PathBuf,
     pub git_info: GitInfo,
 }
 
@@ -75,7 +74,6 @@ pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext
             "rev-parse",
             "--show-toplevel",
             "--git-common-dir",
-            "--git-dir",
         ],
         cwd,
     )
@@ -90,23 +88,21 @@ pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext
         .split_inclusive(|byte| *byte == b'\n')
         .map(parse_git_path_record)
         .collect::<Option<Vec<_>>>();
-    let (repo_root, common_dir, worktree_git_dir) = match paths.as_deref() {
-        Some([root, common, worktree]) => (root.clone(), common.clone(), worktree.clone()),
+    let (repo_root, common_dir) = match paths.as_deref() {
+        Some([root, common]) => (root.clone(), common.clone()),
         _ => {
-            let (root, common, worktree) = tokio::join!(
+            let (root, common) = tokio::join!(
                 read_git_identity_path(cwd, "--show-toplevel"),
                 read_git_identity_path(cwd, "--git-common-dir"),
-                read_git_identity_path(cwd, "--git-dir"),
             );
-            (root?, common?, worktree?)
+            (root?, common?)
         }
     };
     let native_cwd = cwd.to_path_buf();
-    let (repo_root, common_dir, worktree_git_dir) = tokio::task::spawn_blocking(move || {
+    let (repo_root, common_dir) = tokio::task::spawn_blocking(move || {
         Some((
             resolve_git_identity_path(&native_cwd, repo_root)?,
             resolve_git_identity_path(&native_cwd, common_dir)?,
-            resolve_git_identity_path(&native_cwd, worktree_git_dir)?,
         ))
     })
     .await
@@ -115,7 +111,6 @@ pub async fn discover_repository_context(cwd: &Path) -> Option<RepositoryContext
     Some(RepositoryContext {
         repo_root,
         common_dir,
-        worktree_git_dir,
         git_info: collect_git_info_assume_git_repo(cwd).await,
     })
 }
@@ -169,7 +164,7 @@ pub async fn collect_git_info_assume_git_repo(cwd: &Path) -> GitInfo {
     }
 
     if git_info.commit_hash.is_none()
-        && let Some(branch) = unborn_branch_name(cwd, crate::historical::strip_git_line_ending).await
+        && let Some(branch) = unborn_branch_name(cwd, crate::operations::read::strip_git_line_ending).await
     {
         git_info.branch = Some(branch);
     }
@@ -219,7 +214,7 @@ pub async fn get_head_commit_hash_result(cwd: &Path) -> std::io::Result<Option<G
     }
     let stdout = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
     let hash = stdout.trim();
-    if !crate::historical::valid_oid(hash) {
+    if !crate::revision::valid_oid(hash) {
         return Err(std::io::Error::other("invalid Git HEAD hash"));
     }
     Ok(Some(GitSha::new(hash)))

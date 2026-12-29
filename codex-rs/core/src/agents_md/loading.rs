@@ -30,8 +30,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
         };
     }
 
-    if let Some(EnvironmentProjectInstructionsDiscovery {
-        environment_id,
+    if let Some(WorkspaceInstructionsDiscovery {
         cwd,
         filesystem,
         result,
@@ -42,7 +41,6 @@ pub(crate) async fn load_project_instructions_with_fallback(
             Err(err) => {
                 complete = false;
                 error!(target: "codex_core::agents_md",
-                    environment_id,
                     "error trying to find AGENTS.md docs: {err:#}"
                 );
                 // Retained source bytes cannot reconstruct paths that were never admitted.
@@ -60,7 +58,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
                     }
                     fallback_notice = Some(entry);
                 }
-                let retained = retain_failed_environment(previous, &environment_id, &cwd);
+                let retained = retain_failed_discovery(previous, &cwd);
                 let candidates = retained.iter().map(|doc| doc.candidate.clone()).collect();
                 (candidates, Some(retained))
             }
@@ -71,7 +69,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
             0
         };
         let omitted_candidate = |candidate: &ProjectDocCandidate| {
-            ProjectDocOmission::new(&environment_id, &cwd, &candidate.path, candidate.size)
+            ProjectDocOmission::new(&cwd, &candidate.path, candidate.size)
         };
         if generated_overhead >= remaining_rendered_bytes {
             omitted_documents.extend(candidates.iter().map(omitted_candidate));
@@ -89,7 +87,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
                     filesystem.as_ref(),
                     &candidates,
                     remaining_source_bytes.min(remaining_rendered_bytes),
-                    previous.map(|(_, sources)| (sources, environment_id.as_str(), &cwd)),
+                    previous.map(|(_, sources)| (sources, &cwd)),
                 ).await;
                 complete &= failed_sources.is_empty();
                 unread_sources.extend(failed_sources.iter().map(omitted_candidate));
@@ -103,19 +101,18 @@ pub(crate) async fn load_project_instructions_with_fallback(
                 truncate_project_doc_to_budget(&mut doc.read, remaining);
                 remaining = remaining.saturating_sub(doc.read.retained_data.len());
             }
-            let environment_load = render_project_docs(
-                &environment_id,
+            let workspace_load = render_project_docs(
                 &cwd,
                 project_docs,
                 remaining_rendered_bytes,
             );
-            omitted_documents.extend(environment_load.omitted_documents);
-            retained_sources = environment_load.retained_sources;
-            let environment_start = loaded.entries.len();
-            if let Some(docs) = environment_load.loaded {
+            omitted_documents.extend(workspace_load.omitted_documents);
+            retained_sources = workspace_load.retained_sources;
+            let workspace_start = loaded.entries.len();
+            if let Some(docs) = workspace_load.loaded {
                 loaded.entries.extend(docs.entries);
             }
-            loaded.entries[environment_start..].sort_by_key(|entry| match &entry.provenance {
+            loaded.entries[workspace_start..].sort_by_key(|entry| match &entry.provenance {
                 InstructionProvenance::Project { source_path, .. } => source_order
                     .get(source_path)
                     .copied()
@@ -153,20 +150,16 @@ pub(crate) async fn load_project_instructions_with_fallback(
 
 fn retained_source<'a>(
     sources: &'a [RetainedProjectDoc],
-    environment_id: &str,
     cwd: &PathUri,
     path: &PathUri,
 ) -> Option<&'a RetainedProjectDoc> {
-    sources.iter().find(|source| {
-        source.environment_id == environment_id
-            && &source.cwd == cwd
-            && &source.candidate.path == path
-    })
+    sources
+        .iter()
+        .find(|source| &source.cwd == cwd && &source.candidate.path == path)
 }
 
-fn retain_failed_environment(
+fn retain_failed_discovery(
     previous: Option<(&LoadedAgentsMd, &[RetainedProjectDoc])>,
-    environment_id: &str,
     cwd: &PathUri,
 ) -> Vec<LoadedProjectDoc> {
     // Freshness is reported by the existing world-state transition. Putting a
@@ -178,16 +171,15 @@ fn retain_failed_environment(
     for entry in &previous.entries {
         let InstructionProvenance::Project {
             source_path,
-            environment_id: id,
             cwd: old_cwd,
         } = &entry.provenance
         else {
             continue;
         };
-        if id != environment_id || old_cwd != cwd {
+        if old_cwd != cwd {
             continue;
         }
-        if let Some(source) = retained_source(sources, environment_id, cwd, source_path) {
+        if let Some(source) = retained_source(sources, cwd, source_path) {
             retained.push(LoadedProjectDoc {
                 candidate: ProjectDocCandidate {
                     path: source.candidate.path.clone(),
@@ -205,7 +197,7 @@ async fn read_discovered_project_docs<'a>(
     fs: &dyn ExecutorFileSystem,
     paths: &'a [ProjectDocCandidate],
     max_total: usize,
-    fallback: Option<(&[RetainedProjectDoc], &str, &PathUri)>,
+    fallback: Option<(&[RetainedProjectDoc], &PathUri)>,
 ) -> (Vec<LoadedProjectDoc>, Vec<ProjectDocCandidate>, &'a [ProjectDocCandidate]) {
     const BODY_READ_WINDOW: usize = 2;
 
@@ -233,8 +225,8 @@ async fn read_discovered_project_docs<'a>(
             Err(err) => {
                 error!(target: "codex_core::agents_md", path = %candidate.path, "error reading instruction source: {err:#}");
                 failed_sources.push(candidate.clone());
-                let cached = fallback.and_then(|(previous, environment_id, cwd)| {
-                    retained_source(previous, environment_id, cwd, &candidate.path)
+                let cached = fallback.and_then(|(previous, cwd)| {
+                    retained_source(previous, cwd, &candidate.path)
                 });
                 let Some(cached) = cached else {
                     continue;

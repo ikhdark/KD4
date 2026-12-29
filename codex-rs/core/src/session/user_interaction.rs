@@ -1,65 +1,25 @@
 use super::*;
 use super::approvals::interactive_approval_owner;
 use codex_conversation::user_decision;
+use crate::state::AcceptedUserInput;
 use crate::state::PendingUserInput;
-use crate::state::UserInputDismissal;
-use crate::state::UserInputOutcome;
 use codex_protocol::protocol::RequestUserInputEvent;
 use super::conversation_history::HISTORY_GATE_CLOSED;
 
 const NO_PENDING_USER_INPUT: &str = "No pending user input found for reply_id:";
 
 impl Session {
-    pub(crate) async fn request_user_input_with_outcome(
-        &self,
-        turn_context: &TurnContext,
-        call_id: String,
-        args: RequestUserInputArgs,
-        auto_resolution_ms: Option<u64>,
-    ) -> std::io::Result<Option<RequestUserInputResponse>> {
-        match self
-            .request_user_input_with_optional_dismissal(
-                turn_context,
-                call_id,
-                args,
-                auto_resolution_ms,
-                /*allow_dismissal*/ false,
-            )
-            .await?
-        {
-            Some(UserInputOutcome::Response(response, _)) => Ok(Some(response)),
-            None => Ok(None),
-            Some(UserInputOutcome::Dismissed) => Err(std::io::Error::other(
-                "non-dismissible user input produced a dismissal",
-            )),
-        }
-    }
-
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub(crate) async fn request_user_input_with_optional_dismissal(
+    pub(crate) async fn request_user_input(
         &self,
         turn_context: &TurnContext,
         call_id: String,
-        mut args: RequestUserInputArgs,
-        auto_resolution_ms: Option<u64>,
-        allow_dismissal: bool,
-    ) -> std::io::Result<Option<UserInputOutcome>> {
-        // Only the trusted caller supplies a deadline, never legacy tool arguments.
-        args.auto_resolution_ms = auto_resolution_ms;
-        let mut displayed_questions = args.questions.clone();
-        let dismissal = if allow_dismissal {
-            let [question] = displayed_questions.as_mut_slice() else {
-                return Err(std::io::Error::other("dismissal requires one picker question"));
-            };
-            Some(UserInputDismissal::append_to(question).ok_or_else(|| {
-                std::io::Error::other("dismissal requires displayed picker options")
-            })?)
-        } else {
-            None
-        };
+        args: RequestUserInputArgs,
+    ) -> std::io::Result<Option<AcceptedUserInput>> {
+        let questions = args.questions.clone();
         let _elicitation = self.services.elicitations.register();
         let sub_id = turn_context.sub_id.clone();
         let cleanup = CancellationToken::new();
@@ -84,7 +44,6 @@ impl Session {
                     call_id: call_id.clone(),
                     response_key: response_key.clone(),
                     args,
-                    dismissal,
                     tx_response,
                 },
             );
@@ -110,12 +69,10 @@ impl Session {
         drop(prev_entry);
 
         let event = EventMsg::RequestUserInput(RequestUserInputEvent {
-            artifact_picker_timeout_ms: auto_resolution_ms.filter(|_| allow_dismissal),
             call_id,
             turn_id: turn_context.sub_id.clone(),
             response_key: Some(response_key),
-            questions: displayed_questions,
-            auto_resolution_ms,
+            questions,
         });
         turn_context
             .turn_metadata_state
@@ -181,7 +138,6 @@ impl Session {
         let PendingUserInput {
             call_id,
             args,
-            dismissal,
             tx_response,
             ..
         } = pending;
@@ -193,7 +149,7 @@ impl Session {
                 response.interrupted = true;
                 response.answers.clear();
                 let _in_flight = in_flight;
-                let _ = tx_response.send(Ok(UserInputOutcome::Response(response, None)));
+                let _ = tx_response.send(Ok(AcceptedUserInput { response, decision_id: None }));
                 return;
             }
             Some(RequestUserInputDisposition::Interrupted) => {
@@ -205,7 +161,7 @@ impl Session {
             _ => {}
         }
         if response.interrupted {
-            let outcome = UserInputOutcome::Response(response, None);
+            let outcome = AcceptedUserInput { response, decision_id: None };
             // The interrupted reply adds no native decision. Preserve the
             // retained, sampling-fenced delivery without taking the history gate.
             let delivery = tokio::spawn(async move {
@@ -220,15 +176,6 @@ impl Session {
             return;
         }
 
-        let dismissed = dismissal
-            .as_ref()
-            .is_some_and(|control| control.proves_dismissal(&response));
-        // An unproven dismissal claim (for example a legacy reply with only
-        // the display label) still takes the regular model path, but grants no
-        // native scope. Only the matched built-in action settles the picker.
-        let may_record_decision = !dismissal
-            .as_ref()
-            .is_some_and(|control| control.is_dismissal_candidate(&response));
         let session = Arc::clone(self);
         let (queued, admission) = oneshot::channel();
         tokio::spawn(async move {
@@ -245,8 +192,7 @@ impl Session {
                     std::task::Poll::Pending => gate.await,
                 }
                 .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))?;
-                if may_record_decision
-                    && let Some(item) = user_decision::AcceptedUserDecision::snapshot(
+                if let Some(item) = user_decision::AcceptedUserDecision::snapshot(
                         // A call-id-less reply may name a per-prompt key, not the turn.
                         &turn_context.sub_id, &call_id, &args, &response,
                     )
@@ -269,13 +215,7 @@ impl Session {
             if let Err(error) = &result {
                 warn!(target: "codex_core::session", "Could not persist native user decision: {error}");
             }
-            let _ = tx_response.send(result.map(|decision_id| {
-                if dismissed {
-                    UserInputOutcome::Dismissed
-                } else {
-                    UserInputOutcome::Response(response, decision_id)
-                }
-            }));
+            let _ = tx_response.send(result.map(|decision_id| AcceptedUserInput { response, decision_id }));
         });
         let _ = admission.await;
     }

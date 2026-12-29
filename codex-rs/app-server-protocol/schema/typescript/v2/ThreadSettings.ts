@@ -20,4 +20,4 @@ approvalsReviewer: ApprovalsReviewer, sandboxPolicy?: LegacySandboxPolicy, colla
 /**
  * Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
  */
-permissionProfile: PermissionProfile<AbsolutePathBuf>, activePermissionProfile: ActivePermissionProfile | null, model: string, modelProvider: string, serviceTier: string | null, effort: ReasoningEffort | null, summary: ReasoningSummary | null, personality: Personality | null, };
+permissionProfile: PermissionProfile, activePermissionProfile: ActivePermissionProfile | null, model: string, modelProvider: string, serviceTier: string | null, effort: ReasoningEffort | null, summary: ReasoningSummary | null, personality: Personality | null, };

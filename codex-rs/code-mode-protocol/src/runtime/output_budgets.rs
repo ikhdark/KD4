@@ -5,8 +5,7 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL: usize = 10_000;
 
 /// Maximum coherent evidence-packet budget accepted from an explicit request.
 /// Above the default so one round trip can carry known-bulk evidence instead
-/// of paging it across model turns; a configured `tool_output_token_limit`
-/// still lowers the effective ceiling.
+/// of paging it across model turns.
 pub const MAX_OUTPUT_TOKENS_PER_EXEC_CALL: usize = 40_000;
 
 /// Fallback nested display budget when no owning cell budget is available.

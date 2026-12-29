@@ -25,11 +25,6 @@ pub(super) const WIRE_BYTE_BOUNDARIES: &[f64] = &[
     67108864.0,
 ];
 
-pub(super) const SECOND_DURATION_BOUNDARIES: &[f64] = &[
-    0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075,
-    0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
-];
-
 pub(super) fn millisecond_duration_boundaries(name: &str) -> &'static [f64] {
     match name {
         names::STARTUP_PHASE_DURATION_METRIC

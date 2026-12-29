@@ -1,4 +1,4 @@
-//! Owns the assessment of a source_inspection criterion against the acquired file.
+//! Hashes the current content of a file that an inspection names.
 
 use std::io::Read;
 use std::path::PathBuf;

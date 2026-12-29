@@ -43,7 +43,7 @@ pub(super) async fn locate_active_project(
             } else {
     config_layer_stack
         .project_discovery()
-        .filter(|discovery| discovery.matches(&resolved_cwd, fs))
+        .filter(|discovery| discovery.matches_cwd(&resolved_cwd))
             };
     let repo_root = if ignore_project_config {
     None

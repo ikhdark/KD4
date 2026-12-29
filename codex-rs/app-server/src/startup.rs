@@ -8,16 +8,11 @@ pub(crate) mod tracing_layers;
 use crate::APP_SERVER_LOG_TARGET;
 use crate::config_manager::ConfigManager;
 use codex_app_server_protocol_types::ConfigWarningNotification;
-use codex_config::LoaderOverrides;
-use codex_config::thread_config_loader_for_endpoint;
 use codex_core::config::Config;
 use codex_login::AuthConfig;
 use codex_login::AuthManager;
 use codex_rollout::state_integration as rollout_state_integration;
-#[cfg(debug_assertions)]
-use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashSet;
-use std::io::Result as IoResult;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
@@ -33,21 +28,14 @@ pub(super) fn emit_startup_warning(warning: &ConfigWarningNotification) {
     }
 }
 
-#[cfg(debug_assertions)]
-const TEST_USER_CONFIG_FILE_ENV_VAR: &str = "CODEX_APP_SERVER_TEST_USER_CONFIG_FILE";
-
 async fn install_config_loaders_from_config(
     config_manager: &ConfigManager,
     config: &Config,
 ) -> Arc<AuthManager> {
-    let discovered_thread_config_loader =
-        thread_config_loader_for_endpoint(config.experimental_thread_config_endpoint.as_deref());
-    config_manager.replace_thread_config_loader(Arc::clone(&discovered_thread_config_loader));
     let auth_manager = AuthManager::shared_from_config(config).await;
     config_manager.replace_cloud_config_bundle_loader(
         Arc::clone(&auth_manager),
         config.chatgpt_base_url.clone(),
-        config.http_client_factory(),
     );
     auth_manager
 }
@@ -58,9 +46,8 @@ async fn finish_startup_config_loaders(
     bootstrap: Option<(Config, Arc<AuthManager>)>,
 ) -> Arc<AuthManager> {
     if let Some((previous, auth_manager)) = bootstrap
+        && previous.chatgpt_base_url == config.chatgpt_base_url
         && AuthConfig::from_config(&previous) == AuthConfig::from_config(config)
-        && previous.experimental_thread_config_endpoint
-            == config.experimental_thread_config_endpoint
     {
         // The managed-config pass already consumed these loaders. Keep its completed
         // bundle and auth owner rather than reloading credentials and spawning another
@@ -71,10 +58,6 @@ async fn finish_startup_config_loaders(
     install_config_loaders_from_config(config_manager, config).await
 }
 
-pub(super) struct SqliteRecoveryNotice {
-    pub(super) details: String,
-}
-
 struct RecoveredSqliteDatabase {
     database_path: String,
     backup_folder: String,
@@ -82,7 +65,8 @@ struct RecoveredSqliteDatabase {
 
 pub(super) struct StateDbInitResult {
     pub(super) state_db: rollout_state_integration::StateDbHandle,
-    pub(super) recovery_notice: Option<SqliteRecoveryNotice>,
+    /// What the user has to know when a corrupt database was replaced.
+    pub(super) recovery_notice: Option<String>,
 }
 
 pub(super) async fn init_sqlite_state_db_with_fresh_start_on_corruption(
@@ -124,11 +108,11 @@ pub(super) async fn init_sqlite_state_db_with_fresh_start_on_corruption(
 
         if !attempted_backups.insert(database_path.clone()) {
             return Err(anyhow::anyhow!(
-                "failed to initialize sqlite state runtime after moving damaged database file into a backup folder: {err}"
+                "failed to initialize sqlite state runtime after moving damaged database file into a backup folder: {err:#}"
             ));
         }
 
-        let original_error = err.to_string();
+        let original_error = format!("{err:#}");
         emit_state_db_backup_warning(&format!(
             "Codex local database at {} appears damaged. Moving it into a backup folder so the app server can rebuild it from saved data.",
             database_path.display()
@@ -167,7 +151,7 @@ fn sqlite_home_is_blocking_file(database_path: &Path) -> bool {
 
 fn sqlite_recovery_notice(
     recovered_databases: &[RecoveredSqliteDatabase],
-) -> Option<SqliteRecoveryNotice> {
+) -> Option<String> {
     if recovered_databases.is_empty() {
         return None;
     }
@@ -185,7 +169,7 @@ fn sqlite_recovery_notice(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    Some(SqliteRecoveryNotice { details })
+    Some(details)
 }
 
 fn emit_state_db_backup_warning(message: &str) {
@@ -196,45 +180,4 @@ fn emit_state_db_backup_warning(message: &str) {
             eprintln!("{message}");
         }
     }
-}
-
-pub(super) fn test_user_config_file_from_env() -> Option<std::path::PathBuf> {
-    #[cfg(debug_assertions)]
-    {
-        std::env::var_os(TEST_USER_CONFIG_FILE_ENV_VAR)
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-    }
-
-    #[cfg(not(debug_assertions))]
-    None
-}
-
-pub(super) fn loader_overrides_with_test_user_config_file(
-    loader_overrides: LoaderOverrides,
-    test_user_config_file: Option<std::path::PathBuf>,
-) -> IoResult<LoaderOverrides> {
-    #[cfg(debug_assertions)]
-    let mut loader_overrides = loader_overrides;
-
-    #[cfg(debug_assertions)]
-    if let Some(path) = test_user_config_file {
-        let path = AbsolutePathBuf::from_absolute_path(path).map_err(|err| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid test user config path: {err}"),
-            )
-        })?;
-        warn!(
-            target: APP_SERVER_LOG_TARGET,
-            path = %path.as_path().display(),
-            "using debug-only app-server test user config file"
-        );
-        loader_overrides.user_config_path = Some(path);
-    }
-
-    #[cfg(not(debug_assertions))]
-    let _ = test_user_config_file;
-
-    Ok(loader_overrides)
 }

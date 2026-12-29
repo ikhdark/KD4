@@ -11,7 +11,6 @@ pub use history::ContextManager;
 pub use history::PreparedPromptInput;
 pub use history::SamplingHistoryExtent;
 pub use history::SamplingReplaySnapshot;
-pub use history::completed_turn_boundary;
 pub use history::is_user_turn_boundary;
 pub use history::restored_user_image_projection;
 pub use history::truncate_function_output_payload;

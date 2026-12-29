@@ -2,7 +2,6 @@
 
 mod compaction;
 mod context_baseline;
-mod plan_receipt_projection;
 mod preparation;
 mod prepared_cache;
 mod prepared_prompt;
@@ -91,7 +90,7 @@ pub struct ContextManager {
     /// Provider overflow is stronger evidence than a local projected count.
     forced_context_floor: Option<i64>,
     /// End of the canonical prefix acknowledged by the last live receipt.
-    /// History replacement and legacy restore leave this position unknown.
+    /// History replacement and restore leave this position unknown.
     acknowledged_model_end: Option<usize>,
     /// Reference context snapshot used for diffing and producing model-visible
     /// settings update items.
@@ -167,18 +166,9 @@ impl ContextManager {
         }
     }
 
-    pub fn read_status_page(
-        &self,
-        paths: &[std::path::PathBuf],
-        environment_id: Option<&str>,
-        query: &crate::tool_history::ReadStatusQuery,
-    ) -> serde_json::Value {
-        self.tool_history
-            .read_status_page(paths, environment_id, self.raw_items(), query)
+    pub fn recorded_reads(&self, path: &std::path::Path) -> Vec<crate::tool_history::RecordedRead> {
+        self.tool_history.recorded_reads(path, self.raw_items())
     }
-
-
-
 
     pub fn apply_tool_history_mutation(
         &mut self,
@@ -235,12 +225,12 @@ impl ContextManager {
 
     pub fn reserved_tool_call_ids(&self) -> std::collections::HashSet<String> {
         let mut ids = self.tool_history.reserved_call_ids();
-        // Historical shell calls can own their item ID even without a result.
+        // Shell calls in the history can own their item ID even without a result.
         // Reserve that key before routing a new call with a reused provider ID.
         ids.extend(
             self.items
                 .iter()
-                .filter_map(crate::tool_occurrence::history_identity)
+                .filter_map(crate::tool_occurrence::identity)
                 .map(|(_, _, id)| id.to_string()),
         );
         ids
@@ -301,16 +291,6 @@ fn is_api_message(message: &ResponseItem) -> bool {
         ResponseItem::CompactionTrigger { .. } => false,
         ResponseItem::Other => false,
     }
-}
-
-/// End of a task established by authoritative terminal evidence, if available.
-/// A final-channel answer or a later user request does not establish completion.
-pub fn completed_turn_boundary(_items: &[ResponseItem]) -> Option<usize> {
-    // ResponseItem carries presentation and checklist state, not an accepted
-    // task-completion receipt. Fail open rather than interpreting prose (or
-    // unchecked boxes) as terminal evidence. Explicit turn-scoped advice still
-    // expires by its owning turn; normal bounded compaction remains available.
-    None
 }
 
 pub fn is_user_turn_boundary(item: &ResponseItem) -> bool {

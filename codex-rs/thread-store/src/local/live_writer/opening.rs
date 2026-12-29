@@ -175,7 +175,7 @@ async fn resume_thread_owned(
             super::super::read_thread::read_thread_by_rollout_path(
                 store,
                 rollout_path,
-                params.include_archived,
+                /*include_archived*/ true,
                 false,
             )
             .await
@@ -184,7 +184,7 @@ async fn resume_thread_owned(
                 store,
                 ReadThreadParams {
                     thread_id: params.thread_id,
-                    include_archived: params.include_archived,
+                    include_archived: true,
                     include_history: false,
                 },
             )

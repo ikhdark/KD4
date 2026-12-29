@@ -8,7 +8,7 @@ use serde::Serializer;
 use serde::de;
 use std::borrow::Cow;
 
-// Preserve the legacy string for every Unicode native path. A file URI
+// Every Unicode native path is sent as that plain string. A file URI
 // uses the existing PathUri representation only when native JSON cannot
 // represent the path.
 fn to_wire(path: &AbsolutePathBuf) -> Cow<'_, str> {

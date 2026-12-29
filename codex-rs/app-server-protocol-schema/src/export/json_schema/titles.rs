@@ -12,7 +12,7 @@ use std::collections::HashSet;
 pub(in crate::export) fn remove_schema_titles(value: &mut Value) {
     let Some(map) = value.as_object_mut() else { return; };
     map.remove("title");
-    for keyword in SCHEMA_MAP_KEYWORDS.iter().copied().chain(["definitions", "$defs"]) {
+    for keyword in SCHEMA_MAP_KEYWORDS.iter().copied().chain(["definitions"]) {
         if let Some(children) = map.get_mut(keyword).and_then(Value::as_object_mut) {
             for child in children.values_mut() { remove_schema_titles(child); }
         }
@@ -43,14 +43,6 @@ fn variant_definition_name(base: &str, variant: &Value) -> Option<String> {
                 "EventMsg" => format!("{pascal}EventMsg"),
                 _ => format!("{pascal}{base}"),
             });
-        }
-
-        // Special-path variants may share a required `kind` and also carry
-        // optional fields. Use the literal rather than the shared field name.
-        if base == "V2FileSystemSpecialPath"
-            && let Some(kind) = literal_from_property(props, "kind")
-        {
-            return Some(format!("{}{base}", to_pascal_case(kind)));
         }
 
         if props.len() == 1
@@ -113,12 +105,6 @@ fn annotate_object(map: &mut Map<String, Value>, base: Option<&str>) {
         }
     }
 
-    if let Some(Value::Object(defs)) = map.get_mut("$defs") {
-        for (name, schema) in defs.iter_mut() {
-            annotate_schema(schema, Some(name.as_str()));
-        }
-    }
-
     if let Some(Value::Object(props)) = map.get_mut("properties") {
         for value in props.values_mut() {
             annotate_schema(value, base);
@@ -138,7 +124,6 @@ fn annotate_object(map: &mut Map<String, Value>, base: Option<&str>) {
             "oneOf"
             | "anyOf"
             | "definitions"
-            | "$defs"
             | "properties"
             | "items"
             | "additionalProperties" => {}

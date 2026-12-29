@@ -36,8 +36,8 @@ impl std::fmt::Debug for AuthDotJson {
     }
 }
 
-/// Explicit non-default OAuth provenance. Legacy records retain the default
-/// issuer/client interpretation and the existing test endpoint overrides.
+/// The issuer and client of a sign-in that did not use the default ones. A
+/// record without this belongs to the default issuer and client.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct OAuthContext {
     pub issuer: String,
@@ -69,7 +69,7 @@ impl OAuthContext {
     }
 }
 
-pub(super) fn credential_json_error(context: &str, error: &serde_json::Error) -> std::io::Error {
+pub(super) fn credential_json_error(error: &serde_json::Error) -> std::io::Error {
     // Parser messages and their source chains can contain rejected credentials.
     // Retain only the category and location, never the original error payload.
     let kind = error.io_error_kind().unwrap_or(if error.is_eof() {
@@ -80,7 +80,7 @@ pub(super) fn credential_json_error(context: &str, error: &serde_json::Error) ->
     std::io::Error::new(
         kind,
         format!(
-            "{context}: invalid credential JSON ({:?} at line {} column {})",
+            "unsupported or malformed auth.json (the file was left unchanged; run `codex login` to replace it): invalid credential JSON ({:?} at line {} column {})",
             error.classify(),
             error.line(),
             error.column(),
@@ -93,8 +93,8 @@ pub(super) fn decode_auth_json(contents: &str) -> serde_json::Result<AuthDotJson
     struct CredentialRecord {
         #[serde(flatten)]
         auth: AuthDotJson,
-        // Previous writers emitted null for absent key material. Allow null
-        // extensions, but reject unknown credential data without naming old fields.
+        // An absent key can be written as null. Allow that for names not known
+        // here, but reject unknown credential data without naming the field.
         #[serde(flatten)]
         _empty_extensions: HashMap<String, ()>,
     }

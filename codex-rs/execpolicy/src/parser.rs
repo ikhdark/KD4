@@ -30,8 +30,8 @@ use crate::error::ErrorLocation;
 use crate::error::Result;
 use crate::executable_name::executable_lookup_key;
 use crate::executable_name::executable_path_lookup_key;
-use crate::network_rule::NetworkRule;
-use crate::network_rule::NetworkRuleProtocol;
+use crate::network_rule::check_network_rule_host;
+use crate::network_rule::check_network_rule_protocol;
 use crate::rule::PatternToken;
 use crate::rule::PrefixPattern;
 use crate::rule::PrefixRule;
@@ -95,29 +95,14 @@ impl PolicyParser {
     /// Examples are checked against the declarations available at the end of this file.
     /// Each file is limited to 64 MiB and 10 million best-effort Starlark ticks.
     /// After an error, discard this parser: evaluation may have partially mutated it.
-    pub fn parse(&mut self, policy_identifier: &str, policy_file_contents: &str) -> Result<()> {
-        Self::check_source_len(policy_file_contents)?;
-        self.parse_bounded(policy_identifier, policy_file_contents.to_owned())
-    }
-
-    /// Parse a policy string owned by the caller, without copying it.
     pub fn parse_owned(
         &mut self,
         policy_identifier: &str,
         policy_file_contents: String,
     ) -> Result<()> {
-        Self::check_source_len(&policy_file_contents)?;
-        self.parse_bounded(policy_identifier, policy_file_contents)
-    }
-
-    fn check_source_len(source: &str) -> Result<()> {
-        if source.len() as u64 > MAX_POLICY_FILE_BYTES {
+        if policy_file_contents.len() as u64 > MAX_POLICY_FILE_BYTES {
             return Err(Error::SourceTooLarge);
         }
-        Ok(())
-    }
-
-    fn parse_bounded(&mut self, policy_identifier: &str, policy_file_contents: String) -> Result<()> {
         let ast = parse_policy_ast(policy_identifier, policy_file_contents)?;
         let globals = self.globals.get_or_init(|| GlobalsBuilder::standard().with(policy_builtins).build());
         Module::with_temp_heap(|module| {
@@ -137,6 +122,12 @@ impl PolicyParser {
         Ok(())
     }
 
+    /// Whether a parsed file holds a `network_rule`. A [`crate::Policy`] decides about
+    /// commands only, so a caller has to refuse such a file.
+    pub fn declares_network_rules(&self) -> bool {
+        self.builder.borrow().declares_network_rules
+    }
+
     pub fn build(self) -> crate::policy::Policy {
         self.builder.into_inner().build()
     }
@@ -148,7 +139,7 @@ struct PolicyBuilder {
     // declarations because equally specific diagnostic reasons are last-wins.
     rules: HashMap<RuleRef, usize>,
     next_rule: usize,
-    network_rules: Vec<NetworkRule>,
+    declares_network_rules: bool,
     host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
     pending_example_validations: Vec<PendingExampleValidation>,
 }
@@ -158,7 +149,7 @@ impl PolicyBuilder {
         Self {
             rules: HashMap::new(),
             next_rule: 0,
-            network_rules: Vec::new(),
+            declares_network_rules: false,
             host_executables_by_name: Arc::new(HashMap::new()),
             pending_example_validations: Vec::new(),
         }
@@ -180,10 +171,6 @@ impl PolicyBuilder {
                 rule
             }
         }
-    }
-
-    fn add_network_rule(&mut self, rule: NetworkRule) {
-        self.network_rules.push(rule);
     }
 
     fn add_host_executable(&mut self, name: String, paths: Vec<AbsolutePathBuf>) {
@@ -215,7 +202,6 @@ impl PolicyBuilder {
 
             let policy = crate::policy::Policy::from_shared_parts(
                 rules_by_program,
-                Vec::new(),
                 self.host_executables_by_name.clone(),
             );
             validate_not_match_examples(&policy, &validation.not_matches)
@@ -236,7 +222,6 @@ impl PolicyBuilder {
         }
         crate::policy::Policy::from_shared_parts(
             rules_by_program,
-            self.network_rules,
             self.host_executables_by_name,
         )
     }
@@ -430,17 +415,11 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
         justification: Option<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
-        let protocol = NetworkRuleProtocol::parse(protocol)?;
-        let decision = parse_network_rule_decision(decision)?;
-        let justification = parse_justification(justification)?.map(str::to_owned);
-
-        let mut builder = policy_builder(eval);
-        builder.add_network_rule(NetworkRule {
-            host: crate::rule::normalize_network_rule_host(host)?,
-            protocol,
-            decision,
-            justification,
-        });
+        check_network_rule_protocol(protocol)?;
+        parse_network_rule_decision(decision)?;
+        parse_justification(justification)?;
+        check_network_rule_host(host)?;
+        policy_builder(eval).declares_network_rules = true;
         Ok(NoneType)
     }
 

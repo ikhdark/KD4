@@ -79,7 +79,8 @@ v2_enum_from_core!(
         Plugin,
         CloudRequirements,
         CloudManagedConfig,
-        LegacyManagedConfigFile,
+        #[serde(rename = "legacyManagedConfigFile")]
+        ManagedConfigFile,
         Unknown,
     }
 );

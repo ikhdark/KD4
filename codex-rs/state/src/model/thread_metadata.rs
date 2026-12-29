@@ -4,9 +4,9 @@ use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 pub use codex_protocol::protocol::SortDirection;
 pub use codex_protocol::protocol::ThreadRelationFilter;
@@ -51,8 +51,9 @@ pub struct ExtractionOutcome {
     pub has_canonical_session_meta: bool,
     /// The number of rollout lines that failed to parse.
     pub parse_errors: usize,
-    /// Unreadable external payloads that can be repaired without changing the rollout.
-    pub unresolved_payloads: usize,
+    /// Why the payload of the canonical session metadata could not be read. It can be
+    /// repaired without changing the rollout.
+    pub payload_error: Option<String>,
 }
 
 /// Canonical thread metadata derived from rollout files.
@@ -62,7 +63,7 @@ pub struct ThreadMetadata {
     pub project_id: Option<String>,
     /// The thread identifier.
     pub id: ThreadId,
-    /// Shared session identity, absent until recovered for legacy index rows.
+    /// Shared session identity, absent until the canonical rollout header has been read.
     pub session_id: Option<SessionId>,
     /// Immutable fork provenance from the canonical rollout header.
     pub forked_from_id: Option<ThreadId>,
@@ -101,13 +102,10 @@ pub struct ThreadMetadata {
     /// An explicit thread name or a best-effort title derived from history.
     pub title: String,
     /// Whether `title` is an explicit name, including an explicit empty-name clear.
-    /// False preserves legacy fallback to the compatibility name index.
     pub title_is_explicit: bool,
-    /// Compatibility-index name, used only when SQLite has no authoritative name.
-    pub legacy_name: Option<String>,
     /// Best available user-facing preview for discovery and list display.
     pub preview: Option<String>,
-    /// The sandbox policy (stringified enum).
+    /// The permission profile as JSON.
     pub sandbox_policy: String,
     /// The approval mode (stringified enum).
     pub approval_mode: String,
@@ -160,10 +158,6 @@ pub struct ThreadMetadataBuilder {
     pub cwd: PathBuf,
     /// Version of the CLI that created the thread.
     pub cli_version: Option<String>,
-    /// The sandbox policy.
-    pub sandbox_policy: SandboxPolicy,
-    /// The approval mode.
-    pub approval_mode: AskForApproval,
     /// The archive timestamp, if the thread is archived.
     pub archived_at: Option<DateTime<Utc>>,
     /// The git commit SHA, if known.
@@ -199,8 +193,6 @@ impl ThreadMetadataBuilder {
             model_provider: None,
             cwd: PathBuf::new(),
             cli_version: None,
-            sandbox_policy: SandboxPolicy::new_read_only_policy(),
-            approval_mode: AskForApproval::OnRequest,
             archived_at: None,
             git_sha: None,
             git_branch: None,
@@ -211,8 +203,6 @@ impl ThreadMetadataBuilder {
     /// Build canonical thread metadata, filling missing values from defaults.
     pub fn build(&self) -> ThreadMetadata {
         let source = thread_metadata_codec::encode(&self.source);
-        let sandbox_policy = thread_metadata_codec::encode(&self.sandbox_policy);
-        let approval_mode = thread_metadata_codec::encode(&self.approval_mode);
         let created_at = canonicalize_datetime(self.created_at);
         let updated_at = self
             .updated_at
@@ -248,10 +238,10 @@ impl ThreadMetadataBuilder {
             cli_version: self.cli_version.clone().unwrap_or_default(),
             title: String::new(),
             title_is_explicit: false,
-            legacy_name: None,
             preview: None,
-            sandbox_policy,
-            approval_mode,
+            sandbox_policy: serde_json::to_string(&PermissionProfile::Unsupported)
+                .unwrap_or_default(),
+            approval_mode: thread_metadata_codec::encode(&AskForApproval::OnRequest),
             tokens_used: 0,
             first_user_message: None,
             archived_at: self
@@ -284,26 +274,8 @@ impl ThreadMetadata {
         if self.title_is_explicit {
             return (!title.is_empty()).then_some(title);
         }
-        if !title.is_empty() && self.first_user_message.as_deref().map(str::trim) != Some(title) {
-            return Some(title);
-        }
-        self.legacy_name.as_deref()
-    }
-
-    /// Best-effort legacy title heuristic for rows whose explicit-name authority predates
-    /// the persisted marker. The thread upsert preserves marked names and clears.
-    pub(crate) fn prefer_existing_inferred_title(&mut self, existing: &Self) {
-        let existing_title = existing.title.trim();
-        if existing_title.is_empty()
-            || existing.first_user_message.as_deref().map(str::trim) == Some(existing_title)
-        {
-            return;
-        }
-
-        let title = self.title.trim();
-        if title.is_empty() || self.first_user_message.as_deref().map(str::trim) == Some(title) {
-            self.title = existing.title.clone();
-        }
+        (!title.is_empty() && self.first_user_message.as_deref().map(str::trim) != Some(title))
+            .then_some(title)
     }
 }
 
@@ -335,7 +307,6 @@ pub(crate) struct ThreadRow {
     cli_version: String,
     title: String,
     title_is_explicit: bool,
-    legacy_name: Option<String>,
     preview: String,
     sandbox_policy: String,
     approval_mode: String,
@@ -371,7 +342,6 @@ impl ThreadRow {
             cli_version: row.try_get("cli_version")?,
             title: row.try_get("title")?,
             title_is_explicit: row.try_get("title_is_explicit")?,
-            legacy_name: row.try_get("legacy_name")?,
             preview: row.try_get("preview")?,
             sandbox_policy: row.try_get("sandbox_policy")?,
             approval_mode: row.try_get("approval_mode")?,
@@ -412,7 +382,6 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             cli_version,
             title,
             title_is_explicit,
-            legacy_name,
             preview,
             sandbox_policy,
             approval_mode,
@@ -453,7 +422,6 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             cli_version,
             title,
             title_is_explicit,
-            legacy_name,
             preview: (!preview.is_empty()).then_some(preview),
             sandbox_policy,
             approval_mode,
@@ -487,7 +455,7 @@ pub(crate) fn epoch_seconds_to_datetime(value: i64) -> Result<DateTime<Utc>> {
 }
 
 impl ThreadMetadata {
-    /// Decode canonical and legacy source spellings consistently for listing and direct resume.
+    /// Decode the source consistently for listing and direct resume.
     pub fn session_source(&self) -> codex_protocol::protocol::SessionSource {
         crate::thread_metadata_codec::decode(&self.source)
             .unwrap_or(codex_protocol::protocol::SessionSource::Unknown)

@@ -101,9 +101,6 @@ pub(super) fn store_callback(
         return;
     }
     let limit_error = scope.get_slot_mut::<RuntimeState>().and_then(|state| {
-        if state.exit_requested {
-            return None;
-        }
         let plain = StoredValue::new(&key, serialized);
         let mut stored = plain.clone().with_presentation(presentation);
         let previous_bytes = state.stored_values.get(&key).map(|previous| previous.bytes);

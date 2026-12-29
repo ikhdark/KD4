@@ -1,19 +1,9 @@
+//! Owns reading the MCP servers a plugin declares.
+
 use codex_config::McpServerConfig;
-use codex_utils_path_uri::LegacyAppPathString;
-use codex_utils_path_uri::PathUri;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::path::Path;
-
-#[derive(Clone, Copy, Debug)]
-enum PluginMcpSource<'a> {
-    Host {
-        root: &'a Path,
-    },
-    SelectedRoot {
-        root: &'a PathUri,
-    },
-}
 
 /// One plugin MCP server that could not be normalized into runtime configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,22 +58,6 @@ pub fn parse_plugin_mcp_config(
     plugin_root: &Path,
     contents: &str,
 ) -> Result<PluginMcpConfigParseOutcome, serde_json::Error> {
-    parse_plugin_mcp_config_from(contents, PluginMcpSource::Host { root: plugin_root })
-}
-
-/// Parses MCP config from a selected local capability root, keeping its
-/// stdio cwd within the plugin's package.
-pub fn parse_executor_plugin_mcp_config(
-    plugin_root: &PathUri,
-    contents: &str,
-) -> Result<PluginMcpConfigParseOutcome, serde_json::Error> {
-    parse_plugin_mcp_config_from(contents, PluginMcpSource::SelectedRoot { root: plugin_root })
-}
-
-fn parse_plugin_mcp_config_from(
-    contents: &str,
-    source: PluginMcpSource<'_>,
-) -> Result<PluginMcpConfigParseOutcome, serde_json::Error> {
     let parsed = serde_json::from_str::<BTreeMap<String, JsonValue>>(contents).map_err(|err| {
         // A top-level type mismatch can quote the entire offending string.
         if err.is_data() {
@@ -95,7 +69,7 @@ fn parse_plugin_mcp_config_from(
     let mut outcome = PluginMcpConfigParseOutcome::default();
 
     for (name, config_value) in plugin_mcp_server_map(parsed)? {
-        match normalize_plugin_mcp_server(config_value, source) {
+        match normalize_plugin_mcp_server(config_value, plugin_root) {
             Ok(config) => {
                 outcome.servers.insert(name, config);
             }
@@ -115,56 +89,19 @@ fn parse_plugin_mcp_config_from(
 
 fn normalize_plugin_mcp_server(
     value: JsonValue,
-    source: PluginMcpSource<'_>,
+    plugin_root: &Path,
 ) -> Result<McpServerConfig, String> {
     let JsonValue::Object(mut object) = value else {
         return Err("expected an MCP server object".to_string());
     };
-    match source {
-        PluginMcpSource::Host { root } => {
-            if let Some(JsonValue::String(cwd)) = object.get("cwd")
-                && !Path::new(cwd).is_absolute()
-            {
-                object.insert(
-                    "cwd".to_string(),
-                    JsonValue::String(root.join(cwd).display().to_string()),
-                );
-            }
-        }
-        PluginMcpSource::SelectedRoot { root } => {
-            if object.contains_key("command") {
-                match object.remove("cwd") {
-                    Some(JsonValue::String(cwd)) => object.insert(
-                        "cwd".to_string(),
-                        JsonValue::String(environment_cwd(root, Some(&cwd))?.into_string()),
-                    ),
-                    Some(JsonValue::Null) | None => object.insert(
-                        "cwd".to_string(),
-                        JsonValue::String(
-                            environment_cwd(root, /*configured_cwd*/ None)?.into_string(),
-                        ),
-                    ),
-                    Some(value) => object.insert("cwd".to_string(), value),
-                };
-            }
-        }
+    if let Some(JsonValue::String(cwd)) = object.get("cwd")
+        && !Path::new(cwd).is_absolute()
+    {
+        object.insert(
+            "cwd".to_string(),
+            JsonValue::String(plugin_root.join(cwd).display().to_string()),
+        );
     }
 
     McpServerConfig::from_plugin_json(object)
-}
-
-fn environment_cwd(
-    root: &PathUri,
-    configured_cwd: Option<&str>,
-) -> Result<LegacyAppPathString, String> {
-    let Some(configured_cwd) = configured_cwd else {
-        return Ok(root.clone().into());
-    };
-    let cwd = PathUri::parse(configured_cwd)
-        .or_else(|_| root.join(configured_cwd))
-        .map_err(|_| "invalid `cwd` for selected plugin".to_string())?;
-    if !cwd.starts_with(root) {
-        return Err("`cwd` must remain within the plugin root".to_string());
-    }
-    Ok(cwd.into())
 }

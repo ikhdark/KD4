@@ -62,7 +62,7 @@ use codex_state::thread_not_found;
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(5 * 60);
+const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(5 * 60);
 pub(super) fn thread_closing_error(thread_id: ThreadId) -> JSONRPCErrorError {
     JSONRPCErrorError {
         // Desktop retries transient unloads using this message; keep every
@@ -187,7 +187,6 @@ pub(super) fn log_listener_attach_result(
     result: Result<EnsureConversationListenerResult, JSONRPCErrorError>,
     thread_id: ThreadId,
     connection_id: ConnectionId,
-    thread_kind: &'static str,
 ) {
     match result {
         Ok(EnsureConversationListenerResult::Attached) => {}
@@ -200,7 +199,7 @@ pub(super) fn log_listener_attach_result(
         }
         Err(err) => {
             tracing::warn!(
-                "failed to attach listener for {thread_kind} {thread_id}: {message}",
+                "failed to attach listener for thread {thread_id}: {message}",
                 message = err.message
             );
         }
@@ -217,7 +216,6 @@ pub(super) async fn ensure_listener_task_running(
     let Some(mut unloading_state) = UnloadingState::new(
         &listener_task_context,
         conversation_id,
-        THREAD_UNLOADING_DELAY,
     )
     .await
     else {

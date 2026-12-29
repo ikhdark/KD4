@@ -2,7 +2,6 @@
 
 use codex_command_analysis::command_search::rg_record_scope;
 use codex_protocol::error::CodexErr;
-use codex_protocol::models::PermissionProfile;
 use codex_tools::ToolName;
 use codex_utils_path_uri::PathUri;
 use crate::session::turn_context::TurnContext;
@@ -21,7 +20,6 @@ use crate::unified_exec::PendingSpawnRegistration;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
-use crate::unified_exec::process::SpawnLifecycleHandle;
 use crate::unified_exec::process::UnifiedExecProcess;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,23 +33,19 @@ impl UnifiedExecProcessManager {
         command: Vec<String>,
         cwd: &PathUri,
         env: HashMap<String, String>,
-        permission_profile: &PermissionProfile,
         tty: bool,
         pipe_stdin: bool,
-        spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<crate::tools::command_output_artifact::RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
         direct_launch: Option<(&TurnContext, &[String])>,
     ) -> Result<LaunchedProcess, ToolError> {
-        let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("sandbox_setup");
+        let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("launch_setup");
         let setup_timing = active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state())
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::ExecutorReadinessWait));
-        codex_sandboxing::ensure_permission_profile_supported(permission_profile)
-            .map_err(ToolError::Codex)?;
         // Only direct launches carry this turn. Use the final argv and
         // prepared environment, including any executable pinning or config.
-        let attributable = cfg!(windows) && !tty && !pipe_stdin
+        let attributable = !tty && !pipe_stdin
             && direct_launch.is_some_and(|(_, argv)| argv.get(1..) == command.get(1..));
         let search_scope = if attributable {
             let configured = codex_utils_pty::environment_receipt::prepared_environment_value(
@@ -68,10 +62,8 @@ impl UnifiedExecProcessManager {
             &command,
             cwd,
             &env,
-            permission_profile,
             tty,
             pipe_stdin,
-            spawn_lifecycle,
             raw_output_artifact,
             pending_spawns,
         )
@@ -95,10 +87,8 @@ impl UnifiedExecProcessManager {
         command: &[String],
         cwd: &PathUri,
         env: &HashMap<String, String>,
-        permission_profile: &PermissionProfile,
         tty: bool,
         pipe_stdin: bool,
-        mut spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<crate::tools::command_output_artifact::RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<UnifiedExecProcess>, UnifiedExecError> {
@@ -108,25 +98,20 @@ impl UnifiedExecProcessManager {
             && timing.runtime_async_observations_enabled()
         {
             let effective_env = env.iter().collect::<std::collections::BTreeMap<_, _>>();
-            // The two constants keep these digests equal to those of earlier builds.
             let command = codex_conversation::operation_history::digest(serde_json::json!({
                 "command":command, "cwd":cwd, "environment":effective_env,
-                "arg0":null, "tty":tty, "pipe_stdin":pipe_stdin}));
-            let configuration = codex_conversation::operation_history::digest(serde_json::json!({
-                "permissions":permission_profile, "workspace_roots":[]}));
+                "tty":tty, "pipe_stdin":pipe_stdin}));
             // This sample precedes spawn but is not a durability gate.
             timing.observe_runtime_queued("command_prepared", &dispatch.execution_id().0,
-                serde_json::json!({"command_sha256":command, "configuration_sha256":configuration,
+                serde_json::json!({"command_sha256":command,
                     "process_handle":process_id,
-                    "identity_scope":"prepared_host_command_arguments_cwd_environment_and_policy",
+                    "identity_scope":"prepared_host_command_arguments_cwd_and_environment",
                     "input_state_complete":false}));
         }
         let spawn_timing = active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state())
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::ExecutorReadinessWait));
-        let inherited_fds = spawn_lifecycle.inherited_fds();
 
-        // TODO(anp): Keep PathUri through the local PTY/process launch boundary.
         let native_cwd = cwd
             .to_abs_path()
             .map_err(|_| UnifiedExecError::ForeignPath {
@@ -143,15 +128,12 @@ impl UnifiedExecProcessManager {
             args,
             cwd: native_cwd.as_path(),
             env,
-            arg0: &None,
-            inherited_fds: &inherited_fds,
             terminal: tty.then(codex_utils_pty::TerminalSize::default),
             pipe_stdin,
         }
         .spawn()
         .await;
         let spawned = spawn_result.map_err(|error| {
-            #[cfg(windows)]
             if let Some(cause) = error
                 .chain()
                 .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -167,7 +149,6 @@ impl UnifiedExecProcessManager {
                     kind: "windows_launch_length",
                 };
             }
-            #[cfg(windows)]
             if let Some(kind) = codex_utils_pty::creation_error_kind(&error) {
                 return UnifiedExecError::CreateProcess {
                     message: error.to_string(),
@@ -176,13 +157,11 @@ impl UnifiedExecProcessManager {
             }
             UnifiedExecError::create_process(error.to_string())
         })?;
-        spawn_lifecycle.after_spawn();
         mark_exec_process_spawned();
         drop(spawn_timing);
         drop(spawn_phase);
         UnifiedExecProcess::from_spawned(
             spawned,
-            spawn_lifecycle,
             raw_output_artifact,
             pending_spawns,
         )
@@ -198,7 +177,6 @@ impl UnifiedExecProcessManager {
     ) -> Result<LaunchedProcess, UnifiedExecError> {
         // Use the same environment as preflight and the attempt fingerprint.
         let env = std::mem::take(&mut request.effective_environment);
-        let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = UnifiedExecRuntime::new_with_pending_spawns(self, pending_spawns);
 
         let (exec_approval_requirement, approved_powershell_direct_argv) =
@@ -223,9 +201,6 @@ impl UnifiedExecProcessManager {
             command_env_names: context.env_overrides.keys().cloned().collect(),
             tty: request.tty,
             pipe_stdin: request.pipe_stdin,
-            sandbox_permissions: request.sandbox_permissions,
-            additional_permissions: request.additional_permissions.clone(),
-            additional_permissions_uri: request.additional_permissions_uri.clone(),
             justification: request.justification.clone(),
             exec_approval_requirement,
         };
@@ -235,16 +210,13 @@ impl UnifiedExecProcessManager {
             call_id: context.call_id.clone(),
             tool_name: ToolName::plain("exec_command"),
         };
-        orchestrator
-            .run(
-                &mut runtime,
-                &req,
-                &tool_ctx,
-                &context.turn,
-                context.turn.approval_policy.value(),
-            )
+        ToolOrchestrator::run(
+            &mut runtime,
+            &req,
+            &tool_ctx,
+            &context.turn,
+        )
             .await
-            .map(|result| result.output)
             .map_err(|err| match err {
                 ToolError::Denied(message) => UnifiedExecError::PermissionDenied { message },
                 ToolError::ApprovalRefused(failure) => UnifiedExecError::ApprovalRefused(failure),

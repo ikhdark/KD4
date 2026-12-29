@@ -27,19 +27,17 @@ use std::path::Component;
 use std::path::Path;
 use tracing::warn;
 
-#[doc(hidden)]
-pub fn list_marketplaces_with_home(
+pub(crate) fn list_marketplaces_from_roots(
     additional_roots: &[AbsolutePathBuf],
-    home_dir: Option<&Path>,
-) -> Result<MarketplaceListOutcome, MarketplaceError> {
+) -> MarketplaceListOutcome {
     let mut outcome = MarketplaceListOutcome::default();
 
-    for marketplace_path in discover_marketplace_paths_from_roots(additional_roots, home_dir) {
+    for marketplace_path in discover_marketplace_paths_from_roots(additional_roots) {
         let result = load_marketplace(&marketplace_path).map(Some);
         add_marketplace_listing_result(&mut outcome, marketplace_path, result);
     }
 
-    Ok(outcome)
+    outcome
 }
 
 /// The configured-root facts captured by the listing's publication read.
@@ -342,17 +340,9 @@ fn add_marketplace_listing_result(
 
 fn discover_marketplace_paths_from_roots(
     additional_roots: &[AbsolutePathBuf],
-    home_dir: Option<&Path>,
 ) -> Vec<AbsolutePathBuf> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
-
-    if let Some(home) = home_dir
-        && let Some(path) = find_marketplace_manifest_path(home)
-    {
-        seen.insert(path.clone());
-        paths.push(path);
-    }
 
     for root in additional_roots {
         if let Some(path) = discover_marketplace_path_from_root(root)

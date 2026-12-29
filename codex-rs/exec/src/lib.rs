@@ -23,7 +23,6 @@ mod thread_lifecycle;
 
 pub use cli::Cli;
 pub use cli::Command;
-use codex_arg0::Arg0DispatchPaths;
 use codex_cloud_config::cloud_config_bundle_loader_for_storage;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::DEFAULT_CHATGPT_BASE_URL;
@@ -34,7 +33,6 @@ use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_core::config::find_codex_home_async;
-use codex_core::config::resolve_profile_v2_config_path;
 use codex_core::format_exec_policy_error_with_source;
 use codex_login::AuthConfig;
 use codex_login::default_client::set_default_client_residency_requirement;
@@ -108,12 +106,10 @@ const EXEC_LOG_TARGET: &str = module_path!();
 
 enum SessionMode<'a> {
     Fresh,
-    Verify,
     Resume { target: ResumeTarget<'a>, all: bool },
 }
 
 struct ExecRunArgs<'a> {
-    arg0_paths: Arg0DispatchPaths,
     cli_overrides: Vec<(String, codex_config::TomlValue)>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
@@ -130,7 +126,7 @@ struct ExecRunArgs<'a> {
     stderr_with_ansi: bool,
 }
 
-pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
+pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
     let Cli {
         command,
         strict_config,
@@ -150,7 +146,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     } = cli;
     let mode = match command.as_ref() {
         None => SessionMode::Fresh,
-        Some(ExecCommand::Verify { .. }) => SessionMode::Verify,
         Some(ExecCommand::Resume(args)) => SessionMode::Resume {
             target: ResumeTarget::from_args(args)?,
             all: args.all,
@@ -213,27 +208,20 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             std::process::exit(1);
         }
     };
-    let user_config_path = config_profile_v2
-        .as_ref()
-        .map(|profile_v2| resolve_profile_v2_config_path(&codex_home, profile_v2));
     let loader_overrides = LoaderOverrides {
-        user_config_path,
         user_config_profile: config_profile_v2,
         ignore_user_config,
         ignore_user_and_project_exec_policy_rules: ignore_rules,
-        ..Default::default()
     };
 
-    let bootstrap_config = load_bootstrap_config_or_exit(
+    let bootstrap_config_toml = load_bootstrap_config_or_exit(
         &codex_home,
-        Some(&config_cwd),
-        cli_kv_overrides.clone(),
+        config_cwd,
+        &cli_kv_overrides,
         loader_overrides.clone(),
         strict_config,
-        CloudConfigBundleLoader::default(),
     )
     .await;
-    let bootstrap_config_toml = &bootstrap_config.config_toml;
 
     let chatgpt_base_url = canonicalize_chatgpt_base_url(
         bootstrap_config_toml
@@ -266,7 +254,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         cwd: resolved_cwd,
         workspace_roots: None,
         service_tier: None,
-        codex_self_exe: arg0_paths.codex_self_exe.clone(),
         base_instructions: None,
         developer_instructions: None,
         personality: None,
@@ -286,18 +273,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             .build()
     };
     let config = build_config(overrides).await?;
-    if config.permissions.is_retrieval_fixture() {
-        if !matches!(mode, SessionMode::Fresh) {
-            anyhow::bail!("a retrieval fixture requires a fresh exec session");
-        }
-        // Give the offline study a positive admission receipt before any model call.
-        #[allow(clippy::print_stderr)]
-        if let Some(active) = config.permissions.active_permission_profile() {
-            eprintln!("Bound immutable retrieval corpus: {}", active.id);
-        } else {
-            anyhow::bail!("retrieval fixture has no active permission profile");
-        }
-    }
 
     #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -347,7 +322,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         set_parent_from_context(&exec_span, context);
     }
     let turn_result = run_exec_session(ExecRunArgs {
-        arg0_paths,
         cli_overrides: run_cli_overrides,
         loader_overrides: run_loader_overrides,
         strict_config,

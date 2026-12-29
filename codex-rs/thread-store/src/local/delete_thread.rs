@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::DeleteStageKind;
-use codex_rollout::remove_threads_name_entries;
 
 use super::LocalThreadStore;
 use crate::ThreadStoreError;
@@ -78,7 +77,7 @@ struct StagedRolloutFile {
 /// A rollback guard for one or more local thread rollout deletions.
 ///
 /// Dropping an uncommitted guard schedules restoration of every staged rollout. Committing keeps the rollout paths
-/// undiscoverable, then performs compatibility-index and recorder cleanup on a best-effort basis.
+/// undiscoverable, then retires the recorders and staged files on a best-effort basis.
 #[derive(Debug)]
 pub struct StagedThreadDelete<'a> {
     store: &'a LocalThreadStore,
@@ -244,17 +243,6 @@ impl StagedThreadDelete<'_> {
             }
             Err(error) => return Err(delete_recovery_error(error)),
         };
-        if let Err(err) = remove_threads_name_entries(
-            self.store.config.codex_home.as_path(),
-            &self.thread_ids,
-        )
-        .await
-        {
-            tracing::warn!(
-                "failed to delete thread name index entries after committing thread deletion: {err}"
-            );
-        }
-
         {
             let mut live_recorders = self.store.live_recorders.lock().await;
             for thread_id in &self.thread_ids {

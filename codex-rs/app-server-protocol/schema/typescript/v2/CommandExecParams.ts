@@ -23,9 +23,9 @@ command: Array<string>,
  * Must be at most 8192 UTF-8 bytes.
  *
  * Required for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`,
- * and follow-up `command/exec/write`, `command/exec/resize`, and
- * `command/exec/terminate` calls. When omitted, buffered execution gets an
- * internal id that is not exposed to the client.
+ * and follow-up `command/exec/write` and `command/exec/terminate` calls.
+ * When omitted, buffered execution gets an internal id that is not exposed
+ * to the client.
  */
 processId?: string | null,
 /**

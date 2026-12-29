@@ -34,23 +34,19 @@ fn serialized_bytes(value: &impl serde::Serialize) -> Option<usize> {
 }
 
 /// Retains definitions for the rollout writer lifetime. A later reference or
-/// delta can still name an older hash. Only the working snapshot is expanded
-/// on the ordinary writer path; inspection APIs materialize their results on
-/// demand without changing that path.
+/// delta can still name an older hash. Only the working snapshot is expanded.
 #[derive(Clone, Debug, Default)]
 pub struct ToolManifestDictionary {
     hashes: HashMap<String, usize>,
     history: Vec<StoredManifest>,
     current_hash: Option<String>,
     current: Option<(usize, Value)>,
-    inspected: std::sync::OnceLock<HashMap<String, Value>>,
 }
 
 #[derive(Clone, Debug)]
 struct StoredManifest {
     body: ManifestBody,
     depth: usize,
-    inspected: std::sync::OnceLock<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,28 +74,6 @@ impl PartialEq for ToolManifestDictionary {
 }
 
 impl ToolManifestDictionary {
-    pub fn manifests(&self) -> &HashMap<String, Value> {
-        self.inspected.get_or_init(|| {
-            self.hashes
-                .iter()
-                .map(|(hash, index)| (hash.clone(), self.resolved(*index).into_owned()))
-                .collect()
-        })
-    }
-
-    pub fn current_hash(&self) -> Option<&str> {
-        self.current_hash.as_deref()
-    }
-
-    pub fn manifest(&self, hash: &str) -> Option<&Value> {
-        let index = *self.hashes.get(hash)?;
-        let entry = &self.history[index];
-        Some(match &entry.body {
-            ManifestBody::Full(value) => value,
-            ManifestBody::Delta { .. } => entry.inspected.get_or_init(|| self.resolved(index).into_owned()),
-        })
-    }
-
     pub(crate) fn owned_manifest(&self, hash: &str) -> Option<Value> {
         self.hashes.get(hash).map(|index| self.resolved(*index).into_owned())
     }
@@ -113,9 +87,6 @@ impl ToolManifestDictionary {
                 break Cow::Borrowed(value);
             }
             let entry = &self.history[index];
-            if let Some(value) = entry.inspected.get() {
-                break Cow::Borrowed(value);
-            }
             match &entry.body {
                 ManifestBody::Full(value) => break Cow::Borrowed(value),
                 ManifestBody::Delta { base, added, removed } => {
@@ -163,11 +134,9 @@ impl ToolManifestDictionary {
         self.history.push(StoredManifest {
             body,
             depth,
-            inspected: std::sync::OnceLock::new(),
         });
         self.hashes.insert(hash.clone(), index);
         self.current_hash = Some(hash);
-        self.inspected.take();
     }
 
     /// Applies a persisted definition, delta, or reference.
@@ -265,8 +234,8 @@ impl ToolManifestDictionary {
                     .cmp(&right.collection)
                     .then(left.name.cmp(&right.name))
             });
-            // Decode the actual emitted delta. When a legacy full snapshot
-            // has a distinct key order, preserve the exact in-memory view.
+            // Decode the actual emitted delta. When a full snapshot has a
+            // distinct key order, preserve the exact in-memory view.
             let base_value = self.resolved(base);
             let stored = apply_delta(base_value.as_ref(), &delta.added, &delta.removed)
                 .ok()
@@ -311,9 +280,8 @@ fn conflicting_definition(hash: &str) -> String {
 }
 
 fn same_manifest_representation(left: &Value, right: &Value) -> bool {
-    // JSON object equality ignores key order, but persisted legacy definitions
-    // and later full snapshots can expose that order. Retain the previous
-    // replacement behavior when a definition differs only in key order.
+    // JSON object equality ignores key order, but full snapshots expose that
+    // order. A definition that differs only in key order is a new one.
     match (left, right) {
         (Value::Object(left), Value::Object(right)) => {
             left.len() == right.len()

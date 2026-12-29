@@ -111,7 +111,7 @@ impl Default for AppConfig {
     }
 }
 
-/// App/connector settings loaded from `config.toml`.
+/// App (connector) settings. KD4 stores them and returns them to clients.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppsConfigToml {

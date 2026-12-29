@@ -5,8 +5,6 @@ use std::path::PathBuf;
 use codex_utils_path_uri::PathUri;
 
 use crate::session::session::Session;
-use crate::session::turn_context::TurnEnvironment;
-use crate::tool_history::EvidenceAttribution;
 
 const PATCH_CONTENT_UNLIKE_LATEST_READ: &str =
     "has the same SHA-256 as this session's latest recorded read_file snapshot; the patch does not match that content";
@@ -19,7 +17,6 @@ const SOURCE_CHANGED_SINCE_LATEST_READ: &str =
 /// no file content to compare.
 pub(super) async fn read_snapshot_note(
     session: &Session,
-    environment: &TurnEnvironment,
     mismatches: &[codex_apply_patch::PatchContextMismatch],
 ) -> String {
     let mut targets = Vec::<(PathBuf, &str)>::new();
@@ -39,33 +36,20 @@ pub(super) async fn read_snapshot_note(
     if targets.is_empty() {
         return String::new();
     }
-    let paths = targets
-        .iter()
-        .map(|(path, _)| path.clone())
-        .collect::<Vec<_>>();
-    let status = session.clone_history().await.read_status_page(
-        &paths,
-        Some(&environment.environment_id),
-        &Default::default(),
-    );
-    let rows = status["paths"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let history = session.clone_history().await;
     let mut note = String::new();
-    for ((path, current), row) in targets.iter().zip(rows) {
-        // Snapshots are newest first; without recorded recency and source
-        // attribution, the first one is not known to be this file's latest.
-        let latest = &row["snapshots"][0];
-        let Some(read) = latest["source_sha256"].as_str() else {
+    for (path, current) in &targets {
+        // Without recorded recency and source attribution, the first read is
+        // not known to be this file's latest.
+        let Some(latest) = history
+            .recorded_reads(path)
+            .into_iter()
+            .next()
+            .filter(|read| read.attributed && read.observed.is_some())
+        else {
             continue;
         };
-        if latest["observation_recency"] != EvidenceAttribution::Recorded.as_str()
-            || latest["source_attribution"] != EvidenceAttribution::Recorded.as_str()
-        {
-            continue;
-        }
-        let finding = if read == *current {
+        let finding = if latest.source_sha256 == *current {
             PATCH_CONTENT_UNLIKE_LATEST_READ
         } else {
             SOURCE_CHANGED_SINCE_LATEST_READ

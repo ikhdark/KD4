@@ -16,22 +16,16 @@ pub use admission::ManagedRootReclaimFuture;
 pub use admission::ManagedRootReclaimHook;
 use admission::RootCustody;
 pub use admission::install_managed_root_admission_reclaimer;
-#[cfg(windows)]
 pub use native_operation::WINDOWS_PROCESS_OPERATION_TIMEOUT;
-#[cfg(windows)]
 pub(crate) use native_operation::WindowsOperation;
-#[cfg(windows)]
 pub(crate) use native_operation::run_windows_process_operation_before;
-#[cfg(windows)]
 use resume::nt_resume_process;
-#[cfg(windows)]
 use resume::resume_process;
 
 const MANAGED_PROCESS_LOG_TARGET: &str = module_path!();
 
 /// Creation flag used when Job membership must be established before any
 /// child code is allowed to run.
-#[cfg(windows)]
 pub const WINDOWS_CREATE_SUSPENDED: u32 = winapi::um::winbase::CREATE_SUSPENDED;
 
 /// Admission and containment owner for one managed root process tree.
@@ -40,18 +34,15 @@ pub const WINDOWS_CREATE_SUSPENDED: u32 = winapi::um::winbase::CREATE_SUSPENDED;
 /// Object also owns every descendant in the tree.
 pub struct ManagedRootProcess {
     admission: AdmissionReservation,
-    #[cfg(windows)]
     job: Arc<crate::win::JobObject>,
 }
 
 impl ManagedRootProcess {
     /// Open a normally running Windows root by PID and attach it to the Job.
-    #[cfg(windows)]
     pub fn attach(&self, pid: u32) -> io::Result<()> {
         self.attach_with_access(pid, 0).map(drop)
     }
 
-    #[cfg(windows)]
     fn attach_with_access(
         &self,
         pid: u32,
@@ -88,12 +79,10 @@ impl ManagedRootProcess {
     /// Attach a `CREATE_SUSPENDED` child to the Job and then resume all of its
     /// threads. Prefer resuming through the process handle; fall back to thread
     /// enumeration when the optional native API is unavailable or fails.
-    #[cfg(windows)]
     pub fn attach_and_resume(&self, pid: u32) -> io::Result<()> {
         self.attach_and_resume_checked(pid, || Ok(()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn attach_and_resume_checked(
         &self,
         pid: u32,
@@ -107,51 +96,47 @@ impl ManagedRootProcess {
     }
 
     /// Bind the observation only after successful attachment of a suspended root.
-    #[cfg(windows)]
     pub fn bind_contained_root(&self, root: &crate::process_observation::ObservedProcess) {
         self.job.bind_contained_root(root);
     }
 
-    #[cfg(windows)]
     pub fn terminate(&self) -> io::Result<()> {
         self.job.terminate()
     }
 
     /// Request tree termination and check native accounting once. An
     /// incomplete job remains owned for a later reconciliation step.
-    #[cfg(windows)]
     pub(crate) fn try_terminate(&self) -> io::Result<bool> {
         self.job.try_terminate()
     }
 
-    #[cfg(windows)]
     pub(crate) fn tree_is_empty(&self) -> io::Result<bool> {
         self.job.active_process_count().map(|count| count == 0)
     }
 
-    #[cfg(windows)]
     pub(crate) fn usage(&self) -> Option<crate::process::TreeUsage> {
         self.job.usage()
     }
 
-    #[cfg(windows)]
+    /// Only a launch that somebody observes needs to know what it starts.
+    pub(crate) fn watch_programs(&self) -> Option<Arc<crate::JobPrograms>> {
+        crate::process_observation::ProcessObservationContext::current().and_then(|_| self.job.watch_programs())
+    }
+
     pub(crate) fn replay_job(&self) -> Arc<crate::JobObject> {
         let job = Arc::clone(&self.job);
         self.admission.observe(RootCustody::ReplayControlCloned);
         job
     }
 
-    #[cfg(windows)]
     pub(crate) fn conpty_job(&self) -> Arc<crate::JobObject> {
         Arc::clone(&self.job)
     }
 
-    #[cfg(windows)]
     pub(crate) fn mark_conpty_contained(&self) {
         self.admission.observe(RootCustody::Contained);
     }
 
-    #[cfg(windows)]
     pub(crate) fn reconcile_unstarted_conpty(self: &Arc<Self>, mut child: crate::win::WinChild) {
         use portable_pty::Child;
         use winapi::um::processthreadsapi::TerminateProcess;
@@ -161,7 +146,6 @@ impl ManagedRootProcess {
         let mut root_reaped = false;
         let mut job_empty = false;
         crate::process::retain_process_reconciliation(
-            "codex-failed-conpty-spawn-cleanup",
             move || {
                 if !job_empty {
                     match owner.try_terminate() {
@@ -194,7 +178,6 @@ impl ManagedRootProcess {
     /// The caller waits at most five seconds. The cleanup task continues owning
     /// the child and admission slot until the native wait completes, including
     /// when the caller is cancelled or both termination operations fail.
-    #[cfg(windows)]
     pub fn cleanup_after_failed_attach(
         self,
         child: tokio::process::Child,
@@ -204,7 +187,6 @@ impl ManagedRootProcess {
 
     /// Terminate a contained process tree and retain its admission until reaped.
     /// The caller has the same five-second limit as failed-attachment cleanup.
-    #[cfg(windows)]
     pub fn terminate_and_reap(
         self,
         child: tokio::process::Child,
@@ -215,7 +197,6 @@ impl ManagedRootProcess {
     /// Transfer an observed child to retained cleanup. Pass `attached = true`
     /// only after successful Job attachment. The five-second caller result is
     /// separate from the root-only observation written when the child is reaped.
-    #[cfg(windows)]
     pub fn cleanup_observed_child(
         self,
         child: tokio::process::Child,
@@ -225,7 +206,6 @@ impl ManagedRootProcess {
         self.cleanup_child(child, !attached, Some(observation))
     }
 
-    #[cfg(windows)]
     fn cleanup_child(
         self,
         mut child: tokio::process::Child,
@@ -246,7 +226,6 @@ impl ManagedRootProcess {
         // does not lose custody. The runtime-independent owner retries one
         // finite native cleanup step at a time.
         crate::process::retain_process_reconciliation(
-            "codex-failed-spawn-cleanup",
             move || {
                 let Some(managed) = &owner else {
                     return Ok(());
@@ -317,7 +296,6 @@ impl ManagedRootProcess {
         }
     }
 
-    #[cfg(windows)]
     pub fn preserve_descendants(&self) -> io::Result<()> {
         // Callers take this path only after obtaining the root's exit status.
         self.admission.observe(RootCustody::RootExited);
@@ -325,7 +303,6 @@ impl ManagedRootProcess {
     }
 }
 
-#[cfg(windows)]
 impl crate::process::ChildTerminator for ManagedRootProcess {
     fn kill(&mut self) -> io::Result<()> {
         self.terminate()

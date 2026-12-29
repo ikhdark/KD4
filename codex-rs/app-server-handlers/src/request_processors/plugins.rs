@@ -58,7 +58,7 @@ use sharing::share_context_for_source;
 const LOG_TARGET: &str = module_path!();
 
 fn plugin_service_config(config: &Config) -> RemotePluginServiceConfig {
-    RemotePluginServiceConfig::new(config.chatgpt_base_url.clone(), config.http_client_factory())
+    RemotePluginServiceConfig::new(config.chatgpt_base_url.clone())
 }
 
 #[derive(Clone)]
@@ -238,16 +238,17 @@ impl PluginRequestProcessor {
             remote_marketplace_name,
             plugin_name,
         } = params;
-        let read_source = match (marketplace_path, remote_marketplace_name) {
-            (Some(marketplace_path), None) => Ok(marketplace_path),
-            (None, Some(remote_marketplace_name)) => Err(remote_marketplace_name),
+        let local_marketplace = match (marketplace_path, remote_marketplace_name) {
+            (Some(marketplace_path), None) => Some(marketplace_path),
+            // The plugin id alone names a remote plugin; its detail says which marketplace owns it.
+            (None, Some(_)) => None,
             (Some(_), Some(_)) | (None, None) => {
                 return Err(invalid_request(
                     "plugin/read requires exactly one of marketplacePath or remoteMarketplaceName",
                 ));
             }
         };
-        let config_cwd = read_source.as_ref().ok().and_then(|marketplace_path| {
+        let config_cwd = local_marketplace.as_ref().and_then(|marketplace_path| {
             marketplace_path.as_path().parent().map(Path::to_path_buf)
         });
 
@@ -256,8 +257,8 @@ impl PluginRequestProcessor {
         let auth = self.auth_manager.auth().await;
         plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
 
-        let (mut plugin, capability_warnings) = match read_source {
-            Ok(marketplace_path) => {
+        let (mut plugin, capability_warnings) = match local_marketplace {
+            Some(marketplace_path) => {
                 let request = PluginReadRequest {
                     plugin_name,
                     marketplace_path,
@@ -357,13 +358,12 @@ impl PluginRequestProcessor {
                 let warnings = outcome.plugin.capability_warnings;
                 (plugin, (!warnings.is_empty()).then_some(warnings))
             }
-            Err(remote_marketplace_name) => {
+            None => {
                 let remote_plugin_service_config = plugin_service_config(&config);
                 validate_remote_plugin_id(&plugin_name)?;
                 let remote_detail = codex_core_plugins::remote::fetch_remote_plugin_detail(
                     &remote_plugin_service_config,
                     auth.as_ref(),
-                    &remote_marketplace_name,
                     &plugin_name,
                 )
                 .await
@@ -422,7 +422,7 @@ async fn load_plugin_app_summaries(
         Ok(connectors) => connectors,
         Err(err) => {
             warn!("failed to load app metadata for plugin/read: {err:#}");
-            connectors::list_cached_connector_directory(config, &[])
+            connectors::list_cached_connector_directory(config)
                 .await
                 .unwrap_or_default()
         }

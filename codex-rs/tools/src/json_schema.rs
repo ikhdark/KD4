@@ -180,14 +180,6 @@ impl JsonSchema {
         }
     }
 
-    pub fn all_of(variants: Vec<JsonSchema>, description: Option<String>) -> Self {
-        Self {
-            description,
-            all_of: Some(variants),
-            ..Default::default()
-        }
-    }
-
     pub fn boolean(description: Option<String>) -> Self {
         Self::typed(JsonSchemaPrimitiveType::Boolean, description)
     }
@@ -199,10 +191,6 @@ impl JsonSchema {
     pub fn with_encrypted(mut self) -> Self {
         self.encrypted = Some(true);
         self
-    }
-
-    pub fn number(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::Number, description)
     }
 
     pub fn integer(description: Option<String>) -> Self {

@@ -20,10 +20,5 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync"] }
-tokio-util = { workspace = true, features = ["rt"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
+tokio-util = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_System_Performance"] }

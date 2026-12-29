@@ -1,19 +1,16 @@
 //! Owns which contributed context fits the budget, and what stands in for the rest.
 
 use codex_context_fragments::ModelContextBudget;
-use codex_extension_api::PromptFragment;
-use codex_extension_api::PromptSlot;
 use codex_protocol::protocol::ContextFragmentDigest;
 
 use super::RenderedFragment;
 use super::rendered_context_contribution_bytes;
+use super::PromptSlot;
 use super::take_prompt_fragment_with_identity;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 const RECOVERY_UNAVAILABLE: &str = "Recovery unavailable:";
-const POLICY_INCOMPLETE: &str =
-    "Required policy INCOMPLETE: no policy excerpt was admitted. Do not proceed with actions requiring it until recovered in full.";
 const CONTRIBUTION_INCOMPLETE: &str =
     "Context contribution INCOMPLETE: the producer still returned this source, but its body exceeded the admission budget. This is not a source removal. Recover it before relying on its contents.";
 
@@ -23,7 +20,7 @@ impl Session {
         turn_context: &TurnContext,
         retention_digests: Option<&[ContextFragmentDigest]>,
         retained_contributions: Vec<RenderedFragment>,
-        contributions: Vec<(String, usize, PromptFragment)>,
+        contributions: Vec<(String, usize, String)>,
     ) -> Vec<RenderedFragment> {
         let mut extension_context_budget = ModelContextBudget::default();
         for (_, slot, text) in &retained_contributions {
@@ -37,37 +34,29 @@ impl Session {
         }
         let mut rendered_turn_context_fragments = retained_contributions;
         for (key, index, fragment) in contributions {
-            let policy = fragment.slot() == PromptSlot::DeveloperPolicy;
             let admitted = take_prompt_fragment_with_identity(
-                fragment.clone(),
+                &fragment,
                 &mut extension_context_budget,
                 &turn_context.sub_id,
                 index,
             );
             let admitted = if admitted.is_none()
-                && (policy
-                    || retention_digests
-                        .into_iter()
-                        .flatten()
-                        .any(|digest| digest.key == key))
+                && retention_digests
+                    .into_iter()
+                    .flatten()
+                    .any(|digest| digest.key == key)
             {
-                let source = if policy { "extension_policy" } else { "extension_context" };
                 let body = serde_json::json!([{
-                    "role": if fragment.slot() == PromptSlot::ContextualUser { "user" } else { "developer" },
-                    "producer": key, "text": fragment.text(),
+                    "role": "developer",
+                    "producer": key, "text": fragment,
                 }]);
-                let recovery = match self.retain_context_source(source, body).await {
+                let recovery = match self.retain_context_source("extension_context", body).await {
                     Ok(recovery) => recovery.to_string(),
                     Err(error) => format!("{RECOVERY_UNAVAILABLE} {error}"),
                 };
-                let incomplete = if policy { POLICY_INCOMPLETE } else { CONTRIBUTION_INCOMPLETE };
-                let notice = format!("{incomplete} {recovery}");
+                let notice = format!("{CONTRIBUTION_INCOMPLETE} {recovery}");
                 Some((
-                    if fragment.slot() == PromptSlot::ContextualUser {
-                        PromptSlot::ContextualUser
-                    } else {
-                        PromptSlot::SeparateDeveloper
-                    },
+                    PromptSlot::SeparateDeveloper,
                     crate::stable_context::turn_contribution_text(index, &notice),
                 ))
             } else {

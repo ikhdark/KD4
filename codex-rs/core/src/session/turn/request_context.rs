@@ -20,9 +20,9 @@ use crate::tools::ToolRouter;
 use codex_conversation::context_manager::TURN_ADVICE_ITEM_ID_BASE;
 
 const RECONCILE_OPEN_CHECKLIST: &str =
-    "Reconcile with the accepted input, not the superseded decision.";
-const PENDING_COLLECTIONS_OWNERSHIP: &str =
-    "Keep the original owners; a pending collection does not establish a live process.";
+    "Change the plan only where the user's latest message changes the work.";
+const UNCOLLECTED_COMMANDS: &str =
+    "They may still run or have ended. Do not start them again; their results arrive by themselves.";
 const MCP_CATALOG_UNAVAILABLE: &str = concat!(
     "The MCP tool catalog was temporarily unavailable when this notice was recorded. ",
     "This does not mean no MCP tools are configured and is not evidence of availability on later requests. ",
@@ -185,7 +185,7 @@ pub(super) async fn record_sampling_interventions(
     use codex_verification::intervention::Notice;
     let prior = execution.plan_snapshot().filter(|plan| plan.has_steps
         && !plan.obligations.unresolved.is_empty());
-    turn.interventions.pending_work(prior.is_some(), execution.has_pending_command_collections());
+    turn.interventions.pending_work(prior.is_some(), execution.has_running_commands());
     let notices = turn.interventions.take_notices(
         std::time::Instant::now(),
         codex_verification::intervention::Sampling {
@@ -200,14 +200,14 @@ pub(super) async fn record_sampling_interventions(
     if notices.contains(&Notice::UserSteering) {
         if let Some(plan) = prior {
             text.push_str(&format!(
-                "\nOpen checklist revision {}: {} unresolved, {} stale check bindings. {RECONCILE_OPEN_CHECKLIST}",
-                plan.revision, plan.obligations.unresolved.len(), plan.stale_validation_ids.len(),
+                "\nThe plan at revision {} has {} open items. {RECONCILE_OPEN_CHECKLIST}",
+                plan.revision, plan.obligations.unresolved.len(),
             ));
         }
-        let pending = execution.pending_command_process_ids();
+        let pending = execution.running_command_ids();
         if !pending.is_empty() {
             text.push_str(&format!(
-                "\n{} pending collections (first process IDs: {:?}). {PENDING_COLLECTIONS_OWNERSHIP}",
+                "\nCommands whose final result you have not received: {} (first session_id values: {:?}). {UNCOLLECTED_COMMANDS}",
                 pending.len(), &pending[..pending.len().min(8)],
             ));
         }
@@ -237,7 +237,6 @@ pub(super) async fn record_sampling_interventions(
 pub(super) async fn record_sampling_notices(
     sess: &Session,
     turn: &TurnContext,
-    sampled_plan: Option<&crate::plan_store::PlanSamplingRevision>,
     mcp_snapshot: &McpToolSnapshot,
     admission: LogicalGenerationAdmission,
     budget: LogicalGenerationBudget,
@@ -257,22 +256,6 @@ pub(super) async fn record_sampling_notices(
     };
     if let Some(update) = availability {
         record_context_notice_if_changed(sess, turn, MCP_CATALOG_AVAILABILITY, update).await?;
-    }
-    // Host plan changes have no tool response. Use the same immutable
-    // sampling fence as update_plan; the durable delta remains rollout-only.
-    if let Some(plan) = sampled_plan
-        && plan.has_host_pins()
-    {
-        let history = sess.clone_history().await;
-        let marker = crate::plan_store::PlanSamplingRevision::HOST_PIN_MARKER;
-        if let Some(receipt) = plan.host_pin_receipt(history.raw_items())
-            && let Some(item) = context_notice_item_if_changed(
-                history.raw_items(), marker, ContextNoticeUpdate::Upsert(&receipt),
-            )
-        {
-            drop(history);
-            sess.record_conversation_items(turn, &[item]).await?;
-        }
     }
     // Root scope comes from the actual request and configured instructions, not
     // keyword matches in quotations, prohibitions, reports or rejected input.

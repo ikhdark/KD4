@@ -4,12 +4,6 @@ This is a diagnostic channel, never a validation or trust channel.
 
 ## Ownership and boundaries
 
-* The validation handler classifies the resolved direct program with the
-  managed-lane parser, after preflight. `cargo_admission` records reservation
-  outcome at that gate, not authorization, launch, a repair proof or reuse.
-  Refused means no permit, not necessarily unchanged inputs. The owner alone
-  identifies an interruption retry. Earlier refusals and shell descendants
-  aren't in this population.
 * The local unified pipe observer creates a fresh pagefile section while the
   requested Windows root is suspended. The PID addresses the section only;
   identity is the observed root instance plus dispatch execution ID, thread,
@@ -29,7 +23,7 @@ This is a diagnostic channel, never a validation or trust channel.
   need not be in timestamp order. Unit is a keyed, invocation-local hash of
   the interned unit, never an address or a cross-build key. Zero in unused
   fields is padding. No compiler command text, env values, URLs or bodies.
-* The confirmed-exit path in `core/src/unified_exec/async_watcher.rs` consumes
+* The confirmed-exit path in `core/src/unified_exec/command_end.rs` consumes
   slots once, before publishing command End. Missing writer, partial slots,
   count mismatch, unknown version/kind, open job, lost terminal or saturated
   detail must not be interpreted as successful zero work. Crashing the host
@@ -37,7 +31,7 @@ This is a diagnostic channel, never a validation or trust channel.
   admission/creation, not an inferred total of all intentions.
 * `trace.channel_status` distinguishes an unavailable mapping (`unavailable`),
   an observed mapping without a writer (`unclaimed`), and a writer claim
-  (`claimed`). Older traces lack this field. A claim alone does not prove coverage.
+  (`claimed`). A claim alone does not prove coverage.
 * SessionDiagnostics schema 1 observations use kind `cargo_execution`, data
   containing `trace`, process status, host duration when known, and command
   correlation. Ordinary recorder encoding uses the native inline cutoff,

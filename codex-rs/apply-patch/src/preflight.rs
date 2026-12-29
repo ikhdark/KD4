@@ -51,7 +51,7 @@ pub async fn verify_apply_patch_args(
         ..
     } = args;
     let (endpoints, mut conflicts) =
-        resolve_mutation_endpoints(&hunks, &revision_guards, cwd, fs, &|| false).await?;
+        resolve_mutation_endpoints(&hunks, &revision_guards, cwd, fs).await?;
     let MutationEndpoints { previous_updates, bound, .. } = &endpoints;
     let validation = validate_revision_guards_interruptible(
         &revision_guards, bound, cwd, fs, &|| false,

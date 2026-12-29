@@ -44,7 +44,6 @@ pub(super) struct DispatchTask {
     pub(super) model_issued: bool,
     pub(super) direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
     pub(super) workspace_evidence_baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
-    pub(super) admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
 }
 
 /// The accepted call, with what was fixed about it before the task started.
@@ -68,9 +67,7 @@ impl DispatchTask {
     ) -> Result<AnyToolResult, FunctionCallError> {
         let Self { runtime: ToolCallRuntime { session, step_context, tracker, .. }, router, timing, .. } = &self;
         let turn = &step_context.turn;
-        let dispatch_tool_name = accepted.call.tool_name.name.clone();
-        // Reserve before hooks or any workspace gate; cancellation drops the permit.
-        drop(session.services.elicitations.reserve_dispatch().await);
+        let dispatch_tool_name = accepted.call.tool_name.to_string();
         let mut input = self
             .settle_dispatch_input(
                 accepted.call,
@@ -83,19 +80,19 @@ impl DispatchTask {
             .then(|| input.workspace_admission_classification.source_dependencies.clone());
         let claim = self
             .claim_workspace_lease(
-                &mut input,
+                &input,
                 accepted.supports_parallel,
                 accepted.workspace_capable,
             )
             .await;
         let passive_poll = claim.passive_poll;
-        self.publish_read_only_command(claim.command_access, &input.evidence_call.call_id).await;
+        self.publish_access(claim.command_access, &input.evidence_call).await;
         let mut gate_guard = match self
             .admit_to_handler(
                 claim.admission,
                 claim.hook_lease.as_ref(),
                 claim.bypass_outer_gate,
-                &mut input,
+                &input,
                 accepted.deadline_gate,
             )
             .await?
@@ -111,7 +108,6 @@ impl DispatchTask {
             .record_tool_gate_admitted(dispatch_tool_name.as_str());
         crate::session::turn::reconcile_turn_progress_event(
             &turn.turn_timing_state,
-            1,
             "tool request admitted",
         );
         let _model_tool_gate_timing_guard =
@@ -130,22 +126,16 @@ impl DispatchTask {
 
         // Keep the handler future out of every task-local/join wrapper's
         // inline state; large handler variants otherwise exhaust a worker stack.
-        let Some(pending_dispatch) = input.pending_dispatch.take() else {
-            unreachable!("dispatch reservation missing");
-        };
-        let dispatch = Box::pin(crate::elicitation::scope_pending_dispatch(
-            pending_dispatch,
-            router.dispatch_tool_call_with_terminal_outcome(
-                Arc::clone(session),
-                Arc::clone(step_context),
-                self.invocation_cancellation_token.clone(),
-                Arc::clone(tracker),
-                input.evidence_call.clone(),
-                input.hook_notice.take(),
-                accepted.deferred_name,
-                self.source.clone(),
-                Arc::clone(&self.dispatch_state),
-            ),
+        let dispatch = Box::pin(router.dispatch_tool_call_with_terminal_outcome(
+            Arc::clone(session),
+            Arc::clone(step_context),
+            self.invocation_cancellation_token.clone(),
+            Arc::clone(tracker),
+            input.evidence_call.clone(),
+            input.hook_notice.take(),
+            accepted.deferred_name,
+            self.source.clone(),
+            Arc::clone(&self.dispatch_state),
         ))
         .instrument(self.dispatch_span.clone());
         let dispatch = HOOK_WORKSPACE_LEASE.scope(claim.hook_lease, dispatch);
@@ -162,20 +152,12 @@ impl DispatchTask {
         // Both futures stay owned by the supervised dispatch. The
         // repository lease still precedes capture, and opted-in handlers
         // wait at their read/effect boundary, not before pure preparation.
-        let (prefetched_workspace_evidence, mut result) =
-            if overlap_baseline && !passive_poll {
+        let (baseline_admitted, mut result) =
+            if overlap_baseline {
                 tokio::join!(baseline_capture, dispatch)
             } else {
-                let baseline = baseline_capture.await;
-                if passive_poll {
-                    // Retain admission ordering, not a claim that later process
-                    // output observes this epoch. Its evidence stays unverified.
-                    drop(gate_guard.take());
-                }
-                (baseline, dispatch.await)
+                (baseline_capture.await, dispatch.await)
             };
-        let evidence_revision_before =
-            prefetched_workspace_evidence.map(|(baseline, _)| baseline);
         timing.mark_output_collected();
         if self.dispatch_state.is_aborted() {
             return result;
@@ -188,7 +170,7 @@ impl DispatchTask {
         self.settle_workspace_evidence(
             &input,
             &mut result,
-            evidence_revision_before,
+            baseline_admitted,
             passive_poll,
             &mut gate_guard,
             accepted.history_gate_slot,

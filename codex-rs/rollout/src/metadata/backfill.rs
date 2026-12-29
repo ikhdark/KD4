@@ -3,7 +3,6 @@
 mod claim_end;
 pub(super) mod discovery;
 pub(super) mod lease_heartbeat;
-mod legacy_names;
 pub(super) mod memo;
 mod pass_metrics;
 mod progress;
@@ -11,7 +10,6 @@ mod read_ahead;
 pub(super) mod rollout_read;
 mod rollout_settlement;
 
-use codex_state::BackfillState;
 use codex_state::BackfillStatus;
 use codex_state::DB_METRIC_BACKFILL_DURATION_MS;
 use std::collections::HashSet;
@@ -30,7 +28,6 @@ use super::BackfillReadStop;
 use crate::metadata::backfill::memo::PassRemainder;
 use super::apply_backfill_memo_updates;
 use claim_end::end_claim;
-use legacy_names::refresh_legacy_names;
 use pass_metrics::finish_backfill_timer;
 use pass_metrics::report_pass;
 use progress::PassProgress;
@@ -79,10 +76,9 @@ struct BackfillPass<'a> {
 pub(crate) async fn backfill_sessions_until(
     runtime: &codex_state::StateRuntime,
     codex_home: &Path,
-    backfill_lease_seconds: i64,
     memo: &mut BackfillMemo,
     stop_at: tokio::time::Instant,
-) -> BackfillPassReport {
+) {
     let read_scope = BackfillReadScope(BackfillReadStop {
         runtime: Some(runtime.clone()),
         abandoned: Arc::new(AtomicBool::new(false)),
@@ -93,7 +89,7 @@ pub(crate) async fn backfill_sessions_until(
     let metric_client = codex_otel::global();
     let timer = metric_client
         .as_ref()
-        .and_then(|otel| otel.start_timer(DB_METRIC_BACKFILL_DURATION_MS, &[]).ok());
+        .and_then(|otel| otel.start_timer(DB_METRIC_BACKFILL_DURATION_MS).ok());
     let finish_early = |timer: Option<codex_otel::Timer>| async move {
         if let Some(timer) = timer {
             let _ = tokio::task::spawn_blocking(move || {
@@ -101,22 +97,21 @@ pub(crate) async fn backfill_sessions_until(
             })
             .await;
         }
-        BackfillPassReport::default()
     };
-    let backfill_state = match runtime.get_backfill_state().await {
-        Ok(state) => state,
+    let already_complete = match runtime.get_backfill_state().await {
+        Ok(state) => state.status == BackfillStatus::Complete,
         Err(err) => {
             warn!(target: super::LOG_TARGET,
                 "{BACKFILL_STATE_UNREADABLE} {}: {err}",
                 codex_home.display()
             );
-            BackfillState::default()
+            false
         }
     };
-    if backfill_state.status == BackfillStatus::Complete {
+    if already_complete {
         return finish_early(timer).await;
     }
-    let claim = match runtime.claim_backfill(backfill_lease_seconds).await {
+    let claim = match runtime.claim_backfill(BACKFILL_LEASE_SECONDS).await {
         Ok(Some(claim)) => claim,
         Ok(None) => {
             info!(target: super::LOG_TARGET, "state db backfill already running at {}; skipping duplicate worker", codex_home.display());
@@ -133,14 +128,8 @@ pub(crate) async fn backfill_sessions_until(
     let heartbeat = BackfillHeartbeat::start(
         runtime.clone(),
         claim.clone(),
-        backfill_lease_seconds,
         read_scope.0.clone(),
     );
-    let backfill_state = BackfillState {
-        status: BackfillStatus::Running,
-        last_watermark: claim.last_watermark.clone(),
-        ..Default::default()
-    };
     let pass = BackfillPass { runtime, codex_home, claim: &claim, limit };
 
     let discovery = match &mut memo.discovery {
@@ -182,19 +171,15 @@ pub(crate) async fn backfill_sessions_until(
         memo.entries
             .retain(|path, _| discovered.contains(path.as_path()));
     }
-    if let Some(last_watermark) = backfill_state.last_watermark.as_deref() {
+    if let Some(last_watermark) = claim.last_watermark.as_deref() {
         rollout_paths.retain(|entry| entry.watermark.as_str() > last_watermark);
     }
 
-    let mut progress = PassProgress::resume_from(backfill_state.last_watermark.clone());
+    let mut progress = PassProgress::resume_from(claim.last_watermark.clone());
     let parallelism = std::thread::available_parallelism()
         .map_or(2, |threads| threads.get() / 2)
         .clamp(2, MAX_CONCURRENT_BACKFILL_READS);
     'batches: for batch in rollout_paths.chunks(BACKFILL_BATCH_SIZE) {
-        let Some(legacy_names) = refresh_legacy_names(pass, batch).await else {
-            progress.unresolved_failures = true;
-            break 'batches;
-        };
         {
             // Reading is independent per rollout and dominates a pass. Results
             // still apply strictly in watermark order below.
@@ -226,7 +211,7 @@ pub(crate) async fn backfill_sessions_until(
                         break 'batches;
                     }
                 };
-                if settle_read(pass, &mut progress, rollout, read, &legacy_names, metric_client.as_ref())
+                if settle_read(pass, &mut progress, rollout, read, metric_client.as_ref())
                     .await
                     .is_break()
                 {
@@ -259,16 +244,12 @@ pub(crate) async fn backfill_sessions_until(
     }
     progress.stopped |= read_scope.0.requested();
     end_claim(pass, heartbeat, &mut progress).await;
-    let PassProgress { stats, report, payload_gaps, unresolved_failures, stopped, .. } = progress;
-    // Provisional rows are usable for listing, not proof of complete lineage.
-    if !stopped && payload_gaps != memo.reported_payload_gaps {
-        memo.reported_payload_gaps = payload_gaps;
-        if payload_gaps > 0 {
-            warn!(target: super::LOG_TARGET,
-                "{payload_gaps} rollouts at {} have unreadable session metadata payloads; rows are provisional and thread index coverage remains uncertified",
-                codex_home.display()
-            );
-        }
+    let PassProgress { stats, report, unresolved_failures, stopped, .. } = progress;
+    let unreadable_rollouts = memo.unreadable_rollouts();
+    let unreadable = unreadable_rollouts.len();
+    for rollout in runtime.publish_unreadable_rollouts(unreadable_rollouts) {
+        warn!(target: super::LOG_TARGET, path = %rollout.path.display(), cause = rollout.cause,
+            "the thread index leaves out an unreadable rollout");
     }
     memo.last_pass = Some(if stopped {
         PassRemainder::Stopped
@@ -278,8 +259,7 @@ pub(crate) async fn backfill_sessions_until(
         PassRemainder::Settled
     });
 
-    report_pass(metric_client, timer, stats, report, payload_gaps).await;
-    report
+    report_pass(metric_client, timer, stats, report, unreadable).await;
 }
 
 /// The lease normally outlives a bounded pass. Keep it live while that pass owns
@@ -291,6 +271,6 @@ pub(crate) const BACKFILL_LEASE_SECONDS: i64 = 30;
 pub(crate) struct BackfillPassReport {
     /// Rollouts whose history this pass read.
     pub(crate) extracted: usize,
-    /// Rollouts whose earlier outcome was kept because nothing it read changed.
+    /// Rollouts whose earlier outcome was kept because the file did not change.
     pub(crate) unchanged: usize,
 }

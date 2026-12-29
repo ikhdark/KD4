@@ -13,21 +13,23 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::protocol::v2::legacy_sandbox::LegacySandboxPolicy;
+use crate::protocol::v2::client_sandbox::ClientSandboxPolicy;
 use super::super::ActivePermissionProfile;
 use super::super::ApprovalsReviewer;
 use super::super::AskForApproval;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[ts(export_to = "v2/")]
-pub struct LegacyCollaborationMode {
+#[schemars(rename = "LegacyCollaborationMode")]
+#[ts(export_to = "v2/", rename = "LegacyCollaborationMode")]
+pub struct ClientCollaborationMode {
     pub mode: super::super::ModeKind,
-    pub settings: LegacyCollaborationSettings,
+    pub settings: ClientCollaborationSettings,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[ts(export_to = "v2/")]
-pub struct LegacyCollaborationSettings {
+#[schemars(rename = "LegacyCollaborationSettings")]
+#[ts(export_to = "v2/", rename = "LegacyCollaborationSettings")]
+pub struct ClientCollaborationSettings {
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub developer_instructions: Option<String>,
@@ -96,10 +98,10 @@ pub struct ThreadSettings {
     pub approvals_reviewer: ApprovalsReviewer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub sandbox_policy: Option<LegacySandboxPolicy>,
+    pub sandbox_policy: Option<ClientSandboxPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub collaboration_mode: Option<LegacyCollaborationMode>,
+    pub collaboration_mode: Option<ClientCollaborationMode>,
     /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     pub active_permission_profile: Option<ActivePermissionProfile>,

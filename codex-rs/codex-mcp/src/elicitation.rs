@@ -14,8 +14,6 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use crate::mcp::McpPermissionPromptAutoApproveContext;
-use crate::mcp::mcp_permission_prompt_is_auto_approved;
 use crate::rmcp_client::NoExternalSchemaRetrieval;
 use anyhow::Context;
 use anyhow::Result;
@@ -24,7 +22,6 @@ use async_channel::Sender;
 use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::approvals::ElicitationRequestEvent;
 use codex_protocol::mcp::RequestId as ProtocolRequestId;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
@@ -239,22 +236,20 @@ impl ElicitationRequestRouter {
 pub(crate) struct ElicitationRequestManager {
     router: ElicitationRequestRouter,
     pub(crate) approval_policy: Arc<StdMutex<AskForApproval>>,
-    pub(crate) permission_profile: Arc<StdMutex<PermissionProfile>>,
     auto_deny: Arc<StdMutex<bool>>,
+    /// None in a manager without a session.
     lifecycle: Option<ElicitationLifecycle>,
 }
 
 impl ElicitationRequestManager {
     pub(crate) fn new(
         approval_policy: AskForApproval,
-        permission_profile: PermissionProfile,
         lifecycle: Option<ElicitationLifecycle>,
         router: ElicitationRequestRouter,
     ) -> Self {
         Self {
             router,
             approval_policy: Arc::new(StdMutex::new(approval_policy)),
-            permission_profile: Arc::new(StdMutex::new(permission_profile)),
             auto_deny: Arc::new(StdMutex::new(false)),
             lifecycle,
         }
@@ -304,7 +299,6 @@ impl ElicitationRequestManager {
     ) -> SendElicitation {
         let router = self.router.clone();
         let approval_policy = self.approval_policy.clone();
-        let permission_profile = self.permission_profile.clone();
         let auto_deny = self.auto_deny.clone();
         let lifecycle = self.lifecycle.clone();
         Box::new(move |_id, elicitation| {
@@ -312,7 +306,6 @@ impl ElicitationRequestManager {
             let tx_event = tx_event.clone();
             let server_name = server_name.clone();
             let approval_policy = approval_policy.clone();
-            let permission_profile = permission_profile.clone();
             let auto_deny = auto_deny.clone();
             let lifecycle = lifecycle.clone();
             async move {
@@ -332,15 +325,10 @@ impl ElicitationRequestManager {
                     .lock()
                     .map(|policy| *policy)
                     .unwrap_or(AskForApproval::Never);
-                let permission_profile = permission_profile
-                    .lock()
-                    .map(|profile| profile.clone())
-                    .unwrap_or_default();
-                let auto_accept = mcp_permission_prompt_is_auto_approved(
-                    approval_policy,
-                    &permission_profile,
-                    McpPermissionPromptAutoApproveContext::default(),
-                ) && can_auto_accept_elicitation(&elicitation);
+                // Only a session may accept for its user. A status or resource read has none.
+                let auto_accept = approval_policy == AskForApproval::Never
+                    && lifecycle.is_some()
+                    && can_auto_accept_elicitation(&elicitation);
                 if !auto_accept && elicitation_is_rejected_by_policy(approval_policy) {
                     return Ok(ElicitationResponse {
                         action: ElicitationAction::Decline,

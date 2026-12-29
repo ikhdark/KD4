@@ -17,24 +17,12 @@ use crate::tool_history::ToolHistoryState;
 use crate::tool_history::canonical_textual_output_identity;
 use crate::tool_history::has_non_text_output;
 use crate::tool_history::output_call_id;
-use crate::tool_history::phase_checkpoint::PRESSURE_RETIREMENT_SOURCE;
 use crate::tool_history::phase_checkpoint::phase_checkpoint_payload;
 use crate::tool_history::phase_checkpoint::retired_index_message;
 use crate::tool_history::phase_checkpoint_ids;
-use crate::tool_history::receipts::ToolHistoryReceipt;
 use crate::tool_history::replace_model_visible_output_text;
 use crate::tool_history::sha256;
 use crate::tool_history::textual_output_body_mut;
-use crate::tool_history::textual_output_identity;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ToolHistorySubstitution {
-    pub item_index: usize,
-    pub call_id: String,
-    pub bounded_output_sha256: String,
-    pub receipt_id: String,
-    pub substituted_output_sha256: String,
-}
 
 /// The projection sent in the previous sampling request, keyed by the prepared
 /// (pre-projection) items it was computed from. Later requests, including a new
@@ -43,14 +31,7 @@ pub struct ToolHistorySubstitution {
 #[derive(Clone, Debug)]
 pub struct SamplingProjectionAnchor {
     pub prepared_items: Arc<[ResponseItem]>,
-    pub projection: ToolHistoryProjection,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ToolHistoryProjection {
-    pub items: Arc<[ResponseItem]>,
-    pub unreplaced_items: Arc<[ResponseItem]>,
-    pub substitutions: Arc<[ToolHistorySubstitution]>,
+    pub projected_items: Arc<[ResponseItem]>,
 }
 
 #[derive(Clone, Debug)]
@@ -182,24 +163,15 @@ impl ToolHistoryState {
         changed
     }
 
-    /// Sampling retains the working set across user turns. A final answer is
-    /// not a checkpoint: a follow-up may make the same evidence actionable.
-    /// Phase checkpoints (explicit or context-pressure) and budgeted
-    /// compaction remain retirement owners.
-    pub fn project_sampling(&self, items: Arc<[ResponseItem]>) -> ToolHistoryProjection {
-        let checkpointed = self.apply_checkpoint_pins(&items);
-        ToolHistoryProjection {
-            items: Arc::clone(&checkpointed),
-            unreplaced_items: checkpointed,
-            ..Default::default()
-        }
-    }
-
     /// Replace outputs retired by phase checkpoints with their recovery pins.
     /// Sampling and its token estimate share this, so the estimate that drives
     /// automatic compaction sees the prompt sampling will actually send.
+    ///
+    /// Sampling retains the working set across user turns. A final answer is
+    /// not a checkpoint: a follow-up may make the same evidence actionable.
+    /// Context-pressure checkpoints and budgeted compaction are the retirement
+    /// owners.
     pub fn apply_checkpoint_pins(&self, items: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
-        // Explicit phase checkpoints can also retire current-task evidence.
         let mut retired = BTreeSet::new();
         // Runtime retirement records remain in canonical history, not in every
         // subsequent model request. Only the newest one leaves its index.
@@ -207,18 +179,16 @@ impl ToolHistoryState {
         let mut newest_index = None;
         for (index, item) in items.iter().enumerate() {
             if let Some(payload) = phase_checkpoint_payload(item) {
-                if payload["source"] == PRESSURE_RETIREMENT_SOURCE {
-                    pressure_checkpoints.insert(index);
-                    if let Some(shown) = retired_index_message(&payload) {
-                        newest_index = Some((index, shown));
-                    }
+                pressure_checkpoints.insert(index);
+                if let Some(shown) = retired_index_message(&payload) {
+                    newest_index = Some((index, shown));
                 }
                 if let Some(receipts) = payload["receipts"].as_object() {
                     retired.extend(receipts.keys().cloned());
                 }
             }
         }
-        if retired.is_empty() && pressure_checkpoints.is_empty() {
+        if pressure_checkpoints.is_empty() {
             return Arc::clone(items);
         }
         let reused = crate::tool_occurrence::reused_call_ids(items);
@@ -247,7 +217,7 @@ impl ToolHistoryState {
             let (pin_text, argument) = if let Some(pin) = self.retired_failure_pins.get(call_id)
                 .filter(|pin| pin.matches(candidate))
             {
-                // Repeat what was sent, also in the wording of an older build.
+                // Repeat what was sent, in the wording it had then.
                 let argument = call.zip(pin.argument_stub.clone()).map(|((index, _), stub)| (index, stub));
                 (&pin.output, argument)
             } else {
@@ -274,23 +244,19 @@ impl ToolHistoryState {
                 }
             }
         }
-        if !pressure_checkpoints.is_empty() {
-            let updated = checkpointed.make_owned();
-            if let Some((index, shown)) = newest_index {
-                pressure_checkpoints.remove(&index);
-                updated[index] = shown;
-            }
-            let mut position = 0usize;
-            updated.retain(|_| {
-                let keep = !pressure_checkpoints.contains(&position);
-                position += 1;
-                keep
-            });
+        let updated = checkpointed.make_owned();
+        if let Some((index, shown)) = newest_index {
+            pressure_checkpoints.remove(&index);
+            updated[index] = shown;
         }
+        let mut position = 0usize;
+        updated.retain(|_| {
+            let keep = !pressure_checkpoints.contains(&position);
+            position += 1;
+            keep
+        });
         checkpointed.into_shared()
     }
-
-
 
     /// Extend the projection sent in the previous sampling request by the items
     /// prepared since, instead of re-running the budget over items the model
@@ -307,7 +273,7 @@ impl ToolHistoryState {
         &self,
         anchor: &SamplingProjectionAnchor,
         prepared_items: Arc<[ResponseItem]>,
-    ) -> Option<ToolHistoryProjection> {
+    ) -> Option<Arc<[ResponseItem]>> {
         let anchored_len = anchor.prepared_items.len();
         if !Arc::ptr_eq(&prepared_items, &anchor.prepared_items)
             && (prepared_items.len() < anchored_len
@@ -321,64 +287,14 @@ impl ToolHistoryState {
         if Self::has_phase_checkpoint(tail) {
             return None;
         }
-        let extend = |base: &Arc<[ResponseItem]>| -> Arc<[ResponseItem]> {
-            if Arc::ptr_eq(base, &anchor.prepared_items) {
-                // The prepared input already contains the unchanged prefix and tail.
-                Arc::clone(&prepared_items)
-            } else if tail.is_empty() {
-                Arc::clone(base)
-            } else {
-                let mut items = Vec::with_capacity(base.len().saturating_add(tail.len()));
-                items.extend(base.iter().cloned());
-                items.extend(tail.iter().cloned());
-                items.into()
-            }
-        };
-        let items = extend(&anchor.projection.items);
-        let unreplaced_items = if Arc::ptr_eq(
-            &anchor.projection.unreplaced_items,
-            &anchor.projection.items,
-        ) {
-            Arc::clone(&items)
+        let base = &anchor.projected_items;
+        Some(if Arc::ptr_eq(base, &anchor.prepared_items) {
+            // The prepared input already contains the unchanged prefix and tail.
+            prepared_items
+        } else if tail.is_empty() {
+            Arc::clone(base)
         } else {
-            extend(&anchor.projection.unreplaced_items)
-        };
-        // The anchored receipts and their indices are unchanged.
-        Some(ToolHistoryProjection {
-            items,
-            unreplaced_items,
-            substitutions: Arc::clone(&anchor.projection.substitutions),
+            base.iter().chain(tail).cloned().collect()
         })
     }
-}
-
-pub fn substitutions_overlap_items<'a>(
-    substitutions: &[ToolHistorySubstitution],
-    mut item_at: impl FnMut(usize) -> Option<&'a ResponseItem>,
-) -> bool {
-    substitutions.iter().any(|substitution| {
-        item_at(substitution.item_index)
-            .and_then(textual_output_identity)
-            .is_some_and(|(call_id, text)| {
-                call_id == substitution.call_id
-                    && sha256(text.as_bytes()) == substitution.bounded_output_sha256
-            })
-    })
-}
-
-pub fn substitutions_match_items<'a>(
-    substitutions: &[ToolHistorySubstitution],
-    mut item_at: impl FnMut(usize) -> Option<&'a ResponseItem>,
-) -> bool {
-    substitutions.iter().all(|substitution| {
-        item_at(substitution.item_index)
-            .and_then(textual_output_identity)
-            .is_some_and(|(call_id, text)| {
-                let receipt_id_matches = serde_json::from_str::<ToolHistoryReceipt>(text)
-                    .is_ok_and(|receipt| receipt.receipt_id() == substitution.receipt_id);
-                call_id == substitution.call_id
-                    && sha256(text.as_bytes()) == substitution.substituted_output_sha256
-                    && receipt_id_matches
-            })
-    })
 }

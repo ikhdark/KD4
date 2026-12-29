@@ -12,6 +12,7 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::openai_models::ModelInfo;
 use codex_tools::ToolName;
+use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 
 use crate::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
@@ -20,8 +21,6 @@ use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::router::ToolCallSource;
-
-const UPDATE_PLAN: &str = "update_plan";
 
 /// Installed on a `ThreadManager` before its first thread. Every thread it starts uses it.
 #[derive(Clone)]
@@ -103,12 +102,12 @@ async fn apply_plan_update(
     index: usize,
     arguments: String,
 ) -> Result<(), String> {
-    let tool_name = ToolName::plain(UPDATE_PLAN);
+    let tool_name = ToolName::plain(UPDATE_PLAN_TOOL_NAME);
     let runtime = invocation
         .step_context
         .tool_router()
         .and_then(|router| router.registered_runtime(&tool_name))
-        .ok_or_else(|| format!("{UPDATE_PLAN} is not registered in this session"))?;
+        .ok_or_else(|| format!("{UPDATE_PLAN_TOOL_NAME} is not registered in this session"))?;
     let runtime_tool_call_id = format!("{}:plan-{index}", invocation.call_id);
     runtime
         .handle(ToolInvocation {

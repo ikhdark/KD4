@@ -24,9 +24,7 @@
         "appServer",
         "custom",
         "subAgent",
-        "subAgentCompact",
         "subAgentThreadSpawn",
-        "subAgentOther",
         "unknown"
       ],
       "type": "string"

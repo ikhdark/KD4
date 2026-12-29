@@ -1,6 +1,6 @@
 //! `snapshot` clones live state for checkpoints and freezes it at completion.
 //! `protocol_snapshot` projects either snapshot onto the wire.
-//! `profile_types` holds the native profile and counters. `legacy` tracks the
+//! `profile_types` holds the native profile and counters. `sampling_profile` tracks the
 //! separate sampling phases used by analytics' `TurnProfile`.
 
 use std::collections::BTreeMap;
@@ -41,7 +41,6 @@ mod detail_archive;
 mod generation;
 mod guards;
 mod labels;
-mod legacy;
 mod measurements;
 mod milestones;
 mod model_dispatch;
@@ -55,6 +54,7 @@ mod request_evidence;
 mod response_events;
 pub mod retries;
 mod sampling;
+mod sampling_profile;
 mod snapshot;
 mod tools;
 mod wall_clock;
@@ -66,7 +66,6 @@ pub use labels::{
     CausalAgentKind, NativeOperationKind, NativeOperationOutcome, NestedParentGap, ResponseQueueStage,
     ToolDispatchOutcome,
 };
-use legacy::LegacyProfileState;
 pub use measurements::BudgetDecision;
 pub use measurements::ModelRequestOwnerGuard;
 pub use measurements::structural_observer_for_source;
@@ -83,6 +82,7 @@ pub use response_events::response_event_records_model_content;
 pub use response_events::response_event_records_model_output;
 pub use response_events::response_event_records_visible_output;
 use sampling::LiveTurnPhase;
+use sampling_profile::SamplingProfileState;
 use snapshot::CheckpointedEntries;
 pub use snapshot::{attach_wall_clock_profile, retain_turn_timing_details};
 use tools::closure::ToolClosureLedger;
@@ -117,14 +117,7 @@ use model_request::MAX_MODEL_REQUEST_PROGRESS_KINDS;
 use model_request::MAX_MODEL_REQUEST_TIMINGS;
 use model_request::ModelAttemptUsage;
 
-// Schema 37 counts retries/fallbacks only at unique physical transport entry.
-// Schema 36 adds paired await suspensions and explicit dependency edges.
-// Schema 35 separates host assistant-text publication from reasoning/completion
-// and names continuation-after-truncation without a causal claim.
-// Schema 34 counts identity-bound transport attempts, including same-row auth retries.
-// Schema 33 records unique tool admission (not polling) and locally observed
-// nonempty model content for TTFT. Schemas <=32 aliased TTFT to visible output.
-// Schema 38 removes cross-transport fallback attempts and counters.
+// Raise it when a reader must tell the new meaning of a field from the old one.
 pub const TIMING_SCHEMA_VERSION: u16 = 38;
 
 const PROCESS_WAIT_ATTRIBUTION_SEALED: u32 = 1 << 31;
@@ -148,7 +141,7 @@ pub struct TurnTimingState {
     tool_closure_changed: Notify,
     /// Per-request, receipt, and activity-interval entries already written by
     /// an earlier sampling checkpoint of this turn. Checkpoints persist only new
-    /// or changed entries, so their size no longer grows with every prior request.
+    /// or changed entries, so their size does not grow with every prior request.
     checkpointed_entries: StdMutex<CheckpointedEntries>,
     /// Essential per-physical-attempt receipts outlive optional detail eviction.
     /// The session accounting lock must be held when claiming a settlement.
@@ -225,7 +218,7 @@ struct TurnTimingStateInner {
     current_relevant_state_fingerprint: Option<String>,
     current_failure_fingerprint: Option<String>,
     next_attempt_kind: TurnTimingAttemptKind,
-    legacy: LegacyProfileState,
+    sampling_profile: SamplingProfileState,
     completed_snapshot: Option<TurnTimingSnapshot>,
     attributed_client_union_ns: u128,
     client_critical_phases: ClientCriticalPhaseTiming,
@@ -311,13 +304,14 @@ impl TurnTimingState {
         if let Some(start) = state.started_sample {
             let _ = self.tool_deadline_origin_ns.set(start.time.monotonic_ns);
         }
-        state.activity_timeline.clock_domain_id = self.clock.domain_id().map(str::to_owned);
+        state.activity_timeline.clock_domain_id =
+            Some(codex_protocol::timing::process_clock_domain_id().to_owned());
         if first_start {
             if codex_protocol::timing::observations::enabled() {
                 self.observation_scope.get_or_init(|| uuid::Uuid::new_v4().to_string());
             }
             state.measurements.performance.start();
-            state.measurements.app_server.start(sample.time.monotonic_ns, self.clock.domain_id());
+            state.measurements.app_server.start(sample.time.monotonic_ns);
         }
         started_at
     }
@@ -377,7 +371,7 @@ impl TurnTimingStateInner {
             },
             started_sample: Some(sample),
             last_monotonic_ns: Some(sample.time.monotonic_ns),
-            legacy: LegacyProfileState::new(sample.time.monotonic_ns),
+            sampling_profile: SamplingProfileState::new(sample.time.monotonic_ns),
             ..Self::default()
         };
         sample.time.wall_unix_ms

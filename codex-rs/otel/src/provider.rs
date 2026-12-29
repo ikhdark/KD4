@@ -105,8 +105,7 @@ impl OtelProvider {
                 settings.service_name.clone(),
                 settings.service_version.clone(),
                 metric_exporter,
-            )
-            .with_runtime_reader();
+            );
             Some(MetricsClient::new(config)?)
         };
 

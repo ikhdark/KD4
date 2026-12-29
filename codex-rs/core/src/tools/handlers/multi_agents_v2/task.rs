@@ -7,7 +7,6 @@ use codex_agent_task_store::StoreError;
 use codex_tools::JsonSchema;
 use codex_tools::ToolSpec;
 use serde_json::json;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod abandonment;
@@ -53,7 +52,6 @@ pub(crate) struct GetAgentTaskHandler {
     pub(crate) worker: bool,
 }
 pub(crate) use partial_result::GetAgentPartialResultHandler;
-pub(crate) use partial_result::GroupAgentFindingsHandler;
 pub(crate) use partial_result::PublishAgentPartialResultHandler;
 pub(crate) struct SubmitAgentReceiptHandler;
 pub(crate) struct SetAgentGateHandler;
@@ -62,7 +60,7 @@ pub(crate) struct WaiveAgentGateHandler;
 pub(crate) struct AbandonAgentTaskHandler;
 
 macro_rules! define_handler {
-    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $parallel:expr) => {
+    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $only_reads:expr) => {
         impl ToolExecutor<ToolInvocation> for $handler {
             fn tool_name(&self) -> ToolName {
                 ToolName::plain($tool_name)
@@ -73,7 +71,7 @@ macro_rules! define_handler {
             }
 
             fn supports_parallel_tool_calls(&self) -> bool {
-                $parallel
+                $only_reads
             }
 
             fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -82,6 +80,10 @@ macro_rules! define_handler {
         }
 
         impl CoreToolRuntime for $handler {
+            fn only_observes(&self, _payload: &ToolPayload) -> bool {
+                $only_reads
+            }
+
             fn matches_kind(&self, payload: &ToolPayload) -> bool {
                 matches!(payload, ToolPayload::Function { .. })
             }
@@ -132,17 +134,22 @@ define_handler!(
     false
 );
 
+fn refusal(tool_name: &str, detail: impl std::fmt::Display) -> String {
+    let operation = crate::tools::handlers::native_tools::operation_name(tool_name);
+    format!("{}: {detail}", operation.as_deref().unwrap_or(tool_name))
+}
+
 fn require_typed_store(
     coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
     tool_name: &'static str,
 ) -> Result<Arc<codex_agent_task_store::LocalAgentTaskStore>, FunctionCallError> {
     coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!("{tool_name}: the typed task store is unavailable"))
+        FunctionCallError::RespondToModel(refusal(tool_name, "the typed task store is unavailable"))
     })
 }
 
 fn task_store_unavailable(tool_name: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("{tool_name}: task store is unavailable"))
+    FunctionCallError::RespondToModel(refusal(tool_name, "task store is unavailable"))
 }
 
 fn parse_assignment_id(
@@ -159,7 +166,7 @@ pub(super) fn assignment_refusal(
     error: StoreError,
 ) -> FunctionCallError {
     match error {
-        StoreError::InvalidAssignment(_) => argument_refusal(format!("{tool_name}: {error}"), kind),
+        StoreError::InvalidAssignment(_) => argument_refusal(refusal(tool_name, error), kind),
         error => task_store_error(tool_name, error),
     }
 }
@@ -172,8 +179,7 @@ fn task_store_error(tool_name: &'static str, error: StoreError) -> FunctionCallE
                 | StoreError::AssignmentNotFound(_)
                 | StoreError::AttemptNotFound(_)
         );
-    let detail = task_store_error_detail(tool_name, error);
-    let message = format!("{tool_name}: {detail}");
+    let message = refusal(tool_name, task_store_error_detail(tool_name, error));
     if lookup_rejected {
         return argument_refusal(message, "get_agent_task_lookup");
     }

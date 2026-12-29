@@ -910,7 +910,7 @@ def build_stage_command(
 ) -> tuple[Path, list[str]]:
     pack_output = output_dir / tarball_name_for_package(package, release_version)
     # Launch via the running interpreter: CreateProcess cannot exec a .py file
-    # directly on Windows (WinError 193), so shebang-exec only works on POSIX.
+    # directly (WinError 193).
     cmd = [
         sys.executable,
         str(BUILD_SCRIPT),

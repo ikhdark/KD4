@@ -9,7 +9,6 @@ use codex_connectors::DirectoryListResponse;
 use codex_connectors::merge::merge_plugin_connectors;
 use codex_core::config::Config;
 use codex_core_plugins::chatgpt_account_scope;
-use codex_http_client::ClientRouteClass;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::create_client_pool;
@@ -18,10 +17,7 @@ use codex_plugin::AppConnectorId;
 pub(crate) const AUTH_UNAVAILABLE: &str = "ChatGPT auth not available";
 const DIRECTORY_CONNECTORS_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub async fn list_cached_connector_directory(
-    config: &Config,
-    plugin_apps: &[AppConnectorId],
-) -> Option<Vec<AppInfo>> {
+pub async fn list_cached_connector_directory(config: &Config) -> Option<Vec<AppInfo>> {
     let auth_manager =
         AuthManager::shared_from_config(config).await;
     let auth = auth_manager.auth().await?;
@@ -29,7 +25,7 @@ pub async fn list_cached_connector_directory(
     let connectors = codex_connectors::cached_directory_connectors_async(cache_context).await?;
     Some(merge_directory_and_plugin_connectors(
         connectors,
-        plugin_apps,
+        &[],
     ))
 }
 
@@ -43,7 +39,7 @@ pub async fn list_connector_directory(
         .auth()
         .await
         .ok_or_else(|| anyhow::anyhow!(AUTH_UNAVAILABLE))?;
-    let http_clients = create_client_pool(config.http_client_factory(), ClientRouteClass::Api);
+    let http_clients = create_client_pool();
     let chatgpt_base_url = config.chatgpt_base_url.clone();
     let cache_context = connector_directory_cache_context(config, &auth);
     let connectors = codex_connectors::list_connector_directory(

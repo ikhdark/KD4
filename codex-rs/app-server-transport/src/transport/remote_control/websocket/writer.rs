@@ -1,4 +1,5 @@
 use super::LOG_TARGET;
+use super::REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL;
 use super::REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT;
 use super::RemoteControlWebsocket;
 use super::WebsocketState;
@@ -491,7 +492,6 @@ impl RemoteControlWebsocket {
             WebSocketConnection,
             tungstenite::Message,
         >,
-        ping_interval: std::time::Duration,
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
     ) {
@@ -500,7 +500,6 @@ impl RemoteControlWebsocket {
             server_event_rx,
             used_rx,
             websocket_writer,
-            ping_interval,
             shutdown_token,
             socket_generation,
         )
@@ -523,7 +522,6 @@ impl RemoteControlWebsocket {
         mut used_rx: watch::Receiver<usize>,
         mut websocket_writer: impl futures::Sink<tungstenite::Message, Error = tungstenite::Error>
         + Unpin,
-        ping_interval: std::time::Duration,
         shutdown_token: CancellationToken,
         socket_generation: Option<uuid::Uuid>,
     ) -> io::Result<()> {
@@ -540,8 +538,10 @@ impl RemoteControlWebsocket {
             retired_rx
         };
         // Heartbeats exist before replay, and every bounded batch returns here.
-        let mut ping_interval =
-            tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+        let mut ping_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL,
+            REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL,
+        );
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut server_event_rx = server_event_rx.lock().await;
         loop {

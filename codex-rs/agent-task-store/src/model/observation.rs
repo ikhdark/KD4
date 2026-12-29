@@ -64,8 +64,7 @@ impl ObservationKind {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RuntimeObservation {
-    /// Host scheduling metadata, never an authored acceptance claim. Unknown
-    /// future codes remain retrievable without inferring a successful result.
+    /// Host scheduling metadata, never an authored acceptance claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_stop_cause: Option<String>,
     pub event_id: MutationEventId,
@@ -78,15 +77,13 @@ pub struct RuntimeObservation {
     pub created_at: DateTime<Utc>,
 }
 
-const PARENT_DELIVERY_SUFFIX: &str = ":parent-delivery";
-
-pub(crate) const DELIVERY_RECOVERY_SUFFIXES: [&str; 2] = [PARENT_DELIVERY_SUFFIX, ":result-retention"];
+pub(crate) const PARENT_DELIVERY_SUFFIX: &str = ":parent-delivery";
 
 pub fn parent_delivery_origin(turn_id: &str) -> String {
     format!("{turn_id}{PARENT_DELIVERY_SUFFIX}")
 }
 
-/// Delivery failures are not a newer execution terminal, including old retention keys.
+/// Delivery failures are not a newer execution terminal.
 pub fn delivery_recovery_turn(origin: &str) -> Option<&str> {
-    DELIVERY_RECOVERY_SUFFIXES.iter().find_map(|suffix| origin.strip_suffix(*suffix))
+    origin.strip_suffix(PARENT_DELIVERY_SUFFIX)
 }

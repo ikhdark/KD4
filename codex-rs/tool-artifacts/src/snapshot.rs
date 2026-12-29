@@ -30,7 +30,6 @@ use crate::canonical::retention::{
     observe_canonical_retention, read_with_canonical_retention_failure,
 };
 use crate::json_pointers::ValidatedJsonPointers;
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 use crate::snapshot::authentication::{
     SnapshotReadLimit, load_logical_metadata_with_observation, load_logical_metadata_with_snapshot,
@@ -264,12 +263,9 @@ pub(super) async fn load_tool_output_snapshot_with_limit(
         // its metadata file. Consult custody before interpreting a missing file
         // as expiry; no disk or cache lock is held under this registry guard.
         let failure = observe_canonical_retention(&path)?;
-        #[cfg(windows)]
         let snapshot = immutable_snapshot_cache::shared().load_with_metadata(&path, id, |metadata| {
             load_tool_output_snapshot_with_observation(&path, id, metadata, read_limit)
         });
-        #[cfg(not(windows))]
-        let snapshot = load_tool_output_snapshot_with_observation(&path, id, None, read_limit);
         let snapshot = read_with_canonical_retention_failure(snapshot, failure,
             |snapshot| snapshot.metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
         )?;

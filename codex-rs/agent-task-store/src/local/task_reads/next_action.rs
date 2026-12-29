@@ -3,8 +3,6 @@
 use super::super::*;
 
 const MAX_NAMED_CRITERIA: usize = 3;
-const HISTORICAL_CONTRACT_NOT_RETAINED: &str =
-    "historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence";
 const PREREQUISITE_AUTHORITY_CHANGED: &str =
     "prerequisite authority is unavailable or changed; check /task/dependency_blockers in agent_task/get (use its recovery selector if projected) before consuming this result; if needed, admit an authorized replacement against current prerequisites";
 const DEPENDENCY_AUTHORITY_STALE: &str = "dependency authority no longer matches admission";
@@ -21,24 +19,19 @@ fn more_criteria_unmet(more: usize) -> String {
 
 pub(super) fn recommend_next_action(
     receipt: &Option<AgentReceipt>,
-    mut actions: Vec<String>,
     dependency_blockers: &[DependencyBlocker],
-    applicable_receipt: Option<&AgentReceipt>,
     criterion_assessments: &[crate::CriterionAssessment],
 ) -> (Option<String>, Option<String>) {
+    let mut actions = Vec::<String>::new();
     if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success()) {
-        if applicable_receipt.is_none() {
-            actions.push(HISTORICAL_CONTRACT_NOT_RETAINED.into());
-        } else {
-            let unmet = criterion_assessments.iter().filter(|assessment| !assessment.satisfied);
-            actions.extend(unmet.clone().take(MAX_NAMED_CRITERIA).map(criterion_unmet));
-            let count = unmet.count();
-            if count > MAX_NAMED_CRITERIA {
-                actions.push(more_criteria_unmet(count - MAX_NAMED_CRITERIA));
-            }
-            if count > 0 {
-                actions.push(INSPECT_CRITERION_ASSESSMENTS.into());
-            }
+        let unmet = criterion_assessments.iter().filter(|assessment| !assessment.satisfied);
+        actions.extend(unmet.clone().take(MAX_NAMED_CRITERIA).map(criterion_unmet));
+        let count = unmet.count();
+        if count > MAX_NAMED_CRITERIA {
+            actions.push(more_criteria_unmet(count - MAX_NAMED_CRITERIA));
+        }
+        if count > 0 {
+            actions.push(INSPECT_CRITERION_ASSESSMENTS.into());
         }
     }
     if !dependency_blockers.is_empty() {

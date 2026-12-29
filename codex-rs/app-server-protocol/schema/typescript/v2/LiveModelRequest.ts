@@ -8,11 +8,7 @@ import type { TurnTimingGenerationReason } from "./TurnTimingGenerationReason";
 import type { TurnTimingProviderTokenUsage } from "./TurnTimingProviderTokenUsage";
 import type { TurnTimingRequestDiagnosticsStatus } from "./TurnTimingRequestDiagnosticsStatus";
 
-export type LiveModelRequest = { generationIndex: number, generationReason: TurnTimingGenerationReason, generationPurpose: TurnTimingGenerationPurpose | null, attemptKind: TurnTimingAttemptKind, samplingRequestId: string | null, physicalAttemptIds: Array<string>,
-/**
- * Older live snapshots omitted this status; absence is not pending.
- */
-requestDiagnosticsStatus?: TurnTimingRequestDiagnosticsStatus,
+export type LiveModelRequest = { generationIndex: number, generationReason: TurnTimingGenerationReason, generationPurpose: TurnTimingGenerationPurpose | null, attemptKind: TurnTimingAttemptKind, samplingRequestId: string | null, physicalAttemptIds: Array<string>, requestDiagnosticsStatus: TurnTimingRequestDiagnosticsStatus,
 /**
  * Content-free delivery summaries for retained attempts that published one.
  */
@@ -26,7 +22,7 @@ responseQueueTimingByAttempt?: { [key in string]: { [key in string]: ResponseQue
  */
 tokenUsageByAttempt?: { [key in string]: TurnTimingProviderTokenUsage }, tokenUsagePhysicalAttemptId?: string,
 /**
- * One compatibility receipt, never an additional contribution to the attempt map.
+ * One receipt, never an additional contribution to the attempt map.
  */
 tokenUsage?: TurnTimingProviderTokenUsage, modelEmittedToolCallCount: number, dispatchMs: number | null, firstModelOutputMs: number | null, firstActionableOutputMs: number | null, completedMs: number | null, modelStreamWaitNs: number, decisionLatencyNs: number | null,
 /**

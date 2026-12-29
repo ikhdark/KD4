@@ -1,3 +1,6 @@
+//! Seal the bound attempt's receipt with its owned evidence and any unexercised changes.
+mod sources;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -5,7 +8,7 @@ use crate::agent::attempt_result::stored_attempt_locator;
 use crate::agent::receipt_text::receipt_handoff;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
-use codex_agent_task_store::CriterionEvidenceKind;
+use codex_agent_task_store::CriterionEvidencePolicy;
 use codex_agent_task_store::CriterionEvidenceRef;
 use codex_agent_task_store::CriterionEvidenceRequirement;
 use codex_agent_task_store::CriterionResult;
@@ -38,19 +41,18 @@ const UNLISTED_CHANGES_RISK: &str =
 const RECONCILE_CRITERION: &str = concat!(
     "Use agent_task/get with both IDs omitted to read your active task. ",
     "Submit one criterion_results entry per effective criterion in the assignment and current attempt amendment. ",
-    "For a passed criterion that requires native proof, cite the applicable owned call's criterion_evidence.call_id as evidence_ref.call_id when automatic citation cannot resolve it. ",
+    "For report_only, include nonblank evidence of the result and inputs. ",
+    "For a passed source_inspection criterion, read the final file completely, then omit evidence_ref to cite that read. ",
     "If blocked, report the affected criteria and actual evidence; do not claim a pass.",
 );
 const RECONCILE_DRAFT: &str =
     "Use agent_task/get with both IDs omitted to read your active contract. Correct the reported draft defect using the repository-relative net-delta paths named in the error. Do not claim changes attributed to another writer. If scope or attribution remains blocked, report it instead of retrying unchanged.";
 const INSPECT_RECEIPT_SCOPE: &str =
     "Use agent_task/get with both IDs omitted to confirm your write_scope. If the assigned scope cannot be sealed within the reported limit, submit status=blocked with the blocker and available evidence instead of retrying unchanged or omitting changes.";
-const CITE_RECORDED_CALL: &str =
-    "Cite evidence_ref.call_id exactly as returned in the call's criterion_evidence.";
-const CITE_EXACT_CALL: &str =
-    "Use the exact call ID returned in the successful owned call's criterion_evidence.";
-const CITE_ENDED_CALL: &str =
-    "Use evidence from a successful owned call with a recorded end epoch.";
+const NOTHING_TO_CITE: &str = concat!(
+    "This attempt has no recorded complete read that the criterion can cite. ",
+    "If its evidence policy is source_inspection, read that file completely. Then omit evidence_ref.",
+);
 
 pub(super) async fn handle_submit_agent_receipt(
     invocation: ToolInvocation,
@@ -58,6 +60,7 @@ pub(super) async fn handle_submit_agent_receipt(
     let ToolInvocation {
         session,
         step_context,
+        tracker,
         payload,
         cancellation_token,
         ..
@@ -67,8 +70,8 @@ pub(super) async fn handle_submit_agent_receipt(
     let args: SubmitAgentReceiptArgs = parse_arguments(&arguments)?;
     let coordinator = session.services.agent_control.task_coordinator();
     let binding = coordinator.binding_for_turn(&turn).ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!(
-            "{SUBMIT_AGENT_RECEIPT_TOOL}: the caller is not a typed agent with a bound task"
+        FunctionCallError::RespondToModel(super::refusal(
+            SUBMIT_AGENT_RECEIPT_TOOL, "the caller is not a typed agent with a bound task",
         ))
     })?;
     // The binding proves both assignment and attempt ownership. Never retarget a stale worker
@@ -78,11 +81,11 @@ pub(super) async fn handle_submit_agent_receipt(
         .await
         .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
     if binding.attempt_id != task.current_attempt.attempt_id {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "{SUBMIT_AGENT_RECEIPT_TOOL}: bound attempt {}, current attempt {}. {}",
+        return Err(FunctionCallError::RespondToModel(super::refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!(
+            "bound attempt {}, current attempt {}. {}",
             binding.attempt_id, task.current_attempt.attempt_id,
             receipt_attempt_recovery(binding.assignment_id, binding.attempt_id),
-        )));
+        ))));
     }
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
     let mut draft = args.into_receipt_draft(&task)?;
@@ -93,21 +96,20 @@ pub(super) async fn handle_submit_agent_receipt(
         "receipt cancelled before completed admission".into(),
     );
     let plan_store = &session.services.plan_store;
-    let (plan_publication, mut completed_plan) = if draft.status == AgentStatusClaim::Completed {
+    let plan_publication = if draft.status == AgentStatusClaim::Completed {
         let publication = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => return Err(admission_cancelled()),
             guard = plan_store.publication_guard() => guard,
         };
-        let plan = plan_store.execution_snapshot().await;
-        if let Some(plan) = &plan {
+        if let Some(plan) = plan_store.execution_snapshot().await {
             // Persisted debt can refuse before waiting for workspace admission.
-            cancellation_token.run_until_cancelled(require_resolved_receipt_plan(&session, plan))
+            cancellation_token.run_until_cancelled(require_resolved_receipt_plan(&session, &plan))
                 .await.ok_or_else(admission_cancelled)??;
         }
-        (Some(publication), plan)
+        Some(publication)
     } else {
-        (None, None)
+        None
     };
     // Same order as patch publication: workspace lease, then SQLite writer.
     // Cancellation/timeout withdraws this wait only; no other writer is interrupted.
@@ -123,23 +125,10 @@ pub(super) async fn handle_submit_agent_receipt(
             result = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(primary.native_cwd()) =>
                 result.map_err(|busy| FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
                     codex_protocol::tool_failure::ToolFailureCode::RetryableFailure,
-                    format!("{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. {busy}"),
+                    super::refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!("no receipt was sealed. {busy}")),
                 )))?,
         })
     } else { None };
-    if let Some(plan) = completed_plan.as_mut()
-        && !plan.validation_receipts.is_empty()
-    {
-        // The publication guard keeps this snapshot stable. Verify its claims
-        // after any workspace wait, before entering the durable receipt store.
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => return Err(admission_cancelled()),
-            () = crate::session::turn_execution::observe_plan_validation(&session, &turn, plan) => {}
-        }
-        cancellation_token.run_until_cancelled(require_resolved_receipt_plan(&session, plan))
-            .await.ok_or_else(admission_cancelled)??;
-    }
     // A patch can finish while we wait for the workspace. Read its ledger
     // under the same lease that protects the dispatch-to-handoff comparison.
     draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
@@ -149,6 +138,42 @@ pub(super) async fn handle_submit_agent_receipt(
         && !task.assignment.write_scope.is_empty()
     {
         draft.risks.push(UNLISTED_CHANGES_RISK.into());
+    }
+    // The store validates declarations at the seal. Don't open worker-supplied paths
+    // before then: prefer the host ledger, and confine any fallback to this assignment.
+    let fallback = if draft.host_written_paths.is_none()
+        && !draft.declared_changes.is_empty()
+        && !task.assignment.write_scope.is_empty()
+    {
+        let owner = coordinator.get_agent_task_authorization(binding.assignment_id).await
+            .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
+        let names = draft.declared_changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
+        tokio::task::spawn_blocking(move || {
+            let root = std::path::Path::new(&owner.repo_root);
+            names.into_iter()
+                .filter_map(|name| codex_agent_task_store::normalize_repo_path(root, &name).ok())
+                .filter(|name| owner.assignment.write_scope.iter().any(|scope| scope.covers_path(name)))
+                .collect::<Vec<_>>()
+        }).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let changed = draft.host_written_paths.as_ref().unwrap_or(&fallback);
+    if !changed.is_empty() {
+        let (uncovered, layouts) = crate::session::candidate::worker_handoff(
+            &session, &turn, &tracker, &task, changed,
+        ).await;
+        draft.host_layouts = layouts;
+        if let Some(files) = uncovered {
+            draft.risks.push(files.record());
+        }
+    }
+    if draft.needs_report_reads(&task.assignment, task.current_attempt.amendment.as_ref()) {
+        let owner = coordinator.get_agent_task_authorization(binding.assignment_id).await
+            .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
+        draft.report_reads = Some(cancellation_token.run_until_cancelled(sources::reconcile(
+            &session, &step_context, &task, &owner.repo_root, &draft,
+        )).await.ok_or_else(admission_cancelled)??);
     }
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
@@ -167,8 +192,10 @@ pub(super) async fn handle_submit_agent_receipt(
     Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
 }
 
+const UNRESOLVED_RECEIPT_PLAN: &str =
+    "no receipt was sealed. The worker's current plan still has unresolved obligations.";
 const RESOLVE_BEFORE_SEALING: &str = concat!(
-    "Follow the exact owner, evidence and operation on each open row. After the plan is resolved, submit again. ",
+    "Finish the plan first: complete its unfinished steps, follow owner, evidence and operation of each open row, then submit again. ",
     "If blocked, leave the affected IDs open and submit status=blocked with blockers and criterion_results.",
 );
 
@@ -181,7 +208,7 @@ async fn require_resolved_receipt_plan(
     }
     let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-        format!("{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. The worker's current plan still has unresolved obligations."),
+        super::refusal(SUBMIT_AGENT_RECEIPT_TOOL, UNRESOLVED_RECEIPT_PLAN),
     );
     let obligations = session.open_work_repair(plan).await;
     failure.safe_next_actions = vec![format!("{RESOLVE_BEFORE_SEALING}\n{obligations}")];
@@ -195,7 +222,7 @@ fn receipt_validation_refusal(
 ) -> FunctionCallError {
     let mut failure = codex_protocol::tool_failure::ToolFailure::handler_refusal(
         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-        format!("{SUBMIT_AGENT_RECEIPT_TOOL}: {message}"),
+        super::refusal(SUBMIT_AGENT_RECEIPT_TOOL, message),
         reason,
     );
     failure.safe_next_actions = vec![correction.to_string()];
@@ -232,10 +259,9 @@ fn receipt_store_error(
             INSPECT_RECEIPT_SCOPE,
         ),
         StoreError::AttemptSealed(_) | StoreError::AttemptNotActive(_) | StoreError::ReceiptAlreadySealed(_) => {
-            return FunctionCallError::RespondToModel(format!(
-                "{SUBMIT_AGENT_RECEIPT_TOOL}: {error}. {}",
-                receipt_attempt_recovery(assignment_id, attempt_id),
-            ));
+            return FunctionCallError::RespondToModel(super::refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!(
+                "{error}. {}", receipt_attempt_recovery(assignment_id, attempt_id),
+            )));
         }
         _ => return task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error),
     };
@@ -250,7 +276,6 @@ struct SubmitAgentReceiptArgs {
     criterion_results: Vec<ReceiptCriterionArgs>,
     #[serde(default)]
     declared_changes: Vec<DeclaredChangeArgs>,
-    validation_call_ids: Option<Vec<String>>,
     #[serde(default)]
     blockers: Vec<String>,
     #[serde(default)]
@@ -265,70 +290,25 @@ impl SubmitAgentReceiptArgs {
             .into_iter()
             .map(|criterion| criterion.into_criterion_result(task))
             .collect::<Result<Vec<_>, _>>()?;
-        // An explicit empty list requests no automatic citation. Omission
-        // is the ordinary path and still resolves unambiguous recorded proof.
-        let auto_cite = self.validation_call_ids.as_ref().is_none_or(|ids| !ids.is_empty());
-        let mut validation_call_ids = self.validation_call_ids.unwrap_or_default();
-        if auto_cite && matches!(
+        if matches!(
             self.status,
             AgentStatusClaim::Completed | AgentStatusClaim::NeedsMain
         ) {
-            let attempt = &task.current_attempt;
-            let criteria = task.assignment.effective_criteria(attempt.amendment.as_ref());
             for result in &mut criterion_results {
-                if result.status != CriterionStatus::Passed || result.evidence_ref.is_some() {
-                    continue;
-                }
-                let Some(policy) = criteria.iter()
-                    .find(|criterion| criterion.id == result.criterion_id)
-                    .map(|criterion| &criterion.evidence_policy)
-                else { continue; };
-                let kind = match policy.kind {
-                    CriterionEvidenceRequirement::SourceInspection => CriterionEvidenceKind::SourceInspection,
-                    CriterionEvidenceRequirement::ValidationExecution
-                        if self.status == AgentStatusClaim::Completed
-                            && policy.freshness == codex_agent_task_store::EvidenceFreshness::Current =>
-                        CriterionEvidenceKind::ValidationExecution,
-                    _ => continue,
-                };
-                let matching = || task.validation_calls.iter().filter(|call| {
-                    call.attempt_id == attempt.attempt_id && policy.matches_summary(&call.command_summary)
-                });
-                let mut selected = matching()
-                    .filter(|call| call.verified_evidence_kind() == Some(kind)
-                        && validation_call_ids.contains(&call.call_id));
-                let candidate = match (selected.next(), selected.next()) {
-                    (Some(call), None) => Some(call),
-                    (None, _) => matching().next_back()
-                        .filter(|call| call.verified_evidence_kind() == Some(kind)),
-                    _ => None,
-                };
-                if let Some(call) = candidate
-                    && let Some(evidence_epoch) = call.evidence.end_epoch
-                {
-                    result.evidence_ref = Some(CriterionEvidenceRef {
-                        call_id: call.call_id.clone(),
-                        workspace_id: task.assignment.workspace_id.clone(),
-                        evidence_epoch,
-                        kind,
-                    });
+                if result.status == CriterionStatus::Passed && result.evidence_ref.is_none() {
+                    result.evidence_ref = citable_read(task, &result.criterion_id)
+                        .map(|call| CriterionEvidenceRef { call_id: call.call_id.clone() });
                 }
             }
         }
-        // Criterion references imply their call IDs even when the worker also
-        // named other calls. The store still validates ownership, success,
-        // epoch and current applicability at the seal.
-        let referenced_ids: BTreeSet<_> = criterion_results
+        // The store still validates ownership, success and current applicability at the seal.
+        let validation_call_ids: BTreeSet<_> = criterion_results
             .iter()
             .filter_map(|criterion| criterion.evidence_ref.as_ref())
             .map(|reference| reference.call_id.clone())
             .collect();
-        for call_id in referenced_ids {
-            if !validation_call_ids.contains(&call_id) {
-                validation_call_ids.push(call_id);
-            }
-        }
         Ok(ReceiptDraft {
+            report_reads: None,
             status: self.status,
             summary: self.summary,
             criterion_results,
@@ -337,13 +317,31 @@ impl SubmitAgentReceiptArgs {
                 .into_iter()
                 .map(DeclaredChangeArgs::into_declared_change)
                 .collect(),
-            validation_call_ids,
+            validation_call_ids: validation_call_ids.into_iter().collect(),
             blockers: self.blockers,
             risks: self.risks,
             next_action: self.next_action,
             host_written_paths: None,
+            host_layouts: Default::default(),
         })
     }
+}
+
+/// The attempt's latest read of the file that the criterion requires, if that record is intact.
+fn citable_read<'a>(task: &'a AgentTask, criterion_id: &str) -> Option<&'a ValidationCall> {
+    let attempt = &task.current_attempt;
+    let criteria = task.assignment.effective_criteria(attempt.amendment.as_ref());
+    let CriterionEvidencePolicy { kind: CriterionEvidenceRequirement::SourceInspection, required_evidence } =
+        &criteria.iter().find(|criterion| criterion.id == criterion_id)?.evidence_policy
+    else {
+        return None;
+    };
+    task.validation_calls
+        .iter()
+        .rfind(|call| {
+            call.attempt_id == attempt.attempt_id && required_evidence.as_ref() == Some(&call.command_summary)
+        })
+        .filter(|call| call.is_intact_inspection())
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,7 +358,7 @@ impl ReceiptCriterionArgs {
         Ok(CriterionResult {
             evidence_ref: self
                 .evidence_ref
-                .map(|reference| reference.resolve(task))
+                .map(|reference| reference.resolve(task, &self.criterion_id))
                 .transpose()?,
             criterion_id: self.criterion_id,
             status: self.status,
@@ -373,16 +371,14 @@ impl ReceiptCriterionArgs {
 #[serde(deny_unknown_fields)]
 struct ReceiptEvidenceRefArgs {
     call_id: String,
-    workspace_id: Option<String>,
-    evidence_epoch: Option<u64>,
-    kind: Option<codex_agent_task_store::CriterionEvidenceKind>,
 }
 
 impl ReceiptEvidenceRefArgs {
     fn resolve(
         self,
         task: &AgentTask,
-    ) -> Result<codex_agent_task_store::CriterionEvidenceRef, FunctionCallError> {
+        criterion_id: &str,
+    ) -> Result<CriterionEvidenceRef, FunctionCallError> {
         let attempt_id = &task.current_attempt.attempt_id;
         let recorded = || {
             task.validation_calls
@@ -398,51 +394,24 @@ impl ReceiptEvidenceRefArgs {
                 let mut calls = recorded().filter(|call| call.call_id.ends_with(&suffix));
                 calls.next().filter(|_| calls.next().is_none())
             });
-        let evidence_epoch = match self.evidence_epoch {
-            Some(epoch) => epoch,
-            None => {
-                let Some(call) = call else {
-                    // An id that is not a recorded call has no epoch to be missing.
-                    return Err(receipt_validation_refusal(
-                        "receipt_evidence_reference",
-                        format!(
-                            "{} is not a recorded validation or source-inspection call of the bound attempt {attempt_id}. {CITE_RECORDED_CALL}",
-                            self.call_id,
-                        ),
-                        CITE_EXACT_CALL,
-                    ));
-                };
-                call.evidence.end_epoch.ok_or_else(|| {
-                    receipt_validation_refusal(
-                        "receipt_evidence_reference",
-                        format!(
-                            "validation call {} has no recorded end epoch in the bound attempt",
-                            self.call_id,
-                        ),
-                        CITE_ENDED_CALL,
-                    )
-                })?
-            }
+        if let Some(call) = call {
+            return Ok(CriterionEvidenceRef { call_id: call.call_id.clone() });
+        }
+        let correction = match citable_read(task, criterion_id) {
+            Some(read) => format!(
+                "Omit evidence_ref to cite the latest read of {} automatically, or cite its exact call_id {}.",
+                read.command_summary, read.call_id,
+            ),
+            None => NOTHING_TO_CITE.into(),
         };
-        let kind = self
-            .kind
-            .or_else(|| {
-                call.or_else(|| {
-                    task.validation_calls
-                        .iter()
-                        .find(|call| call.call_id == self.call_id)
-                })
-                .and_then(ValidationCall::verified_evidence_kind)
-            })
-            .unwrap_or(codex_agent_task_store::CriterionEvidenceKind::ValidationExecution);
-        Ok(codex_agent_task_store::CriterionEvidenceRef {
-            call_id: call.map_or(self.call_id, |call| call.call_id.clone()),
-            workspace_id: self
-                .workspace_id
-                .unwrap_or_else(|| task.assignment.workspace_id.clone()),
-            evidence_epoch,
-            kind,
-        })
+        Err(receipt_validation_refusal(
+            "receipt_evidence_reference",
+            format!(
+                "criterion {criterion_id} cites {}, which is not a recorded source inspection of the bound attempt {attempt_id}",
+                self.call_id,
+            ),
+            &correction,
+        ))
     }
 }
 

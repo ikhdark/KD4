@@ -33,15 +33,15 @@ const MAX_RESPONSE_STREAM_RETRY_DELAY: Duration = Duration::from_secs(5);
 // Capacity needs time to recover, not the subsecond cadence used for a broken
 // stream. Keep the provider's retry count and server-supplied deadlines intact.
 const INITIAL_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(60);
+// All waits of STREAM_MAX_RETRIES together stay inside RETRY_WAIT_BUDGET.
+const MAX_CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(30);
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// Bounds automatic recovery after the first failure, including account waits,
-/// for every session source (the name and error code predate non-interactive
-/// coverage). This is not a timeout on an accepted, potentially long-running
-/// generation.
-const INTERACTIVE_RETRY_WAIT_BUDGET: Duration = Duration::from_secs(120);
-const INTERACTIVE_RETRY_BUDGET_ERROR_CODE: &str = "interactive_retry_budget_exhausted";
+/// for every session source. This is not a timeout on an accepted, potentially
+/// long-running generation.
+const RETRY_WAIT_BUDGET: Duration = Duration::from_secs(120);
+const RETRY_BUDGET_ERROR_CODE: &str = "retry_budget_exhausted";
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResponsesStreamRequest {
     Sampling,
@@ -59,7 +59,7 @@ impl ResponsesRecoveryWait {
     /// network waits remain interactive-only.
     fn start_or_reuse_deadline(&mut self) -> tokio::time::Instant {
         *self.0.get_or_insert_with(|| {
-            tokio::time::Instant::now() + INTERACTIVE_RETRY_WAIT_BUDGET
+            tokio::time::Instant::now() + RETRY_WAIT_BUDGET
         })
     }
 }
@@ -112,7 +112,7 @@ impl<'a> ResponsesStreamRetryState<'a> {
             || serde_json::json!({"kind": "unknown"}),
             |limit| serde_json::json!({"kind": "finite", "value": limit}),
         );
-        let deadline = serde_json::json!({"kind": "finite", "limit_ms": INTERACTIVE_RETRY_WAIT_BUDGET.as_millis(),
+        let deadline = serde_json::json!({"kind": "finite", "limit_ms": RETRY_WAIT_BUDGET.as_millis(),
             "state": if self.recovery_wait.0.is_some() { "running" } else { "not_started" },
             "remaining_ms": self.recovery_wait.0.map(|deadline|
                 deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis())});
@@ -374,10 +374,10 @@ pub(crate) use codex_model_client::account_identity::AccountChangeIdentity;
 
 fn retry_wait_budget_error(reason: &str) -> CodexErr {
     CodexErr::ProviderFailure {
-        code: Some(INTERACTIVE_RETRY_BUDGET_ERROR_CODE.to_string()),
+        code: Some(RETRY_BUDGET_ERROR_CODE.to_string()),
         message: format!(
             "{reason} Automatic recovery is limited to {} seconds per model request. The selected model has not changed. Retry this model later, or select a different model manually.",
-            INTERACTIVE_RETRY_WAIT_BUDGET.as_secs(),
+            RETRY_WAIT_BUDGET.as_secs(),
         ),
     }
 }

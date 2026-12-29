@@ -16,7 +16,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 const STARTUP_CONTEXT_ITEM_ID_BASE: &str = "msg_startup_context";
-const STARTUP_CONTEXT_ITEM_ID_PREFIX: &str = "msg_startup_context_";
 const HOOK_FRAGMENTS_OMITTED: &str =
     "whole hook fragment(s) due to the context budget; no partial instructions were admitted. ";
 const RECOVER_BEFORE_ACTING: &str =
@@ -97,19 +96,11 @@ pub(crate) fn dedupe_existing_developer_contexts(
     candidates: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
     let mut latest_by_id = std::collections::HashMap::new();
-    let mut latest_developer = None;
-    let mut latest_legacy = None;
     for item in existing {
-        if let ResponseItem::Message { role, id, .. } = item
+        if let ResponseItem::Message { role, id: Some(id), .. } = item
             && role == "developer"
         {
-            latest_developer = Some(item);
-            if let Some(id) = id {
-                latest_by_id.insert(id, item);
-            }
-            if id.as_ref().is_none_or(|id| !id.as_str().starts_with(STARTUP_CONTEXT_ITEM_ID_PREFIX)) {
-                latest_legacy = Some(item);
-            }
+            latest_by_id.insert(id, item);
         }
     }
 
@@ -117,12 +108,10 @@ pub(crate) fn dedupe_existing_developer_contexts(
     let mut kept = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
         let text = single_developer_input_text(candidate);
-        let source = match candidate {
-            ResponseItem::Message { id, .. } => id.as_ref(),
+        let latest = match candidate {
+            ResponseItem::Message { id: Some(id), .. } => latest_by_id.get(id),
             _ => None,
         };
-        let latest = source.map_or(latest_developer, |id| latest_by_id.get(id).copied())
-            .or(latest_legacy);
         let keep = text.is_none_or(|text| {
             !bodies.contains(text)
                 && !matches!(latest, Some(ResponseItem::Message { content, .. })
@@ -133,13 +122,8 @@ pub(crate) fn dedupe_existing_developer_contexts(
         kept.push(keep);
         if keep {
             bodies.extend(text);
-            if let ResponseItem::Message { role, id, .. } = candidate
-                && role == "developer"
-            {
-                latest_developer = Some(candidate);
-                if let Some(id) = id {
-                    latest_by_id.insert(id, candidate);
-                }
+            if let ResponseItem::Message { id: Some(id), .. } = candidate {
+                latest_by_id.insert(id, candidate);
             }
         }
     }

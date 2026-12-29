@@ -1,4 +1,4 @@
-//! Standard type to use with the `--approval-mode` CLI option.
+//! Standard type to use with the `--ask-for-approval` CLI option.
 
 use clap::ValueEnum;
 

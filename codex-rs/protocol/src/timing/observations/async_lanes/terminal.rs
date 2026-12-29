@@ -27,7 +27,6 @@ use super::super::Receipt;
 use super::super::TERMINAL_SUFFIX;
 use super::super::journal_directory;
 use super::super::occurrence_now;
-use super::super::rollover_enabled;
 
 const TERMINAL_LANE: &str = "terminal";
 const MAX_TERMINAL_ID_BYTES: usize = 4096;
@@ -49,9 +48,8 @@ pub fn prepare_terminal_lane() -> bool {
             let directory = journal_directory()?.to_path_buf();
             // Even the first producer can read the initialized process clock.
             let _ = super::process_clock_domain_id();
-            let rollover = rollover_enabled();
             TerminalSink::spawn(AsyncLane::Terminal, "terminal-observations", move |reader| {
-                let _ = write_terminal_lane(directory, rollover, reader);
+                let _ = write_terminal_lane(directory, reader);
             })
         })
         .as_ref()
@@ -98,7 +96,6 @@ impl AsyncHandoff<TerminalRow> {
 
 fn write_terminal_lane(
     directory: PathBuf,
-    rollover: bool,
     mut reader: AsyncReader<TerminalRow>,
 ) -> Option<()> {
     let mut lane = Lane::open(&directory, TERMINAL_SUFFIX)?;
@@ -107,7 +104,6 @@ fn write_terminal_lane(
         name: TERMINAL_LANE,
         suffix: TERMINAL_SUFFIX,
         limit: MAX_BYTES,
-        rollover,
     };
     let mut previous_at_ns = 0;
     loop {

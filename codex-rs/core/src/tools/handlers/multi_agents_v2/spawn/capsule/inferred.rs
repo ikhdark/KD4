@@ -17,15 +17,14 @@ pub(super) async fn file_handles(
     root: &Path,
     capsule: &TaskCapsuleV1,
 ) -> Vec<TaskCapsuleHandle> {
-    let mut paths = capsule.relevant_handles.iter().map(|handle| match handle {
-        TaskCapsuleHandle::File { path, .. } | TaskCapsuleHandle::Symbol { path, .. } => path.clone(),
-    }).collect::<Vec<_>>();
-    let explicit = paths.len();
-    let mut seen = paths.iter().cloned().collect::<HashSet<_>>();
+    let mut seen = HashSet::new();
     let scopes = capsule.write_scope.iter().chain(&capsule.read_scope);
     let inspections = capsule.required_evidence.iter().filter_map(|item| inspection_path(item));
+    // The manifest names a scope itself only when it is a file or does not exist yet.
+    let names_itself = |path: &str| capsule.source_manifest.as_ref()
+        .is_some_and(|manifest| manifest.entries.iter().any(|entry| entry.path == path));
     let candidates = inspections
-        .chain(scopes.clone().filter(|scope| !scope.recursive).map(|scope| scope.path.as_str()))
+        .chain(scopes.clone().filter(|scope| !scope.recursive || names_itself(&scope.path)).map(|scope| scope.path.as_str()))
         .filter(|path| *path != "." && seen.insert((*path).to_owned()))
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -44,6 +43,7 @@ pub(super) async fn file_handles(
     let scopes = scopes.cloned().collect::<Vec<_>>();
     let root = root.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        let mut paths = Vec::new();
         let mut existence = Vec::new();
         for candidate in candidates {
             let (path, existed) = if let Some(&existed) = observed.get(&candidate) {
@@ -63,20 +63,15 @@ pub(super) async fn file_handles(
             paths.push(path);
             existence.push(existed);
         }
-        // Compare explicit locators and candidates in one observation; case
-        // aliases of absent endpoints depend on the parent directory.
+        // Case aliases of absent endpoints depend on the parent directory.
         let Ok(keys) = repo_path_identity_keys(&root, &paths) else {
             return Vec::new();
         };
-        let mut taken = keys[..explicit].iter().collect::<HashSet<_>>();
-        paths.into_iter().skip(explicit)
-            .zip(&keys[explicit..])
+        let mut taken = HashSet::new();
+        paths.into_iter()
+            .zip(&keys)
             .zip(existence)
-            .filter_map(|((path, key), existed)| taken.insert(key).then_some(TaskCapsuleHandle::File {
-                path,
-                existed,
-                content_hash: None,
-            }))
+            .filter_map(|((path, key), existed)| taken.insert(key).then_some(TaskCapsuleHandle { path, existed }))
             .collect()
     }).await.unwrap_or_default()
 }

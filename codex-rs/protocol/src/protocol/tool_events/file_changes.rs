@@ -49,11 +49,3 @@ pub enum FileChange {
         move_path_uri: Option<PathUri>,
     },
 }
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct Chunk {
-    /// 1-based line index of the first line in the original file
-    pub orig_index: u32,
-    pub deleted_lines: Vec<String>,
-    pub inserted_lines: Vec<String>,
-}

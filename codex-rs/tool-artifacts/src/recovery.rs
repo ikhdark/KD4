@@ -35,12 +35,8 @@ pub fn recovery_envelope(
     Ok(value)
 }
 
-fn recovery_envelope_fits(
-    output: &ReadToolOutputResult,
-    stop: Option<&RecoveryContinuationStopV1>,
-    ceiling: usize,
-) -> bool {
-    recovery_envelope(output, stop)
+fn recovery_envelope_fits(output: &ReadToolOutputResult, ceiling: usize) -> bool {
+    recovery_envelope(output, None)
         .is_ok_and(|value| crate::selector::pricing::response_fits_recovery_token_ceiling(&value, ceiling))
 }
 
@@ -512,7 +508,7 @@ impl RecoveryContinuationState {
         merge_adjacent_recovery_pages(&mut self.output.results);
         if self.output.complete
             && self.continuation_stop.as_ref().is_some_and(|stop| stop.reason.is_limit())
-            && recovery_envelope_fits(&self.output, None, self.token_ceiling)
+            && recovery_envelope_fits(&self.output, self.token_ceiling)
         {
             // Reconstruction can satisfy overlapping owners from bytes already
             // delivered, including cached pages counted toward the page limit.

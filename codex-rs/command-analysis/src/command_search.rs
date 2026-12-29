@@ -19,7 +19,6 @@ pub use suggestions::missing_rg_path_advisory_with_cancellation;
 pub use suggestions::nearest_existing_paths;
 pub use exit_one::ExitOne;
 pub use exit_one::exit_one_candidate;
-pub use exit_one::rg_search_no_match_eligible;
 pub use exit_one::rg_search_no_match_for_launch;
 pub use hidden_directories::skipped_hidden_rg_directories_with_cancellation;
 pub use rg_arguments::rg_search_path_indices;

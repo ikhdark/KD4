@@ -47,7 +47,7 @@ pub enum LoadableToolSpec {
 }
 
 impl LoadableToolSpec {
-    /// Normalize persisted discovery output, including legacy flat functions.
+    /// Names from persisted discovery output.
     /// Unknown shapes must stay raw rather than become a complete name receipt.
     pub fn callable_names_from_value(value: &serde_json::Value) -> Option<Vec<String>> {
         fn name(value: &serde_json::Value) -> Option<&str> {
@@ -92,19 +92,10 @@ impl LoadableToolSpec {
             return None;
         }
         let namespace = scope(value)?;
-        let function = if let Some(function) = value.get("function") {
-            if value.get("name").is_some()
-                || function.get("namespace").is_some()
-                || function.get("function").is_some()
-                || function.get("type").is_some_and(|kind| kind != "function")
-            {
-                return None;
-            }
-            function
-        } else {
-            value
-        };
-        let name = name(function)?;
+        if value.get("function").is_some() {
+            return None;
+        }
+        let name = name(value)?;
         Some(vec![match namespace {
             Some(namespace) => format!("{namespace}.{name}"),
             None => name.to_owned(),

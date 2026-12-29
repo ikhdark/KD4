@@ -7,8 +7,6 @@ use crate::ExtensionFuture;
 /// `source` must be an absolute filesystem path because the app-server
 /// `instructionSources` API currently exposes instruction sources as
 /// `AbsolutePathBuf` values.
-// TODO(anp): Replace the absolute path with a more general instruction-source
-// abstraction when non-filesystem providers need first-class attribution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserInstructions {
     /// Model-visible user instruction text.

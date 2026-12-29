@@ -10,6 +10,8 @@ use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use codex_code_mode::command_outcome::CommandExit;
+
 use super::super::UnifiedExecProcessManager;
 use super::super::head_tail_buffer::RetainedStream;
 use super::UnifiedExecProcess;
@@ -432,14 +434,27 @@ impl UnifiedExecProcess {
 }
 
 impl UnifiedExecProcessManager {
-    /// Observe a retained verdict without consuming the owner's streams.
-    pub(crate) async fn finished_success(&self, id: u32, incarnation: uuid::Uuid) -> Option<bool> {
+    /// The verdict of an exited process, without consuming the owner's streams.
+    pub(crate) async fn exit_success(&self, id: u32, incarnation: uuid::Uuid) -> Option<bool> {
         let store = self.process_store.lock().await;
         if store.issued_process_incarnation(id) != Some(incarnation) {
             return None;
         }
-        let (_, result, _) = store.finished.iter().find(|(key, _, _)| *key == id)?;
-        result.terminal_success()
+        if let Some(finished) = store.finished.iter().find(|finished| finished.id == id) {
+            return finished.response.terminal_success();
+        }
+        let entry = store.processes.get(&id)?;
+        let state = entry.process.observed_state();
+        if state.failure_message.is_some() {
+            return Some(false);
+        }
+        // Only the output tells exit 1 of a search or comparison from a failure.
+        let output_decides = state.exit_code == Some(1)
+            && (entry.search_exit_one_is_no_match || entry.search_scope.is_some());
+        if !state.has_exited || state.shutdown.is_some() || output_decides {
+            return None;
+        }
+        CommandExit::classify(state.exit_code.map(i64::from), false, None).success()
     }
 
     /// `bound` is the latest instant a nested caller can still receive a result.
@@ -451,7 +466,7 @@ impl UnifiedExecProcessManager {
         bound: Option<Instant>,
         turn_handoff: Option<&CancellationToken>,
     ) -> Result<(EventLifecycle, Value), String> {
-        filter.validate(self.max_write_stdin_yield_time_ms)?;
+        filter.validate(crate::unified_exec::MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)?;
         if let Some(after) = filter.after {
             after.validate_owner(process_id, incarnation)?;
         }
@@ -468,7 +483,7 @@ impl UnifiedExecProcessManager {
                 if store.issued_process_incarnation(process_id) != Some(incarnation) {
                     return Err(STALE_PROCESS.into());
                 }
-                let Some((_, result, totals)) = store.finished.iter().find(|(id, _, _)| *id == process_id) else {
+                let Some(finished) = store.finished.iter().find(|finished| finished.id == process_id) else {
                     // The issued identity outlives retention, not the output
                     // or exit evidence. Preserve the cursor and expose the gap.
                     drop(store);
@@ -476,6 +491,7 @@ impl UnifiedExecProcessManager {
                     matcher.gap(ObservedStream::Unknown, OutputGapReason::HistoryExpired);
                     return Ok(matcher.finish(process_id, incarnation));
                 };
+                let (result, totals) = (&finished.response, finished.stream_totals);
                 let literal = !filter.contains.is_empty();
                 if filter.after.is_some_and(|after| totals.as_ref().is_some_and(|totals| {
                     after.stdout.observed_bytes as u64 > totals[0]

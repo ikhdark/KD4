@@ -153,7 +153,7 @@ impl<'a> RecordFraming<'a> {
         } else {
             reader
                 .by_ref()
-                .take((MAX_ROW_BYTES + 1 + usize::from(*format == Format::Jsonl) - buf.len()) as u64)
+                .take((MAX_ROW_BYTES + 2 - buf.len()) as u64)
                 .read_until(b'\n', buf)
                 .map_err(err)?;
         }
@@ -169,16 +169,6 @@ impl<'a> RecordFraming<'a> {
         if *format != Format::Json {
             if old == buf.len() || buf.last() != Some(&b'\n') {
                 return Ok(Step::End);
-            }
-            if matches!(*format, Format::Csv | Format::Tsv) {
-                for b in &buf[old..] {
-                    if *b == b'"' {
-                        *quoted = !*quoted
-                    }
-                }
-                if *quoted {
-                    return Ok(Step::Continue);
-                }
             }
         } else if delimiter == 0 && *array && !*done {
             return Err("unterminated JSON array".into());

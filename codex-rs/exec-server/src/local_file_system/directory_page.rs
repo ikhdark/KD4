@@ -13,7 +13,7 @@ use super::check_file_system_cancelled;
 use super::directory_entry;
 use super::directory_entry_metadata;
 use super::run_cancellable_file_system_task;
-use crate::ExecutorFileSystemFuture;
+use codex_file_system::ExecutorFileSystemFuture;
 
 pub(super) fn read_directory_page(
     path: &PathUri,
@@ -127,10 +127,8 @@ fn read_directory_page_sync(
             break;
         }
         bytes += name.len();
-        let (is_symlink, metadata) = directory_entry_metadata(&entry, true);
-        if let Some(entry) = directory_entry(name.clone().into(), metadata.as_ref().ok(), is_symlink, metadata.as_ref().err())? {
-            entries.push(entry);
-        }
+        let (is_symlink, metadata) = directory_entry_metadata(&entry);
+        entries.push(directory_entry(name.clone().into(), metadata.as_ref().ok(), is_symlink, metadata.as_ref().err())?);
         last_name = Some(name);
     }
     Ok(ReadDirectoryPage {

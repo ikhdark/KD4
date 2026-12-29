@@ -1,5 +1,5 @@
-//! Wire IDs, protocol versions and capability names. Deserialization enforces
-//! the same identifier and set constraints as local construction.
+//! Wire IDs and the protocol version. Deserialization enforces the same
+//! identifier constraints as local construction.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -10,6 +10,17 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use serde::de::Error as _;
+
+/// The wire shape that both programs must share. Raise it with every change of
+/// the shape, so that a mixed installation fails at the hello.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ProtocolVersion(u32);
+
+impl ProtocolVersion {
+    pub const CURRENT: Self = Self(2);
+}
+
 /// Bounded duplicate detection, not an allocator or an active-operation registry.
 /// Each channel records IDs at its own admission or completion boundary.
 pub struct RecentIds<Id> {

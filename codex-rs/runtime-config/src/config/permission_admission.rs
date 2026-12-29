@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use codex_config::ConfigLayerStack;
 use codex_protocol::models::PermissionProfile;
 
 use crate::config::ConstraintError;
@@ -23,40 +22,33 @@ pub(in crate::config) fn check_managed_profile_id(
     Ok(())
 }
 
-pub(in crate::config) fn ensure_backend_supports_profile(
-    profile: &PermissionProfile,
+pub(in crate::config) fn admit_permission_profile(
+    allowed_profiles: Option<&BTreeMap<String, bool>>,
     profile_id: Option<&str>,
+    profile: &PermissionProfile,
 ) -> ConstraintResult<()> {
-    // A dedicated retrieval process has no general-purpose execution tools.
-    // Its immutable scope cannot be expanded by a subsequent config update.
-    if let Some(fixture) = codex_sandboxing::retrieval_fixture() {
-        return if fixture.honors(profile) {
-            Ok(())
-        } else {
+    check_managed_profile_id(allowed_profiles, profile_id)?;
+    match profile {
+        PermissionProfile::Disabled => Ok(()),
+        PermissionProfile::Unsupported => {
+            let id = profile_id.unwrap_or("<unnamed>");
             Err(ConstraintError::UpdateRejected {
-                reason: "permission profile differs from the bound retrieval fixture".to_string(),
+                reason: format!("cannot enforce permission profile `{id}`: KD4's Windows execution backend runs with full filesystem and network access"),
             })
-        };
+        }
     }
-    if !codex_sandboxing::supports_permission_profile(profile) {
-        let id = profile_id.unwrap_or("<unnamed>");
-        return Err(ConstraintError::UpdateRejected {
-            reason: format!("cannot enforce permission profile `{id}`: KD4's Windows execution backend runs with full filesystem and network access"),
-        });
-    }
-    Ok(())
 }
 
-pub(in crate::config) fn permission_profile_is_available(
-    config_layer_stack: &ConfigLayerStack,
-    profile_id: &str,
-    profile: &PermissionProfile,
-) -> bool {
-    check_managed_profile_id(
-        config_layer_stack.requirements_toml().allowed_permission_profiles.as_ref(),
-        Some(profile_id),
-    )
-    .and_then(|()| ensure_backend_supports_profile(profile, Some(profile_id)))
-    .and_then(|()| config_layer_stack.requirements().permission_profile.can_set(profile))
-    .is_ok()
+/// Refuses profiles that a settings file defines. Nothing here can enforce one,
+/// and starting without it would drop a restriction the user asked for.
+pub(in crate::config) fn refuse_defined_profiles(
+    permissions: Option<&toml::Table>,
+) -> std::io::Result<()> {
+    let Some(id) = permissions.and_then(|profiles| profiles.keys().next()) else {
+        return Ok(());
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("cannot enforce permission profile `[permissions.{id}]`: KD4's Windows execution backend runs with full filesystem and network access; remove it from the configuration"),
+    ))
 }

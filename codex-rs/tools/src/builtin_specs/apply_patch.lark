@@ -19,7 +19,6 @@ change: (change_context | change_line)+ eof_line?
 change_context: ("@@" | "@@ " /(.+)/) LF
 change_line: ("+" | "-" | " ") /(.+)/? LF
 eof_line: "*** End of File" LF
-
 %import common.LF
 
 retry: "*** Retry Patch: " patch_id LF amendment*

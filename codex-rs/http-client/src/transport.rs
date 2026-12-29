@@ -7,27 +7,12 @@ use crate::request::Request;
 use crate::request::Response;
 use http::StatusCode;
 use http::header::IF_NONE_MATCH;
-use std::time::Instant;
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 mod body_collection;
-mod timing;
 
-// Preserve the transport target used by state log filters.
-const TRACE_TARGET: &str = module_path!();
-
-use timing::record_response_header_time;
-pub use timing::{
-    TransportIntervalObservation, TransportIntervalObserver, TransportIntervalOutcome, TransportObserverHealth,
-    TransportTiming, capture_transport_timing_with_health, current_transport_interval_observer,
-    transport_observer_health_diagnostics,
-};
-pub(crate) use timing::{
-    TransportPreparationPhase, record_headers_received, record_send_started, record_timing,
-};
 pub use body_collection::ERROR_BODY_TIMEOUT;
 pub use body_collection::collect_error_body;
-pub use body_collection::collect_response_body;
 use body_collection::collect_error_body_before;
 use body_collection::collect_success_body;
 
@@ -55,7 +40,7 @@ pub trait HttpTransport: Send + Sync {
     fn execute_with_deadline(
         &self,
         req: Request,
-        _deadline: TokioInstant,
+        _deadline: Instant,
         observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> impl std::future::Future<Output = Result<Response, TransportError>> + Send {
         async move {
@@ -81,52 +66,31 @@ impl ReqwestTransport {
     async fn send(
         &self,
         req: Request,
-        operation_deadline: Option<TokioInstant>,
-    ) -> Result<(crate::HttpResponse, Option<TokioInstant>), TransportError> {
+        operation_deadline: Option<Instant>,
+    ) -> Result<(crate::HttpResponse, Option<Instant>), TransportError> {
         let timeout = req.timeout.or_else(|| self.client.configured_timeout());
         let deadline = timeout
-            .and_then(|timeout| TokioInstant::now().checked_add(timeout))
+            .and_then(|timeout| Instant::now().checked_add(timeout))
             .into_iter()
             .chain(operation_deadline)
             .min();
-        let expired = || deadline.is_some_and(|cutoff| TokioInstant::now() >= cutoff);
-        let prepare = async {
-            // Tokio's timer polls this future first, including on expiry.
-            if expired() {
-                return None;
-            }
-            let prepared = req
-                .prepare_for_send_async()
-                .await
-                .map_err(TransportError::Build);
-            (!expired()).then_some(prepared)
-        };
-        let prepared = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, prepare)
-                .await
-                .ok()
-                .flatten(),
-            None => prepare.await,
-        };
-        let (method, url, prepared) = match prepared {
-            Some(prepared) => prepared?,
-            None => return Err(TransportError::Timeout),
-        };
+        if deadline.is_some_and(|cutoff| Instant::now() >= cutoff) {
+            return Err(TransportError::Timeout);
+        }
 
-        let start = Instant::now();
-        let mut builder = self.client.request(method, url).headers(prepared.headers);
+        let mut builder = self.client.request(req.method, req.url).headers(req.headers);
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
         if let Some(deadline) = deadline {
             builder = builder.deadline(deadline);
         }
-        if let Some(body) = prepared.body {
-            builder = builder.body(body);
+        if let Some(body) = req.body {
+            builder = builder.body(body.shared_bytes());
         }
         let mut initial_request_not_sent = false;
         let response = builder
-            .send_tracking_initial_connect(None, &mut initial_request_not_sent)
+            .send_tracking_initial_connect(&mut initial_request_not_sent)
             .await;
         let response = response.map_err(|error| match error {
                 crate::RouteAwareRequestError::Request(error) => {
@@ -141,8 +105,6 @@ impl ReqwestTransport {
                     error.safe_category()
                 )),
             })?;
-        // Both observations refer to the final response, not an intermediate hop.
-        record_response_header_time(start);
         Ok((response, deadline))
     }
 
@@ -212,7 +174,7 @@ impl ReqwestTransport {
     async fn execute_before(
         &self,
         req: Request,
-        operation_deadline: Option<TokioInstant>,
+        operation_deadline: Option<Instant>,
     ) -> Result<Response, TransportError> {
         let accepts_not_modified = req.headers.contains_key(IF_NONE_MATCH);
         let max_response_bytes = req.max_response_bytes;
@@ -264,7 +226,7 @@ impl HttpTransport for ReqwestTransport {
     async fn execute_with_deadline(
         &self,
         req: Request,
-        deadline: TokioInstant,
+        deadline: Instant,
         observed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Response, TransportError> {
         let execute = self.execute_before(req, Some(deadline));

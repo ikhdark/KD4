@@ -17,7 +17,7 @@ use super::activity::wait_until_deadline;
 use super::authority::HydratedAssignments;
 use super::continuation::MAX_WAKE_EVENT_DRAIN_PAGES;
 
-pub(super) const MISSING_CURSOR: &str = "wait_agent durable wake omitted its cursor revision";
+pub(super) const MISSING_CURSOR: &str = "agent_team/wait durable wake omitted its cursor revision";
 
 fn changed_revision(assignment_id: &AssignmentId) -> String {
     format!("assignment {assignment_id} changed revision during durable wake pagination")
@@ -46,7 +46,7 @@ impl WakeEventDrain {
         prove_durable_forward_progress(cursor, &first)?;
         if first.updated_agents.len() > MAX_WAKE_EVENTS_PER_ROOT {
             return Err(
-                "wait_agent first durable page exceeded the retained-event bound".to_string(),
+                "agent_team/wait first durable page exceeded the retained-event bound".to_string(),
             );
         }
         let assignment_ids = wake_assignment_ids(&first);
@@ -54,7 +54,7 @@ impl WakeEventDrain {
             .iter()
             .all(|assignment_id| hydrated_assignments.revisions.contains_key(assignment_id))
         {
-            return Err("wait_agent first durable page omitted an assignment revision".to_string());
+            return Err("agent_team/wait first durable page omitted an assignment revision".to_string());
         }
         let seen_event_ids = first
             .updated_agents
@@ -137,7 +137,6 @@ impl WakeEventDrain {
             .tasks
             .extend(hydrated_assignments.tasks);
         self.hydrated_assignments.failures.extend(hydrated_assignments.failures);
-        self.combined.reason = page.reason.or(self.combined.reason);
         self.combined.updated_agents.extend(page.updated_agents);
         self.combined.latest_event_id = page.latest_event_id;
         self.combined.remaining_count = page.remaining_count;
@@ -145,7 +144,6 @@ impl WakeEventDrain {
             .combined
             .lost_to_retention_count
             .saturating_add(self.combined.remaining_count);
-        self.combined.timed_out = false;
         self.page_count = self.page_count.saturating_add(1);
         WakePageAcceptance::Accepted
     }
@@ -211,21 +209,21 @@ pub(super) fn prove_durable_forward_progress(
     wake_read: &WakeRead,
 ) -> Result<(), String> {
     if wake_read.updated_agents.is_empty() {
-        return Err("wait_agent durable wake contained no advancing event".to_string());
+        return Err("agent_team/wait durable wake contained no advancing event".to_string());
     }
     let Some(latest) = wake_read.latest_event_id else {
         return Err(MISSING_CURSOR.to_string());
     };
     if cursor == Some(latest) {
-        return Err("wait_agent durable wake repeated its cursor identity".to_string());
+        return Err("agent_team/wait durable wake repeated its cursor identity".to_string());
     }
     if wake_read.updated_agents.last().map(|event| event.event_id) != Some(latest) {
-        return Err("wait_agent durable wake cursor did not identify its final event".to_string());
+        return Err("agent_team/wait durable wake cursor did not identify its final event".to_string());
     }
     let mut page_ids = HashSet::with_capacity(wake_read.updated_agents.len());
     for event in &wake_read.updated_agents {
         if cursor == Some(event.event_id) || !page_ids.insert(event.event_id) {
-            return Err("wait_agent durable wake page repeated an event identity".to_string());
+            return Err("agent_team/wait durable wake page repeated an event identity".to_string());
         }
     }
     if wake_read.truncated_count
@@ -233,7 +231,7 @@ pub(super) fn prove_durable_forward_progress(
             .lost_to_retention_count
             .saturating_add(wake_read.remaining_count)
     {
-        return Err("wait_agent durable wake omitted exact retained-event bounds".to_string());
+        return Err("agent_team/wait durable wake omitted exact retained-event bounds".to_string());
     }
     Ok(())
 }

@@ -281,35 +281,9 @@ impl LocalThreadStore {
         .await
     }
 
-    /// Return the live local rollout path for legacy local-only code paths.
+    /// Return the live local rollout path for local-only code paths.
     pub async fn live_rollout_path(&self, thread_id: ThreadId) -> ThreadStoreResult<PathBuf> {
         live_writer::rollout_path(self, thread_id).await
-    }
-
-    /// Resolve an existing rollout using the same live/active/archive policy as reads.
-    pub async fn resolve_existing_rollout_path(
-        &self,
-        thread_id: ThreadId,
-        include_archived: bool,
-    ) -> ThreadStoreResult<Option<PathBuf>> {
-        let path = match read_thread::read_thread_rollout_path(self, thread_id, include_archived)
-            .await
-        {
-            Ok(Some(path)) => path,
-            Ok(None) | Err(ThreadStoreError::ThreadNotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let Some(resolved) = codex_rollout::try_existing_rollout_path(&path)
-            .await
-            .map_err(crate::error::thread_store_io_error)?
-        else {
-            return Ok(None);
-        };
-        let matches_thread = codex_rollout::verified_rollout_thread_id(&resolved)
-            .await
-            .map_err(crate::error::thread_store_io_error)?
-            == thread_id;
-        Ok(matches_thread.then_some(resolved))
     }
 
     pub(super) async fn live_recorder(

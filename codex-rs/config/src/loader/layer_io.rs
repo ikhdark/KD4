@@ -7,7 +7,6 @@ use crate::ProfileV2Name;
 use crate::diagnostics::config_error_from_toml;
 use crate::diagnostics::io_error_from_config_error;
 use crate::state::ConfigLayerEntry;
-use crate::loader::options::LoaderOverrides;
 use crate::strict_config::config_error_from_ignored_config_layer_toml_value_fields;
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -24,72 +23,30 @@ pub(super) struct MangedConfigFromFile {
     pub file: AbsolutePathBuf,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct LoadedConfigLayers {
-    /// If present, data read from the Windows managed-config file.
-    pub managed_config: Option<MangedConfigFromFile>,
-}
-
-pub(super) async fn load_config_layers_internal(
+/// The Windows managed-config file, if present.
+pub(super) async fn load_managed_config(
     fs: &dyn ExecutorFileSystem,
-    overrides: LoaderOverrides,
-) -> io::Result<LoadedConfigLayers> {
-    let LoaderOverrides {
-        managed_config_path,
-        ..
-    } = overrides;
-
-    let managed_config_path = AbsolutePathBuf::from_absolute_path(
-        managed_config_path.unwrap_or_else(managed_config_default_path),
-    )?;
-
-    let managed_config = read_config_from_path(
-        fs,
-        &managed_config_path,
-        /*log_missing_as_info*/ false,
-        /*strict_config*/ true,
-    )
-    .await?
-    .map(|(loaded, raw_toml)| MangedConfigFromFile {
-        managed_config: loaded,
-        raw_toml,
-        file: managed_config_path.clone(),
-    });
-
-    Ok(LoadedConfigLayers { managed_config })
-}
-
-pub(super) async fn read_config_from_path(
-    fs: &dyn ExecutorFileSystem,
-    path: &AbsolutePathBuf,
-    log_missing_as_info: bool,
-    strict_config: bool,
-) -> io::Result<Option<(TomlValue, String)>> {
-    let path_uri = PathUri::from_abs_path(path);
+) -> io::Result<Option<MangedConfigFromFile>> {
+    let path = AbsolutePathBuf::from_absolute_path(managed_config_default_path())?;
+    let path_uri = PathUri::from_abs_path(&path);
     match fs.read_file_text(&path_uri).await {
         Ok(contents) => match toml::from_str::<TomlValue>(&contents) {
             Ok(value) => {
-                if strict_config {
-                    validate_managed_config_toml_strictly(path, &contents, &value)?;
-                }
-                Ok(Some((value, contents)))
+                validate_managed_config_toml_strictly(&path, &contents, &value)?;
+                Ok(Some(MangedConfigFromFile {
+                    managed_config: value,
+                    raw_toml: contents,
+                    file: path,
+                }))
             }
             Err(err) => {
                 tracing::error!("Failed to parse {}: {err}", path.as_path().display());
                 let config_error = config_error_from_toml(path.as_path(), &contents, err.clone());
-                Err(io_error_from_config_error(
-                    io::ErrorKind::InvalidData,
-                    config_error,
-                    Some(err),
-                ))
+                Err(io_error_from_config_error(config_error, Some(err)))
             }
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if log_missing_as_info {
-                tracing::info!("{} not found, using defaults", path.as_path().display());
-            } else {
-                tracing::debug!("{} not found", path.as_path().display());
-            }
+            tracing::debug!("{} not found", path.as_path().display());
             Ok(None)
         }
         Err(err) => {
@@ -122,11 +79,7 @@ pub(super) fn validate_config_toml_strictly(
         contents,
         value.clone(),
     ) {
-        Err(io_error_from_config_error(
-            io::ErrorKind::InvalidData,
-            config_error,
-            /*source*/ None,
-        ))
+        Err(io_error_from_config_error(config_error, /*source*/ None))
     } else {
         Ok(())
     }
@@ -184,7 +137,7 @@ pub(super) async fn load_config_toml_for_required_layer(
             let config: TomlValue = toml::from_str(&contents).map_err(|err| {
                 let config_error =
                     config_error_from_toml(toml_file.as_path(), &contents, err.clone());
-                io_error_from_config_error(io::ErrorKind::InvalidData, config_error, Some(err))
+                io_error_from_config_error(config_error, Some(err))
             })?;
             if strict_config {
                 validate_config_toml_strictly(
@@ -195,10 +148,7 @@ pub(super) async fn load_config_toml_for_required_layer(
                 )?;
             }
             let resolved = resolve_relative_paths_in_config_toml(config, config_parent)?;
-            raw_source = Some((
-                contents,
-                AbsolutePathBuf::from_absolute_path(config_parent)?,
-            ));
+            raw_source = Some(contents);
             Ok(resolved)
         }
         Err(e) => {
@@ -218,7 +168,7 @@ pub(super) async fn load_config_toml_for_required_layer(
 
     let entry = create_entry(toml_value);
     Ok(match raw_source {
-        Some((contents, base_dir)) => entry.with_raw_toml(contents, base_dir),
+        Some(contents) => entry.with_raw_toml(contents),
         None => entry,
     })
 }

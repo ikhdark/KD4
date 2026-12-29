@@ -19,18 +19,17 @@ pub(super) struct Ranker {
     literal: Option<(String, Atom)>,
     literal_tiers: HashMap<u32, u8>,
     rank_matcher: Matcher,
-    indices_matcher: Option<Matcher>,
+    indices_matcher: Matcher,
 }
 
 impl Ranker {
-    pub(super) fn new(compute_indices: bool) -> Self {
+    pub(super) fn new() -> Self {
         let config = Config::DEFAULT.match_paths();
-        let indices_matcher = compute_indices.then(|| Matcher::new(config.clone()));
         Self {
             literal: None,
             literal_tiers: HashMap::new(),
-            rank_matcher: Matcher::new(config),
-            indices_matcher,
+            rank_matcher: Matcher::new(config.clone()),
+            indices_matcher: Matcher::new(config),
         }
     }
 
@@ -103,19 +102,14 @@ impl Ranker {
             .filter_map(|match_| {
                 let item = snapshot.get_item(match_.idx)?;
                 let relative_path = &item.data.full_path[item.data.relative_start..];
-                let indices = if let Some(indices_matcher) = indices_matcher.as_mut() {
-                    let mut idx_vec = Vec::<u32>::new();
-                    let haystack = item.matcher_columns[0].slice(..);
-                    let _ = pattern.indices(haystack, indices_matcher, &mut idx_vec);
-                    idx_vec.sort_unstable();
-                    idx_vec.dedup();
-                    if !haystack.is_ascii() {
-                        idx_vec = grapheme_indices_to_char_indices(relative_path, &idx_vec);
-                    }
-                    Some(idx_vec)
-                } else {
-                    None
-                };
+                let mut indices = Vec::<u32>::new();
+                let haystack = item.matcher_columns[0].slice(..);
+                let _ = pattern.indices(haystack, indices_matcher, &mut indices);
+                indices.sort_unstable();
+                indices.dedup();
+                if !haystack.is_ascii() {
+                    indices = grapheme_indices_to_char_indices(relative_path, &indices);
+                }
                 Some(FileMatch {
                     score: match_.score,
                     path: PathBuf::from(relative_path),
@@ -144,7 +138,7 @@ fn literal_rank(
     let relative = &item.data.full_path[item.data.relative_start..];
     let same_path = relative
         .chars()
-        .map(|c| if cfg!(windows) && c == '\\' { '/' } else { c })
+        .map(|c| if c == '\\' { '/' } else { c })
         .eq(literal.chars());
     if same_path {
         return 0;

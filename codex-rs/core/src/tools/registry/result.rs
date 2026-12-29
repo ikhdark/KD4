@@ -8,8 +8,7 @@ use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::ToolOutputOutcome;
 use serde_json::Value;
 
-use crate::tools::registry::host_notice::with_model_delivery_notice;
-use crate::tools::registry::host_notice::with_operation_history_notice;
+use crate::tools::registry::host_notice::with_retry_advice;
 use super::ModelToolProjection;
 use super::output_projection::valid_owner_drained_receipt;
 use super::precomputed_projection_source_dependencies;
@@ -42,7 +41,7 @@ impl AnyToolResult {
     }
 
     pub(crate) fn response(&self) -> ResponseInputItem {
-        with_operation_history_notice(
+        with_retry_advice(
             self.response_before_operation_history(),
             self.operation_history.as_ref(),
         )
@@ -58,10 +57,7 @@ impl AnyToolResult {
 
     pub(crate) fn response_before_operation_history(&self) -> ResponseInputItem {
         if let Some(projection) = self.model_projection.as_ref() {
-            with_model_delivery_notice(
-                projection.response(),
-                self.result.model_delivery_notice(),
-            )
+            projection.response()
         } else {
             self.result.to_response_item(&self.call_id, &self.payload)
         }
@@ -235,11 +231,11 @@ impl AnyToolResult {
 
     pub(crate) fn into_response(self) -> ResponseInputItem {
         let response = if let Some(projection) = self.model_projection {
-            with_model_delivery_notice(projection.into_response(), self.result.model_delivery_notice())
+            projection.into_response()
         } else {
             self.result.to_response_item(&self.call_id, &self.payload)
         };
-        with_operation_history_notice(response, self.operation_history.as_ref())
+        with_retry_advice(response, self.operation_history.as_ref())
     }
 
 
@@ -249,13 +245,7 @@ impl AnyToolResult {
     ) -> (serde_json::Value, Option<serde_json::Value>) {
         (
             self.result.code_mode_result_with_budget(&self.payload, budget),
-            self.operation_history.map(|history| {
-                let projected = match crate::tools::operation_history::retry_advice_for_delivery(&history) {
-                    std::borrow::Cow::Borrowed(_) => None,
-                    std::borrow::Cow::Owned(view) => Some(view),
-                };
-                projected.unwrap_or(history)
-            }),
+            self.operation_history.as_ref().and_then(crate::tools::operation_history::retry_advice),
         )
     }
 

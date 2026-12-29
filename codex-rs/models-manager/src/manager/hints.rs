@@ -4,7 +4,6 @@
 use super::CatalogScope;
 use super::ModelState;
 use super::OpenAiModelsManager;
-use codex_http_client::HttpClientFactory;
 use codex_protocol::openai_models::ModelCatalogHint;
 use codex_protocol::openai_models::ModelInfo;
 use std::sync::Arc;
@@ -50,20 +49,18 @@ pub struct CatalogHintTarget {
     manager: Arc<OpenAiModelsManager>,
     scope: CatalogScope,
     slug: String,
-    http: HttpClientFactory,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct HintQueue {
     worker: Option<tokio::task::JoinHandle<()>>,
-    pending: Option<(HintBatch, HttpClientFactory)>,
+    pending: Option<HintBatch>,
 }
 
 impl OpenAiModelsManager {
     pub fn hint_target(
         self: &Arc<Self>,
         model: &ModelInfo,
-        http: HttpClientFactory,
     ) -> Option<CatalogHintTarget> {
         Some(CatalogHintTarget {
             manager: Arc::clone(self),
@@ -72,14 +69,13 @@ impl OpenAiModelsManager {
                 generation: model.catalog_generation,
             },
             slug: model.slug.clone(),
-            http,
         })
     }
 
     // One worker and one coalesced follow-up per manager.
     async fn drain_hints(self: Arc<Self>) {
         loop {
-            let (hint, http) = {
+            let hint = {
                 let mut queue = self
                     .hints
                     .lock()
@@ -91,7 +87,7 @@ impl OpenAiModelsManager {
                 next
             };
             if let Err(error) = self
-                .refresh_catalog(&http, RefreshReason::Hint(&hint))
+                .refresh_catalog(RefreshReason::Hint(&hint))
                 .await
             {
                 tracing::warn!(%error, "model catalog hint revalidation failed");
@@ -124,7 +120,7 @@ impl CatalogHintTarget {
             .hints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((pending, _)) = &queue.pending {
+        if let Some(pending) = &queue.pending {
             if pending.scope.generation > self.scope.generation {
                 return;
             }
@@ -132,10 +128,9 @@ impl CatalogHintTarget {
                 queue.pending = None;
             }
         }
-        let (batch, _) = queue.pending.get_or_insert_with(|| (
-            HintBatch { scope: self.scope.clone(), hints: Vec::new() },
-            self.http.clone(),
-        ));
+        let batch = queue.pending.get_or_insert_with(|| {
+            HintBatch { scope: self.scope.clone(), hints: Vec::new() }
+        });
         for hint in hints {
             // Only two values can suppress a refresh: the cached tag and
             // the last checked mismatch. Three distinct observations prove

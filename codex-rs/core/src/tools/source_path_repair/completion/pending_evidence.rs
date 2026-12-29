@@ -70,22 +70,7 @@ pub(super) struct Operation {
     pub(super) preservation: BTreeMap<String, Hash>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) rust_consumers: BTreeSet<String>,
-    /// Older records grouped the same paths relative to their manifests.
-    /// Retain the exact encoding for custody recovery and net restoration.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) rust_consumer_workspaces: BTreeMap<PathBuf, BTreeSet<String>>,
-    #[serde(default, skip_serializing_if = "inventory::SourceScope::legacy")]
     pub(super) scope: inventory::SourceScope,
-}
-
-impl Operation {
-    pub(super) fn rust_consumer_groups(&self) -> BTreeMap<PathBuf, BTreeSet<String>> {
-        let mut groups = self.rust_consumer_workspaces.clone();
-        if !self.rust_consumers.is_empty() {
-            groups.entry(self.root.clone()).or_default().extend(self.rust_consumers.iter().cloned());
-        }
-        groups
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,8 +84,6 @@ pub(super) struct Intent {
     pub(super) revision: Hash,
     pub(super) operation: Option<Operation>,
     pub(super) endpoints: BTreeMap<String, Endpoint>,
-    #[serde(default)]
-    pub(super) durable_custody: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gap: Option<CoverageGap>,
 }
@@ -109,13 +92,9 @@ pub(super) struct Intent {
 pub(super) struct Proof {
     pub(super) revision: Hash,
     pub(super) mutation_revision: Hash,
-    // Older records include an at-write readback. A new proof identifies
-    // only the exact native mutation; current readback is required to close.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) inventory_revision: Option<Hash>,
-    // An exact write and a reconciled dependency inventory are separate.
-    // Preserve diagnostics at the write without treating them as current.
-    // Omit the empty field to preserve existing clean proof identities.
+    // A proof identifies only the exact native mutation; current readback is
+    // required to close. Diagnostics at the write are kept without treating
+    // them as current.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) reconciliation_at_write: Vec<String>,
 }

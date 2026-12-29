@@ -41,7 +41,6 @@ async fn find_thread_path_by_id_str_in_subdir(
     }
 
     // Prefer DB lookup, then fall back to rollout file search.
-    // TODO(jif): sqlite migration phase 1
     let archived_only = match subdir {
         SESSIONS_SUBDIR => Some(false),
         ARCHIVED_SESSIONS_SUBDIR => Some(true),
@@ -73,11 +72,7 @@ async fn find_thread_path_by_id_str_in_subdir(
                             tracing::warn!(
                                 "state db discrepancy during find_thread_path_by_id_str_in_subdir: mismatched_db_path"
                             );
-                            codex_state::record_fallback(
-                                "find_thread_path",
-                                "mismatch",
-                                /*telemetry_override*/ None,
-                            );
+                            codex_state::record_fallback("mismatch");
                         }
                         Err(err) => {
                             tracing::debug!(
@@ -94,11 +89,7 @@ async fn find_thread_path_by_id_str_in_subdir(
                     tracing::warn!(
                         "state db discrepancy during find_thread_path_by_id_str_in_subdir: stale_db_path"
                     );
-                    codex_state::record_fallback(
-                        "find_thread_path",
-                        "stale_path",
-                        /*telemetry_override*/ None,
-                    );
+                    codex_state::record_fallback("stale_path");
                 }
             }
             Ok(None) => fallback_reason = Some("missing_row"),
@@ -123,11 +114,7 @@ async fn find_thread_path_by_id_str_in_subdir(
             "state db discrepancy during find_thread_path_by_id_str_in_subdir: falling_back"
         );
         if let Some(reason) = fallback_reason {
-            codex_state::record_fallback(
-                "find_thread_path",
-                reason,
-                /*telemetry_override*/ None,
-            );
+            codex_state::record_fallback(reason);
         }
         state_integration::read_repair_rollout_path(
             state_db_ctx,

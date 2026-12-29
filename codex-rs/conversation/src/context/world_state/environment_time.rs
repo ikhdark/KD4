@@ -31,7 +31,7 @@ impl WorldStateSection for EnvironmentTimeState {
     const ID: &'static str = "environment_time";
     type Snapshot = Self;
 
-    fn matches_legacy_fragment(role: &str, text: &str) -> bool {
+    fn matches_fragment(role: &str, text: &str) -> bool {
         role == "user" && Self::matches_text(text)
     }
 

@@ -17,8 +17,11 @@ pub fn normalize_cwd_for_state_db(cwd: &Path) -> PathBuf {
 
 /// Extract a complete canonical metadata baseline without installing a SQLite row.
 pub async fn extract_rollout_metadata(path: &Path) -> anyhow::Result<codex_state::ThreadMetadata> {
-    let outcome = metadata::extract_metadata_from_rollout(path).await?;
-    Ok(outcome.metadata)
+    let extraction = metadata::extract_metadata_from_rollout(path).await;
+    if let Some(cause) = metadata::unreadable_cause(extraction.as_ref()) {
+        anyhow::bail!(cause.text);
+    }
+    Ok(extraction?.metadata)
 }
 
 /// What an archive date becomes once the collection holding the rollout is known:
@@ -36,7 +39,8 @@ pub fn apply_archive_hint(
 }
 
 /// Rebuild an index row from the committed rollout under the existing source fence.
-/// This repair can install a provisional row; it does not certify coverage.
+/// This repair can refresh a row provisionally; it does not certify coverage. It never
+/// adds a row for an unreadable rollout, which the index leaves out.
 pub async fn reconcile_rollout(
     ctx: &codex_state::StateRuntime,
     rollout_path: &Path,
@@ -46,9 +50,9 @@ pub async fn reconcile_rollout(
         .await
 }
 
-/// Only authoritative metadata may retire a durable coverage witness. In
-/// particular, do not publish a provisional row at a move's new location:
-/// a later move recovery would mistake the matching path for settlement.
+/// Settle one rollout as the maintenance pass does: with canonical metadata, or as
+/// unreadable without a row. Only that may retire a durable coverage witness.
+/// `false` means that the rollout is still to be read.
 pub(super) async fn reconcile_rollout_for_coverage(
     ctx: &codex_state::StateRuntime,
     rollout_path: &Path,
@@ -76,7 +80,13 @@ async fn reconcile_rollout_inner(
     ) else {
         return false;
     };
-    let outcome = match metadata::extract_metadata_from_rollout(rollout_path).await {
+    let extraction = metadata::extract_metadata_from_rollout(rollout_path).await;
+    if (coverage == CoverageRequirement::Required || expected.is_none())
+        && metadata::unreadable_cause(extraction.as_ref()).is_some()
+    {
+        return coverage == CoverageRequirement::Required;
+    }
+    let outcome = match extraction {
         Ok(outcome) => outcome,
         Err(err) => {
             warn!(
@@ -86,19 +96,6 @@ async fn reconcile_rollout_inner(
             return false;
         }
     };
-    if coverage == CoverageRequirement::Required {
-        match metadata::metadata_source_coverage(&outcome) {
-            metadata::MetadataSourceCoverage::Complete => {}
-            metadata::MetadataSourceCoverage::MissingCanonicalMetadata => {
-                warn!(target: super::LOG_TARGET, path = %rollout_path.display(), "cannot certify rollout coverage without canonical session metadata");
-                return false;
-            }
-            metadata::MetadataSourceCoverage::PayloadGap => {
-                warn!(target: super::LOG_TARGET, path = %rollout_path.display(), "cannot certify rollout coverage with unresolved session metadata payloads");
-                return false;
-            }
-        }
-    }
     let parent_thread_id = outcome.parent_thread_id;
     let mut metadata = outcome.metadata;
     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);

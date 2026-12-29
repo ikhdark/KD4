@@ -18,7 +18,6 @@ use crate::ClientRouteClass;
 use crate::HttpClientBuilder;
 use crate::OutboundProxyRoute;
 use crate::client::ResolvedHttpClient;
-use crate::transport::TransportPreparationPhase;
 
 const MAX_CACHED_ROUTES: usize = 16;
 
@@ -100,17 +99,6 @@ impl RouteClientCache {
     }
 
     pub(crate) async fn select(
-        &self,
-        route: &OutboundProxyRoute,
-        deadline: Option<Instant>,
-    ) -> Result<ResolvedHttpClient, RouteAwareRequestError> {
-        TransportPreparationPhase::ClientPoolSelection
-            .start()
-            .observe(self.select_inner(route, deadline))
-            .await
-    }
-
-    async fn select_inner(
         &self,
         route: &OutboundProxyRoute,
         deadline: Option<Instant>,

@@ -26,7 +26,6 @@ use crate::client::request_measurements::PostDispatchRequestMeasurements;
 use crate::client::request_measurements::measure_responses_request_after_dispatch;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseAttemptIdentity;
-use crate::client_common::SelectedInputRepresentation;
 use crate::responses_metadata::CodexResponsesMetadata;
 
 pub(super) struct AttemptAccounting<'a> {
@@ -35,10 +34,8 @@ pub(super) struct AttemptAccounting<'a> {
     pub(super) prompt: &'a Prompt,
     pub(super) request_kind: ModelAttemptRequestKind,
     pub(super) connection_reused: bool,
-    pub(super) baseline_generation: Option<u64>,
     pub(super) provider_baseline: ModelAttemptProviderBaseline,
     pub(super) previous_response_id_present: bool,
-    pub(super) selected_representation: SelectedInputRepresentation,
 }
 
 impl AttemptAccounting<'_> {
@@ -51,14 +48,11 @@ impl AttemptAccounting<'_> {
         // Transport lineage is already known at dispatch. The
         // essential receipt must not depend on async diagnostics.
         let mut measurements = ModelRequestMeasurements::default();
-        measurements.baseline_generation = self.baseline_generation;
         measurements.provider_baseline = self.provider_baseline;
         measurements.previous_response_id_present = self.previous_response_id_present;
-        measurements.selected_representation = Some(self.selected_representation);
         ModelAttemptGuard::new(
             self.request_session_telemetry.clone(),
             identity.clone(),
-            0,
             self.request_kind,
             Some(self.connection_reused),
             measurements,
@@ -85,10 +79,8 @@ impl AttemptAccounting<'_> {
             prompt,
             request_kind,
             connection_reused,
-            baseline_generation,
             provider_baseline,
             previous_response_id_present,
-            selected_representation,
         } = self;
         let logical_context_hash = session.turn_timing.as_ref()
             .map(|_| (session.logical_context_hash.begin(), attempt_identity.clone()));
@@ -121,9 +113,7 @@ impl AttemptAccounting<'_> {
                 AbortOnDropHandle::new(measure_responses_request_after_dispatch(
                     logical_request,
                     measurement_prompt,
-                    selected_representation,
                     measurement_cancellation_for_task,
-                    /*logical_request_bytes*/ None,
                     dispatched_request,
                     payload_timing,
                     logical_context_hash,
@@ -143,10 +133,8 @@ impl AttemptAccounting<'_> {
                     }
                 }
             };
-            measurements.selected_representation = Some(selected_representation);
             measurements.record_stable_context(
                 &stable_context_manifest,
-                baseline_generation,
                 provider_baseline,
                 previous_response_id_present,
             );
@@ -184,7 +172,6 @@ impl AttemptAccounting<'_> {
             ModelAttemptGuard::new(
                 attempt_task_telemetry,
                 attempt_task_identity,
-                0,
                 request_kind,
                 Some(connection_reused),
                 measurements,

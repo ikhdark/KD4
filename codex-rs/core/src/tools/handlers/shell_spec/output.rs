@@ -1,8 +1,7 @@
 //! The schema of a command result.
 
 use codex_code_mode::command_outcome::{
-    CommandResult, DependencyCoverage, ExecShutdownStatus, ExecutionState, RecoveryScope,
-    ValidationReceiptStatus,
+    CommandResult, ExecShutdownStatus, ExecutionState, RecoveryScope,
 };
 use serde_json::Value;
 use serde_json::json;
@@ -14,20 +13,18 @@ const EXEC_OUTPUT_DID_RUN_DESCRIPTION: &str =
     "False on a workspace admission refusal: the command was never started.";
 const EXEC_OUTPUT_ERROR_DESCRIPTION: &str =
     "Command failure, including watchdog or cleanup failure. Inspect execution_state and session_id; do not replay uncertain effects.";
-const EXEC_OUTPUT_ENCODING_DESCRIPTION: &str =
-    "Requested separate-stream decoding. Ranges count original bytes, not decoded characters.";
 const EXEC_OUTPUT_STREAM_BUDGET: &str =
     " Independent of display budget; both slices must fit 1 MiB.";
 const EXEC_OUTPUT_RETAINED_OUTPUT_DESCRIPTION: &str =
-    "Complete process-owned combined UTF-8 transcript, at most 4096 bytes, supplied when an empty terminal drain would otherwise require another read. Separate from output and per-pipe deltas; never append it to those streams. Larger, incomplete, binary or quiet output keeps its existing recovery route.";
+    "Complete process-owned combined UTF-8 transcript with CRLF shown as LF. Supplied with recovered whole streams, or up to 4096 bytes when an empty terminal drain would otherwise require another read. Separate from output and per-pipe deltas; never append it to those streams. Incomplete, binary or quiet output keeps its existing recovery route.";
 const EXEC_OUTPUT_RETAINED_OUTPUT_COMPLETE_DESCRIPTION: &str =
-    "True only with an exact, closed, complete retained_output transcript; does not establish command success or durable artifact retention.";
+    "True only with a closed, complete retained_output transcript; does not establish command success or durable artifact retention.";
 const EXEC_OUTPUT_STREAM_RANGES_DESCRIPTION: &str =
     "Independent zero-based half-open producer byte ranges, stdout then stderr. Normally consumed deltas; recover_streams may project the whole closed snapshot. Coordinates count bytes, not text equality; gaps/reduced display remain recoverable from the complete retained log. Absent when attribution is unknown.";
 const EXEC_OUTPUT_STREAM_CHUNKS_COMPLETE_DESCRIPTION: &str =
     "Both exact slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are not replayed unless recover_streams is requested. False for unavailable, merged, oversized or undecodable streams.";
 const EXEC_OUTPUT_STREAMS_COMPLETE_DESCRIPTION: &str =
-    "True only when both entire streams are available separately without loss, including pipe-backed exec-server commands. False means merged (for example PTY), partial, oversized, or undecodable streams; never parse output as a substitute for exact stdout.";
+    "True only when both entire streams are available separately without loss. False means merged (for example PTY), partial, oversized, or undecodable streams; never parse output as a substitute for exact stdout.";
 const EXEC_OUTPUT_LIVE_SHUTDOWN_DESCRIPTION: &str =
     "Process-owner cancellation disposition, independent of root exit and descendant cleanup evidence. Uncertain/requested shutdown retains recovery custody.";
 const EXEC_OUTPUT_CHUNK_ID_DESCRIPTION: &str =
@@ -37,9 +34,9 @@ const EXEC_OUTPUT_WALL_TIME_SECONDS_DESCRIPTION: &str =
 const EXEC_OUTPUT_EXIT_CODE_DESCRIPTION: &str =
     "Terminal exit code; null when still running or when the exit code is unavailable. Consult execution_state.";
 const EXEC_OUTPUT_EXECUTION_STATE_DESCRIPTION: &str =
-    "Command process state, independent of the exec cell. Unknown means no live handle or terminal outcome is available; not_started confirms no command launched, including admission refusal or explicit compilation-evidence reuse.";
+    "Command process state, independent of the exec cell. Unknown means no live handle or terminal outcome is available; not_started confirms no command launched, including admission refusal.";
 const EXEC_OUTPUT_ENVIRONMENT_RECEIPT_DESCRIPTION: &str =
-    "Redacted launch provenance: roots contain resolved_executable (actual created image in the selected environment, null when unavailable), executable_identity (resolution: created_process_image or unknown; kind: shell_launcher only for an observed owned shell, otherwise unknown; shim: unknown; underlying_program: null), instance_id/execution_id/os_pid and environment (cwd, selected_environment values/status, launcher_kind, shell). Direct launch mode does not establish program versus shim identity; shell payloads and shim targets are never inferred from command text. For shell launches, shell reports the prepared executable, startup_flags (no script payload), and profile_loading (enabled, not proof a profile existed). Includes a harness-added -NoProfile; absent after direct-executable lowering. Launch observations cover root creation only, not shell commands or descendant starts. The optional descendant_cleanup_observation=contained_windows_job_empty records native evidence that this root's no-breakaway Windows job was empty after termination; absence is unknown. It is not an OS-wide census. Dependencies are not captured; reproducibility is partial. Polls retain the original execution identity.";
+    "Redacted launch provenance: roots contain resolved_executable (actual created image, null when unavailable), instance_id/execution_id/os_pid and environment (cwd, selected_environment values/status, launcher_kind, shell). A direct launch does not tell a program from a shim; shell payloads and shim targets are never inferred from command text. For shell launches, shell reports the prepared executable, startup_flags (no script payload), and profile_loading (enabled, not proof a profile existed). Includes a harness-added -NoProfile; absent after direct-executable lowering. Launch observations cover root creation only, not shell commands or descendant starts. The optional descendant_cleanup_observation=contained_windows_job_empty records native evidence that this root's no-breakaway Windows job was empty after termination; absence is unknown. Dependencies are not captured. Polls retain the original execution identity.";
 const EXEC_OUTPUT_OUTCOME_DESCRIPTION: &str =
     "Direct result with original exit code. Formatting check failures and partial paths are not successes; see mixed_search.missing_operands for identified gaps.";
 const EXEC_OUTPUT_MIXED_SEARCH_DESCRIPTION: &str =
@@ -77,7 +74,7 @@ const EXEC_OUTPUT_RAW_OUTPUT_ARTIFACT_BYTES_DESCRIPTION: &str =
 const EXEC_OUTPUT_REFERENCE_DESCRIPTION: &str =
     "Owner-thread-scoped persistent command log, independent of displayed output. capture_complete covers producer capture; missing_bytes is null when loss is unknown, never an inferred zero. retrieval_availability is point-in-time available, pending, unavailable or unknown. Recovery is available to the owner or an authorized ancestor specifying source_thread_id. A nested log recipe may select only the tail. Pending capture requires the existing process handle, not another launch.";
 const EXEC_OUTPUT_RECOVERY_SELECTOR_DESCRIPTION: &str =
-    "First recovery range for compatibility; see recovery.arguments.selectors for the advertised ranges in raw_output_artifact_id.";
+    "First recovery range in raw_output_artifact_id; recovery.arguments.selectors has all advertised ranges.";
 const EXEC_OUTPUT_RAW_OUTPUT_ARTIFACT_ERROR_DESCRIPTION: &str =
     "Artifact persistence failure, when retention was unavailable.";
 const EXEC_OUTPUT_RECOVERY_DESCRIPTION: &str = "Ready-to-pass read_tool_output call for omitted ranges or a retained-log fallback that may overlap displayed bytes. \
@@ -93,14 +90,6 @@ const EXEC_OUTPUT_COMPLETION_PROVENANCE_DESCRIPTION: &str =
     "Original completion owner and call/execution or durable rollout coordinates. end_publication distinguishes ordered append acceptance from End read back in history, pending, failure or unknown; append acceptance does not attest a flush or client delivery. Historical evidence, not control authority.";
 const EXEC_OUTPUT_DRAINED_DESCRIPTION: &str =
     "Observed reader closure, separate from process exit, complete capture, and output delivery; null when not retained.";
-const EXEC_OUTPUT_VALIDATION_RECEIPT_ID_DESCRIPTION: &str =
-    "Optional durable evidence ID minted by the original native owner for an eligible successful check with exact drained output, not proof of behavior. The terminal launch or ordinary final collection can return it; live/partial, status-only, event, cancellation and compilation reuse receipts do not. Not a tool call ID.";
-const EXEC_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION: &str =
-    "Optional separate evidence reference for one matched agent-task attempt.";
-const EXEC_OUTPUT_COMPILATION_EVIDENCE_REUSED_DESCRIPTION: &str =
-    "Retained reuse result, not a new process or passing execution receipt. original_evidence describes the earlier execution.";
-const EXEC_OUTPUT_ORIGINAL_EVIDENCE_DESCRIPTION: &str =
-    "Original successful command call_id, exact command context and output_reference, unchanged by reuse.";
 const EXEC_OUTPUT_SUCCESS_DESCRIPTION: &str = concat!(
     "Terminal command outcome when known, including ordinary, quiet and recovered receipts. ",
     "Absent or null means unresolved, not failure or success. ",
@@ -134,7 +123,7 @@ fn stream_description(
     budget: impl std::fmt::Display,
 ) -> String {
     format!(
-        "Exact {name} (UTF-8 unless output_encoding is supplied) for this receipt's stream_ranges[{index}] when stream_chunks_complete is true. \
+        "Exact UTF-8 {name} for this receipt's stream_ranges[{index}] when stream_chunks_complete is true. \
          Earlier ranges are not repeated unless recover_streams is requested. \
          Whole-command data only when streams_complete is true.{budget}"
     )
@@ -180,8 +169,6 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "description": EXEC_OUTPUT_ERROR_DESCRIPTION
             },
             "tool_failure": {"type":"object","additionalProperties":true},
-            "output_encoding": {"enum":super::ExecOutputEncoding::ALL, "description":EXEC_OUTPUT_ENCODING_DESCRIPTION},
-            "stream_decode_error": {"type":"string"},
             "stream_recovery_status": {"type":"string"},
             "stdout": stream("stdout", 0, EXEC_OUTPUT_STREAM_BUDGET),
             "stderr": stream("stderr", 1, ""),
@@ -299,15 +286,6 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "raw_output_artifact_retention_limit_hit": { "type": ["boolean", "null"], "description": EXEC_OUTPUT_RAW_OUTPUT_ARTIFACT_RETENTION_LIMIT_HIT_DESCRIPTION },
             "raw_output_artifact_retention_limit_reason": { "enum": nullable_enum(codex_tool_artifacts::RetentionLimitReason::ALL) },
             "output_decoding_notice": { "type": "string" },
-            "validation": {
-                "type": "object",
-                "properties": {
-                    "covered_paths": { "type": "array", "items": { "type": "string" } },
-                    "coverage_status": { "const": codex_protocol::validation::ValidationTerminalStatus::Unverified }
-                },
-                "required": ["covered_paths", "coverage_status"],
-                "additionalProperties": false
-            },
             "pending_deferred_completions": {
                 "type": "array", "items": { "type": "string" }
             },
@@ -398,12 +376,6 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "incarnation": {"type":"string", "description":EXEC_OUTPUT_INCARNATION_DESCRIPTION},
             "completion_provenance": {"type":"object", "description":EXEC_OUTPUT_COMPLETION_PROVENANCE_DESCRIPTION, "additionalProperties":true},
             "output_drained": {"type":["boolean","null"], "description":EXEC_OUTPUT_DRAINED_DESCRIPTION},
-            "validation_receipt_id": {"type":"string", "description":EXEC_OUTPUT_VALIDATION_RECEIPT_ID_DESCRIPTION},
-            "criterion_evidence": {"type":"object", "description":EXEC_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION, "additionalProperties":true},
-            "compilation_evidence_reused": {"type":"boolean", "description":EXEC_OUTPUT_COMPILATION_EVIDENCE_REUSED_DESCRIPTION},
-            "status": {"const":ValidationReceiptStatus::Reused},
-            "dependency_coverage": {"const":DependencyCoverage::Complete},
-            "original_evidence": {"type":"object", "description":EXEC_OUTPUT_ORIGINAL_EVIDENCE_DESCRIPTION, "additionalProperties":true},
             "success": {
                 "type": ["boolean", "null"],
                 "description": EXEC_OUTPUT_SUCCESS_DESCRIPTION
@@ -436,19 +408,6 @@ pub(super) fn unified_exec_output_schema() -> Value {
         },
         "required": ["output", "execution_state", "process_exited", "exit_code", "output_complete", "output_reduced", "raw_output_artifact_retention_limit_hit"],
         "oneOf": [
-            {
-                "type":"object",
-                "properties": {
-                    "compilation_evidence_reused":{"const":true},
-                    "execution_state":{"const": ExecutionState::NotStarted},
-                    "did_run":{"const":false},
-                    "process_exited":{"const":false},
-                    "exit_code":{"type":"null"},
-                    "output_complete":{"const":false}
-                },
-                "required":["compilation_evidence_reused","did_run","original_evidence","status","dependency_coverage"],
-                "not":{"required":["session_id"]}
-            },
             {
                 "type": "object",
                 "properties": {
@@ -507,11 +466,10 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
     let source = &full["properties"];
     let mut fields = serde_json::Map::new();
     for name in [
-        "incarnation", "output_reference", "success", "session_capabilities",
+        "incarnation", "output_reference", "success", "quiet_success", "session_capabilities",
         "output", "exit_code", "stdout", "stderr", "streams_complete", "session_id",
         "continuation", "recovery", "execution_state", "process_exited", "error", "output_drained",
         "search_no_match", "outcome", "shutdown", "completion_recovered", "pending_deferred_completions",
-        "compilation_evidence_reused",
     ] {
         fields.insert(name.into(), source[name].clone());
     }
@@ -523,7 +481,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
         }
         field["additionalProperties"] = true.into();
     }
-    for name in ["incarnation", "streams_complete"] {
+    for name in ["incarnation", "streams_complete", "quiet_success"] {
         if let Some(shape) = fields[name].as_object_mut() {
             shape.remove("description");
         }

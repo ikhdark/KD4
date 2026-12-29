@@ -1,6 +1,5 @@
 //! Turn advice lifetime, replay notices and retirement at history boundaries.
 
-use super::history::completed_turn_boundary;
 use super::history::is_user_turn_boundary;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -24,15 +23,11 @@ pub(crate) fn is_turn_local_advice(item: &ResponseItem) -> bool {
         if role == "developer" && id.as_str().starts_with(TURN_ADVICE_ITEM_ID_PREFIX))
 }
 
-fn turn_advice_expired(
-    index: usize,
-    item: &ResponseItem,
-    current_turn: Option<&str>,
-    completed: Option<usize>,
-) -> bool {
+/// Advice expires by its owning turn. A final answer or a later user request
+/// does not establish that its task is complete.
+fn turn_advice_expired(item: &ResponseItem, current_turn: Option<&str>) -> bool {
     is_turn_local_advice(item)
-        && (completed.is_some_and(|boundary| index < boundary)
-            || current_turn.is_some_and(|turn| item.turn_id().is_some_and(|owner| owner != turn)))
+        && current_turn.is_some_and(|turn| item.turn_id().is_some_and(|owner| owner != turn))
 }
 
 pub fn current_turn_advice_items(
@@ -40,10 +35,7 @@ pub fn current_turn_advice_items(
 ) -> impl Iterator<Item = (usize, &ResponseItem)> {
     let current_turn = items.iter().rev().find(|item| is_user_turn_boundary(item))
         .and_then(ResponseItem::turn_id);
-    let completed = completed_turn_boundary(items);
-    items.iter().enumerate().filter(move |(index, item)| {
-        !turn_advice_expired(*index, item, current_turn, completed)
-    })
+    items.iter().enumerate().filter(move |(_, item)| !turn_advice_expired(item, current_turn))
 }
 
 /// Preserve already sent advice bytes in sampling history and end their
@@ -102,20 +94,4 @@ pub(super) fn append_turn_advice_expiry_notices(items: &mut Vec<ResponseItem>) {
     }
     projected.extend(source);
     *items = projected;
-}
-
-pub(crate) fn retire_expired_turn_advice(items: &mut Vec<ResponseItem>) {
-    let current_turn = items
-        .iter()
-        .rev()
-        .find(|item| is_user_turn_boundary(item))
-        .and_then(ResponseItem::turn_id)
-        .map(str::to_string);
-    let completed = completed_turn_boundary(items);
-    let mut index = 0;
-    items.retain(|item| {
-        let expired = turn_advice_expired(index, item, current_turn.as_deref(), completed);
-        index += 1;
-        !expired
-    });
 }

@@ -16,8 +16,8 @@ pub enum ConstraintError {
         requirement_source: RequirementSource,
     },
 
-    #[error("field `{field_name}` cannot be empty")]
-    EmptyField { field_name: String },
+    #[error("field `allowed_approval_policies` cannot be empty")]
+    EmptyApprovalPolicies,
 
     #[error("invalid rules in requirements (set by {requirement_source}): {reason}")]
     ExecPolicyParse {
@@ -44,14 +44,6 @@ pub enum ConstraintError {
 
     #[error("configuration update rejected: {reason}")]
     UpdateRejected { reason: String },
-}
-
-impl ConstraintError {
-    pub fn empty_field(field_name: impl Into<String>) -> Self {
-        Self::EmptyField {
-            field_name: field_name.into(),
-        }
-    }
 }
 
 pub type ConstraintResult<T> = Result<T, ConstraintError>;

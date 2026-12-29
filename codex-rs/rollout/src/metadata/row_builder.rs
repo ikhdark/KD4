@@ -3,13 +3,10 @@
 use std::path::Path;
 
 use chrono::DateTime;
-use chrono::NaiveDateTime;
 use chrono::Timelike;
 use chrono::Utc;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_state::ThreadMetadataBuilder;
@@ -31,14 +28,12 @@ pub(crate) fn builder_from_session_meta(
     builder.session_id = Some(session_meta.meta.session_id);
     builder.forked_from_id = session_meta.meta.forked_from_id;
     builder.parent_thread_id = session_meta.meta.parent_thread_id;
-    builder.model_provider = session_meta.meta.model_provider.clone();
+    builder.model_provider = Some(session_meta.meta.model_provider.clone());
     builder.agent_nickname = session_meta.meta.agent_nickname.clone();
     builder.agent_role = session_meta.meta.agent_role.clone();
     builder.agent_path = session_meta.meta.agent_path.clone();
     builder.cwd = session_meta.meta.cwd.clone();
     builder.cli_version = Some(session_meta.meta.cli_version.clone());
-    builder.sandbox_policy = SandboxPolicy::new_read_only_policy();
-    builder.approval_mode = AskForApproval::OnRequest;
     if let Some(git) = session_meta.git.as_ref() {
         builder.git_sha = git.commit_hash.as_ref().map(|sha| sha.0.clone());
         builder.git_branch = git.branch.clone();
@@ -84,15 +79,7 @@ pub fn builder_from_items(
     ))
 }
 
-/// Parse a session header timestamp, in RFC 3339 or in the older filename spelling.
+/// Parse a session header timestamp, which is RFC 3339.
 pub fn parse_session_timestamp(ts: &str) -> Option<DateTime<Utc>> {
-    const FILENAME_TS_FORMAT: &str = "%Y-%m-%dT%H-%M-%S";
-    if let Ok(naive) = NaiveDateTime::parse_from_str(ts, FILENAME_TS_FORMAT) {
-        let dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-        return dt.with_nanosecond(0);
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    None
+    DateTime::parse_from_rfc3339(ts).ok().map(|time| time.with_timezone(&Utc))
 }

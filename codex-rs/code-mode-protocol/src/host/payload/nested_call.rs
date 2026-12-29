@@ -1,4 +1,4 @@
-//! Owns the V1 wire form of a nested tool call.
+//! Owns the wire form of a nested tool call.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -14,23 +14,18 @@ use super::WireCellId;
 use super::super::WireToolKind;
 use super::super::WireToolName;
 
-/// A nested tool invocation sent over the V1 host connection.
+/// A nested tool invocation sent over the host connection.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireNestedToolCall {
     pub cell_id: WireCellId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_tool_call_id: Option<String>,
     pub runtime_tool_call_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causal_predecessors: Option<Vec<String>>,
-    #[serde(default)]
     pub buffered_output_bytes: usize,
     pub tool_name: WireToolName,
     pub tool_kind: WireToolKind,
     /// Omit absent input; a present null remains an explicit tool argument.
-    /// Both peers must preserve presence: legacy senders encoded absent input
-    /// as null, which cannot be distinguished from an explicit null on receipt.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -43,9 +38,7 @@ pub struct WireNestedToolCall {
     /// receiver recovers the sender's own deadline by measuring the offset
     /// against that source at receipt. A wall-clock adjustment in between
     /// cannot move it, and transit time is charged to the budget rather than
-    /// refunded. Absent when the platform exposes no shared source, or when the
-    /// sending peer predates this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// refunded. Absent when the shared clock could not be sampled.
     pub deadline_shared_monotonic_nanos: Option<SharedMonotonicNanos>,
     /// Budget left when the call was sent, used only when no shared monotonic
     /// source is available.
@@ -55,7 +48,6 @@ pub struct WireNestedToolCall {
     /// may observe slightly longer than the sender's wrapper allows. The
     /// wrapper's hard timeout remains the fallback there, and the reported
     /// cause still comes from whichever origin recorded it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_ms_at_send: Option<u64>,
 }
 
@@ -112,8 +104,8 @@ fn encode_nested_deadline(deadline: Instant) -> (Option<SharedMonotonicNanos>, O
     let deadline_nanos = u64::try_from(remaining.as_nanos())
         .ok()
         .and_then(|remaining_nanos| now_nanos.checked_add(remaining_nanos));
-    // Always send the fallback too: the receiving peer may be on a platform or
-    // build without a shared source even when this one has it.
+    // Always send the fallback too: the receiving process may fail to read the
+    // shared source even when this one can.
     (deadline_nanos, remaining_ms)
 }
 

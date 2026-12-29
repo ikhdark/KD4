@@ -54,18 +54,17 @@ pub use receipt::AgentStatusClaim;
 pub use receipt::CriterionResult;
 pub use receipt::CriterionStatus;
 pub use receipt::DeclaredChange;
+pub use receipt::HostLayouts;
 pub use receipt::ReceiptDraft;
+pub use receipt::ReportReads;
 pub use wake::MAX_WAKE_EVENTS_PER_READ;
 pub use wake::MAX_WAKE_EVENTS_PER_ROOT;
 pub use wake::WakeEvent;
 pub use wake::WakeRead;
-pub use wake::WakeReadStatus;
-pub(crate) use observation::DELIVERY_RECOVERY_SUFFIXES;
+pub(crate) use observation::PARENT_DELIVERY_SUFFIX;
 
-pub const MAX_BINDING_LIMIT: usize = 256;
 pub const MAX_VALIDATION_CALLS_PER_TASK: usize = 100;
 pub const DEFAULT_WORKSPACE_LEASE_SECONDS: i64 = 120;
-pub const NONPRODUCTIVE_RECOVERY_POLICY_VERSION: u32 = 1;
 
 task_wire_enum! {
     #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -159,26 +158,12 @@ impl TaskActor {
     }
 }
 
-/// Bounded result of evaluating the generic productivity deadline against owned operations.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ProductivitySummary {
-    pub active_owned_operation_count: u32,
-    pub cancelled_expired_operation_count: u32,
-    pub recovery_threshold_seconds: u64,
-    pub recovery_policy_version: u32,
-}
-
 /// Atomic outcome of one nonproductive-assignment recovery evaluation.
 #[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NonproductiveRecovery {
     NotEligible,
-    Suspended(ProductivitySummary),
-    Recovered {
-        receipt: Box<AgentReceipt>,
-        productivity: ProductivitySummary,
-    },
+    Recovered(Box<AgentReceipt>),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -222,8 +207,6 @@ pub struct DependencyBlocker {
     pub detail: String,
 }
 
-pub const CONCURRENT_DRIFT_REASON: &str = "concurrent drift";
-
 /// The exact successful prerequisite admitted with an assignment, not a claim
 /// that it remains accepted or that its filesystem inputs remain current.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -231,35 +214,35 @@ pub struct DependencyAdmission {
     pub assignment_id: AssignmentId,
     pub attempt_id: AttemptId,
     pub receipt_sha256: String,
-    pub gates: Vec<AgentGate>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentTask {
     pub assignment: Assignment,
-    /// Empty on legacy records whose admission provenance was not captured.
-    #[serde(default)]
+    /// Empty when the assignment declared no dependency.
     pub dependency_admissions: Vec<DependencyAdmission>,
     /// Current durable prerequisite authority at this read, not filesystem freshness.
-    #[serde(default)]
     pub dependency_blockers: Vec<DependencyBlocker>,
     pub current_attempt: Attempt,
     pub gates: Vec<AgentGate>,
     pub receipt: Option<AgentReceipt>,
-    #[serde(default)]
     pub validation_calls: Vec<ValidationCall>,
     /// Derived at this read, not durable proof or a reusable freshness receipt.
-    #[serde(default)]
     pub criterion_assessments: Vec<CriterionAssessment>,
-    /// Derived from this snapshot only. Exact historical lookups retain their old shape.
+    /// Derived from this snapshot only. A lookup of an exact attempt leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_coverage: Option<codex_verification::delegation::DelegationCoverage>,
-    #[serde(default)]
     pub workspace_status: WorkspaceTaskStatus,
     pub observations: Vec<RuntimeObservation>,
 }
 
 impl AgentTask {
+    /// Whether the root may amend the current attempt now.
+    pub fn is_correctable(&self) -> bool {
+        let review = self.gates.iter().find(|gate| gate.kind == GateKind::Review).map(|gate| gate.status);
+        self.assignment.require_correctable(&self.current_attempt, review).is_ok()
+    }
+
     /// Explicit source policies use the host's acquisition applicability at
     /// this read. Other criteria retain their existing reported-result meaning.
     pub fn criterion_is_satisfied(&self, id: &str) -> bool {
@@ -277,12 +260,6 @@ impl AgentTask {
         }
         receipt.criterion_results.iter()
             .any(|result| result.criterion_id == id && result.status == CriterionStatus::Passed)
-    }
-
-    /// Covers the current receipt, live criterion assessments and prerequisite
-    /// authority. Consumers still apply their own review/verification gates.
-    pub fn current_contract_is_completed(&self) -> bool {
-        matches!(self.receipt_settlement(), codex_verification::delegation::Settlement::ReceiptOnly(_))
     }
 }
 

@@ -340,7 +340,7 @@ impl Serialize for ReadToolOutputResult {
         result.serialize_field("canonical_sha256", &self.canonical_sha256)?;
         result.serialize_field("canonical_bytes", &self.canonical_bytes)?;
         result.serialize_field("retained_bytes", &self.retained_bytes)?;
-        // `complete` remains the legacy selection-completeness field.
+        // `complete` says that the selection is complete, not the artifact.
         result.serialize_field("complete", &self.complete)?;
         result.serialize_field("selection_status", &self.selection_status())?;
         result.serialize_field("delivered_selection_complete", &self.complete)?;

@@ -24,22 +24,7 @@ pub(in crate::canonical) type StageAdmission = (OwnedSemaphorePermit, OwnedSemap
 
 // Separate from retention admission: slow staging does not hold the global
 // retention lock. Reserve both worker count and body/metadata workspace before cloning.
-pub(crate) async fn admit_artifact_stage(
-    canonical: &CanonicalToolResult,
-    deadline: tokio::time::Instant,
-) -> Result<StageAdmission, String> {
-    static COUNT: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    static BYTES: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    admit_artifact_stage_from(
-        COUNT.get_or_init(|| Arc::new(Semaphore::new(ARTIFACT_STAGE_WORKERS))),
-        BYTES.get_or_init(|| Arc::new(Semaphore::new(ARTIFACT_STAGE_BYTE_CAPACITY as usize))),
-        ARTIFACT_STAGE_BYTE_CAPACITY,
-        canonical,
-        deadline,
-    )
-    .await
-}
-
+//
 // Holders keep both permits until commit, so one parallel batch of reads can
 // saturate admission briefly. Wait a bounded time for a release rather than
 // discarding the evidence at once. A waiter holds no slot or file, and at most a
@@ -47,13 +32,14 @@ pub(crate) async fn admit_artifact_stage(
 // admission share one deadline. Dropping it (caller cancellation)
 // releases anything acquired and leaves the queue intact; a holder stalled on
 // storage still ends the wait at the bound with a named limit.
-async fn admit_artifact_stage_from(
-    count: &Arc<Semaphore>,
-    bytes: &Arc<Semaphore>,
-    byte_capacity: u32,
+pub(crate) async fn admit_artifact_stage(
     canonical: &CanonicalToolResult,
     deadline: tokio::time::Instant,
 ) -> Result<StageAdmission, String> {
+    static COUNT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    static BYTES: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let count = COUNT.get_or_init(|| Arc::new(Semaphore::new(ARTIFACT_STAGE_WORKERS)));
+    let bytes = BYTES.get_or_init(|| Arc::new(Semaphore::new(ARTIFACT_STAGE_BYTE_CAPACITY as usize)));
     let staged_len = canonical_staged_len(canonical) as u64;
     let simple_metadata = canonical.json_pointers.is_empty()
         && canonical.sections.is_empty() && canonical.unavailable_ranges.is_empty();
@@ -75,7 +61,7 @@ async fn admit_artifact_stage_from(
     // No release can admit a charge above the whole workspace; do not wait for one.
     let charge = u32::try_from(charge)
         .ok()
-        .filter(|charge| *charge <= byte_capacity)
+        .filter(|charge| *charge <= ARTIFACT_STAGE_BYTE_CAPACITY)
         .ok_or_else(|| "artifact staging byte limit exceeded".to_string())?;
     let count = tokio::time::timeout_at(deadline, Arc::clone(count).acquire_owned())
         .await

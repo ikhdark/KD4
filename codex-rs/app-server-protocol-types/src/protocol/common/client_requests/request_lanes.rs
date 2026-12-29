@@ -9,7 +9,6 @@ pub fn client_request_is_control(method: &str) -> bool {
         method,
         "turn/interrupt" | "turn/start/cancel" | "command/exec/terminate" | "process/kill"
             | "thread/backgroundTerminals/clean" | "thread/backgroundTerminals/terminate"
-            | "thread/incrementElicitation" | "thread/decrementElicitation"
     )
 }
 

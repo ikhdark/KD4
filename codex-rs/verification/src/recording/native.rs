@@ -97,7 +97,7 @@ impl Session {
                     report.gap(at, "settings_without_turn", "");
                     return;
                 }
-                let mut settings = fields(
+                let settings = fields(
                     p,
                     &[
                         "model",
@@ -105,13 +105,9 @@ impl Session {
                         "service_tier",
                         "cwd",
                         "approval_policy",
-                        "validation_mode",
                         "personality",
                     ],
                 );
-                if let Some(profile) = p.get("permission_profile") {
-                    settings["permission_profile_sha256"] = digest(&profile.to_string()).into();
-                }
                 self.settings(turn, at, settings);
             }
             "sampling_boundary" | "context_replay" => {
@@ -472,7 +468,6 @@ fn terminal(item: &Value, command: &mut Value, report: &mut Report) {
     };
     let failure = match status {
         "declined" => Some(Failure::Declined),
-        _ if meta["sandbox_denied"] == true => Some(Failure::SandboxDenied),
         _ if !meta["shutdown"].is_null() => Some(Failure::Shutdown),
         _ if !meta["failure_cause"].is_null() => Some(Failure::Harness),
         _ if outcome == Some("partial_paths") => Some(Failure::PartialPaths),

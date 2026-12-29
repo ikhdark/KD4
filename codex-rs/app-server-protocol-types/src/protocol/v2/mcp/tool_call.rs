@@ -129,9 +129,8 @@ pub struct McpServerToolCallResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct McpToolCallResult {
-    /// Thread items may be reconstructed from older rollout records whose MCP
-    /// result content was stored as arbitrary JSON. Preserve those records;
-    /// the direct tool-call response has a separate live content-block contract.
+    /// Arbitrary JSON, as the server returned and the rollout recorded it. The
+    /// direct tool-call response has a separate content-block contract.
     pub content: Vec<JsonValue>,
     pub structured_content: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

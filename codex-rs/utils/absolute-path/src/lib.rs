@@ -195,32 +195,13 @@ impl AbsolutePathBuf {
     }
 }
 
-/// Canonicalize a path when possible, but preserve the logical absolute path
-/// whenever canonicalization would rewrite it through a nested symlink.
-///
-/// Top-level system aliases such as macOS `/var -> /private/var` still remain
-/// canonicalized so existing runtime expectations around those paths stay
-/// stable. If the full path cannot be canonicalized, unresolved parent traversal
-/// is retained verbatim rather than changing its filesystem destination. Other
-/// missing paths use the logical absolute path. Use
-/// [`canonicalize_existing_preserving_symlinks`] for paths that must exist.
-pub fn canonicalize_preserving_symlinks(path: &Path) -> std::io::Result<PathBuf> {
-    canonicalize_with_symlink_policy(path, false)
-}
-
 /// Canonicalize an existing path while preserving the logical absolute path
-/// whenever canonicalization would rewrite it through a nested symlink.
+/// whenever canonicalization would rewrite it through a nested symlink. A link
+/// directly below the root is still resolved.
 ///
-/// Unlike [`canonicalize_preserving_symlinks`], canonicalization failures are
-/// propagated so callers can reject invalid working directories early.
+/// Canonicalization failures are propagated so callers can reject invalid
+/// working directories early.
 pub fn canonicalize_existing_preserving_symlinks(path: &Path) -> std::io::Result<PathBuf> {
-    canonicalize_with_symlink_policy(path, true)
-}
-
-fn canonicalize_with_symlink_policy(
-    path: &Path,
-    require_existing: bool,
-) -> std::io::Result<PathBuf> {
     let expanded = AbsolutePathBuf::maybe_expand_home_directory(path);
     let expanded = normalize_path_for_platform(&expanded);
     let input = if expanded.is_absolute() {
@@ -229,22 +210,7 @@ fn canonicalize_with_symlink_policy(
         absolutize::path_with_process_base(expanded.as_ref(), &std::env::current_dir()?)?
     };
     let logical = absolutize::absolutize_from(&input, Path::new("/"));
-    let canonical = match path_normalization::canonicalize_native(&input) {
-        Ok(canonical) => canonical,
-        Err(error) if require_existing => return Err(error),
-        Err(_) => {
-            return Ok(
-                if input
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir)
-                {
-                    input
-                } else {
-                    logical
-                },
-            );
-        }
-    };
+    let canonical = path_normalization::canonicalize_native(&input)?;
     // Removing `symlink/..` lexically can name a different (or missing) file.
     // In that case only the canonical result establishes filesystem identity.
     if canonical != logical

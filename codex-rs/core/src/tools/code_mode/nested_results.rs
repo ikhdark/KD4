@@ -35,6 +35,7 @@ pub(super) use retention::artifact_reference;
 pub(super) use retention::retain_bulk_settled_result;
 pub(super) use retention::retain_failed_dispatch_result;
 pub(super) use retention::retain_settled_result;
+pub(super) use script::script_visible_nested_result;
 use retention::INLINE_RECOVERY_BYTES;
 
 pub(super) fn nested_result_content_items(

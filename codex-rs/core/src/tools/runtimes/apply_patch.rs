@@ -12,7 +12,6 @@ use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::ApplyPatchAction;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::FileChange;
 use codex_utils_path_uri::PathUri;
 use std::path::PathBuf;
@@ -35,7 +34,6 @@ pub struct ApplyPatchRequest {
     pub file_paths: Vec<PathUri>,
     pub changes: std::collections::HashMap<PathBuf, FileChange>,
     pub exec_approval_requirement: ExecApprovalRequirement,
-    pub permissions_preapproved: bool,
     pub cancellation_token: tokio_util::sync::CancellationToken,
 }
 
@@ -99,7 +97,6 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
     async fn run(
         &mut self,
         req: &ApplyPatchRequest,
-        _permission_profile: &PermissionProfile,
         ctx: &ToolCtx,
     ) -> Result<ApplyPatchRuntimeOutput, ToolError> {
         self.mutation_in_progress
@@ -116,7 +113,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 &mut stderr,
                 fs.as_ref(),
                 &|| req.cancellation_token.is_cancelled(),
-                Some(crate::tools::handlers::apply_patch::publication_refusal),
+                crate::tools::handlers::apply_patch::publication_refusal,
             )
             .await;
             let stdout = String::from_utf8_lossy(&stdout).into_owned();
@@ -139,8 +136,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             self.committed_delta.append(delta);
             if (!failed || !self.committed_delta.has_no_effects())
                 && let Err(error) = req.native_checkpoint.publish(
-                    &format!("{stdout}{stderr}"), !failed, &self.committed_delta,
-                    &req.turn_environment.environment_id, self.failure.clone(),
+                    &format!("{stdout}{stderr}"), !failed, &self.committed_delta, self.failure.clone(),
                 ).await
             {
                 tracing::warn!(%error, "could not retain declared operation's native settlement");

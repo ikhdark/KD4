@@ -22,11 +22,11 @@ use super::arguments::ReadIntent;
 mod output;
 
 const READ_FILE_PATH_DESCRIPTION: &str =
-    "File path, relative to the environment cwd or absolute, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary (recent_terminal_operations lists up to four latest recorded terminal handles when unfiltered; check exit, drain and artifact separately); its full immutable inventory stays in this read's retained artifact. Pass the returned artifact_id and the needed json_pointer or structured selectors to read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.";
+    "File path, relative to cwd or absolute, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary (recent_terminal_operations lists up to four latest recorded terminal handles when unfiltered; check exit, drain and artifact separately); its full immutable inventory stays in this read's retained artifact. Pass the returned artifact_id and the needed json_pointer or structured selectors to read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.";
 const READ_FILE_ENCODING_DESCRIPTION: &str =
     "Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.";
 const READ_FILE_REVISION_DESCRIPTION: &str =
-    "Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.";
+    "Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. No fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.";
 const READ_FILE_IF_FILE_REVISION_DESCRIPTION: &str =
     "Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail or non-enclosing literal search) and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.";
 const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str = concat!(
@@ -51,19 +51,15 @@ const RESUME_FILTER_UNRESOLVED_ONLY_DESCRIPTION: &str =
     "Exclude durable terminal receipts and observed exits; defaults false.";
 
 const MODULE_BROWSE_HELP: &str = concat!(
-    "For exploratory whole-file Rust browsing use intent:browse; ",
-    "unclassified whole files stay exact. ",
-    "Symbols, outline and zero-offset searches imply browsing. ",
-    "Use intent:exact for path-specific reads, edits and verification. ",
-    "intent:confined reads a cwd-relative snapshot without following links or using replay; not for inspection credit. ",
-    "A missing .rs may resolve to one declared owner: path and resolved_path identify the source; ",
+    "intent:exact reads only the named path; otherwise symbol, outline and zero-offset searches ",
+    "may read another file for a missing .rs when it resolves to one declared owner. ",
+    "path and resolved_path identify the source; ",
     "requested_path and module_resolution explain the substitution. ",
     "Never use a substituted snapshot as edit or proof input.",
 );
 const READ_FILE_NOT_FOUND_HELP: &str = concat!(
     "A settled project-document or confirmed local workspace Code Mode miss returns read_mode:not_found and source_bytes_acquired:0, not acquired source. ",
-    "A run_graph node rejects this result by default; ",
-    "use a node accept predicate that accepts this exact absence only if the dependent work can use it.",
+    "Continue dependent work only if it can use this exact absence.",
 );
 
 // Shared literals expand inside concat! so both projections keep their original formatting.
@@ -108,7 +104,7 @@ fn selectors_description() -> String {
             search_hydration_help!(),
             "Search with enclosing:true adds enclosing {ITEM_LANGUAGES} items. ",
             "Other selectors: json_pointer returns a complete JSON value, ",
-            "structured projects/filters JSON, JSONL, CSV or TSV rows, ",
+            "structured projects/filters JSON or JSONL rows, ",
             "{{\"kind\":\"section\",\"id\":\"outline\"}} lists items, ",
             "symbol and enclosing share its parser with qualified names (Type::method or Class.method) to disambiguate. ",
             "Oversized selections return child_selectors.",
@@ -127,7 +123,6 @@ fn read_file_description() -> String {
             "On eligible UTF-8 control-byte refusals, literal_positions reports exact non-overlapping counts and bounded original-byte offsets for requested plain literals without returning text or granting inspection credit. ",
             "A small likely-binary file may have a complete immutable artifact_id and canonical_bytes for read_tool_output byte recovery; ",
             "otherwise use the bounded 256-byte hex/base64 binary_recovery recipes only when supplied. ",
-            "Confined reads never offer live byte recovery; do not remove confinement to retry. ",
             "Invalid UTF-8 alone is unknown encoding, not proven binary; ",
             "BOM-marked UTF-16 is decoded before control-character classification. ",
             "Original-byte pages encode unsupported text as data_base64 with per-result classification applying only to that range. ",
@@ -246,7 +241,6 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
             ("revision".to_string(), JsonSchema::string(Some(READ_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_file_revision".to_string(), JsonSchema::string(Some(READ_FILE_IF_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some(READ_FILE_IF_SOURCE_HASH_DESCRIPTION.to_string())) }.allow_null()),
-            ("force_fresh".to_string(), JsonSchema::boolean(None)),
             ("full_snapshot".to_string(), JsonSchema::boolean(Some(READ_FILE_FULL_SNAPSHOT_DESCRIPTION.into()))),
             ("resume_filter".to_string(), JsonSchema::object(BTreeMap::from([
                 ("parent_cell_id".into(), JsonSchema::string(Some(RESUME_FILTER_PARENT_CELL_ID_DESCRIPTION.into()))),

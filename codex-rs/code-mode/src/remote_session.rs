@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+//! Owns a Code Mode session that runs in the host process.
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
@@ -9,13 +9,14 @@ use std::sync::atomic::Ordering;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
+use codex_code_mode_protocol::CellStartError;
+use codex_code_mode_protocol::CellStartFuture;
 use codex_code_mode_protocol::CodeModeSession;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::CodeModeSessionProvider;
 use codex_code_mode_protocol::CodeModeSessionProviderFuture;
 use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::ExecuteRequest;
-use codex_code_mode_protocol::RUNTIME_REPLACED_NOTICE;
 use codex_code_mode_protocol::ReceiptRecovery;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
@@ -53,17 +54,11 @@ pub struct ProcessOwnedCodeModeSessionProvider {
     hosts: Arc<ProcessHosts>,
 }
 
-impl ProcessOwnedCodeModeSessionProvider {
-    pub fn with_host_program(host_program: PathBuf) -> Self {
-        Self {
-            hosts: Arc::new(ProcessHosts::new(host_program)),
-        }
-    }
-}
-
 impl Default for ProcessOwnedCodeModeSessionProvider {
     fn default() -> Self {
-        Self::with_host_program(default_host_program())
+        Self {
+            hosts: Arc::new(ProcessHosts::new(default_host_program())),
+        }
     }
 }
 
@@ -204,22 +199,11 @@ impl ProcessOwnedCodeModeSession {
         }
     }
 
-    pub async fn execute(&self, request: ExecuteRequest) -> Result<StartedCell, String> {
-        self.execute_bound(request, None).await
-    }
-
-    async fn execute_bound(
-        &self,
-        mut request: ExecuteRequest,
-        default_path: Option<PathBuf>,
-    ) -> Result<StartedCell, String> {
-        let attempt = self.inner.begin_execute_attempt()?;
-        let binding = self.connection().await?;
+    pub async fn execute(&self, request: ExecuteRequest) -> Result<StartedCell, CellStartError> {
+        let attempt = self.inner.begin_execute_attempt().map_err(CellStartError::NotStarted)?;
+        let binding = self.connection().await.map_err(CellStartError::NotStarted)?;
         if self.inner.acknowledge_runtime_loss(Some(attempt)) {
-            return Err(RUNTIME_REPLACED_NOTICE.to_string());
-        }
-        if binding.connection.named_state_snapshots && request.state_path.is_none() {
-            request.state_path = default_path;
+            return Err(CellStartError::RuntimeReplaced);
         }
         let admission = Arc::new(ExecuteAdmission {
             inner: Arc::downgrade(&self.inner),
@@ -336,10 +320,6 @@ impl ProcessOwnedCodeModeSession {
         result
     }
 
-    pub async fn terminate(&self, cell_id: CellId) -> Result<WaitOutcome, String> {
-        self.terminate_with_interrupt_cause(cell_id, None).await
-    }
-
     async fn terminate_with_interrupt_cause(
         &self,
         cell_id: CellId,
@@ -426,27 +406,12 @@ impl SessionInner {
 }
 
 impl CodeModeSession for ProcessOwnedCodeModeSession {
-    fn execute<'a>(
-        &'a self,
-        request: ExecuteRequest,
-    ) -> CodeModeSessionResultFuture<'a, StartedCell> {
+    fn execute<'a>(&'a self, request: ExecuteRequest) -> CellStartFuture<'a> {
         Box::pin(ProcessOwnedCodeModeSession::execute(self, request))
-    }
-
-    fn execute_with_default_state(
-        &self,
-        request: ExecuteRequest,
-        path: Option<PathBuf>,
-    ) -> CodeModeSessionResultFuture<'_, StartedCell> {
-        Box::pin(self.execute_bound(request, path))
     }
 
     fn wait<'a>(&'a self, request: WaitRequest) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
         Box::pin(ProcessOwnedCodeModeSession::wait(self, request))
-    }
-
-    fn terminate<'a>(&'a self, cell_id: CellId) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
-        Box::pin(ProcessOwnedCodeModeSession::terminate(self, cell_id))
     }
 
     fn terminate_with_interrupt_cause(

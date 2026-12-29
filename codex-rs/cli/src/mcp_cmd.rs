@@ -36,9 +36,13 @@ pub struct McpCli {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum McpSubcommand {
+    /// List the configured servers.
     List(ListArgs),
+    /// Show one configured server.
     Get(GetArgs),
+    /// Add a server to config.toml in the active Codex home.
     Add(AddArgs),
+    /// Remove a server from config.toml in the active Codex home.
     Remove(RemoveArgs),
 }
 

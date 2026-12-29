@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::attempt_result::INLINE_RECEIPT_BYTES;
 use crate::agent::attempt_result::receipt_matches_binding;
 use crate::agent::attempt_result::stored_attempt_locator;
+use crate::agent::attempt_result::take_host_manifest;
 
 const ATTEMPT_READS_IN_FLIGHT: usize = 8;
 const ATTEMPT_READS_BUFFERED: usize = 64;
@@ -50,6 +51,12 @@ pub(crate) const PARTIAL_ATTEMPT: &str =
 pub(crate) struct SelectedContinuation {
     pub(crate) mode: CompletionMode,
     pub(crate) pending: Vec<SelectedAttempt>,
+}
+
+impl SelectedContinuation {
+    pub(crate) fn threads(&self) -> Vec<ThreadId> {
+        self.pending.iter().map(|attempt| attempt.thread_id).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -83,6 +90,8 @@ struct ChildOutcome {
     state: AttemptState,
     receipt_status: Option<AgentStatusClaim>,
     receipt_available: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    delivered_as_message: bool,
     result_recovery: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     receipt: Option<Box<AgentReceipt>>,
@@ -146,13 +155,44 @@ impl ChildCompletionWait {
             .chain(pending.iter().map(|child| child.thread_id))
     }
 
+    /// See `fit_receipts`.
+    pub(crate) fn fit_receipts(&mut self, in_messages: &HashSet<AttemptId>) -> Vec<AgentReceipt> {
+        fit_receipts(&mut self.outcomes, in_messages)
+    }
+
     pub(crate) fn attach_batch_recovery(&mut self, recovery: Value) -> bool {
-        let Some(first) = self.outcomes.iter_mut().find(|row| row.receipt_available && row.receipt.is_none()) else {
+        let Some(first) = self.outcomes.iter_mut().find(|row| {
+            row.receipt_available && !row.delivered_as_message && row.receipt.is_none()
+        }) else {
             return false;
         };
         first.receipt_batch_recovery = Some(recovery);
         true
     }
+}
+
+/// Leaves out every receipt that a message carries, and the host's file hashes from the others.
+/// Keeps those whole while they fit one result; an oversized one leaves its space to later
+/// outcomes. Returns the exact receipts that did not fit.
+fn fit_receipts(outcomes: &mut [ChildOutcome], in_messages: &HashSet<AttemptId>) -> Vec<AgentReceipt> {
+    let mut budget = INLINE_RECEIPT_BYTES;
+    let mut omitted = Vec::new();
+    for outcome in outcomes {
+        let Some(mut receipt) = outcome.receipt.take() else { continue };
+        outcome.delivered_as_message = in_messages.contains(&outcome.attempt_id);
+        if outcome.delivered_as_message {
+            continue;
+        }
+        let manifest = take_host_manifest(&mut receipt);
+        if let Some(bytes) = encoded_size_at_most(&receipt, budget) {
+            budget -= bytes;
+            outcome.receipt = Some(receipt);
+        } else {
+            (receipt.handoff_source_manifest, receipt.host_layouts) = manifest;
+            omitted.push(*receipt);
+        }
+    }
+    omitted
 }
 
 pub(crate) struct SelectedWaitError {
@@ -167,13 +207,13 @@ impl From<StoreError> for SelectedWaitError {
 }
 
 impl AgentControl {
+    /// The outcomes hold exact receipts of any size; `fit_receipts` shapes them for the caller.
     pub(crate) async fn wait_for_child_completions(
         &self,
         caller: &AgentPath,
         selection: ChildCompletionSelection<'_>,
         cancellation: &CancellationToken,
         deadline: Option<Instant>,
-        mut on_omitted_receipt: impl FnMut(codex_agent_task_store::AgentReceipt),
     ) -> Result<ChildCompletionWait, SelectedWaitError> {
         let coordinator = self.task_coordinator();
         let root = coordinator.root_session_id().ok_or_else(|| {
@@ -245,7 +285,6 @@ impl AgentControl {
             ).into());
         }
         let mut outcomes = Vec::new();
-        let mut receipt_budget = INLINE_RECEIPT_BYTES;
         let mut completed = vec![false; pending.len()];
         let mut remaining = completed.len();
         let mut failed_attempt = None;
@@ -343,30 +382,17 @@ impl AgentControl {
                             );
                         }
                     }
-                    let receipt_status = receipt.as_ref().map(|receipt| receipt.status);
-                    // Charge only whole escaped receipts. An oversized receipt
-                    // leaves space for later targets and keeps exact recovery.
-                    let inline = receipt.and_then(|receipt| {
-                        if let Some(bytes) = encoded_size_at_most(&receipt, receipt_budget) {
-                            receipt_budget -= bytes;
-                            Some(Box::new(receipt))
-                        } else {
-                            if !matches!(mode, CompletionMode::Any) && pending.len() > 1 {
-                                on_omitted_receipt(receipt);
-                            }
-                            None
-                        }
-                    });
                     outcomes.push(ChildOutcome {
                         task_name: binding.agent_path.clone(),
                         thread_id: *thread_id,
                         assignment_id: binding.assignment_id,
                         attempt_id: binding.attempt_id,
                         state: attempt.state,
-                        receipt_status,
-                        receipt_available: receipt_status.is_some(),
+                        receipt_status: receipt.as_ref().map(|receipt| receipt.status),
+                        receipt_available: receipt.is_some(),
+                        delivered_as_message: false,
                         result_recovery: stored_attempt_locator(binding.assignment_id, Some(binding.attempt_id)),
-                        receipt: inline,
+                        receipt: receipt.map(Box::new),
                         receipt_batch_recovery: None,
                     });
                     // No await separates publication from resolving this
@@ -427,14 +453,17 @@ impl AgentControl {
             }),
             // Preserve known outcomes and all unfinished exact obligations;
             // neither the failed read nor a missing row is terminal evidence.
-            Err(error) => Err(SelectedWaitError {
-                error,
-                partial_completion: Some(json!({
-                    "mode": mode, "outcomes": outcomes, "pending": pending,
-                    "continuation": continuation, "failed_attempt": failed_attempt,
-                    "acceptance": Acceptance::NotEvaluated,
-                })),
-            }),
+            Err(error) => {
+                fit_receipts(&mut outcomes, &HashSet::new());
+                Err(SelectedWaitError {
+                    error,
+                    partial_completion: Some(json!({
+                        "mode": mode, "outcomes": outcomes, "pending": pending,
+                        "continuation": continuation, "failed_attempt": failed_attempt,
+                        "acceptance": Acceptance::NotEvaluated,
+                    })),
+                })
+            }
         }
     }
 }

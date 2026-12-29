@@ -19,7 +19,6 @@ use crate::tools::parallel::workspace_classification::executed_workspace_classif
 use crate::tools::parallel::workspace_evidence::DirectWorkspaceClassifications;
 use crate::tools::parallel::workspace_evidence::ToolCallWorkspaceEvidenceContext;
 use crate::tools::parallel::workspace_evidence::WorkspaceEvidenceAfterCall;
-use crate::tools::parallel::workspace_evidence::WorkspaceEvidenceBaseline;
 use crate::tools::parallel::workspace_evidence::WorkspaceEvidenceBaselineSlot;
 use crate::tools::parallel::workspace_evidence::workspace_evidence_baseline_is_compatible;
 use crate::tools::parallel::workspace_gate::WorkspaceGateGuard;
@@ -65,8 +64,7 @@ impl DirectEvidenceSlots {
             direct_workspace_classifications: self.direct_workspace_classifications.clone(),
             baseline_slot: self.workspace_evidence_baseline_slot.clone(),
             history_gate_slot: self.history_gate_slot.clone(),
-            admitted_revision: None,
-            dispatch_state: Some(Arc::clone(dispatch_state)),
+            dispatch_state: Arc::clone(dispatch_state),
         }
     }
 
@@ -81,20 +79,17 @@ impl DirectEvidenceSlots {
         let history_gate = self.history_gate_slot.and_then(|slot| {
             slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
         });
-        let captured_workspace_baseline = self.workspace_evidence_baseline_slot.and_then(|slot| {
+        let mutation_revision_before = self.workspace_evidence_baseline_slot.and_then(|slot| {
             let mut slot = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.take()
         });
-        let (workspace_revision_before, mutation_revision_before) =
-            captured_workspace_baseline.unzip();
         DirectEvidence {
             observes_workspace,
             workspace_call_classification,
             rewritten_classification,
             history_gate,
-            workspace_revision_before,
             mutation_revision_before,
             mutation_advanced: false,
         }
@@ -108,8 +103,8 @@ pub(super) struct DirectEvidence {
     workspace_call_classification: WorkspaceCallClassification,
     rewritten_classification: Option<WorkspaceCallClassification>,
     history_gate: Option<WorkspaceGateGuard>,
-    workspace_revision_before: Option<WorkspaceEvidenceBaseline>,
-    pub(super) mutation_revision_before: Option<u64>,
+    /// Present when the dispatch admitted a baseline.
+    mutation_revision_before: Option<u64>,
     mutation_advanced: bool,
 }
 
@@ -194,7 +189,7 @@ impl ReturnedDirectCall<'_> {
         } = sources;
         let DirectEvidence {
             workspace_call_classification,
-            workspace_revision_before,
+            mutation_revision_before,
             history_gate,
             mutation_advanced,
             ..
@@ -203,7 +198,7 @@ impl ReturnedDirectCall<'_> {
         // Include that wait, not just the following registration, in
         // the post-handler workspace-evidence phase.
         let evidence_capture_started = Instant::now();
-        let (workspace_revision_before, evidence_classification) =
+        let (baseline, evidence_classification) =
             if code_mode_exec {
                 match source_dependencies_override.as_ref() {
                     Some(source_dependencies) => {
@@ -224,8 +219,7 @@ impl ReturnedDirectCall<'_> {
                                     .to_path_buf(),
                                 source_dependencies: source_dependencies.clone(),
                             };
-                        let baseline = WorkspaceEvidenceBaseline;
-                        (Some(baseline), classification)
+                        (true, classification)
                     }
                     None => {
                         self.runtime
@@ -234,20 +228,16 @@ impl ReturnedDirectCall<'_> {
                                 self.call.call_id.clone(),
                             )
                             .await;
-                        (None, workspace_call_classification.clone())
+                        (false, workspace_call_classification.clone())
                     }
                 }
             } else {
-                let workspace_revision_before = workspace_revision_before.take().filter(|_| {
-                    workspace_evidence_baseline_is_compatible(
+                let baseline = mutation_revision_before.is_some()
+                    && workspace_evidence_baseline_is_compatible(
                         workspace_call_classification,
                         &executed_workspace_call_classification,
-                    )
-                });
-                (
-                    workspace_revision_before,
-                    executed_workspace_call_classification,
-                )
+                    );
+                (baseline, executed_workspace_call_classification)
             };
 
         if handler_started && !self.passive_poll {
@@ -255,7 +245,7 @@ impl ReturnedDirectCall<'_> {
                 WorkspaceEvidenceAfterCall {
                     response,
                     captured_current,
-                    baseline: workspace_revision_before,
+                    baseline,
                     source_dependencies_override,
                     classification: &evidence_classification,
                     workspace_gate_guard: history_gate.take(),
@@ -276,7 +266,7 @@ impl ReturnedDirectCall<'_> {
                 WorkspaceEvidenceAfterCall {
                     response,
                     captured_current: false,
-                    baseline: self.evidence.workspace_revision_before.take(),
+                    baseline: self.evidence.mutation_revision_before.is_some(),
                     source_dependencies_override: None,
                     classification: &self.evidence.workspace_call_classification,
                     workspace_gate_guard: self.evidence.history_gate.take(),

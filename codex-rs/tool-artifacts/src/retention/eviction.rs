@@ -19,7 +19,6 @@ use crate::retention::index::{
 };
 use crate::retention::listing::retention_thread_directories_blocking;
 use crate::retention::locks::without_shared_retention_lock;
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 
 // One hold of the shared retention lock evicts for about this long, and always
@@ -564,7 +563,6 @@ fn remove_inactive_output_path_blocking(
 ) -> InactiveRemovalOutcome {
     // Release completed recovery residency before the existing writer/retention
     // admission probes; otherwise a cache lease would look like active work.
-    #[cfg(windows)]
     let _cache_mutation = immutable_snapshot_cache::shared().mutating(&path);
     let file = match std::fs::OpenOptions::new()
         .read(true)

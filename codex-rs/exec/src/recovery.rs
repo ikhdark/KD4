@@ -13,7 +13,6 @@ use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnCompletedNotification;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
-use uuid::Uuid;
 
 use crate::event_processor::ItemLifecycle;
 use crate::event_processor::MAX_ITEM_ID_BYTES;
@@ -154,13 +153,10 @@ pub(super) async fn recover_completed_turn_items(
     // thread/items/list has a turn ID filter, but item pages alone cannot
     // prove terminal settlement or distinguish same-ID attempts. Use bounded
     // full turn pages from the real history API and validate its turn receipt.
-    // The in-process turn/start reserves a fresh v7 ID (no caller-supplied
-    // turn ID or replay key). Older IDs retain the compatibility path.
     if matches!(
         terminal.status,
         TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
     ) && terminal.completed_at.is_some()
-        && Uuid::parse_str(&terminal.id).is_ok_and(|id| id.get_version_num() == 7)
     {
         let mut cursor = None;
         for _ in 0..MAX_TURN_PAGES {
@@ -205,7 +201,7 @@ pub(super) async fn recover_completed_turn_items(
         }
     }
 
-    // Keep the legacy compatibility read when the bounded API is unavailable,
+    // Read the whole thread when the bounded API is unavailable,
     // lacks matching terminal metadata, or did not reach the target in budget.
     let response = handle
         .request_typed::<ThreadReadResponse>(ClientRequest::ThreadRead {
@@ -220,7 +216,7 @@ pub(super) async fn recover_completed_turn_items(
     if response.thread.id != completion.thread_id {
         return Err("thread/read returned a different thread".to_owned());
     }
-    // A legacy history projection may omit supplemental metadata, but a
+    // This view may omit supplemental metadata, but a
     // contradiction or ambiguous match cannot authorize recovered output.
     let mut matching = response.thread.turns.into_iter().filter(|turn| turn.id == terminal.id);
     match (matching.next(), matching.next()) {

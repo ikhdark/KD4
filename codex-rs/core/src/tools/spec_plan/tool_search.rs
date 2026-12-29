@@ -111,13 +111,9 @@ pub(crate) fn tool_search_cache_context(
         "enumeration_complete": step_context.mcp_discovery_complete(),
         "mcp_generation": step_context.mcp.generation(),
         "exposure": exposure_identity,
-        "permissions": turn_context.permission_profile,
         "approval": turn_context.approval_policy.value(),
         "environment_generation": step_context.environments.generation,
         "local_cwd": step_context.environments.cwd(),
         "local_ready": step_context.environments.primary().is_some(),
-        "roots": step_context.selected_capability_roots.iter()
-            .map(codex_exec_server::ResolvedSelectedCapabilityRoot::selected_root)
-            .collect::<Vec<_>>(),
     })
 }

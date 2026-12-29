@@ -29,7 +29,6 @@ pub(in crate::turn_timing) enum ArchiveEvent {
         call_id: String,
         lifecycle_events: Vec<TurnTimingToolLifecycleEvent>,
         timer_waits: Vec<ToolLifecycleTimerWait>,
-        retry_count: u32,
         reentry_count: u32,
         timer_waits_omitted_count: u32,
         #[serde(skip_serializing_if = "is_zero")]
@@ -266,25 +265,21 @@ impl ArchiveEvent {
                 .capacity()
                 .saturating_add(edge.prerequisite.capacity())
                 .saturating_add(edge.relation.capacity()),
-            Self::ToolCall { call, .. } => {
-                let git_dependencies = &call.workspace_evidence_before_timed_out_git_dependencies;
-                [
-                    size_of::<TurnTimingToolCall>(),
-                    call.call_id.capacity(),
-                    call.tool_name.capacity(),
-                    call.execution_id.0.capacity(),
-                    call.sampling_generation_id.0.capacity(),
-                    string_bytes(&call.parent_call_id),
-                    string_bytes(&call.parent_cell_id),
-                    string_bytes(&call.runtime_tool_call_id),
-                    string_bytes(&call.outcome),
-                    vector_bytes(&call.lifecycle_events),
-                    timer_wait_bytes(&call.timer_waits),
-                    vector_with_heap_bytes(git_dependencies, String::capacity),
-                ]
-                .into_iter()
-                .fold(0, usize::saturating_add)
-            }
+            Self::ToolCall { call, .. } => [
+                size_of::<TurnTimingToolCall>(),
+                call.call_id.capacity(),
+                call.tool_name.capacity(),
+                call.execution_id.0.capacity(),
+                call.sampling_generation_id.0.capacity(),
+                string_bytes(&call.parent_call_id),
+                string_bytes(&call.parent_cell_id),
+                string_bytes(&call.runtime_tool_call_id),
+                string_bytes(&call.outcome),
+                vector_bytes(&call.lifecycle_events),
+                timer_wait_bytes(&call.timer_waits),
+            ]
+            .into_iter()
+            .fold(0, usize::saturating_add),
             Self::Lifecycle {
                 execution_id,
                 call_id,

@@ -7,8 +7,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_login::default_client::create_client_pool;
 use tokio::sync::mpsc;
@@ -20,9 +18,6 @@ use crate::dispatch::MAX_BATCH_EVENTS;
 use crate::dispatch::RepositoryEnricher;
 use crate::facts::AnalyticsFact;
 use crate::reducer::AnalyticsReducer;
-#[cfg(debug_assertions)]
-use super::capture;
-use super::delivery::AnalyticsEventsDestination;
 use super::delivery::send_track_events;
 
 const ANALYTICS_EVENTS_QUEUE_SIZE: usize = 256;
@@ -80,11 +75,10 @@ async fn ingest_bound_fact(
 impl AnalyticsEventsQueue {
     pub(super) fn new(
         auth_manager: Arc<AuthManager>,
-        destination: AnalyticsEventsDestination,
-        http_client_factory: HttpClientFactory,
+        base_url: String,
     ) -> Self {
         let (sender, mut receiver) = mpsc::channel(ANALYTICS_EVENTS_QUEUE_SIZE);
-        let http_clients = create_client_pool(http_client_factory, ClientRouteClass::Api);
+        let http_clients = create_client_pool();
         let loss_epoch = Arc::new(AtomicU64::new(0));
         let worker_loss_epoch = Arc::clone(&loss_epoch);
         let queue_auth_manager = Arc::clone(&auth_manager);
@@ -94,13 +88,10 @@ impl AnalyticsEventsQueue {
         let dispatch_auth = Arc::clone(&auth_manager);
         let dispatch_loss_epoch = Arc::clone(&loss_epoch);
         tokio::spawn(async move {
-            #[cfg(debug_assertions)]
-            if let AnalyticsEventsDestination::CaptureFile { path } = &destination {
-                capture::run_io(path.clone(), "initialize", capture::initialize).await;
-            }
+            let url = format!("{}/codex/analytics-events/events", base_url.trim_end_matches('/'));
             let enricher = RepositoryEnricher::default();
             while let Some((epoch, events)) = dispatches.recv().await {
-                send_track_events(&dispatch_auth, epoch, &destination, &http_clients,
+                send_track_events(&dispatch_auth, epoch, &url, &http_clients,
                     &enricher, &dispatch_loss_epoch, events).await;
             }
         });

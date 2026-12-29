@@ -114,7 +114,7 @@ async fn archive_thread_owned(
                     });
                 }
             } else {
-                // Keep the old filesystem fallback's repair, including rebuilding missing rows.
+                // The index names no verified recording of this thread. Repair or rebuild its row.
                 codex_rollout::state_integration::read_repair_rollout_path(
                     Some(ctx),
                     Some(thread_id),

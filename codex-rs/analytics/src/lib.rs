@@ -10,12 +10,10 @@ use std::time::UNIX_EPOCH;
 
 pub use client::AnalyticsEventsClient;
 pub use events::AppServerRpcTransport;
-pub use facts::AcceptedLineFingerprint;
 pub use facts::AnalyticsJsonRpcError;
 pub use facts::CodexCompactionEvent;
 pub use facts::CodexErrKind;
 
-pub use facts::CodexTurnSteerEvent;
 /// Wire labels shared by analytics and Responses compaction dispatch metadata.
 pub const COMPACTION_IMPLEMENTATION: &str = "responses_compaction_v2";
 pub const COMPACTION_STRATEGY: &str = "memento";
@@ -26,10 +24,6 @@ pub use facts::CompactionTrigger;
 
 pub use facts::HookRunFact;
 pub use facts::InputError;
-pub use facts::PluginInstallRequestSource;
-pub use facts::PluginInstallRequested;
-pub use facts::PluginInstallRequestedPlugin;
-pub use facts::PluginInstallSource;
 pub use facts::SubAgentThreadStartedInput;
 pub use facts::ThreadInitializationMode;
 pub use facts::TrackEventsContext;
@@ -47,19 +41,11 @@ pub use facts::TurnSubmissionType;
 pub use facts::TurnTokenUsageFact;
 pub use facts::build_track_events_context;
 
-
 pub fn now_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-
-pub(crate) fn serialize_enum_as_string<T: serde::Serialize>(value: &T) -> Option<String> {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
 }
 
 pub(crate) fn usize_to_u64(value: usize) -> u64 {

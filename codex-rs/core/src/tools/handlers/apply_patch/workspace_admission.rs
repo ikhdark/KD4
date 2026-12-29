@@ -14,8 +14,8 @@ const RESOLVE_ADMISSION_BEFORE_PATCHING: &str =
 const RESPECT_PATCH_CANCELLATION: &str =
     "Respect the cancellation; do not reissue the patch automatically.";
 
-fn patch_admission_refused(message: String, kind: &str) -> FunctionCallError {
-    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::Failed, message, kind);
+fn patch_admission_refused(message: String) -> FunctionCallError {
+    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::Failed, message, "workspace_admission");
     failure.safe_next_actions = vec![
         RESOLVE_ADMISSION_BEFORE_PATCHING.into(),
     ];
@@ -42,7 +42,7 @@ impl From<PatchWorkspaceWaitError> for FunctionCallError {
         match error {
             PatchWorkspaceWaitError::Cancelled => Self::structured(patch_workspace_cancelled()),
             PatchWorkspaceWaitError::Admission(error) => {
-                patch_admission_refused(error, "workspace_admission")
+                patch_admission_refused(error)
             }
         }
     }

@@ -1,8 +1,7 @@
-//! Owns the root's decisions on a task's gates.
+//! Owns the root's gate operations: the waiver, and the refusals it shares with the verdicts.
 
 use std::sync::Arc;
 
-use codex_agent_task_store::AgentGate;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::GateKind;
@@ -19,17 +18,23 @@ use super::require_typed_store;
 use super::super::*;
 use super::task_store_error;
 
-mod batch;
 mod standing;
+mod verdicts;
 
-pub(super) use batch::MAX_BATCH_ATTEMPTS;
-pub(super) use batch::MAX_BATCH_VERDICTS;
-pub(super) use batch::is_batch_status;
+pub(super) use verdicts::MAX_ATTEMPT_VERDICTS;
+pub(super) use verdicts::MAX_VERDICT_ATTEMPTS;
+pub(super) use verdicts::VERDICT_STATUSES;
+pub(super) use verdicts::handle_set_agent_gate;
 use standing::AttemptStanding;
 
 const WRONG_GATE_ATTEMPT: &str = "requested attempt is not the current attempt";
-const UNSEALED_GATE_ATTEMPT: &str = "requested attempt is current but not sealed; this batch requires a seal";
-const NO_GATE_RETARGET: &str = "Do not substitute a newer attempt or replay a recorded verdict.";
+const UNSEALED_GATE_ATTEMPT: &str = "requested attempt is current, but its worker has not sealed a receipt";
+const NO_GATE_RETARGET: &str =
+    "Do not give this verdict to a newer attempt that you have not evaluated, and do not repeat a recorded verdict.";
+const AWAIT_SEALED_RECEIPT: &str = concat!(
+    "After an amendment, first start the worker with followup_task. ",
+    "Wait for its receipt with agent_team/wait, then evaluate it and record the verdict.",
+);
 
 enum GateAttemptRefusal {
     Wrong { observed_current: Option<AttemptId> },
@@ -42,20 +47,22 @@ fn gate_attempt_refusal(
     expected_attempt_id: AttemptId,
     refusal: GateAttemptRefusal,
 ) -> FunctionCallError {
-    let (code, reason, observed_current) = match refusal {
+    let (code, reason, observed_current, action) = match refusal {
         GateAttemptRefusal::Wrong { observed_current } => (
             ToolFailureCode::StaleInput, WRONG_GATE_ATTEMPT, observed_current,
+            format!(
+                "Use agent_task/get with assignment_id={assignment_id} and omit attempt_id to read current_attempt, receipt and gates. {NO_GATE_RETARGET}"
+            ),
         ),
+        // Not a blocked operation, which would end the root's turn: the receipt can still come.
         GateAttemptRefusal::Unsealed => (
-            ToolFailureCode::RequiredOperationBlocked, UNSEALED_GATE_ATTEMPT, Some(expected_attempt_id),
+            ToolFailureCode::Failed, UNSEALED_GATE_ATTEMPT, Some(expected_attempt_id),
+            AWAIT_SEALED_RECEIPT.into(),
         ),
     };
-    let action = format!(
-        "Use agent_task/get with assignment_id={assignment_id} and omit attempt_id to read current_attempt, receipt and gates. {NO_GATE_RETARGET}"
-    );
     let mut failure = ToolFailure::no_effects(
         code,
-        format!("{tool}: assignment_id={assignment_id}, expected_attempt_id={expected_attempt_id}: {reason}."),
+        super::refusal(tool, format_args!("assignment_id={assignment_id}, expected_attempt_id={expected_attempt_id}: {reason}.")),
     );
     failure.safe_next_actions.push(action);
     failure.details = Some(json!({
@@ -73,65 +80,18 @@ fn gate_write_error(
     expected_attempt_id: AttemptId,
     error: StoreError,
 ) -> FunctionCallError {
-    match error {
+    // The store refuses all but the last before it commits anything.
+    let refusal = match error {
         StoreError::AttemptNotActive(attempt_id) if attempt_id == expected_attempt_id => {
-            gate_attempt_refusal(
-                tool,
-                assignment_id,
-                expected_attempt_id,
-                GateAttemptRefusal::Wrong { observed_current: None },
-            )
+            GateAttemptRefusal::Wrong { observed_current: None }
         }
-        error => task_store_error(tool, error),
-    }
-}
-
-pub(super) async fn handle_set_agent_gate(
-    invocation: ToolInvocation,
-) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    if let Some(parsed) =
-        crate::tools::handlers::ParsedFunctionArguments::from_payload(&invocation.payload)
-        && let Ok(input) = parsed.checked_value()
-    {
-        if input.get("attempts").is_some() {
-            return batch::handle_attempts(&invocation, input).await;
-        }
-        if input.get("verdicts").is_some() {
-            return batch::handle_batch(&invocation, input).await;
-        }
-    }
-    let ToolInvocation {
-        session,
-        step_context,
-        payload,
-        ..
-    } = invocation;
-    let turn = Arc::clone(&step_context.turn);
-    let arguments = function_arguments(payload)?;
-    let args: SetAgentGateArgs = parse_arguments(&arguments)?;
-    let assignment_id = parse_assignment_id(SET_AGENT_GATE_TOOL, &args.assignment_id)?;
-    let expected_attempt_id = args
-        .expected_attempt_id
-        .parse::<AttemptId>()
-        .map_err(|error| task_store_error(SET_AGENT_GATE_TOOL, error))?;
-    let coordinator = session.services.agent_control.task_coordinator();
-    let actor = coordinator
-        .root_actor()
-        .map_err(|error| task_store_error(SET_AGENT_GATE_TOOL, error))?;
-    let store = require_typed_store(coordinator, SET_AGENT_GATE_TOOL)?;
-    let gate = store
-        .set_agent_gate(
-            actor,
-            assignment_id,
-            expected_attempt_id,
-            args.gate,
-            args.status,
-            args.reason,
-        )
-        .await
-        .map_err(|error| gate_write_error(SET_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
-    let attempt = AttemptStanding::read(coordinator, assignment_id, &turn.session_telemetry).await;
-    Ok(boxed_tool_output(SetAgentGateResult { gate, attempt }))
+        StoreError::AttemptNotSealed(_) => GateAttemptRefusal::Unsealed,
+        StoreError::GateAlreadySealed { .. }
+        | StoreError::GateNotPending { .. }
+        | StoreError::InvalidAssignment(_) => return argument_refusal(super::refusal(tool, error), "agent_gate"),
+        error => return task_store_error(tool, error),
+    };
+    gate_attempt_refusal(tool, assignment_id, expected_attempt_id, refusal)
 }
 
 pub(super) async fn handle_waive_agent_gate(
@@ -158,39 +118,13 @@ pub(super) async fn handle_waive_agent_gate(
                 .map_err(|error| task_store_error(WAIVE_AGENT_GATE_TOOL, error))?,
             assignment_id,
             expected_attempt_id,
-            args.gate.into(),
+            args.gate,
             args.reason,
         )
         .await
         .map_err(|error| gate_write_error(WAIVE_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
     let attempt = AttemptStanding::read(coordinator, assignment_id, &turn.session_telemetry).await;
-    Ok(boxed_tool_output(WaiveAgentGateResult { gate, attempt }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetAgentGateArgs {
-    assignment_id: String,
-    expected_attempt_id: String,
-    gate: GateKind,
-    status: GateStatus,
-    reason: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WaivableGateKind {
-    Review,
-    Verification,
-}
-
-impl From<WaivableGateKind> for GateKind {
-    fn from(value: WaivableGateKind) -> Self {
-        match value {
-            WaivableGateKind::Review => Self::Review,
-            WaivableGateKind::Verification => Self::Verification,
-        }
-    }
+    Ok(boxed_tool_output(WaiveAgentGateResult { gate: gate.kind, recorded: gate.status, attempt }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,24 +132,16 @@ impl From<WaivableGateKind> for GateKind {
 struct WaiveAgentGateArgs {
     assignment_id: String,
     expected_attempt_id: String,
-    gate: WaivableGateKind,
+    gate: GateKind,
     reason: String,
 }
 
 #[derive(Debug, Serialize)]
-struct SetAgentGateResult {
-    gate: AgentGate,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    attempt: Option<AttemptStanding>,
-}
-
-#[derive(Debug, Serialize)]
 struct WaiveAgentGateResult {
-    gate: AgentGate,
+    gate: GateKind,
+    recorded: GateStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     attempt: Option<AttemptStanding>,
 }
-
-impl_json_output!(SetAgentGateResult, SET_AGENT_GATE_TOOL);
 
 impl_json_output!(WaiveAgentGateResult, WAIVE_AGENT_GATE_TOOL);

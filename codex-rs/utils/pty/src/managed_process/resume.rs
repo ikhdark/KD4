@@ -3,11 +3,9 @@
 use std::io;
 use std::sync::OnceLock;
 
-#[cfg(windows)]
 type NtResumeProcess =
     unsafe extern "system" fn(winapi::um::winnt::HANDLE) -> winapi::shared::ntdef::NTSTATUS;
 
-#[cfg(windows)]
 pub(super) fn nt_resume_process() -> Option<NtResumeProcess> {
     use winapi::shared::minwindef::FARPROC;
 
@@ -20,7 +18,6 @@ pub(super) fn nt_resume_process() -> Option<NtResumeProcess> {
     })
 }
 
-#[cfg(windows)]
 pub(super) fn resume_process(
     process: std::os::windows::io::BorrowedHandle<'_>,
     pid: u32,
@@ -42,7 +39,6 @@ pub(super) fn resume_process(
     resume_process_threads(pid, before_resume)
 }
 
-#[cfg(windows)]
 fn resume_process_threads(pid: u32, before_resume: impl Fn() -> io::Result<()>) -> io::Result<()> {
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;

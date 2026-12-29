@@ -42,7 +42,6 @@ impl ResolvedHttpClient {
             if let Some(deadline) = deadline {
                 request.set_deadline(deadline);
             }
-            crate::transport::record_send_started();
             crate::dispatch::observe_network_poll(self.inner.execute(request))
                 .await
                 .map_err(RouteAwareRequestError::Request)

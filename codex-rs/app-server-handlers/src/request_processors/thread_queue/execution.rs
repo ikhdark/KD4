@@ -514,7 +514,7 @@ impl ThreadQueueRequestProcessor {
         let (has_queued, snapshot) = match db.read_thread_queue(id).await {
             Ok(Some(payload)) => {
                 let preflight = self.queue_codec(move || {
-                    let queue = super::storage::decode_stored_queue(&payload)?;
+                    let queue: Queue = serde_json::from_str(&payload)?;
                     let has_queued = !queue.submissions.is_empty() || queue.pending_start.is_some();
                     // Retain only one bounded preflight and re-read visibility
                     // and the row under admission before using it for mutation.

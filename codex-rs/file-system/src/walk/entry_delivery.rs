@@ -13,10 +13,6 @@ use crate::walk::entry::WalkEntryMetadata;
 use crate::walk::options::WalkOptions;
 use crate::walk::response::WalkResponseBudget;
 use crate::walk::response::WalkStopReason;
-use crate::walk::response::push_walk_diagnostic;
-
-const FILE_SIZE_UNAVAILABLE: &str = "file size unavailable from enumeration; byte total is partial";
-const ENTRY_METADATA_UNAVAILABLE: &str = "entry metadata unavailable from enumeration; no additional probe performed";
 
 pub(super) struct EntryDelivery<'o> {
     options: &'o WalkOptions,
@@ -61,13 +57,6 @@ impl<'o> EntryDelivery<'o> {
                                 "aggregate file byte total exceeds u64",
                             )
                         })?;
-                } else if !push_walk_diagnostic(
-                    outcome,
-                    response_budget,
-                    path.clone(),
-                    FILE_SIZE_UNAVAILABLE.into(),
-                ) {
-                    return Ok(ControlFlow::Break(RESPONSE_BYTES_STOP));
                 }
             }
             *returned_entries += 1;
@@ -76,18 +65,11 @@ impl<'o> EntryDelivery<'o> {
             } else {
                 None
             };
-            let metadata_error = (options.include_metadata
-                && !options.summary_only
-                && details.is_none())
-            .then(|| {
-                ENTRY_METADATA_UNAVAILABLE.to_string()
-            });
             if !options.summary_only {
                 let entry = WalkEntry {
                     path: path.clone(),
                     kind,
                     metadata: details,
-                    metadata_error,
                 };
                 if !response_budget.try_push(&entry) {
                     return Ok(ControlFlow::Break(RESPONSE_BYTES_STOP));

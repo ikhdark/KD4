@@ -342,7 +342,7 @@ impl AgentTaskCoordinator {
         }
     }
 
-    pub(super) fn activate_task_metric_attempt(&self, task: &AgentTask, restored_active_attempt: bool) {
+    pub(super) fn activate_task_metric_attempt(&self, task: &AgentTask) {
         let mut metrics = self
             .metrics
             .lock()
@@ -376,7 +376,7 @@ impl AgentTaskCoordinator {
         if runtime.attempt_id != task.current_attempt.attempt_id || runtime.terminal {
             return;
         }
-        runtime.usage_history_partial |= restored_active_attempt;
+        runtime.usage_history_partial = true;
         if metrics.active.insert(task.assignment.assignment_id) {
             let errors = transition_metric_runtimes(&mut metrics);
             drop(metrics);

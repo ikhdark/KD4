@@ -144,13 +144,6 @@ impl Timing {
                     ("transport_request_json", "transport_request_sha256"),
                     ("logical_request_json", "logical_request_sha256"),
                 ] {
-                    if text == "transport_request_json"
-                        && capture["transport"] == "responses_http"
-                        && capture[text].is_null()
-                    {
-                        report.coverage(at, "http_transport_body_not_retained", physical);
-                        continue;
-                    }
                     if let (Some(body), Some(expected)) =
                         (capture[text].as_str(), sha(&capture[hash]))
                         && digest(body) == expected

@@ -146,10 +146,7 @@ pub async fn settle_abandoned_rollout_publication(
         }
     };
     if let Some(path) = path {
-        anyhow::ensure!(
-            crate::verified_rollout_thread_id(&path).await? == id,
-            "unsettled rollout publication path belongs to a different thread"
-        );
+        ensure_rollout_of_thread(&path, id).await?;
         anyhow::ensure!(
             reconcile_rollout_for_coverage(runtime, &path, archived).await,
             "failed to reconcile the published rollout"
@@ -157,6 +154,20 @@ pub async fn settle_abandoned_rollout_publication(
     }
     for (_, generation) in witnesses {
         runtime.finish_rollout_publication(id, generation).await?;
+    }
+    Ok(())
+}
+
+/// Records that name another thread forbid settling this one's witness with the file. A
+/// file that cannot be read names nobody, and the witness recorded its path.
+pub(super) async fn ensure_rollout_of_thread(path: &Path, id: ThreadId) -> anyhow::Result<()> {
+    match crate::verified_rollout_thread_id(path).await {
+        Ok(actual) => anyhow::ensure!(
+            actual == id,
+            "rollout {} belongs to a different thread", path.display()
+        ),
+        Err(error) if crate::unreadable_rollout(path).await.is_none() => return Err(error.into()),
+        Err(_) => {}
     }
     Ok(())
 }

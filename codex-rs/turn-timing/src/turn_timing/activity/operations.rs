@@ -23,7 +23,7 @@ impl TurnTimingStateInner {
                 attempt_kind: row.attempt_kind,
                 sampling_request_id: row.sampling_request_id.clone(),
                 physical_attempt_ids: row.physical_attempt_ids.clone(),
-                request_diagnostics_status: Some(row.request_diagnostics_status),
+                request_diagnostics_status: row.request_diagnostics_status,
                 stream_delivery_by_attempt: row.stream_delivery_by_attempt.clone(),
                 response_queue_timing_by_attempt: row.response_queue_timing_by_attempt.clone(),
                 token_usage_by_attempt: row.token_usage_by_attempt.iter()

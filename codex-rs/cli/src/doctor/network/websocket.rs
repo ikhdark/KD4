@@ -7,7 +7,6 @@ use std::time::Duration;
 use codex_api::ApiError;
 use codex_api::RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE;
 use codex_api::ResponsesWebsocketClient;
-use codex_core::config::Config;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::default_headers;
@@ -36,7 +35,6 @@ const WEBSOCKET_PROBE_REJECTION_DETAIL: &str = "provider error envelope received
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(in crate::doctor) async fn websocket_reachability_check(
-    config: &Config,
     auth_manager: Option<Arc<AuthManager>>,
 ) -> DoctorCheck {
     let mut details = Vec::new();
@@ -63,7 +61,7 @@ pub(in crate::doctor) async fn websocket_reachability_check(
             );
         }
     };
-    match api_provider.websocket_url_for_path("responses") {
+    match api_provider.responses_websocket_url() {
         Ok(url) => {
             details.push(redact_detail(&format!("endpoint: {url}")));
             if let Some(host) = url.host_str()
@@ -77,7 +75,7 @@ pub(in crate::doctor) async fn websocket_reachability_check(
                 "Responses WebSocket endpoint could not be built",
                 details,
                 "endpoint build failed (details redacted)".to_string(),
-                "Check the configured endpoint, including any openai_base_url override, and report the redacted failure.",
+                "Check the configured endpoint, including any openai_base_url override.",
             );
         }
     }
@@ -88,12 +86,10 @@ pub(in crate::doctor) async fn websocket_reachability_check(
         HeaderValue::from_static(RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE),
     );
     let client = ResponsesWebsocketClient::new(api_provider, api_auth);
-    let http_client_factory = config.http_client_factory();
     let deadline = tokio::time::Instant::now() + WEBSOCKET_CONNECT_TIMEOUT;
     match tokio::time::timeout_at(
         deadline,
         client.probe_handshake_with_deadline(
-            &http_client_factory,
             extra_headers,
             default_headers(),
             WEBSOCKET_IMMEDIATE_CLOSE_GRACE,
@@ -211,7 +207,6 @@ fn websocket_error_detail(err: &ApiError) -> String {
                 codex_api::TransportError::Http { status, .. } => {
                     return format!("handshake transport error: http {status} [redacted]");
                 }
-                codex_api::TransportError::RetryLimit => "retry limit",
                 codex_api::TransportError::Timeout => "timeout",
                 codex_api::TransportError::ConnectionTimeout => "connection timeout",
                 codex_api::TransportError::Connection(_) => "connection",
@@ -222,7 +217,6 @@ fn websocket_error_detail(err: &ApiError) -> String {
             };
             return format!("handshake transport error: {category} [redacted]");
         }
-        ApiError::Api { status, .. } => return format!("handshake API error: {status} [redacted]"),
         ApiError::Stream(_) | ApiError::WebsocketStreamInterrupted(_) => "stream",
         ApiError::WebsocketConnect(_) => "connection",
         ApiError::ContextWindowExceeded => "context window exceeded",

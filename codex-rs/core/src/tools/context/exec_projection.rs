@@ -6,15 +6,16 @@ use crate::tools::shell_output_summary::ShellOutputSummaryOptions;
 use crate::tools::shell_output_summary::summarize_shell_output_with_source;
 use codex_utils_output_truncation::OutputLimitResolution;
 use codex_utils_output_truncation::TruncationPolicy;
-use codex_utils_output_truncation::classify_diagnostic;
 use codex_utils_output_truncation::formatted_truncate_text;
 use codex_utils_output_truncation::formatted_truncate_text_with_line_markers;
 use codex_utils_output_truncation::formatted_truncate_text_with_output_limit;
 use codex_utils_output_truncation::resolve_projected_output_limits;
 
 use super::ExecCommandToolOutput;
-use super::QUIET_SUCCESS_SUMMARY;
 use super::ToolOutput;
+
+pub(super) const QUIET_SUCCESS_SUMMARY: &str =
+    "Command completed successfully (exit code 0); output retained for recovery.";
 
 impl ExecCommandToolOutput {
     // A terminal poll can contain only the last chunk. Neither projection
@@ -54,7 +55,7 @@ impl ExecCommandToolOutput {
         resolve_projected_output_limits(
             self.requested_model_output_tokens(),
             outcome,
-            classify_diagnostic(self.hook_command.as_deref(), raw_output),
+            self.diagnostic_class(raw_output),
             hard_limit_cap.map_or(hard_limit, |cap| hard_limit.min(cap)),
         )
     }
@@ -80,10 +81,7 @@ impl ExecCommandToolOutput {
         let compact_validation = self.process_id.is_none()
             && self.process_exited
             && self.exit_code == Some(0)
-            && self
-                .validation
-                .as_ref()
-                .is_some_and(crate::validation::CommandValidation::is_validation)
+            && self.is_check()
             && self.raw_output_artifact.as_ref().is_some_and(|artifact| {
                 artifact.model_projection().0.is_some()
                     && artifact
@@ -100,9 +98,9 @@ impl ExecCommandToolOutput {
                 exit_code,
                 false,
                 ShellOutputSummaryOptions {
-                    enabled: true,
                     applied_token_limit: Some(token_limit),
                     command_text: self.hook_command.as_deref(),
+                    is_check: self.is_check(),
                 },
                 self.exact_projection_streams(),
             ),
@@ -275,25 +273,32 @@ impl ExecCommandToolOutput {
     /// recover a small transcript already held by the process owner. Keep it
     /// separate from `output` and the per-pipe deltas, whose coordinates must
     /// never repeat previously consumed bytes. No I/O or new capture is needed.
-    pub(super) fn retained_terminal_output(&self, token_limit: usize) -> Option<&str> {
-        if !self.process_exited
-            || self.process_id.is_some()
-            || !self.raw_output.is_empty()
-            || self.quiet_success_applied()
-            || self.output_ranges.is_none()
-        {
+    ///
+    /// A receipt with recovered whole streams still displays only its last
+    /// chunk. It carries the transcript at any size, like the streams.
+    pub(super) fn retained_terminal_output(&self, token_limit: usize) -> Option<String> {
+        if !self.process_exited || self.process_id.is_some() || self.quiet_success_applied() {
+            return None;
+        }
+        // The replay of a finished command has no display of its own.
+        let displays_start = match &self.output_ranges {
+            Some(ranges) => ranges.range.start == 0,
+            None => !self.raw_output.is_empty(),
+        };
+        let recovered = !displays_start
+            && self.stream_chunks.is_some()
+            && self.stream_ranges.as_ref().is_some_and(|ranges| ranges.iter().all(|range| range.start == 0));
+        if !recovered && (self.output_ranges.is_none() || !self.raw_output.is_empty()) {
             return None;
         }
         let snapshot = self.process_output.as_ref()?;
-        if !snapshot.output_closed
-            || !snapshot.aggregated_output_is_exact
-            || snapshot.aggregated_output.is_empty()
-            || snapshot.aggregated_output.len() > 4096
+        if snapshot.aggregated_output.is_empty()
+            || (!recovered && snapshot.aggregated_output.len() > 4096)
         {
             return None;
         }
-        let output = std::str::from_utf8(&snapshot.aggregated_output).ok()?;
-        (codex_utils_string::approx_token_count(output) <= token_limit).then_some(output)
+        let output = snapshot.transcript()?;
+        (recovered || codex_utils_string::approx_token_count(&output) <= token_limit).then_some(output)
     }
 
 }

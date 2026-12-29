@@ -29,7 +29,6 @@ class AbsolutePathBuf(RootModel[str]):
 class AcceptedFinalMessageOrigin(Enum):
     assistant_final = "assistant_final"
     legacy_unphased = "legacy_unphased"
-    plan = "plan"
 
 
 class AccountLoginCompletedNotification(BaseModel):
@@ -86,28 +85,8 @@ class ActivePermissionProfile(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    extends: Annotated[
-        str | None,
-        Field(
-            description="Parent profile identifier from the selected permissions profile's `extends` setting, when present."
-        ),
-    ] = None
-    id: Annotated[
-        str,
-        Field(
-            description="Identifier from `default_permissions` or the implicit built-in default, such as `:workspace` or a user-defined `[permissions.<id>]` profile."
-        ),
-    ]
-
-
-class AddCreditsNudgeCreditType(Enum):
-    credits = "credits"
-    usage_limit = "usage_limit"
-
-
-class AddCreditsNudgeEmailStatus(Enum):
-    sent = "sent"
-    cooldown_active = "cooldown_active"
+    extends: Annotated[str | None, Field(description="Always null.")] = None
+    id: Annotated[str, Field(description="Name of the built-in profile.")]
 
 
 class AdditionalContextKind(Enum):
@@ -379,7 +358,6 @@ class CodexErrorInfoValue(str, Enum):
     unauthorized = "unauthorized"
     bad_request = "badRequest"
     thread_rollback_failed = "threadRollbackFailed"
-    sandbox_error = "sandboxError"
     other = "other"
 
     @classmethod
@@ -469,11 +447,7 @@ class CollabAgentStatus(Enum):
 
 
 class CollabAgentTool(Enum):
-    spawn_agent = "spawnAgent"
-    send_input = "sendInput"
-    resume_agent = "resumeAgent"
     wait = "wait"
-    close_agent = "closeAgent"
 
 
 class CollabAgentToolCallStatus(Enum):
@@ -512,12 +486,6 @@ class UnknownCommandAction(BaseModel):
 class CommandExecOutputStream(Enum):
     stdout = "stdout"
     stderr = "stderr"
-
-
-class CommandExecResizeResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
 
 
 class CommandExecTerminateParams(BaseModel):
@@ -589,7 +557,7 @@ class CommandExecutionOutputMetadata(BaseModel):
     incarnation: Annotated[
         str | None,
         Field(
-            description="Identity of the process owner that observed these facts; absent in legacy records."
+            description="Identity of the process owner that observed these facts; absent when nobody owned the process."
         ),
     ] = None
     output_drained: bool
@@ -617,10 +585,8 @@ class CommandExecutionOutputMetadata(BaseModel):
 
 
 class CommandExecutionSource(Enum):
-    agent = "agent"
     user_shell = "userShell"
     unified_exec_startup = "unifiedExecStartup"
-    unified_exec_interaction = "unifiedExecInteraction"
 
 
 class CommandExecutionStatus(Enum):
@@ -739,13 +705,6 @@ class ConfigReadParams(BaseModel):
         str | None,
         Field(
             description="Optional working directory to resolve project config layers. If specified, return the effective config as seen from that directory (i.e., including any project layers between `cwd` and the project/repo root)."
-        ),
-    ] = None
-    explain_paths: Annotated[
-        list[str] | None,
-        Field(
-            alias="explainPaths",
-            description="Explain selected dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
         ),
     ] = None
     include_layers: Annotated[bool | None, Field(alias="includeLayers")] = None
@@ -904,17 +863,6 @@ class CreditsSnapshot(BaseModel):
     balance: str | None = None
     has_credits: Annotated[bool, Field(alias="hasCredits")]
     unlimited: bool
-
-
-class DeprecationNoticeNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    details: Annotated[
-        str | None,
-        Field(description="Optional extra guidance, such as migration steps or rationale."),
-    ] = None
-    summary: Annotated[str, Field(description="Concise summary of what is deprecated.")]
 
 
 class DeterministicContinuationClass(Enum):
@@ -1123,97 +1071,14 @@ class ExperimentalFeatureListParams(BaseModel):
 
 
 class ExperimentalFeatureStage(Enum):
-    beta = "beta"
-    under_development = "underDevelopment"
     stable = "stable"
-    deprecated = "deprecated"
-
-
-class FileSystemAccessMode(Enum):
-    read = "read"
-    write = "write"
-    deny = "deny"
-
-
-class PathFileSystemPathForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    path: AbsolutePathBuf
-    type: Annotated[Literal["path"], Field(title="PathFileSystemPath_for_AbsolutePathBufType")]
-
-
-class GlobPatternFileSystemPathForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    pattern: str
-    type: Annotated[
-        Literal["glob_pattern"], Field(title="GlobPatternFileSystemPath_for_AbsolutePathBufType")
-    ]
-
-
-class RootFileSystemSpecialPath(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    kind: Literal["root"]
-
-
-class MinimalFileSystemSpecialPath(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    kind: Literal["minimal"]
-
-
-class KindFileSystemSpecialPath(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    kind: Literal["project_roots"]
-    subpath: str | None = None
-
-
-class TmpdirFileSystemSpecialPath(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    kind: Literal["tmpdir"]
-
-
-class FileSystemSpecialPath1(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    kind: Literal["unknown"]
-    path: str
-    subpath: str | None = None
-
-
-class FileSystemSpecialPath(
-    RootModel[
-        RootFileSystemSpecialPath
-        | MinimalFileSystemSpecialPath
-        | KindFileSystemSpecialPath
-        | TmpdirFileSystemSpecialPath
-        | FileSystemSpecialPath1
-    ]
-):
-    root: (
-        RootFileSystemSpecialPath
-        | MinimalFileSystemSpecialPath
-        | KindFileSystemSpecialPath
-        | TmpdirFileSystemSpecialPath
-        | FileSystemSpecialPath1
-    )
 
 
 class ForcedChatgptWorkspaceIds(RootModel[str | list[str]]):
     root: Annotated[
         str | list[str],
         Field(
-            description="Backward-compatible API shape for ChatGPT workspace login restrictions."
+            description="The ChatGPT workspaces that may log in: one workspace ID, or a list of them."
         ),
     ]
 
@@ -1768,31 +1633,31 @@ class FuzzyFileSearchSessionUpdatedNotification(BaseModel):
         ),
     ] = None
     scanned_file_count: Annotated[
-        int | None,
+        int,
         Field(
             alias="scannedFileCount",
             description="Number of indexed files and directories, including entries that did not match.",
             ge=0,
             le=18446744073709551615,
         ),
-    ] = 0
+    ]
     session_id: Annotated[str, Field(alias="sessionId")]
     total_match_count: Annotated[
-        int | None,
+        int,
         Field(
             alias="totalMatchCount",
             description="Matches found among scanned entries, before the result limit is applied. Zero when the query is empty and results are suppressed.",
             ge=0,
             le=18446744073709551615,
         ),
-    ] = 0
+    ]
     walk_complete: Annotated[
-        bool | None,
+        bool,
         Field(
             alias="walkComplete",
             description="True only after scanning and current-query matching finish without omissions. False during matching, or when limits, cancellation or errors interrupt search.",
         ),
-    ] = False
+    ]
 
 
 class FuzzyFileSearchWalkLimit(Enum):
@@ -2111,36 +1976,6 @@ class ChatgptDeviceCodeLoginAccountParams(BaseModel):
     ]
 
 
-class ChatgptAuthTokensLoginAccountParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    access_token: Annotated[
-        str,
-        Field(
-            alias="accessToken",
-            description="Access token (JWT) supplied by the client. This token is used for backend API requests and email extraction.",
-        ),
-    ]
-    chatgpt_account_id: Annotated[
-        str,
-        Field(
-            alias="chatgptAccountId",
-            description="Workspace/account identifier supplied by the client.",
-        ),
-    ]
-    chatgpt_plan_type: Annotated[
-        str | None,
-        Field(
-            alias="chatgptPlanType",
-            description="Optional plan type supplied by the client.\n\nWhen `null`, Codex attempts to derive the plan type from access-token claims. If unavailable, the plan defaults to `unknown`.",
-        ),
-    ] = None
-    type: Annotated[
-        Literal["chatgptAuthTokens"], Field(title="ChatgptAuthTokensv2::LoginAccountParamsType")
-    ]
-
-
 class ChatgptLoginAccountResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -2197,16 +2032,6 @@ class LogoutAccountResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-
-
-class UnrestrictedManagedFileSystemPermissionsForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    type: Annotated[
-        Literal["unrestricted"],
-        Field(title="UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBufType"),
-    ]
 
 
 class ManagedHooksRequirements(BaseModel):
@@ -2360,12 +2185,12 @@ class McpServerRefreshResponse(BaseModel):
         populate_by_name=True,
     )
     refresh_id: Annotated[
-        str | None,
+        str,
         Field(
             alias="refreshId",
-            description="Identifies this queued batch, not a completed startup. A pending batch may be replaced before a thread applies it. Absent on older servers.",
+            description="Identifies this queued batch, not a completed startup. A pending batch may be replaced before a thread applies it.",
         ),
-    ] = None
+    ]
 
 
 class McpServerStartupFailure(BaseModel):
@@ -2405,12 +2230,12 @@ class McpServerStatusUpdatedNotification(BaseModel):
         ),
     ] = None
     startup_attempt_id: Annotated[
-        str | None,
+        str,
         Field(
             alias="startupAttemptId",
-            description="Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID. Absent on older servers.",
+            description="Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID.",
         ),
-    ] = None
+    ]
     status: McpServerStartupState
     thread_id: Annotated[str | None, Field(alias="threadId")] = None
 
@@ -2485,7 +2310,7 @@ class McpToolCallResult(BaseModel):
     content: Annotated[
         list[Any],
         Field(
-            description="Thread items may be reconstructed from older rollout records whose MCP result content was stored as arbitrary JSON. Preserve those records; the direct tool-call response has a separate live content-block contract."
+            description="Arbitrary JSON, as the server returned and the rollout recorded it. The direct tool-call response has a separate content-block contract."
         ),
     ]
     is_error: Annotated[bool | None, Field(alias="isError")] = None
@@ -2572,21 +2397,6 @@ class ModelListParams(BaseModel):
     ] = None
 
 
-class ModelRerouteReason(RootModel[Literal["highRiskCyberActivity"]]):
-    root: Literal["highRiskCyberActivity"]
-
-
-class ModelReroutedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    from_model: Annotated[str, Field(alias="fromModel")]
-    reason: ModelRerouteReason
-    thread_id: Annotated[str, Field(alias="threadId")]
-    to_model: Annotated[str, Field(alias="toModel")]
-    turn_id: Annotated[str, Field(alias="turnId")]
-
-
 class ModelSafetyBufferingUpdatedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -2613,10 +2423,8 @@ class ModelUpgradeInfo(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    migration_markdown: Annotated[str | None, Field(alias="migrationMarkdown")] = None
+    migration_markdown: Annotated[str, Field(alias="migrationMarkdown")]
     model: str
-    model_link: Annotated[str | None, Field(alias="modelLink")] = None
-    upgrade_copy: Annotated[str | None, Field(alias="upgradeCopy")] = None
 
 
 class ModelVerification(RootModel[Literal["trustedAccessForCyber"]]):
@@ -2632,21 +2440,6 @@ class ModelVerificationNotification(BaseModel):
     verifications: list[ModelVerification]
 
 
-class NetworkDomainPermission(Enum):
-    allow = "allow"
-    deny = "deny"
-
-
-class NetworkSandboxPolicy(Enum):
-    restricted = "restricted"
-    enabled = "enabled"
-
-
-class NetworkUnixSocketPermission(Enum):
-    allow = "allow"
-    deny = "deny"
-
-
 class NextSampleBlockReason(Enum):
     waiting_for_tool = "waiting_for_tool"
     waiting_for_delivery = "waiting_for_delivery"
@@ -2656,7 +2449,6 @@ class NextSampleBlockReason(Enum):
 
 
 class NonSteerableTurnKind(Enum):
-    review = "review"
     compact = "compact"
 
 
@@ -2666,8 +2458,6 @@ class OverloadReason(Enum):
     serialized_request_queue = "serializedRequestQueue"
     in_process_request_queue = "inProcessRequestQueue"
     in_process_server_request_queue = "inProcessServerRequestQueue"
-    remote_app_server_event_queue = "remoteAppServerEventQueue"
-    in_process_app_server_event_queue = "inProcessAppServerEventQueue"
     in_flight_task_capacity = "inFlightTaskCapacity"
 
 
@@ -2724,29 +2514,15 @@ class PermissionProfileSummary(BaseModel):
     allowed: Annotated[
         bool, Field(description="Whether the effective requirements allow selecting this profile.")
     ]
-    description: Annotated[
-        str | None, Field(description="Optional user-facing description for display in clients.")
-    ] = None
+    description: Annotated[str | None, Field(description="Always null.")] = None
     id: Annotated[str, Field(description="Available permission profile identifier.")]
 
 
-class DisabledPermissionProfileForAbsolutePathBuf(BaseModel):
+class DisabledPermissionProfile(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    type: Annotated[
-        Literal["disabled"], Field(title="DisabledPermissionProfile_for_AbsolutePathBufType")
-    ]
-
-
-class ExternalPermissionProfileForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    network: NetworkSandboxPolicy
-    type: Annotated[
-        Literal["external"], Field(title="ExternalPermissionProfile_for_AbsolutePathBufType")
-    ]
+    type: Annotated[Literal["disabled"], Field(title="DisabledPermissionProfileType")]
 
 
 class Personality(Enum):
@@ -2827,13 +2603,6 @@ class PluginInstalledParams(BaseModel):
     cwds: Annotated[
         list[AbsolutePathBuf] | None,
         Field(description="Optional working directories used to discover repo marketplaces."),
-    ] = None
-    install_suggestion_plugin_names: Annotated[
-        list[str] | None,
-        Field(
-            alias="installSuggestionPluginNames",
-            description="Additional uninstalled plugin names that should be returned when present locally. This is used by mention surfaces that intentionally expose install entrypoints.",
-        ),
     ] = None
 
 
@@ -2926,18 +2695,11 @@ class PluginListParams(BaseModel):
             description="Optional working directories used to discover repo marketplaces. When omitted, only home-scoped marketplaces and the official curated marketplace are considered."
         ),
     ] = None
-    force_refetch: Annotated[
-        bool | None,
-        Field(
-            alias="forceRefetch",
-            description="Refresh the global remote directory rather than serving a cached snapshot.",
-        ),
-    ] = None
     marketplace_kinds: Annotated[
         list[PluginListMarketplaceKind] | None,
         Field(
             alias="marketplaceKinds",
-            description="Optional marketplace kind filter. When omitted, only local marketplaces are queried, plus the default remote catalog when backend authentication is available.",
+            description="Optional marketplace kind filter. When omitted, only local marketplaces are queried.",
         ),
     ] = None
 
@@ -2959,26 +2721,6 @@ class PluginRemoteErrorReason(Enum):
     invalid_request = "invalidRequest"
     invalid_response = "invalidResponse"
     internal = "internal"
-
-
-class PluginShareCheckoutParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    remote_plugin_id: Annotated[str, Field(alias="remotePluginId", min_length=1)]
-
-
-class PluginShareCheckoutResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    marketplace_name: Annotated[str, Field(alias="marketplaceName")]
-    marketplace_path: Annotated[AbsolutePathBuf, Field(alias="marketplacePath")]
-    plugin_id: Annotated[str, Field(alias="pluginId")]
-    plugin_name: Annotated[str, Field(alias="pluginName")]
-    plugin_path: Annotated[AbsolutePathBuf, Field(alias="pluginPath")]
-    remote_plugin_id: Annotated[str, Field(alias="remotePluginId")]
-    remote_version: Annotated[str | None, Field(alias="remoteVersion")] = None
 
 
 class PluginShareDeleteParams(BaseModel):
@@ -3608,33 +3350,6 @@ class SandboxMode(Enum):
     danger_full_access = "danger-full-access"
 
 
-class Path(RootModel[AbsolutePathBuf]):
-    root: AbsolutePathBuf
-
-
-class SelectedCapabilityRoot(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        populate_by_name=True,
-    )
-    id: Annotated[
-        str, Field(description="Stable identifier supplied by the capability selection platform.")
-    ]
-    path: Path
-
-
-class SendAddCreditsNudgeEmailParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    credit_type: Annotated[AddCreditsNudgeCreditType, Field(alias="creditType")]
-
-
-class SendAddCreditsNudgeEmailResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    status: AddCreditsNudgeEmailStatus
 
 
 class ProjectChangedServerNotification(BaseModel):
@@ -3739,14 +3454,6 @@ class ItemReasoningTextDeltaServerNotification(BaseModel):
     params: ReasoningTextDeltaNotification
 
 
-class ModelReroutedServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    method: Annotated[Literal["model/rerouted"], Field(title="Model/reroutedNotificationMethod")]
-    params: ModelReroutedNotification
-
-
 class ModelVerificationServerNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -3766,16 +3473,6 @@ class ModelSafetyBufferingUpdatedServerNotification(BaseModel):
         Field(title="Model/safetyBuffering/updatedNotificationMethod"),
     ]
     params: ModelSafetyBufferingUpdatedNotification
-
-
-class DeprecationNoticeServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    method: Annotated[
-        Literal["deprecationNotice"], Field(title="DeprecationNoticeNotificationMethod")
-    ]
-    params: DeprecationNoticeNotification
 
 
 class FuzzyFileSearchSessionUpdatedServerNotification(BaseModel):
@@ -3852,18 +3549,6 @@ class SubAgentActivityKind(Enum):
     started = "started"
     interacted = "interacted"
     interrupted = "interrupted"
-
-
-class SubAgentSourceValue(Enum):
-    compact = "compact"
-
-
-class OtherSubAgentSource(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        populate_by_name=True,
-    )
-    other: str
 
 
 class SurfacedToolResult(BaseModel):
@@ -3963,7 +3648,7 @@ class ThreadBackgroundTerminal(BaseModel):
     cwd: Annotated[
         AbsolutePathBuf | None,
         Field(
-            description="Legacy host-native cwd, present when the terminal cwd can be represented on the app-server host."
+            description="Host-native cwd, present when the terminal cwd can be represented on the app-server host."
         ),
     ] = None
     cwd_uri: Annotated[
@@ -4081,45 +3766,11 @@ class ThreadCompactStartResponse(BaseModel):
         populate_by_name=True,
     )
     turn_id: Annotated[
-        str | None,
-        Field(
-            alias="turnId",
-            description="Accepted compaction turn ID, also used by its lifecycle notifications. Older servers can omit it.",
-        ),
-    ] = None
-
-
-class ThreadDecrementElicitationParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    lease_id: Annotated[
         str,
         Field(
-            alias="leaseId",
-            description="`leaseId` returned by the successful increment on this same connection.",
+            alias="turnId",
+            description="Accepted compaction turn ID, also used by its lifecycle notifications.",
         ),
-    ]
-    thread_id: Annotated[
-        str, Field(alias="threadId", description="Thread on which the lease was acquired.")
-    ]
-
-
-class ThreadDecrementElicitationResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    count: Annotated[
-        int,
-        Field(
-            description="Current active out-of-band elicitation lease count after the idempotent release.",
-            ge=0,
-            le=9223372036854775807,
-        ),
-    ]
-    paused: Annotated[
-        bool,
-        Field(description="Whether timeout accounting remains paused after releasing the lease."),
     ]
 
 
@@ -4150,58 +3801,8 @@ class ThreadErrorReason(Enum):
     parent_not_loaded = "parentNotLoaded"
 
 
-class ThreadExtra(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-
-
 class ThreadId(RootModel[str]):
     root: str
-
-
-class ThreadIncrementElicitationParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    hold_dispatch: Annotated[
-        bool | None,
-        Field(
-            alias="holdDispatch",
-            description="Also hold new tool handler admissions until this lease is released.",
-        ),
-    ] = False
-    thread_id: Annotated[
-        str,
-        Field(
-            alias="threadId",
-            description="Thread on which a connection-owned out-of-band elicitation lease should be acquired. A new request acquires a distinct lease. If the result cannot be recovered, close the logical connection to release its leases before trying again.",
-        ),
-    ]
-
-
-class ThreadIncrementElicitationResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    count: Annotated[
-        int,
-        Field(
-            description="Active out-of-band elicitation lease count at acquisition, including the new lease.",
-            ge=1,
-            le=9223372036854775807,
-        ),
-    ]
-    lease_id: Annotated[
-        str,
-        Field(
-            alias="leaseId",
-            description="Server-issued token that uniquely identifies this lease within the connection.",
-        ),
-    ]
-    paused: Annotated[
-        bool, Field(description="Whether timeout accounting is paused after acquiring the lease.")
-    ]
 
 
 class ThreadInjectItemsResponse(BaseModel):
@@ -4326,15 +3927,6 @@ class ImageViewThreadItem(BaseModel):
     type: Annotated[Literal["imageView"], Field(title="ImageViewThreadItemType")]
 
 
-class SleepThreadItem(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    duration_ms: Annotated[int, Field(alias="durationMs", ge=0, le=18446744073709551615)]
-    id: str
-    type: Annotated[Literal["sleep"], Field(title="SleepThreadItemType")]
-
-
 class Result(RootModel[Any]):
     root: Annotated[
         Any,
@@ -4342,24 +3934,6 @@ class Result(RootModel[Any]):
             description="Inline image data as base64, including when the consumer cannot open the saved path."
         ),
     ]
-
-
-class EnteredReviewModeThreadItem(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: str
-    review: str
-    type: Annotated[Literal["enteredReviewMode"], Field(title="EnteredReviewModeThreadItemType")]
-
-
-class ExitedReviewModeThreadItem(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: str
-    review: str
-    type: Annotated[Literal["exitedReviewMode"], Field(title="ExitedReviewModeThreadItemType")]
 
 
 class ContextCompactionThreadItem(BaseModel):
@@ -4686,23 +4260,19 @@ class ThreadQueueReorderResponse(BaseModel):
     ] = None
 
 
-class PendingSubmissionsSuperseded(Enum):
-    int_0 = 0
-    int_1 = 1
-    none_type_none = None
-
-
 class ThreadQueueReplaceReceipt(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
     pending_submissions_superseded: Annotated[
-        PendingSubmissionsSuperseded | None,
+        int,
         Field(
             alias="pendingSubmissionsSuperseded",
-            description="Original pending-submission supersession count; absent on legacy servers.",
+            description="Original pending-submission supersession count.",
+            ge=0,
+            le=1,
         ),
-    ] = None
+    ]
     queued_submission_id: Annotated[str, Field(alias="queuedSubmissionId")]
 
 
@@ -4903,9 +4473,7 @@ class ThreadSourceKind(Enum):
     app_server = "appServer"
     custom = "custom"
     sub_agent = "subAgent"
-    sub_agent_compact = "subAgentCompact"
     sub_agent_thread_spawn = "subAgentThreadSpawn"
-    sub_agent_other = "subAgentOther"
     unknown = "unknown"
 
 
@@ -5015,7 +4583,7 @@ class TokenUsageCoverage(BaseModel):
     reported_receipts: Annotated[
         int | None,
         Field(
-            description="Whole usage objects received. None preserves legacy coverage uncertainty.",
+            description="Whole usage objects received. None means their number is unknown.",
             ge=0,
             le=18446744073709551615,
         ),
@@ -5109,16 +4677,6 @@ class TurnExecutionStopCause(RootModel[Literal["subagent_context_budget"]]):
     root: Literal["subagent_context_budget"]
 
 
-class TurnFinalRenderAck(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    canonical_sha256: Annotated[str, Field(alias="canonicalSha256")]
-    client_id: Annotated[str, Field(alias="clientId")]
-    clock_domain: Annotated[str, Field(alias="clockDomain")]
-    rendered_at_ms: Annotated[int, Field(alias="renderedAtMs", ge=0, le=18446744073709551615)]
-
-
 class TurnInterruptParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -5152,19 +4710,6 @@ class TurnPlanStepStatus(Enum):
     pending = "pending"
     in_progress = "inProgress"
     completed = "completed"
-
-
-class TurnRequiredEvidenceFrontier(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    available_host_ms: Annotated[int, Field(alias="availableHostMs", ge=0, le=18446744073709551615)]
-    provenance: str
-    result_ids: Annotated[
-        list[str],
-        Field(alias="resultIds", description="Oracle-owned references; not final-answer prose."),
-    ]
-    source_snapshot: Annotated[str, Field(alias="sourceSnapshot")]
 
 
 class TurnStartCancelParams(BaseModel):
@@ -5438,7 +4983,7 @@ class TurnTimingDiagnosticTokenAggregate(BaseModel):
         int | None,
         Field(
             alias="expectedUsageCount",
-            description="Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
+            description="Expected physical usage reports. Absent in older aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
             ge=0,
             le=18446744073709551615,
         ),
@@ -5465,15 +5010,6 @@ class TurnTimingDiagnosticTokenAggregate(BaseModel):
     ] = None
     reasoning_tokens: Annotated[int, Field(alias="reasoningTokens", ge=0, le=18446744073709551615)]
     total_tokens: Annotated[int, Field(alias="totalTokens", ge=0, le=18446744073709551615)]
-    visible_output_tokens: Annotated[
-        int,
-        Field(
-            alias="visibleOutputTokens",
-            description="Deprecated compatibility remainder; never add it to the canonical field.",
-            ge=0,
-            le=18446744073709551615,
-        ),
-    ]
 
 
 class TurnTimingEvidenceIdentitySchema(BaseModel):
@@ -5576,7 +5112,7 @@ class TurnTimingGenerationPurposeAggregate(BaseModel):
         int | None,
         Field(
             alias="expectedUsageCount",
-            description="Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
+            description="Expected physical usage reports. Absent in older aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
             ge=0,
             le=18446744073709551615,
         ),
@@ -5624,15 +5160,6 @@ class TurnTimingGenerationPurposeAggregate(BaseModel):
     total_tokens: Annotated[
         int | None, Field(alias="totalTokens", ge=0, le=18446744073709551615)
     ] = 0
-    visible_output_tokens: Annotated[
-        int | None,
-        Field(
-            alias="visibleOutputTokens",
-            description="Deprecated compatibility remainder; never add it to the canonical field.",
-            ge=0,
-            le=18446744073709551615,
-        ),
-    ] = 0
 
 
 class TurnTimingGenerationPurposeCounts(BaseModel):
@@ -5674,22 +5201,6 @@ class TurnTimingGenerationReasonCounts(BaseModel):
     other: Annotated[int, Field(ge=0, le=4294967295)]
     subagent: Annotated[int, Field(ge=0, le=4294967295)]
     tool_continuation: Annotated[int, Field(alias="toolContinuation", ge=0, le=4294967295)]
-
-
-class TurnTimingLegacyArchiveEvidenceSchema(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    schema_version: Annotated[None, Field(alias="schemaVersion")] = None
-    tool_timing_overflow: Annotated[dict[str, Any], Field(alias="toolTimingOverflow")]
-
-
-class TurnTimingLegacyProcessWaitEvidenceSchema(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    process_wait_attribution: Annotated[dict[str, Any], Field(alias="processWaitAttribution")]
-    schema_version: Annotated[None, Field(alias="schemaVersion")] = None
 
 
 class TurnTimingLocal(BaseModel):
@@ -6005,15 +5516,6 @@ class TurnTimingProviderTokenUsage(BaseModel):
     ] = None
     reasoning_tokens: Annotated[int, Field(alias="reasoningTokens", ge=0, le=18446744073709551615)]
     total_tokens: Annotated[int, Field(alias="totalTokens", ge=0, le=18446744073709551615)]
-    visible_output_tokens: Annotated[
-        int,
-        Field(
-            alias="visibleOutputTokens",
-            description="Deprecated compatibility remainder. Not a final-answer text count; consult coverage and the canonical optional field before interpreting it.",
-            ge=0,
-            le=18446744073709551615,
-        ),
-    ]
 
 
 class TurnTimingRecoveryAttemptSchema(BaseModel):
@@ -6119,9 +5621,6 @@ class TurnTimingToolDurationsNs(BaseModel):
     workspace_evidence_after: Annotated[
         int | None, Field(alias="workspaceEvidenceAfter", ge=0, le=18446744073709551615)
     ] = None
-    workspace_evidence_before: Annotated[
-        int | None, Field(alias="workspaceEvidenceBefore", ge=0, le=18446744073709551615)
-    ] = None
 
 
 class TurnTimingToolLifecycleEvent(_WireDefaultModel):
@@ -6132,7 +5631,6 @@ class TurnTimingToolLifecycleEvent(_WireDefaultModel):
     boundary: ToolLifecycleBoundary
     context: Annotated[ToolLifecycleContext | None, Field(validate_default=True)] = {}
     reentry_count: Annotated[int | None, Field(alias="reentryCount", ge=0, le=4294967295)] = None
-    retry_count: Annotated[int | None, Field(alias="retryCount", ge=0, le=4294967295)] = None
 
 
 class TurnTimingUnions(BaseModel):
@@ -6176,7 +5674,6 @@ class TurnValidationUncertainty(BaseModel):
             description="True only for observed capture loss; false is not proof of full capture.",
         ),
     ]
-    failed_checks: Annotated[list[str], Field(alias="failedChecks")]
     pending_checks: Annotated[
         list[str],
         Field(
@@ -6360,17 +5857,6 @@ class WebSearchToolConfig(BaseModel):
     location: WebSearchLocation | None = None
 
 
-class WindowsSandboxSetupMode(Enum):
-    elevated = "elevated"
-    unelevated = "unelevated"
-
-
-class WorkspaceMessageType(Enum):
-    headline = "headline"
-    announcement = "announcement"
-    unknown = "unknown"
-
-
 class WorkspaceRouting(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6544,42 +6030,6 @@ class ThreadUnsubscribeRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["thread/unsubscribe"], Field(title="Thread/unsubscribeRequestMethod")]
     params: ThreadUnsubscribeParams
-
-
-class ThreadIncrementElicitationRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["thread/incrementElicitation"],
-        Field(title="Thread/incrementElicitationRequestMethod"),
-    ]
-    params: ThreadIncrementElicitationParams
-
-
-class ThreadDecrementElicitationRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["thread/decrementElicitation"],
-        Field(title="Thread/decrementElicitationRequestMethod"),
-    ]
-    params: ThreadDecrementElicitationParams
 
 
 class ThreadNameSetRequest(BaseModel):
@@ -7058,23 +6508,6 @@ class PluginShareListRequest(BaseModel):
     params: PluginShareListParams
 
 
-class PluginShareCheckoutRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["plugin/share/checkout"], Field(title="Plugin/share/checkoutRequestMethod")
-    ]
-    params: PluginShareCheckoutParams
-
-
 class PluginShareDeleteRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7532,42 +6965,6 @@ class AccountUsageReadRequest(BaseModel):
     params: dict[str, Any] | None = None
 
 
-class AccountWorkspaceMessagesReadRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["account/workspaceMessages/read"],
-        Field(title="Account/workspaceMessages/readRequestMethod"),
-    ]
-    params: dict[str, Any] | None = None
-
-
-class AccountSendAddCreditsNudgeEmailRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["account/sendAddCreditsNudgeEmail"],
-        Field(title="Account/sendAddCreditsNudgeEmailRequestMethod"),
-    ]
-    params: SendAddCreditsNudgeEmailParams
-
-
 class CommandExecWriteRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7773,7 +7170,7 @@ class CodexErrorInfo(
             for tag, model in known_models.items():
                 if tag in value:
                     return model.model_validate(value)
-            if any(tag in value for tag in ('contextWindowExceeded', 'usageLimitExceeded', 'serverOverloaded', 'cyberPolicy', 'internalServerError', 'unauthorized', 'badRequest', 'threadRollbackFailed', 'sandboxError', 'other')):
+            if any(tag in value for tag in ('contextWindowExceeded', 'usageLimitExceeded', 'serverOverloaded', 'cyberPolicy', 'internalServerError', 'unauthorized', 'badRequest', 'threadRollbackFailed', 'other')):
                 raise ValueError("invalid payload for known error variant")
         elif isinstance(value, str) and value in known_models:
             raise ValueError("invalid payload for known error variant")
@@ -7940,20 +7337,6 @@ class CommandExecParams(BaseModel):
     ] = None
 
 
-class CommandExecResizeParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    process_id: Annotated[
-        str,
-        Field(
-            alias="processId",
-            description="Client-supplied, connection-scoped `processId` from the original `command/exec` request.",
-        ),
-    ]
-    size: Annotated[PtyTerminalSize, Field(description="New PTY size in character cells.")]
-
-
 class CommandExecResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7987,7 +7370,7 @@ class CommandExecResponse(BaseModel):
         str | None,
         Field(
             alias="stdoutBase64",
-            description="Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy legacy `stdout` projection.",
+            description="Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy `stdout`.",
             pattern="^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
         ),
     ] = None
@@ -8005,18 +7388,18 @@ class CommandExecutionOutputDeltaNotification(BaseModel):
         populate_by_name=True,
     )
     decoding_lossy: Annotated[
-        bool | None,
+        bool,
         Field(
             alias="decodingLossy",
             description="Whether invalid UTF-8 was replaced while decoding this delta.",
         ),
-    ] = None
+    ]
     delta: str
     item_id: Annotated[str, Field(alias="itemId")]
     stream: Annotated[
-        ExecOutputStream | None,
-        Field(description="Origin of this delta; absent only for legacy producers."),
-    ] = None
+        ExecOutputStream,
+        Field(description="Origin of this delta."),
+    ]
     thread_id: Annotated[str, Field(alias="threadId")]
     turn_id: Annotated[str, Field(alias="turnId")]
 
@@ -8111,35 +7494,16 @@ class ExperimentalFeature(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    announcement: Annotated[
-        str | None,
-        Field(
-            description="Announcement copy shown to users when the feature is introduced. Null when this feature is not in beta."
-        ),
-    ] = None
     consumer: Annotated[
-        ExperimentalFeatureConsumer | None,
+        ExperimentalFeatureConsumer,
         Field(
-            description="Which side of the app-server boundary consumes this flag. Optional for clients generated before consumer metadata existed."
+            description="Which side of the app-server boundary consumes this flag."
         ),
-    ] = None
+    ]
     default_enabled: Annotated[
         bool,
         Field(alias="defaultEnabled", description="Whether this feature is enabled by default."),
     ]
-    description: Annotated[
-        str | None,
-        Field(
-            description="Short summary describing what the feature does. Null when this feature is not in beta."
-        ),
-    ] = None
-    display_name: Annotated[
-        str | None,
-        Field(
-            alias="displayName",
-            description="User-facing display name shown in the experimental features UI. Null when this feature is not in beta.",
-        ),
-    ] = None
     enabled: Annotated[
         bool, Field(description="Whether this feature is currently enabled in the loaded config.")
     ]
@@ -8178,38 +7542,6 @@ class FileChangeEffects(BaseModel):
     )
     changes: list[FileChangeEffect]
     exact: bool
-
-
-class SpecialFileSystemPathForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    type: Annotated[
-        Literal["special"], Field(title="SpecialFileSystemPath_for_AbsolutePathBufType")
-    ]
-    value: FileSystemSpecialPath
-
-
-class FileSystemPathForAbsolutePathBuf(
-    RootModel[
-        PathFileSystemPathForAbsolutePathBuf
-        | GlobPatternFileSystemPathForAbsolutePathBuf
-        | SpecialFileSystemPathForAbsolutePathBuf
-    ]
-):
-    root: (
-        PathFileSystemPathForAbsolutePathBuf
-        | GlobPatternFileSystemPathForAbsolutePathBuf
-        | SpecialFileSystemPathForAbsolutePathBuf
-    )
-
-
-class FileSystemSandboxEntryForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    access: FileSystemAccessMode
-    path: FileSystemPathForAbsolutePathBuf
 
 
 class InputImageFunctionCallOutputContentItem(BaseModel):
@@ -8273,30 +7605,30 @@ class FuzzyFileSearchResponse(BaseModel):
         ),
     ] = None
     scanned_file_count: Annotated[
-        int | None,
+        int,
         Field(
             alias="scannedFileCount",
-            description="Number of indexed files and directories, including entries that did not match. If sent, this count must be at least the number of returned files.",
+            description="Number of indexed files and directories, including entries that did not match.",
             ge=0,
             le=18446744073709551615,
         ),
-    ] = 0
+    ]
     total_match_count: Annotated[
-        int | None,
+        int,
         Field(
             alias="totalMatchCount",
-            description="Matches found among scanned entries, before the result limit is applied. If sent, this count must be at least the number of returned files.",
+            description="Matches found among scanned entries, before the result limit is applied.",
             ge=0,
             le=18446744073709551615,
         ),
-    ] = 0
+    ]
     walk_complete: Annotated[
-        bool | None,
+        bool,
         Field(
             alias="walkComplete",
             description="False if scanning was skipped or paths were omitted due to limits, cancellation, or errors.",
         ),
-    ] = False
+    ]
 
 
 class FuzzyFileSearchSessionCompletedNotification(BaseModel):
@@ -8313,11 +7645,11 @@ class FuzzyFileSearchSessionCompletedNotification(BaseModel):
         ),
     ] = None
     results: Annotated[
-        FuzzyFileSearchResponse | None,
+        FuzzyFileSearchResponse,
         Field(
-            description="Terminal results are delivered even if best-effort progress updates were lost. Absent only in legacy server payloads; absence does not prove completeness."
+            description="Terminal results are delivered even if best-effort progress updates were lost."
         ),
-    ] = None
+    ]
     session_id: Annotated[str, Field(alias="sessionId")]
 
 
@@ -8586,7 +7918,7 @@ class ListMcpServerStatusParams(BaseModel):
     detail: Annotated[
         McpServerStatusDetail | None,
         Field(
-            description="Controls how much MCP inventory data to fetch for each server. Defaults to `Full` for compatibility. Use `toolsOnly` if resources and resource templates are not needed."
+            description="Controls how much MCP inventory data to fetch for each server. Defaults to `Full`. Use `toolsOnly` if resources and resource templates are not needed."
         ),
     ] = None
     limit: Annotated[
@@ -8613,44 +7945,11 @@ class ChatgptLoginAccountParams(BaseModel):
 
 
 class LoginAccountParams(
-    RootModel[
-        ChatgptLoginAccountParams
-        | ChatgptDeviceCodeLoginAccountParams
-        | ChatgptAuthTokensLoginAccountParams
-    ]
+    RootModel[ChatgptLoginAccountParams | ChatgptDeviceCodeLoginAccountParams]
 ):
     root: Annotated[
-        ChatgptLoginAccountParams
-        | ChatgptDeviceCodeLoginAccountParams
-        | ChatgptAuthTokensLoginAccountParams,
+        ChatgptLoginAccountParams | ChatgptDeviceCodeLoginAccountParams,
         Field(title="LoginAccountParams"),
-    ]
-
-
-class RestrictedManagedFileSystemPermissionsForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    entries: list[FileSystemSandboxEntryForAbsolutePathBuf]
-    glob_scan_max_depth: Annotated[int | None, Field(ge=1, le=18446744073709551615)] = None
-    type: Annotated[
-        Literal["restricted"],
-        Field(title="RestrictedManagedFileSystemPermissions_for_AbsolutePathBufType"),
-    ]
-
-
-class ManagedFileSystemPermissionsForAbsolutePathBuf(
-    RootModel[
-        RestrictedManagedFileSystemPermissionsForAbsolutePathBuf
-        | UnrestrictedManagedFileSystemPermissionsForAbsolutePathBuf
-    ]
-):
-    root: Annotated[
-        RestrictedManagedFileSystemPermissionsForAbsolutePathBuf
-        | UnrestrictedManagedFileSystemPermissionsForAbsolutePathBuf,
-        Field(
-            description="Filesystem permissions for profiles where Codex owns sandbox construction."
-        ),
     ]
 
 
@@ -8703,12 +8002,12 @@ class McpServerStartupCompletedNotification(BaseModel):
         ),
     ] = None
     startup_attempt_id: Annotated[
-        str | None,
+        str,
         Field(
             alias="startupAttemptId",
-            description="Matches the initial statuses for this attempt; absent on older servers.",
+            description="Matches the initial statuses for this attempt.",
         ),
-    ] = None
+    ]
     thread_id: Annotated[str | None, Field(alias="threadId")] = None
 
 
@@ -8763,10 +8062,6 @@ class Model(_WireDefaultModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    additional_speed_tiers: Annotated[
-        list[str] | None,
-        Field(alias="additionalSpeedTiers", description="Deprecated: use `serviceTiers` instead."),
-    ] = []
     availability_nux: Annotated[ModelAvailabilityNux | None, Field(alias="availabilityNux")] = None
     default_reasoning_effort: Annotated[ReasoningEffort, Field(alias="defaultReasoningEffort")]
     default_service_tier: Annotated[
@@ -8810,60 +8105,6 @@ class ModelListResponse(BaseModel):
         Field(
             alias="nextCursor",
             description="Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return.",
-        ),
-    ] = None
-
-
-class NetworkRequirements(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    allow_local_binding: Annotated[bool | None, Field(alias="allowLocalBinding")] = None
-    allow_unix_sockets: Annotated[
-        list[str] | None,
-        Field(
-            alias="allowUnixSockets",
-            description="Legacy compatibility view derived from `unix_sockets`.",
-        ),
-    ] = None
-    allow_upstream_proxy: Annotated[bool | None, Field(alias="allowUpstreamProxy")] = None
-    allowed_domains: Annotated[
-        list[str] | None,
-        Field(
-            alias="allowedDomains", description="Legacy compatibility view derived from `domains`."
-        ),
-    ] = None
-    dangerously_allow_all_unix_sockets: Annotated[
-        bool | None, Field(alias="dangerouslyAllowAllUnixSockets")
-    ] = None
-    dangerously_allow_non_loopback_proxy: Annotated[
-        bool | None, Field(alias="dangerouslyAllowNonLoopbackProxy")
-    ] = None
-    denied_domains: Annotated[
-        list[str] | None,
-        Field(
-            alias="deniedDomains", description="Legacy compatibility view derived from `domains`."
-        ),
-    ] = None
-    domains: Annotated[
-        dict[str, NetworkDomainPermission] | None,
-        Field(description="Canonical network permission map for `experimental_network`."),
-    ] = None
-    enabled: bool | None = None
-    http_port: Annotated[int | None, Field(alias="httpPort", ge=0, le=65535)] = None
-    managed_allowed_domains_only: Annotated[
-        bool | None,
-        Field(
-            alias="managedAllowedDomainsOnly",
-            description="When true, only managed allowlist entries are respected while managed network enforcement is active.",
-        ),
-    ] = None
-    socks_port: Annotated[int | None, Field(alias="socksPort", ge=0, le=65535)] = None
-    unix_sockets: Annotated[
-        dict[str, NetworkUnixSocketPermission] | None,
-        Field(
-            alias="unixSockets",
-            description="Canonical unix socket permission map for `experimental_network`.",
         ),
     ] = None
 
@@ -8915,7 +8156,7 @@ class UpdatePatchChangeKind(BaseModel):
     move_path: Annotated[
         str | None,
         Field(
-            description="Legacy display spelling of the rename destination, or null for an in-place update."
+            description="Display spelling of the rename destination, or null for an in-place update."
         ),
     ] = None
     type: Annotated[Literal["update"], Field(title="UpdatePatchChangeKindType")]
@@ -8941,28 +8182,9 @@ class PermissionProfileListResponse(BaseModel):
     ] = None
 
 
-class ManagedPermissionProfileForAbsolutePathBuf(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    file_system: ManagedFileSystemPermissionsForAbsolutePathBuf
-    network: NetworkSandboxPolicy
-    type: Annotated[
-        Literal["managed"], Field(title="ManagedPermissionProfile_for_AbsolutePathBufType")
-    ]
-
-
-class PermissionProfileForAbsolutePathBuf(
-    RootModel[
-        ManagedPermissionProfileForAbsolutePathBuf
-        | DisabledPermissionProfileForAbsolutePathBuf
-        | ExternalPermissionProfileForAbsolutePathBuf
-    ]
-):
+class PermissionProfile(RootModel[DisabledPermissionProfile]):
     root: Annotated[
-        ManagedPermissionProfileForAbsolutePathBuf
-        | DisabledPermissionProfileForAbsolutePathBuf
-        | ExternalPermissionProfileForAbsolutePathBuf,
+        DisabledPermissionProfile,
         Field(
             description="Canonical active runtime permissions for a conversation, turn, or command."
         ),
@@ -9610,10 +8832,8 @@ class ThreadSpawnSubAgentSource(BaseModel):
     thread_spawn: ThreadSpawn
 
 
-class SubAgentSource(
-    RootModel[SubAgentSourceValue | ThreadSpawnSubAgentSource | OtherSubAgentSource]
-):
-    root: SubAgentSourceValue | ThreadSpawnSubAgentSource | OtherSubAgentSource
+class SubAgentSource(RootModel[ThreadSpawnSubAgentSource]):
+    root: ThreadSpawnSubAgentSource
 
 
 class ThreadCommandOutputReadResponse(BaseModel):
@@ -9716,7 +8936,7 @@ class UserMessageThreadItem(BaseModel):
     type: Annotated[Literal["userMessage"], Field(title="UserMessageThreadItemType")]
 
 
-class CommandExecutionThreadItem(_WireDefaultModel):
+class CommandExecutionThreadItem(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
@@ -9790,7 +9010,7 @@ class CommandExecutionThreadItem(_WireDefaultModel):
             description="Runtime invocation id within the owning code-mode cell.",
         ),
     ] = None
-    source: Annotated[CommandExecutionSource | None, Field(validate_default=True)] = "agent"
+    source: CommandExecutionSource
     status: CommandExecutionStatus
     stderr: str | None = None
     stdout: str | None = None
@@ -9809,25 +9029,15 @@ class CollabAgentToolCallThreadItem(BaseModel):
         ),
     ]
     id: Annotated[str, Field(description="Unique identifier for this collab tool call.")]
-    model: Annotated[
-        str | None, Field(description="Model requested for the spawned agent, when applicable.")
-    ] = None
     prompt: Annotated[
         str | None,
-        Field(description="Prompt text sent as part of the collab tool call, when available."),
-    ] = None
-    reasoning_effort: Annotated[
-        ReasoningEffort | None,
-        Field(
-            alias="reasoningEffort",
-            description="Reasoning effort requested for the spawned agent, when applicable.",
-        ),
+        Field(description="Always null: waiting sends no text. Clients require the key."),
     ] = None
     receiver_thread_ids: Annotated[
         list[str],
         Field(
             alias="receiverThreadIds",
-            description="Thread ID of the receiving agent, when applicable. In case of spawn operation, this corresponds to the newly spawned agent.",
+            description="Thread IDs of the agents whose results the call received.",
         ),
     ]
     sender_thread_id: Annotated[
@@ -10034,7 +9244,7 @@ class ThreadQueueReplaceParams(BaseModel):
         bool | None,
         Field(
             alias="omitEchoedInput",
-            description="When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",
+            description="When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Omitted, null or false echoes the input.",
         ),
     ] = None
     operation_id: Annotated[
@@ -10054,17 +9264,19 @@ class ThreadQueueReplaceResponse(BaseModel):
         populate_by_name=True,
     )
     pending_submissions_superseded: Annotated[
-        PendingSubmissionsSuperseded | None,
+        int,
         Field(
             alias="pendingSubmissionsSuperseded",
-            description="One pending submission superseded if its effective input changed, otherwise zero. Absent only when reading a response from a legacy server.",
+            description="One pending submission superseded if its effective input changed, otherwise zero.",
+            ge=0,
+            le=1,
         ),
-    ] = None
+    ]
     queued_submission: Annotated[
         QueuedSubmission,
         Field(
             alias="queuedSubmission",
-            description="Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput` supported and requested, `input` is empty in the reply only. Use the queue list for the authoritative pending submission.",
+            description="Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput`, `input` is empty in the reply only. Use the queue list for the authoritative pending submission.",
         ),
     ]
 
@@ -10197,7 +9409,7 @@ class ThreadSettings(_WireDefaultModel):
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
     permission_profile: Annotated[
-        PermissionProfileForAbsolutePathBuf,
+        PermissionProfile,
         Field(
             alias="permissionProfile",
             description="Exact permission profile enforced for this thread.",
@@ -10249,13 +9461,6 @@ class ThreadStartParams(BaseModel):
         Field(
             alias="runtimeWorkspaceRoots",
             description="Replace the thread's runtime workspace roots. Paths must be absolute.",
-        ),
-    ] = None
-    selected_capability_roots: Annotated[
-        list[SelectedCapabilityRoot] | None,
-        Field(
-            alias="selectedCapabilityRoots",
-            description="Capability roots selected for this thread by the hosting platform.",
         ),
     ] = None
     service_name: Annotated[str | None, Field(alias="serviceName")] = None
@@ -10397,7 +9602,7 @@ class TurnCompletionAssessment(BaseModel):
         TurnTaskDisposition | None,
         Field(
             alias="taskDisposition",
-            description="Versioned declared-scope verdict, independent of diagnostic severity. Missing on older records means unavailable, never inferred complete.",
+            description="Versioned declared-scope verdict, independent of diagnostic severity. Missing means unavailable, never inferred complete.",
         ),
     ] = None
     validation_uncertainty: Annotated[
@@ -10434,13 +9639,6 @@ class TurnFinalTail(BaseModel):
     item_id: Annotated[str | None, Field(alias="itemId")] = None
     measurement_basis: Annotated[str | None, Field(alias="measurementBasis")] = None
     measurement_version: Annotated[int, Field(alias="measurementVersion", ge=0, le=65535)]
-    native_render_ack: Annotated[
-        TurnFinalRenderAck | None,
-        Field(
-            alias="nativeRenderAck",
-            description="Requires a capable native client. Server writer receipts are NOT render acknowledgments and cannot populate this field.",
-        ),
-    ] = None
     reconciled_host_ms: Annotated[
         int | None,
         Field(
@@ -10448,13 +9646,6 @@ class TurnFinalTail(BaseModel):
             description="Host observation of the admitted final candidate, not proof that every user obligation or external evidence source was reconciled.",
             ge=0,
             le=18446744073709551615,
-        ),
-    ] = None
-    required_evidence: Annotated[
-        TurnRequiredEvidenceFrontier | None,
-        Field(
-            alias="requiredEvidence",
-            description="Unknown unless an authoritative task oracle supplies required evidence; never substitute the most recent tool, status call, or plan completion.",
         ),
     ] = None
     source_call_id: Annotated[str | None, Field(alias="sourceCallId")] = None
@@ -10656,9 +9847,6 @@ class TurnTimingCounters(_WireDefaultModel):
             le=4294967295,
         ),
     ] = 0
-    batching_advice_count: Annotated[
-        int | None, Field(alias="batchingAdviceCount", ge=0, le=4294967295)
-    ] = 0
     clock_regression_count: Annotated[int, Field(alias="clockRegressionCount", ge=0, le=4294967295)]
     continuation_after_truncation_count: Annotated[
         int | None,
@@ -10769,7 +9957,6 @@ class TurnTimingCounters(_WireDefaultModel):
             le=4294967295,
         ),
     ] = 0
-    permission_wait_count: Annotated[int, Field(alias="permissionWaitCount", ge=0, le=4294967295)]
     physical_attempt_detail_eviction_count: Annotated[
         int | None, Field(alias="physicalAttemptDetailEvictionCount", ge=0, le=4294967295)
     ] = 0
@@ -10929,17 +10116,9 @@ class TurnTimingDependencyNode(BaseModel):
     end_ns: Annotated[int | None, Field(alias="endNs", ge=0, le=18446744073709551615)] = None
     evidence_ref: Annotated[str | None, Field(alias="evidenceRef")] = None
     id: str
-    input_identity: Annotated[str | None, Field(alias="inputIdentity")] = None
     kind: TurnTimingDependencyNodeKind
-    necessity: Annotated[
-        str | None,
-        Field(description="Explicit referenced assessment, never inferred from equal identities."),
-    ] = None
-    necessity_evidence: Annotated[list[str] | None, Field(alias="necessityEvidence")] = None
-    repeat_of: Annotated[str | None, Field(alias="repeatOf")] = None
     sampling_request_id: Annotated[str | None, Field(alias="samplingRequestId")] = None
     start_ns: Annotated[int | None, Field(alias="startNs", ge=0, le=18446744073709551615)] = None
-    work_identity: Annotated[str | None, Field(alias="workIdentity")] = None
 
 
 class TurnTimingEvidenceInventorySchemaForTurnTimingEvidenceRequestSchema(BaseModel):
@@ -11114,14 +10293,14 @@ class TurnTimingTimeline(BaseModel):
     blocking: Annotated[
         TurnTimingBlockingEvidence | None,
         Field(
-            description="Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence is legacy unknown; idle time is never a blocking wait."
+            description="Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence means unknown; idle time is never a blocking wait."
         ),
     ] = None
     clock_domain_id: Annotated[
         str | None,
         Field(
             alias="clockDomainId",
-            description="Absent for clocks without proven alignment (including legacy records).",
+            description="Absent for clocks without proven alignment.",
         ),
     ] = None
     coarse_intervals: Annotated[
@@ -11136,7 +10315,7 @@ class TurnTimingTimeline(BaseModel):
         bool | None,
         Field(
             alias="coverageIncludingCoarseComplete",
-            description="Complete elapsed coverage including coarse summaries, not exact ordering. Absent for legacy records; independent of exact `coverage_complete`.",
+            description="Complete elapsed coverage including coarse summaries, not exact ordering. Absent when not recorded; independent of exact `coverage_complete`.",
         ),
     ] = None
     dropped_intervals: Annotated[
@@ -11233,7 +10412,7 @@ class TurnTimingToolCall(_WireDefaultModel):
         list[TurnTimingToolLifecycleEvent] | None,
         Field(
             alias="lifecycleEvents",
-            description="Exact event-site lifecycle records. Older timestamp fields remain as compatibility projections of these boundaries.",
+            description="Exact event-site lifecycle records. The timestamp fields above are the same boundaries, one value each.",
             validate_default=True,
         ),
     ] = []
@@ -11356,23 +10535,6 @@ class TurnTimingToolCall(_WireDefaultModel):
     workspace_evidence_after_ms: Annotated[
         int | None, Field(alias="workspaceEvidenceAfterMs", ge=0, le=18446744073709551615)
     ] = None
-    workspace_evidence_before_cache_hit: Annotated[
-        bool | None,
-        Field(
-            alias="workspaceEvidenceBeforeCacheHit",
-            description="Whether the pre-handler workspace identity came from the latest authoritative capture instead of running a fresh capture.",
-        ),
-    ] = None
-    workspace_evidence_before_ms: Annotated[
-        int | None, Field(alias="workspaceEvidenceBeforeMs", ge=0, le=18446744073709551615)
-    ] = None
-    workspace_evidence_before_timed_out_git_dependencies: Annotated[
-        list[str] | None,
-        Field(
-            alias="workspaceEvidenceBeforeTimedOutGitDependencies",
-            description="Git dependencies that crossed the bounded capture deadline during a fresh pre-handler workspace capture.",
-        ),
-    ] = []
 
 
 class TurnTimingToolCallIdentity(_WireDefaultModel):
@@ -11408,7 +10570,7 @@ class TurnTimingToolClosure(BaseModel):
         bool | None,
         Field(
             alias="measurementAvailable",
-            description="False when a legacy record omitted the entire closure ledger. Its zero counts and incomplete verdict are unavailable evidence, not observations.",
+            description="False when a record has no closure ledger at all. Its zero counts and incomplete verdict are unavailable evidence, not observations.",
         ),
     ] = True
     orphan_calls: Annotated[list[TurnTimingToolCallIdentity] | None, Field(alias="orphanCalls")] = (
@@ -11429,33 +10591,6 @@ class TurnTimingToolClosure(BaseModel):
     unresolved_calls: Annotated[
         list[TurnTimingToolCallIdentity] | None, Field(alias="unresolvedCalls")
     ] = None
-
-
-class WorkspaceMessage(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    archived_at: Annotated[
-        int | None,
-        Field(
-            alias="archivedAt",
-            description="Unix timestamp (in seconds) when the message was archived.",
-            ge=-9223372036854775808,
-            le=9223372036854775807,
-        ),
-    ] = None
-    created_at: Annotated[
-        int | None,
-        Field(
-            alias="createdAt",
-            description="Unix timestamp (in seconds) when the message was created.",
-            ge=-9223372036854775808,
-            le=9223372036854775807,
-        ),
-    ] = None
-    message_body: Annotated[str, Field(alias="messageBody")]
-    message_id: Annotated[str, Field(alias="messageId")]
-    message_type: Annotated[WorkspaceMessageType, Field(alias="messageType")]
 
 
 class AccountRateLimitsUpdatedNotification(BaseModel):
@@ -11731,23 +10866,6 @@ class CommandExecRequest(BaseModel):
     params: CommandExecParams
 
 
-class CommandExecResizeRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["command/exec/resize"], Field(title="Command/exec/resizeRequestMethod")
-    ]
-    params: CommandExecResizeParams
-
-
 class ConfigValueWriteRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11783,7 +10901,6 @@ class Config(BaseModel):
     model_reasoning_effort: ReasoningEffort | None = None
     model_reasoning_summary: ReasoningSummary | None = None
     model_verbosity: Verbosity | None = None
-    review_model: str | None = None
     service_tier: str | None = None
     tools: ToolsV2 | None = None
 
@@ -11812,15 +10929,9 @@ class ConfigReadResponse(BaseModel):
     origins: Annotated[
         dict[str, ConfigLayerMetadata],
         Field(
-            description="Origin metadata for each effective configuration path. Entries can share the same layer. For selected-path diagnostics, request `explainPaths` instead."
+            description="Origin metadata for each effective configuration path. Entries can share the same layer."
         ),
     ]
-    provenance: Annotated[
-        dict[str, Any] | None,
-        Field(
-            description="Present only for an explainPaths request. Keys are the requested paths."
-        ),
-    ] = None
 
 
 class ConfigWriteResponse(BaseModel):
@@ -11863,7 +10974,7 @@ class FileUpdateChange(BaseModel):
     path: Annotated[
         str,
         Field(
-            description="Legacy display spelling. Prefer `pathUri` for non-Unicode native paths."
+            description="Display spelling. Prefer `pathUri` for non-Unicode native paths."
         ),
     ]
     path_uri: Annotated[
@@ -11890,7 +11001,7 @@ class GetAccountRateLimitsResponse(BaseModel):
         RateLimitSnapshot,
         Field(
             alias="rateLimits",
-            description="Backward-compatible single-bucket view; mirrors the historical payload.",
+            description="The bucket the account is charged in first.",
         ),
     ]
     rate_limits_by_limit_id: Annotated[
@@ -11900,23 +11011,6 @@ class GetAccountRateLimitsResponse(BaseModel):
             description="Multi-bucket view keyed by metered `limit_id` (for example, `codex`).",
         ),
     ] = None
-
-
-class GetWorkspaceMessagesResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    feature_enabled: Annotated[
-        bool,
-        Field(
-            alias="featureEnabled",
-            description="Whether the workspace-message backend route is available for this client.",
-        ),
-    ]
-    messages: Annotated[
-        list[WorkspaceMessage],
-        Field(description="Active workspace messages returned by the backend."),
-    ]
 
 
 class HookCompletedNotification(BaseModel):
@@ -12220,10 +11314,7 @@ class ThreadItem(
         | SubAgentActivityThreadItem
         | WebSearchThreadItem
         | ImageViewThreadItem
-        | SleepThreadItem
         | ImageGenerationThreadItem
-        | EnteredReviewModeThreadItem
-        | ExitedReviewModeThreadItem
         | ContextCompactionThreadItem
     ]
 ):
@@ -12241,10 +11332,7 @@ class ThreadItem(
         | SubAgentActivityThreadItem
         | WebSearchThreadItem
         | ImageViewThreadItem
-        | SleepThreadItem
         | ImageGenerationThreadItem
-        | EnteredReviewModeThreadItem
-        | ExitedReviewModeThreadItem
         | ContextCompactionThreadItem,
         Field(discriminator="type"),
     ]
@@ -12372,7 +11460,7 @@ class TurnFinalAnswer(BaseModel):
     tail: Annotated[
         TurnFinalTail | None,
         Field(
-            description="Absent in older records. Final-specific observations, not task acceptance."
+            description="Final-specific observations, not task acceptance."
         ),
     ] = None
 
@@ -12391,20 +11479,6 @@ class TurnTimingDependencyGraph(BaseModel):
     start_node: Annotated[str, Field(alias="startNode")]
     started_at_ns: Annotated[int, Field(alias="startedAtNs", ge=0, le=18446744073709551615)]
     unavailable_reasons: Annotated[list[str], Field(alias="unavailableReasons")]
-
-
-class TurnTimingMeasurementEvidenceSchema(
-    RootModel[
-        TurnTimingMeasurementEvidenceV1Schema
-        | TurnTimingLegacyArchiveEvidenceSchema
-        | TurnTimingLegacyProcessWaitEvidenceSchema
-    ]
-):
-    root: (
-        TurnTimingMeasurementEvidenceV1Schema
-        | TurnTimingLegacyArchiveEvidenceSchema
-        | TurnTimingLegacyProcessWaitEvidenceSchema
-    )
 
 
 class TurnTimingModelRequest(_WireDefaultModel):
@@ -12595,7 +11669,7 @@ class TurnTimingModelRequest(_WireDefaultModel):
         dict[str, Annotated[int, Field(ge=0, le=18446744073709551615)]] | None,
         Field(
             alias="setupPhaseNs",
-            description="Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for older records or attempts that never dispatched.",
+            description="Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for attempts that never dispatched.",
         ),
     ] = None
     stream_delivery_by_attempt: Annotated[
@@ -12609,21 +11683,21 @@ class TurnTimingModelRequest(_WireDefaultModel):
         TurnTimingProviderTokenUsage | None,
         Field(
             alias="tokenUsage",
-            description="Compatibility view of one receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`.",
+            description="One receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`.",
         ),
     ] = None
     token_usage_by_attempt: Annotated[
         dict[str, TurnTimingProviderTokenUsage] | None,
         Field(
             alias="tokenUsageByAttempt",
-            description="Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the compatibility receipt below.",
+            description="Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the single `tokenUsage` receipt below.",
         ),
     ] = None
     token_usage_physical_attempt_id: Annotated[
         str | None,
         Field(
             alias="tokenUsagePhysicalAttemptId",
-            description="Owner of the compatibility `tokenUsage` receipt when observed. Absent for legacy or unattributed usage.",
+            description="Owner of the `tokenUsage` receipt when observed. Absent for unattributed usage.",
         ),
     ] = None
     tool_active_union_ns: Annotated[
@@ -12708,9 +11782,6 @@ class ConfigRequirements(BaseModel):
     allowed_sandbox_modes: Annotated[
         list[SandboxMode] | None, Field(alias="allowedSandboxModes")
     ] = None
-    allowed_windows_sandbox_implementations: Annotated[
-        list[WindowsSandboxSetupMode] | None, Field(alias="allowedWindowsSandboxImplementations")
-    ] = None
     computer_use: Annotated[ComputerUseRequirements | None, Field(alias="computerUse")] = None
     default_permissions: Annotated[str | None, Field(alias="defaultPermissions")] = None
     enforce_residency: Annotated[ResidencyRequirement | None, Field(alias="enforceResidency")] = (
@@ -12719,7 +11790,6 @@ class ConfigRequirements(BaseModel):
     features: dict[str, bool] | None = None
     hooks: ManagedHooksRequirements | None = None
     models: ModelsRequirements | None = None
-    network: NetworkRequirements | None = None
 
 
 class ConfigRequirementsReadResponse(BaseModel):
@@ -12978,7 +12048,7 @@ class TurnTiming(_WireDefaultModel):
         TurnFinalAnswer | None,
         Field(
             alias="finalAnswer",
-            description="Accepted answer identity frozen after completion hooks and pending-input admission. Some with no message explicitly means no accepted answer; absence is legacy unknown. This is not the last visible/partial message.",
+            description="Accepted answer identity frozen after completion hooks and pending-input admission. Some with no message explicitly means no accepted answer; absence means unknown. This is not the last visible/partial message.",
         ),
     ] = None
     inclusive_duration_ms: Annotated[
@@ -13001,10 +12071,10 @@ class TurnTiming(_WireDefaultModel):
         ),
     ]
     measurement_evidence: Annotated[
-        TurnTimingMeasurementEvidenceSchema | None,
+        TurnTimingMeasurementEvidenceV1Schema | None,
         Field(
             alias="measurementEvidence",
-            description="Versioned identity-backed output/context evidence and explicit request classifications. Absence is legacy unknown, never a measured zero.",
+            description="Versioned identity-backed output/context evidence and explicit request classifications. Absence means unknown, never a measured zero.",
         ),
     ] = None
     milestones: TurnTimingMilestones
@@ -13012,7 +12082,7 @@ class TurnTiming(_WireDefaultModel):
         bool | None,
         Field(
             alias="modelRequestHistoryTruncated",
-            description="True qualifies all history-derived purpose, failure, wait-signature and nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.",
+            description="True qualifies all history-derived purpose, failure, wait-signature and nonprogress aggregates as retained-tail lower bounds. None means unknown.",
         ),
     ] = None
     model_requests: Annotated[
@@ -13051,7 +12121,6 @@ class TurnTiming(_WireDefaultModel):
         "logicalGenerations": 0,
         "reasoningTokens": 0,
         "totalTokens": 0,
-        "visibleOutputTokens": 0,
     }
     performance_observations: Annotated[
         TurnTimingPerformanceObservationsSchema | None,
@@ -13079,7 +12148,7 @@ class TurnTiming(_WireDefaultModel):
         TurnExecutionStopCause | None,
         Field(
             alias="stopCause",
-            description="Scheduling cause, not an acceptance verdict. Absent on older records.",
+            description="Scheduling cause, not an acceptance verdict.",
         ),
     ] = None
     terminal_publication_duration_excluded: Annotated[
@@ -13155,8 +12224,6 @@ class ClientRequest(
         | ThreadArchiveRequest
         | ThreadDeleteRequest
         | ThreadUnsubscribeRequest
-        | ThreadIncrementElicitationRequest
-        | ThreadDecrementElicitationRequest
         | ThreadNameSetRequest
         | ThreadMetadataUpdateRequest
         | ThreadUnarchiveRequest
@@ -13199,7 +12266,6 @@ class ClientRequest(
         | PluginShareSaveRequest
         | PluginShareUpdateTargetsRequest
         | PluginShareListRequest
-        | PluginShareCheckoutRequest
         | PluginShareDeleteRequest
         | AppReadRequest
         | AppInstalledRequest
@@ -13233,12 +12299,9 @@ class ClientRequest(
         | AccountRateLimitsReadRequest
         | AccountRateLimitResetCreditConsumeRequest
         | AccountUsageReadRequest
-        | AccountWorkspaceMessagesReadRequest
-        | AccountSendAddCreditsNudgeEmailRequest
         | CommandExecRequest
         | CommandExecWriteRequest
         | CommandExecTerminateRequest
-        | CommandExecResizeRequest
         | ConfigReadRequest
         | ConfigValueWriteRequest
         | ConfigBatchWriteRequest
@@ -13258,8 +12321,6 @@ class ClientRequest(
         | ThreadArchiveRequest
         | ThreadDeleteRequest
         | ThreadUnsubscribeRequest
-        | ThreadIncrementElicitationRequest
-        | ThreadDecrementElicitationRequest
         | ThreadNameSetRequest
         | ThreadMetadataUpdateRequest
         | ThreadUnarchiveRequest
@@ -13302,7 +12363,6 @@ class ClientRequest(
         | PluginShareSaveRequest
         | PluginShareUpdateTargetsRequest
         | PluginShareListRequest
-        | PluginShareCheckoutRequest
         | PluginShareDeleteRequest
         | AppReadRequest
         | AppInstalledRequest
@@ -13336,12 +12396,9 @@ class ClientRequest(
         | AccountRateLimitsReadRequest
         | AccountRateLimitResetCreditConsumeRequest
         | AccountUsageReadRequest
-        | AccountWorkspaceMessagesReadRequest
-        | AccountSendAddCreditsNudgeEmailRequest
         | CommandExecRequest
         | CommandExecWriteRequest
         | CommandExecTerminateRequest
-        | CommandExecResizeRequest
         | ConfigReadRequest
         | ConfigValueWriteRequest
         | ConfigBatchWriteRequest
@@ -13537,9 +12594,6 @@ class Thread(BaseModel):
         ),
     ]
     cwd: Annotated[AbsolutePathBuf, Field(description="Working directory captured for the thread.")]
-    extra: Annotated[
-        ThreadExtra | None, Field(description="Optional implementation-specific thread data.")
-    ] = None
     forked_from_id: Annotated[
         str | None,
         Field(
@@ -13662,7 +12716,7 @@ class ThreadForkResponse(_WireDefaultModel):
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
     permission_profile: Annotated[
-        PermissionProfileForAbsolutePathBuf,
+        PermissionProfile,
         Field(
             alias="permissionProfile",
             description="Exact permission profile enforced for this thread.",
@@ -13673,7 +12727,7 @@ class ThreadForkResponse(_WireDefaultModel):
         list[AbsolutePathBuf] | None,
         Field(
             alias="runtimeWorkspaceRoots",
-            description="Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
+            description="Thread-scoped runtime workspace roots.",
             validate_default=True,
         ),
     ] = []
@@ -13762,7 +12816,7 @@ class ThreadResumeResponse(_WireDefaultModel):
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
     permission_profile: Annotated[
-        PermissionProfileForAbsolutePathBuf,
+        PermissionProfile,
         Field(
             alias="permissionProfile",
             description="Exact permission profile enforced for this thread.",
@@ -13773,7 +12827,7 @@ class ThreadResumeResponse(_WireDefaultModel):
         list[AbsolutePathBuf] | None,
         Field(
             alias="runtimeWorkspaceRoots",
-            description="Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
+            description="Thread-scoped runtime workspace roots.",
             validate_default=True,
         ),
     ] = []
@@ -13838,7 +12892,7 @@ class ThreadStartResponse(_WireDefaultModel):
     model: str
     model_provider: Annotated[str, Field(alias="modelProvider")]
     permission_profile: Annotated[
-        PermissionProfileForAbsolutePathBuf,
+        PermissionProfile,
         Field(
             alias="permissionProfile",
             description="Exact permission profile enforced for this thread.",
@@ -13849,7 +12903,7 @@ class ThreadStartResponse(_WireDefaultModel):
         list[AbsolutePathBuf] | None,
         Field(
             alias="runtimeWorkspaceRoots",
-            description="Thread-scoped runtime workspace roots used to materialize `:workspace_roots`.",
+            description="Thread-scoped runtime workspace roots.",
             validate_default=True,
         ),
     ] = []
@@ -13943,12 +12997,10 @@ class ServerNotification(
         | ItemReasoningSummaryTextDeltaServerNotification
         | ItemReasoningSummaryPartAddedServerNotification
         | ItemReasoningTextDeltaServerNotification
-        | ModelReroutedServerNotification
         | ModelVerificationServerNotification
         | TurnModerationMetadataServerNotification
         | ModelSafetyBufferingUpdatedServerNotification
         | WarningServerNotification
-        | DeprecationNoticeServerNotification
         | ConfigWarningServerNotification
         | FuzzyFileSearchSessionUpdatedServerNotification
         | FuzzyFileSearchSessionCompletedServerNotification
@@ -13997,12 +13049,10 @@ class ServerNotification(
         | ItemReasoningSummaryTextDeltaServerNotification
         | ItemReasoningSummaryPartAddedServerNotification
         | ItemReasoningTextDeltaServerNotification
-        | ModelReroutedServerNotification
         | ModelVerificationServerNotification
         | TurnModerationMetadataServerNotification
         | ModelSafetyBufferingUpdatedServerNotification
         | WarningServerNotification
-        | DeprecationNoticeServerNotification
         | ConfigWarningServerNotification
         | FuzzyFileSearchSessionUpdatedServerNotification
         | FuzzyFileSearchSessionCompletedServerNotification

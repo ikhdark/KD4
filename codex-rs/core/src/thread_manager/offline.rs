@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use codex_http_client::HttpClientFactory;
 use codex_models_manager::manager::ModelsEndpointClient;
 use codex_models_manager::manager::ModelsEndpointFuture;
 use codex_models_manager::manager::ModelsFetchResult;
@@ -28,7 +27,6 @@ impl ModelsEndpointClient for OfflineCatalog {
     fn list_models_for_identity<'a>(
         &'a self,
         _client_version: &'a str,
-        _http_client_factory: HttpClientFactory,
         _etag: Option<&'a str>,
         _expected_identity: &'a str,
     ) -> ModelsEndpointFuture<'a, CodexResult<ModelsFetchResult>> {

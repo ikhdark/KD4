@@ -73,7 +73,7 @@ pub(crate) fn rate_limit_snapshot_from_event(
         secondary = None;
     }
 
-    // Only an actual unnamed window identifies the legacy bucket. Account
+    // Only an actual unnamed window identifies the `codex` bucket. Account
     // observations do not select a bucket, and empty frames are not updates.
     let limit_id = limit_id.or_else(|| {
         (primary.is_some() || secondary.is_some()).then(|| "codex".to_string())

@@ -3,14 +3,10 @@ use crate::agent::control::MailboxTaskMessage;
 use crate::session::mailbox_storage::MailboxSaveOutcome;
 use crate::session::received_agent_mail::FOLLOWUP_TASK_STORE_UNAVAILABLE;
 
-const PROGRESS_IDENTITY_REQUIRED: &str =
-    "progress requires an identified, queue-only snapshot with nonempty task_id/attempt_id (at most 256 bytes) and an exact JavaScript integer revision";
 const ADMISSION_BACKLOG_FULL: &str =
     "session mailbox admission backlog is full; retry after pending admissions finish";
 const FOLLOWUP_ATTEMPT_INACTIVE: &str =
     "follow-up's admitted typed attempt is no longer active; recover the current task before sending a correction";
-const PROGRESS_IDENTITIES_FULL: &str =
-    "mailbox progress identity capacity reached; no existing revision watermark was discarded; send nonreplaceable information without progress metadata";
 
 impl InputQueue {
     pub(crate) async fn enqueue_mailbox_communication(
@@ -32,16 +28,6 @@ impl InputQueue {
         validation_origin: Option<(String, String)>,
         mut task_message: Option<MailboxTaskMessage>,
     ) -> Result<bool, codex_protocol::error::CodexErr> {
-        if let Some(progress) = &communication.progress
-            && (communication.trigger_turn || communication.id.is_none()
-                || progress.task_id.trim_start().is_empty() || progress.attempt_id.trim_start().is_empty()
-                || progress.task_id.len() > 256 || progress.attempt_id.len() > 256
-                || progress.revision > (1_u64 << 53) - 1)
-        {
-            return Err(codex_protocol::error::CodexErr::InvalidRequest(
-                PROGRESS_IDENTITY_REQUIRED.into(),
-            ));
-        }
         let staging_full = || codex_protocol::error::CodexErr::InvalidRequest(
             ADMISSION_BACKLOG_FULL.into(),
         );
@@ -50,13 +36,12 @@ impl InputQueue {
             .map_err(|_| staging_full())?;
         let bytes = serialized_size(&communication);
         let staged_bytes = if bytes > self.max_pending_turn_input_bytes {
-            // Oversized mail can still acknowledge an already seen ID or a
-            // superseded progress revision. None of those paths reads the
-            // body or applies admission effects, so do not stage that body.
+            // Oversized mail can still acknowledge an already seen ID. That
+            // path neither reads the body nor applies admission effects, so do
+            // not stage that body.
             communication.content = String::new();
             communication.encrypted_content = None;
             communication.internal_chat_message_metadata_passthrough = None;
-            communication.other_recipients = Vec::new();
             task_message = None;
             serialized_size(&communication)
         } else {
@@ -153,55 +138,14 @@ impl InputQueue {
             })?),
             None => None,
         };
-        let progress_query = communication.progress.as_ref().map(|progress| ProgressQuery {
-            author: &communication.author, recipient: &communication.recipient,
-            task: &progress.task_id, attempt: &progress.attempt_id,
-        });
-        // Watermarks are never removed: a borrowed lookup yields an index that
-        // remains valid through admission, avoiding per-snapshot key allocation
-        // and repeated hashing of the same author/task/attempt identity.
-        let progress_index = progress_query.as_ref().and_then(|key| mailbox.progress_revisions.get_index_of(key));
-        if progress_query.is_some() && progress_index.is_none()
-            && mailbox.progress_revisions.len() >= self.max_seen_mailbox_communication_ids
-        {
-            return Err(codex_protocol::error::CodexErr::InvalidRequest(
-                PROGRESS_IDENTITIES_FULL.into(),
-            ));
-        }
-        if let Some(index) = progress_index
-            && mailbox.progress_revisions.get_index(index).is_some_and(|(_, revision)|
-                communication.progress.as_ref().is_some_and(|progress| progress.revision <= *revision))
-        {
-            // Admission acknowledgement also covers a snapshot already superseded.
-            if let Some(storage) = &mut mailbox.storage {
-                storage.confirm_current().await?;
-            }
-            return Ok(false);
-        }
-        // A nonreplaceable message is an ordering barrier. Never move a snapshot
-        // across a result/error/blocker/control transition, even from another sender.
-        let replace = progress_query.as_ref().and_then(|key| mailbox.pending_mails.iter()
-            .enumerate().rev()
-            .take_while(|(_, (mail, _))| mail.progress.is_some())
-            .find(|(_, (mail, _))| progress_key_matches(mail, key))
-            .map(|(index, _)| index));
-        let removed_bytes = replace.map_or(0, |index| mailbox.pending_mails[index].1);
-        if (replace.is_none() && mailbox.pending_mails.len() >= self.max_pending_mailbox_communications)
-            || mailbox.bytes.saturating_sub(removed_bytes).saturating_add(bytes) > self.max_pending_turn_input_bytes
+        if mailbox.pending_mails.len() >= self.max_pending_mailbox_communications
+            || mailbox.bytes.saturating_add(bytes) > self.max_pending_turn_input_bytes
         {
             return Err(self.mailbox_full_error());
         }
-        let replaced_id = replace.and_then(|index| mailbox.pending_mails[index].0.id.clone());
         let mut parent_sync_error = None;
         if let Some(storage) = &mut mailbox.storage {
             let mut next = storage.snapshot_for_update();
-            if let Some(id) = &replaced_id {
-                next.pending.retain(|mail| mail.id.as_ref() != Some(id));
-                next.superseded.push_back(id.clone());
-                if next.superseded.len() > self.max_seen_mailbox_communication_ids {
-                    next.superseded.pop_front();
-                }
-            }
             if let (Some(attempt), Some(id)) = (typed_followup, &communication.id) {
                 next.typed_followups.insert(id.clone(), attempt);
             }
@@ -210,22 +154,6 @@ impl InputQueue {
                 storage.save(next).await?
             {
                 parent_sync_error = Some(error);
-            }
-        }
-        if let Some(index) = replace {
-            if mailbox.pending_mails.remove(index).is_some()
-                && let Some(id) = replaced_id
-                && let Some(outstanding) = mailbox.seen_communication_ids.get_mut(&id)
-            {
-                *outstanding = false;
-            }
-            mailbox.bytes -= removed_bytes;
-        }
-        if let Some(progress) = &communication.progress {
-            if let Some(index) = progress_index {
-                if let Some((_, revision)) = mailbox.progress_revisions.get_index_mut(index) { *revision = progress.revision; }
-            } else if let Some(key) = progress_key(&communication) {
-                mailbox.progress_revisions.insert(key, progress.revision);
             }
         }
         if let Some(id) = communication.id.as_ref() {
@@ -246,12 +174,12 @@ impl InputQueue {
         }
         let mut mail = MailboxInput::new(communication, typed_followup, bytes);
         // Commit preview and retain the exact wake lease at fresh admission,
-        // before publishing the mail or acknowledging it. Duplicates and
-        // superseded progress never reach this commit.
+        // before publishing the mail or acknowledging it. Duplicates never
+        // reach this commit.
         mail.followup_wake = task_message.and_then(MailboxTaskMessage::accept);
         if parent_sync_error.is_some() {
-            // The file already owns this envelope and supersession; mirror it
-            // once, but do not grant a scheduling permit or a durable ACK.
+            // The file already owns this envelope; mirror it once, but do not
+            // grant a scheduling permit or a durable ACK.
             mail.awaiting_admission_ack = true;
             mail.may_start_turn = false;
         }
@@ -296,24 +224,15 @@ impl InputQueue {
             home, id, owner, session.state_db(), rollout, rollout_path, needs_materialization,
         ).await?;
         let same_generation = mailbox.storage.as_ref().is_some_and(|old| old.same_generation(&storage));
-        let crate::session::mailbox_storage::MailboxRolloutFacts { mut recorded, typed_turns } =
+        let crate::session::mailbox_storage::MailboxRolloutFacts { recorded, typed_turns } =
             storage.recorded_ids(rollout).await?;
-        // Migrate legacy tombstones only after the receiver's rollout owns
-        // the terminal identities. Interrupted migration leaves the snapshot as fallback.
-        let mut legacy: Vec<_> = storage.snapshot.stale_followups.iter()
-            .filter(|id| !recorded.contains(*id)).cloned().collect();
-        legacy.sort();
-        storage.record_stale_followups(rollout, &legacy).await?;
-        recorded.extend(storage.snapshot.stale_followups.iter().cloned());
         let was_recorded = |mail: &InterAgentCommunication| {
             mail.id.as_ref().is_some_and(|id| recorded.contains(id))
         };
         let mut next = storage.snapshot.clone();
         next.pending.retain(|mail| !was_recorded(mail));
         next.typed_followups.retain(|id, _| !recorded.contains(id));
-        let migrated_tombstones = next.stale_followups.len();
-        next.stale_followups.clear();
-        if next.pending.len() != storage.snapshot.pending.len() || migrated_tombstones != 0 {
+        if next.pending.len() != storage.snapshot.pending.len() {
             // A previous process may have died before its barrier. Make the
             // observed receiver record durable before reclaiming the envelope.
             rollout.flush_durable().await.map_err(io::Error::other)?;
@@ -335,27 +254,18 @@ impl InputQueue {
                 // generation and continue suppressing its recorded envelopes.
                 tracing::warn!(target: "codex_core::session::input_queue", %error, "mailbox reconciliation installed without confirmed parent sync");
             }
-            if migrated_tombstones != 0 {
-                tracing::debug!(target: "codex_core::session::input_queue", %id, migrated_tombstones, remaining_snapshot_tombstones = 0,
-                    "reclaimed legacy stale follow-up tombstones after receiver rollout barrier");
-            }
         }
 
         if !same_generation {
             // Never discard non-mail input recovered by the existing warm path.
             *recovered = recovered.take_non_mail();
             *mailbox = MailboxState::default();
-            for id in &storage.snapshot.superseded {
-                mailbox.seen_communication_ids.insert(id.clone(), false);
-                mailbox.seen_communication_id_order.push_back(id.clone());
-            }
             for communication in &storage.snapshot.pending {
                 let Some(id) = communication.id.as_ref() else {
                     unreachable!("snapshot envelope has an id");
                 };
                 mailbox.seen_communication_ids.insert(id.clone(), true);
                 mailbox.seen_communication_id_order.push_back(id.clone());
-                seed_mailbox_progress(&mut mailbox, communication);
                 let bytes = serialized_size(communication);
                 let mut mail = MailboxInput::new(
                     communication.clone(), storage.snapshot.typed_followups.get(id).copied(), bytes,
@@ -403,13 +313,6 @@ impl InputQueue {
         }
     }
 
-    pub(in crate::session) async fn seed_mailbox_progress(&self, communications: Vec<InterAgentCommunication>) {
-        let mut mailbox = self.mailbox.lock().await;
-        for communication in communications {
-            seed_mailbox_progress(&mut mailbox, &communication);
-        }
-    }
-
     /// Dispose of stale acknowledged mail without writing its message to
     /// conversation history. Keep the retry fence across process recovery.
     pub(in crate::session) async fn discard_stale_followup(
@@ -449,13 +352,11 @@ impl InputQueue {
     pub(in crate::session) async fn acknowledge_mailbox_communication(&self, communication: &InterAgentCommunication) {
         let mut mailbox = self.mailbox.lock().await;
         if let Some(id) = &communication.id {
-            if mailbox.storage.is_none() && communication.progress.is_none() {
+            if mailbox.storage.is_none() {
                 mailbox.transient_consumed_ids.insert(id.clone());
             }
             if let Some(storage) = &mut mailbox.storage {
-                if communication.progress.is_none() {
-                    storage.remember_consumed_identity(id).await;
-                }
+                storage.remember_consumed_identity(id).await;
                 storage.defer_reclamation(id);
                 if storage.has_reclamation_debt() {
                     let next = storage.snapshot_for_update();
@@ -494,38 +395,4 @@ fn compact_seen_mailbox_ids(mailbox: &mut MailboxState, max_seen_ids: usize) {
             mailbox.seen_communication_ids.remove(&expired_id);
         }
     }
-}
-
-fn seed_mailbox_progress(mailbox: &mut MailboxState, communication: &InterAgentCommunication) {
-    if !communication.trigger_turn
-        && let Some(progress) = &communication.progress
-        && let Some(key) = progress_key(communication)
-    {
-        mailbox.progress_revisions.entry(key)
-            .and_modify(|seen| *seen = (*seen).max(progress.revision))
-            .or_insert(progress.revision);
-    }
-}
-
-fn progress_key(mail: &InterAgentCommunication) -> Option<(codex_protocol::AgentPath, codex_protocol::AgentPath, String, String)> {
-    mail.progress.as_ref().map(|progress| (mail.author.clone(), mail.recipient.clone(), progress.task_id.clone(), progress.attempt_id.clone()))
-}
-
-#[derive(Hash)]
-struct ProgressQuery<'a> {
-    author: &'a codex_protocol::AgentPath,
-    recipient: &'a codex_protocol::AgentPath,
-    task: &'a str,
-    attempt: &'a str,
-}
-
-impl indexmap::Equivalent<(codex_protocol::AgentPath, codex_protocol::AgentPath, String, String)> for ProgressQuery<'_> {
-    fn equivalent(&self, key: &(codex_protocol::AgentPath, codex_protocol::AgentPath, String, String)) -> bool {
-        &key.0 == self.author && &key.1 == self.recipient && key.2 == self.task && key.3 == self.attempt
-    }
-}
-
-fn progress_key_matches(mail: &InterAgentCommunication, key: &ProgressQuery<'_>) -> bool {
-    &mail.author == key.author && &mail.recipient == key.recipient && mail.progress.as_ref().is_some_and(|progress|
-        progress.task_id == key.task && progress.attempt_id == key.attempt)
 }

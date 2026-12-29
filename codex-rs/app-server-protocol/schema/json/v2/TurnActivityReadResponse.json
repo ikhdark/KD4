@@ -93,15 +93,7 @@
           "type": "array"
         },
         "requestDiagnosticsStatus": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/TurnTimingRequestDiagnosticsStatus"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Older live snapshots omitted this status; absence is not pending."
+          "$ref": "#/definitions/TurnTimingRequestDiagnosticsStatus"
         },
         "responseQueueTimingByAttempt": {
           "additionalProperties": {
@@ -135,7 +127,7 @@
               "type": "null"
             }
           ],
-          "description": "One compatibility receipt, never an additional contribution to the attempt map."
+          "description": "One receipt, never an additional contribution to the attempt map."
         },
         "tokenUsageByAttempt": {
           "additionalProperties": {
@@ -158,7 +150,8 @@
         "inFlight",
         "modelEmittedToolCallCount",
         "modelStreamWaitNs",
-        "physicalAttemptIds"
+        "physicalAttemptIds",
+        "requestDiagnosticsStatus"
       ],
       "type": "object"
     },
@@ -416,7 +409,7 @@
           "type": "integer"
         },
         "reported_receipts": {
-          "description": "Whole usage objects received. None preserves legacy coverage uncertainty.",
+          "description": "Whole usage objects received. None means their number is unknown.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -850,21 +843,13 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
-        },
-        "visibleOutputTokens": {
-          "description": "Deprecated compatibility remainder. Not a final-answer text count; consult coverage and the canonical optional field before interpreting it.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
         "cachedInputTokens",
         "inputTokens",
         "reasoningTokens",
-        "totalTokens",
-        "visibleOutputTokens"
+        "totalTokens"
       ],
       "type": "object"
     },
@@ -887,10 +872,10 @@
               "type": "null"
             }
           ],
-          "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence is legacy unknown; idle time is never a blocking wait."
+          "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence means unknown; idle time is never a blocking wait."
         },
         "clockDomainId": {
-          "description": "Absent for clocks without proven alignment (including legacy records).",
+          "description": "Absent for clocks without proven alignment.",
           "type": [
             "string",
             "null"
@@ -907,7 +892,7 @@
           "type": "boolean"
         },
         "coverageIncludingCoarseComplete": {
-          "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent for legacy records; independent of exact `coverage_complete`.",
+          "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent when not recorded; independent of exact `coverage_complete`.",
           "type": [
             "boolean",
             "null"

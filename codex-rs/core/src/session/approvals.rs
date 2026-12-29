@@ -1,18 +1,10 @@
 use super::*;
 use crate::context::ApprovedCommandPrefixSaved;
 use codex_protocol::approvals::ExecPolicyAmendment;
-use codex_protocol::approvals::NetworkPolicyRuleAction;
-use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::format_allow_prefixes;
-use codex_protocol::request_permissions::PermissionGrantScope;
-use codex_protocol::request_permissions::RequestPermissionProfile;
-use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
-use codex_sandboxing::policy_transforms::intersect_uri_permission_profiles;
-use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use crate::exec_policy::ExecPolicyUpdateError;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
-use codex_protocol::protocol::NetworkApprovalContext;
 
 pub(crate) enum PendingApproval {
     Command {
@@ -139,49 +131,22 @@ impl Session {
     /// If the pending approval is
     /// cleared before a response arrives, treat it as an abort so interrupted
     /// turns do not continue on a synthetic denial.
-    ///
-    /// Note that if `available_decisions` is `None`, then the other fields will
-    /// be used to derive the available decisions via
-    /// [ExecApprovalRequestEvent::default_available_decisions].
     #[allow(clippy::too_many_arguments)]
     pub async fn request_command_approval<Cwd>(
         &self,
         turn_context: &TurnContext,
         call_id: String,
-        approval_id: Option<String>,
-        environment_id: Option<String>,
         command: Vec<String>,
         cwd: Cwd,
         reason: Option<String>,
-        network_approval_context: Option<NetworkApprovalContext>,
         proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
-        additional_permissions: Option<AdditionalPermissionProfile>,
-        available_decisions: Option<Vec<ReviewDecision>>,
     ) -> ReviewDecision
     where
         Cwd: Into<PathUri>,
     {
         let _elicitation = self.services.elicitations.register();
-        let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
-            vec![
-                NetworkPolicyAmendment {
-                    host: context.host.clone(),
-                    action: NetworkPolicyRuleAction::Allow,
-                },
-                NetworkPolicyAmendment {
-                    host: context.host.clone(),
-                    action: NetworkPolicyRuleAction::Deny,
-                },
-            ]
-        });
-        let available_decisions = available_decisions.unwrap_or_else(|| {
-            ExecApprovalRequestEvent::default_available_decisions(
-                network_approval_context.as_ref(),
-                proposed_execpolicy_amendment.as_ref(),
-                proposed_network_policy_amendments.as_deref(),
-                additional_permissions.as_ref(),
-            )
-        });
+        let available_decisions =
+            ExecApprovalRequestEvent::offered_decisions(proposed_execpolicy_amendment.as_ref());
         let cwd_uri = cwd.into();
         let parsed_cmd = crate::tools::events::parse_command_for_path_uri(&command, &cwd_uri);
         let cwd = cwd_uri
@@ -189,25 +154,19 @@ impl Session {
             .unwrap_or_else(|_| turn_context.cwd().clone());
         let event = ExecApprovalRequestEvent {
             call_id,
-            approval_id,
             turn_id: turn_context.sub_id.clone(),
-            environment_id,
             started_at_ms: now_unix_timestamp_ms(),
             command,
             cwd,
-            cwd_uri: Some(cwd_uri),
             reason,
-            network_approval_context,
             proposed_execpolicy_amendment,
-            proposed_network_policy_amendments,
-            additional_permissions,
-            available_decisions: Some(available_decisions),
+            available_decisions,
             parsed_cmd,
         };
-        let offered_decisions = event.effective_available_decisions();
+        let offered_decisions = event.available_decisions.clone();
         self.request_approval(
             turn_context,
-            event.effective_approval_id(),
+            event.call_id.clone(),
             |sender| PendingApproval::Command {
                 offered_decisions,
                 sender,
@@ -223,7 +182,6 @@ impl Session {
         call_id: String,
         changes: HashMap<PathBuf, FileChange>,
         reason: Option<String>,
-        grant_root: Option<PathBuf>,
     ) -> ReviewDecision {
         let _elicitation = self.services.elicitations.register();
         self.request_approval(
@@ -237,7 +195,6 @@ impl Session {
                     started_at_ms: now_unix_timestamp_ms(),
                     changes,
                     reason,
-                    grant_root,
                 })
             },
         )
@@ -297,196 +254,6 @@ impl Session {
             _ = owner.cancelled() => ReviewDecision::Abort,
             response = rx_approve => response.unwrap_or(ReviewDecision::Abort),
         }
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
-    pub async fn notify_request_permissions_response(
-        &self,
-        call_id: &str,
-        response: RequestPermissionsResponse,
-    ) {
-        let (entry, originating_turn_state) = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    let entry = ts.remove_pending_request_permissions(call_id);
-                    let originating_turn_state = entry.as_ref().map(|_| Arc::clone(&at.turn_state));
-                    (entry, originating_turn_state)
-                }
-                None => (None, None),
-            }
-        };
-        match entry {
-            Some(entry) => {
-                if entry.cancellation_token.is_cancelled() {
-                    return;
-                }
-                let response = Self::normalize_request_permissions_response(
-                    entry.requested_permissions,
-                    response,
-                    &PathUri::from_abs_path(&entry.cwd),
-                );
-                if !self
-                    .record_granted_request_permissions_for_turn(
-                        &response,
-                        &entry.approval_scope_id,
-                        originating_turn_state.as_ref(),
-                        &entry.cancellation_token,
-                    )
-                    .await
-                {
-                    return;
-                }
-                if entry.tx_response.send(response).is_err() {
-                    warn!(target: "codex_core::session",
-                        call_id,
-                        "request permissions response arrived after its receiver closed"
-                    );
-                }
-            }
-            None => {
-                warn!(target: "codex_core::session", "No pending request_permissions found for call_id: {call_id}");
-            }
-        }
-    }
-
-    fn normalize_request_permissions_response(
-        requested_permissions: RequestPermissionProfile,
-        response: RequestPermissionsResponse,
-        cwd: &PathUri,
-    ) -> RequestPermissionsResponse {
-        if response.permissions.is_empty() {
-            return response;
-        }
-
-        RequestPermissionsResponse {
-            permissions: intersect_uri_permission_profiles(
-                requested_permissions.into(),
-                response.permissions.into(),
-                cwd,
-            )
-            .into(),
-            scope: response.scope,
-        }
-    }
-
-    async fn record_granted_request_permissions_for_turn(
-        &self,
-        response: &RequestPermissionsResponse,
-        approval_scope_id: &str,
-        originating_turn_state: Option<&Arc<Mutex<crate::state::TurnState>>>,
-        cancellation_token: &CancellationToken,
-    ) -> bool {
-        if cancellation_token.is_cancelled() {
-            return false;
-        }
-        if response.permissions.is_empty() {
-            return true;
-        }
-        match response.scope {
-            PermissionGrantScope::Turn => {
-                if let Some(turn_state) = originating_turn_state {
-                    let mut ts = turn_state.lock().await;
-                    if cancellation_token.is_cancelled() {
-                        return false;
-                    }
-                    let permissions: UriAdditionalPermissionProfile =
-                        response.permissions.clone().into();
-                    ts.record_granted_permissions(approval_scope_id, permissions);
-                }
-            }
-            PermissionGrantScope::Session => {
-                let mut state = self.state.lock().await;
-                if cancellation_token.is_cancelled() {
-                    return false;
-                }
-                state.record_granted_permissions(
-                    approval_scope_id,
-                    response.permissions.clone().into(),
-                );
-            }
-        }
-        true
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn reads must stay consistent with the matching turn state"
-    )]
-    pub(crate) async fn granted_turn_permissions(
-        &self,
-        approval_scope_id: &str,
-    ) -> Option<UriAdditionalPermissionProfile> {
-        let (local, root_turn) = {
-            let active = self.active_turn.lock().await;
-            let active = active.as_ref()?;
-            let ts = active.turn_state.lock().await;
-            (
-                ts.granted_permissions(approval_scope_id),
-                active
-                    .task
-                    .as_ref()
-                    .map(|task| task.turn_context.validation_root_turn.clone()),
-            )
-        };
-        let Some(root_turn) = root_turn else {
-            return local;
-        };
-        // Release child locks before inspecting root. Never carry a turn grant
-        // into a different root turn or promote it to a session grant.
-        let Some(root) = self
-            .services
-            .agent_control
-            .root_session_for_permissions(self.thread_id)
-            .await
-        else {
-            return local;
-        };
-        if root.thread_id.to_string() != root_turn.0 {
-            return local;
-        }
-        let inherited = {
-            let active = root.active_turn.lock().await;
-            let Some(active) = active.as_ref() else {
-                return local;
-            };
-            if active.task.as_ref().is_none_or(|task| {
-                task.turn_context.sub_id != root_turn.1
-                    || task.turn_context.validation_root_turn != root_turn
-            }) {
-                return local;
-            }
-            let ts = active.turn_state.lock().await;
-            ts.granted_permissions(approval_scope_id)
-        };
-        merge_uri_permission_profiles(local.as_ref(), inherited.as_ref())
-    }
-
-    pub(crate) async fn granted_session_permissions(
-        &self,
-        approval_scope_id: &str,
-    ) -> Option<UriAdditionalPermissionProfile> {
-        let local = {
-            let state = self.state.lock().await;
-            state.granted_permissions(approval_scope_id)
-        };
-        let Some(root) = self
-            .services
-            .agent_control
-            .root_session_for_permissions(self.thread_id)
-            .await
-        else {
-            return local;
-        };
-        let inherited = {
-            let state = root.state.lock().await;
-            state.granted_permissions(approval_scope_id)
-        };
-        merge_uri_permission_profiles(local.as_ref(), inherited.as_ref())
     }
 
     #[expect(

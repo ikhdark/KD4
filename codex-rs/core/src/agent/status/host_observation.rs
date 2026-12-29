@@ -31,15 +31,6 @@ pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<Strin
     (!summaries.is_empty()).then(|| summaries.join("\n\n"))
 }
 
-/// The current attempt's terminal host observation, selected exactly as in
-/// `completion_diagnostics_from_task`. Older terminal statuses and receipts may
-/// carry this text as a prefix.
-pub(super) fn terminal_host_observation_summary(task: &AgentTask) -> Option<&str> {
-    terminal_host_observation(task)
-        .map(|observation| observation.summary.as_str())
-        .filter(|summary| !summary.is_empty() && *summary != NO_COMPLETION_DIAGNOSTICS)
-}
-
 fn current_host_completions(
     task: &AgentTask,
 ) -> impl DoubleEndedIterator<Item = &codex_agent_task_store::RuntimeObservation> {
@@ -56,13 +47,4 @@ pub(super) fn terminal_host_observation(task: &AgentTask) -> Option<&codex_agent
             .as_deref()
             .is_some_and(|origin| delivery_recovery_turn(origin).is_none())
     })
-}
-
-/// Removes only an exact leading copy of a legacy host observation.
-pub(super) fn without_host_observation<'a>(message: &'a str, summary: Option<&str>) -> &'a str {
-    match summary.and_then(|summary| message.strip_prefix(summary)) {
-        Some("") => "",
-        Some(rest) => rest.strip_prefix("\n\n").unwrap_or(message),
-        None => message,
-    }
 }

@@ -410,28 +410,6 @@ def lane_report_lines(
     return lines
 
 
-def target_optimize_report(
-    *,
-    repo_root: Path = REPO_ROOT,
-    dry_run: bool = False,
-    warn_bytes: int = DEFAULT_TARGET_WARN_BYTES,
-    keep_warm_per_base: int = DEFAULT_PRUNE_KEEP_WARM_PER_BASE,
-    max_age_days: float | None = DEFAULT_PRUNE_MAX_AGE_DAYS,
-    max_lane_bytes: int | None = None,
-    max_total_lane_bytes: int | None = None,
-    max_total_target_bytes: int | None = None,
-    include_prune_disk_report: bool = False,
-    size_workers: int = DEFAULT_LANE_SIZE_WORKERS,
-) -> str:
-    snapshot = _runtime().BuildStatusSnapshot.collect(repo_root=repo_root)
-    return _runtime().prune_stale_lanes_report(
-        repo_root=repo_root, snapshot=snapshot, dry_run=dry_run,
-        warn_bytes=warn_bytes, keep_warm_per_base=keep_warm_per_base,
-        max_age_days=max_age_days, max_lane_bytes=max_lane_bytes,
-        max_total_lane_bytes=max_total_lane_bytes,
-        max_total_target_bytes=max_total_target_bytes,
-        include_disk_report=include_prune_disk_report, size_workers=size_workers,
-    )
 
 def warn_bytes_from_gib(warn_gib: float) -> int:
     # Scale as integers: a valid finite GiB value can exceed float range
@@ -490,7 +468,7 @@ def non_negative_int(value: str) -> int:
 
 def add_prune_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--warn-gib", type=positive_float, default=250.0)
+    parser.add_argument("--warn-gib", type=positive_float, default=DEFAULT_TARGET_WARN_BYTES / BYTES_PER_GIB)
     parser.add_argument(
         "--keep-warm-per-base",
         type=non_negative_int,

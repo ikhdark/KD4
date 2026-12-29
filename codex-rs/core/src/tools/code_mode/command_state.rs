@@ -65,7 +65,7 @@ pub(super) fn copy_workspace_timeout(source: &JsonValue, target: &mut JsonValue)
 /// Exact command controls shared by code-mode and history pressure receipts.
 pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
     // Command capability comes from the registered runtime, not a public-name
-    // whitelist. Legacy shell forwarding returns the unified owner's contract.
+    // whitelist.
     result.get("process_exited")?;
     let mut state = serde_json::json!({});
     for key in [
@@ -86,8 +86,9 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "search_no_match",
         "outcome",
         "mixed_search",
-        "quiet_success",
         "success",
+        "quiet_success",
+        "quiet_on_success_applied",
         "pending_deferred_completions",
         "output_complete",
         "output_reduced",
@@ -150,12 +151,6 @@ pub(in crate::tools::code_mode) fn nested_command_state(
     result: &JsonValue,
 ) -> Option<JsonValue> {
     let tool_name = tool_name?;
-    // A native reuse receipt is settled historical evidence, not a process
-    // lifecycle event. Keep the raw receipt and validation accounting, but
-    // don't project it as an unstarted command failure or block delivery on it.
-    if crate::validation_task::is_compilation_evidence_reuse(result) {
-        return None;
-    }
     let mut state = command_result_state(result)?;
     state["call_id"] = call_id.into();
     state["tool"] = tool_name.name.clone().into();

@@ -172,24 +172,25 @@ impl SessionTelemetry {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn tool_result_with_tags(
+    /// Records a call that failed before its tool ran.
+    pub fn tool_rejection_with_tags(
         &self,
         tool_name: &str,
         call_id: &str,
         arguments: &str,
-        duration: Duration,
-        success: bool,
         output: &str,
         extra_tags: &[(&str, &str)],
         extra_trace_fields: &[(&str, &str)],
     ) {
-        self.record_tool_result_metrics(tool_name, duration, ToolObservation::Finished(success), extra_tags);
+        self.record_tool_result_metrics(
+            tool_name, Duration::ZERO, ToolObservation::Finished(false), extra_tags,
+        );
         if !tool_result_events_enabled() {
             return;
         }
         self.emit_tool_result_with_stats(
-            tool_name, call_id, arguments, duration, success, output.into(), extra_trace_fields,
+            tool_name, call_id, arguments, Duration::ZERO, /*success*/ false, output.into(),
+            extra_trace_fields,
         );
     }
 
@@ -257,7 +258,6 @@ impl SessionTelemetry {
         self.record_count_and_duration(
             TOOL_CALL_COUNT_METRIC,
             TOOL_CALL_DURATION_METRIC,
-            /*inc*/ 1,
             duration,
             &tags,
         );

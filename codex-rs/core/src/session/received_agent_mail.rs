@@ -1,5 +1,7 @@
 //! Owns recording a message this agent received.
 
+mod amended_contract;
+
 use crate::session::*;
 use crate::session::conversation_history::DURABLE_HISTORY_GATE_CLOSED;
 
@@ -90,21 +92,21 @@ impl Session {
             };
             let mut communication = mail.communication.clone();
             communication.set_turn_id_if_missing(&turn_context.sub_id);
-            let response_item = communication.to_model_input_item();
-            let items = session.prepare_conversation_items_for_history(
-                &turn_context,
-                std::slice::from_ref(&response_item),
-            );
-            session
-                .persist_rollout_items_ordered(&[
-                    RolloutItem::InterAgentCommunicationMetadata {
-                        trigger_turn: communication.trigger_turn,
-                        progress: communication.progress.clone().map(|progress|
-                            (communication.author.clone(), communication.recipient.clone(), progress)),
-                    },
-                    RolloutItem::ResponseItem(items[0].clone()),
-                ])
-                .await?;
+            let contract = match &typed_followup {
+                Some(active) => amended_contract::unseen(
+                    &active.authorization, session.state.lock().await.history.raw_items(),
+                )?,
+                None => None,
+            };
+            let metadata_index = usize::from(contract.is_some());
+            let received = contract.into_iter().chain([communication.to_model_input_item()]).collect::<Vec<_>>();
+            let items = session.prepare_conversation_items_for_history(&turn_context, &received);
+            let mut rollout = items.iter().cloned().map(RolloutItem::ResponseItem).collect::<Vec<_>>();
+            // The metadata stands directly before its message.
+            rollout.insert(metadata_index, RolloutItem::InterAgentCommunicationMetadata {
+                trigger_turn: communication.trigger_turn,
+            });
+            session.persist_rollout_items_ordered(&rollout).await?;
             {
                 let mut state = session.state.lock().await;
                 state.record_items(

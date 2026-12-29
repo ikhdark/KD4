@@ -1,7 +1,6 @@
 //! WebSocket handshake, routing, rotation and connection reuse.
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -45,8 +44,8 @@ const WEBSOCKET_SETUP_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.setup.v1";
 /// response still streaming on it. Rotate at a request boundary before then.
 const WEBSOCKET_ROTATION_AGE: Duration = Duration::from_secs(55 * 60);
 
-pub(super) fn websocket_connection_expiring(connected_at: Option<Instant>, now: Instant) -> bool {
-    websocket_connection_expiring_for(connected_at, now, None)
+pub(super) fn websocket_connection_expiring(connected_at: Option<Instant>) -> bool {
+    websocket_connection_expiring_for(connected_at, None)
 }
 
 /// The server lifetime `WEBSOCKET_ROTATION_AGE` assumes.
@@ -58,7 +57,6 @@ const WEBSOCKET_SERVER_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// floor keeps a long deadline from retiring a socket that was just dialed.
 fn websocket_connection_expiring_for(
     connected_at: Option<Instant>,
-    now: Instant,
     progress_deadline: Option<Duration>,
 ) -> bool {
     let rotation_age = progress_deadline.map_or(WEBSOCKET_ROTATION_AGE, |deadline| {
@@ -67,7 +65,7 @@ fn websocket_connection_expiring_for(
             .clamp(WEBSOCKET_SERVER_LIFETIME / 2, WEBSOCKET_ROTATION_AGE)
     });
     connected_at
-        .is_some_and(|connected_at| now.saturating_duration_since(connected_at) >= rotation_age)
+        .is_some_and(|connected_at| connected_at.elapsed() >= rotation_age)
 }
 
 pub(super) fn websocket_setup_fingerprint(
@@ -75,7 +73,7 @@ pub(super) fn websocket_setup_fingerprint(
     api_auth: &dyn AuthProvider,
     include_attestation: bool,
 ) -> Option<WebsocketSetupFingerprint> {
-    let websocket_url = provider.websocket_url_for_path("responses").ok()?;
+    let websocket_url = provider.responses_websocket_url().ok()?;
     let mut headers = provider.headers().clone();
     api_auth.try_add_connection_fingerprint_headers(&mut headers).ok()?;
     let connection_identity = api_auth.connection_identity();
@@ -169,7 +167,6 @@ impl ModelClient {
             }
             ApiWebSocketResponsesClient::new(api_provider, api_auth)
                 .connect_with_deadline(
-                    &self.http_client_factory,
                     headers,
                     codex_login::default_client::default_headers(),
                     Some(Arc::clone(&turn_state.issued)),
@@ -200,7 +197,6 @@ impl ModelClient {
             auth_context.retry.map(|step| step.mode),
             auth_context.retry.map(|step| step.phase),
             RESPONSES_ENDPOINT,
-            /*connection_reused*/ false,
             response_debug.request_id.as_deref(),
             response_debug.cf_ray.as_deref(),
             response_debug.auth_error.as_deref(),
@@ -217,7 +213,7 @@ impl ModelClient {
         include_attestation: bool,
         turn_state: Option<&str>,
     ) -> ApiHeaderMap {
-        let mut headers = build_responses_headers(self.state.beta_features_header.as_deref(), turn_state);
+        let mut headers = build_responses_headers(turn_state);
         add_originator_header(&mut headers, self.state.originator.as_str());
         if let Ok(header_value) = HeaderValue::from_str(&responses_metadata.thread_id) {
             headers.insert("x-client-request-id", header_value);
@@ -287,7 +283,7 @@ impl ModelClientSession {
             // The service tier is selected per response, not by the handshake.
             Some(_) if socket.routing_hint.as_ref().map(routing_hint_model)
                 != routing_hint.as_ref().map(routing_hint_model) => Some("routing_model_changed"),
-            Some(_) if websocket_connection_expiring_for(socket.connected_at, Instant::now(), progress_deadline) =>
+            Some(_) if websocket_connection_expiring_for(socket.connected_at, progress_deadline) =>
                 Some("rotation_age"),
             Some(conn) => conn.closure_reason(),
         };
@@ -297,7 +293,7 @@ impl ModelClientSession {
 
         if let Some(reason) = replacement {
             let age = socket.connected_at.map(|at| at.elapsed());
-            self.invalidate_incremental_history_for_transport("websocket reconnect");
+            self.invalidate_incremental_history("websocket reconnect");
             self.websocket_session.preconnected_timing = None;
             // The first dial after a steer is the one the user is waiting on.
             let connect_budget = redial.as_ref().map(|dial| dial.budget);
@@ -334,29 +330,8 @@ impl ModelClientSession {
                 &self.turn_state,
             );
             let (result, preconnected_timing) = if preconnect {
-                // Initialize the process clock before the first connector callback,
-                // even when a startup dial precedes the first turn.
-                let _ = codex_protocol::timing::process_clock_domain_id();
-                let health = Arc::new(codex_http_client::TransportObserverHealth::default());
-                let capture = Arc::new(StdMutex::new(PreconnectedWebsocketTiming {
-                    observer_health: Some(Arc::clone(&health)),
-                    ..Default::default()
-                }));
-                let owner = Arc::clone(&capture);
-                let observer: codex_http_client::TransportIntervalObserver =
-                    Arc::new(move |interval| {
-                        owner
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .observe(interval);
-                    });
-                let (result, _) = codex_http_client::capture_transport_timing_with_health(
-                    connect, Some(observer), Some(health),
-                ).await;
-                let captured = std::mem::take(
-                    &mut *capture.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                (result, Some(captured))
+                let (result, timing) = PreconnectedWebsocketTiming::observe(connect).await;
+                (result, Some(timing))
             } else {
                 (connect.await, None)
             };
@@ -411,19 +386,9 @@ impl ModelClientSession {
 ///
 /// These headers implement Codex-specific conventions:
 ///
-/// - `x-codex-beta-features`: comma-separated beta feature keys enabled for the session.
 /// - `x-codex-turn-state`: sticky routing token captured earlier in the turn.
-fn build_responses_headers(
-    beta_features_header: Option<&str>,
-    turn_state: Option<&str>,
-) -> ApiHeaderMap {
+fn build_responses_headers(turn_state: Option<&str>) -> ApiHeaderMap {
     let mut headers = ApiHeaderMap::new();
-    if let Some(value) = beta_features_header
-        && !value.is_empty()
-        && let Ok(header_value) = HeaderValue::from_str(value)
-    {
-        headers.insert("x-codex-beta-features", header_value);
-    }
     if let Some(state) = turn_state
         && let Ok(header_value) = HeaderValue::from_str(state)
     {

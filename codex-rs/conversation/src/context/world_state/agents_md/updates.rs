@@ -90,7 +90,7 @@ enum LineDiffRefusal {
 impl AgentsMdState {
     /// A body change within one verified scope as a bounded line diff from the
     /// accepted body, so a mid-turn edit does not append another complete copy.
-    /// An error selects the complete replacement: unverified, recovered or legacy
+    /// An error selects the complete replacement: unverified or recovered
     /// state, a changed scope, or a diff that is large or not much smaller than
     /// the body. It names which of those applied.
     pub(super) fn render_update(
@@ -303,8 +303,8 @@ pub(super) fn parse_update(text: &str) -> Option<(&str, &str)> {
 
 /// Whether retained line diffs lead from a retained complete body to
 /// `previous`. Sampling preserves native bodies and their bounded diff chains
-/// in place, including across user turns and steering. Legacy deliveries
-/// without trusted identities retain the same-turn restriction.
+/// in place, including across user turns and steering. Deliveries
+/// without trusted identities count only within the same turn.
 pub(super) fn retained_diff_allowance<'a>(
     previous: &AgentsMdSnapshot,
     items: &[ResponseItem],

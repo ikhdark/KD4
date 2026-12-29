@@ -44,7 +44,6 @@ pub struct ApplyPatchToolOutput {
     pub changes_exact: bool,
     inserted_lines: usize,
     removed_lines: usize,
-    pub environment_id: Option<String>,
     pub retry: Option<JsonValue>,
     pub diagnostics: Vec<JsonValue>,
     pub tool_failure: Option<codex_protocol::tool_failure::ToolFailure>,
@@ -80,7 +79,6 @@ impl ApplyPatchToolOutput {
         success: bool,
         delta: &codex_apply_patch::AppliedPatchDelta,
         operation_id: String,
-        environment_id: Option<String>,
     ) -> Self {
         use codex_apply_patch::AppliedPatchFileChange;
         let mut diagnostics = Vec::new();
@@ -260,7 +258,6 @@ impl ApplyPatchToolOutput {
             changes_exact: delta.is_exact(),
             inserted_lines,
             removed_lines,
-            environment_id,
             retry: None,
             diagnostics,
             tool_failure: None,
@@ -435,7 +432,6 @@ impl ApplyPatchToolOutput {
             "changes": self.changes,
             "manifest": self.manifest,
             "changes_exact": self.changes_exact,
-            "environment_id": self.environment_id,
             "diagnostics": self.diagnostics,
         });
         if let Some(retry) = &self.retry {
@@ -510,7 +506,6 @@ impl ToolOutput for ApplyPatchToolOutput {
                 "manifest_count": self.manifest.len(),
                 "manifest_recovery_json_pointer": "/manifest",
                 "changes_exact": self.changes_exact,
-                "environment_id": self.environment_id,
                 "retry": self.retry,
                 "diagnostics": self.diagnostic_display(),
                 "tool_failure": self.failure(),

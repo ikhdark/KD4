@@ -2,15 +2,13 @@
 
 use std::path::Path;
 
-use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AssignmentDraft;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentKind;
-use codex_agent_task_store::required_evidence_of;
-use codex_agent_task_store::RelevantHandle;
-use codex_agent_task_store::RepoScope;
+use codex_agent_task_store::DeclaredScope;
 
 use super::super::*;
+use super::super::criteria::CriterionArgs;
 
 const RELATIVE_CWD_REFUSAL: &str =
     "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative";
@@ -37,25 +35,18 @@ impl SpawnAgentArgs {
 #[serde(deny_unknown_fields)]
 pub(super) struct TypedAssignmentArgs {
     objective: String,
-    acceptance_criteria: Vec<AcceptanceCriterion>,
-    read_scope: Vec<RepoScope>,
-    pub(super) write_scope: Vec<RepoScope>,
+    acceptance_criteria: Vec<CriterionArgs>,
+    // Admission still asks a read-only assignment for its inputs.
+    #[serde(default)]
+    read_scope: Vec<DeclaredScope>,
+    pub(super) write_scope: Vec<DeclaredScope>,
+    #[serde(default)]
     stop_condition: String,
     #[serde(default)]
     pub(super) dependencies: Vec<AssignmentId>,
-    #[serde(default)]
-    risk_hints: Vec<String>,
-    // The criteria already name every entry. A caller that still sends the list
-    // gets it checked against them.
-    #[serde(default)]
-    required_evidence: Option<Vec<String>>,
     // Absent means no extra prohibition, the same contract as an explicit [].
     #[serde(default)]
-    prohibited_changes: Vec<codex_agent_task_store::WriteProhibition>,
-    #[serde(default)]
-    contract_claims: Vec<String>,
-    #[serde(default)]
-    pub(super) relevant_handles: Vec<RelevantHandle>,
+    prohibited_changes: Vec<codex_agent_task_store::WriteProhibition<DeclaredScope>>,
 }
 
 impl TypedAssignmentArgs {
@@ -67,32 +58,22 @@ impl TypedAssignmentArgs {
         }
     }
 
-    /// Admission appends native obligations without changing the caller's criteria.
-    pub(super) fn criterion_count(&self) -> usize {
-        self.acceptance_criteria.len()
-    }
-
     pub(super) fn into_draft(
         self,
         root_session_id: String,
         assignment_kind: AssignmentKind,
     ) -> AssignmentDraft {
-        let required_evidence = self.required_evidence
-            .unwrap_or_else(|| required_evidence_of(&self.acceptance_criteria));
         AssignmentDraft {
             root_session_id,
             assignment_kind,
             capability_profile: assignment_kind.capability_profile(),
             objective: self.objective,
-            acceptance_criteria: self.acceptance_criteria,
+            acceptance_criteria: self.acceptance_criteria.into_iter().map(Into::into).collect(),
             read_scope: self.read_scope,
             write_scope: self.write_scope,
             stop_condition: self.stop_condition,
             dependencies: self.dependencies,
-            risk_hints: self.risk_hints,
-            required_evidence,
             prohibited_changes: self.prohibited_changes,
-            contract_claims: self.contract_claims,
         }
     }
 }

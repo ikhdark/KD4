@@ -29,12 +29,3 @@ pub struct DeliveredConfigToml {
     )]
     pub managed_layers: Option<Option<Box<models::DeliveredManagedLayers>>>,
 }
-
-impl DeliveredConfigToml {
-    pub fn new() -> DeliveredConfigToml {
-        DeliveredConfigToml {
-            enterprise_managed: None,
-            managed_layers: None,
-        }
-    }
-}

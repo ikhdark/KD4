@@ -3,17 +3,14 @@
 use std::path::Path;
 
 use super::CAPTURE_LIMIT;
-use super::DiffComparison;
 use super::DiffEndpoint;
 use super::DiffEndpointKind;
 use super::DiffFile;
 use super::PatchEncoding;
 use super::bounded_warnings;
-#[cfg(windows)]
 use super::check_inspection_argv;
-#[cfg(windows)]
 use super::windows_argument_units;
-use crate::operations::read::read_git_command;
+use crate::operations::read::read_git_command_with;
 use crate::revision::valid_oid;
 use crate::operations::GitCommandControl;
 
@@ -39,7 +36,7 @@ pub(super) fn parse_diff(bytes: &[u8], metadata_only: bool) -> Result<(Vec<DiffF
     while fields.peek().is_some_and(|field| field.starts_with(':')) {
         let raw = fields.next().ok_or("missing Git raw header")?;
         let header = raw[1..].split(' ').collect::<Vec<_>>();
-        if header.len() != 5 || !valid_oid(header[2]) || !valid_oid(header[3]) {
+        if header.len() != 5 || header[4] == "U" || !valid_oid(header[2]) || !valid_oid(header[3]) {
             return Err(
                 "unsupported Git raw header (unmerged combined diffs are not supported)".into(),
             );
@@ -143,8 +140,8 @@ pub(super) fn project_after_renames(
 /// path matching nothing (e.g. wrong case) is reported, not read as unchanged.
 pub(super) fn unmatched_paths(
     root: &Path,
-    comparison: DiffComparison,
     endpoints: [&DiffEndpoint; 2],
+    index: Option<&Path>,
     paths: &[String],
     files: &[DiffFile],
     control: &GitCommandControl,
@@ -158,24 +155,18 @@ pub(super) fn unmatched_paths(
         })
         .cloned()
         .collect::<Vec<_>>();
-    // Staged index entries absent from HEAD are additions the diff lists. The
-    // unstaged endpoints are the index and working tree, so only the index
-    // listing below decides; HEAD may hold a path removed from the index.
-    let trees = match comparison {
-        DiffComparison::Unstaged => Vec::new(),
-        DiffComparison::Staged | DiffComparison::Revisions => endpoints
-            .iter()
-            .filter(|endpoint| endpoint.kind == DiffEndpointKind::CommitTree)
-            .filter_map(|endpoint| endpoint.tree_oid.clone())
-            .collect(),
-    };
-    for tree in &trees {
+    // An addition to the staged index is already covered by a diff record.
+    // Unstaged existence probes must use the same private index as the diff.
+    for tree in endpoints.iter()
+        .filter(|endpoint| endpoint.kind == DiffEndpointKind::CommitTree)
+        .filter_map(|endpoint| endpoint.tree_oid.as_deref())
+    {
         let prefix = ["--literal-pathspecs", "ls-tree", "-z", "--name-only", tree, "--"];
-        probe_unmatched_paths(root, &prefix, &mut unmatched, "Git path check failed", control)?;
+        probe_unmatched_paths(root, &prefix, None, &mut unmatched, control)?;
     }
-    if comparison == DiffComparison::Unstaged {
+    if index.is_some() {
         let prefix = ["--literal-pathspecs", "ls-files", "-z", "--cached", "--"];
-        probe_unmatched_paths(root, &prefix, &mut unmatched, "Git read failed", control)?;
+        probe_unmatched_paths(root, &prefix, index, &mut unmatched, control)?;
     }
     Ok(unmatched)
 }
@@ -185,18 +176,18 @@ pub(super) fn unmatched_paths(
 fn probe_unmatched_paths(
     root: &Path,
     prefix: &[&str],
+    index: Option<&Path>,
     unmatched: &mut Vec<String>,
-    failure: &str,
     control: &GitCommandControl,
 ) -> Result<(), String> {
     const TARGET_PATH_UNITS: usize = 12_000;
     let mut pending = std::mem::take(unmatched).into_iter().peekable();
     let mut batch = Vec::new();
     while let Some(first) = pending.next() {
-        let mut units = path_argument_units(&first);
+        let mut units = windows_argument_units(&first);
         batch.push(first);
         while let Some(next) = pending.peek() {
-            let next_units = path_argument_units(next);
+            let next_units = windows_argument_units(next);
             if units.saturating_add(next_units) > TARGET_PATH_UNITS {
                 break;
             }
@@ -206,25 +197,17 @@ fn probe_unmatched_paths(
         let args = prefix.iter().copied()
             .chain(batch.iter().map(String::as_str))
             .collect::<Vec<_>>();
-        #[cfg(windows)]
         check_inspection_argv(&args)?;
-        let output = read_git_command(root, &args, CAPTURE_LIMIT, control)?;
+        let output = read_git_command_with(root, &args, index, &[], CAPTURE_LIMIT, control)?;
         if !output.status.success() {
-            return Err(format!("{failure}: {}", bounded_warnings(&output.stderr)));
+            return Err(format!("Git path check failed: {}", bounded_warnings(&output.stderr)));
         }
-        let names = String::from_utf8_lossy(&output.stdout);
+        let names = std::str::from_utf8(&output.stdout).map_err(|_| "Git paths require UTF-8")?;
         unmatched.extend(
             batch.drain(..).filter(|path| !names.split_terminator('\0').any(|name| covers(path, name))),
         );
     }
     Ok(())
-}
-
-fn path_argument_units(path: &str) -> usize {
-    #[cfg(windows)]
-    return windows_argument_units(path);
-    #[cfg(not(windows))]
-    return path.len() + 1 + std::mem::size_of::<&str>();
 }
 
 /// Keep the wire contract: a single lossless prefix. For mixed-encoding
@@ -251,7 +234,7 @@ pub(super) fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, PatchEnc
             {
                 return utf8_prefix(text);
             }
-            (crate::working_tree::hex(&patch[..hex_bytes]), PatchEncoding::Hex, hex_bytes)
+            (super::hex(&patch[..hex_bytes]), PatchEncoding::Hex, hex_bytes)
         }
     }
 }

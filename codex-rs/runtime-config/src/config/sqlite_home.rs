@@ -3,11 +3,6 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-/// Whether the runtime SQLite home fallback has a usable environment value.
-pub fn sqlite_home_environment_applies(resolved_cwd: &Path) -> bool {
-    resolve_sqlite_home_env(resolved_cwd).is_some()
-}
-
 pub(super) fn resolve_sqlite_home_env(resolved_cwd: &Path) -> Option<PathBuf> {
     resolve_sqlite_home_env_value(
         std::env::var_os(codex_state::SQLITE_HOME_ENV)?,

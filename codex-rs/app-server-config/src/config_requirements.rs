@@ -4,12 +4,8 @@ use codex_app_server_protocol_types::ConfiguredHookHandler;
 use codex_app_server_protocol_types::ConfiguredHookMatcherGroup;
 use codex_app_server_protocol_types::ManagedHooksRequirements;
 use codex_app_server_protocol_types::ModelsRequirements;
-use codex_app_server_protocol_types::NetworkDomainPermission;
-use codex_app_server_protocol_types::NetworkRequirements;
-use codex_app_server_protocol_types::NetworkUnixSocketPermission;
 use codex_app_server_protocol_types::NewThreadModelDefaults;
 use codex_app_server_protocol_types::SandboxMode;
-use codex_app_server_protocol_types::WindowsSandboxSetupMode;
 use codex_config::ConfigRequirementsToml;
 use codex_config::HookEventsToml;
 use codex_config::HookHandlerConfig as CoreHookHandlerConfig;
@@ -18,7 +14,8 @@ use codex_config::MatcherGroup as CoreMatcherGroup;
 use codex_config::ResidencyRequirement as CoreResidencyRequirement;
 use codex_config::SandboxModeRequirement as CoreSandboxModeRequirement;
 
-/// Converts domain requirements into the app-server compatibility view.
+/// The administrator requirements as clients read them. Those that need
+/// isolation are missing: KD4 refuses a configuration that has them.
 pub fn requirements(requirements: ConfigRequirementsToml) -> ConfigRequirements {
     ConfigRequirements {
         allowed_approval_policies: requirements.allowed_approval_policies.map(|policies| {
@@ -32,23 +29,6 @@ pub fn requirements(requirements: ConfigRequirementsToml) -> ConfigRequirements 
                 .into_iter()
                 .filter_map(map_sandbox_mode_requirement_to_api)
                 .collect()
-        }),
-        allowed_windows_sandbox_implementations: requirements.windows.and_then(|windows| {
-            windows
-                .allowed_sandbox_implementations
-                .map(|implementations| {
-                    implementations
-                        .into_iter()
-                        .map(|implementation| match implementation {
-                            codex_config::types::WindowsSandboxModeToml::Elevated => {
-                                WindowsSandboxSetupMode::Elevated
-                            }
-                            codex_config::types::WindowsSandboxModeToml::Unelevated => {
-                                WindowsSandboxSetupMode::Unelevated
-                            }
-                        })
-                        .collect()
-                })
         }),
         allowed_permission_profiles: requirements.allowed_permission_profiles,
         default_permissions: requirements.default_permissions,
@@ -65,7 +45,6 @@ pub fn requirements(requirements: ConfigRequirementsToml) -> ConfigRequirements 
         enforce_residency: requirements
             .enforce_residency
             .map(map_residency_requirement_to_api),
-        network: requirements.network.map(map_network_requirements_to_api),
         models: requirements.models.map(|models| ModelsRequirements {
             new_thread: models.new_thread.map(|new_thread| NewThreadModelDefaults {
                 model: new_thread.model,
@@ -86,7 +65,6 @@ fn map_computer_use_requirements_to_api(
 
 fn map_hooks_requirements_to_api(hooks: ManagedHooksRequirementsToml) -> ManagedHooksRequirements {
     let ManagedHooksRequirementsToml {
-        managed_dir,
         windows_managed_dir,
         hooks,
     } = hooks;
@@ -105,7 +83,6 @@ fn map_hooks_requirements_to_api(hooks: ManagedHooksRequirementsToml) -> Managed
     } = hooks;
 
     ManagedHooksRequirements {
-        managed_dir,
         windows_managed_dir,
         pre_tool_use: map_hook_matcher_groups_to_api(pre_tool_use),
         permission_request: map_hook_matcher_groups_to_api(permission_request),
@@ -177,73 +154,5 @@ fn map_residency_requirement_to_api(
 ) -> codex_app_server_protocol_types::ResidencyRequirement {
     match residency {
         CoreResidencyRequirement::Us => codex_app_server_protocol_types::ResidencyRequirement::Us,
-    }
-}
-
-fn map_network_requirements_to_api(
-    network: codex_config::NetworkRequirementsToml,
-) -> NetworkRequirements {
-    let allowed_domains = network
-        .domains
-        .as_ref()
-        .and_then(codex_config::NetworkDomainPermissionsToml::allowed_domains);
-    let denied_domains = network
-        .domains
-        .as_ref()
-        .and_then(codex_config::NetworkDomainPermissionsToml::denied_domains);
-    let allow_unix_sockets = network
-        .unix_sockets
-        .as_ref()
-        .map(codex_config::NetworkUnixSocketPermissionsToml::allow_unix_sockets)
-        .filter(|entries| !entries.is_empty());
-
-    NetworkRequirements {
-        enabled: network.enabled,
-        http_port: network.http_port,
-        socks_port: network.socks_port,
-        allow_upstream_proxy: network.allow_upstream_proxy,
-        dangerously_allow_non_loopback_proxy: network.dangerously_allow_non_loopback_proxy,
-        dangerously_allow_all_unix_sockets: network.dangerously_allow_all_unix_sockets,
-        domains: network.domains.map(|domains| {
-            domains
-                .entries
-                .into_iter()
-                .map(|(pattern, permission)| {
-                    (pattern, map_network_domain_permission_to_api(permission))
-                })
-                .collect()
-        }),
-        managed_allowed_domains_only: network.managed_allowed_domains_only,
-        allowed_domains,
-        denied_domains,
-        unix_sockets: network.unix_sockets.map(|unix_sockets| {
-            unix_sockets
-                .entries
-                .into_iter()
-                .map(|(path, permission)| {
-                    (path, map_network_unix_socket_permission_to_api(permission))
-                })
-                .collect()
-        }),
-        allow_unix_sockets,
-        allow_local_binding: network.allow_local_binding,
-    }
-}
-
-fn map_network_domain_permission_to_api(
-    permission: codex_config::NetworkDomainPermissionToml,
-) -> NetworkDomainPermission {
-    match permission {
-        codex_config::NetworkDomainPermissionToml::Allow => NetworkDomainPermission::Allow,
-        codex_config::NetworkDomainPermissionToml::Deny => NetworkDomainPermission::Deny,
-    }
-}
-
-fn map_network_unix_socket_permission_to_api(
-    permission: codex_config::NetworkUnixSocketPermissionToml,
-) -> NetworkUnixSocketPermission {
-    match permission {
-        codex_config::NetworkUnixSocketPermissionToml::Allow => NetworkUnixSocketPermission::Allow,
-        codex_config::NetworkUnixSocketPermissionToml::Deny => NetworkUnixSocketPermission::Deny,
     }
 }

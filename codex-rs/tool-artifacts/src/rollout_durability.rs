@@ -2,14 +2,11 @@
 use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(windows)]
 use std::sync::OnceLock;
 
-#[cfg(windows)]
 use crate::immutable_snapshot_cache;
 use crate::lock_retention_registry;
 use crate::run_blocking_artifact_io;
-use crate::sync_directory;
 pub use crate::residency::acquire_artifact_residency;
 pub use crate::residency::artifact_residency_file;
 pub use crate::residency::retain_external_rollout_ownership;
@@ -65,15 +62,12 @@ pub async fn sync_tool_output_artifacts(
         if pending.is_empty() {
             return Ok(());
         }
-        #[cfg(windows)]
         let sharing_retry_deadline = OnceLock::new();
         sync_artifact_files(&pending, |path| {
             // Windows fsync needs write access even for immutable data.
-            #[cfg(windows)]
             let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(path);
             let open = || std::fs::OpenOptions::new().read(true).write(true).open(path);
             let opened = open();
-            #[cfg(windows)]
             let opened =
                 retry_artifact_sync_open(path, opened, &sharing_retry_deadline, open);
             match opened {
@@ -95,7 +89,6 @@ pub async fn sync_tool_output_artifacts(
                 tracing::warn!(target: crate::ARTIFACT_LOG_TARGET, artifact = %path.display(), %error, "tool-output artifact sync failed");
             })
         })?;
-        sync_directory(&directory)?;
         let mut registry = lock_retention_registry();
         if let Some(files) = registry.pending_sync.get_mut(&directory) {
             for (path, sequence) in pending {
@@ -112,7 +105,6 @@ pub async fn sync_tool_output_artifacts(
     .await
 }
 
-#[cfg(windows)]
 fn retry_artifact_sync_open(
     path: &Path,
     mut result: std::io::Result<File>,

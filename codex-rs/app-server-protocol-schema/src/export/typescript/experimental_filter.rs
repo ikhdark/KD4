@@ -10,7 +10,6 @@ use anyhow::Result;
 use codex_app_server_protocol_types as types;
 use types::experimental_fields;
 use types::schema_support::EXPERIMENTAL_CLIENT_METHODS;
-use types::schema_support::EXPERIMENTAL_SERVER_METHODS;
 use types::schema_support::EXPERIMENTAL_SERVER_NOTIFICATION_METHODS;
 
 use super::declaration_scanner::ScanState;
@@ -31,16 +30,13 @@ use super::ts_files_in_recursive;
 fn remove_generated_type_files(
     out_dir: &Path,
     type_names: &HashSet<String>,
-    extension: &str,
 ) -> Result<()> {
     for type_name in type_names {
         for subdir in ["", "v1", "v2"] {
             let path = if subdir.is_empty() {
-                out_dir.join(format!("{type_name}.{extension}"))
+                out_dir.join(format!("{type_name}.ts"))
             } else {
-                out_dir
-                    .join(subdir)
-                    .join(format!("{type_name}.{extension}"))
+                out_dir.join(subdir).join(format!("{type_name}.ts"))
             };
             if path.exists() {
                 fs::remove_file(&path)
@@ -57,13 +53,12 @@ pub(in crate::export) fn filter_experimental_ts(out_dir: &Path) -> Result<()> {
     // Filter the generated method unions and types with `#[experimental(...)]` fields.
     for (file, methods) in [
         ("ClientRequest.ts", EXPERIMENTAL_CLIENT_METHODS),
-        ("ServerRequest.ts", EXPERIMENTAL_SERVER_METHODS),
         ("ServerNotification.ts", EXPERIMENTAL_SERVER_NOTIFICATION_METHODS),
     ] {
         filter_method_union_ts(&out_dir.join(file), methods)?;
     }
     filter_experimental_type_fields_ts(out_dir, &registered_fields)?;
-    remove_generated_type_files(out_dir, &experimental_method_types, "ts")?;
+    remove_generated_type_files(out_dir, &experimental_method_types)?;
     Ok(())
 }
 

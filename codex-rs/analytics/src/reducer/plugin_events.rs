@@ -4,15 +4,12 @@ use crate::dispatch::DispatchEvents;
 use crate::events::CodexPluginEventRequest;
 use crate::events::CodexPluginInstallFailedEventRequest;
 use crate::events::CodexPluginInstallFailedMetadata;
-use crate::events::CodexPluginInstallRequestedEventRequest;
 use crate::events::CodexPluginUsedEventRequest;
 use crate::events::TrackEventRequest;
-use crate::events::codex_plugin_install_requested_metadata;
 use crate::events::codex_plugin_metadata;
 use crate::events::codex_plugin_used_metadata;
 use crate::events::plugin_state_event_type;
 use crate::facts::PluginInstallFailedInput;
-use crate::facts::PluginInstallRequestedInput;
 use crate::facts::PluginStateChangedInput;
 use crate::facts::PluginUsedInput;
 use super::AnalyticsReducer;
@@ -24,20 +21,6 @@ impl AnalyticsReducer {
             event_type: "codex_plugin_used",
             event_params: codex_plugin_used_metadata(&tracking, plugin),
         }));
-    }
-
-    pub(super) fn ingest_plugin_install_requested(
-        &mut self,
-        input: PluginInstallRequestedInput,
-        out: &mut DispatchEvents,
-    ) {
-        let PluginInstallRequestedInput { tracking, request } = input;
-        out.push(TrackEventRequest::PluginInstallRequested(
-            CodexPluginInstallRequestedEventRequest {
-                event_type: "codex_plugin_install_requested",
-                event_params: codex_plugin_install_requested_metadata(&tracking, request),
-            },
-        ));
     }
 
     pub(super) fn ingest_plugin_state_changed(
@@ -58,17 +41,13 @@ impl AnalyticsReducer {
         input: PluginInstallFailedInput,
         out: &mut DispatchEvents,
     ) {
-        let PluginInstallFailedInput {
-            plugin,
-            source,
-            error_type,
-        } = input;
+        let PluginInstallFailedInput { plugin, error_type } = input;
         out.push(TrackEventRequest::PluginInstallFailed(
             CodexPluginInstallFailedEventRequest {
                 event_type: "codex_plugin_install_failed",
                 event_params: CodexPluginInstallFailedMetadata {
                     plugin: codex_plugin_metadata(plugin),
-                    source,
+                    source: "manual",
                     error_type,
                 },
             },

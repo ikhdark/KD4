@@ -105,7 +105,7 @@ fn lexical_json_pointer_index(contents: &[u8]) -> Option<RawJsonPointerIndex> {
     Some(index)
 }
 
-/// Compatibility producer API. The selector owner independently validates all
+/// The index that a producer stores. The selector owner independently validates all
 /// semantic requests, including ambiguity, before presenting decoded values.
 pub fn raw_json_pointer_index(
     contents: &[u8],

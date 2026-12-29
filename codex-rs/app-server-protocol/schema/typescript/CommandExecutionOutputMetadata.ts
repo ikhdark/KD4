@@ -5,7 +5,7 @@ import type { ExecShutdownStatus } from "./ExecShutdownStatus";
 
 export type CommandExecutionOutputMetadata = {
 /**
- * Identity of the process owner that observed these facts; absent in legacy records.
+ * Identity of the process owner that observed these facts; absent when nobody owned the process.
  */
 incarnation?: string,
 /**
@@ -24,10 +24,6 @@ search_no_match: boolean,
  * Result-bearing direct exit, separate from successful validation.
  */
 outcome?: string,
-/**
- * Explicit post-launch denial from the executor, not inferred from exit or text.
- */
-sandbox_denied?: boolean,
 /**
  * Harness/observation failure, not a program exit status or stderr bytes.
  */

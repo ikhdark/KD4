@@ -7,16 +7,14 @@ use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
-use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::ApiPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::protocol::v2::legacy_sandbox::LegacySandboxPolicy;
+use crate::protocol::v2::client_sandbox::ClientSandboxPolicy;
 use super::history::*;
-use super::instruction_source_path_uris;
 use super::super::ActivePermissionProfile;
 use super::super::ApprovalsReviewer;
 use super::super::AskForApproval;
@@ -94,14 +92,13 @@ pub struct ThreadForkResponse {
     pub model_provider: String,
     pub service_tier: Option<String>,
     pub cwd: AbsolutePathBuf,
-    /// Thread-scoped runtime workspace roots used to materialize
-    /// `:workspace_roots`.
+    /// Thread-scoped runtime workspace roots.
     #[experimental("thread/fork.runtimeWorkspaceRoots")]
     #[serde(default)]
     pub runtime_workspace_roots: Vec<AbsolutePathBuf>,
     /// Environment-native paths to instruction source files currently loaded for this thread.
     #[serde(default)]
-    pub instruction_sources: Vec<LegacyAppPathString>,
+    pub instruction_sources: Vec<ApiPathString>,
     #[experimental(nested)]
     pub approval_policy: AskForApproval,
     /// Reviewer currently used for approval requests on this thread.
@@ -109,7 +106,7 @@ pub struct ThreadForkResponse {
     pub approvals_reviewer: ApprovalsReviewer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub sandbox: Option<LegacySandboxPolicy>,
+    pub sandbox: Option<ClientSandboxPolicy>,
     /// Effective permission profile. KD4 rejects profiles requiring sandbox isolation.
     pub permission_profile: PermissionProfile,
     /// Named or implicit built-in profile that produced the active
@@ -117,11 +114,4 @@ pub struct ThreadForkResponse {
     #[serde(default)]
     pub active_permission_profile: Option<ActivePermissionProfile>,
     pub reasoning_effort: Option<ReasoningEffort>,
-}
-
-impl ThreadForkResponse {
-    /// Parses valid absolute instruction source paths and omits malformed legacy values.
-    pub fn instruction_source_path_uris(&self) -> Vec<PathUri> {
-        instruction_source_path_uris(&self.instruction_sources)
-    }
 }

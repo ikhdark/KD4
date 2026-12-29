@@ -6,7 +6,7 @@ import type { RateLimitSnapshot } from "./RateLimitSnapshot";
 
 export type GetAccountRateLimitsResponse = {
 /**
- * Backward-compatible single-bucket view; mirrors the historical payload.
+ * The bucket the account is charged in first.
  */
 rateLimits: RateLimitSnapshot,
 /**

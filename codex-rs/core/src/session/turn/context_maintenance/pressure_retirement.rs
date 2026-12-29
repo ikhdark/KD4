@@ -185,7 +185,6 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         turn_context,
         PressureRetirementTrigger::ContextLimit,
         projected_pressure.is_some(),
-        CONTEXT_PRESSURE_KEPT_GENERATIONS,
     );
     let status = match projected_pressure {
         Some(pressure) => {

@@ -107,11 +107,10 @@ impl OmittedLineSpan {
         }
     }
 
-    pub(super) fn marker(&self, total: usize, artifact_id: Option<&str>) -> String {
+    pub(super) fn marker(&self, total: usize) -> String {
         let Self { first, last, partial } = self;
-        let (separator, id) = artifact_id.map_or(("", ""), |id| ("; artifact_id=", id));
         format!(
-            "\n{OMITTED_LINES_START}{first}-{last} of {total}{}{separator}{id}]\n",
+            "\n{OMITTED_LINES_START}{first}-{last} of {total}{}]\n",
             if *partial { "; boundary lines partially retained" } else { "" },
         )
     }
@@ -297,7 +296,7 @@ fn truncate_over_budget_lines_with_markers(
         let markers = source_lines.filter(|_| line_markers).map(|lines| {
             let spans = gaps.map(|gap| lines.omission(content, gap));
             let total = lines.line_count(content);
-            ([spans[0].marker(total, None), spans[1].marker(total, None)], spans)
+            ([spans[0].marker(total), spans[1].marker(total)], spans)
         });
         let [before, after] = markers.as_ref().map_or([BEFORE_MIDDLE, AFTER_MIDDLE], |(text, _)| {
             [text[0].as_str(), text[1].as_str()]
@@ -440,15 +439,6 @@ pub struct LineMarkedTruncation {
     pub omitted_lines: Vec<(usize, usize)>,
     /// Whether the display includes generated line-coordinate markers.
     pub has_line_markers: bool,
-}
-
-impl LineMarkedTruncation {
-    /// The complete first omitted run, even when no marker fits.
-    /// The recovery reader bounds delivery and supplies continuation; clipping
-    /// the known range here would discard the rest of its recovery scope.
-    pub fn first_omitted_line_range(&self) -> Option<(usize, usize)> {
-        self.omitted_lines.first().copied()
-    }
 }
 
 /// Formatted truncation with source-line markers where the budget permits

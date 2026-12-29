@@ -6,19 +6,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 use tokio::time::Instant;
 
-/// Parses delay seconds or an HTTP date without requiring a representable deadline.
-/// Callers capture `now` at receipt and retain their own monotonic receipt time.
-pub fn parse_retry_after_delay(value: &str, now: SystemTime) -> Option<Duration> {
-    let value = value.trim();
-    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        value.parse().ok().map(Duration::from_secs)
-    } else {
-        httpdate::parse_http_date(value)
-            .ok()
-            .map(|date| date.duration_since(now).unwrap_or_default())
-    }
-}
-
 /// The earliest time a server advised making a follow-up request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetryAfter {
@@ -27,11 +14,6 @@ pub struct RetryAfter {
 }
 
 impl RetryAfter {
-    /// Captures an interval measured from receipt of the server's advice.
-    pub fn from_delay(delay: Duration) -> Option<Self> {
-        Instant::now().checked_add(delay).map(Self::at_deadline)
-    }
-
     /// Prefer valid native `retry-after-ms` advice to standard `Retry-After`.
     /// An invalid native value falls back to standard seconds or an HTTP date.
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {

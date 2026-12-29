@@ -95,7 +95,7 @@ impl MaintenanceSchedule {
             scan.record_drained_pages(open.turn);
             task_store_context_error(
                 "wait_agent",
-                "wait_agent could not reread durable typed-task progress after maintenance",
+                "agent_team/wait could not reread durable typed-task progress after maintenance",
                 error,
             )
         })?;

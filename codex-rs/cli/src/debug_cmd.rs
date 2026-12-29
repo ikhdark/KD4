@@ -1,7 +1,6 @@
 mod run_turn;
 
 use clap::Parser;
-use codex_arg0::Arg0DispatchPaths;
 use codex_core::build_models_manager;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
@@ -62,10 +61,8 @@ pub(super) async fn run_debug_prompt_input_command(
     cmd: DebugPromptInputCommand,
     root_config_overrides: CliConfigOverrides,
     root: RootOptions,
-    arg0_paths: Arg0DispatchPaths,
 ) -> anyhow::Result<()> {
-    let loader_overrides =
-        loader_overrides_for_profile(root.shared.config_profile_v2.as_ref()).await?;
+    let loader_overrides = loader_overrides_for_profile(root.shared.config_profile_v2.clone());
     let shared = root.shared;
     let cli_kv_overrides = root_config_overrides
         .parse_overrides()
@@ -76,7 +73,6 @@ pub(super) async fn run_debug_prompt_input_command(
         approval_policy: root.approval_policy.map(Into::into),
         default_permissions: shared.permissions,
         cwd: shared.cwd,
-        codex_self_exe: arg0_paths.codex_self_exe,
         bypass_hook_trust: shared.bypass_hook_trust.then_some(true),
         additional_writable_roots: shared.add_dir,
         ..Default::default()
@@ -107,7 +103,6 @@ pub(super) async fn run_debug_prompt_input_command(
     let prompt_input = codex_core::build_prompt_input(
         config,
         input,
-        /*state_db*/ None,
         user_instructions_provider,
     )
     .await?;
@@ -129,7 +124,7 @@ pub(super) async fn run_debug_models_command(
     let auth_manager = AuthManager::shared_from_config(&config).await;
     let models_manager = build_models_manager(&config, auth_manager);
     let catalog = models_manager
-        .raw_model_catalog(config.http_client_factory())
+        .raw_model_catalog()
         .await?;
 
     use std::io::Write as _;

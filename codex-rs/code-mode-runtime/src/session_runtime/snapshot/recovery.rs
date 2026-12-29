@@ -1,3 +1,5 @@
+//! Reads and validates the durable state when a session opens.
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -17,7 +19,6 @@ use sha2::Sha256;
 use super::CompletedSnapshotEvent;
 use super::DurableState;
 use super::JOURNAL_HEADER;
-use super::JOURNAL_HEADER_V8;
 use super::JOURNAL_VERSION;
 use super::JournalState;
 use super::MAX_DELTA_RECORDS;
@@ -72,10 +73,7 @@ fn frame_payload(frame: &[u8]) -> Result<&[u8], String> {
 
 type LoadedJournal = (Snapshot<Box<RawValue>>, HashMap<String, StoredValue>);
 
-fn load_journal(
-    journal: &[u8],
-    version: u32,
-) -> Result<LoadedJournal, String> {
+fn load_journal(journal: &[u8]) -> Result<LoadedJournal, String> {
     let mut frames = journal.split_inclusive(|byte| *byte == b'\n');
     let checkpoint = frames.next().ok_or("missing journal checkpoint")?;
     let payload = frame_payload(checkpoint)?;
@@ -84,16 +82,14 @@ fn load_journal(
     }
     let mut snapshot: Snapshot<Box<RawValue>> =
         serde_json::from_slice(payload).map_err(|error| error.to_string())?;
-    if snapshot.version != version {
+    if snapshot.version != JOURNAL_VERSION {
         return Err("unsupported journal checkpoint version".into());
     }
     let mut values = restore_checkpoint_values(&mut snapshot)?;
     if !stored_values_with_writes_within_limits(&HashMap::new(), &values) {
         return Err("named-state journal checkpoint exceeds the session storage limit".into());
     }
-    let Some(cells) = snapshot.completed_cells.as_mut() else {
-        return Err("missing completed-cell checkpoint".into());
-    };
+    let cells = &mut snapshot.completed_cells;
     let mut seen = cells.keys().cloned().collect::<HashSet<_>>();
     if cells.len() > TERMINAL_CELL_CACHE_CAPACITY
         || cells.values().any(|event| !matches!(event, CellEvent::Completed { .. } | CellEvent::Terminated { .. }))
@@ -117,14 +113,8 @@ fn load_journal(
         if payload.len() > MAX_SNAPSHOT_BYTES {
             return Err("journal receipt exceeds its byte limit".into());
         }
-        let (record, writes) = if version == 8 {
-            let receipt = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
-            (receipt, BTreeMap::new())
-        } else {
-            let StateRecord { receipt, writes }: StateRecord<CellEvent, Box<RawValue>, Value> =
-                serde_json::from_slice(payload).map_err(|error| error.to_string())?;
-            (receipt, writes)
-        };
+        let StateRecord { receipt: record, writes }: StateRecord<CellEvent, Box<RawValue>, Value> =
+            serde_json::from_slice(payload).map_err(|error| error.to_string())?;
         if snapshot.revision.checked_add(1) != Some(record.revision)
             || cell_id_sequence(&record.cell_id)
                 .is_none_or(|sequence| sequence >= snapshot.next_cell_id)
@@ -205,56 +195,26 @@ impl DurableState {
                 return Err("thread storage was permanently retired".into());
             }
         }
-        let (mut snapshot, replayed_values) = match File::open(&path) {
-            Ok(mut file) => {
+        let (mut snapshot, mut values) = match File::open(&path) {
+            Ok(file) => {
                 if !initial_values.is_empty() {
                     return Err(
                         "existing named-state snapshot cannot replace in-memory values".into(),
                     );
                 }
                 let mut bytes = Vec::new();
-                (&mut file).take(JOURNAL_HEADER.len() as u64)
+                file.take(MAX_JOURNAL_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(|error| error.to_string())?;
-                let version = if bytes == JOURNAL_HEADER {
-                    Some(JOURNAL_VERSION)
-                } else if bytes == JOURNAL_HEADER_V8 {
-                    Some(8)
-                } else {
-                    None
-                };
-                let max_bytes = if version.is_some() {
-                    MAX_JOURNAL_BYTES
-                } else {
-                    MAX_SNAPSHOT_BYTES
-                };
-                file.take((max_bytes + 1 - bytes.len()) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                if let Some(version) = version {
-                    if bytes.len() > MAX_JOURNAL_BYTES {
-                        return Err("named-state journal exceeds its byte limit".into());
-                    }
-                    let (snapshot, values) = load_journal(&bytes[JOURNAL_HEADER.len()..], version)
-                        .map_err(|error| {
-                            format!("named-state journal is invalid; no cell started: {error}")
-                        })?;
-                    (snapshot, Some(values))
-                } else {
-                    if bytes.len() > MAX_SNAPSHOT_BYTES {
-                        return Err("named-state snapshot exceeds its byte limit".into());
-                    }
-                    let snapshot: Snapshot<Box<RawValue>> =
-                        serde_json::from_slice(&bytes).map_err(|error| {
-                            format!("named-state snapshot is invalid; no cell started: {error}")
-                        })?;
-                    if !matches!(snapshot.version, 1..=7) {
-                        return Err(
-                            "unsupported named-state snapshot version; no cell started".into()
-                        );
-                    }
-                    (snapshot, None)
+                if bytes.len() > MAX_JOURNAL_BYTES {
+                    return Err("named-state journal exceeds its byte limit".into());
                 }
+                bytes.strip_prefix(JOURNAL_HEADER)
+                    .ok_or_else(|| "missing journal header".to_string())
+                    .and_then(load_journal)
+                    .map_err(|error| {
+                        format!("named-state journal is invalid; no cell started: {error}")
+                    })?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Snapshot {
                 version: JOURNAL_VERSION,
@@ -262,22 +222,13 @@ impl DurableState {
                 completed_call_id: String::new(),
                 values: BTreeMap::new(),
                 presentations: BTreeMap::new(),
-                completed_cells: Some(BTreeMap::new()),
+                completed_cells: BTreeMap::new(),
                 completed_cell_order: Vec::new(),
                 next_cell_id: 1,
-            }, None),
+            }, HashMap::new()),
             Err(error) => return Err(error.to_string()),
         };
-        let completed_cells = match snapshot.completed_cells.take() {
-            Some(cells) => cells,
-            None if snapshot.version < 7 => BTreeMap::new(),
-            None => {
-                return Err(
-                    "invalid completed-cell snapshot: missing completed_cells; no cell started"
-                        .into(),
-                );
-            }
-        };
+        let completed_cells = std::mem::take(&mut snapshot.completed_cells);
         if completed_cells.len() > TERMINAL_CELL_CACHE_CAPACITY
             || completed_cells.iter().any(|(id, event)| {
                 cell_id_sequence(id).is_none()
@@ -289,13 +240,7 @@ impl DurableState {
         {
             return Err("invalid completed-cell snapshot; no cell started".into());
         }
-        let mut completion_order = std::mem::take(&mut snapshot.completed_cell_order);
-        if snapshot.version < 6 && completion_order.is_empty() {
-            // Legacy snapshots did not record completion chronology. Preserve
-            // their allocation-order fallback, never infer order from map keys.
-            completion_order = completed_cells.keys().cloned().collect();
-            completion_order.sort_by_key(|id| cell_id_sequence(id).unwrap_or(u64::MAX));
-        }
+        let completion_order = std::mem::take(&mut snapshot.completed_cell_order);
         let order_len = completion_order.len();
         let order = completion_order
             .into_iter()
@@ -308,10 +253,6 @@ impl DurableState {
         {
             return Err("invalid completed-cell order; no cell started".into());
         }
-        let mut values = match replayed_values {
-            Some(values) => values,
-            None => restore_checkpoint_values(&mut snapshot)?,
-        };
         values.extend(initial_values);
         if !stored_values_with_writes_within_limits(&HashMap::new(), &values) {
             return Err("named-state snapshot exceeds the session storage limit".into());
@@ -336,7 +277,6 @@ impl DurableState {
                 CompletedSnapshotEvent::new(Arc::new(event), order[&id]).map(|event| (id, event))
             })
             .collect::<Result<_, _>>()?;
-        // Legacy snapshots charged only one of the two retained representations.
         trim_receipts(&mut completed_cells);
         let state = Self {
             path,
@@ -347,8 +287,8 @@ impl DurableState {
             first_cell_id,
             cell_id_limit,
         };
-        // The reservation already requires an atomic checkpoint. Upgrade validated
-        // old state here, and discard any ignored incomplete suffix at the same time.
+        // The reservation requires an atomic checkpoint, which also discards any
+        // ignored incomplete suffix.
         let reservation = state.stage_state(
             snapshot.completed_call_id,
             values.clone(),

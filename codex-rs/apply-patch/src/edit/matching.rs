@@ -89,7 +89,7 @@ fn trailing_blank_as_end_of_file(
         return None;
     }
     // The same text earlier in the file leaves the intended site unknown.
-    if seek_sequence::candidate_starts_at_any_tier(original_lines, &terminal.old_lines, 2).len()
+    if seek_sequence::candidate_starts_at_any_tier(original_lines, &terminal.old_lines).len()
         != 1
     {
         return None;
@@ -471,7 +471,7 @@ impl<'a> ChunkMatcher<'a, '_> {
         let end = start.checked_add(chunk.old_lines.len())?;
         if (chunk.is_end_of_file && end != lines.len())
             || lines.get(start..end)? != chunk.old_lines
-            || seek_sequence::candidate_starts_at_any_tier(lines, std::slice::from_ref(context), 2)
+            || seek_sequence::candidate_starts_at_any_tier(lines, std::slice::from_ref(context))
                 .as_slice() != [anchor_index]
         {
             return None;

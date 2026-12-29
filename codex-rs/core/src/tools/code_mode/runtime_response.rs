@@ -2,6 +2,7 @@
 
 use codex_code_mode::CellId;
 use codex_code_mode::RuntimeResponse;
+use codex_code_mode::command_outcome::CommandOutcome;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_tools::can_request_original_image_detail;
 use serde_json::Value as JsonValue;
@@ -11,6 +12,7 @@ use crate::tools::context::FunctionToolOutput;
 use super::ExecContext;
 use super::VISIBLE_OUTPUT_TRUNCATED_KEY;
 use super::command_control::refresh_ready_command_states;
+use super::command_state::command_owns_work;
 use super::delivery::ValidatedDelivery;
 use super::nested_results::already_shown::reported_failure_ordinal;
 use super::response_projection::format_runtime_response;
@@ -26,7 +28,9 @@ mod plan_status;
 mod preview_deferral;
 mod recovery_directory;
 mod recovery_index;
+mod running_command;
 pub(super) mod retained_results;
+pub(super) mod silent_failures;
 
 pub(super) use lifecycle::bounded_failed_cell_error;
 pub(super) use lifecycle::emit_failed_code_mode_cell_item;
@@ -43,6 +47,7 @@ use effect_notices::push_unsettled_calls;
 use retained_results::RetainedResults;
 use retained_results::collect_retained_results;
 use retained_results::finished_before_check;
+use silent_failures::push_silent_failures;
 
 /// Packaged exec output, the nested call ids it delivered, and the delivery
 /// decision consumed by `attach_delivery`.
@@ -64,7 +69,7 @@ pub(super) async fn handle_runtime_response(
     // Nested tool results have already crossed their owning tool boundary. Keep
     // one coherent, model-safe exec packet here instead of applying the much
     // smaller generic per-tool diagnostic budget a second time.
-    let hard_limit = exec.packet_output_limit().min(context_token_limit);
+    let hard_limit = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL.min(context_token_limit);
     let original_image_detail_supported = can_request_original_image_detail(&exec.turn.model_info);
 
     let cell_id = response.cell_id().as_str();
@@ -177,9 +182,11 @@ pub(super) async fn handle_runtime_response(
     retained.finished_before_check = finished_before_check;
     let directory_identity = retained.directory_identity.take();
     // The script handled what it observed. A cancelled wait observed only an
-    // error, so the owner's settled outcome must still reach the model. Cells
+    // error, so the owner's settled outcome must still reach the model, and so
+    // must a failure the script got as an ordinary value. Cells
     // that keep retained results already carry it in those results.
     if !needs_retained_results {
+        push_silent_failures(&mut packet, &response, &mut post_tool_use_feedback);
         push_unobserved_settlements(&mut packet, &mut post_tool_use_feedback);
     }
     push_unsettled_calls(
@@ -214,6 +221,14 @@ pub(super) async fn handle_runtime_response(
         draft_available = true;
     }
     push_command_notices(&observations, &canonical_states, &mut post_tool_use_feedback);
+    // Nothing of a finished cell still runs: after a lost connection the turn can go on from its
+    // answer as it would have after the complete response.
+    let answer_is_final = completed_cleanly
+        && !observation_failed
+        && packet.owner_observed
+        && packet.unsettled_nested_calls.is_empty()
+        && packet.process_handles.is_empty()
+        && canonical_states.iter().all(|state| CommandOutcome::from_receipt(state).closed());
     let requested = exec.display_token_limit(
         &packet, packet_kind, &canonical_states, completed_cleanly, (max_output_tokens, explicit_limit), hard_limit,
     );
@@ -243,7 +258,8 @@ pub(super) async fn handle_runtime_response(
         // A repeated or restored terminal observation can lack the original
         // dispatch packet. Missing counters are not proof of zero effects.
         packet.owner_observed && packet.nested_calls_admitted == 0,
-        packet.owner_observed && !pending_effects_possible && canonical_states.is_empty()
+        packet.owner_observed && !pending_effects_possible
+            && packet.process_handles.is_empty() && !canonical_states.iter().any(command_owns_work)
             && packet.settled_calls.without_effects + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
     );
     if output.essential_inline.get(VISIBLE_OUTPUT_TRUNCATED_KEY) == Some(&JsonValue::Bool(true))
@@ -258,16 +274,13 @@ pub(super) async fn handle_runtime_response(
     }
     budget.boundary = boundary;
     budget.requested = explicit_limit;
-    budget.configured = exec.turn.config.tool_output_token_limit.and_then(|n| i64::try_from(n).ok());
     exec.turn.turn_timing_state.record_budget_decisions(
         &exec.turn.model_info.slug,
         exec.turn.model_context_window(),
         Some(&completed_cell_id),
         &[budget],
     );
-    // A terminal cell is not proof that nested callbacks or processes settled.
-    // The existing cumulative owner accounting can prove the no-effects case.
-    if completed_cleanly && settled_without_effects
+    if answer_is_final
         && let Some(signal) = output.sampling_request_signal.as_mut()
     {
         signal[super::INTERRUPTION_CHECKPOINT_SIGNAL] = JsonValue::Bool(true);

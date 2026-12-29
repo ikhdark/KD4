@@ -6,9 +6,6 @@ mod git_reads;
 mod output_redirect;
 mod workspace_access;
 
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::path::PathBuf;
 pub use git_reads::command_is_read_only_git;
 pub use git_reads::command_reads_repository_history;
 pub use workspace_access::CommandWorkspaceAccess;
@@ -22,20 +19,13 @@ use output_redirect::shell_filter_tokens;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandMutation {
     ReadOnly,
-    KnownMutation { paths: Option<BTreeSet<PathBuf>> },
+    KnownMutation,
     Uncertain,
 }
 
 impl CommandMutation {
     pub fn may_have_mutated(&self) -> bool {
         !matches!(self, Self::ReadOnly)
-    }
-
-    pub fn paths(&self) -> Option<&BTreeSet<PathBuf>> {
-        match self {
-            Self::KnownMutation { paths } => paths.as_ref(),
-            Self::ReadOnly | Self::Uncertain => None,
-        }
     }
 }
 
@@ -80,7 +70,7 @@ fn contains_shell_syntax(command: &[String]) -> bool {
 
 pub fn script_is_read_only(script: &str) -> bool {
     let bash = ["bash".to_string(), "-lc".to_string(), script.to_string()];
-    if command_mutation(&bash, None) == CommandMutation::ReadOnly {
+    if command_mutation(&bash) == CommandMutation::ReadOnly {
         return true;
     }
     let powershell = [
@@ -89,16 +79,15 @@ pub fn script_is_read_only(script: &str) -> bool {
         "-Command".to_string(),
         script.to_string(),
     ];
-    command_mutation(&powershell, None) == CommandMutation::ReadOnly
+    command_mutation(&powershell) == CommandMutation::ReadOnly
 }
 
-pub fn command_mutation(command: &[String], cwd: Option<&Path>) -> CommandMutation {
+pub fn command_mutation(command: &[String]) -> CommandMutation {
     if command_workspace_access(command) == CommandWorkspaceAccess::ReadOnly {
         return CommandMutation::ReadOnly;
     }
-    let paths = mutating_command_paths(command, cwd);
-    if paths.is_some() || is_known_mutating_command(command) {
-        CommandMutation::KnownMutation { paths }
+    if is_known_mutating_command(command) {
+        CommandMutation::KnownMutation
     } else {
         CommandMutation::Uncertain
     }
@@ -156,8 +145,11 @@ fn is_known_mutating_argv(command: &[String]) -> bool {
         || matches!(
             unwrapped,
             [first, second, ..]
-                if first == "just"
-                    && matches!(second.as_str(), "fix" | "fix-lane" | "fix-workspace" | "fmt")
+                if command_basename(first) == "just"
+                    && (matches!(
+                        second.as_str(),
+                        "write-config-schema" | "write-hooks-schema"
+                    ) || (second == "fmt-full" && !unwrapped.iter().any(|token| token == "--check")))
         )
     {
         return true;
@@ -234,53 +226,6 @@ fn is_known_mutating_program(program: &str) -> bool {
     )
 }
 
-fn mutating_command_paths(command: &[String], cwd: Option<&Path>) -> Option<BTreeSet<PathBuf>> {
-    // Windows exec wraps every command as `pwsh -Command <script>`; without
-    // unwrapping, no wrapped mutator could ever report exact paths.
-    if let Some(script_argv) = simple_wrapped_script_argv(command) {
-        return mutating_command_paths(&script_argv, cwd);
-    }
-    let program = command.first()?.to_ascii_lowercase();
-    let program = command_basename(&program);
-    let args = &command[1..];
-    if args.iter().any(|arg| {
-        arg.contains(['*', '?', '|', '>', '<', ';', '&', '$', '`']) || arg.starts_with('@')
-    }) {
-        return None;
-    }
-
-    let operands = match program {
-        "touch" | "truncate" | "mkdir" | "md" | "rmdir" | "rd" | "rm" | "del" | "erase" => {
-            simple_path_operands(args)?
-        }
-        "cp" | "mv" => {
-            let paths = simple_path_operands(args)?;
-            (paths.len() >= 2).then_some(paths)?
-        }
-        "chmod" | "chown" | "chgrp" => {
-            let operands = simple_path_operands(args)?;
-            (operands.len() >= 2).then(|| operands.into_iter().skip(1).collect())?
-        }
-        // rustfmt can recursively rewrite out-of-line modules, including ones
-        // discovered through configuration. Its argv is not an exact write set.
-        "rustfmt" => return None,
-        "prettier" if !args.iter().any(|arg| arg == "--check") => simple_path_operands(args)?,
-        _ => return None,
-    };
-    let paths = operands
-        .into_iter()
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                Some(path)
-            } else {
-                cwd.map(|cwd| cwd.join(path))
-            }
-        })
-        .collect::<Option<BTreeSet<_>>>()?;
-    (!paths.is_empty()).then_some(paths)
-}
-
 /// Additional spellings for rechecking already-observed files, not a write set
 /// or authority to open an operand. Keep structured argv boundaries intact.
 pub fn wrapped_source_hints(command: &[String]) -> Vec<String> {
@@ -330,33 +275,6 @@ fn simple_wrapped_script_argv(command: &[String]) -> Option<Vec<String>> {
         .collect::<Vec<_>>();
     // A nested wrapper is not one plain command.
     (!argv.is_empty() && simple_wrapped_script_argv(&argv).is_none()).then_some(argv)
-}
-
-fn simple_path_operands(args: &[String]) -> Option<Vec<String>> {
-    let mut operands = Vec::new();
-    let mut options_ended = false;
-    for arg in args {
-        if !options_ended && arg == "--" {
-            options_ended = true;
-        } else if !options_ended && arg.starts_with('-') {
-            if !matches!(
-                arg.as_str(),
-                "-f" | "--force"
-                    | "-r"
-                    | "-R"
-                    | "--recursive"
-                    | "-p"
-                    | "--parents"
-                    | "-v"
-                    | "--verbose"
-            ) {
-                return None;
-            }
-        } else {
-            operands.push(arg.clone());
-        }
-    }
-    Some(operands)
 }
 
 fn normalized_command_tokens(command: &[String]) -> Vec<String> {

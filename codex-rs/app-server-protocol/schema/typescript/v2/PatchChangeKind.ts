@@ -5,7 +5,7 @@ import type { PathUri } from "../PathUri";
 
 export type PatchChangeKind = { "type": "add" } | { "type": "delete" } | { "type": "update",
 /**
- * Legacy display spelling of the rename destination, or null for an in-place update.
+ * Display spelling of the rename destination, or null for an in-place update.
  */
 move_path: string | null,
 /**

@@ -31,7 +31,7 @@ pub(super) fn is_home_bookkeeping(
     if !kind.is_symlink() {
         return Ok(lock_directory && kind.is_dir());
     }
-    // Regular loose configuration-named files retain legacy handling. Only
+    // A regular file with a configuration name is scanned like any other. Only
     // recognized bookkeeping redirects may bypass the direct-path check; a
     // wrong-kind target can still be an export tree or a loose rollout.
     let config = matches!(name, "config.toml" | "auth.json" | ".env" | POLICY_FILE);
@@ -111,7 +111,7 @@ pub(super) fn is_home_database_file(path: &Path, name: &OsStr) -> io::Result<boo
     let Some(kind) = name.to_str().and_then(home_database_kind) else {
         return Ok(false);
     };
-    // A loose legacy rollout can have an unconventional name, even a database
+    // A loose rollout can have an unconventional name, even a database
     // name. Skip regular files only with positive evidence of the binary format.
     let mut header = [0; 32];
     let (mut file, metadata) = codex_file_system::open_regular_file_for_read(path)?;

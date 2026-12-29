@@ -14,6 +14,7 @@ use codex_tools::CanonicalToolResult;
 use crate::FunctionCallError;
 
 use super::acquisition::ReadOrigin;
+use super::acquisition::SourceOwner;
 use super::arguments::ReadFileArgs;
 use super::budget::ReadBudget;
 use super::external_html::RenderedFrom;
@@ -34,7 +35,7 @@ impl SourceRead {
         let origin = &self.origin;
         origin.module_resolution.is_none() && origin.git_source.is_none()
             && origin.decoded_source.is_none() && self.rendered_from.is_none()
-            && !origin.environment_id.starts_with("host-")
+            && origin.owner == SourceOwner::Workspace
     }
 }
 
@@ -61,7 +62,7 @@ pub(super) async fn select_source(
     let expected_hash = args.if_source_hash.clone();
     let decoded_hash = origin.decoded_source.as_ref().map(|source| source.sha256.clone());
     let observer = codex_turn_timing::structural_observer_for_source(
-        &origin.resolved_path, &origin.environment_id, &origin.canonical_uri,
+        &origin.resolved_path, origin.owner.id(), &origin.canonical_uri,
     );
     let (canonical, total_lines, rendered_from, selected) = tokio::task::spawn_blocking(move || observer.enter(|| {
         let mut contents = contents;

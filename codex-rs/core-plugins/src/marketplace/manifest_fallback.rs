@@ -67,7 +67,7 @@ impl MarketplacePluginManifestFallback {
     pub(super) fn parse_for_listing(&self) -> Option<crate::manifest::PluginManifest> {
         // Materialized sources have no plugin root before install. Interpret the parsed catalog
         // metadata against a host-native synthetic root, then omit path-bearing fields.
-        let plugin_root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let plugin_root = Path::new(r"C:\");
         let mut manifest = self.parse_for_plugin_root(plugin_root)?;
         manifest.paths = crate::manifest::PluginManifestPaths {
             mcp_servers: None,

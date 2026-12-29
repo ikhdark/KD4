@@ -225,7 +225,7 @@
     "processId": {
       "allOf": [
         {
-          "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+          "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write` and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
           "type": [
             "string",
             "null"

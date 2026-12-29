@@ -3,7 +3,6 @@
 use crate::session::InputQueueActivity;
 use codex_agent_task_store::WakeEventId;
 use codex_agent_task_store::WakeRead;
-use codex_agent_task_store::WakeReadStatus;
 use tokio::time::Instant;
 
 pub(super) struct AgentWaitInput<'a> {
@@ -22,6 +21,15 @@ impl AgentWaitInput<'_> {
             .map(input_outcome)
     }
 
+    /// New user input. Mail does not end a wait for selected targets.
+    pub(super) async fn steered(&mut self) {
+        while self.current().await != Some(WaitOutcome::Steered) {
+            if self.receiver.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     pub(super) async fn next(&mut self) -> WaitOutcome {
         input_outcome(
             self.session
@@ -36,28 +44,22 @@ fn input_outcome(activity: InputQueueActivity) -> WaitOutcome {
     match activity {
         InputQueueActivity::Mailbox => WaitOutcome::MailboxActivity,
         InputQueueActivity::Steer => WaitOutcome::Steered,
-        InputQueueActivity::InternalCompletion => WaitOutcome::DeferredCompletion,
     }
 }
 
 fn input_only_read(cursor: Option<WakeEventId>) -> WakeRead {
     WakeRead {
-        status: WakeReadStatus::Unknown,
-        reason: None,
         updated_agents: Vec::new(),
         latest_event_id: cursor,
         lost_to_retention_count: 0,
         remaining_count: 0,
         truncated_count: 0,
-        timed_out: false,
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WaitOutcome {
     MailboxActivity,
-    /// A deferred MCP result is queued for the next request.
-    DeferredCompletion,
     DurableActivity,
     MaintenanceActivity,
     Steered,
@@ -96,10 +98,7 @@ pub(super) async fn read_wake_events(
                 .read_wake_events(root_session_id.to_string(), cursor)
                 .await
         }
-        _ => Ok(WakeRead {
-            status: WakeReadStatus::NoStream,
-            ..input_only_read(cursor)
-        }),
+        _ => Ok(input_only_read(cursor)),
     }
 }
 

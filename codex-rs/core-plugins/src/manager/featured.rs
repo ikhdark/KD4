@@ -12,7 +12,7 @@ use crate::chatgpt_account_scope;
 use crate::manager::PluginsConfigInput;
 use crate::manager::PluginsManager;
 use crate::manager::remote_plugin_service_config;
-use crate::remote_legacy::RemotePluginFetchError;
+use crate::remote_featured::RemotePluginFetchError;
 
 const FEATURED_PLUGIN_IDS_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_secs(60 * 60 * 3);
@@ -116,7 +116,7 @@ impl PluginsManager {
             if let Some(ids) = self.cached_featured_plugin_ids(&cache_key) {
                 return Ok(ids);
             }
-            match crate::remote_legacy::fetch_remote_featured_plugin_ids(
+            match crate::remote_featured::fetch_remote_featured_plugin_ids(
                 &remote_plugin_service_config(config),
                 auth,
                 self.restriction_product,

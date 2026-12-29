@@ -108,7 +108,7 @@ async fn list_threads_db_matching(
     let anchor = cursor_to_anchor(cursor);
     let allowed_sources: Vec<String> = allowed_sources
         .iter()
-        .flat_map(codex_state::thread_metadata_codec::source_filter_values)
+        .map(codex_state::thread_metadata_codec::encode)
         .collect();
     let normalized_cwd_filters = cwd_filters.map(|filters| {
         filters

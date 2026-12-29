@@ -2,20 +2,21 @@
 
 use std::collections::HashMap;
 
+use codex_utils_pty::environment_receipt::LaunchEnvironment;
+use codex_utils_pty::environment_receipt::LauncherKind;
+
 use super::UnifiedExecRequest;
 
 pub(super) fn describe_launch(
     req: &UnifiedExecRequest,
     env: &HashMap<String, String>,
     command: &[String],
-) -> codex_utils_pty::environment_receipt::LaunchEnvironment {
-    let mut environment_receipt = codex_utils_pty::environment_receipt::LaunchEnvironment::new(
-        req.turn_environment.environment_id.clone(),
+) -> LaunchEnvironment {
+    let mut environment_receipt = LaunchEnvironment::new(
         req.cwd.to_string(),
         if req.shell_wrapper_is_owned && req.command.first().zip(command.first()).is_some_and(|(requested, program)| {
             std::path::Path::new(requested) == std::path::Path::new(program)
-        }) { "shell_launcher" } else { "direct_executable" }.into(),
-        "prepared_launch_environment".into(),
+        }) { LauncherKind::ShellLauncher } else { LauncherKind::DirectExecutable },
         req.explicit_env_overrides.keys().map(|name| {
             let value = codex_utils_pty::environment_receipt::prepared_environment_value(env, name)
                 .map(str::to_owned);

@@ -9,7 +9,7 @@ use super::open_lock_file;
 use super::open_rollout_lock_file;
 use super::path;
 use super::plain_rollout_path;
-use crate::compression::representation_identity::rollout_files_same_identity;
+use crate::compression::representation_identity::open_regular_rollout_identity_file;
 use crate::compression::representation_identity::open_rollout_duplicate;
 pub(super) use crate::compression::representation_identity::readers_have_identical_bytes;
 use crate::compression::representation_identity::remove_owned_rollout_file;
@@ -206,7 +206,6 @@ pub async fn move_rollout_to_directory_with_owner(
     .map_err(io::Error::other)?
 }
 
-#[cfg(windows)]
 fn move_rollout_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -232,37 +231,16 @@ fn move_rollout_no_replace(source: &Path, destination: &Path) -> io::Result<()> 
     }
 }
 
-#[cfg(not(windows))]
-fn move_rollout_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    std::fs::hard_link(source, destination)?;
-    std::fs::remove_file(source)
-}
-
-/// Restore a validated stage without clobbering another copy. An interrupted
-/// older hard-link restore may leave both names bound to the same file.
+/// Restore a validated stage without clobbering another copy.
 pub fn restore_staged_rollout_no_replace(stage: &Path, original: &Path) -> io::Result<()> {
-    if !rollout_files_same_identity(stage, stage)? {
-        return Err(io::Error::other("staged rollout identity changed; evidence retained"));
-    }
-    #[cfg(windows)]
-    let result = move_rollout_no_replace(stage, original);
-    #[cfg(not(windows))]
-    let result = std::fs::hard_link(stage, original);
-    match result {
-        #[cfg(windows)]
-        Ok(()) => return Ok(()),
-        #[cfg(not(windows))]
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    if !rollout_files_same_identity(stage, original)? {
-        return Err(io::Error::new(
+    open_regular_rollout_identity_file(stage)?;
+    move_rollout_no_replace(stage, original).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => io::Error::new(
             io::ErrorKind::AlreadyExists,
             "rollout restore conflict; both files retained",
-        ));
-    }
-    std::fs::remove_file(stage)
+        ),
+        _ => error,
+    })
 }
 
 fn rollout_without_name() -> io::Error {

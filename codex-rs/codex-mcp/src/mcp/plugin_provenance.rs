@@ -1,7 +1,6 @@
 //! Owns which plugin supplied an MCP server.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use codex_config::McpServerConfig;
 
@@ -11,7 +10,6 @@ use super::McpConfig;
 pub struct ToolPluginProvenance {
     plugin_display_names_by_mcp_server_name: HashMap<String, Vec<String>>,
     plugin_ids_by_mcp_server_name: HashMap<String, String>,
-    selected_plugin_mcp_server_names: HashSet<String>,
     workspace_access: Option<tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
 }
 
@@ -27,8 +25,7 @@ impl ToolPluginProvenance {
 
     pub(crate) fn admits(&self, server: &str) -> bool {
         self.workspace_access.as_ref().is_none_or(|access| access.borrow().enabled)
-            || (!self.plugin_ids_by_mcp_server_name.contains_key(server)
-                && !self.is_selected_plugin_mcp_server(server))
+            || !self.plugin_ids_by_mcp_server_name.contains_key(server)
     }
 
     pub fn plugin_display_names_for_mcp_server_name(&self, server_name: &str) -> &[String] {
@@ -42,10 +39,6 @@ impl ToolPluginProvenance {
         self.plugin_ids_by_mcp_server_name
             .get(server_name)
             .map(String::as_str)
-    }
-
-    pub(crate) fn is_selected_plugin_mcp_server(&self, server_name: &str) -> bool {
-        self.selected_plugin_mcp_server_names.contains(server_name)
     }
 
     fn from_config(config: &McpConfig) -> Self {
@@ -70,16 +63,6 @@ impl ToolPluginProvenance {
                 .plugin_ids_by_mcp_server_name
                 .insert(server_name.to_owned(), attribution.plugin_id().to_string());
         }
-        tool_plugin_provenance
-            .selected_plugin_mcp_server_names
-            .extend(
-                config
-                    .mcp_server_catalog
-                    .selected_plugin_server_names()
-                    .filter(|name| includes(name))
-                    .map(str::to_string),
-            );
-
         tool_plugin_provenance
     }
 }

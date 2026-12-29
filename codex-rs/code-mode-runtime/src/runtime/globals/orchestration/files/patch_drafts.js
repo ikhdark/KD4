@@ -1,53 +1,7 @@
-// Stage guarded drafts, publish once, and preserve the native receipt for raw callers.
-const draftKeyExpected = "expected a new draft key";
-const draftKeyTaken = "draft key already taken";
+// Publish a guarded plan once, and keep a recoverable draft when it was refused without effects.
 const pendingAddGuidance = "If absence must be checked, await verify_paths_absent(paths) for 1–32 local draft.add paths at a time; do not infer absence from a failed read. This does not refresh guards or authorize a retry.";
 
-function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuilder, prepareReview) {
-  Object.defineProperty(globalThis, "stage_patch_plan", {
-    value: async function stage_patch_plan(key, options, priorKey) {
-      if (typeof key !== "string" || !key || load(key) !== undefined)
-        throw new TypeError(draftKeyExpected);
-      let plan;
-      if (priorKey === undefined) {
-        plan = (await planBuilder.prepare(options)).draft;
-      } else {
-        const kinds = ["guard", "update", "replace", "add", "remove"];
-        const prior = fileOptions("prior draft", load(priorKey), kinds);
-        const additions = fileOptions("patch draft", options, kinds);
-        const combined = {};
-        let count = 0;
-        for (const kind of kinds) {
-          const rows = additions[kind] === undefined ? [] : additions[kind];
-          if (!Array.isArray(rows) || !Array.isArray(prior[kind]) || prior[kind].some(row => !Array.isArray(row)))
-            throw new TypeError("expected patch arrays and a complete guarded prior draft");
-          if (kind !== "guard") count += rows.length;
-          combined[kind] = prior[kind].concat(rows);
-        }
-        if (!count) throw new TypeError("expected at least one appended edit");
-        plan = (await planBuilder.prepare(combined)).draft;
-      }
-      if (load(key) !== undefined) throw new Error(draftKeyTaken);
-      store(key, plan);
-      const claims = Object.create(null);
-      for (const kind of ["update","replace","add","remove"]) {
-        for (const [path,hash,start,end] of plan[kind])
-          (claims[path] ??= []).push({kind, base:kind==="add"?null:hash,
-            range:kind==="update"?[start,end]:null});
-      }
-      let notice = {};
-      const ledger = resolveNativeTool("workspace_ledger");
-      if (ledger) {
-        try {
-          const advisory = await ledger({claims});
-          if (advisory.workspace_activity) notice.workspace_activity = advisory.workspace_activity;
-        } catch { notice.claim_unavailable = true; }
-      }
-      return {draft_key:key, published:false, ...notice,
-        rows:Object.fromEntries(Object.entries(plan).map(([kind, rows]) => [kind, rows.length]))};
-    },
-  });
-
+function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareReview) {
   // Hooks can rewrite the patch, including the path at a given ordinal.
   // Require the native request comparison or an independently bound URI.
   // Later chained guards describe in-memory results, not disk.
@@ -66,7 +20,7 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
       const hunk = rows.find(r => r.hunk !== undefined)?.hunk;
       const uris = new Set();
       for (const item of originals.values()) {
-        if (item.env === patch.environment_id && (item.path === path || item.relative === path) &&
+        if ((item.path === path || item.relative === path) &&
             rows.some(r => r.expected === item.sha)) uris.add(item.uri);
       }
       const sameSource = uri => uris.size === 1 && uris.has(uri);
@@ -107,14 +61,7 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
     }
   };
 
-  const publish = async ({body, draft, updateOrdinals}) => {
-    const patch = retainRefusal(await apply(body), draft, updateOrdinals);
-    registerCommandEvidence.rememberOwnEdits(patch);
-    return patch;
-  };
-  // Even hidden properties would invalidate native receipt comparison. Keep the
-  // completed observation tied to that exact object, never to a later read.
-  const automaticReviews = new WeakMap();
+  const publish = async ({body, draft, updateOrdinals}) => retainRefusal(await apply(body), draft, updateOrdinals);
   Object.defineProperty(globalThis, "apply_patch_plan", {
     value: async function apply_patch_plan(options, before = undefined) {
       const automatic = arguments.length === 1;
@@ -123,13 +70,8 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
       if (!verify || (automatic && patch.success !== true)) return patch;
       if (patch.success !== true) return {patch, review:refusedReview(patch), exact_postimages:false};
       const result = await verify(patch);
-      if (!automatic) return {patch, ...result};
-      automaticReviews.set(patch, result);
-      return patch;
+      return automatic ? patch : {patch, ...result};
     },
-  });
-  Object.defineProperty(globalThis.apply_patch_plan, "review", {
-    value:patch => automaticReviews.get(patch),
   });
   // Scratch ownership and compensation bind their own write receipts before
   // any fallible follow-up. Do not interpose a full text read on those paths.

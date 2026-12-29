@@ -192,22 +192,6 @@ pub(crate) fn scope_for_event(event_name: HookEventName) -> HookScope {
     }
 }
 
-pub(crate) fn hook_execution_mode_label(mode: HookExecutionMode) -> &'static str {
-    match mode {
-        HookExecutionMode::Sync => "sync",
-        HookExecutionMode::Async => "async",
-    }
-}
-
-pub(crate) fn hook_handler_type_label(handler_type: HookHandlerType) -> &'static str {
-    match handler_type {
-        HookHandlerType::Command => "command",
-        HookHandlerType::Prompt => "prompt",
-        HookHandlerType::Agent => "agent",
-        HookHandlerType::McpTool => "mcp_tool",
-    }
-}
-
 pub(crate) fn hook_scope_label(scope: HookScope) -> &'static str {
     match scope {
         HookScope::Thread => "thread",

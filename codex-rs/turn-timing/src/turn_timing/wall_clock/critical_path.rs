@@ -337,7 +337,7 @@ pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, 
     for operation in &ops.tools {
         if matches!(
             operation.call.outcome.as_deref().and_then(ToolDispatchOutcome::from_wire),
-            Some(ToolDispatchOutcome::Failed | ToolDispatchOutcome::Failure | ToolDispatchOutcome::Error)
+            Some(ToolDispatchOutcome::Failure)
         ) {
             owners.insert(operation.call.execution_id.0.clone());
             failures.extend(operation.envelope);

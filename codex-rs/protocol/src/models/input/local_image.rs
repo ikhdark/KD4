@@ -98,11 +98,9 @@ pub fn local_image_content_items_with_label_number(
     match load_for_prompt_bytes(path, file_bytes, mode) {
         Ok(image) => local_image_content_items(path, image.into_data_url(), label_number, detail),
         Err(err) => match &err {
-            ImageProcessingError::Read { .. }
-            | ImageProcessingError::Encode { .. }
+            ImageProcessingError::Encode { .. }
             | ImageProcessingError::InvalidDataUrl { .. }
             | ImageProcessingError::InvalidResizeLimits
-            | ImageProcessingError::InvalidRegion { .. }
             | ImageProcessingError::ImageTooLarge { .. } => {
                 vec![local_image_error_placeholder(path, &err)]
             }

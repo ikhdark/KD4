@@ -144,25 +144,6 @@ pub(crate) fn git_marketplace_source_identity(
     serde_json::to_string(&("git", source, ref_name, sparse_paths)).map_err(|err| err.to_string())
 }
 
-/// Older plugin publications store the marketplace identity before source and
-/// sparse-path normalization. Compare it without rewriting the publication.
-pub(crate) fn recorded_git_marketplace_source_matches(recorded: &str, expected: &str) -> bool {
-    if !recorded.starts_with("[\"git\",") || !expected.starts_with("[\"git\",") {
-        return false;
-    }
-    let Ok(("git", source, ref_name, mut sparse_paths)) =
-        serde_json::from_str::<(&str, String, Option<String>, Vec<String>)>(recorded)
-    else {
-        return false;
-    };
-    let Ok((url, ref_name)) = canonicalize_configured_git_source(&source, ref_name) else {
-        return false;
-    };
-    canonicalize_git_sparse_paths(&mut sparse_paths);
-    git_marketplace_source_identity(&url, ref_name.as_deref(), &sparse_paths)
-        .is_ok_and(|identity| identity == expected)
-}
-
 impl InstalledMarketplaceMetadata {
     pub(crate) fn matches(&self, marketplace: &ConfiguredGitMarketplace, revision: &str) -> bool {
         let (source, ref_name) = marketplace.git_source();

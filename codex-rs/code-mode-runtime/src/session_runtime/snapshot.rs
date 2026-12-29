@@ -1,3 +1,5 @@
+//! Owns the durable form of a session's stored values and cell results.
+
 mod recovery;
 
 use std::collections::BTreeMap;
@@ -31,10 +33,8 @@ const VALUE_NOT_SERIALIZED: &str = "stored value has no serialized representatio
 
 const MAX_SNAPSHOT_BYTES: usize =
     MAX_SESSION_STORED_VALUE_BYTES + crate::runtime::MAX_BUFFERED_OUTPUT_BYTES + 128 * 1024;
-const JOURNAL_HEADER_V8: &[u8] = b"KD4-CODE-MODE-STATE-8\n";
 const JOURNAL_HEADER: &[u8] = b"KD4-CODE-MODE-STATE-9\n";
 const JOURNAL_VERSION: u32 = 9;
-const _: () = assert!(JOURNAL_HEADER.len() == JOURNAL_HEADER_V8.len());
 const FRAME_OVERHEAD: usize = 66; // SHA-256 hex, space, and LF
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_SNAPSHOT_BYTES + 256 * 1024;
 const MAX_DELTA_RECORDS: usize = 256;
@@ -49,23 +49,10 @@ struct Snapshot<V, E = CellEvent, P = Value> {
     values: BTreeMap<String, V>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     presentations: BTreeMap<String, P>,
-    #[serde(default, deserialize_with = "deserialize_completed_cells")]
-    completed_cells: Option<BTreeMap<String, E>>,
+    completed_cells: BTreeMap<String, E>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     completed_cell_order: Vec<String>,
-    #[serde(default)]
     next_cell_id: u64,
-}
-
-// Only a missing field should become None. Explicit null must still fail as a map.
-fn deserialize_completed_cells<'de, D, E>(
-    deserializer: D,
-) -> Result<Option<BTreeMap<String, E>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    E: Deserialize<'de>,
-{
-    BTreeMap::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -397,12 +384,10 @@ impl DurableState {
                         .ok_or_else(|| VALUE_NOT_SERIALIZED.to_string())
                 })
                 .collect::<Result<BTreeMap<_, _>, _>>()?,
-            completed_cells: Some(
-                completed_cells
-                    .iter()
-                    .map(|(id, event)| (id.clone(), event.serialized.as_ref()))
-                    .collect(),
-            ),
+            completed_cells: completed_cells
+                .iter()
+                .map(|(id, event)| (id.clone(), event.serialized.as_ref()))
+                .collect(),
             completed_cell_order,
             next_cell_id: self.cell_id_limit,
         };

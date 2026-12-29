@@ -129,7 +129,7 @@ impl RolloutWireFormat {
         let parsed = serde::Deserializer::deserialize_map(&mut parser, &mut header)
             .and_then(|()| parser.end());
         if let Err(error) = parsed {
-            // Malformed JSON, including a torn tail, remains a recoverable gap
+            // Malformed JSON remains a recoverable gap
             // unless its prefix already identifies an unsupported record.
             return if error.is_io() {
                 Err(error.into())
@@ -173,7 +173,6 @@ pub(crate) fn rollout_record_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
             br#","turn_id":""#.as_slice(),
             br#","sampling_request_id":""#.as_slice(),
             br#","physical_attempt_id":""#.as_slice(),
-            br#","parent_mcp_startup_attempt_id":""#.as_slice(),
         ] {
             if origin.starts_with(key) {
                 (_, origin) = take_string_field(origin, key)?;
@@ -193,13 +192,18 @@ pub(crate) fn take_string_field<'a>(input: &'a [u8], key: &[u8]) -> Option<(&'a 
         .then_some((value, &rest[end + 1..]))
 }
 
+/// Whether an unterminated last line is a fragment of a record. Its writer stopped
+/// inside the append, so the record was never written: readers end before the line and
+/// the next append removes it. A complete record that lacks only its line ending counts.
+pub(crate) fn is_unwritten_tail(line: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(line).is_err()
+}
+
 /// Converts one raw JSONL record, without its line ending, into text.
 ///
-/// Records are written as complete UTF-8 lines, but a process killed mid-append can
-/// tear the last one inside a multi-byte character, and the next append then
-/// terminates that fragment in place. Emit a non-JSON record for invalid UTF-8 so
-/// callers count and skip it without losing later records. Lossy decoding could
-/// instead turn corrupted bytes inside a JSON string into apparently valid evidence.
+/// Emit a non-JSON record for invalid UTF-8 so callers count and skip it without
+/// losing later records. Lossy decoding could instead turn corrupted bytes inside a
+/// JSON string into apparently valid evidence.
 pub(crate) fn decode_rollout_line(mut line: Vec<u8>) -> String {
     if line.last() == Some(&b'\n') {
         line.pop();

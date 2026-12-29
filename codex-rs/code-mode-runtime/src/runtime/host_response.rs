@@ -31,6 +31,11 @@ pub(in crate::runtime) fn resolve_tool_response(
     if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
         state.causal.result_received();
     }
+    if let Some(result) = response.as_ref().ok().or(completed_result.as_ref())
+        && let Some(state) = scope.get_slot::<RuntimeState>()
+    {
+        crate::runtime::own_edits::note_own_patch(state, &tool_name, result);
+    }
     let transport_success = response.is_ok();
     let completed_after_deadline = completed_result.is_some();
     tracing::info!(
@@ -53,8 +58,8 @@ pub(in crate::runtime) fn resolve_tool_response(
             let value = crate::runtime::value::error_value(&mut tc, &error_text);
             if let Some(result) = completed_result {
                 // A late receipt is not evidence of rollback. Keep exact
-                // completed evidence on the same canonical Error.results path
-                // used by graph recovery, without reporting timely success.
+                // completed evidence on the canonical Error.results path,
+                // without reporting timely success.
                 let results = serde_json::json!({"completed": {
                     "status": crate::runtime::receipt_status::BatchStatus::Rejected, "value": result,
                     "reason": COMPLETED_AFTER_DEADLINE, "retry_safe": false
@@ -100,39 +105,4 @@ pub(in crate::runtime) fn resolve_tool_response(
         ToolResponseSettlement::Failed
     };
     Ok(Some((id, outcome)))
-}
-
-pub(in crate::runtime) fn resolve_notification_response(
-    scope: &mut v8::PinScope<'_, '_>,
-    id: &str,
-    response: Result<(), String>,
-) -> Result<(), String> {
-    let resolver = {
-        let state = scope
-            .get_slot_mut::<RuntimeState>()
-            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
-        state.pending_notifications.remove(id)
-    }
-    .ok_or_else(|| format!("unknown notification `{id}`"))?;
-
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    let resolver = v8::Local::new(&tc, &resolver);
-    match response {
-        Ok(()) => {
-            let value = v8::undefined(&tc);
-            resolver.resolve(&tc, value.into());
-        }
-        Err(error_text) => {
-            let value = crate::runtime::value::error_value(&mut tc, &error_text);
-            resolver.reject(&tc, value);
-        }
-    }
-    if tc.has_caught() {
-        return Err(tc
-            .exception()
-            .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| crate::runtime::value::UNKNOWN_EXCEPTION.to_string()));
-    }
-    Ok(())
 }

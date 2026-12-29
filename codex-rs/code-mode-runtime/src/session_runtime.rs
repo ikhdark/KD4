@@ -1,3 +1,5 @@
+//! Owns the cells, stored values and replayable results of one session.
+
 mod cell_host;
 mod contract;
 mod snapshot;
@@ -49,7 +51,7 @@ use crate::runtime::StoredValue;
 const PERSISTENCE_NOT_ENABLED: &str =
     "Named-state persistence was not enabled: existing values or active cells must be preserved. This cell runs with in-memory state only; it is not durable across restart.";
 const DURABLE_CELL_IDS_OVERLAP: &str =
-    "durable cell IDs overlap cells already observed in this runtime; enable persistence before starting cells; no live state was replaced";
+    "the saved state holds cell IDs this runtime already used, so it was not loaded and live values are unchanged; to run without the saved state start the cell with // @exec: {\"persist\": false}";
 
 type RuntimeEventFuture = Pin<Box<dyn Future<Output = Result<CellEvent, Error>> + Send + 'static>>;
 type CachedToolCatalog = (
@@ -111,12 +113,8 @@ struct Inner<D: SessionRuntimeDelegate> {
 // Snapshot counters remain monotonic across restarts, while the incarnation
 // makes even non-durable handles unambiguous across independent runtimes.
 fn cell_id_sequence(id: &str) -> Option<u64> {
-    let sequence = if let Some((namespace, sequence)) = id.split_once('/') {
-        uuid::Uuid::parse_str(namespace).ok()?;
-        sequence
-    } else {
-        id // Legacy snapshots used bare numeric identifiers.
-    };
+    let (namespace, sequence) = id.split_once('/')?;
+    uuid::Uuid::parse_str(namespace).ok()?;
     sequence.parse().ok()
 }
 
@@ -208,11 +206,11 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
         &self,
         cell_id: &CellId,
         mode: ObserveMode,
-        release: Option<CancellationToken>,
+        release: CancellationToken,
     ) -> Result<PendingEvent, Error> {
         let handle = self.inner.cells.lock().await.get(cell_id).cloned();
         let Some(handle) = handle else {
-            return self.cached_terminal_observation(cell_id, release, true).await;
+            return self.cached_terminal_observation(cell_id, Some(release), true).await;
         };
         let runtime = self.observer();
         let cell_id = cell_id.clone();
@@ -221,8 +219,8 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
             event: Box::pin(async move {
                 match observation.await {
                     Err(CellError::Closed) => {
-                        runtime.wait_terminal_transfer(&handle, &cell_id, release.as_ref()).await?;
-                        runtime.cached_terminal_observation(&cell_id, release, true)
+                        runtime.wait_terminal_transfer(&handle, &cell_id, Some(&release)).await?;
+                        runtime.cached_terminal_observation(&cell_id, Some(release), true)
                             .await?.event().await
                     }
                     result => result.map_err(|error| actor_error(&cell_id, error)),
@@ -382,9 +380,8 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let allocated_before = self.inner.next_cell_id.load(Ordering::Acquire);
             if completed.iter().any(|(id, _)| {
-                // Modern identities are scoped by incarnation, not merely by
-                // their suffix. Keep conservative overlap checks for legacy IDs.
-                let same_namespace = id.split_once('/').is_none_or(|(namespace, _)| {
+                // Identities are scoped by incarnation, not merely by their suffix.
+                let same_namespace = id.split_once('/').is_some_and(|(namespace, _)| {
                     uuid::Uuid::parse_str(namespace).ok() == Some(self.inner.cell_id_namespace)
                 });
                 same_namespace && cell_id_sequence(id).is_some_and(|id| id < allocated_before)

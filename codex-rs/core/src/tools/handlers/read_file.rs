@@ -13,10 +13,11 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
 const MAX_FILE_MIB: usize = 8;
-const MAX_FILE_BYTES: usize = MAX_FILE_MIB * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = MAX_FILE_MIB * 1024 * 1024;
 
 use acquisition::AcquiredSource;
 use acquisition::Acquisition;
+use acquisition::SourceOwner;
 use acquisition::acquire_source;
 use admission::admit_request;
 use budget::choose_budget;
@@ -41,7 +42,6 @@ mod delivery_signal;
 mod environment;
 mod external_html;
 mod failed_read;
-mod fixture;
 mod historical;
 /// Text of an HTML document: block structure as lines, markup removed.
 mod html_text;
@@ -72,8 +72,7 @@ pub(crate) use arguments::validate_read_file_arguments;
 use crate::tools::handlers::read_file::external_html::html_outside_workspace;
 use crate::tools::handlers::function_arguments_required;
 pub(crate) use crate::tools::handlers::read_file::source_fingerprint::current_file_fingerprint;
-pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation_source_bytes;
-pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation_source_fingerprint;
+pub(crate) use crate::tools::handlers::read_file::source_fingerprint::current_source_bytes;
 pub(super) use crate::tools::handlers::read_file::source_inspection::attach_source_inspection_evidence;
 pub(super) use crate::tools::handlers::read_file::source_inspection::completed_source_inspection_evidence;
 pub(super) use crate::tools::handlers::read_file::native_read::canonical_range;
@@ -107,7 +106,6 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 return Err(FunctionCallError::RespondToModel(function_arguments_required("read_file")));
             };
             let mut args = parse_read_file_arguments(arguments)?;
-            let confined = args.confined();
             let script_consumer = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
             admit_request(&invocation, &args, script_consumer)?;
             let turn = &invocation.step_context.turn;
@@ -119,10 +117,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if invocation.cancellation_token.is_cancelled() {
                 return Err(read_cancelled());
             }
-            if !origin.from_fixture && origin.git_source.is_none() {
+            if origin.owner == SourceOwner::Workspace && origin.git_source.is_none() {
                 invocation.session.services.agents_md_manager.note_read(
-                    &turn.config, &invocation.step_context.environments,
-                    &origin.environment_id, &origin.resolved_path,
+                    &turn.config, &invocation.step_context.environments, &origin.resolved_path,
                 );
             }
             let explicit_selection = args.selectors.is_some();
@@ -130,25 +127,24 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             // and styles otherwise fill each page and are replayed by every
             // later request, and single-line documents leave no lines to page
             // by. Workspace files and explicit selections keep exact bytes.
-            let render_html = !origin.from_fixture && !explicit_selection
+            let render_html = origin.owner == SourceOwner::Workspace && !explicit_selection
                 && origin.decoded_source.is_none()
                 && origin.git_source.is_none()
                 && source_inspection.is_none()
-                && html_outside_workspace(&invocation, &origin.environment_id, &origin.resolved_path);
+                && html_outside_workspace(&invocation, &origin.resolved_path);
             // Display-sized continuations remain useful for direct model reads.
             // Script selection itself uses a fixed byte cap, not this budget.
             let budget = choose_budget(
                 &invocation,
                 script_consumer,
                 turn,
-                &origin.environment_id,
+                origin.owner,
                 explicit_selection,
             )
             .await;
             let (source, selected) = select_source(contents, origin, budget, &mut args, render_html).await?;
             let origin = &source.origin;
-            let workspace_activity = if !confined && origin.environment_id == "local" && args.revision.is_none()
-                && turn.file_system_sandbox_policy().has_full_disk_read_access() {
+            let workspace_activity = if origin.owner == SourceOwner::Workspace && args.revision.is_none() {
                 super::workspace::read_activity(turn.config.codex_home.as_path(),
                     std::path::Path::new(&origin.resolved_path), &invocation.session.thread_id.to_string()).await
             } else { None };
@@ -161,10 +157,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             // Explicit selections retain the existing immutable-snapshot contract.
             // Complete default reads stay inline; omitted bytes need one durable
             // snapshot, but selecting them never rereads the file just written.
-            // Fixture results are inline only: never consult or populate session storage.
-            let retained = if !origin.from_fixture
-                && (explicit_selection || selected.continuation.is_some() || source_inspection.is_some())
-            {
+            let retained = if explicit_selection || selected.continuation.is_some() || source_inspection.is_some() {
                 retain_snapshot(&invocation, &source.canonical).await
             } else {
                 RetainedSnapshot::default()
@@ -173,7 +166,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 &invocation, &args, &source, selected, retained, workspace_activity, inspection_proof_error,
             )?;
             fit_projection(&mut packet, &source, &invocation).await?;
-            settle_recovery(&mut packet, origin.from_fixture);
+            settle_recovery(&mut packet);
             // No inspection credit or history mutation for a packet the final
             // guard would reject. Extremely small budgets can fit no envelope.
             if !script_consumer {
@@ -184,14 +177,14 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             }
             packet.publish_retained_identity();
             // Ordinary snapshot follow-ups can resolve aliases or reopen by
-            // path. Confined reads only offer evidence from the pinned handle.
-            let ordinary_snapshot = !confined && origin.module_resolution.is_none() && !origin.from_fixture && source_inspection.is_none()
+            // path.
+            let ordinary_snapshot = origin.module_resolution.is_none() && source_inspection.is_none()
                 && packet.projected.get("inspection_proof_error").is_none()
                 && origin.git_source.is_none()
                 && origin.decoded_source.is_none()
-                && !origin.environment_id.starts_with("host-");
+                && origin.owner == SourceOwner::Workspace;
             record_source_inspection(&mut packet, &source, source_inspection, &invocation).await;
-            let DeliverySignal { signal, complete_obligation_read } =
+            let DeliverySignal { signal, complete_read } =
                 delivery_signal(&invocation, &args, &source, &mut packet, ordinary_snapshot);
             let successful = packet.successful;
             let mut output = JsonToolOutput::with_success(packet.output, Some(successful))
@@ -207,7 +200,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if ordinary_snapshot && successful
                 && let Some(uri) = output.value()["canonical_uri"].as_str()
             {
-                record_delivered_read(&invocation, &args, &source, uri, complete_obligation_read).await;
+                record_delivered_read(&invocation, &source, uri, complete_read);
             }
             Ok(boxed_tool_output(output))
         };

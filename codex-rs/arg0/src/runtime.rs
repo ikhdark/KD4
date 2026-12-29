@@ -1,7 +1,4 @@
 use std::future::Future;
-use std::path::PathBuf;
-
-use crate::Arg0DispatchPaths;
 
 const TOKIO_WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 // Tokio performs Windows child-pipe reads on this runtime's blocking pool, so
@@ -10,12 +7,11 @@ const TOKIO_WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 // 256 live children leave no thread for file or configuration work and every
 // request waits until a child writes or exits. Idle threads cost address space
 // (the stack is only reserved), not committed memory.
-#[cfg(windows)]
 const TOKIO_MAX_BLOCKING_THREADS: usize = 4096;
 
-pub(super) fn run<F, Fut>(main_fn: F, current_exe: Option<PathBuf>) -> anyhow::Result<()>
+pub(super) fn run<F, Fut>(main_fn: F) -> anyhow::Result<()>
 where
-    F: FnOnce(Arg0DispatchPaths) -> Fut + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = anyhow::Result<()>>,
 {
     // Regular invocation. Run the async entry point on a thread with the same
@@ -29,12 +25,7 @@ where
             match std::panic::catch_unwind(build_runtime) {
                 Ok(Ok(runtime)) => {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        runtime.block_on(async move {
-                            main_fn(Arg0DispatchPaths {
-                                codex_self_exe: current_exe,
-                            })
-                            .await
-                        })
+                        runtime.block_on(async move { main_fn().await })
                     }));
                     let _ = main_result_tx.send(result);
                     // Keep custody on this thread; a bounded wait on the caller
@@ -166,7 +157,6 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     builder.thread_stack_size(TOKIO_WORKER_STACK_SIZE_BYTES);
-    #[cfg(windows)]
     builder.max_blocking_threads(TOKIO_MAX_BLOCKING_THREADS);
     Ok(builder.build()?)
 }

@@ -34,7 +34,6 @@ codex-app-server-protocol-types = { workspace = true }
 codex-app-server-transport = { workspace = true }
 codex-rollout = { workspace = true }
 codex-state = { workspace = true }
-codex-utils-absolute-path = { workspace = true }
 codex-utils-build-info = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 futures = { workspace = true }

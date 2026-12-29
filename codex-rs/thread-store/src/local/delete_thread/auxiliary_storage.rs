@@ -8,13 +8,10 @@ pub fn thread_mailbox_path(home: &Path, id: codex_protocol::ThreadId) -> PathBuf
     home.join("agent-mailbox").join(format!("{id}.json"))
 }
 
-fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 7] {
+fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 5] {
     [
         PathBuf::from("tool-history").join(format!("{id}.json")),
         PathBuf::from("tool-history").join(format!("{id}.journal.jsonl")),
-        // Retire files from older versions even though nothing writes them any longer.
-        PathBuf::from("tool-history").join(format!("{id}.attempts")),
-        PathBuf::from("tool-history").join(format!("{id}.attempts-migration")),
         PathBuf::from("command-execution-cache").join(format!("{id}.json")),
         PathBuf::from("code-mode-state").join(format!("{id}.json")),
         thread_mailbox_path(Path::new(""), id),

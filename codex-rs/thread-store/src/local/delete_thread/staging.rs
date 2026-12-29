@@ -317,17 +317,6 @@ pub(super) async fn stage_thread_deletes_prepared<'a>(
                     files.retirement_pending = true;
                 }
             }
-            #[cfg(not(windows))]
-            if !original_paths.is_empty() {
-                // The portable restore uses hard links. Verify each source can
-                // link into the stage before hiding any canonical rollout.
-                let probe = tempfile::tempdir_in(&codex_home).map_err(delete_recovery_error)?;
-                let target = probe.path().join("link");
-                for (_, source) in &original_paths {
-                    std::fs::hard_link(source, &target).map_err(delete_recovery_error)?;
-                    std::fs::remove_file(&target).map_err(delete_recovery_error)?;
-                }
-            }
             for (thread_id, original_path) in original_paths {
                 let relative = original_path
                     .strip_prefix(&canonical_home)

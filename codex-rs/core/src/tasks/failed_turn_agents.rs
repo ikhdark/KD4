@@ -81,19 +81,15 @@ async fn collect_child_outcomes<F: Future<Output = codex_protocol::error::Result
 }
 
 /// Failures after which a turn's agents are still interrupted: the turn
-/// worker itself broke, the sandbox failed, or the provider refused the
-/// request. A refused request also carries policy refusals (`invalid_prompt`,
-/// `bio_policy`, `content_policy_violation`) that this client cannot tell
-/// apart from other rejected requests. Every other failure leaves them running.
+/// worker itself broke, or the provider refused the request. A refused request
+/// also carries policy refusals (`invalid_prompt`, `bio_policy`,
+/// `content_policy_violation`) that this client cannot tell apart from other
+/// rejected requests. Every other failure leaves them running.
 pub(super) fn failed_turn_stops_agents(error: &ErrorEvent, outcome: &TurnTerminalOutcome) -> bool {
     matches!(outcome, TurnTerminalOutcome::WorkerJoinFailed(_))
         || matches!(
             error.codex_error_info,
-            Some(
-                CodexErrorInfo::CyberPolicy
-                    | CodexErrorInfo::SandboxError
-                    | CodexErrorInfo::BadRequest
-            )
+            Some(CodexErrorInfo::CyberPolicy | CodexErrorInfo::BadRequest)
         )
 }
 
@@ -325,7 +321,7 @@ impl Session {
             deadline,
             control.list_turn_owned_agent_subtree(self.thread_id, turn_id),
         );
-        // Exact follow-ups don't depend on graph I/O. A slow or failed legacy
+        // Exact follow-ups don't depend on graph I/O. A slow or failed
         // discovery must not consume their delivery budget.
         let exact_delivery = collect_child_outcomes(
             exact.keys().copied().collect(),

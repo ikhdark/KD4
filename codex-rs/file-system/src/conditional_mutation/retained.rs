@@ -24,15 +24,13 @@ use super::preimage_matches;
 use super::retry_transient_denial;
 
 /// Identity of an actual deleted object, not a byte-copy rollback preimage.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetainedFile {
     pub path: PathBuf,
     pub(super) identity: RetainedFileIdentity,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "format", rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RetainedFileIdentity {
     FileIdInfoV2 { volume: u64, id: [u8; 16] },
     FatIndexV2 { volume: u32, index: u64 },
@@ -56,8 +54,8 @@ pub(super) fn retained_identity(file: &File) -> io::Result<RetainedFileIdentity>
     }
 
     let handle = file.as_raw_handle() as HANDLE;
-    // Only fall back where the legacy index identifies the file on this volume.
-    // In particular, ReFS cannot safely use the legacy 64-bit field.
+    // Only fall back where the 64-bit index identifies the file on this volume.
+    // In particular, ReFS cannot safely use the 64-bit field.
     let mut filesystem = [0u16; 32];
     // SAFETY: The filesystem-name output is writable; all other outputs are optional.
     if unsafe {

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codex_shell_command::validation::cargo_option;
+use codex_shell_command::launch::cargo_option;
 
 use super::configuration::ConfigInputs;
 use super::configuration::ConfigReadBudget;

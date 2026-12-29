@@ -8,16 +8,6 @@ use schemars::JsonSchema;
 // producers can continue adding producer-specific extension records.
 #[allow(dead_code)]
 #[derive(JsonSchema)]
-#[serde(untagged)]
-pub(super) enum TurnTimingMeasurementEvidenceSchema {
-    Versioned(TurnTimingMeasurementEvidenceV1Schema),
-    // Older archive-only profiles were emitted without an envelope version.
-    Archive(TurnTimingLegacyArchiveEvidenceSchema),
-    ProcessWait(TurnTimingLegacyProcessWaitEvidenceSchema),
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TurnTimingMeasurementEvidenceV1Schema {
     #[schemars(range(min = 1, max = 1))]
@@ -28,22 +18,6 @@ pub(super) struct TurnTimingMeasurementEvidenceV1Schema {
     budget_decisions: Option<TurnTimingEvidenceInventorySchema<BTreeMap<String, serde_json::Value>>>,
     tool_timing_overflow: Option<BTreeMap<String, serde_json::Value>>,
     process_wait_attribution: Option<BTreeMap<String, serde_json::Value>>,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TurnTimingLegacyArchiveEvidenceSchema {
-    schema_version: Option<()>,
-    tool_timing_overflow: BTreeMap<String, serde_json::Value>,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TurnTimingLegacyProcessWaitEvidenceSchema {
-    schema_version: Option<()>,
-    process_wait_attribution: BTreeMap<String, serde_json::Value>,
 }
 
 #[allow(dead_code)]

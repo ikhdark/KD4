@@ -61,53 +61,6 @@ pub(super) fn checked_answer_callback(
     }
 }
 
-/// `console.log(...)` and its siblings forward to `text(...)`, joining every
-/// argument with one space the way a terminal would. Scripts written for Node
-/// then produce model-visible output instead of a `console is not defined`
-/// failure that costs a whole model round.
-pub(super) fn console_log_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    if skip_output_conversion(scope, args.get(0)) {
-        return;
-    }
-    let mut output = String::new();
-    let mut attribution = OutputAttribution::default();
-    for index in 0..args.length() {
-        if index != 0 {
-            if output.len() >= super::value::MAX_PAYLOAD_BYTES {
-                throw_type_error(scope, &super::value::payload_limit_error(super::value::MAX_PAYLOAD_BYTES));
-                return;
-            }
-            output.push(' ');
-        }
-        let offset = output.len();
-        let remaining = super::value::MAX_PAYLOAD_BYTES.saturating_sub(offset);
-        let mut argument_attribution = OutputAttribution::default();
-        match super::value::serialize_console_text(
-            scope,
-            args.get(index),
-            remaining,
-            &mut argument_attribution,
-        ) {
-            Ok(text) => {
-                output.push_str(&text);
-                append_console_attribution(&mut attribution, argument_attribution, offset);
-            }
-            Err(error_text) => {
-                throw_type_error(scope, &error_text);
-                return;
-            }
-        }
-    }
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
-        state.emit_output(text_content_item(output, attribution));
-    }
-    retval.set(v8::undefined(scope).into());
-}
-
 fn text_content_item(text: String, attribution: OutputAttribution) -> FunctionCallOutputContentItem {
     if attribution.source_frames.is_empty() && attribution.search_records.is_empty() {
         FunctionCallOutputContentItem::InputText { text }
@@ -116,38 +69,11 @@ fn text_content_item(text: String, attribution: OutputAttribution) -> FunctionCa
     }
 }
 
-fn append_console_attribution(
-    output: &mut OutputAttribution,
-    argument: OutputAttribution,
-    offset: usize,
-) {
-    const MAX_RECORDS: usize = 256;
-    let frames_left = MAX_RECORDS.saturating_sub(output.source_frames.len());
-    output.source_frames.extend(
-        argument.source_frames.into_iter().take(frames_left).map(|mut frame| {
-            frame.label_start += offset;
-            frame.body_start += offset;
-            frame.body_end += offset;
-            frame
-        }),
-    );
-    let records_left = MAX_RECORDS.saturating_sub(output.search_records.len());
-    output.search_records.extend(
-        argument.search_records.into_iter().take(records_left).map(|mut record| {
-            record.start += offset;
-            record.end += offset;
-            record
-        }),
-    );
-}
-
 fn skip_output_conversion(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> bool {
-    if scope.is_execution_terminating()
-        || scope.get_slot::<RuntimeState>().is_some_and(|state| state.exit_requested)
-    {
+    if scope.is_execution_terminating() {
         return true;
     }
     let bytes = v8::Local::<v8::String>::try_from(value)

@@ -16,11 +16,9 @@ workspace = true
 codex-code-mode-protocol = { workspace = true }
 codex-protocol = { workspace = true }
 codex-utils-pty = { workspace = true }
-futures = { workspace = true }
+futures = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 which = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }

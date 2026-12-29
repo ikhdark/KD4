@@ -77,7 +77,6 @@ impl TurnExecutionControl {
         &mut self,
         evidence: &Value,
         artifact_id: Option<&str>,
-        _mutation_revision: u64,
     ) -> Option<SourceDelivery> {
         let source = CoverageSource::from_evidence(evidence)?;
         let identity = evidence.get("identity")?;

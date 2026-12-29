@@ -16,7 +16,7 @@ pub fn skipped_hidden_rg_directories_with_cancellation(
     cancellation: CancellationToken,
 ) -> Vec<PathBuf> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
-    let Some(argv) = codex_shell_command::validation::standalone_argv(script) else {
+    let Some(argv) = codex_shell_command::launch::standalone_argv(script) else {
         return Vec::new();
     };
     if !argv.first().is_some_and(|program| is_rg_program(program)) {

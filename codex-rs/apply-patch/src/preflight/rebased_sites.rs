@@ -111,7 +111,7 @@ fn chunk_without_unique_site(source: &str, chunks: &[UpdateFileChunk]) -> Option
                 .cloned()
                 .collect::<Vec<_>>();
             !site.is_empty()
-                && seek_sequence::candidate_starts_at_any_tier(&lines, &site, 2).len() != 1
+                && seek_sequence::candidate_starts_at_any_tier(&lines, &site).len() != 1
         })
         .map(|index| index + 1)
 }

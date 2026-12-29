@@ -21,12 +21,12 @@ use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
 use crate::oauth_login::DEFAULT_ISSUER;
 use crate::oauth_login::TOKEN_ENDPOINT_PATH;
-use crate::outbound_proxy::AuthRouteConfig;
 use crate::token_data::IdTokenInfo;
 use crate::token_data::access_token_expiration;
 use crate::token_data::parse_chatgpt_jwt_claims;
 
 pub const REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR: &str = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const REFRESH_TOKEN_EXPIRED_MESSAGE: &str = "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.";
 const REFRESH_TOKEN_REUSED_MESSAGE: &str = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
@@ -73,11 +73,9 @@ impl From<std::io::Error> for OAuthRefreshRequestError {
 // refresh-token rotation material from incomplete responses.
 pub(super) async fn request_chatgpt_token_refresh(
     refresh_token: String,
-    auth_route_config: &AuthRouteConfig,
     authority: &OAuthRefreshAuthority,
-    timeout: Duration,
 ) -> Result<RefreshResponse, OAuthRefreshRequestError> {
-    let client = crate::default_client::create_default_auth_client_pool(auth_route_config);
+    let client = crate::default_client::create_default_auth_client_pool();
     let refresh_request = RefreshRequest {
         client_id: authority.client_id.clone(),
         grant_type: "refresh_token",
@@ -88,7 +86,7 @@ pub(super) async fn request_chatgpt_token_refresh(
         .post(authority.endpoint.as_str())
         // Bound route resolution, headers and the entire response body. Do not
         // wrap persistence: a received rotating token must still be committed.
-        .timeout(timeout)
+        .timeout(REFRESH_TIMEOUT)
         .header("Content-Type", "application/json")
         .json(&refresh_request)
         .send()

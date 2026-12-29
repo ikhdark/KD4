@@ -312,7 +312,7 @@ impl Writer {
         id: ToolOutputArtifactId,
     ) -> Self {
         let artifact = Arc::new(tokio::sync::Mutex::new(RawOutputArtifact::pending(home, &thread_id)));
-        let task = RawOutputArtifactTask::spawn_pending_with_id(Arc::clone(&artifact), Default::default(), id);
+        let task = RawOutputArtifactTask::spawn_pending_with_id(Arc::clone(&artifact), id);
         Self {
             family, artifact, task, thread_id, turn_id, shared, progress,
             received: 0, retained: 0, bytes: 0, digest: Sha256::new(),

@@ -4,7 +4,6 @@ use starlark::values::list::UnpackList;
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::policy::MatchOptions;
 use crate::policy::Policy;
 use crate::rule::PatternToken;
 use crate::rule::PrefixRule;
@@ -73,11 +72,8 @@ pub(super) fn validate_match_examples(
     rules: &[RuleRef],
     matches: &[Vec<String>],
 ) -> Result<()> {
-    let options = MatchOptions {
-        resolve_host_executables: true,
-    };
     for example in matches {
-        if !policy.visit_matches(example, &options, |_, _| true) {
+        if !policy.visit_matches(example, |_, _| true) {
             return Err(Error::ExampleDidNotMatch {
                 rules: vec![describe_pattern(rules)],
                 examples: vec![describe_list(example, |token| describe_text(token))],
@@ -93,13 +89,9 @@ pub(super) fn validate_not_match_examples(
     policy: &Policy,
     not_matches: &[Vec<String>],
 ) -> Result<()> {
-    let options = MatchOptions {
-        resolve_host_executables: true,
-    };
-
     for example in not_matches {
         let mut first_pattern = None;
-        policy.visit_matches(example, &options, |rule, _| {
+        policy.visit_matches(example, |rule, _| {
             first_pattern = Some(describe_rule_pattern(rule));
             true
         });

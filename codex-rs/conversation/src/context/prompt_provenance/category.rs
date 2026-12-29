@@ -100,7 +100,6 @@ pub(super) fn category_for_stable_kind(kind: StableContextKind) -> PromptContext
             PromptContextCategory::AppDesktop
         }
         StableContextKind::Plugins => PromptContextCategory::Plugins,
-        StableContextKind::RecommendedPlugins => PromptContextCategory::PluginCatalog,
         StableContextKind::Environment | StableContextKind::EnvironmentPermissions => {
             PromptContextCategory::EnvironmentPermissions
         }
@@ -111,7 +110,6 @@ pub(super) fn category_for_stable_kind(kind: StableContextKind) -> PromptContext
         | StableContextKind::Wait
         | StableContextKind::TurnContribution
         | StableContextKind::DynamicHistory
-        | StableContextKind::TaskState
         | StableContextKind::ModelSwitch
         | StableContextKind::Personality
         | StableContextKind::DeveloperInstructions => PromptContextCategory::OtherInjected,

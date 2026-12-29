@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use codex_utils_path_uri::PathUri;
-use codex_utils_pty::process_observation::{ProcessProvenance, ProcessRole};
+use codex_utils_pty::environment_receipt::LauncherKind;
+use codex_utils_pty::process_observation::ProcessRole;
 use codex_verification::reconciliation::matches_resolution;
 
 use crate::session::turn_context::TurnContext;
@@ -10,7 +11,6 @@ use crate::tools::context::ExecCommandToolOutput;
 use super::Observations;
 use super::TurnLedger;
 use super::bounded;
-use super::can_read;
 use super::readback::{composed_operation, observe, postimages};
 
 pub(crate) struct Probe {
@@ -33,9 +33,6 @@ pub(crate) async fn begin_probe(
     cwd: &Path,
     command: &[String],
 ) -> Option<Probe> {
-    if !can_read(turn) {
-        return None;
-    }
     let state = turn.extension_data.get::<TurnLedger>()?;
     let (version, matches, entries) = {
         let pending = state.0.pending();
@@ -101,8 +98,8 @@ impl Probe {
         let (Some(env), Some(image)) = (&start.environment, &start.resolved_executable) else {
             return false;
         };
-        start.provenance == ProcessProvenance::LocalOsCreation && start.os_pid.is_some()
-            && env.launcher_kind == "direct_executable" && env.shell.is_none()
+        start.os_pid.is_some()
+            && env.launcher_kind == LauncherKind::DirectExecutable && env.shell.is_none()
             && PathUri::parse(&env.cwd).ok().and_then(|cwd| cwd.to_abs_path().ok())
                 .is_some_and(|cwd| cwd.as_path() == self.cwd)
             && dunce::simplified(Path::new(image)) == dunce::simplified(&self.program)

@@ -10,10 +10,8 @@ use ts_rs::TS;
 #[ts(export_to = "v2/")]
 pub struct McpServerRefreshResponse {
     /// Identifies this queued batch, not a completed startup. A pending batch
-    /// may be replaced before a thread applies it. Absent on older servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub refresh_id: Option<String>,
+    /// may be replaced before a thread applies it.
+    pub refresh_id: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -32,10 +30,8 @@ pub enum McpServerStartupState {
 pub struct McpServerStatusUpdatedNotification {
     pub thread_id: Option<String>,
     /// Correlates events from one attempt. A recovered connection may emit a
-    /// standalone Ready with a new attempt ID. Absent on older servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub startup_attempt_id: Option<String>,
+    /// standalone Ready with a new attempt ID.
+    pub startup_attempt_id: String,
     /// Explicit queued refresh that initiated this startup, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -59,10 +55,8 @@ pub struct McpServerStartupFailure {
 #[ts(export_to = "v2/")]
 pub struct McpServerStartupCompletedNotification {
     pub thread_id: Option<String>,
-    /// Matches the initial statuses for this attempt; absent on older servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub startup_attempt_id: Option<String>,
+    /// Matches the initial statuses for this attempt.
+    pub startup_attempt_id: String,
     /// Explicit queued refresh that initiated this startup, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

@@ -9,9 +9,7 @@ use std::time::Instant;
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeNestedToolCall;
-use codex_code_mode_protocol::CodeModeSession;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
-use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::DEFAULT_EXEC_YIELD_TIME_MS;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::NestedCancellation;
@@ -71,10 +69,6 @@ impl InProcessCodeModeSession {
         Ok(StartedCell::from_result_future(cell_id, response))
     }
 
-    pub async fn wait(&self, request: WaitRequest) -> Result<WaitOutcome, String> {
-        self.begin_wait(request, None).await.await
-    }
-
     /// Releasing an observer must drain an already-enqueued packet or leave it
     /// with the actor; dropping a cancellation-selected wait cannot do that.
     pub async fn wait_releasable(
@@ -82,14 +76,6 @@ impl InProcessCodeModeSession {
         request: WaitRequest,
         release: CancellationToken,
     ) -> Result<WaitOutcome, String> {
-        self.begin_wait(request, Some(release)).await.await
-    }
-
-    async fn begin_wait(
-        &self,
-        request: WaitRequest,
-        release: Option<CancellationToken>,
-    ) -> CodeModeSessionResultFuture<'static, WaitOutcome> {
         let WaitRequest {
             cell_id,
             yield_time_ms,
@@ -122,41 +108,28 @@ impl InProcessCodeModeSession {
         ) && let Some(recovery) = recovery
         {
             let restore = self.runtime.restore_existing_durable_state(&recovery.path);
-            let restored = if let Some(release) = &release {
-                tokio::select! {
-                    biased;
-                    _ = release.cancelled() => return Box::pin(async { Err(runtime::REQUEST_CANCELLED.into()) }),
-                    restored = restore => restored,
-                }
-            } else {
-                restore.await
-            };
-            if let Err(error) = restored {
-                return Box::pin(async move { Err(error.to_string()) });
+            tokio::select! {
+                biased;
+                _ = release.cancelled() => return Err(runtime::REQUEST_CANCELLED.into()),
+                restored = restore => restored.map_err(|error| error.to_string())?,
             }
             observation = if terminal_only {
                 self.runtime
-                    .recovered_terminal_observation(&runtime_cell_id, release.clone())
+                    .recovered_terminal_observation(&runtime_cell_id, release)
                     .await
             } else {
                 self.runtime
-                    .begin_observe_releasable(&runtime_cell_id, observe_mode_for_yield_time(yield_time_ms), release.clone())
+                    .begin_observe_releasable(&runtime_cell_id, observe_mode_for_yield_time(yield_time_ms), release)
                     .await
             };
         }
         match observation {
-            Ok(pending_event) => Box::pin(async move {
-                wait_outcome(cell_id, pending_event.event().await)
-            }),
+            Ok(pending_event) => wait_outcome(cell_id, pending_event.event().await),
             Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
-                missing_wait(cell_id)
+                Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id)))
             }
-            Err(error) => Box::pin(async move { Err(error.to_string()) }),
+            Err(error) => Err(error.to_string()),
         }
-    }
-
-    pub async fn terminate(&self, cell_id: CellId) -> Result<WaitOutcome, String> {
-        self.terminate_with_interrupt_cause(cell_id, None).await
     }
 
     pub async fn terminate_with_interrupt_cause(
@@ -184,37 +157,6 @@ fn observe_mode_for_yield_time(yield_time_ms: u64) -> runtime::ObserveMode {
         runtime::ObserveMode::Decision
     } else {
         runtime::ObserveMode::YieldAfter(Duration::from_millis(yield_time_ms))
-    }
-}
-
-impl CodeModeSession for InProcessCodeModeSession {
-    fn execute<'a>(
-        &'a self,
-        request: ExecuteRequest,
-    ) -> CodeModeSessionResultFuture<'a, StartedCell> {
-        Box::pin(InProcessCodeModeSession::execute(self, request))
-    }
-
-    fn wait<'a>(&'a self, request: WaitRequest) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
-        Box::pin(InProcessCodeModeSession::wait(self, request))
-    }
-
-    fn terminate<'a>(&'a self, cell_id: CellId) -> CodeModeSessionResultFuture<'a, WaitOutcome> {
-        Box::pin(InProcessCodeModeSession::terminate(self, cell_id))
-    }
-
-    fn terminate_with_interrupt_cause(
-        &self,
-        cell_id: CellId,
-        interrupt_cause: Option<CancellationCause>,
-    ) -> CodeModeSessionResultFuture<'_, WaitOutcome> {
-        Box::pin(InProcessCodeModeSession::terminate_with_interrupt_cause(
-            self, cell_id, interrupt_cause,
-        ))
-    }
-
-    fn shutdown<'a>(&'a self) -> CodeModeSessionResultFuture<'a, ()> {
-        Box::pin(InProcessCodeModeSession::shutdown(self))
     }
 }
 
@@ -246,23 +188,6 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
             .await
     }
 
-    async fn notify(
-        &self,
-        call_id: String,
-        cell_id: runtime::CellId,
-        text: String,
-        cancellation_token: CancellationToken,
-    ) -> Result<(), String> {
-        self.delegate
-            .notify(
-                call_id,
-                protocol_cell_id(&cell_id),
-                text,
-                cancellation_token,
-            )
-            .await
-    }
-
     fn nested_parent_joined(
         &self,
         cell_id: &runtime::CellId,
@@ -285,8 +210,4 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
     fn cell_closed(&self, cell_id: &runtime::CellId) {
         self.delegate.cell_closed(&protocol_cell_id(cell_id));
     }
-}
-
-fn missing_wait(cell_id: CellId) -> CodeModeSessionResultFuture<'static, WaitOutcome> {
-    Box::pin(async move { Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id))) })
 }

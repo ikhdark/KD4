@@ -19,9 +19,9 @@ use crate::tools::handlers::read_tool_output_spec::read_tool_output_output_schem
 const READ_FILE_OUTPUT_RESULTS_DESCRIPTION: &str =
     "Snapshot results are normalized: sorting, merging and deduplication can change order and count. Match echoed selectors and covered ranges, or use selector_bindings.selector_index and resolved_selectors for symbol/enclosing requests. Keep each result bound to its path and source hash; check status and completeness before using content. Sort resolved ranges before multi-range patches and recover only missing selections. Live pages carry each original selector_index and bind to file_revision rather than a snapshot hash.";
 const READ_FILE_OUTPUT_ENVIRONMENT_ID_DESCRIPTION: &str =
-    "Actual resolved execution environment, or host-context for host-owned sources.";
+    "local for files, host-context for host-owned sources.";
 const READ_FILE_OUTPUT_CANONICAL_URI_DESCRIPTION: &str =
-    "Canonical path URI in the resolved environment, or the host-owned locator.";
+    "Canonical path URI, or the host-owned locator.";
 const READ_FILE_OUTPUT_MODULE_RESOLUTION_DESCRIPTION: &str =
     "Verified Rust module declaration file and line, optional re-export site, and existing file. Navigation only; not proof of acquisition at requested_path.";
 const READ_FILE_OUTPUT_SOURCE_ENCODING_DESCRIPTION: &str =
@@ -40,8 +40,6 @@ const READ_FILE_OUTPUT_CLASSIFICATION_DESCRIPTION: &str =
     "Unsupported display text, not a definitive binary verdict. Confidence qualifies the stated classification; invalid UTF-8 alone has low confidence.";
 const READ_FILE_OUTPUT_LITERAL_POSITIONS_DESCRIPTION: &str =
     "Optional diagnostics only on withheld NUL-free UTF-8. Zero-based request indices, exact non-overlapping literal counts from start_byte, bounded half-open original byte spans. Missing selectors have no observation. No text, selection success or inspection credit.";
-const READ_FILE_OUTPUT_INTENT_DESCRIPTION: &str =
-    "Confined unsupported text has no live byte recovery.";
 const READ_FILE_OUTPUT_BINARY_RECOVERY_DESCRIPTION: &str =
     "Bounded original-byte preview recipes (at most 256 raw bytes); reread the current file, not a retained snapshot. Per-result byte-page recipes carry the observed file_revision; snapshot refusal recipes have no live-range revision yet.";
 const READ_FILE_OUTPUT_DATA_HEX_DESCRIPTION: &str =
@@ -51,7 +49,7 @@ const READ_FILE_OUTPUT_SELECTOR_INDEX_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_SNAPSHOT_ORIGINAL_UTF8_DESCRIPTION: &str =
     "The Code Mode preview or full_snapshot represents original filesystem UTF-8 bytes, not decoded or rendered text. Does not certify whole-file delivery; check file_complete or finish immutable recovery.";
 const READ_FILE_OUTPUT_CWD_RELATIVE_PATH_DESCRIPTION: &str =
-    "Exact path below the selected cwd for an absolute Code Mode snapshot. Navigation only, not authority for another read or write.";
+    "Exact path below cwd for an absolute Code Mode snapshot. Navigation only, not authority for another read or write.";
 const READ_FILE_OUTPUT_READBACK_SHA256_DESCRIPTION: &str =
     "Digest of original bytes delivered by a single complete byte range from zero through EOF. Omitted for partial, decoded, rendered, or non-byte selections. The digest alone is not a retention receipt.";
 const READ_FILE_OUTPUT_CLASSIFICATION_SCOPE_DESCRIPTION: &str =
@@ -71,7 +69,7 @@ const READ_FILE_OUTPUT_ARTIFACT_ID_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_CANONICAL_SHA256_DESCRIPTION: &str =
     "SHA-256 of the retained selector snapshot. UTF-16 snapshots contain decoded UTF-8 without the BOM, so this differs from the original-byte source_sha256; omitted from presentation only when identical.";
 const READ_FILE_OUTPUT_DELIVERED_SELECTION_COMPLETE_DESCRIPTION: &str =
-    "Compatibility alias for complete; omitted from model presentation when identical.";
+    "Same meaning as complete; omitted from model presentation when identical.";
 const READ_FILE_OUTPUT_RETAINED_BYTES_DESCRIPTION: &str =
     "Retained source bytes; omitted in presentation only for inline-only reads with no artifact, zero retained bytes and no snapshot error.";
 const READ_FILE_OUTPUT_RETAINED_ARTIFACT_COMPLETE_DESCRIPTION: &str =
@@ -91,7 +89,7 @@ const READ_FILE_OUTPUT_ERROR_PARSE_COMPLETE_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_ENCLOSURE_STATUS_DESCRIPTION: &str =
     "Failed enclosing lookup only. not_found requires a complete index and lookup; it does not establish line delivery.";
 const READ_FILE_OUTPUT_ERROR_SOURCE_SHA256_DESCRIPTION: &str =
-    "Compatibility field for this diagnostic's canonical snapshot hash, not the original UTF-16 byte hash.";
+    "Hash of the canonical snapshot that this diagnostic refers to, not of the original UTF-16 bytes.";
 const READ_FILE_OUTPUT_OMITTED_CANDIDATES_DESCRIPTION: &str =
     "Undelivered candidates, or null if the scan was incomplete.";
 const READ_FILE_OUTPUT_OMITTED_DIAGNOSTICS_DESCRIPTION: &str =
@@ -159,7 +157,6 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
             }
         }
     });
-    output["properties"]["intent"] = json!({"const":super::ReadIntent::Confined, "description":READ_FILE_OUTPUT_INTENT_DESCRIPTION});
     output["properties"]["binary_recovery"] = json!({"type":"array", "minItems":ByteEncoding::ALL.len(), "maxItems":ByteEncoding::ALL.len(),
         "items":{"type":"object", "properties":{"tool":{"const":"read_file"},
             "arguments":{"type":"object", "properties":{
@@ -271,10 +268,8 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
             "description":READ_FILE_OUTPUT_OMITTED_DIAGNOSTICS_DESCRIPTION});
     }
     output["properties"]["delivery_note"] = json!({"type":"string"});
-    // The proof has the same shape as recovery; file reads also advertise the epoch bound.
-    let proof = &mut output["properties"]["criterion_evidence"];
-    proof["description"] = json!(READ_FILE_OUTPUT_SOURCE_INSPECTION_DESCRIPTION);
-    proof["properties"]["evidence_epoch"]["maximum"] = json!(u64::MAX);
+    output["properties"]["criterion_evidence"]["description"] =
+        json!(READ_FILE_OUTPUT_SOURCE_INSPECTION_DESCRIPTION);
     output["properties"]["inspection_proof_error"] = json!({
         "type":"string", "description":READ_FILE_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION
     });
@@ -321,7 +316,6 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
         "else":{"if":{"required":["read_mode"], "properties":{"read_mode":{"const":ReadMode::UnsupportedText}}},
             "then":{"required":["file_bytes","classification","retained_bytes","retained_artifact_complete"],
                 "anyOf":[{"required":["binary_recovery"]},
-                    {"required":["intent","delivery_note"],"properties":{"retained_artifact_complete":{"const":false}}},
                     {"required":["artifact_id","source_sha256","canonical_bytes"],
                         "properties":{"artifact_id":{"type":"string"},"retained_artifact_complete":{"const":true}}}]},
             "else":{"if":{"required":["read_mode"], "properties":{"read_mode":{"const":ReadMode::NotFound}}},

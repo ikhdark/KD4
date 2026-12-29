@@ -143,24 +143,18 @@ pub fn open_guarded_regular_file_for_read(path: &Path) -> io::Result<(File, std:
 fn open_disk_file(path: &Path, not_disk: impl FnOnce() -> io::Error) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
-        options.security_qos_flags(SECURITY_IDENTIFICATION);
-    }
+    options.security_qos_flags(SECURITY_IDENTIFICATION);
     let file = options.open(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
-        use windows_sys::Win32::Storage::FileSystem::GetFileType;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+    use windows_sys::Win32::Storage::FileSystem::GetFileType;
 
-        // SAFETY: `file` owns the handle for the duration of the call.
-        if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
-            return Err(not_disk());
-        }
+    // SAFETY: `file` owns the handle for the duration of the call.
+    if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
+        return Err(not_disk());
     }
     Ok(file)
 }

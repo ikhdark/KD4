@@ -12,17 +12,14 @@ use codex_utils_pty::captured_command::HelperDescendants;
 use codex_utils_pty::captured_command::run_blocking;
 
 use crate::operations::GitCommandControl;
-use crate::operations::run_git_output_with_input;
+use crate::operations::run_git_output;
 
 /// Remove exactly one Git record delimiter, not whitespace in the pathname.
 pub(crate) fn strip_git_line_ending(value: &str) -> &str {
     let Some(line) = value.strip_suffix('\n') else {
         return value;
     };
-    #[cfg(windows)]
     return line.strip_suffix('\r').unwrap_or(line);
-    #[cfg(not(windows))]
-    return line;
 }
 
 pub(crate) fn git_diagnostic(bytes: &[u8]) -> String {
@@ -157,7 +154,7 @@ pub(crate) fn read_git_command_with_input(
 ) -> Result<std::process::Output, String> {
     let command = git_read_command(dir, args, index, config);
     // The shared owner's cancel/timeout text describes working-file writes.
-    let output = run_git_output_with_input(command, limit, control, input)
+    let output = run_git_output(command, limit, control, input)
         .map_err(git_read_control_error)?;
     if crate::info::is_dubious_ownership_stderr(output.status.success(), &output.stderr) {
         return Err(format!(

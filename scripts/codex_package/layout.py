@@ -380,10 +380,7 @@ def validate_pe_targets(
 
 
 def host_can_probe_entrypoint_version(spec: TargetSpec) -> bool:
-    return (
-        os.name == "nt"
-        and HOST_RELEASE_TARGETS.get(normalize_machine(platform.machine())) == spec.target
-    )
+    return HOST_RELEASE_TARGETS.get(normalize_machine(platform.machine())) == spec.target
 
 
 def validate_host_entrypoint_version(

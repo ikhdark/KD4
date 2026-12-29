@@ -48,7 +48,7 @@ fn request_retains_settlement(request: &ClientRequest) -> bool {
             ClientRequest::ConfigValueWrite { .. } | ClientRequest::ConfigBatchWrite { .. }
             | ClientRequest::PluginInstall { .. } | ClientRequest::PluginUninstall { .. }
             | ClientRequest::PluginShareSave { .. }
-            | ClientRequest::PluginShareCheckout { .. } | ClientRequest::PluginShareDelete { .. }
+            | ClientRequest::PluginShareDelete { .. }
             | ClientRequest::MarketplaceAdd { .. } | ClientRequest::MarketplaceRemove { .. }
             | ClientRequest::ThreadStart { .. } | ClientRequest::ThreadFork { .. }
             | ClientRequest::ThreadResume { .. } | ClientRequest::ThreadInjectItems { .. })

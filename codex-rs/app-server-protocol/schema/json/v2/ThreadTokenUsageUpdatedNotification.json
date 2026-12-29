@@ -165,7 +165,7 @@
           "type": "integer"
         },
         "reported_receipts": {
-          "description": "Whole usage objects received. None preserves legacy coverage uncertainty.",
+          "description": "Whole usage objects received. None means their number is unknown.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use codex_protocol::plan_tool::UpdatePlanArgs;
+use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::SessionContextWindow;
 use uuid::Uuid;
 
@@ -10,11 +11,9 @@ use super::super::*;
 use super::source_index::SourceIndex;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ReconstructedWindow {
-    pub(super) number: u64,
-    pub(super) first_id: Option<Uuid>,
-    pub(super) previous_id: Option<Uuid>,
-    pub(super) id: Option<Uuid>,
+pub(in crate::session) struct ReconstructedWindow {
+    pub(in crate::session) number: u64,
+    pub(in crate::session) ids: AutoCompactWindowIds,
 }
 
 #[derive(Debug, Default)]
@@ -80,8 +79,6 @@ pub(super) fn replay_in_reverse<'a>(
     let SourceIndex {
         instruction_turn,
         instruction_starts,
-        validation_checkpoints,
-        review_plan_indexes,
         has_plan_updates,
         has_plan_history,
         ..
@@ -98,9 +95,6 @@ pub(super) fn replay_in_reverse<'a>(
     for (index, item) in rollout_items.iter().enumerate().rev() {
         match item {
             RolloutItem::EventMsg(EventMsg::PlanUpdate(update)) => {
-                if review_plan_indexes.contains(&index) {
-                    continue;
-                }
                 let active_segment =
                     active_segment.get_or_insert_with(ActiveReplaySegment::default);
                 // The newest committed update survives compaction, but belongs
@@ -116,18 +110,8 @@ pub(super) fn replay_in_reverse<'a>(
                     active_segment.get_or_insert_with(ActiveReplaySegment::default);
                 active_segment.history_effect_indexes.push(index);
                 active_segment.world_state_replay.push(item);
-                if active_segment.window.is_none()
-                    && let Some(window_number) = compacted.window_number
-                {
-                    active_segment.window = Some(ReconstructedWindow {
-                        number: window_number,
-                        first_id: compacted.first_window_id.as_deref().and_then(parse_uuid_v7),
-                        previous_id: compacted
-                            .previous_window_id
-                            .as_deref()
-                            .and_then(parse_uuid_v7),
-                        id: compacted.window_id.as_deref().and_then(parse_uuid_v7),
-                    });
+                if active_segment.window.is_none() {
+                    active_segment.window = reconstructed_window_from_checkpoint(compacted);
                 }
                 // Looking backward, compaction clears any older baseline unless a newer
                 // `TurnContextItem` in this same segment has already re-established it.
@@ -156,11 +140,11 @@ pub(super) fn replay_in_reverse<'a>(
                 // Context metadata can attach to a turn without making it
                 // a rollback boundary.
                 if active_segment.turn_id.is_none() {
-                    active_segment.turn_id = ctx.turn_id.clone();
+                    active_segment.turn_id = Some(ctx.turn_id.clone());
                 }
                 if turn_ids_are_compatible(
                     active_segment.turn_id.as_deref(),
-                    ctx.turn_id.as_deref(),
+                    Some(&ctx.turn_id),
                 ) {
                     active_segment.previous_turn_settings = Some(PreviousTurnSettings {
                         model: ctx.model.clone(),
@@ -169,7 +153,7 @@ pub(super) fn replay_in_reverse<'a>(
                     if matches!(
                         active_segment.reference_context_item,
                         TurnReferenceContextItem::NeverSet
-                    ) && !validation_checkpoints.contains(&index) {
+                    ) {
                         active_segment.reference_context_item =
                             if ctx.context_provenance.is_some() {
                                 TurnReferenceContextItem::Latest(Box::new(ctx.clone()))
@@ -330,14 +314,30 @@ fn parse_uuid_v7(value: &str) -> Option<Uuid> {
         .filter(|uuid| uuid.get_version_num() == 7)
 }
 
+fn reconstructed_window_from_checkpoint(checkpoint: &CompactedItem) -> Option<ReconstructedWindow> {
+    Some(ReconstructedWindow {
+        number: checkpoint.window_number,
+        ids: AutoCompactWindowIds {
+            first_window_id: parse_uuid_v7(&checkpoint.first_window_id)?,
+            previous_window_id: checkpoint
+                .previous_window_id
+                .as_deref()
+                .and_then(parse_uuid_v7),
+            window_id: parse_uuid_v7(&checkpoint.window_id)?,
+        },
+    })
+}
+
 pub(super) fn reconstructed_window_from_session_context_window(
     context_window: &SessionContextWindow,
 ) -> Option<ReconstructedWindow> {
     let id = parse_uuid_v7(&context_window.window_id)?;
     Some(ReconstructedWindow {
         number: 0,
-        first_id: Some(id),
-        previous_id: None,
-        id: Some(id),
+        ids: AutoCompactWindowIds {
+            first_window_id: id,
+            previous_window_id: None,
+            window_id: id,
+        },
     })
 }

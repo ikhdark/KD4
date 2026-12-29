@@ -14,7 +14,6 @@ use codex_agent_task_store::Assignment;
 use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
-use codex_agent_task_store::CONCURRENT_DRIFT_REASON;
 use codex_agent_task_store::CapabilityProfile;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::GateKind;
@@ -183,8 +182,6 @@ pub(crate) struct TaskMetrics {
     pub first_pass_acceptance_basis_points: Option<u16>,
     pub final_acceptance_basis_points: u16,
     pub read_scope_overlap: Option<u32>,
-    pub conflicts: u32,
-    pub drift: u32,
     pub review_gate_status: Option<GateStatus>,
     pub corrections: u32,
     pub waivers: u32,
@@ -198,8 +195,6 @@ pub(crate) struct TaskMetricTerminalInput {
     pub acceptance_first_pass_closed: Option<u32>,
     pub acceptance_final_closed: u32,
     pub read_scope_overlap: Option<u32>,
-    pub conflicts: u32,
-    pub drift: u32,
     pub review_gate_status: Option<GateStatus>,
     pub corrections: u32,
     pub waivers: u32,
@@ -536,37 +531,12 @@ fn terminal_input(task: &AgentTask) -> TaskMetricTerminalInput {
         .find(|gate| gate.kind == GateKind::Review)
         .map(|gate| gate.status);
 
-    let conflicts = saturating_u32(
-        task.gates
-            .iter()
-            .filter(|gate| {
-                gate.kind == GateKind::Ownership
-                    && matches!(gate.status, GateStatus::Failed | GateStatus::Violated)
-            })
-            .count(),
-    );
-    let drift = u32::from(task.gates.iter().any(|gate| {
-        if gate.kind != GateKind::Risk || gate.status != GateStatus::Passed {
-            return false;
-        }
-        gate.reason
-            .split("; ")
-            .any(|reason| reason == CONCURRENT_DRIFT_REASON)
-    }));
     let waivers = saturating_u32(
         task.gates
             .iter()
             .filter(|gate| gate.status == GateStatus::Waived)
             .count(),
     );
-    let gate_violations = task
-        .gates
-        .iter()
-        .filter(|gate| gate.status == GateStatus::Violated)
-        .count();
-    let violations = saturating_u32(gate_violations).saturating_add(u32::from(
-        task.current_attempt.state == AttemptState::Violated && gate_violations == 0,
-    ));
 
     TaskMetricTerminalInput {
         acceptance_total,
@@ -575,12 +545,10 @@ fn terminal_input(task: &AgentTask) -> TaskMetricTerminalInput {
         // Concurrent assignments with declared read-scope overlap at admission.
         // This does not measure repeated reads or actual duplication.
         read_scope_overlap: Some(task.assignment.benign_read_overlap_count),
-        conflicts,
-        drift,
         review_gate_status,
         corrections: u32::from(task.current_attempt.ordinal),
         waivers,
-        violations,
+        violations: u32::from(task.current_attempt.state == AttemptState::Violated),
         final_outcome: final_outcome(task),
     }
 }

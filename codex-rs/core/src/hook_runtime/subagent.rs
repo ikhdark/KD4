@@ -29,7 +29,6 @@ pub(super) async fn bind_parent(session: &Session, turn: &TurnContext) {
     let active = parent.active_turn.lock().await;
     let Some(task) = active.as_ref().and_then(|t| t.task.as_ref()) else { return; };
     if task.turn_context.validation_root_turn == turn.validation_root_turn
-        && Arc::ptr_eq(&task.turn_context.full_suite_budget, &turn.full_suite_budget)
         && !task.turn_context.session_source.is_non_root_agent()
     {
         turn.extension_data.insert(Parent {

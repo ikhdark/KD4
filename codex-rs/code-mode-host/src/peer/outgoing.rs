@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use codex_code_mode_protocol::host::DelegateRequest;
 use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::HostToClient;
@@ -91,28 +90,9 @@ impl HostPeer {
 
     pub(super) async fn prepare_data_frame(
         &self,
-        mut message: HostToClient,
+        message: HostToClient,
     ) -> Result<OutgoingFrame, PeerSendError> {
         let slot = self.acquire_data_slot()?;
-        if !self.output_attribution {
-            match &mut message {
-                HostToClient::InitialResponse {
-                    result: WireResult::Ok { value },
-                    ..
-                }
-                | HostToClient::Response {
-                    result: WireResult::Ok {
-                        value: HostResponse::WaitCompleted {
-                            outcome:
-                                WireWaitOutcome::LiveCell(value)
-                                | WireWaitOutcome::MissingCell(value),
-                        },
-                    },
-                    ..
-                } => value.discard_output_attribution(),
-                _ => {}
-            }
-        }
         let budget = self.data_budget(&message);
         if is_small_data_frame(&message) {
             return Self::encode_frame(&message, budget, Some(slot));
@@ -250,16 +230,6 @@ fn is_small_data_frame(message: &HostToClient) -> bool {
         HostToClient::Response { result: WireResult::Err { message }, .. }
         | HostToClient::InitialResponse { result: WireResult::Err { message }, .. } => {
             return message.len() <= INLINE_DATA_STRING_BYTES;
-        }
-        HostToClient::DelegateRequest {
-            session_id,
-            request: DelegateRequest::Notify { call_id, cell_id, text },
-            ..
-        } => {
-            return session_id.as_str().len()
-                .saturating_add(call_id.len())
-                .saturating_add(cell_id.as_str().len())
-                .saturating_add(text.len()) <= INLINE_DATA_STRING_BYTES;
         }
         HostToClient::InitialResponse { result: WireResult::Ok { value }, .. }
         | HostToClient::Response {

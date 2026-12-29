@@ -8,18 +8,17 @@ use super::PlanToolArgs;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use crate::plan_store::repair_rows::quoted_step;
 use crate::plan_store::repair_rows::PlanRepairRows;
 
 const ONE_STEP_IN_PROGRESS: &str =
     "Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows:";
-const STEP_ADDRESSING: &str =
-    "Use step_id for stable addressing. When changing the status of a versioned step, also supply its current expected_step_revisions entry or expected_revision; an unchanged status may be idempotent. No changes were made.";
+const REVISION_NEEDED: &str =
+    "Send the current revision as expected_revision. No changes were made.";
 const STEP_ID_HELP: &str = "use a full ID or a unique prefix of at least 8 characters.";
 const ONE_STEP_IN_PROGRESS_UPDATE: &str =
-    "In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows.";
+    "In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest plan receipt and the submitted set for omitted rows.";
 
 const IN_PROGRESS_CONFLICT: &str =
     "update_plan permits at most one in_progress step at a time; no changes were made.";
@@ -51,7 +50,6 @@ impl PlanStore {
         updates: Vec<PlanStatusUpdate>,
         explanation: Option<String>,
         revision_checked: bool,
-        expected_step_revisions: Option<&BTreeMap<String, u64>>,
         revision: &str,
     ) -> Result<UpdatePlanArgs, String> {
         let current = current.as_ref().ok_or("create a plan before updating statuses")?;
@@ -64,7 +62,7 @@ impl PlanStore {
         // proves an index refers to the plan the caller read.
         if !revision_checked && updates.iter().any(|update| update.index.is_some()) {
             return Err(format!(
-                "index-based status updates require expected_revision once the plan changed since this sampling step began, other than by this step's own status updates; current revision is {revision}. {STEP_ADDRESSING}"
+                "the plan changed since this sampling step began, so an index may name another step; current revision is {revision}. {REVISION_NEEDED}"
             ));
         }
         let mut seen = HashSet::new();
@@ -104,14 +102,13 @@ impl PlanStore {
                             let current_id = lineage.step_id(&item.step);
                             if matches.is_empty() || matches_id(&current_id) {
                                 repair.push_lazy(|| serde_json::json!({
-                                    "index": index, "step_revision": lineage.step_revision(&current_id),
-                                    "step_id": current_id, "step_preview": quoted_step(&item.step),
+                                    "index": index, "step_id": current_id, "step_preview": quoted_step(&item.step),
                                     "status": current.plan[index].status,
                                 }));
                             }
                         }
                         return Err(format!(
-                            "unknown, too short, or ambiguous plan step ID {}; {STEP_ID_HELP} No changes were made. Current repair rows at revision {revision} (consult the latest full_v1 plan receipt for omitted rows): {}",
+                            "unknown, too short, or ambiguous plan step ID {}; {STEP_ID_HELP} No changes were made. Current repair rows at revision {revision} (consult the latest plan receipt for omitted rows): {}",
                             quoted_step(id), serde_json::json!(repair)
                         ));
                     }
@@ -127,16 +124,10 @@ impl PlanStore {
                 .get_mut(index)
                 .ok_or_else(|| format!("plan index {index} is out of range"))?;
             let id = lineage.step_id(&item.step);
-            let version = lineage.step_revision(&id);
-            let expected = expected_step_revisions.and_then(|versions| versions.get(&id));
-            if expected.is_some_and(|expected| *expected != version)
-                || (!revision_checked
-                    && version != 0
-                    && expected.is_none()
-                    && item.status != update.status)
-            {
+            // A step that never changed cannot have been read in another state.
+            if !revision_checked && lineage.step_changed(&id) && item.status != update.status {
                 return Err(format!(
-                    "stale or missing step revision for {id}; current step revision is {version}. Supply expected_step_revisions or expected_revision. No changes were made"
+                    "the plan changed since this sampling step began and step {id} is not in its first state; current revision is {revision}. {REVISION_NEEDED}"
                 ));
             }
             if update.status == StepStatus::InProgress {
@@ -182,7 +173,7 @@ fn in_progress_conflict(
             serde_json::json!({"index": index, "status": status})
         };
         serde_json::json!({
-            "index": index, "step_revision": lineage.step_revision(&id), "step_id": id,
+            "index": index, "step_id": id,
             "step_preview": quoted_step(&item.step), "set_by_this_call": activated.contains(&index),
             "suggested_update": address,
         })

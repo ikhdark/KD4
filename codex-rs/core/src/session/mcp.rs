@@ -1,6 +1,5 @@
 use super::*;
 use crate::mcp::McpRuntimeProjection;
-use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::McpStartupOrigin;
 use codex_protocol::approvals::ElicitationReplyFailure;
 use crate::state::MCP_PROJECTION_GATE_OPEN;
@@ -40,27 +39,22 @@ impl Drop for McpStartupCancellationGuard {
 pub(crate) struct McpServerElicitationOutcome {
     pub(crate) response: Option<ElicitationResponse>,
     pub(crate) failure: Option<ElicitationReplyFailure>,
-    pub(crate) sent: bool,
 }
 
 /// Only the immutable request authority consumed by MCP projection/startup.
 /// Ordinary turns borrow it; out-of-band calls need no synthetic TurnContext.
 struct McpRequestBinding<'a> {
     config: &'a Config,
-    originator: &'a str,
     sub_id: &'a str,
     approval_policy: &'a codex_config::Constrained<AskForApproval>,
-    permission_profile: &'a codex_protocol::models::PermissionProfile,
 }
 
 impl<'a> McpRequestBinding<'a> {
     fn from_turn(turn: &'a TurnContext) -> Self {
         Self {
             config: &turn.config,
-            originator: &turn.originator,
             sub_id: &turn.sub_id,
             approval_policy: &turn.approval_policy,
-            permission_profile: &turn.permission_profile,
         }
     }
 }
@@ -73,32 +67,17 @@ impl Session {
     }
 
     pub(crate) async fn runtime_mcp_config(&self, config: &Config) -> McpConfig {
-        let originator = self.originator().await;
-        let environments = self.services.turn_environments.snapshot().await;
-        let selected_capability_roots = self.resolve_selected_capability_roots_for_step(&environments);
-        self.services
-            .mcp_manager
-            .runtime_config_for_bound_step(
-                config,
-                &self.services.mcp_thread_init,
-                &self.services.thread_extension_data,
-                &originator,
-                &selected_capability_roots,
-            )
-            .await
-            .config
+        self.services.mcp_manager.runtime_config(config).await
     }
 
     pub(crate) async fn mcp_runtime_for_step(
         self: &Arc<Self>,
         turn_context: &TurnContext,
         environments: &TurnEnvironmentSnapshot,
-        selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
     ) -> codex_protocol::error::Result<Arc<McpRuntimeSnapshot>> {
         self.mcp_runtime_for_binding(
             &McpRequestBinding::from_turn(turn_context),
             environments,
-            selected_capability_roots,
         )
         .await
     }
@@ -112,38 +91,19 @@ impl Session {
         if self.workspace_admits_runtime(&current).await && current.runtime_context().selected_scope_matches(&context) {
             return Ok(current);
         }
-        let roots = self.resolve_selected_capability_roots_for_step(&environments);
         let configuration = self.state.lock().await.session_configuration.clone();
         let cwd = environments
             .cwd()
             .cloned()
             .unwrap_or_else(|| configuration.cwd().clone());
-        let mut config = Self::build_per_turn_config(&configuration, cwd);
-        // Contributors receive the effective Config and thread ModelInfo. Keep
-        // those inputs exact without refreshing instructions or plan state
-        // or spawning Git enrichment.
-        let model = self.services.models_manager.get_model_info(
-            configuration.model.as_str(),
-            &config.to_models_manager_config(),
-            config.http_client_factory(),
-        ).await?;
-        self.services.thread_extension_data.insert(model.clone());
-        let tier = get_service_tier(
-            config.service_tier.clone(), config.features.enabled(Feature::FastMode), &model,
-        );
-        if config.service_tier != tier {
-            Arc::make_mut(&mut config).service_tier = tier;
-        }
-        let permission_profile = configuration.permission_profile();
+        let config = Self::build_per_turn_config(&configuration, cwd);
         let sub_id = self.next_internal_sub_id();
         let binding = McpRequestBinding {
             config: &config,
-            originator: &configuration.originator,
             sub_id: &sub_id,
             approval_policy: &configuration.approval_policy,
-            permission_profile: &permission_profile,
         };
-        self.mcp_runtime_for_binding(&binding, &environments, &roots).await
+        self.mcp_runtime_for_binding(&binding, &environments).await
     }
 
     fn local_mcp_context(
@@ -167,7 +127,6 @@ impl Session {
         self: &Arc<Self>,
         binding: &McpRequestBinding<'_>,
         environments: &TurnEnvironmentSnapshot,
-        selected_capability_roots: &[ResolvedSelectedCapabilityRoot],
     ) -> codex_protocol::error::Result<Arc<McpRuntimeSnapshot>> {
         let initial = self.services.latest_mcp_runtime();
         let local_context = self.local_mcp_context(environments, initial.runtime_context());
@@ -206,13 +165,7 @@ impl Session {
             let mcp_projection = self
                 .services
                 .mcp_manager
-                .runtime_config_for_bound_step(
-                    config,
-                    &self.services.mcp_thread_init,
-                    &self.services.thread_extension_data,
-                    binding.originator,
-                    selected_capability_roots,
-                )
+                .runtime_projection(config)
                 .await;
             let expected_runtime = {
                 let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
@@ -273,19 +226,6 @@ impl Session {
         }
     }
 
-    pub(crate) fn resolve_selected_capability_roots_for_step(
-        &self,
-        environments: &TurnEnvironmentSnapshot,
-    ) -> Vec<ResolvedSelectedCapabilityRoot> {
-        if environments.primary().is_none() {
-            return Vec::new();
-        }
-        self.services
-            .turn_environments
-            .environment_manager()
-            .resolve_selected_capability_roots(&self.services.selected_capability_roots)
-    }
-
     /// Every connection manager of this session is built here, so none can lack
     /// the session's diagnostics, elicitation or workspace access. Publishing it
     /// and replacing the session's cancellation token stay with the caller.
@@ -295,7 +235,6 @@ impl Session {
         mcp_servers: &HashMap<String, codex_config::McpServerConfig>,
         mcp_config: &McpConfig,
         approval_policy: &codex_config::Constrained<AskForApproval>,
-        permission_profile: codex_protocol::models::PermissionProfile,
         origin: McpStartupOrigin,
         startup_cancellation: CancellationToken,
         runtime_context: McpRuntimeContext,
@@ -308,9 +247,7 @@ impl Session {
             origin.with_diagnostics(self.mcp_diagnostics()),
             self.get_tx_event(),
             startup_cancellation,
-            permission_profile,
             runtime_context,
-            mcp_config.prefix_mcp_tool_names,
             mcp_config.client_elicitation_capability.clone(),
             self.services
                 .supports_openai_form_elicitation
@@ -335,7 +272,7 @@ impl Session {
         mcp_projection: McpRuntimeProjection,
         expected_runtime: Arc<McpRuntimeSnapshot>,
         mcp_runtime_context: McpRuntimeContext,
-        request: Option<(&Arc<McpServerRefreshConfig>, std::time::Instant)>,
+        request: Option<&Arc<McpServerRefreshConfig>>,
     ) -> Arc<McpRuntimeSnapshot> {
         let published_startup_token = self
             .services
@@ -379,8 +316,7 @@ impl Session {
             &mcp_servers,
             &mcp_config,
             binding.approval_policy,
-            (*binding.permission_profile).clone(),
-            McpStartupOrigin::new(binding.sub_id.to_string(), request.and_then(|(item, _)| item.refresh_id())),
+            McpStartupOrigin::new(binding.sub_id.to_string(), request.and_then(|item| item.refresh_id())),
             mcp_startup_cancellation_token.clone(),
             mcp_runtime_context.clone(),
             expected_runtime.manager().elicitation_router(),
@@ -400,7 +336,7 @@ impl Session {
         };
         let current_runtime = self.services.latest_mcp_runtime();
         if !Arc::ptr_eq(&current_runtime, &expected_runtime)
-            || request.is_some_and(|(requested, _)| {
+            || request.is_some_and(|requested| {
                 !pending.as_deref().and_then(Option::as_ref)
                     .is_some_and(|current| Arc::ptr_eq(current, requested))
             })
@@ -445,35 +381,23 @@ impl Session {
         if let Some(pending) = pending.as_deref_mut() {
             *pending = None;
         }
-        if let Some((requested, refresh_started)) = request
-            && plugin_refresh_trace_enabled()
-        {
-            tracing::info!(target: "codex_plugin_refresh", phase = "applied", thread_id = %self.thread_id, pending_id = Arc::as_ptr(requested) as usize as u64, runtime_generation = runtime.generation(), server_count = mcp_servers.len(), elapsed_us = refresh_started.elapsed().as_micros() as u64);
-        }
         runtime
     }
 
     // Both refresh paths must retry a projection if a different runtime wins
-    // while contributors are loading. Never hold the lock across their awaits.
+    // while plugins are loading. Never hold the lock across their awaits.
     async fn prepare_mcp_refresh(
         &self,
         turn_context: &TurnContext,
         refresh_config: &Config,
         capability_only: bool,
     ) -> (McpRuntimeProjection, Arc<McpRuntimeSnapshot>) {
-        let roots = self.resolve_selected_capability_roots_for_step(&turn_context.environments);
         loop {
             let expected_runtime = self.services.latest_mcp_runtime();
             let mut mcp_projection = self
                 .services
                 .mcp_manager
-                .runtime_config_for_bound_step(
-                    refresh_config,
-                    &self.services.mcp_thread_init,
-                    &self.services.thread_extension_data,
-                    &turn_context.originator,
-                    &roots,
-                )
+                .runtime_projection(refresh_config)
                 .await;
             // A negotiation-only change can retain the selected catalog, but
             // must not restore a plugin removed by a newer authority decision.
@@ -506,11 +430,6 @@ impl Session {
             return;
         };
 
-        let refresh_started = std::time::Instant::now();
-        if plugin_refresh_trace_enabled() {
-            tracing::info!(target: "codex_plugin_refresh", phase = "apply_started", thread_id = %self.thread_id, pending_id = Arc::as_ptr(&requested) as usize as u64, runtime_generation = self.services.latest_mcp_runtime().generation());
-        }
-
         let capability_only = match requested.as_ref() {
             // Arrived after this turn captured the admitted configuration.
             McpServerRefreshConfig::Reload { .. } => return,
@@ -534,7 +453,7 @@ impl Session {
                 mcp_projection,
                 Arc::clone(&expected_runtime),
                 local_context,
-                Some((&requested, refresh_started)),
+                Some(&requested),
             ).await;
             if Arc::ptr_eq(&runtime, &expected_runtime)
                 || !self.lock_pending_mcp_server_refresh_config().await.as_ref()
@@ -573,30 +492,6 @@ impl Session {
         // the capability change it did not own.
         *pending = Some(Arc::new(refresh_config));
         Ok(())
-    }
-
-    pub(crate) async fn refresh_mcp_servers_now(
-        &self,
-        turn_context: &TurnContext,
-        refresh_config: &Config,
-    ) {
-        self.services
-            .latest_mcp_runtime()
-            .manager()
-            .invalidate_caches();
-        let (mcp_projection, expected_runtime) = self
-            .prepare_mcp_refresh(turn_context, refresh_config, /*capability_only*/ false)
-            .await;
-        let local_context =
-            self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
-        self.refresh_mcp_servers_inner(
-            &McpRequestBinding::from_turn(turn_context),
-            mcp_projection,
-            expected_runtime,
-            local_context,
-            /*request*/ None,
-        )
-        .await;
     }
 
     pub(crate) async fn cancel_mcp_startup(&self) {

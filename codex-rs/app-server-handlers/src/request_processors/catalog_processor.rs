@@ -24,7 +24,6 @@ use super::PermissionProfileListParams;
 use super::PermissionProfileListResponse;
 use super::PermissionProfileSummary;
 use super::Result;
-use super::Stage;
 use super::ThreadManager;
 use super::internal_error;
 use super::invalid_params;
@@ -116,16 +115,13 @@ impl CatalogRequestProcessor {
     async fn resolve_cwd_config(
         &self,
         cwd: &Path,
-    ) -> Result<(AbsolutePathBuf, ConfigLayerStack), JSONRPCErrorError> {
+    ) -> Result<ConfigLayerStack, JSONRPCErrorError> {
         let cwd_abs =
             AbsolutePathBuf::relative_to_current_dir(cwd).map_err(|err| invalid_params(err.to_string()))?;
-        let config_layer_stack = self
-            .config_manager
-            .load_config_layers_for_cwd(cwd_abs.clone())
+        self.config_manager
+            .load_config_layers_for_cwd(cwd_abs)
             .await
-            .map_config_load_error()?;
-
-        Ok((cwd_abs, config_layer_stack))
+            .map_config_load_error()
     }
 
     async fn experimental_feature_list_response(
@@ -144,7 +140,7 @@ impl CatalogRequestProcessor {
             },
             None => 0,
         };
-        let total = codex_features::user_settable_features().count();
+        let total = codex_features::FEATURES.len();
         if start > total {
             return Err(invalid_request(format!(
                 "cursor {start} exceeds total feature flags {total}"
@@ -160,54 +156,28 @@ impl CatalogRequestProcessor {
             thread_id.as_deref(),
         )
         .await?;
-        let data = codex_features::user_settable_features()
+        let data = codex_features::FEATURES
+            .iter()
             .skip(start)
             .take(end - start)
-            .filter_map(|spec| {
-                let (stage, display_name, description, announcement) = match spec.stage {
-                    Stage::Experimental {
-                        name,
-                        menu_description,
-                        announcement,
-                    } => (
-                        ApiExperimentalFeatureStage::Beta,
-                        Some(name.to_string()),
-                        Some(menu_description.to_string()),
-                        Some(announcement.to_string()),
-                    ),
-                    Stage::UnderDevelopment => (
-                        ApiExperimentalFeatureStage::UnderDevelopment,
-                        None,
-                        None,
-                        None,
-                    ),
-                    Stage::Stable => (ApiExperimentalFeatureStage::Stable, None, None, None),
-                    Stage::Deprecated => {
-                        (ApiExperimentalFeatureStage::Deprecated, None, None, None)
-                    }
-                    Stage::Internal => return None,
-                };
-
-                Some(ApiExperimentalFeature {
+            .map(|spec| {
+                ApiExperimentalFeature {
                     name: spec.key.to_string(),
-                    stage,
-                    display_name,
-                    description,
-                    announcement,
+                    stage: ApiExperimentalFeatureStage::Stable,
                     enabled: match (&active, spec.consumer) {
                         (Some(thread), codex_features::FeatureConsumer::Runtime) => thread.features.enabled(spec.id),
                         _ => config.features.enabled(spec.id),
                     },
                     default_enabled: spec.default_enabled,
-                    consumer: Some(match spec.consumer {
+                    consumer: match spec.consumer {
                         codex_features::FeatureConsumer::Runtime => {
                             codex_app_server_protocol_types::ExperimentalFeatureConsumer::Runtime
                         }
                         codex_features::FeatureConsumer::Client => {
                             codex_app_server_protocol_types::ExperimentalFeatureConsumer::Client
                         }
-                    }),
-                })
+                    },
+                }
             })
             .collect::<Vec<_>>();
 
@@ -226,22 +196,19 @@ impl CatalogRequestProcessor {
     ) -> Result<PermissionProfileListResponse, JSONRPCErrorError> {
         let PermissionProfileListParams { cursor, limit, cwd } = params;
         let cwd_identity = cwd.clone();
-        let (policy_cwd, config_layer_stack) = match cwd {
+        let config_layer_stack = match cwd {
             Some(cwd) => self.resolve_cwd_config(&PathBuf::from(cwd)).await?,
-            None => (
-                self.config.cwd.clone(),
-                self.config_manager
-                    .load_config_layers(/*cwd*/ None)
-                    .await
-                    .map_config_load_error()?,
-            ),
+            None => self
+                .config_manager
+                .load_config_layers(/*cwd*/ None)
+                .await
+                .map_config_load_error()?,
         };
-        let profiles = permission_profile_catalog(&config_layer_stack, policy_cwd.as_path())
-            .map_err(|err| internal_error(format!("failed to resolve permission profiles: {err}")))?
+        let profiles = permission_profile_catalog(&config_layer_stack)
             .into_iter()
             .map(|profile| PermissionProfileSummary {
-                id: profile.id,
-                description: profile.description,
+                id: profile.id.to_string(),
+                description: None,
                 allowed: profile.allowed,
             })
             .collect::<Vec<_>>();

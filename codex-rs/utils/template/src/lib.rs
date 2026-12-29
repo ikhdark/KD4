@@ -72,42 +72,6 @@ impl fmt::Display for TemplateRenderError {
 impl Error for TemplateRenderError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TemplateError {
-    Parse(TemplateParseError),
-    Render(TemplateRenderError),
-}
-
-impl fmt::Display for TemplateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parse(err) => err.fmt(f),
-            Self::Render(err) => err.fmt(f),
-        }
-    }
-}
-
-impl Error for TemplateError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Parse(err) => Some(err),
-            Self::Render(err) => Some(err),
-        }
-    }
-}
-
-impl From<TemplateParseError> for TemplateError {
-    fn from(value: TemplateParseError) -> Self {
-        Self::Parse(value)
-    }
-}
-
-impl From<TemplateRenderError> for TemplateError {
-    fn from(value: TemplateRenderError) -> Self {
-        Self::Render(value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum Segment {
     Literal(String),
     Placeholder(String),
@@ -177,10 +141,6 @@ impl Template {
         })
     }
 
-    pub fn placeholders(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.placeholders.iter().map(String::as_str)
-    }
-
     pub fn render<I, K, V>(&self, variables: I) -> Result<String, TemplateRenderError>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -226,17 +186,6 @@ impl Template {
         }
         Ok(rendered)
     }
-}
-
-pub fn render<I, K, V>(template: &str, variables: I) -> Result<String, TemplateError>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: AsRef<str>,
-{
-    Template::parse(template)?
-        .render(variables)
-        .map_err(Into::into)
 }
 
 fn push_literal(segments: &mut Vec<Segment>, literal: &str) {

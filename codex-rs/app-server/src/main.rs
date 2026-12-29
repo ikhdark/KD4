@@ -5,7 +5,6 @@ use codex_app_server::AppServerRuntimeOptions;
 use codex_app_server::AppServerTransport;
 use codex_app_server::AppServerWebsocketAuthArgs;
 use codex_app_server::run_main;
-use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
 use codex_arg0::exit_on_runtime_retirement_failure;
 use codex_config::LoaderOverrides;
@@ -56,9 +55,7 @@ struct AppServerArgs {
 }
 
 fn main() -> anyhow::Result<()> {
-    // SAFETY: This binary has not started any threads or invoked runtime code.
-    let remote_control_disabled = unsafe { codex_app_server::take_remote_control_disabled_env() };
-    let run = move |arg0_paths: Arg0DispatchPaths| async move {
+    let run = || async {
         let AppServerArgs {
             config_overrides,
             listen,
@@ -69,26 +66,28 @@ fn main() -> anyhow::Result<()> {
             #[cfg(debug_assertions)]
             dev_stall_capture,
         } = AppServerArgs::parse();
-        let loader_overrides = LoaderOverrides::default();
         let transport = listen;
         let auth = auth.try_into_settings()?;
+        let remote_control_startup_mode = if remote_control {
+            codex_app_server::RemoteControlStartupMode::EnabledEphemeral
+        } else {
+            codex_app_server::RemoteControlStartupMode::ResolvePersisted
+        };
         #[cfg(debug_assertions)]
-        let remote_control_disabled = remote_control_disabled || dev_stall_capture;
+        let remote_control_startup_mode = if dev_stall_capture {
+            codex_app_server::RemoteControlStartupMode::DisabledEphemeral
+        } else {
+            remote_control_startup_mode
+        };
         let runtime_options = AppServerRuntimeOptions {
             #[cfg(debug_assertions)]
             dev_stall_capture,
-            remote_control_startup_mode: match (remote_control, remote_control_disabled) {
-                (true, _) => codex_app_server::RemoteControlStartupMode::EnabledEphemeral,
-                (false, true) => codex_app_server::RemoteControlStartupMode::DisabledEphemeral,
-                (false, false) => codex_app_server::RemoteControlStartupMode::ResolvePersisted,
-            },
-            ..Default::default()
+            remote_control_startup_mode,
         };
 
         run_main(
-            arg0_paths,
             config_overrides,
-            loader_overrides,
+            LoaderOverrides::default(),
             strict_config,
             /*default_analytics_enabled*/ false,
             transport,

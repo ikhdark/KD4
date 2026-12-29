@@ -13,15 +13,9 @@ use self::filtering::strip_v1_server_notification_variants_from_json_schema;
 pub(super) use self::titles::annotate_schema;
 pub(super) use self::titles::remove_schema_titles;
 use self::wire_constraints::constrain_app_server_object;
-use super::ensure_dir;
-use anyhow::Context;
 use anyhow::Result;
 use codex_app_server_protocol_types as types;
-use schemars::JsonSchema;
-use schemars::schema_for;
-use serde::Serialize;
 use serde_json::Value;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use types::schema_support::RawSchemaEntry;
@@ -87,23 +81,17 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
         if logical_name == "CodexErrorInfo" {
             open_wire_error_info(&mut schema_value);
         }
-        for key in ["definitions", "$defs"] {
-            if let Some(Value::Object(definitions)) = schema_value.get_mut(key)
-                && let Some(error_schema) = definitions.get_mut("CodexErrorInfo")
-            {
-                open_wire_error_info(error_schema);
-            }
+        if let Some(error_schema) = schema_value.pointer_mut("/definitions/CodexErrorInfo") {
+            open_wire_error_info(error_schema);
         }
         // Apply the same assertions to standalone roots and envelope definitions.
-        if logical_name != "RolloutLine" {
-            constrain_app_server_object(logical_name, &mut schema_value);
-            if let Some(definitions) = schema_value
-                .get_mut("definitions")
-                .and_then(Value::as_object_mut)
-            {
-                for (name, definition) in definitions {
-                    constrain_app_server_object(name, definition);
-                }
+        constrain_app_server_object(logical_name, &mut schema_value);
+        if let Some(definitions) = schema_value
+            .get_mut("definitions")
+            .and_then(Value::as_object_mut)
+        {
+            for (name, definition) in definitions {
+                constrain_app_server_object(name, definition);
             }
         }
         // Definition keys returned by Schemars are already disambiguated.
@@ -135,38 +123,6 @@ pub(super) fn json_schema_relative_path(schema: &GeneratedSchema) -> Option<Path
         schema.namespace.as_deref().unwrap_or("")
     };
     Some(Path::new(namespace).join(format!("{}.json", schema.logical_name)))
-}
-
-fn generate_json_schema<T>(name: &str) -> Result<GeneratedSchema>
-where
-    T: JsonSchema,
-{
-    let schema = schema_for!(T);
-    normalize_json_schema(name, serde_json::to_value(schema)?)
-}
-
-pub(super) fn write_json_schema<T: JsonSchema>(out_dir: &Path, name: &str) -> Result<()> {
-    let mut schema = generate_json_schema::<T>(name)?;
-    constrain_fixed_width_integers(&mut schema.value);
-    if let Some(relative_path) = json_schema_relative_path(&schema) {
-        let path = out_dir.join(relative_path);
-        if let Some(parent) = path.parent() {
-            ensure_dir(parent)?;
-        }
-        write_pretty_json(path, &schema.value)?;
-    }
-    Ok(())
-}
-
-fn write_pretty_json(path: PathBuf, value: &impl Serialize) -> Result<()> {
-    let json = pretty_json_bytes(value)
-        .with_context(|| format!("Failed to serialize JSON schema to {}", path.display()))?;
-    fs::write(&path, json).with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(())
-}
-
-fn pretty_json_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
-    pretty_json_value_bytes(serde_json::to_value(value)?)
 }
 
 pub(super) fn pretty_json_value_bytes(mut value: Value) -> Result<Vec<u8>> {

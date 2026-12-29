@@ -1,4 +1,4 @@
-//! The obligation ledger: step identity, revision of the step-to-requirement mapping, status aggregation and the pinned or remaining views.
+//! The obligation ledger: step identity, revision of the step-to-requirement mapping, status aggregation, the accepted inputs and the views of open work.
 
 use super::PlanInputReference;
 use super::PlanStepArg;
@@ -16,14 +16,8 @@ use std::collections::HashSet;
 use serde::Serialize;
 use std::sync::Arc;
 use super::inventory::InventoryItem;
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum RequirementState {
-    Superseded,
-    #[serde(untagged)]
-    Step(StepStatus),
-}
+use super::withdrawal::Withdrawal;
+use super::WithdrawalOrder;
 
 #[derive(Default)]
 pub(super) struct ChecklistDescendants {
@@ -50,43 +44,27 @@ pub(super) struct RemainingRow<'a> {
 }
 
 impl PlanRequirement {
-    pub(super) fn checklist_kind(&self, id: &str) -> Kind {
-        if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
-            Kind::ApprovedPlan
-        } else if self.source.is_some() {
-            Kind::Pin
-        } else {
-            Kind::Checklist
-        }
+    /// An accepted user input. The steps break it down, so it is never work of its own.
+    pub(super) fn is_input(&self, id: &str) -> bool {
+        self.source.is_some() && !id.starts_with(APPROVED_PLAN_ID_PREFIX)
     }
 
-    pub(super) fn checklist_route(&self, id: &str, mapped: bool) -> (Kind, NextOperation) {
-        let kind = self.checklist_kind(id);
-        let operation = if kind == Kind::Pin || mapped {
-            NextOperation::Resolve
-        } else {
-            NextOperation::PlanContinues
-        };
+    pub(super) fn checklist_route(id: &str, mapped: bool) -> (Kind, NextOperation) {
+        let kind = if id.starts_with(APPROVED_PLAN_ID_PREFIX) { Kind::ApprovedPlan } else { Kind::Checklist };
+        let operation = if mapped { NextOperation::Resolve } else { NextOperation::PlanContinues };
         (kind, operation)
     }
 }
 
 impl PlanLineage {
-    pub fn is_input_pin(&self, id: &str) -> bool {
-        self.requirements.get(id).is_some_and(|item| item.checklist_kind(id) == Kind::Pin)
-    }
-    fn requirement_superseded(&self, id: &str, requirement: &PlanRequirement) -> bool {
-        requirement.superseded_reason.is_some() && self.authorized_supersession(id).is_some()
-    }
-
     pub(super) fn requirement_completed(requirement: &PlanRequirement) -> bool {
         requirement.status == StepStatus::Completed
-            && requirement.superseded_reason.is_none()
             && requirement.inventory.as_ref().is_none_or(|item| {
                 item.disposition.as_ref().is_some_and(|disposition| disposition.status.closes())
             })
     }
 
+    /// The open work. The user's inputs are open exactly as long as any of it is.
     pub fn obligation_summary(&self, plan: &UpdatePlanArgs) -> PlanObligationSummary {
         if self.requirements.is_empty() && !plan.plan.is_empty() {
             let mut lineage = Self::from_plan(Some(plan));
@@ -97,44 +75,55 @@ impl PlanLineage {
         if self.lineage_gap {
             summary.unresolved.push(PLAN_LINEAGE_GAP_ID.to_owned());
         }
+        let mut open_inputs = 0;
         for (id, requirement) in &self.requirements {
-            if self.requirement_superseded(id, requirement) {
-                summary.superseded += 1;
+            if self.is_withdrawn(id) {
+                summary.withdrawn += 1;
             } else if PlanLineage::requirement_completed(requirement) {
                 summary.completed += 1;
+            } else if requirement.is_input(id) {
+                open_inputs += 1;
             } else {
                 summary.unresolved.push(id.clone());
             }
         }
+        if summary.unresolved.is_empty() {
+            summary.completed += open_inputs;
+        }
         summary
     }
 
-    pub fn step_id(&self, text: &str) -> String {
-        // Preserve IDs published by older builds, including renamed steps.
-        let legacy = hex::encode(Sha256::digest(text.as_bytes()));
-        let key = &legacy[..16];
-        if let Some(id) = self.step_identities.get(key).or_else(|| self.step_identities.get(&legacy)) {
-            id.clone()
-        } else if self.step_requirements.contains_key(&legacy) {
-            legacy
-        } else {
-            key.to_owned()
+    pub(super) fn has_open_work(&self, plan: &UpdatePlanArgs) -> bool {
+        !self.obligation_summary(plan).unresolved.is_empty()
+    }
+
+    /// Keep the inputs of a finished plan closed when the next one starts.
+    pub(super) fn close_inputs(&mut self) {
+        for (id, requirement) in &mut self.requirements {
+            if requirement.is_input(id) {
+                requirement.status = StepStatus::Completed;
+            }
         }
     }
 
-    /// Current CAS token for a stable step ID; unchanged original steps start at zero.
-    pub fn step_revision(&self, step_id: &str) -> u64 {
-        self.step_revisions.get(step_id).copied().unwrap_or_default()
+    pub fn step_id(&self, text: &str) -> String {
+        let id = plan_step_id(text);
+        self.step_identities.get(&id).cloned().unwrap_or(id)
     }
 
-    /// Nontrivial scope not already carried by display rows or pinned requirements.
+    /// Whether a step's status or requirements changed after the step was added.
+    pub(super) fn step_changed(&self, step_id: &str) -> bool {
+        self.step_revisions.contains_key(step_id)
+    }
+
+    /// Nontrivial scope not already carried by display rows or accepted inputs.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
         self.unrepresented_requirements(plan)
             .map(|row| (row.id.to_owned(), row.text.to_owned()))
             .collect()
     }
 
-    /// Keep routes beside the legacy text map, never in durable scope or completion state.
+    /// Routes stay beside the text, never in durable scope or completion state.
     pub fn remaining_requirement_view<'a>(&'a self, plan: &UpdatePlanArgs) -> RemainingRequirements<'a> {
         let (text, operations) = self.unrepresented_requirements(plan)
             .map(|row| ((row.id, row.text), (row.id, row.operation)))
@@ -143,17 +132,17 @@ impl PlanLineage {
     }
 
     /// Open obligations that no checklist row shows. Every consumer projects
-    /// pins and inventory separately.
+    /// accepted inputs and inventory separately.
     pub(super) fn unrepresented_requirements<'a>(
         &'a self,
         plan: &UpdatePlanArgs,
     ) -> impl Iterator<Item = RemainingRow<'a>> {
         let coverage = std::cell::OnceCell::new();
         self.requirements.iter().filter_map(move |(id, requirement)| {
-            if self.requirement_superseded(id, requirement)
+            if self.is_withdrawn(id)
                 || Self::requirement_completed(requirement)
                 || requirement.inventory.is_some()
-                || requirement.checklist_kind(id) == Kind::Pin
+                || requirement.is_input(id)
             {
                 return None;
             }
@@ -161,7 +150,7 @@ impl PlanLineage {
             if descendants.is_some_and(|steps| steps.represented) {
                 return None;
             }
-            let (_, next_operation) = requirement.checklist_route(id, descendants.is_some());
+            let (_, next_operation) = PlanRequirement::checklist_route(id, descendants.is_some());
             Some(RemainingRow {
                 id,
                 text: &requirement.text,
@@ -197,33 +186,18 @@ impl PlanLineage {
         coverage
     }
 
-    pub fn pinned_requirements(&self) -> BTreeMap<String, serde_json::Value> {
-        self.pin_view(|requirement, source, state| serde_json::json!({
-            "text": requirement.text, "source": source, "state": state,
-        }))
-    }
-
-    pub fn pinned_requirement_states(&self) -> BTreeMap<String, serde_json::Value> {
-        self.pin_view(|_, _, state| serde_json::json!({ "state": state }))
-    }
-
-    fn pin_view(
-        &self,
-        project: impl Fn(&PlanRequirement, &PlanInputReference, RequirementState) -> serde_json::Value,
-    ) -> BTreeMap<String, serde_json::Value> {
-        self.requirements.iter().filter_map(|(id, requirement)| {
-            if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
-                return None;
-            }
-            let source = requirement.source.as_ref()?;
-            let state = if self.requirement_superseded(id, requirement) {
-                RequirementState::Superseded
-            } else if requirement.superseded_reason.is_some() {
-                RequirementState::Step(StepStatus::Pending)
+    /// The accepted user inputs with their exact text, for the record that survives compaction.
+    pub fn pinned_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, serde_json::Value> {
+        let open_work = self.has_open_work(plan);
+        self.requirements.iter().filter(|(id, requirement)| requirement.is_input(id)).map(|(id, requirement)| {
+            let state = if open_work && !Self::requirement_completed(requirement) {
+                StepStatus::Pending
             } else {
-                RequirementState::Step(requirement.status)
+                StepStatus::Completed
             };
-            Some((id.clone(), project(requirement, source, state)))
+            (id.clone(), serde_json::json!({
+                "text": requirement.text, "source": requirement.source, "state": state,
+            }))
         }).collect()
     }
 
@@ -234,23 +208,19 @@ impl PlanLineage {
 
     pub(super) fn retain_input(&mut self, text: String, source: PlanInputReference) -> Result<(), serde_json::Error> {
         let id = Self::input_id(&text, &source)?;
-        self.retain_identified_input(id, text, source);
-        Ok(())
-    }
-
-    pub(super) fn retain_identified_input(&mut self, id: String, text: String, source: PlanInputReference) {
         // The approval already has exact, input-bound checklist rows. Adding
-        // a pin for the whole message would make the same approval close twice.
+        // the whole message would repeat the same approval.
         if self.requirements.range(APPROVED_PLAN_ID_PREFIX.to_owned()..)
             .take_while(|(id, _)| id.starts_with(APPROVED_PLAN_ID_PREFIX))
             .any(|(_, requirement)| requirement.source.as_ref() == Some(&source))
         {
-            return;
+            return Ok(());
         }
-        // Reusing the same input must not reopen finished work.
+        // More steps for the same input reopen it, and close it with them.
         self.requirements.entry(id).or_insert(PlanRequirement {
-            text, status: StepStatus::Pending, source: Some(source), superseded_reason: None, inventory: None,
-        });
+            text, status: StepStatus::Pending, source: Some(source), inventory: None,
+        }).status = StepStatus::Pending;
+        Ok(())
     }
 
     /// Model-facing checklist identity; durable snapshots retain scope history.
@@ -258,17 +228,14 @@ impl PlanLineage {
         Self {
             step_identities: self.step_identities.clone(),
             step_revisions: self.step_revisions.clone(),
-
-
             ..Self::default()
         }
     }
 
-
     pub(super) fn orphan(&self, id: &str, mapped: &HashSet<&str>) -> Option<&PlanRequirement> {
         self.requirements.get(id).filter(|requirement| {
             !Self::requirement_completed(requirement)
-                && self.authorized_supersession(id).is_none()
+                && !self.is_withdrawn(id)
                 && !mapped.contains(id)
         })
     }
@@ -322,7 +289,7 @@ impl PlanLineage {
                     ids.push(source.clone());
                 }
             }
-            ids.retain(|id| self.authorized_supersession(id).is_none());
+            ids.retain(|id| !self.is_withdrawn(id));
             ids.sort();
             ids.dedup();
             // Inheritance carries old scope; it must not erase newly introduced
@@ -332,8 +299,8 @@ impl PlanLineage {
                     .get(id)
                     .is_some_and(|r| r.text == step.step)
             }) {
-                // Reintroducing identical text must not overwrite a retired
-                // requirement's original status or supersession record.
+                // The same text can return after it was withdrawn or completed.
+                // That is new work: what was recorded before keeps its ID.
                 let id = if self.requirements.contains_key(&text_id) {
                     uuid::Uuid::now_v7().to_string()
                 } else {
@@ -345,7 +312,6 @@ impl PlanLineage {
                         text: step.step.clone(),
                         status: step.status,
                         source: None,
-                        superseded_reason: None,
                         inventory: None,
                     },
                 );
@@ -357,13 +323,6 @@ impl PlanLineage {
         }
         self.step_revisions
             .retain(|step_id, _| self.step_requirements.contains_key(step_id));
-        // Carrying an unresolved legacy proposal forward resumes that work.
-        // A structured reduction is immutable; its receipts are not deleted.
-        for id in self.step_requirements.values().flatten() {
-            if let Some(requirement) = self.requirements.get_mut(id) {
-                requirement.superseded_reason = None;
-            }
-        }
     }
 
     pub(super) fn update_statuses(&mut self, plan: &UpdatePlanArgs) {
@@ -373,7 +332,7 @@ impl PlanLineage {
         for step in &plan.plan {
             let step_id = self.step_id(&step.step);
             for id in self.step_requirements.get(&step_id).into_iter().flatten() {
-                let Some(requirement) = self.requirements.get(id).filter(|r| r.inventory.is_none()) else {
+                let Some(requirement) = self.requirements.get(id).filter(|r| r.inventory.is_none() && !r.is_input(id)) else {
                     continue;
                 };
                 let state = states
@@ -398,10 +357,8 @@ impl PlanLineage {
                 // A completed obligation stays completed across a completed
                 // continuation, even when the checklist text changes. Pending
                 // descendants still reopen it and unresolved renames still need resolve.
-                if completed && (((same_text || requirement.status == StepStatus::Completed)
-                    && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX)))
+                if completed && (same_text || requirement.status == StepStatus::Completed
                     || self.resolved_requirements.contains(&id)) {
-                    requirement.superseded_reason = None;
                     StepStatus::Completed
                 } else if in_progress || renamed_completion {
                     StepStatus::InProgress
@@ -457,10 +414,11 @@ pub struct PlanLineage {
     pub(super) resolved_requirements: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) step_revisions: BTreeMap<String, u64>,
+    /// What the user took back, by obligation ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) accepted_supersessions: BTreeMap<String, serde_json::Value>,
+    pub(super) withdrawn: BTreeMap<String, Withdrawal>,
     /// A missing part of the original ledger is not a completed obligation.
-    /// Its only durable encoding is the v2 record's explicit completeness bit.
+    /// Its only durable encoding is the record's explicit completeness bit.
     #[serde(skip)]
     pub(super) lineage_gap: bool,
 }
@@ -469,14 +427,10 @@ pub struct PlanLineage {
 pub(super) struct PlanRequirement {
     pub(super) text: String,
     pub(super) status: StepStatus,
-    /// Authentic accepted input that introduced a pinned requirement. Absent
-    /// on historical checklist-only obligations; never inferred from summaries.
+    /// The accepted input that this requirement keeps, or that approved it. Absent
+    /// on checklist-only obligations; never inferred from summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<PlanInputReference>,
-    /// Model-proposed retirement, not accepted user authorization. Kept under
-    /// the historical field name for replay compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) superseded_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) inventory: Option<InventoryItem>,
 }
@@ -493,7 +447,7 @@ pub(super) const APPROVED_PLAN_ID_PREFIX: &str = "approved-plan:";
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanObligationSummary {
     pub completed: usize,
-    pub superseded: usize,
+    pub withdrawn: usize,
     pub unresolved: Vec<String>,
 }
 
@@ -506,6 +460,7 @@ pub(super) fn mapped_requirement_ids(step_requirements: &BTreeMap<String, Vec<St
 pub struct RestoredPlanLineage {
     pub(super) lineage: Arc<PlanLineage>,
     pub(super) history_head: Option<String>,
+    pub(super) withdrawal_order: Arc<WithdrawalOrder>,
 }
 
 impl RestoredPlanLineage {
@@ -513,13 +468,10 @@ impl RestoredPlanLineage {
         !self.lineage.lineage_gap
     }
 
-    pub fn with_gap(plan: Option<&UpdatePlanArgs>, prior: Option<Self>) -> Self {
-        let mut lineage = prior.map_or_else(
-            || Arc::new(PlanLineage::default().reconcile_restored(plan)),
-            |prior| prior.lineage,
-        );
-        Arc::make_mut(&mut lineage).lineage_gap = true;
-        Self { lineage, history_head: None }
+    pub fn with_gap(plan: Option<&UpdatePlanArgs>) -> Self {
+        let mut lineage = PlanLineage::default().reconcile_restored(plan);
+        lineage.lineage_gap = true;
+        Self { lineage: Arc::new(lineage), history_head: None, withdrawal_order: Default::default() }
     }
 }
 

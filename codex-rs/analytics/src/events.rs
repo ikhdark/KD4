@@ -5,7 +5,6 @@ mod plugins;
 mod reviews;
 mod tool_items;
 
-use crate::facts::AcceptedLineFingerprint;
 use crate::facts::CodexErrKind;
 
 use crate::facts::HookRunFact;
@@ -28,9 +27,7 @@ pub(crate) use compaction::codex_compaction_event_params;
 pub(crate) use plugins::CodexPluginEventRequest;
 pub(crate) use plugins::CodexPluginInstallFailedEventRequest;
 pub(crate) use plugins::CodexPluginInstallFailedMetadata;
-pub(crate) use plugins::CodexPluginInstallRequestedEventRequest;
 pub(crate) use plugins::CodexPluginUsedEventRequest;
-pub(crate) use plugins::codex_plugin_install_requested_metadata;
 pub(crate) use plugins::codex_plugin_metadata;
 pub(crate) use plugins::codex_plugin_used_metadata;
 pub(crate) use plugins::plugin_state_event_type;
@@ -39,8 +36,6 @@ pub(crate) use reviews::CodexReviewEventRequest;
 pub(crate) use reviews::ReviewResolution;
 pub(crate) use reviews::ReviewStatus;
 pub(crate) use reviews::ReviewSubjectKind;
-pub(crate) use reviews::ReviewTrigger;
-pub(crate) use reviews::Reviewer;
 pub(crate) use tool_items::CodexCollabAgentToolCallEventParams;
 pub(crate) use tool_items::CodexCollabAgentToolCallEventRequest;
 pub(crate) use tool_items::CodexCommandExecutionEventParams;
@@ -89,7 +84,6 @@ pub(crate) enum TrackEventRequest {
     AcceptedLineFingerprints(Box<CodexAcceptedLineFingerprintsEventRequest>),
     ReviewEvent(CodexReviewEventRequest),
     PluginUsed(CodexPluginUsedEventRequest),
-    PluginInstallRequested(CodexPluginInstallRequestedEventRequest),
     PluginStateChanged(CodexPluginEventRequest),
     PluginInstallFailed(CodexPluginInstallFailedEventRequest),
 }
@@ -102,6 +96,8 @@ impl TrackEventRequest {
 
 #[derive(Serialize)]
 pub(crate) struct CodexAcceptedLineFingerprintsEventParams {
+    /// Always empty. The receiving service owns this event's shape, so the field stays.
+    pub(crate) line_fingerprints: [(); 0],
     pub(crate) event_type: &'static str,
     pub(crate) turn_id: String,
     pub(crate) thread_id: String,
@@ -111,7 +107,6 @@ pub(crate) struct CodexAcceptedLineFingerprintsEventParams {
     pub(crate) repo_hash: Option<String>,
     pub(crate) accepted_added_lines: u64,
     pub(crate) accepted_deleted_lines: u64,
-    pub(crate) line_fingerprints: Vec<AcceptedLineFingerprint>,
 }
 
 #[derive(Serialize)]
@@ -233,7 +228,6 @@ pub(crate) struct CodexTurnEventParams {
     pub(crate) server_end_turn_false: Option<u32>,
     pub(crate) pending_input: Option<u32>,
     pub(crate) stop_hook: Option<u32>,
-    pub(crate) invalid_image_recovery: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) timing: Option<TurnTiming>,
     pub(crate) duration_ms: Option<u64>,

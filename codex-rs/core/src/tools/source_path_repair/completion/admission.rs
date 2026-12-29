@@ -16,7 +16,7 @@ use crate::session::turn_context::TurnContext;
 use super::{
     Contract, Endpoint, Hash, Intent, MANIFEST, MAX_CHANGES, MAX_ENDPOINTS, MAX_PENDING, Manifest,
     Operation, Proof, QueuedReceipt, Record, Reference, State, TurnLedger, bounded, exact_absence,
-    flush_receipts, hash, inventory, managed, observe, persist, publish_custody, read_manifest,
+    flush_receipts, hash, inventory, observe, persist, publish_custody, read_manifest,
     recovery, restore_result,
 };
 use super::inventory::{Kind, Transition};
@@ -102,7 +102,7 @@ pub(in crate::tools::source_path_repair) async fn prepare(
         Ok(Preparation(Operation {
             root, scope, references: transitions.into_iter().map(Reference::from).collect(),
             directories: directories.into_iter().map(Reference::from).collect(),
-            contracts, preservation, rust_consumers, rust_consumer_workspaces: BTreeMap::new(),
+            contracts, preservation, rust_consumers,
         }))
     }).await.ok_or("the checkout-local completion scope could not be prepared")?
 }
@@ -123,14 +123,14 @@ fn patch_revision(action: &ApplyPatchAction) -> Hash {
 }
 
 fn endpoints(
-    root: &Path, action: &ApplyPatchAction, scope: &inventory::SourceScope,
+    root: &Path, action: &ApplyPatchAction,
 ) -> Option<BTreeMap<String, Endpoint>> {
     let mut endpoints = BTreeMap::new();
     let mut keys = std::collections::BTreeSet::new();
     let case = inventory::CaseKeys::new(root);
     let mut insert = |path: &PathUri, before: Option<&str>, after: Option<&str>| {
         let relative = super::super::relative_path(root, path)?;
-        let image_limit = scope.image_limit(&relative);
+        let image_limit = inventory::image_limit(&relative);
         if relative.len() > 2048 || !inventory::diagnostic_path(&relative)
             || before.into_iter().chain(after).any(|text| text.len() > image_limit)
             || !keys.insert(case.path(&relative)) || endpoints.len() == MAX_ENDPOINTS
@@ -167,7 +167,7 @@ pub(in crate::tools::source_path_repair) async fn register(
     session: &Session, turn: &TurnContext, action: &ApplyPatchAction,
     preparation: Option<Preparation>, gap: Option<super::CoverageGap>,
 ) -> io::Result<Option<Admission>> {
-    if !managed(turn) || action.is_empty() {
+    if action.is_empty() {
         return Ok(None);
     }
     restore_result(session, turn).await?;
@@ -176,7 +176,7 @@ pub(in crate::tools::source_path_repair) async fn register(
     let Preparation(operation) = preparation.ok_or_else(|| {
         io::Error::other("required checkout reconciliation could not be prepared")
     })?;
-    let endpoints = endpoints(&operation.root, action, &operation.scope).ok_or_else(|| {
+    let endpoints = endpoints(&operation.root, action).ok_or_else(|| {
         io::Error::other("mutation endpoints lack bounded, independent reconciliation fingerprints")
     })?;
     let proof_root = operation.root.clone();
@@ -198,7 +198,7 @@ pub(in crate::tools::source_path_repair) async fn register(
         pending.check_probe_compatibility(&operation)?;
     }
     let intent = Intent {
-        revision: patch_revision(action), operation: Some(operation), endpoints, durable_custody: true, gap,
+        revision: patch_revision(action), operation: Some(operation), endpoints, gap,
     };
     let id = Uuid::new_v4();
     let custody = recovery::Custody::new(&turn.config.codex_home, session.thread_id.to_string(), id, &intent)?;
@@ -277,7 +277,7 @@ impl Admission {
             });
             if exact {
                 Record::Proof { id, proof: Proof {
-                    revision, mutation_revision, inventory_revision: None,
+                    revision, mutation_revision,
                     reconciliation_at_write: bounded_notes(),
                 }}
             } else {
@@ -403,15 +403,15 @@ pub(super) fn matching_contract<'a>(
 }
 
 fn valid_argv(argv: &[String]) -> bool {
-    let Some((program, _)) = argv.split_first() else { return false; };
-    let program = Path::new(program);
+    let Some((executable, _)) = argv.split_first() else { return false; };
+    let program = Path::new(executable);
     program.is_absolute()
         && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         && program.file_stem().and_then(|name| name.to_str()).is_some_and(|name| {
             !matches!(name.to_ascii_lowercase().as_str(),
                 "cmd" | "powershell" | "pwsh" | "bash" | "sh" | "echo" | "rg" | "rustc")
         })
-        && codex_command_analysis::command_preflight::cargo_operation(argv).is_none()
+        && !codex_command_analysis::command_preflight::is_cargo_program(executable)
         && argv.len() <= 32
         && argv.iter().map(String::len).sum::<usize>() <= 2048
         && argv.iter().all(|arg| !arg.is_empty() && arg.len() <= 2048 && !arg.chars().any(char::is_control))

@@ -40,16 +40,11 @@ impl ToolCallRuntime {
         }
     }
 
-    /// Classify the resolved handler, not the public group envelope. Selected
-    /// completion waits observe cancellation, not the ordinary input queue.
-    fn tool_yields_on_steering(semantic: &codex_tools::ToolName, payload: &ToolPayload) -> bool {
-        if semantic == &codex_tools::ToolName::plain("wait_agent") {
-            return matches!(payload, ToolPayload::Function { arguments }
-                if serde_json::from_str::<serde_json::Value>(arguments)
-                    .is_ok_and(|args| args["targets"].is_null()));
-        }
+    /// Whether the tool ends on new input by itself. Classify the resolved
+    /// handler, not the public group envelope.
+    fn tool_yields_on_steering(semantic: &codex_tools::ToolName) -> bool {
         crate::tools::code_mode::is_orchestration_tool_name(semantic)
-            || semantic == &codex_tools::ToolName::plain("sleep")
+            || semantic == &codex_tools::ToolName::plain("wait_agent")
     }
 
     pub(crate) fn take_eager_read_eligibility_with_proof(
@@ -60,7 +55,7 @@ impl ToolCallRuntime {
     ) -> bool {
         let typed_read = self.step_context.tool_router().is_some_and(|router| {
             matches!(
-                router.classify_tool_name(self.step_context.turn.as_ref(), &call.tool_name),
+                router.classify_tool_name(&call.tool_name),
                 TypedToolClass::ReadSearch
             )
         });
@@ -122,7 +117,7 @@ impl ToolCallRuntime {
             .step_context
             .tool_router()
             .map_or(TypedToolClass::Unknown, |router| {
-                router.classify_tool_name(self.step_context.turn.as_ref(), &call.tool_name)
+                router.classify_tool_name(&call.tool_name)
             });
         let authoritative_direct_wait = matches!(&tool_class, TypedToolClass::AgentCommunication);
         let semantic_tool_name = self.semantic_tool_name(&call.tool_name);
@@ -135,7 +130,7 @@ impl ToolCallRuntime {
             tool_name: call.tool_name.to_string(),
             call_id: call.call_id.clone(),
         };
-        let steering = (!Self::tool_yields_on_steering(&semantic_tool_name, &call.payload))
+        let steering = (!Self::tool_yields_on_steering(&semantic_tool_name))
             .then(|| (Arc::clone(&self.session), cancellation_token.clone()));
         let execution = WORKSPACE_GATE_CALL.scope(gate_call, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), async move {
             self.ensure_execution_allowed().map_err(|error| CodexErr::Fatal(error.to_string()))?;

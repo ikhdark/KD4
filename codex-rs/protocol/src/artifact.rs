@@ -28,7 +28,6 @@ crate::wire_status!(FeatureStatus {
     Verified => "verified",
     Regressed => "regressed",
     Indeterminate => "indeterminate",
-    NotExercised => "not_exercised",
     ExercisedButUnverified => "exercised_but_unverified",
 });
 
@@ -55,9 +54,7 @@ crate::wire_status!(FreshnessStatus {
 // Snapshot-specific uncertainty. Acquisition failures use the checksum owner's reasons.
 crate::wire_status!(FreshnessReason {
     UnsupportedSource => "unsupported_source",
-    SnapshotUnavailable => "snapshot_unavailable",
     RepresentationUnavailable => "representation_unavailable",
-    SourceAttributionUnknown => "source_attribution_unknown",
 });
 
 // Only code parsers support enclosures. Markdown and TOML are section-only.
@@ -83,16 +80,8 @@ crate::wire_status!(EnclosureStatus {
 });
 
 crate::wire_status!(ReadIntent {
-    Browse => "browse",
     Exact => "exact",
-    Confined => "confined",
 });
-
-impl ReadIntent {
-    pub fn permits_module_lookup(intent: Option<Self>) -> bool {
-        matches!(intent, None | Some(Self::Browse))
-    }
-}
 
 crate::wire_status!(ReadMode {
     ByteRanges => "byte_ranges",

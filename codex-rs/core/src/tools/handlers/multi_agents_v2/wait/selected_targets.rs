@@ -2,8 +2,10 @@
 
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::AgentStatus;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
+use std::time::Duration;
 
 use crate::FunctionCallError;
 use crate::agent::control::completion::ChildCompletionSelection;
@@ -18,21 +20,32 @@ use super::arguments::SelectedWait;
 use super::open_wait::OpenWait;
 use super::receipt_batch::ReceiptBatch;
 use super::receivers::observe_wait_enrichment;
+use super::result::STEERED_WAKE;
 use super::result::WaitAgentResult;
+use super::result_mail::results_in_messages;
 
 const SELECTED_TARGET_RESOLUTIONS: usize = 8;
+const STOPPED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const STOPPED_WAKE: &str =
+    "None of the pending agents is working. They were stopped and keep their work: followup_task continues one, agent_control/abandon ends its assignment.";
+const AMENDED_WAKE: &str = concat!(
+    "None of the pending agents is working. An amended task has had no followup_task yet: ",
+    "send one with its new attempt_id to start the correction. ",
+    "followup_task also continues a stopped agent; agent_control/abandon ends an assignment.",
+);
 const SELECTED_WAIT_PARTIAL_RECOVERY: &str = concat!(
     "Use details.partial_completion for already observed outcomes and unresolved attempts. ",
     "Inspect or repair the failure before resuming with that exact continuation; do not silently select current attempts.",
 );
 
 pub(super) async fn wait_for_selected_targets(
-    open: &OpenWait<'_>,
+    open: &mut OpenWait<'_>,
     selected: SelectedWait<'_>,
     call_id: &str,
 ) -> Result<WaitAgentResult, FunctionCallError> {
     let OpenWait { session, turn, cancellation_token, deadline, .. } = *open;
     let children;
+    let threads;
     let selection = match selected {
         SelectedWait::New { targets, mode } => {
             let resolved = tokio::select! {
@@ -49,15 +62,38 @@ pub(super) async fn wait_for_selected_targets(
                     ChildCompletionWait::unopened(reason, mode, targets), None,
                 )),
             };
+            threads = children.clone();
             ChildCompletionSelection::Threads { children: &children, targets, mode }
         }
-        SelectedWait::Resume(continuation) => ChildCompletionSelection::Resume(continuation),
+        SelectedWait::Resume(continuation) => {
+            threads = continuation.threads();
+            ChildCompletionSelection::Resume(continuation)
+        }
     };
-    let mut batch = ReceiptBatch::new();
-    let completion = session.services.agent_control.wait_for_child_completions(
-        &turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root),
-        selection, cancellation_token, deadline, |receipt| batch.push(receipt),
-    ).await.map_err(|error| {
+    let caller = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root);
+    let stop = cancellation_token.child_token();
+    let mut early_end = None;
+    let ended = {
+        let mut wait = std::pin::pin!(session.services.agent_control.wait_for_child_completions(
+            &caller, selection, &stop, deadline,
+        ));
+        tokio::select! {
+            biased;
+            ended = &mut wait => ended,
+            wake = async {
+                tokio::select! {
+                    biased;
+                    _ = open.input.steered() => STEERED_WAKE,
+                    wake = none_working(session, &threads) => wake,
+                }
+            } => {
+                early_end = Some(wake);
+                stop.cancel();
+                wait.await
+            }
+        }
+    };
+    let mut completion = ended.map_err(|error| {
         let reported = task_store_context_error("wait_agent", "selected completion wait failed", error.error);
         let Some(partial_completion) = error.partial_completion else { return reported; };
         let mut failure = ToolFailure::new(ToolFailureCode::RequiredOperationBlocked, reported.to_string())
@@ -66,6 +102,9 @@ pub(super) async fn wait_for_selected_targets(
         failure.safe_next_actions.push(SELECTED_WAIT_PARTIAL_RECOVERY.into());
         FunctionCallError::structured(failure)
     })?;
+    let attempts = completion.terminal_attempts();
+    let in_messages = results_in_messages(open, caller.as_str(), &attempts).await;
+    let batch = ReceiptBatch::new(completion.fit_receipts(&in_messages));
     let recovery = if completion.reason == CompletionReason::Completed {
         observe_wait_enrichment(
             deadline, cancellation_token, batch.retain(session, call_id),
@@ -77,13 +116,60 @@ pub(super) async fn wait_for_selected_targets(
     // publishes its terminal metric. Reconcile those exact attempts
     // before the parent gets a plan revision, subject to the same
     // cancellation/deadline as other wait enrichment.
-    let attempts = completion.terminal_attempts();
     if !attempts.is_empty() {
         let _ = observe_wait_enrichment(
             deadline, cancellation_token, session.settle_spawn_rows(Some(&attempts), Some(cancellation_token), deadline),
         ).await;
     }
-    Ok(WaitAgentResult::selected(completion, recovery))
+    let mut result = WaitAgentResult::selected(completion, recovery);
+    if let Some(wake) = early_end {
+        result.message = wake.into();
+    }
+    Ok(result)
+}
+
+/// Ends when nothing can complete the wait any more: no agent works, and one was stopped, lost
+/// its process or has an amended task that was never sent to it. Two looks in a row leave a
+/// follow-up that was just sent the time to start.
+async fn none_working(session: &crate::session::session::Session, threads: &[ThreadId]) -> &'static str {
+    let mut seen_before = false;
+    loop {
+        let (mut working, mut stopped) = (false, false);
+        for thread in threads {
+            match session.services.agent_control.get_status(*thread).await {
+                AgentStatus::PendingInit | AgentStatus::Running => working = true,
+                AgentStatus::Interrupted => stopped = true,
+                _ => {}
+            }
+        }
+        let wake = if working {
+            None
+        } else if correction_unsent(session, threads).await {
+            Some(AMENDED_WAKE)
+        } else {
+            stopped.then_some(STOPPED_WAKE)
+        };
+        if let Some(wake) = wake && seen_before {
+            return wake;
+        }
+        seen_before = wake.is_some();
+        tokio::time::sleep(STOPPED_CHECK_INTERVAL).await;
+    }
+}
+
+async fn correction_unsent(session: &crate::session::session::Session, threads: &[ThreadId]) -> bool {
+    let coordinator = session.services.agent_control.task_coordinator();
+    let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+        return false;
+    };
+    let threads = threads.iter().map(ToString::to_string).collect::<Vec<_>>();
+    match store.has_correction_without_followup(&root, &threads).await {
+        Ok(unsent) => unsent,
+        Err(error) => {
+            tracing::warn!(target: super::WAIT_TRACE_TARGET, %error, "could not check for amended tasks without a follow-up");
+            false
+        }
+    }
 }
 
 async fn resolve_threads(open: &OpenWait<'_>, targets: &[String]) -> Result<Vec<ThreadId>, FunctionCallError> {

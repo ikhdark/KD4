@@ -216,13 +216,11 @@ pub(in crate::session) async fn user_input_or_turn_inner(
         }
     };
 
-    // A fresh top-level user turn gets a new launch scope. Child input and
-    // resumed/internal contexts keep the captured root turn and shared ledger
-    // unless an admitted turn start adopts their root's current turn for a
-    // follow-up sent under it.
+    // A fresh top-level user turn is its own root turn. Child input and
+    // resumed/internal contexts keep the captured one, unless an admitted turn
+    // start adopts their root's current turn for a follow-up sent under it.
     if !session_configuration.session_source.is_non_root_agent() {
         session_configuration.validation_root_turn = Some((sess.thread_id().to_string(), sub_id.clone()));
-        session_configuration.validation_attempts.clear();
     }
 
     let current_context = match sess

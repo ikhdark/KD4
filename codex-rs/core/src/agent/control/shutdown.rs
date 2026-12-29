@@ -129,10 +129,7 @@ impl AgentControl {
         agent_id: ThreadId,
     ) -> CodexResult<()> {
         Self::require_agent_graph(state)?
-            .set_thread_spawn_edge_status(
-                agent_id,
-                codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
-            )
+            .close_thread_spawn_edge(agent_id)
             .await
             .map_err(|err| CodexErr::Fatal(err.to_string()))
     }
@@ -268,7 +265,7 @@ impl AgentControl {
                 Err(error) if matches!(result, Ok(_) | Err(CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied)) => {
                     result = Err(error);
                 }
-                Err(error) => warn!(target: "codex_core::agent::control::legacy", %error, "additional failure while shutting down descendant agent {descendant}"),
+                Err(error) => warn!(%error, "additional failure while shutting down descendant agent {descendant}"),
             }
         }
         if let Some(error) = topology_error

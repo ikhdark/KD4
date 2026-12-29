@@ -19,7 +19,6 @@ use crate::doctor::installation::IGNORED_LAUNCH_ENV;
 use crate::doctor::runtime;
 use crate::doctor::state;
 use crate::doctor::system;
-use crate::doctor::title;
 
 const FULL_LIST_HINT: &str = " (full list with --all)";
 
@@ -52,7 +51,6 @@ pub(super) fn detail_lines(check: &DoctorCheck, options: HumanOutputOptions) -> 
         "runtime" => runtime_details(&parsed),
         "install" => install_details(&parsed, options),
         "git" => git_details(&parsed, options),
-        "title" => title_details(&parsed),
         "config" => config_details(&parsed, options),
         "state" => state_details(&parsed, options),
         _ => generic_details(&parsed),
@@ -348,38 +346,6 @@ fn push_path_entries(
             ));
         }
     }
-}
-
-fn title_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
-    let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, title::TITLE_SOURCE_LABEL, "title source");
-    push_row_if_present(&mut out, parsed, title::TITLE_ITEMS_LABEL, "title items");
-    push_row_if_present(&mut out, parsed, title::TITLE_ACTIVITY_LABEL, "activity item");
-    push_row_if_present(
-        &mut out,
-        parsed,
-        title::TITLE_PROJECT_SOURCE_LABEL,
-        "project source",
-    );
-    push_row_if_present(
-        &mut out,
-        parsed,
-        title::TITLE_PROJECT_VALUE_LABEL,
-        "project value",
-    );
-    push_remaining(
-        &mut out,
-        parsed,
-        &[
-            title::TITLE_SOURCE_LABEL,
-            title::TITLE_ITEMS_LABEL,
-            title::TITLE_ACTIVITY_LABEL,
-            title::TITLE_PROJECT_SOURCE_LABEL,
-            title::TITLE_PROJECT_VALUE_LABEL,
-        ],
-        &[],
-    );
-    out
 }
 
 fn config_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<HumanDetail> {
@@ -688,14 +654,14 @@ fn humanize_source_value(label: &str, value: &str, options: HumanOutputOptions) 
         if options.show_all {
             return value;
         }
-        return middle_truncate(&value, PATH_LIMIT, options);
+        return middle_truncate(&value, options);
     }
     // Keep timestamps and arbitrary diagnostic values intact instead of guessing their syntax.
     value.to_string()
 }
 
 fn home_shortened_path(path: &str) -> String {
-    let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+    let Some(home) = env::var_os("USERPROFILE")
         .and_then(|home| home.into_string().ok())
     else {
         return path.to_string();
@@ -709,14 +675,14 @@ fn home_shortened_path(path: &str) -> String {
     }
 }
 
-fn middle_truncate(value: &str, max_chars: usize, options: HumanOutputOptions) -> String {
+fn middle_truncate(value: &str, options: HumanOutputOptions) -> String {
     let char_count = value.chars().count();
-    if char_count <= max_chars {
+    if char_count <= PATH_LIMIT {
         return value.to_string();
     }
-    let head_len = max_chars / 2;
+    let head_len = PATH_LIMIT / 2;
     let marker = if options.ascii { "..." } else { "…" };
-    let tail_len = max_chars.saturating_sub(head_len + marker.chars().count());
+    let tail_len = PATH_LIMIT - head_len - marker.chars().count();
     let head_end = value
         .char_indices()
         .nth(head_len)
@@ -724,14 +690,10 @@ fn middle_truncate(value: &str, max_chars: usize, options: HumanOutputOptions) -
     let tail_start = value
         .char_indices()
         .rev()
-        .nth(tail_len.saturating_sub(1))
+        .nth(tail_len - 1)
         .map_or(0, |(index, _)| index);
     let head = &value[..head_end];
-    let tail = if tail_len == 0 {
-        ""
-    } else {
-        &value[tail_start..]
-    };
+    let tail = &value[tail_start..];
     format!("{head}{marker}{tail}")
 }
 
@@ -766,7 +728,6 @@ fn value<'a>(parsed: &'a [ParsedDetail], label: &str) -> Option<&'a str> {
 fn display_label(label: &str) -> String {
     match label {
         "optional reachability failed" => "optional reachability",
-        "check for update on startup" => "startup update check",
         other => other,
     }
     .to_string()

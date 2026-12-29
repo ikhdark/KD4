@@ -26,14 +26,8 @@ pub struct ExperimentalFeatureListParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub enum ExperimentalFeatureStage {
-    /// Feature is available for user testing and feedback.
-    Beta,
-    /// Feature is still being built and not ready for broad use.
-    UnderDevelopment,
     /// Feature is production-ready.
     Stable,
-    /// Feature is deprecated and should be avoided.
-    Deprecated,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -52,22 +46,12 @@ pub struct ExperimentalFeature {
     pub name: String,
     /// Lifecycle stage of this feature flag.
     pub stage: ExperimentalFeatureStage,
-    /// User-facing display name shown in the experimental features UI.
-    /// Null when this feature is not in beta.
-    pub display_name: Option<String>,
-    /// Short summary describing what the feature does.
-    /// Null when this feature is not in beta.
-    pub description: Option<String>,
-    /// Announcement copy shown to users when the feature is introduced.
-    /// Null when this feature is not in beta.
-    pub announcement: Option<String>,
     /// Whether this feature is currently enabled in the loaded config.
     pub enabled: bool,
     /// Whether this feature is enabled by default.
     pub default_enabled: bool,
     /// Which side of the app-server boundary consumes this flag.
-    /// Optional for clients generated before consumer metadata existed.
-    pub consumer: Option<ExperimentalFeatureConsumer>,
+    pub consumer: ExperimentalFeatureConsumer,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

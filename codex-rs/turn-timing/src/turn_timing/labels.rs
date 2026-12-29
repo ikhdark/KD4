@@ -28,12 +28,9 @@ timing_label! {
     pub enum ToolDispatchOutcome {
         Success => "success",
         Failure => "failure",
-        Failed => "failed",
-        Error => "error",
         TimedOut => "timed_out",
         Cancelled => "cancelled",
         Interrupted => "interrupted",
-        Aborted => "aborted",
         Fatal => "fatal",
         Blocked => "blocked",
         Yielded => "yielded",
@@ -55,8 +52,8 @@ impl ToolDispatchOutcome {
     pub(super) fn operation(self) -> Option<NativeOperationOutcome> {
         match self {
             Self::Success => Some(NativeOperationOutcome::Success),
-            Self::Failure | Self::Failed | Self::Error | Self::TimedOut => Some(NativeOperationOutcome::Failed),
-            Self::Aborted | Self::Cancelled | Self::Interrupted => Some(NativeOperationOutcome::Cancelled),
+            Self::Failure | Self::TimedOut => Some(NativeOperationOutcome::Failed),
+            Self::Cancelled | Self::Interrupted => Some(NativeOperationOutcome::Cancelled),
             Self::Fatal | Self::Blocked | Self::Yielded | Self::Skipped => None,
         }
     }
@@ -95,22 +92,6 @@ timing_label! {
 }
 
 timing_label! {
-    pub(super) enum WorkKind {
-        Implementation => "implementation",
-        Rework => "rework",
-        Other => "other",
-    }
-}
-
-timing_label! {
-    pub(super) enum Necessity {
-        Required => "required",
-        Unnecessary => "unnecessary",
-        Unknown => "unknown",
-    }
-}
-
-timing_label! {
     pub(super) enum AttemptRetention {
         Complete => "complete",
         Incomplete => "incomplete",
@@ -123,13 +104,6 @@ timing_label! {
         Cancelled => "nested_parent_join_cancelled",
         TimingUnavailable => "nested_parent_join_timing_unavailable",
         Ambiguous => "ambiguous_nested_parent_join",
-    }
-}
-
-timing_label! {
-    pub(super) enum ParentJoinBasis {
-        ResumedByNestedResult => "runtime_resumed_by_nested_result",
-        TopLevelPromiseSettled => "runtime_top_level_promise_settled",
     }
 }
 
@@ -153,28 +127,10 @@ timing_label! {
     }
 }
 
-timing_label! {
-    pub(super) enum RecoveryOutcome {
-        ProgressRestored => "progress_restored",
-        NoProgress => "no_progress",
-        Failed => "failed",
-    }
-}
-
-// Connector endpoints are distinct from the open application-phase labels.
-timing_label! {
-    pub(super) enum ConnectorIntervalPhase {
-        DnsLookup => "dns_lookup",
-        TcpConnect => "tcp_connect",
-        TlsHandshake => "tls_handshake",
-        RequestUpload => "request_upload",
-        ResponseDownload => "response_download",
-        TcpRoundTrip => "tcp_round_trip",
-        SocketRead => "socket_read",
-        SocketWrite => "socket_write",
-        SocketCaptureOverflow => "socket_capture_overflow",
-        ProxyConnect => "proxy_connect",
-        WebsocketUpgrade => "websocket_upgrade",
-        Unsupported => "unsupported_connector_phase",
-    }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecoveryOutcome {
+    ProgressRestored,
+    NoProgress,
+    Failed,
 }

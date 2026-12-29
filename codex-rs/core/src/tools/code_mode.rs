@@ -63,7 +63,6 @@ pub(crate) use execute_handler::CodeModeExecuteHandler;
 pub(crate) use wait_handler::CodeModeWaitHandler;
 pub(crate) use wait_handler::NESTED_DEFAULT_POLL;
 pub(crate) use output_budget::CELL_RECOVERY_NOTICE_RESERVE_TOKENS;
-pub(crate) use output_budget::packet_output_limit;
 use packet::CodeModeNestedResultEvidence;
 use packet::CodeModeNestedTerminal;
 use packet::CodeModePacketAdmission;

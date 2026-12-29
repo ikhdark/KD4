@@ -15,17 +15,12 @@ use super::open_wait::EndedWait;
 use super::open_wait::OpenWait;
 use super::progress::Progress;
 
-pub(super) enum OwnerState {
-    Report(HydratedAssignments, Option<i64>),
-    Pending(HydratedAssignments),
-}
-
-/// Keep the authoritative owners for readiness selection while progress is pending.
-pub(super) async fn owner_state(
+/// The owned assignments, once there is something in them to report, with the state revision they were read at.
+pub(super) async fn reportable_owners(
     open: &mut OpenWait<'_>,
     consumer: &WaitConsumer<'_>,
     cursor: Option<WakeEventId>,
-) -> Result<OwnerState, EndedWait> {
+) -> Result<Option<(HydratedAssignments, Option<i64>)>, EndedWait> {
     let revision = match (consumer.store.as_ref(), consumer.root_session_id.as_deref()) {
         (Some(store), Some(root)) => open.before_delivery(store.task_state_revision_for_root(root), cursor).await?.ok(),
         _ => None,
@@ -34,11 +29,7 @@ pub(super) async fn owner_state(
     let report = !owners.failures.is_empty()
         || !consumer.coordinator.unavailable_descendants().is_empty()
         || wait_owner_is_settled(&owners);
-    Ok(if report {
-        OwnerState::Report(owners, revision)
-    } else {
-        OwnerState::Pending(owners)
-    })
+    Ok(report.then_some((owners, revision)))
 }
 
 /// Reuse the settled payload only behind a cross-connection fence.

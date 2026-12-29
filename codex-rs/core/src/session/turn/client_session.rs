@@ -53,7 +53,7 @@ pub(super) async fn open_client_session(
     }
     if !sess.has_reference_context_item().await {
         client_session
-            .invalidate_provider_history_inheritance("realized context baseline is unknown");
+            .invalidate_incremental_history("realized context baseline is unknown");
     }
     client_session
 }

@@ -24,6 +24,7 @@ use super::JsonlWriter;
 use super::RolloutLineRef;
 use super::is_unrecoverable_rollout_append_error;
 use super::open_rollout_for_append_with_replay_inner;
+use super::settle_rollout_tail;
 use super::sync_rollout_namespace;
 use crate::compression;
 
@@ -116,9 +117,9 @@ fn checkpointed_rollout_name(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-// This path intentionally does not run newline repair. A persisted checkpoint
-// has first claim on interpreting an unterminated tail; repair could consume
-// the reserved position before the exact-byte comparison.
+// Opening leaves the tail alone. A persisted checkpoint has first claim on
+// interpreting an unterminated tail; settling it could consume the reserved
+// position before the exact-byte comparison.
 async fn open_checkpointed_rollout(
     path: &Path,
     recipient: (ThreadId, SessionId),
@@ -152,6 +153,14 @@ where
         }
         Err(_) => return Retryable(IoError::other("could not open rollout append position")),
     };
+    // No checkpoint claims this tail: the caller replays a pending one instead.
+    let settled_path = writer.path.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || settle_rollout_tail(&settled_path)).await,
+        Ok(Ok(_))
+    ) {
+        return Retryable(IoError::other("could not settle the end of the rollout"));
+    }
     let Ok(offset) = writer.file.metadata().await.map(|metadata| metadata.len()) else {
         return Retryable(IoError::other("could not determine rollout append position"));
     };

@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_login::default_client::create_client_pool_without_request_logging;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 
@@ -11,7 +10,6 @@ use super::super::CheckStatus;
 use super::super::DoctorCheck;
 
 pub(in crate::doctor) async fn provider_reachability_check(
-    factory: HttpClientFactory,
     openai_base_url: Option<&str>,
 ) -> DoctorCheck {
     // A configured loopback endpoint replaces the ChatGPT Codex service for model requests.
@@ -19,7 +17,7 @@ pub(in crate::doctor) async fn provider_reachability_check(
         Some(base_url) => ("Codex loopback endpoint (openai_base_url)", "Loopback base URL", base_url),
         None => ("ChatGPT Codex endpoint", "ChatGPT Codex base URL", CHATGPT_CODEX_BASE_URL),
     };
-    let (status, summary, detail) = match http_probe_url(factory, base_url).await {
+    let (status, summary, detail) = match http_probe_url(base_url).await {
         Ok(response) => (
             CheckStatus::Ok,
             format!("{endpoint} is reachable over HTTP"),
@@ -40,8 +38,8 @@ pub(in crate::doctor) async fn provider_reachability_check(
     check
 }
 
-async fn http_probe_url(factory: HttpClientFactory, url: &str) -> Result<String, String> {
-    let response = create_client_pool_without_request_logging(factory, ClientRouteClass::Api)
+async fn http_probe_url(url: &str) -> Result<String, String> {
+    let response = create_client_pool_without_request_logging(ClientRouteClass::Api)
         .head(url)
         .timeout(Duration::from_secs(3))
         .send()

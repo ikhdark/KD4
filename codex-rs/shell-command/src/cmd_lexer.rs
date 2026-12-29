@@ -1,9 +1,9 @@
-//! Lexical CMD grouping only. Callers decide which ambiguous constructs to
-//! reject and which additional delimiters their particular analysis recognizes.
+//! Splits CMD lines into commands. A caller asks for the plain commands of a line that hides
+//! nothing, for those that can be seen in it, or decides itself what its characters mean.
 use std::iter::Peekable;
 use std::str::Chars;
 
-pub enum Action {
+pub(crate) enum Action {
     Literal,
     Separator,
     Boundary,
@@ -12,13 +12,13 @@ pub enum Action {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Context {
+pub(crate) enum Context {
     Plain,
     Quoted,
     Escaped,
 }
 
-pub fn split(
+pub(crate) fn split(
     script: &str,
     classify: impl Fn(char, Context, &mut Peekable<Chars<'_>>) -> Option<Action>,
 ) -> Option<Vec<Vec<String>>> {
@@ -74,16 +74,82 @@ pub fn split(
     Some(commands)
 }
 
-pub fn cmd_switch_inline_script(arg: &str) -> Option<&str> {
-    ["/c", "/k"].iter().find_map(|switch| {
-        arg.get(..switch.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(switch))
-            .then(|| arg[switch.len()..].trim_start())
-            .filter(|script| !script.is_empty())
-    })
+/// The script of `cmd /c` or `/k`: all that follows the switch, joined as Windows joins it. CMD
+/// drops the quotes around the whole, unless they only hold the path of a program.
+pub fn inline_script(args: &[String]) -> Option<String> {
+    let (index, first) = args.iter().enumerate().find_map(|(index, arg)| {
+        let arg = arg.trim();
+        ["/c", "/k"].iter().find_map(|switch| {
+            let head = arg.get(..switch.len())?;
+            head.eq_ignore_ascii_case(switch).then(|| (index, arg[switch.len()..].trim_start()))
+        })
+    })?;
+    let words = std::iter::once(first).chain(args[index + 1..].iter().map(String::as_str));
+    let script = words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    if let Some((body, tail)) = script.strip_prefix('"').and_then(|rest| rest.rsplit_once('"'))
+        && (body.contains('"') || tail.is_empty() && !body.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return Some(format!("{body}{tail}"));
+    }
+    (!script.is_empty()).then_some(script)
 }
 
-pub fn skip_cmd_redirection_target(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
+/// The commands of a line whose text shows everything that runs. Expansion, blocks, redirection
+/// and CMD's own statements have none.
+pub fn plain_commands(script: &str) -> Option<Vec<Vec<String>>> {
+    let commands = split(script, |ch, context, _| match (context, ch) {
+        (Context::Escaped, '\r' | '\n') => None,
+        (Context::Escaped, _) => Some(Action::Literal),
+        // Quoting does not stop expansion.
+        (_, '%' | '!' | '(' | ')') | (Context::Plain, '<' | '>') => None,
+        _ => Some(Action::Literal),
+    })?;
+    let hides = |program: &String| {
+        matches!(program.to_ascii_lowercase().as_str(), "call" | "for" | "if" | "rem" | "set" | "cmd")
+            || program.starts_with('@')
+    };
+    (!commands.iter().any(|argv| argv.first().is_some_and(hides))).then_some(commands)
+}
+
+/// The commands that can be seen in a line, also behind a condition or in a block. Neither their
+/// arguments nor their environment is proven.
+pub fn possible_commands(script: &str) -> Option<Vec<Vec<String>>> {
+    let commands = split(script, |ch, context, chars| {
+        Some(match (context, ch) {
+            (Context::Escaped, '\r' | '\n') => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                Action::Skip
+            }
+            (Context::Plain, '(' | ')') => Action::Boundary,
+            (Context::Plain, '<' | '>') => {
+                chars.next_if_eq(&ch);
+                skip_redirection_target(chars)?;
+                Action::Redirect
+            }
+            _ => Action::Literal,
+        })
+    })?;
+    Some(commands.into_iter().map(without_condition).collect())
+}
+
+/// The command that a CMD `if`, `for` or `call` runs.
+fn without_condition(mut argv: Vec<String>) -> Vec<String> {
+    if let Some(program) = argv.first_mut() {
+        *program = program.trim_start_matches('@').to_owned();
+    }
+    while let Some(body) = argv
+        .split_first()
+        .and_then(|(program, args)| conditional_body(program, args))
+        .map(<[String]>::to_vec)
+    {
+        argv = body;
+    }
+    argv
+}
+
+fn skip_redirection_target(chars: &mut Peekable<Chars<'_>>) -> Option<()> {
     while chars.peek().is_some_and(|ch| matches!(*ch, ' ' | '\t')) {
         chars.next();
     }
@@ -112,10 +178,8 @@ pub fn skip_cmd_redirection_target(chars: &mut std::iter::Peekable<std::str::Cha
     (started && !quoted).then_some(())
 }
 
-/// Only for refusal/possible-build analysis. Conditions and loops never
-/// establish a literal invocation or its execution environment.
-pub fn conditional_body<'a>(program: &str, args: &'a [String]) -> Option<&'a [String]> {
-    if program.eq_ignore_ascii_case("do") || program.eq_ignore_ascii_case("else") {
+fn conditional_body<'a>(program: &str, args: &'a [String]) -> Option<&'a [String]> {
+    if ["call", "do", "else"].iter().any(|word| program.eq_ignore_ascii_case(word)) {
         return Some(args);
     }
     if !program.eq_ignore_ascii_case("if") { return None; }

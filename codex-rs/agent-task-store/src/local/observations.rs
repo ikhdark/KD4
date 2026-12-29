@@ -127,7 +127,6 @@ pub(super) async fn append_observation_tx(
     attempt_id: AttemptId,
     kind: ObservationKind,
     summary: String,
-    call_id: Option<String>,
 ) -> StoreResult<RuntimeObservation> {
     append_observation_with_stop_cause_tx(
         transaction,
@@ -135,7 +134,7 @@ pub(super) async fn append_observation_tx(
         attempt_id,
         kind,
         summary,
-        call_id,
+        None,
         None,
     )
     .await

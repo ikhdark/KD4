@@ -10,8 +10,6 @@ use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::workspace::WorkspaceEvidenceIdentity;
-
 use super::ArtifactOrigin;
 use super::ExposedRepresentation;
 use super::ModelGenerationId;
@@ -77,14 +75,11 @@ pub enum ToolHistoryMutation {
     },
     InvalidateSourceDependencies {
         affected_paths: Option<BTreeSet<PathBuf>>,
-        current_workspace_identity: Option<WorkspaceEvidenceIdentity>,
         excluded_call_ids: BTreeSet<String>,
     },
     MarkConsumed {
         call_ids: BTreeSet<String>,
         generation: ModelGenerationId,
-        // Omitted when empty so records written before the exposure ledger
-        // existed keep their journal checksums.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         exposed_representations: BTreeMap<String, ExposedRepresentation>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -180,14 +175,9 @@ impl ToolHistoryMutation {
                     let coverage = state.recovered_artifacts.entry(artifact_id.clone())
                         .or_insert_with(|| RecoveredArtifactCoverage {
                             bytes, sha256: sha256.clone(), selectors: Vec::new(),
-                            legacy_selectors_saturated: Some(false),
                             source_inspection_selectors: Vec::new(),
                         });
                     if coverage.bytes == bytes && coverage.sha256 == sha256 {
-                        if coverage.legacy_selectors_saturated.is_none() {
-                            coverage.legacy_selectors_saturated = Some(coverage.selectors.len() >= 64);
-                            changed = true;
-                        }
                         let previous = coverage.selectors.clone();
                         merge_recovered_selectors(&mut coverage.selectors, selectors);
                         changed |= coverage.selectors != previous;
@@ -288,11 +278,9 @@ impl ToolHistoryMutation {
             }
             Self::InvalidateSourceDependencies {
                 affected_paths,
-                current_workspace_identity,
                 excluded_call_ids,
             } => state.invalidate_source_dependencies_excluding_call_ids(
                 affected_paths.as_ref(),
-                current_workspace_identity.as_ref(),
                 excluded_call_ids,
             ),
             Self::MarkConsumed {

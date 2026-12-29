@@ -144,10 +144,7 @@ impl PromptContextBreakdown {
         // injected category for reconciliation, but leave it out of the
         // category hash: hashing it flipped fixed-prefix reuse eligibility on
         // every request that merely appended history.
-        breakdown.record_overhead_unhashed(
-            PromptContextCategory::OtherInjected,
-            sequence_envelope_bytes(items.len()),
-        );
+        breakdown.record_sequence_envelope(sequence_envelope_bytes(items.len()));
         checkpoint()?;
         Ok(breakdown)
     }
@@ -193,10 +190,7 @@ impl PromptContextBreakdown {
             }
             breakdown.observe_prefix_item(index, before);
         }
-        breakdown.record_overhead_unhashed(
-            PromptContextCategory::OtherInjected,
-            sequence_envelope_bytes(items.len()),
-        );
+        breakdown.record_sequence_envelope(sequence_envelope_bytes(items.len()));
         checkpoint()?;
         Ok(breakdown)
     }
@@ -220,8 +214,10 @@ impl PromptContextBreakdown {
         }
     }
 
-    pub fn record_serialized(&mut self, category: PromptContextCategory, serialized: &[u8]) {
-        let result = self.record_serialized_with_checkpoint(category, serialized, &|| Ok(()));
+    pub fn record_other_injected(&mut self, serialized: &[u8]) {
+        let result = self.record_serialized_with_checkpoint(
+            PromptContextCategory::OtherInjected, serialized, &|| Ok(()),
+        );
         debug_assert!(result.is_ok());
     }
 
@@ -359,41 +355,29 @@ impl PromptContextBreakdown {
         }
         // Category hashes attribute content; ordered per-item wire digests
         // independently compare the actual envelope and request order.
-        self.record_overhead(
-            PromptContextCategory::OtherInjected,
-            u64::try_from(serialized_item.len())
-                .unwrap_or(u64::MAX)
-                .saturating_sub(content_bytes),
-            b"mixed_message_envelope",
-        );
-        Ok(())
-    }
-
-    fn record_overhead(
-        &mut self,
-        category: PromptContextCategory,
-        serialized_bytes: u64,
-        stable_source: &[u8],
-    ) {
-        if serialized_bytes == 0 {
-            return;
+        let envelope_bytes = u64::try_from(serialized_item.len())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(content_bytes);
+        if envelope_bytes == 0 {
+            return Ok(());
         }
         self.record(
-            category,
-            serialized_bytes,
-            serialized_bytes.saturating_add(3) / 4,
-            stable_source,
+            PromptContextCategory::OtherInjected,
+            envelope_bytes,
+            envelope_bytes.saturating_add(3) / 4,
+            b"mixed_message_envelope",
             &|| Ok(()),
-        ).unwrap_or_else(|error| panic!("the overhead checkpoint cannot fail: {error:?}"));
+        )
     }
 
-    /// Charges envelope bytes to a category without contributing to its
-    /// identity hash, so item-count-dependent overhead cannot make an
-    /// otherwise unchanged category look changed.
-    fn record_overhead_unhashed(&mut self, category: PromptContextCategory, serialized_bytes: u64) {
+    /// Charges envelope bytes without contributing to the identity hash, so
+    /// item-count-dependent overhead cannot make an otherwise unchanged
+    /// category look changed.
+    fn record_sequence_envelope(&mut self, serialized_bytes: u64) {
         if serialized_bytes == 0 {
             return;
         }
+        let category = PromptContextCategory::OtherInjected;
         let entry = self
             .categories
             .entry(category)

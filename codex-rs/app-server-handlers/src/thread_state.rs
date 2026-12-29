@@ -9,7 +9,6 @@ mod turn_origin;
 mod turn_start;
 
 pub(crate) use self::subscriptions::ConnectionCapabilities;
-pub(crate) use self::subscriptions::OutOfBandElicitationLeaseKey;
 pub(crate) use self::subscriptions::ResumeSubscriptionFence;
 pub(crate) use self::turn_start::DirectTurnStartCancellation;
 pub(crate) use self::turn_start::DirectTurnStartRegistration;
@@ -251,7 +250,7 @@ impl ThreadState {
         if !self.history_seed_is_current(expected_generation) {
             return Err(());
         }
-        self.install_turn_index(index, false);
+        self.install_turn_index(index);
         Ok(())
     }
 
@@ -283,8 +282,8 @@ impl ThreadState {
         Ok((index, builder))
     }
 
-    fn install_turn_index(&mut self, mut index: ThreadTurnIndex, source_partial: bool) {
-        self.turn_index_source_partial = source_partial;
+    fn install_turn_index(&mut self, mut index: ThreadTurnIndex) {
+        self.turn_index_source_partial = false;
         let live_index = std::mem::take(&mut self.turn_index);
         index.usage.extend(live_index.usage);
         index
@@ -379,22 +378,6 @@ impl ThreadState {
                 .active_turn_id_if_explicit()
                 .is_some_and(|turn_id| turn_id != event_turn_id)
         {
-            return Vec::new();
-        }
-        let review_event = match event {
-            EventMsg::ItemStarted(payload) => matches!(&payload.item,
-                codex_protocol::items::TurnItem::EnteredReviewMode(_) | codex_protocol::items::TurnItem::ExitedReviewMode(_)),
-            EventMsg::ItemCompleted(payload) => matches!(&payload.item,
-                codex_protocol::items::TurnItem::EnteredReviewMode(_) | codex_protocol::items::TurnItem::ExitedReviewMode(_)),
-            _ => false,
-        };
-        if review_event
-            && let Some(owner) = ThreadHistoryBuilder::scoped_event_turn_id(event)
-            && !self.current_turn_history.contains_turn(owner)
-            && !self.turn_index.history.contains_turn(owner)
-        {
-            // Live history owns all valid explicit turns in this index. An
-            // idle reducer reset must not revive a removed review owner.
             return Vec::new();
         }
         self.active_stream_replay.track(thread_id, event_turn_id, event);
@@ -574,7 +557,7 @@ impl ThreadState {
             let Some(index) = prepared.turn_index else {
                 return false;
             };
-            self.install_turn_index(index, false);
+            self.install_turn_index(index);
         }
         // Persisted history can lag events already consumed by this listener.
         // Keep the live turn, including its pending approvals, when rejoining it.
@@ -654,8 +637,6 @@ struct ThreadStateManagerInner {
     live_connections: HashMap<ConnectionId, ConnectionCapabilities>,
     threads: HashMap<ThreadId, ThreadEntry>,
     thread_ids_by_connection: HashMap<ConnectionId, HashSet<ThreadId>>,
-    out_of_band_elicitation_leases:
-        HashMap<ThreadId, HashMap<OutOfBandElicitationLeaseKey, Weak<CodexThread>>>,
     in_flight_tasks: HashMap<String, InFlightTaskReference>,
     in_flight_turn_starts: HashMap<ThreadId, String>,
     in_flight_client_submissions: HashMap<ThreadId, (String, String, String)>,

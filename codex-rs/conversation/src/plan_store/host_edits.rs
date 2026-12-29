@@ -72,13 +72,7 @@ impl<'a> StagedPlanUpdate<'a> {
             lineage: next.lineage.clone(),
             effect: PlanUpdateEffect::StructuralRevision,
         };
-        // Compute the receipt after the staged delta updates the lineage digest.
-        // Publication and cancellation then apply to both views together.
-        let mut staged = Self::new(current, Some(next), update);
-        if let Some(next) = &mut staged.next {
-            next.refresh_host_pins();
-        }
-        Some(staged)
+        Some(Self::new(current, Some(next), update))
     }
 }
 
@@ -91,19 +85,20 @@ impl PlanStore {
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         let current = self.current.lock().await;
         // Steering is conversation input, not a request to create a checklist
-        // or restart a finished one. A later plan or delegation still anchors
-        // all accepted inputs for this turn via PlanScopeInputs::for_turn.
+        // or restart a finished one, and a worker that still runs is neither.
+        // A later plan still anchors all accepted inputs for this turn via
+        // PlanScopeInputs::for_turn.
         let Some(plan) = current.plan.as_ref() else {
             return Ok(None);
         };
-        if current.lineage.obligation_summary(plan).unresolved.is_empty() {
+        if current.lineage.obligation_summary(plan).unresolved.iter()
+            .all(|id| current.lineage.is_delegation_row(id))
+        {
             return Ok(None);
         }
         let mut next = current.clone();
-        for pin in inputs.initial_pins {
-            if let Some(source) = pin.source {
-                Arc::make_mut(&mut next.lineage).retain_input(pin.text, source)?;
-            }
+        for input in inputs.turn_inputs {
+            Arc::make_mut(&mut next.lineage).retain_input(input.text, input.source)?;
         }
         Ok(StagedPlanUpdate::host(current, next, HostEdit::Steering))
     }

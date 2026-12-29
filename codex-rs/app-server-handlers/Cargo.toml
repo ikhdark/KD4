@@ -23,7 +23,6 @@ axum = { workspace = true, default-features = false, features = [
     "ws",
 ] }
 codex-analytics = { workspace = true }
-codex-arg0 = { workspace = true }
 codex-builtin-extensions = { workspace = true }
 codex-config = { workspace = true }
 codex-connectors = { workspace = true }
@@ -56,7 +55,6 @@ codex-app-server-transport = { workspace = true }
 codex-file-system = { workspace = true }
 codex-rmcp-client = { workspace = true }
 codex-rollout = { workspace = true }
-codex-sandboxing = { workspace = true }
 codex-state = { workspace = true }
 codex-thread-store = { workspace = true }
 codex-tools = { workspace = true }

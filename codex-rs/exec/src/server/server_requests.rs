@@ -18,19 +18,6 @@ fn canceled_mcp_server_elicitation_response() -> Result<Value, String> {
     .map_err(|err| format!("failed to encode mcp elicitation response: {err}"))
 }
 
-async fn resolve_server_request(
-    client: &InProcessClientHandle,
-    request_id: RequestId,
-    value: serde_json::Value,
-    method: &str,
-) -> Result<(), String> {
-    client
-        .sender()
-        .respond_to_server_request(request_id, value)
-        .await
-        .map_err(|err| format!("failed to resolve `{method}` server request: {err}"))
-}
-
 async fn reject_server_request(
     client: &InProcessClientHandle,
     request_id: RequestId,
@@ -62,15 +49,13 @@ pub(crate) async fn handle_server_request(
             // interactively. Preserve that behavior for attached subagent
             // threads too so we do not turn a cancel into a decline/error.
             match canceled_mcp_server_elicitation_response() {
-                Ok(value) => {
-                    resolve_server_request(
-                        client,
-                        request_id,
-                        value,
-                        "mcpServer/elicitation/request",
-                    )
+                Ok(value) => client
+                    .sender()
+                    .respond_to_server_request(request_id, value)
                     .await
-                }
+                    .map_err(|err| {
+                        format!("failed to resolve `mcpServer/elicitation/request` server request: {err}")
+                    }),
                 Err(err) => Err(err),
             }
         }
@@ -128,18 +113,6 @@ pub(crate) async fn handle_server_request(
                 request_id,
                 "attestation/generate",
                 "attestation generation is not supported in exec mode".to_string(),
-            )
-            .await
-        }
-        ServerRequest::PermissionsRequestApproval { request_id, params } => {
-            reject_server_request(
-                client,
-                request_id,
-                "item/permissions/requestApproval",
-                format!(
-                    "permissions approval is not supported in exec mode for thread `{}`",
-                    params.thread_id
-                ),
             )
             .await
         }

@@ -7,9 +7,4 @@ export type TurnTimingProviderTokenUsage = { coverage?: TokenUsageCoverage, inpu
 /**
  * Provider output minus explicitly reported reasoning, not visible text.
  */
-outputExcludingReportedReasoningTokens?: number,
-/**
- * Deprecated compatibility remainder. Not a final-answer text count;
- * consult coverage and the canonical optional field before interpreting it.
- */
-visibleOutputTokens: number, reasoningTokens: number, totalTokens: number, };
+outputExcludingReportedReasoningTokens?: number, reasoningTokens: number, totalTokens: number, };

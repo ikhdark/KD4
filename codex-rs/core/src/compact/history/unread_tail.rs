@@ -14,7 +14,7 @@ pub(super) fn ambiguous_compaction_calls(
     let mut next_ambiguous_outputs = std::collections::HashSet::new();
     let mut calls = std::collections::HashSet::new();
     for (index, item) in items.iter().enumerate().rev() {
-        let Some((kind, call, id)) = crate::tool_occurrence::history_identity(item) else {
+        let Some((kind, call, id)) = crate::tool_occurrence::identity(item) else {
             continue;
         };
         let key = (kind, id);
@@ -143,7 +143,7 @@ pub(super) fn compaction_tail_dependencies(items: &[ResponseItem], tail_start: u
 }
 
 pub(in crate::compact) fn compaction_output_call_id(item: &ResponseItem) -> Option<&str> {
-    let (_, call, id) = crate::tool_occurrence::history_identity(item)?;
+    let (_, call, id) = crate::tool_occurrence::identity(item)?;
     (!call).then_some(id)
 }
 

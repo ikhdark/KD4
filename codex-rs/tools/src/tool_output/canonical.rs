@@ -45,12 +45,13 @@ pub struct CanonicalJsonPointer {
     pub recovery_chunk_bytes: Option<u64>,
 }
 
-/// In-memory addresses share their ancestor paths. The wire representation
-/// remains the original flat pointer map for existing readers and receipts.
+/// The addresses of one JSON payload. A producer holds them as a tree that
+/// shares ancestor paths. Stored metadata and receipts hold a flat pointer map,
+/// so an index that was read back has only that.
 #[derive(Clone, Debug, Default)]
 pub struct CanonicalJsonIndex {
     root: Option<Arc<JsonIndexNode>>,
-    legacy: Option<Arc<BTreeMap<String, CanonicalJsonPointer>>>,
+    wire: Option<Arc<BTreeMap<String, CanonicalJsonPointer>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,7 +70,7 @@ enum JsonIndexChildren {
 
 impl CanonicalJsonIndex {
     pub fn is_empty(&self) -> bool {
-        self.root.is_none() && self.legacy.as_deref().is_none_or(BTreeMap::is_empty)
+        self.root.is_none() && self.wire.as_deref().is_none_or(BTreeMap::is_empty)
     }
 
     pub fn range(&self, pointer: &str) -> Option<CanonicalByteRange> {
@@ -77,8 +78,8 @@ impl CanonicalJsonIndex {
     }
 
     pub fn extent(&self, pointer: &str) -> Option<(CanonicalByteRange, u64)> {
-        if let Some(legacy) = &self.legacy {
-            return legacy.get(pointer).map(|entry| (entry.range, entry.exact_bytes));
+        if let Some(wire) = &self.wire {
+            return wire.get(pointer).map(|entry| (entry.range, entry.exact_bytes));
         }
         let range = self.node(pointer)?.range;
         Some((range, range.len()))
@@ -110,14 +111,14 @@ impl CanonicalJsonIndex {
 
     pub fn all_ranges_within(&self, bytes: u64) -> bool {
         self.root.as_ref().is_none_or(|node| node.ranges_within(bytes))
-            && self.legacy.as_ref().is_none_or(|entries| entries.values().all(|entry| {
+            && self.wire.as_ref().is_none_or(|entries| entries.values().all(|entry| {
                 entry.range.start <= entry.range.end && entry.range.end <= bytes
             }))
     }
 
     pub fn matches_address(&self, pointer: &str, entry: &CanonicalJsonPointer) -> bool {
-        if let Some(legacy) = &self.legacy {
-            return legacy.get(pointer) == Some(entry);
+        if let Some(wire) = &self.wire {
+            return wire.get(pointer) == Some(entry);
         }
         self.node(pointer).is_some_and(|node| {
             if entry.range != node.range || entry.exact_bytes != node.range.len()
@@ -134,8 +135,8 @@ impl CanonicalJsonIndex {
     }
 
     pub fn matches_wire_map(&self, map: &BTreeMap<String, CanonicalJsonPointer>) -> bool {
-        if let Some(legacy) = &self.legacy {
-            return legacy.as_ref() == map;
+        if let Some(wire) = &self.wire {
+            return wire.as_ref() == map;
         }
         self.root.as_ref().map_or(0, |node| node.entry_count()) == map.len()
             && map.iter().all(|(pointer, entry)| self.matches_address(pointer, entry))
@@ -145,24 +146,24 @@ impl CanonicalJsonIndex {
         if let Some(root) = &self.root {
             return root.children(limit);
         }
-        let Some(legacy) = &self.legacy else { return Vec::new() };
-        legacy.get("").into_iter().flat_map(|entry| &entry.direct_children).take(limit)
-            .filter_map(|pointer| Some((pointer.clone(), legacy.get(pointer)?.range)))
+        let Some(wire) = &self.wire else { return Vec::new() };
+        wire.get("").into_iter().flat_map(|entry| &entry.direct_children).take(limit)
+            .filter_map(|pointer| Some((pointer.clone(), wire.get(pointer)?.range)))
             .collect()
     }
 
     pub fn from_wire_map(map: BTreeMap<String, CanonicalJsonPointer>) -> Self {
-        Self { root: None, legacy: Some(Arc::new(map)) }
+        Self { root: None, wire: Some(Arc::new(map)) }
     }
 
     pub fn wire_entries(&self) -> Option<&BTreeMap<String, CanonicalJsonPointer>> {
-        self.legacy.as_deref()
+        self.wire.as_deref()
     }
 
-    /// Read a single legacy-compatible address without flattening the index.
+    /// Read a single address without flattening the index.
     pub fn address(&self, pointer: &str) -> Option<Cow<'_, CanonicalJsonPointer>> {
-        if let Some(legacy) = &self.legacy {
-            return legacy.get(pointer).map(Cow::Borrowed);
+        if let Some(wire) = &self.wire {
+            return wire.get(pointer).map(Cow::Borrowed);
         }
         let node = self.node(pointer)?;
         let direct_children = node.children(usize::MAX).into_iter()
@@ -171,7 +172,7 @@ impl CanonicalJsonIndex {
     }
 
     pub fn entry_count(&self) -> usize {
-        self.legacy.as_ref().map_or_else(
+        self.wire.as_ref().map_or_else(
             || self.root.as_ref().map_or(0, |node| node.entry_count()),
             |entries| entries.len(),
         )
@@ -237,7 +238,7 @@ impl JsonIndexNode {
 
 impl PartialEq for CanonicalJsonIndex {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.legacy, &other.legacy) {
+        match (&self.wire, &other.wire) {
             (None, None) => self.root == other.root,
             (Some(left), Some(right)) => left == right,
             (None, Some(right)) => self.matches_wire_map(right),
@@ -273,8 +274,8 @@ impl Ord for WirePointer<'_> {
 
 impl Serialize for CanonicalJsonIndex {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let Some(legacy) = &self.legacy {
-            return legacy.as_ref().serialize(serializer);
+        if let Some(wire) = &self.wire {
+            return wire.as_ref().serialize(serializer);
         }
         let mut map = serializer.serialize_map(Some(self.entry_count()))?;
         let mut frontier = BinaryHeap::new();
@@ -396,7 +397,7 @@ impl CanonicalToolResult {
         let mut bytes = Vec::new();
         let pointers = CanonicalJsonIndex {
             root: Some(Arc::new(serialize_canonical_json(value, &mut bytes))),
-            legacy: None,
+            wire: None,
         };
         Self::from_bytes(CanonicalToolResultKind::Json, bytes, None, pointers)
     }

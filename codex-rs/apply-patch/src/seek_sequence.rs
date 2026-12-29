@@ -24,10 +24,8 @@ pub(crate) fn seek_sequence(
         return Ok((start <= lines.len()).then_some(if eof { lines.len() } else { start }));
     }
 
-    // When the pattern is longer than the available input there is no possible
-    // match. Early‑return to avoid the out‑of‑bounds slice that would occur in
-    // the search loops below (previously caused a panic when
-    // `pattern.len() > lines.len()`).
+    // A pattern longer than the available input has no possible match, and the
+    // search loops below would slice out of bounds.
     let Some(last_start) = lines.len().checked_sub(pattern.len()) else {
         return Ok(None);
     };
@@ -81,17 +79,16 @@ pub(crate) fn ambiguous_candidates(
     )
 }
 
-/// Zero-based starts of up to `limit` matches anywhere in `lines` at the most
+/// Zero-based starts of the first two matches anywhere in `lines` at the most
 /// permissive tier. Every stricter tier matches a subset of these starts, so a
 /// single start leaves no tier or search start able to select another site.
 pub(crate) fn candidate_starts_at_any_tier(
     lines: &[impl AsRef<str>],
     pattern: &[String],
-    limit: usize,
 ) -> Vec<usize> {
     match lines.len().checked_sub(pattern.len()) {
         Some(last_start) if !pattern.is_empty() => {
-            tier_matches(lines, pattern, 0, last_start, TIERS[TIERS.len() - 1], limit)
+            tier_matches(lines, pattern, 0, last_start, TIERS[TIERS.len() - 1], 2)
         }
         _ => Vec::new(),
     }
@@ -133,20 +130,7 @@ impl std::fmt::Display for MatchTier {
 // files that contain typographic dashes / quotes, etc.
 // ------------------------------------------------------------------
 fn normalise(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.trim().chars().map(|c| match c {
-        // Various dash / hyphen code-points → ASCII '-'
-        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-        | '\u{2212}' => '-',
-        // Fancy single quotes → '\''
-        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-        // Fancy double quotes → '"'
-        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-        // Non-breaking space and other odd spaces → normal space
-        '\u{00A0}' | '\u{2002}' | '\u{2003}' | '\u{2004}' | '\u{2005}' | '\u{2006}'
-        | '\u{2007}' | '\u{2008}' | '\u{2009}' | '\u{200A}' | '\u{202F}' | '\u{205F}'
-        | '\u{3000}' => ' ',
-        other => other,
-    })
+    s.trim().chars().map(codex_utils_string::plain_punctuation)
 }
 
 /// Zero-based starts in `search_start..=last_start` where `pattern` matches at

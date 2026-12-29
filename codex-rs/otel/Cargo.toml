@@ -39,7 +39,6 @@ opentelemetry-otlp = { workspace = true, features = [
 opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = [
     "experimental_trace_batch_span_processor_with_async_runtime",
-    "experimental_metrics_custom_reader",
     "logs",
     "metrics",
     "rt-tokio",
@@ -51,7 +50,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-tungstenite = { workspace = true }
 tonic = { workspace = true }
 tower = { version = "0.5", default-features = false, features = ["util"] }

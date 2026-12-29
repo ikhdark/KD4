@@ -172,14 +172,12 @@ fn valid_receipt_length(bytes: &[u8]) -> bool {
 }
 
 fn open_receipt(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
     let mut options = fs::OpenOptions::new();
     options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     options.open(path)
 }
 
@@ -187,7 +185,6 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "conflicting or malformed managed-patch custody")
 }
 
-#[cfg(windows)]
 fn publish(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
@@ -209,9 +206,4 @@ fn publish(source: &Path, destination: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-fn publish(_source: &Path, _destination: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "managed-patch custody is Windows-only"))
 }

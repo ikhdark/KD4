@@ -1,21 +1,18 @@
 //! Applying a thread's saved settings to a new runtime.
 
 use super::*;
+use crate::config::PermissionProfileSnapshot;
 use crate::session::session::SessionConfiguration;
-use codex_config::types::WindowsSandboxModeToml;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
-use crate::session::session::SessionSettingsUpdate;
 
 impl ThreadSettingsReconstruction {
-    /// Apply the selected prefix once, retaining the same masked settings for
-    /// runtime-only restoration and the fork's authoritative snapshot.
+    /// Applies what the selected prefix saved, except settings the caller chose.
     pub(super) async fn apply_to(
         self,
         mut config: Config,
         history: &InitialHistory,
         models_manager: &SharedModelsManager,
-    ) -> CodexResult<(Config, PersistedThreadSettings)> {
+    ) -> CodexResult<Config> {
         let mut settings = self.precomputed.unwrap_or_else(|| {
             reduce_persisted_thread_settings(history.get_rollout_items(), self.fallback)
         });
@@ -56,7 +53,7 @@ impl ThreadSettingsReconstruction {
         settings.remove_explicit_overrides(&mask);
         tokio::task::spawn_blocking(move || {
             apply_reconstructed_settings_to_config(&mut config, &settings)?;
-            Ok((config, settings))
+            Ok(config)
         })
         .await
         .map_err(|error| {
@@ -109,8 +106,7 @@ fn apply_reconstructed_settings_to_config(
         None
     };
     if let Some(workspace_roots) = workspace_roots {
-        config.workspace_roots = workspace_roots.clone();
-        config.permissions.set_workspace_roots(workspace_roots);
+        config.workspace_roots = workspace_roots;
     }
 
     if let Some(approval_policy) = settings.approval_policy {
@@ -122,64 +118,17 @@ fn apply_reconstructed_settings_to_config(
     }
 
     if let Some(permission_profile) = settings.permission_profile.as_ref() {
-        // Missing provenance in an older snapshot is not evidence that the
-        // current process's active profile or profile roots belonged to the
-        // historical thread. Apply such records as legacy permission state.
-        let snapshot = SessionConfiguration::permission_profile_snapshot(
-            permission_profile.clone(),
-            settings.active_permission_profile.clone().flatten(),
-            settings.profile_workspace_roots.clone(),
-        );
-        config
-            .permissions
-            .set_permission_profile_from_session_snapshot(snapshot)
-            .map_err(invalid_reconstructed_setting)?;
-    }
-
-    if let Some(windows_sandbox_level) = settings.windows_sandbox_level {
-        let windows_sandbox_mode = match windows_sandbox_level {
-            WindowsSandboxLevel::Disabled => None,
-            WindowsSandboxLevel::RestrictedToken => Some(WindowsSandboxModeToml::Unelevated),
-            WindowsSandboxLevel::Elevated => Some(WindowsSandboxModeToml::Elevated),
+        // A record without a profile name is not evidence that this process's
+        // active profile belonged to the thread. Apply the profile without a name.
+        let snapshot = PermissionProfileSnapshot {
+            permission_profile: permission_profile.clone(),
+            active_permission_profile: settings.active_permission_profile.clone().flatten(),
         };
         config
-            .config_layer_stack
-            .requirements()
-            .windows_sandbox_mode
-            .can_set(&windows_sandbox_mode)
+            .permissions
+            .set_permission_profile_snapshot(snapshot)
             .map_err(invalid_reconstructed_setting)?;
     }
 
     Ok(())
-}
-
-impl ThreadManagerState {
-    pub(in crate::thread_manager) async fn restore_reconstructed_runtime_settings(
-        &self,
-        new_thread: &NewThread,
-        settings: &PersistedThreadSettings,
-        persist_snapshot: bool,
-    ) -> CodexResult<()> {
-        if settings.windows_sandbox_level.is_some() {
-            new_thread
-                .thread
-                .codex
-                .session
-                .update_settings(SessionSettingsUpdate {
-                    windows_sandbox_level: settings.windows_sandbox_level,
-                    ..Default::default()
-                })
-                .await
-                .map_err(invalid_reconstructed_setting)?;
-        }
-        if persist_snapshot {
-            new_thread
-                .thread
-                .codex
-                .session
-                .persist_thread_settings_snapshot()
-                .await?;
-        }
-        Ok(())
-    }
 }

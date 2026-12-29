@@ -102,7 +102,6 @@ impl TurnExecutionControl {
                 self.observe_delivered_coverage(
                     evidence,
                     outcome.source_artifact_id.as_deref(),
-                    outcome.validation_mutation_revision.unwrap_or(baselines.mutation_revision),
                 )
             }) {
                 match delivery {
@@ -127,15 +126,14 @@ impl TurnExecutionControl {
                     .and_then(value_evidence_identity)
                     .or_else(|| {
                         state
-                            .validation_ordinals
-                            .contains(&outcome.ordinal)
+                            .is_check(outcome.ordinal)
                             .then(|| state.evidence_items.get(&outcome.ordinal).cloned())
                             .flatten()
                     })
             };
             if let Some(evidence) = evidence {
                 // Producer-scoped coverage is independent of execution/presentation.
-                // Unscoped legacy evidence remains bound to its semantic action:
+                // Unscoped evidence remains bound to its semantic action:
                 // a command marker alone cannot establish common provenance.
                 let evidence = if outcome.is_failure_evidence() {
                     format!("failure:{evidence}")
@@ -157,12 +155,12 @@ impl TurnExecutionControl {
                 };
                 if self.budget_progress_evidence.insert(evidence) {
                     self.evidence_fingerprint.take();
-                    if state.validation_ordinals.contains(&outcome.ordinal) {
+                    if state.is_check(outcome.ordinal) {
                         progress.push(TurnTimingProgressKind::ValidationResult);
                     }
                     if outcome.is_failure_evidence() {
                         progress.push(TurnTimingProgressKind::FailureObservation);
-                    } else if !state.validation_ordinals.contains(&outcome.ordinal) {
+                    } else if !state.is_check(outcome.ordinal) {
                         progress.push(TurnTimingProgressKind::NewSourceEvidence);
                     }
                 }
@@ -244,7 +242,7 @@ impl TurnExecutionControl {
                 } else {
                     outcome.source_evidence.is_none()
                         && outcome.plan.is_none()
-                        && !state.validation_ordinals.contains(&outcome.ordinal)
+                        && !state.is_check(outcome.ordinal)
                         && !state.process_monitor_ordinals.contains(&outcome.ordinal)
                 }
         });
@@ -304,8 +302,8 @@ impl TurnExecutionControl {
             }
             return decision;
         }
-        // Owner-held validation and authoritative waits are not churn.
-        if !self.pending_validation_processes.is_empty()
+        // A check that still runs and authoritative waits are not churn.
+        if self.has_running_checks()
             || decision.continuation != ContinuationDisposition::ModelRequired
             || decision.authoritative_wait.is_some()
         {

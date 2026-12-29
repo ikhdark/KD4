@@ -14,14 +14,12 @@ use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 use super::StructuredActionIdentity;
-use super::tool_outcomes::bounded_validation_detail;
 use super::tool_outcomes::is_validation_policy_refusal;
 use super::tool_outcomes::response_evidence_identity;
 use super::tool_outcomes::response_output_text;
 use super::tool_outcomes::sampling_plan;
 use super::tool_outcomes::serialized_evidence_identity;
 use super::tool_outcomes::unstructured_failure_recovery;
-use super::tool_outcomes::validation_failure_excerpt;
 
 impl SamplingRequestSignalState {
     pub(super) fn record_response_outcome(
@@ -31,12 +29,11 @@ impl SamplingRequestSignalState {
         evidence_identity: Option<String>,
     ) {
         let ordinal = outcome.ordinal;
-        if is_validation_policy_refusal(signal) {
-            // A denied launch is neither an execution nor new validation
-            // evidence for a completion repair, including inside Code Mode.
-            self.validation_ordinals.remove(&ordinal);
-        } else {
-            self.observe_command_validation(ordinal, signal);
+        // A denied launch is not an execution, including inside Code Mode.
+        if !is_validation_policy_refusal(signal) {
+            if let Some(checks) = signal.and_then(crate::tools::context::checks_in) {
+                self.command_checks.insert(ordinal, checks);
+            }
             self.saw_canonical_artifact_requirement |= outcome.canonical_artifact_required;
             if let Some(identity) = evidence_identity {
                 self.evidence_items.insert(ordinal, identity);
@@ -127,7 +124,7 @@ impl SamplingRequestSignalCollector {
         (call_id, state.structured_actions.get(&ordinal).cloned())
     }
 
-    /// Request ordinals restart at zero, so they alone do not identify an instance.
+    /// Each turn numbers its requests anew, so the numbers alone do not identify an instance.
     fn direct_failure_instance(&self, call_id: Option<&str>, ordinal: u64) -> String {
         match call_id {
             Some(call_id) => format!("direct_tool.unclassified_instance.{call_id}"),
@@ -147,7 +144,7 @@ impl SamplingRequestSignalCollector {
         owner_failure: Option<&codex_protocol::tool_failure::ToolFailure>,
     ) {
         let mut outcome =
-            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure, None);
+            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure);
         let (call_id, action) = self.registered_call(ordinal);
         let own = dispatch_failure_fingerprint(settlement, call_id.as_deref())
             .unwrap_or_else(|| self.direct_failure_instance(call_id.as_deref(), ordinal));
@@ -167,10 +164,6 @@ impl SamplingRequestSignalCollector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A handler error has no native execution result. Preserve the tool
-        // failure, but do not manufacture an executed validation failure from
-        // its launch-time command classification.
-        state.validation_ordinals.remove(&ordinal);
         state.outcomes.push(outcome);
     }
 
@@ -228,10 +221,6 @@ impl SamplingRequestSignalCollector {
         if outcome.is_failure_evidence()
             && let Some(text) = response_output_text(response)
         {
-            outcome.validation_failure_excerpt = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|value| validation_failure_excerpt(&value))
-                .or_else(|| Some(bounded_validation_detail(&text)));
             outcome.failure_recovery = dispatch_failure_value(settlement, None)
                 .or(outcome.failure_recovery)
                 .or_else(|| Some(unstructured_failure_recovery(&text)));
@@ -303,16 +292,6 @@ impl SamplingRequestSignalCollector {
                 .filter(|id| !id.is_empty())
         {
             state.accepted_decisions.insert(id.to_owned());
-        }
-
-        if outcome.kind == SamplingToolOutcomeKind::Success
-            && !canonical_artifact_required
-            && let Some(message) = signal.as_ref()
-                .and_then(|signal| signal.get("artifact_handoff_completion"))
-                .and_then(Value::as_str)
-            && !message.is_empty()
-        {
-            state.artifact_handoff_completion = Some((ordinal, message.to_owned()));
         }
 
         state.record_response_outcome(outcome, signal.as_ref(), evidence_identity);

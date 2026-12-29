@@ -25,8 +25,8 @@ fn config_layer_source_to_api(source: ConfigLayerSource) -> ApiConfigLayerSource
             ApiConfigLayerSource::Project { dot_codex_folder }
         }
         ConfigLayerSource::SessionFlags => ApiConfigLayerSource::SessionFlags,
-        ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => {
-            ApiConfigLayerSource::LegacyManagedConfigTomlFromFile { file }
+        ConfigLayerSource::ManagedConfigToml { file } => {
+            ApiConfigLayerSource::ManagedConfigToml { file }
         }
     }
 }

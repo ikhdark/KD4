@@ -108,15 +108,6 @@ pub(super) fn check_socket_directory_cleanup(socket_path: &Path) -> IoResult<()>
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not reserve a socket cleanup probe"))
 }
 
-/// Reads the reparse tag of `path` itself, without following the reparse point.
-pub(super) fn reparse_tag(path: &Path) -> IoResult<Option<u32>> {
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    reparse_tag_for_file(&file)
-}
-
 pub(super) fn open_socket_file(path: &Path) -> IoResult<std::fs::File> {
     use windows_sys::Win32::Storage::FileSystem::DELETE;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;

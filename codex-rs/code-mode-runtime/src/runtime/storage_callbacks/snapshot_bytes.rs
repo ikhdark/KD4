@@ -25,7 +25,7 @@ pub(in crate::runtime) fn snapshot_bytes(
     let cache = &mut evidence.revisions;
     if args.length() == 2 {
         // The key includes the expected SHA-256; recheck on retrieval.
-        let Ok((_, _, hash)) = serde_json::from_str::<(String, String, String)>(&path) else { return };
+        let Ok((_, hash)) = serde_json::from_str::<(String, String)>(&path) else { return };
         if hash != hex::encode(sha2::Sha256::digest(input.as_bytes())) { return }
         cache.retain(|(key, _, _)| *key != path);
         let mut size = cache.iter().map(|(k, _, body)| k.len() + body.len()).sum::<usize>();

@@ -16,12 +16,12 @@ use crate::compression;
 
 use super::CapturedRolloutItem;
 pub(super) use namespace_sync::sync_rollout_namespace;
-pub(super) use opening::ensure_rollout_is_newline_terminated;
 pub(super) use opening::open_log_file;
 pub(super) use opening::open_log_file_with_options;
 pub(super) use opening::open_rollout_for_append;
 pub(super) use opening::open_rollout_for_append_with_replay;
 pub(super) use opening::open_rollout_for_append_with_replay_inner;
+pub(super) use opening::settle_rollout_tail;
 
 #[derive(Debug, Eq, PartialEq)]
 enum FailedAppendRecovery {

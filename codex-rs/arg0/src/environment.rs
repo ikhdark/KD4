@@ -8,7 +8,7 @@ use codex_utils_home_dir::find_codex_home;
 
 const ILLEGAL_ENV_VAR_PREFIX: &str = "CODEX_";
 
-/// The caller must exclude concurrent environment access on Unix.
+/// The caller must exclude concurrent environment access.
 pub(super) unsafe fn prepare_package_path() {
     if let Some(updated_path) = path_env_with_package_path_dir(
         InstallContext::current(),
@@ -26,7 +26,7 @@ pub(super) unsafe fn prepare_package_path() {
 /// Security: Do not allow `.env` files to create or modify any variables
 /// with names starting with `CODEX_`.
 ///
-/// On Unix, the caller must exclude concurrent environment access.
+/// The caller must exclude concurrent environment access.
 pub(super) unsafe fn load_dotenv() {
     if let Ok(codex_home) = find_codex_home()
         && let dotenv_path = codex_home.join(".env")
@@ -39,7 +39,7 @@ pub(super) unsafe fn load_dotenv() {
 }
 
 /// Applies valid non-`CODEX_` entries, skipping malformed assignments.
-/// The caller must exclude concurrent environment access on Unix.
+/// The caller must exclude concurrent environment access.
 unsafe fn set_filtered<I>(iter: I)
 where
     I: IntoIterator<Item = Result<(String, String), dotenvy::Error>>,

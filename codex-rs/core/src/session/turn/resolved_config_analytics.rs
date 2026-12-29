@@ -50,8 +50,7 @@ pub(in crate::session::turn) async fn track_turn_resolved_config_analytics(
             session_source: thread_config.session_source,
             model: turn_context.model_info.slug.clone(),
             model_provider: codex_model_provider_info::OPENAI_PROVIDER_ID.to_owned(),
-            permission_profile: turn_context.permission_profile(),
-            permission_profile_cwd: turn_context.cwd().to_path_buf(),
+            cwd: turn_context.cwd().to_path_buf(),
             reasoning_effort: turn_context.current_reasoning_effort(),
             reasoning_summary: Some(turn_context.reasoning_summary),
             service_tier: turn_context
@@ -60,7 +59,6 @@ pub(in crate::session::turn) async fn track_turn_resolved_config_analytics(
                 .as_deref()
                 .and_then(ServiceTier::from_request_value),
             approval_policy: turn_context.approval_policy.value(),
-            sandbox_network_access: turn_context.network_sandbox_policy().is_enabled(),
             personality: turn_context.personality,
             workspace_kind: turn_context.turn_metadata_state.workspace_kind(),
             is_first_turn,

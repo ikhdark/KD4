@@ -33,14 +33,3 @@ pub struct RateLimitStatusDetails {
     )]
     pub secondary_window: Option<Option<Box<models::RateLimitWindowSnapshot>>>,
 }
-
-impl RateLimitStatusDetails {
-    pub fn new(allowed: bool, limit_reached: bool) -> RateLimitStatusDetails {
-        RateLimitStatusDetails {
-            allowed,
-            limit_reached,
-            primary_window: None,
-            secondary_window: None,
-        }
-    }
-}

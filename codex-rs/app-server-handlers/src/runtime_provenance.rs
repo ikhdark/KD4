@@ -84,31 +84,8 @@ fn expected_local_binary_path() -> Option<AbsolutePathBuf> {
         .map(PathBuf::from);
     let default_home = std::env::var_os("USERPROFILE")
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
         .map(PathBuf::from);
 
-    expected_local_binary_path_for_target(local_cli_path, local_publish_dir, default_home)
-}
-
-fn expected_local_binary_path_for_target(
-    local_cli_path: Option<PathBuf>,
-    local_publish_dir: Option<PathBuf>,
-    default_home: Option<PathBuf>,
-) -> Option<AbsolutePathBuf> {
-    expected_local_binary_path_from_inputs(
-        local_cli_path,
-        local_publish_dir,
-        default_home,
-        cfg!(windows),
-    )
-}
-
-fn expected_local_binary_path_from_inputs(
-    local_cli_path: Option<PathBuf>,
-    local_publish_dir: Option<PathBuf>,
-    default_home: Option<PathBuf>,
-    is_windows: bool,
-) -> Option<AbsolutePathBuf> {
     if let Some(path) =
         local_cli_path.and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
     {
@@ -117,11 +94,9 @@ fn expected_local_binary_path_from_inputs(
 
     let install_dir = match local_publish_dir {
         Some(path) => path,
-        None if is_windows => default_home?.join("Desktop").join("LOCAL-KD").join("bin"),
-        None => return None,
+        None => default_home?.join("Desktop").join("LOCAL-KD").join("bin"),
     };
-    let executable_name = if is_windows { "codex.exe" } else { "codex" };
-    AbsolutePathBuf::from_absolute_path(install_dir.join(executable_name)).ok()
+    AbsolutePathBuf::from_absolute_path(install_dir.join("codex.exe")).ok()
 }
 
 fn package_layout_info(layout: &CodexPackageLayout) -> ServerPackageLayout {
@@ -135,19 +110,11 @@ fn package_layout_info(layout: &CodexPackageLayout) -> ServerPackageLayout {
 
 fn install_method_label(method: &InstallMethod) -> &'static str {
     match method {
-        InstallMethod::Standalone { .. } => standalone_install_method_label(cfg!(windows)),
+        InstallMethod::Standalone { .. } => "standalone-windows",
         InstallMethod::Npm => "npm",
         InstallMethod::Bun => "bun",
         InstallMethod::Pnpm => "pnpm",
         InstallMethod::Other => "other",
-    }
-}
-
-fn standalone_install_method_label(is_windows: bool) -> &'static str {
-    if is_windows {
-        "standalone-windows"
-    } else {
-        "standalone-unix"
     }
 }
 

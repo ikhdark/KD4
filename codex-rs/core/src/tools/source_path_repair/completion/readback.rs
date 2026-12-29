@@ -90,7 +90,7 @@ pub(super) fn exact_absence(root: &Path, path: &str) -> bool {
 }
 
 pub(super) fn is_windows_reparse(metadata: &std::fs::Metadata) -> bool {
-    cfg!(windows) && inventory::reparse(metadata)
+    inventory::reparse(metadata)
 }
 
 pub(super) fn verify_endpoint(root: &Path, path: &str, expected: Option<Hash>) -> bool {
@@ -227,7 +227,7 @@ pub(super) fn current(
     for (index, entry) in entries.iter().enumerate() {
         let (Some(proof), Some(mut op)) = (&entry.proof, composed_operation(&entries, index)) else {
             issues.push(format!("managed patch {} has no exact reconciliation proof", entry.id));
-            if entry.intent.durable_custody && entry.diagnostics.is_empty() {
+            if entry.diagnostics.is_empty() {
                 issues.push(ORIGINAL_RECEIPT_MISSING.into());
             }
             issues.extend(entry.diagnostics.iter().cloned());
@@ -244,7 +244,6 @@ pub(super) fn current(
             digest.update(proof);
             op.references.clear();
             op.rust_consumers.clear();
-            op.rust_consumer_workspaces.clear();
         }
         let Some(inputs) = roots.entry(op.root.clone()).or_insert_with(|| {
             postimages(&entries, &op.root).map_err(|reason| issues.push(reason)).ok()
@@ -258,7 +257,7 @@ pub(super) fn current(
         // A missing pre-write census or unknown binding is a durable limit,
         // never a semantic success, even after all actionable checks pass.
         let coverage = if entry.gap.is_some() || inputs.interrupted.contains(&entry.id)
-            || !op.rust_consumers.is_empty() || !op.rust_consumer_workspaces.is_empty()
+            || !op.rust_consumers.is_empty()
             || op.references.iter().any(|item| {
                 matches!(item.kind, ReferenceKind::Symbol) && item.new.is_none()
             })

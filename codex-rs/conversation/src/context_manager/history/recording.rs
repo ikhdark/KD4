@@ -162,8 +162,8 @@ impl ContextManager {
             if !class.exact_read || bounded == *output {
                 return bounded;
             }
-            // A legacy/resumed packet may face a smaller policy than its owner
-            // used. Invalidate its exact-delivery claims instead of cutting its
+            // A resumed packet may face a smaller policy than its owner used.
+            // Invalidate its exact-delivery claims instead of cutting its
             // selected bytes while retaining complete=true and the old range.
             let mut notice = serde_json::json!({
                 "complete":false, "delivered_selection_complete":false,

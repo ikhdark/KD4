@@ -1,9 +1,15 @@
+//! Track the turn's committed changes, net diff and inherited endpoints.
+
 pub(crate) mod analytics;
 mod behavior;
 mod export;
 mod render;
 mod patch;
 mod rework;
+pub(crate) use behavior::CommandEdit;
+pub(crate) use behavior::LastEdit;
+pub(crate) use behavior::MovedFile;
+pub(crate) use behavior::EditSource;
 pub(crate) use rework::ProposedEndpoint;
 
 use export::OwnedPatchOperation;
@@ -23,7 +29,9 @@ use std::path::PathBuf;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
 
+use crate::bounded_path_list::bounded_path_list;
 pub(crate) use codex_conversation::TURN_DIFF_LOCATOR;
+
 struct TrackedContent {
     content: String,
     mode: Option<String>,
@@ -32,26 +40,19 @@ struct TrackedContent {
 
 #[derive(Clone, Debug)]
 struct TrackedPath {
-    environment_id: String,
     path: PathBuf,
 }
 
 impl TrackedPath {
-    fn new(environment_id: &str, path: &Path) -> Self {
+    fn new(path: &Path) -> Self {
         // Preserve exact endpoint spelling for continuity and retarget detection.
-        let path = path.to_path_buf();
-        Self {
-            environment_id: environment_id.to_string(),
-            path,
-        }
+        Self { path: path.to_path_buf() }
     }
 }
 
 impl PartialEq for TrackedPath {
     fn eq(&self, other: &Self) -> bool {
-        self.environment_id == other.environment_id
-            && self.path.as_os_str().as_encoded_bytes()
-                == other.path.as_os_str().as_encoded_bytes()
+        self.path.as_os_str().as_encoded_bytes() == other.path.as_os_str().as_encoded_bytes()
     }
 }
 
@@ -59,7 +60,6 @@ impl Eq for TrackedPath {}
 
 impl Hash for TrackedPath {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.environment_id.hash(state);
         self.path.as_os_str().as_encoded_bytes().hash(state);
     }
 }
@@ -72,12 +72,11 @@ impl PartialOrd for TrackedPath {
 
 impl Ord for TrackedPath {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.environment_id, self.path.as_os_str().as_encoded_bytes())
-            .cmp(&(&other.environment_id, other.path.as_os_str().as_encoded_bytes()))
+        self.path.as_os_str().as_encoded_bytes().cmp(other.path.as_os_str().as_encoded_bytes())
     }
 }
 
-/// Only native endpoint custody crosses an unfinished plan's turn boundary.
+/// Only native endpoint custody crosses the turn boundary of unfinished work.
 /// Neither file bodies nor a delivery snapshot are retained.
 #[derive(Clone, Default)]
 pub(crate) struct PlanEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>);
@@ -86,7 +85,6 @@ pub(crate) struct PlanEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>);
 struct EndpointSet {
     paths: BTreeSet<PathBuf>,
     behavior: behavior::BehaviorEdits,
-    incomplete: bool,
 }
 
 impl PlanEndpoints {
@@ -96,19 +94,24 @@ impl PlanEndpoints {
         serde_json::to_value(&*endpoints).ok()
     }
 
-    /// Someone else may have changed the files since, so this reads each of them.
+    pub(crate) fn is_empty(&self) -> bool {
+        let endpoints = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        endpoints.paths.is_empty() && endpoints.behavior.is_empty()
+    }
+
     pub(crate) fn restored(saved: serde_json::Value) -> Option<Self> {
-        let mut endpoints = serde_json::from_value::<EndpointSet>(saved).ok()?;
-        endpoints.behavior.read_current();
+        let endpoints = serde_json::from_value::<EndpointSet>(saved).ok()?;
         Some(Self(std::sync::Arc::new(std::sync::Mutex::new(endpoints))))
     }
 
-    fn record(&self, path: Option<&AbsolutePathBuf>) {
+    /// Read the files once, after replaying any interrupted edits over the saved baseline.
+    pub(crate) fn refresh(&self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).behavior.read_current();
+    }
+
+    fn record(&self, path: &AbsolutePathBuf) {
         let mut endpoints = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match path {
-            Some(path) => { endpoints.paths.insert(path.to_path_buf()); }
-            None => endpoints.incomplete = true,
-        }
+        endpoints.paths.insert(path.to_path_buf());
     }
 }
 
@@ -116,42 +119,38 @@ impl PlanEndpoints {
 /// mutations. Unattributed changes recheck only these tracked paths.
 pub struct TurnDiffTracker {
     valid: bool,
-    invalidation_reported: bool,
+    gap_reported: bool,
     /// The latest reported invalidation warning, held for the next model request:
     /// the warning addresses the model, not only the UI event stream.
     pending_model_warning: Option<String>,
     edit_audit: rework::EditAudit,
     edit_history: rework::history::EditHistory,
-    first_invalidation_cause: Option<serde_json::Value>,
-    invalidation_causes: Vec<serde_json::Value>,
+    /// Display paths that changed outside tracked edits.
+    untracked_paths: BTreeSet<String>,
     owned_operations: VecDeque<OwnedPatchOperation>,
     next_owned_operation: u64,
     owned_operation_bytes: usize,
-    owned_operations_complete: bool,
-    display_roots_by_environment: HashMap<String, PathBuf>,
+    display_root: Option<PathBuf>,
     baseline_by_path: HashMap<TrackedPath, TrackedContent>,
     current_by_path: HashMap<TrackedPath, TrackedContent>,
     origin_by_current_path: HashMap<TrackedPath, TrackedPath>,
     mutation_revision: u64,
     attributed_mutation_revision: u64,
-    observed_patch_mutation: bool,
     plan_endpoints: PlanEndpoints,
     /// Command executions without admission proof that they were read-only.
     unproven_command_revision: u64,
     /// Commands classified as mutating from argv, for reporting only.
     command_mutation_intent_revision: u64,
     read_only_command_calls: HashSet<String>,
-    /// Cached UI fragments by display order and exact environment/endpoint identity.
+    /// By call.
+    pub(crate) running_commands: HashMap<String, crate::tools::command_edits::NamedFiles>,
+    /// Cached UI fragments by display order and exact endpoint identity.
     rendered_diffs: BTreeMap<(String, TrackedPath), String>,
     unavailable_paths: BTreeSet<TrackedPath>,
-    /// Observed workspace changes that no command declared and no tracked path
-    /// explains: another writer's, or an undeclared command effect. They are
-    /// reported, never charged to this turn's change set.
-    unattributed_paths: BTreeSet<TrackedPath>,
     display_keys: HashMap<TrackedPath, String>,
     endpoint_by_spelling: HashMap<TrackedPath, TrackedPath>,
     native_patch_paths: HashMap<TrackedPath, Option<AbsolutePathBuf>>,
-    native_patch_cwds: HashMap<String, AbsolutePathBuf>,
+    native_patch_cwd: Option<AbsolutePathBuf>,
     destination_by_origin: HashMap<TrackedPath, TrackedPath>,
     aggregate_dirty: bool,
     patch_modes: HashMap<TrackedPath, String>,
@@ -162,34 +161,31 @@ impl Default for TurnDiffTracker {
     fn default() -> Self {
         Self {
             valid: true,
-            invalidation_reported: false,
+            gap_reported: false,
             pending_model_warning: None,
             edit_audit: rework::EditAudit::default(),
             edit_history: rework::history::EditHistory::default(),
-            first_invalidation_cause: None,
-            invalidation_causes: Vec::new(),
+            untracked_paths: BTreeSet::new(),
             owned_operations: VecDeque::new(),
             next_owned_operation: 0,
             owned_operation_bytes: 0,
-            owned_operations_complete: true,
-            display_roots_by_environment: HashMap::new(),
+            display_root: None,
             baseline_by_path: HashMap::new(),
             current_by_path: HashMap::new(),
             origin_by_current_path: HashMap::new(),
             mutation_revision: 0,
             attributed_mutation_revision: 0,
-            observed_patch_mutation: false,
             plan_endpoints: PlanEndpoints::default(),
             unproven_command_revision: 0,
             command_mutation_intent_revision: 0,
             read_only_command_calls: HashSet::new(),
+            running_commands: HashMap::new(),
             rendered_diffs: BTreeMap::new(),
             unavailable_paths: BTreeSet::new(),
-            unattributed_paths: BTreeSet::new(),
             display_keys: HashMap::new(),
             endpoint_by_spelling: HashMap::new(),
             native_patch_paths: HashMap::new(),
-            native_patch_cwds: HashMap::new(),
+            native_patch_cwd: None,
             destination_by_origin: HashMap::new(),
             aggregate_dirty: false,
             patch_modes: HashMap::new(),
@@ -199,42 +195,18 @@ impl Default for TurnDiffTracker {
 }
 
 const UNTRACKED_CHANGES: &str = "Check before saying that other files did not change.";
+const UNKNOWN_PATCH_CHANGES: &str = "a patch left changes that its record does not name exactly";
 
 impl TurnDiffTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn with_environment_display_roots(
-        display_roots: impl IntoIterator<Item = (String, PathBuf)>,
-    ) -> Self {
-        let mut tracker = Self::new();
-        tracker.set_environment_display_roots(display_roots);
-        tracker
-    }
-
-    pub(crate) fn set_environment_display_roots(
-        &mut self,
-        display_roots: impl IntoIterator<Item = (String, PathBuf)>,
-    ) {
-        if self.update_environment_display_roots(display_roots) {
+    pub(crate) fn set_display_root(&mut self, root: Option<PathBuf>) {
+        let root = root.map(|root| normalize_tracked_path(&root));
+        if self.display_root != root {
+            self.display_root = root;
             self.rerender_display_scope();
-        }
-    }
-
-    fn update_environment_display_roots(
-        &mut self,
-        display_roots: impl IntoIterator<Item = (String, PathBuf)>,
-    ) -> bool {
-        let roots = display_roots
-            .into_iter()
-            .map(|(environment_id, root)| (environment_id, normalize_tracked_path(&root)))
-            .collect();
-        if self.display_roots_by_environment != roots {
-            self.display_roots_by_environment = roots;
-            true
-        } else {
-            false
         }
     }
 
@@ -250,54 +222,48 @@ impl TurnDiffTracker {
         self.refresh_unified_diff(paths);
     }
 
-    pub(crate) fn observe_environment_scope(
-        &mut self,
-        selected: &crate::session::turn_context::TurnEnvironment,
-    ) {
-        let previous = self.native_patch_cwds.insert(
-            selected.environment_id.clone(),
-            selected.native_cwd().clone(),
-        );
-        let cwd_changed = previous.as_ref() != Some(selected.native_cwd());
-        let mut roots = self.display_roots_by_environment.clone();
-        roots
-            .entry(selected.environment_id.clone())
-            .or_insert_with(|| selected.native_cwd().to_path_buf());
-        let roots_changed = self.update_environment_display_roots(roots);
-        if roots_changed || cwd_changed {
+    /// Paths of this turn's patches are shown relative to the directory they were applied in.
+    pub(crate) fn observe_patch_cwd(&mut self, cwd: &AbsolutePathBuf) {
+        let cwd_changed = self.native_patch_cwd.as_ref() != Some(cwd);
+        let root_missing = self.display_root.is_none();
+        if root_missing {
+            self.display_root = Some(normalize_tracked_path(cwd.as_path()));
+        }
+        if cwd_changed || root_missing {
+            self.native_patch_cwd = Some(cwd.clone());
             self.rerender_display_scope();
         }
     }
 
-    pub fn invalidate(&mut self) {
-        if self.first_invalidation_cause.is_none() {
-            self.record_invalidation_cause(serde_json::json!({
-                "mutation_class": "unknown_mutation",
-            }));
-        }
-        if self.valid {
-            // A reported partial diff becoming unavailable is a new state even
-            // without a new cause (for example a hook or finalizer mutation).
-            self.invalidation_reported = false;
-        }
+    /// Withdraws the diff after a patch whose changes are not known exactly.
+    fn invalidate(&mut self) {
         self.valid = false;
-        self.plan_endpoints.record(None);
         self.rendered_diffs.clear();
         self.aggregate_dirty = true;
     }
 
     /// Commands invalidate cached observations, not the apply-patch-only diff.
     pub(crate) fn record_command_execution(&mut self, call_id: &str, classified_mutation: bool) {
-        self.mutation_revision = self.mutation_revision.saturating_add(1);
-        if !self.read_only_command_calls.contains(call_id) {
-            codex_apply_patch::invalidate_change_ownership_hints();
-            self.unproven_command_revision = self.unproven_command_revision.saturating_add(1);
-            if classified_mutation {
-                self.plan_endpoints.record(None);
-                self.command_mutation_intent_revision =
-                    self.command_mutation_intent_revision.saturating_add(1);
-            }
+        if self.is_read_only_command_call(call_id) {
+            self.mutation_revision = self.mutation_revision.saturating_add(1);
+            return;
         }
+        self.record_unproven_command();
+        if classified_mutation {
+            self.command_mutation_intent_revision =
+                self.command_mutation_intent_revision.saturating_add(1);
+        }
+    }
+
+    /// A hook's command counts like any other whose effects are not known. If it changed a
+    /// file that this turn edits, the next patch of that file finds the difference.
+    pub(crate) fn record_hook_command(&mut self) {
+        self.record_unproven_command();
+    }
+
+    fn record_unproven_command(&mut self) {
+        self.mutation_revision = self.mutation_revision.saturating_add(1);
+        self.unproven_command_revision = self.unproven_command_revision.saturating_add(1);
     }
 
     /// Records the dispatch-time read-only proof for a command call, so its
@@ -306,37 +272,22 @@ impl TurnDiffTracker {
         self.read_only_command_calls.insert(call_id.to_string());
     }
 
-    pub(crate) fn record_unknown_mutation(&mut self) {
-        codex_apply_patch::invalidate_change_ownership_hints();
-        self.record_mutation();
-        self.invalidate();
+    pub(crate) fn is_read_only_command_call(&self, call_id: &str) -> bool {
+        self.read_only_command_calls.contains(call_id)
     }
 
+    /// The log keeps the whole cause. The user and the model are told its paths.
     pub(crate) fn record_invalidation_cause(&mut self, cause: serde_json::Value) {
-        self.first_invalidation_cause.get_or_insert_with(|| cause.clone());
-        if !self.invalidation_causes.contains(&cause) {
-            // Keep the first cause and a bounded rolling tail. New scopes can
-            // warn again; rerecording the same cause cannot create UI spam.
-            if self.invalidation_causes.len() == 16 {
-                self.invalidation_causes.remove(1);
-            }
-            self.invalidation_causes.push(cause);
-            self.invalidation_reported = false;
-        }
-    }
-
-    /// Display paths of observed changes this turn neither made nor declared.
-    pub(crate) fn unattributed_display_paths(&self) -> Vec<String> {
-        self.unattributed_paths
-            .iter()
-            .map(|path| self.display_path(path))
-            .collect()
+        tracing::info!(target: "codex_core::turn_diff_tracker", %cause, "the turn diff has a gap");
+        let paths = cause["paths"].as_array().into_iter().flatten();
+        self.untracked_paths.extend(paths.filter_map(serde_json::Value::as_str).map(str::to_owned));
+        self.gap_reported = false;
     }
 
     /// Files that existed before this turn and that it modified or deleted,
     /// sorted by display path, with their text before the turn and after it
-    /// (`None` once deleted), following a rename to its destination. Uncertain
-    /// pairs must not be used to attribute existing-test edits to this turn.
+    /// (`None` once deleted), following a rename to its destination. A file that also
+    /// changed outside tracked edits is left out: the notice about the diff names it.
     pub(crate) fn changed_existing_contents(&self) -> Vec<(String, String, Option<String>)> {
         if !self.valid {
             return Vec::new();
@@ -373,26 +324,14 @@ impl TurnDiffTracker {
             .collect()
     }
 
-    pub(crate) fn uncertain_content_paths(&self) -> Vec<String> {
-        self.unavailable_paths
-            .iter()
-            .chain(self.baseline_by_path.keys().filter(|_| !self.valid))
-            .chain(self.current_by_path.keys().filter(|_| !self.valid))
-            .map(|path| self.display_path(path))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
-    /// Local files this turn is known to have patched. An incomplete diff still
-    /// names them, unlike `plan_endpoints`.
+    /// Local files that this turn, or an earlier turn of its unfinished plan, is
+    /// known to have patched. An incomplete diff still names them.
     pub(crate) fn patched_paths(&self) -> BTreeSet<PathBuf> {
         let endpoints = self.plan_endpoints.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.baseline_by_path
             .keys()
             .chain(self.current_by_path.keys())
             .chain(&self.unavailable_paths)
-            .filter(|path| path.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID)
             .map(|path| path.path.clone())
             .chain(endpoints.paths.iter().cloned())
             .collect()
@@ -414,16 +353,8 @@ impl TurnDiffTracker {
             let mut retained = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             retained.paths.extend(early.paths.iter().cloned());
             retained.behavior.inherit_early(&early.behavior);
-            retained.incomplete |= early.incomplete;
         }
         self.plan_endpoints = previous.clone();
-    }
-
-    pub(crate) fn plan_endpoints(&self) -> Option<Vec<PathBuf>> {
-        let endpoints = self.plan_endpoints.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.patch_tracking_complete() && !endpoints.incomplete
-            && (!self.observed_patch_mutation || !self.native_patch_paths.is_empty()))
-            .then(|| endpoints.paths.iter().cloned().collect())
     }
 
     pub(crate) fn current_mutation_revision(&self) -> u64 {
@@ -461,47 +392,26 @@ impl TurnDiffTracker {
         Some(event_diff)
     }
 
+    /// Tells the user once about each gap in the diff, and the model with its next request.
     pub(crate) fn take_invalidation_warning(&mut self) -> Option<String> {
-        if self.patch_tracking_complete() || self.invalidation_reported {
+        if self.patch_tracking_complete() || self.gap_reported {
             return None;
         }
-        self.invalidation_reported = true;
+        self.gap_reported = true;
         let status = if self.valid { "partial" } else { "unavailable" };
-        self.pending_model_warning = Some(self.untracked_change_notice(status));
-        Some(format!(
-            "The turn diff is {status} because command effects or workspace changes could not be tracked exactly. First cause: {}. Recent causes (bounded): {}. Do not claim that no files changed without fresh workspace verification.",
-            self.first_invalidation_cause
-                .as_ref()
-                .unwrap_or(&serde_json::Value::Null),
-            serde_json::Value::Array(self.invalidation_causes.clone()),
-        ))
-    }
-
-    /// What the model needs of an invalidation: where, and what it must not conclude.
-    fn untracked_change_notice(&self, status: &str) -> String {
-        let mut paths = self.invalidation_causes.iter()
-            .flat_map(|cause| cause["paths"].as_array().into_iter().flatten().chain(cause.get("path")))
-            .filter_map(serde_json::Value::as_str)
-            .collect::<Vec<_>>();
-        paths.sort_unstable();
-        paths.dedup();
-        let shown = paths.iter().take(8).map(|path| format!("{path:?}")).collect::<Vec<_>>().join(", ");
-        let place = if paths.is_empty() {
-            "some changes".to_string()
-        } else if paths.len() > 8 {
-            format!("{shown} and {} more", paths.len() - 8)
+        let paths = self.untracked_paths.iter().cloned().collect::<Vec<_>>();
+        let gap = if paths.is_empty() {
+            UNKNOWN_PATCH_CHANGES.to_owned()
         } else {
-            shown
+            format!("{} changed outside tracked edits", bounded_path_list(&paths))
         };
-        format!("The turn diff is {status}: {place} changed outside tracked edits. {UNTRACKED_CHANGES}")
+        let notice = format!("The turn diff is {status}: {gap}.");
+        self.pending_model_warning = Some(format!("{notice} {UNTRACKED_CHANGES}"));
+        Some(notice)
     }
 
-    /// Deliver both notices once; an advisory must never hide an invalidation.
     pub(crate) fn take_pending_model_warning(&mut self) -> Option<String> {
-        match (self.pending_model_warning.take(), self.take_edit_advice()) {
-            (Some(warning), Some(advice)) => Some(format!("{warning}\n{advice}")),
-            (warning, advice) => warning.or(advice),
-        }
+        self.pending_model_warning.take()
     }
 
     fn record_mutation(&mut self) {
@@ -599,6 +509,7 @@ impl TurnDiffTracker {
         .then_some(destination)
     }
 }
+
 fn normalize_tracked_path(path: &Path) -> PathBuf {
     lexically_normalize_path(dunce::simplified(path))
 }

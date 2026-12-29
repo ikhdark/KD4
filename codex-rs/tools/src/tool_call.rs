@@ -18,12 +18,6 @@ pub struct ConversationHistory {
 }
 
 impl ConversationHistory {
-    pub fn new(items: Vec<ResponseItem>) -> Self {
-        Self {
-            items: Arc::new(items),
-        }
-    }
-
     /// Builds a history view without deep-cloning an existing immutable snapshot.
     pub fn from_shared_items(items: Arc<Vec<ResponseItem>>) -> Self {
         Self { items }

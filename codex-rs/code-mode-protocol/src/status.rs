@@ -50,8 +50,3 @@ wire_status!(PatchChangeKind {
     Delete => "delete",
     Update => "update",
 });
-
-wire_status!(ToolHistoryPersistence {
-    Queued => "queued",
-    Unavailable => "unavailable",
-});

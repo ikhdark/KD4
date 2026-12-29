@@ -50,7 +50,7 @@ fn auth_identity(
 ) -> ProviderCacheAuthIdentity {
     let account_scope = ProviderAccountScope::from_auth(auth);
     let effective_chatgpt_workspaces = auth_manager
-        .and_then(AuthManager::effective_chatgpt_workspaces)
+        .and_then(AuthManager::forced_chatgpt_workspace_id)
         .map(|mut workspaces| {
             workspaces.sort();
             workspaces.dedup();

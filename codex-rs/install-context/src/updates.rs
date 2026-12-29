@@ -1,52 +1,26 @@
 use crate::InstallContext;
 use crate::InstallMethod;
 
-/// Latest release of this fork. Update checks, release notes, and the standalone
-/// installer must all use this channel: upstream releases and npm packages would
-/// replace the fork with a different build.
-pub const LATEST_RELEASE_URL: &str = "https://github.com/ikhdark/KD4/releases/latest";
-/// GitHub API endpoint for [`LATEST_RELEASE_URL`].
+/// Latest release of this fork. Update checks and the standalone installer must use
+/// this channel: upstream releases and npm packages would replace the fork with a
+/// different build.
 pub const LATEST_RELEASE_API_URL: &str = "https://api.github.com/repos/ikhdark/KD4/releases/latest";
 
-/// Update action appropriate for a detected Codex installation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateAction {
-    /// Rerun the fork's standalone Windows installer.
-    StandaloneWindows,
-}
-
-impl UpdateAction {
-    /// Package-manager installs come from fork release tarballs that are not
-    /// published to a registry, so no package-manager command can update them.
-    pub fn from_install_context(context: &InstallContext) -> Option<Self> {
-        match &context.method {
-            InstallMethod::Standalone { .. } => cfg!(windows).then_some(Self::StandaloneWindows),
-            InstallMethod::Npm
-            | InstallMethod::Bun
-            | InstallMethod::Pnpm
-            | InstallMethod::Other => None,
-        }
-    }
-
-    pub fn command_args(self) -> (&'static str, &'static [&'static str]) {
-        match self {
-            Self::StandaloneWindows => (
-                "powershell",
-                &[
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-c",
-                    "$env:CODEX_NON_INTERACTIVE=1; irm https://raw.githubusercontent.com/ikhdark/KD4/main/scripts/install/install.ps1 | iex",
-                ],
-            ),
-        }
-    }
-
-    pub fn command_str(self) -> String {
-        let (command, args) = self.command_args();
-        shlex::try_join(std::iter::once(command).chain(args.iter().copied()))
-            .unwrap_or_else(|_| format!("{command} {}", args.join(" ")))
-    }
+/// Command that updates a detected Codex installation: the fork's standalone Windows
+/// installer. Package-manager installs come from fork release tarballs that are not
+/// published to a registry, so no package-manager command can update them.
+pub fn update_command(context: &InstallContext) -> Option<String> {
+    let InstallMethod::Standalone { .. } = &context.method else {
+        return None;
+    };
+    let command = [
+        "powershell",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-c",
+        "$env:CODEX_NON_INTERACTIVE=1; irm https://raw.githubusercontent.com/ikhdark/KD4/main/scripts/install/install.ps1 | iex",
+    ];
+    Some(shlex::try_join(command).unwrap_or_else(|_| command.join(" ")))
 }
 
 /// Compare two stable, three-component release versions.

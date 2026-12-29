@@ -109,4 +109,4 @@ name: string | null,
  * For all other responses and notifications returning a Thread,
  * the turns field will be an empty list.
  */
-turns: Array<Turn>};
+turns: Array<Turn>, };

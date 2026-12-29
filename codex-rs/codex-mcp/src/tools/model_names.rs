@@ -12,7 +12,8 @@ use super::ToolInfo;
 /// Separator included in the model-visible tool name budget.
 const MCP_TOOL_NAME_DELIMITER: &str = "__";
 
-const LEGACY_MCP_TOOL_NAME_PREFIX: &str = "mcp__";
+/// Marks a tool name as one of an MCP server, for the model and in recordings.
+const MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 
 /// Returns MCP tools with model-visible names normalized.
 ///
@@ -20,13 +21,7 @@ const LEGACY_MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 /// `callable_namespace` / `callable_name` are sanitized and, when necessary, hashed so
 /// every model-visible name is unique and <= 64 bytes. Servers whose
 /// incompatible definitions are quarantined are returned alongside the tools.
-///
-/// When `prefix_mcp_tool_names` is true, the historical `mcp__` namespace
-/// prefix is added without restoring the old trailing `__` namespace suffix.
-pub(crate) fn normalize_tools_for_model_with_prefix<I>(
-    tools: I,
-    prefix_mcp_tool_names: bool,
-) -> (Vec<ToolInfo>, HashSet<String>)
+pub(crate) fn normalize_tools_for_model<I>(tools: I) -> (Vec<ToolInfo>, HashSet<String>)
 where
     I: IntoIterator<Item = ToolInfo>,
 {
@@ -68,9 +63,8 @@ where
             tool.server_name,
             tool.callable_namespace
         );
-        let sanitized_namespace = legacy_callable_identifier(&tool.callable_namespace);
-        let mut namespace =
-            callable_namespace_with_prefix(&sanitized_namespace, prefix_mcp_tool_names);
+        let sanitized_namespace = callable_identifier(&tool.callable_namespace);
+        let mut namespace = prefixed_namespace(&sanitized_namespace);
         // Hash lossy identities even in singleton catalogs. Adding another
         // server must never change an existing callable name.
         if sanitized_namespace != tool.callable_namespace
@@ -78,7 +72,7 @@ where
         {
             namespace = append_namespace_hash_suffix(&namespace, &raw_namespace_identity);
         }
-        let mut name = legacy_callable_identifier(&tool.callable_name);
+        let mut name = callable_identifier(&tool.callable_name);
         if name != tool.callable_name || tool.callable_name != tool.tool.name {
             name = append_hash_suffix(&name, &raw_tool_identity);
         }
@@ -113,7 +107,7 @@ where
 
 // Keep existing durable dispatch names and JS aliases stable. The raw
 // identity is hashed separately whenever this stricter projection is lossy.
-fn legacy_callable_identifier(name: &str) -> String {
+fn callable_identifier(name: &str) -> String {
     if name.is_empty() {
         return "_".into();
     }
@@ -126,11 +120,11 @@ const MAX_TOOL_NAME_LENGTH: usize = 64;
 
 const CALLABLE_NAME_HASH_LEN: usize = 12;
 
-fn callable_namespace_with_prefix(namespace: &str, prefix_mcp_tool_names: bool) -> String {
-    if !prefix_mcp_tool_names || namespace.starts_with(LEGACY_MCP_TOOL_NAME_PREFIX) {
+fn prefixed_namespace(namespace: &str) -> String {
+    if namespace.starts_with(MCP_TOOL_NAME_PREFIX) {
         namespace.to_string()
     } else {
-        format!("{LEGACY_MCP_TOOL_NAME_PREFIX}{namespace}")
+        format!("{MCP_TOOL_NAME_PREFIX}{namespace}")
     }
 }
 

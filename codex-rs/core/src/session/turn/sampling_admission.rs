@@ -226,7 +226,7 @@ pub(super) async fn prepare_callback(
                 SamplingBoundaryItem {
                     sampling_request_id: identity.sampling_request_id.clone(),
                     physical_attempt_id: identity.physical_attempt_id.clone(),
-                    turn_id: Some(turn_id),
+                    turn_id,
                     unresolved_context,
                     timing_checkpoint: Some(timing_checkpoint),
                 },
@@ -258,13 +258,9 @@ pub(super) async fn prepare_callback(
                     request_effort.as_ref(),
                 )
                 .map_err(CodexErr::InvalidRequest)?;
-                crate::tools::handlers::backend_capabilities::effective_snapshot(
+                crate::tools::workspace_preflight::require_accessible_workspace(
                     &environment,
                     environment.cwd(),
-                    codex_file_system::FileSystemSandboxContext::default(),
-                    crate::tools::handlers::backend_capabilities::turn_configuration(&turn_context)
-                        .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?,
-                    true,
                     &cancellation_token,
                 )
                 .await

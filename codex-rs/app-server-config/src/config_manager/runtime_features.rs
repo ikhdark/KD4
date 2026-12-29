@@ -5,7 +5,7 @@ use super::ConfigManager;
 use codex_config::ConfigLayerStack;
 use codex_core::config::Config;
 use codex_features::Features;
-use codex_features::user_settable_feature_for_key;
+use codex_features::feature_for_key;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use tracing::warn;
@@ -80,7 +80,7 @@ impl ConfigManager {
         let protected = protected_feature_keys(layers);
         for (name, enabled) in overrides {
             if !protected.contains(&name)
-                && let Some(feature) = user_settable_feature_for_key(&name)
+                && let Some(feature) = feature_for_key(&name)
             {
                 apply(&name, feature, enabled);
             }

@@ -221,8 +221,5 @@ impl RoutineSuccess {
                 }
             }
         }
-        if printed.get("environment_id").is_some_and(|id| id == "local") {
-            printed.shift_remove("environment_id");
-        }
     }
 }

@@ -20,9 +20,3 @@ pub struct DeliveredTomlFragment {
     #[serde(rename = "contents")]
     pub contents: String,
 }
-
-impl DeliveredTomlFragment {
-    pub fn new(id: String, name: String, contents: String) -> DeliveredTomlFragment {
-        DeliveredTomlFragment { id, name, contents }
-    }
-}

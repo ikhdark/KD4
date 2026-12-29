@@ -38,7 +38,7 @@ pub struct SharedCliOptions {
     #[clap(long = "cd", short = 'C', value_name = "DIR")]
     pub cwd: Option<PathBuf>,
 
-    /// Additional workspace roots, materialized into `:workspace_roots` permission entries.
+    /// Additional workspace roots.
     #[arg(long = "add-dir", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     pub add_dir: Vec<PathBuf>,
 }
@@ -70,7 +70,7 @@ impl SharedCliOptions {
         literal_paths.clear();
     }
 
-    /// [`Self::apply_subcommand_overrides`] does for resumed sessions.
+    /// Puts the root options under these exec options.
     pub fn inherit_exec_root_options(&mut self, root: &Self) {
         let subcommand = std::mem::replace(self, root.clone());
         self.apply_subcommand_overrides(subcommand);
@@ -80,7 +80,7 @@ impl SharedCliOptions {
     ///
     /// Values set on the subcommand win, flags stay enabled if either level
     /// set them, and lists append the subcommand's entries after the root's.
-    pub fn apply_subcommand_overrides(&mut self, subcommand: Self) {
+    fn apply_subcommand_overrides(&mut self, subcommand: Self) {
         let Self {
             images,
             model,

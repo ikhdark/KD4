@@ -29,18 +29,15 @@ impl ConfigLayerStack {
             self.effective_config(),
             || self.layers_high_to_low(),
             None,
-            None,
         )
     }
 }
 
-/// `layers` must be in highest-precedence-first order. An additional synthetic
-/// override participating in `value` shadows these layers but has no source text.
+/// `layers` must be in highest-precedence-first order.
 pub(crate) fn deserialize_layered_config<'a, T: DeserializeOwned, I>(
     value: TomlValue,
     layers: impl FnOnce() -> I,
     path_prefix: Option<&str>,
-    synthetic_override: Option<&TomlValue>,
 ) -> io::Result<T>
 where
     I: IntoIterator<Item = &'a ConfigLayerEntry>,
@@ -50,7 +47,6 @@ where
         let diagnostic = config_error_path(err.path(), message, path_prefix).and_then(|path| {
             config_error_for_layered_path(
                 layers(),
-                synthetic_override,
                 &path,
                 message,
                 crate::CONFIG_TOML_FILE,
@@ -58,9 +54,7 @@ where
         });
         let source = err.into_inner();
         match diagnostic {
-            Some(error) => {
-                io_error_from_config_error(io::ErrorKind::InvalidData, error, Some(source))
-            }
+            Some(error) => io_error_from_config_error(error, Some(source)),
             None => io::Error::new(io::ErrorKind::InvalidData, source),
         }
     })
@@ -134,16 +128,10 @@ fn layer_value_at_path(value: &TomlValue, path: &[ConfigPathSegment<'_>]) -> Lay
 
 pub(crate) fn config_error_for_layered_path<'a>(
     layers: impl IntoIterator<Item = &'a ConfigLayerEntry>,
-    synthetic_override: Option<&TomlValue>,
     path: &[ConfigPathSegment<'_>],
     message: &str,
     config_toml_file: &str,
 ) -> Option<ConfigError> {
-    if synthetic_override.is_some_and(|overlay| {
-        !matches!(layer_value_at_path(overlay, path), LayerValueMatch::Absent)
-    }) {
-        return None;
-    }
     let mut winner = None;
     for layer in layers {
         if layer.is_disabled() {
@@ -204,7 +192,7 @@ fn config_path_for_layer(layer: &ConfigLayerEntry, config_toml_file: &str) -> Op
         ConfigLayerSource::Project { dot_codex_folder } => {
             Some(dot_codex_folder.as_path().join(config_toml_file))
         }
-        ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => Some(file.to_path_buf()),
+        ConfigLayerSource::ManagedConfigToml { file } => Some(file.to_path_buf()),
         ConfigLayerSource::CloudBaseline { .. }
         | ConfigLayerSource::EnterpriseManaged { .. }
         | ConfigLayerSource::CloudSystemOverlay { .. }

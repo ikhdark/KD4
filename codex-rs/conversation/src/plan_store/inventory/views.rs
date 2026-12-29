@@ -1,22 +1,19 @@
 //! Owns how inventory rows are shown to the model.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 
 use codex_agent_task_store::AttemptState;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::plan_tool::WITHDRAWN;
 use codex_protocol::plan_tool::pending::Kind;
 use codex_protocol::plan_tool::pending::NextOperation;
 use codex_protocol::plan_tool::pending::Owner;
-use codex_protocol::validation::ValidationTerminalStatus;
 use codex_verification::assurance::EvidenceScope;
 
 use super::INVENTORY_ID_PREFIX;
 use super::InventoryDisposition;
 use super::InventoryItem;
-use super::RetainedBinding;
 use super::super::DELEGATION_ID_PREFIX;
-use super::super::InventoryStatus;
 use super::super::PLAN_LINEAGE_GAP_TEXT;
 use super::super::PlanDelegationObservations;
 use super::super::PlanLineage;
@@ -28,7 +25,7 @@ const FOLLOWUP_CANNOT_SETTLE: &str = concat!(
     "Reconcile its retained work and finish any remaining authorized, actionable work separately; successor work cannot certify this attempt.",
 );
 const FOLLOWUP_NEEDS_GATE_REVIEW: &str =
-    "Inspect read_attempt first. If authorized and evidence supports a verdict, use agent_task/set_gate with gate_target and the listed gate, status and reason; then recheck native settlement. Do not close the inventory row yourself.";
+    "Inspect read_attempt first. If authorized and evidence supports a verdict, use agent_task/set_gate with one attempts entry: gate_target plus verdicts with each listed gate, a status and a reason; then recheck native settlement. Do not close the inventory row yourself.";
 const FOLLOWUP_SETTLEMENT: &str =
     "Await the original native follow-up owner. Inspect its recorded call or attempt; do not resend it or write a closing disposition.";
 const FOLLOWUP_STATUS_UNAVAILABLE: &str = concat!(
@@ -42,7 +39,8 @@ const DISPATCH_OWNERSHIP_UNAVAILABLE: &str = concat!(
 const DELEGATED_WORK_EVIDENCE: &str = concat!(
     "Inspect read_attempt when supplied. If the attempt changed, inspect read_assignment before using its evidence. ",
     "Reconcile all assigned and remaining work. Use inventory.dispositions with the qualified ID and the plan revision: ",
-    "verified for work completed and checked, no_defect when evidence rules out the required work, ",
+    "verified for a completed outcome (observe changed behavior in a real run after the last edit), ",
+    "no_defect when evidence rules out the required work, ",
     "or blocked with the unmet prerequisite (leaves the row open). ",
     "A receipt or gate alone is not evidence that the parent finished the remaining work.",
 );
@@ -50,10 +48,6 @@ const SPAWN_IN_PROGRESS: &str =
     "The observed attempt is active. Continue independent work; if its result is needed, wait through the existing owner, not a new dispatch.";
 const SPAWN_STATUS_UNAVAILABLE: &str =
     "Attempt status was not observed. Inspect read_assignment before deciding how to reconcile this dispatch. Missing status is not completion.";
-const VALIDATION_EVIDENCE: &str =
-    "succeeded with matching validation_receipt_id for this check only, not behavioral verification";
-const WORKER_PROOF_EVIDENCE: &str =
-    "verified with matching worker_proof for source acquisition only";
 const DISPOSITION_EVIDENCE: &str =
     "Item-specific evidence of the completed outcome (verified) or of examination finding no defect (no_defect); this disposition is report-only.";
 const CHECKLIST_EVIDENCE: &str = "completed requirement and all mapped descendants";
@@ -78,7 +72,7 @@ fn read_original_call(call_id: &str) -> serde_json::Value {
     })
 }
 
-pub(in crate::plan_store) fn agent_task_get(arguments: serde_json::Value) -> serde_json::Value {
+fn agent_task_get(arguments: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "tool": "agent_task",
         "arguments": {"operation": "get", "arguments": arguments},
@@ -97,27 +91,21 @@ impl InventoryItem {
         if !disposition.status.closes() {
             return (json!(disposition.status), EvidenceScope::ReportOnly);
         }
-        match self.retained_binding(disposition) {
-            RetainedBinding::Check { .. } =>
-                (json!(ValidationTerminalStatus::Succeeded), EvidenceScope::CheckOnly),
-            RetainedBinding::Source(_) =>
-                (json!(disposition.status), EvidenceScope::SourceAcquisition),
-            RetainedBinding::Invalid =>
-                (json!(InventoryStatus::Unverified), EvidenceScope::ReportOnly),
-            RetainedBinding::Unbound if self.unlaunched =>
-                (json!(StepStatus::Completed), EvidenceScope::NotLaunched),
-            RetainedBinding::Unbound if self.parent_delegation_report =>
-                (json!(disposition.status), EvidenceScope::ReportOnly),
-            RetainedBinding::Unbound if self.native_followup || self.spawn.is_some()
-                || id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|key| key.starts_with(DELEGATION_ID_PREFIX)) =>
-                (json!(StepStatus::Completed), EvidenceScope::DeliveryOnly),
-            RetainedBinding::Unbound => (json!(disposition.status), EvidenceScope::ReportOnly),
+        if self.unlaunched {
+            (json!(StepStatus::Completed), EvidenceScope::NotLaunched)
+        } else if !self.parent_delegation_report
+            && (self.native_followup || self.spawn.is_some()
+                || id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|key| key.starts_with(DELEGATION_ID_PREFIX)))
+        {
+            (json!(StepStatus::Completed), EvidenceScope::DeliveryOnly)
+        } else {
+            (json!(disposition.status), EvidenceScope::ReportOnly)
         }
     }
 }
 
 impl PlanLineage {
-    /// Receipt-only guidance for an exhausted checklist, including a pin- or
+    /// Receipt-only guidance for an exhausted checklist, including an
     /// inventory-only plan. Never treat absence of a row as proof of completion.
     pub fn pending_with_delegations(
         &self,
@@ -195,10 +183,6 @@ impl PlanLineage {
                     (Kind::Delegation, Owner::PlanStore, DISPATCH_OWNERSHIP_UNAVAILABLE, NextOperation::RecoverHistory)
                 } else if external.starts_with(DELEGATION_ID_PREFIX) {
                     (Kind::Delegation, Owner::Parent, DELEGATED_WORK_EVIDENCE, NextOperation::InventoryDispositions)
-                } else if item.validation_argv.is_some() {
-                    (Kind::Inventory, Owner::Agent, VALIDATION_EVIDENCE, NextOperation::InventoryDispositions)
-                } else if item.worker_evidence.is_some() {
-                    (Kind::Inventory, Owner::Agent, WORKER_PROOF_EVIDENCE, NextOperation::InventoryDispositions)
                 } else {
                     (Kind::Inventory, Owner::Agent, DISPOSITION_EVIDENCE, NextOperation::InventoryDispositions)
                 };
@@ -209,7 +193,7 @@ impl PlanLineage {
                 detail["next_operation"] = serde_json::json!(operation);
                 detail
             } else {
-                let (kind, operation) = row.checklist_route(id, mapped.contains(id.as_str()));
+                let (kind, operation) = PlanRequirement::checklist_route(id, mapped.contains(id.as_str()));
                 serde_json::json!({
                     "kind": kind, "owner": Owner::Agent, "source": row.source, "requirement": row.text,
                     "required_evidence": CHECKLIST_EVIDENCE,
@@ -232,44 +216,6 @@ impl PlanLineage {
             .collect()
     }
 
-    /// Select the rows for a targeted direct receipt before rendering their evidence.
-    /// The boolean is true only when at least one real inventory row was omitted.
-    pub fn direct_inventory(
-        &self,
-        required: &BTreeSet<String>,
-        dispositions: &BTreeSet<String>,
-    ) -> (BTreeMap<&str, serde_json::Value>, bool) {
-        // An empty status selection must still recover host delegation coverage.
-        if required.is_empty()
-            && dispositions.is_empty()
-            && self
-                .inventory_entries(&format!("{INVENTORY_ID_PREFIX}{DELEGATION_ID_PREFIX}"))
-                .next()
-                .is_some()
-        {
-            return (self.inventory(), false);
-        }
-
-        let targets = required.iter().map(|id| self.inventory_entry(id))
-            .chain(dispositions.iter().map(|id| {
-                Self::qualified_inventory_entry(&self.requirements, id)
-                    .or_else(|| self.inventory_entry(id))
-            }));
-        let mut selected = BTreeMap::new();
-        for (id, requirement, item) in targets.flatten() {
-            selected
-                .entry(Self::inventory_external_id(id))
-                .or_insert_with(|| self.render_inventory_row(id, requirement, item));
-        }
-        // The selected rows are distinct members of the full view. Look only
-        // for one more inventory row, rather than counting the whole history.
-        let omitted = self
-            .inventory_entries(INVENTORY_ID_PREFIX)
-            .nth(selected.len())
-            .is_some();
-        (selected, omitted)
-    }
-
     fn render_inventory_row(
         &self,
         id: &str,
@@ -280,16 +226,9 @@ impl PlanLineage {
         if item.native_followup {
             row["native_followup"] = serde_json::Value::Bool(true);
         }
-        if let Some(identity) = &item.validation_argv {
-            row["validation_argv"] = serde_json::json!(identity);
-        }
-        if let Some(requirement) = &item.worker_evidence {
-            row["worker_evidence"] = serde_json::json!(requirement);
-        }
-        if let Some(reference) = self.authorized_supersession(id) {
+        if let Some(withdrawal) = self.withdrawn.get(id) {
             row["disposition"] = serde_json::json!({
-                "status": super::super::lineage::RequirementState::Superseded,
-                "evidence": requirement.superseded_reason, "source": reference["source"],
+                "status": WITHDRAWN, "evidence": withdrawal.user_words, "source": withdrawal.source,
             });
         } else if let Some(disposition) = &item.disposition {
             let (status, scope) = item.display_disposition(id, disposition);

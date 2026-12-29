@@ -88,8 +88,12 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
     Ok(retained)
 }
 
-const STORED_CHECKLIST: &str = "Your stored checklist, current until the next update_plan; pins stay open until resolved there.\n";
-const CHECKLIST_ELSEWHERE: &str = "\nToo long to show: the whole checklist, its pins and inventory are at /items/0.\n";
+const STORED_CHECKLIST: &str = "Your stored checklist, current until the next update_plan. pinned_requirements holds the user's inputs; they close with the last open item.\n";
+const CHECKLIST_ELSEWHERE: &str = "\nToo long to show: the whole checklist, the user's inputs and the inventory are at /items/0.\n";
+const OBLIGATIONS_ELSEWHERE: &str = concat!(
+    "\nThese are the current steps. Too long to show: the user's inputs, the inventory and the requirements that no step names are at /items/0; ",
+    "/items/0/obligations/unresolved lists every open ID.\n",
+);
 const UNREAD_RESULT: &str = "You have not seen this tool result. The full item is at /items/0; read what you need before relying on its outcome.";
 const ARCHIVED_INPUT: &str = "Exact archived messages: json_pointer under /items.";
 const ARCHIVE_SCOPE: &str = concat!(
@@ -122,7 +126,7 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
         "step_ids": plan.plan.iter().map(|step| lineage.step_id(&step.step)).collect::<Vec<_>>(),
         "lineage": lineage.checklist_metadata(),
         "remaining_requirements": remaining.text,
-        "pinned_requirements": lineage.pinned_requirements(),
+        "pinned_requirements": lineage.pinned_requirements(&plan),
         "obligations": lineage.obligation_summary(&plan),
     });
     if !remaining.operations.is_empty() {
@@ -139,20 +143,32 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
         body.push_str(&serialized);
     } else {
         let counts = lineage.obligation_summary(&plan);
-        body.push_str(&serde_json::json!({
+        let mut shown = serde_json::json!({
             "revision": retained["revision"],
+            "current_plan": retained["current_plan"],
+            "step_ids": retained["step_ids"],
             "unresolved_count": counts.unresolved.len(),
             "completed_count": counts.completed,
-            "superseded_count": counts.superseded,
-        }).to_string());
+            "withdrawn_count": counts.withdrawn,
+        });
+        // Inputs and inventory grow with the task; the steps rarely do. Withhold
+        // the steps only when they are too long themselves.
+        let elsewhere = if approx_token_count(&shown.to_string()) <= COMPACT_TASK_STATE_MAX_TOKENS {
+            OBLIGATIONS_ELSEWHERE
+        } else {
+            if let Some(fields) = shown.as_object_mut() {
+                fields.remove("current_plan");
+                fields.remove("step_ids");
+            }
+            CHECKLIST_ELSEWHERE
+        };
+        body.push_str(&shown.to_string());
         let recovery = persist_compaction_recovery(
             sess,
             CanonicalToolResult::json(serde_json::json!({"items": [retained]})),
         )
         .await?;
-        body.push_str(
-            CHECKLIST_ELSEWHERE,
-        );
+        body.push_str(elsewhere);
         body.push_str(&recovery.text);
     }
     Ok(Some(compaction_context_message(
@@ -283,7 +299,7 @@ fn compaction_text_recovery_with_source(
     if !summarized_items.is_empty() {
         // Exclude private reasoning. Public assistant conclusions and tool
         // observations remain exact, including qualifications omitted by the
-        // generated handoff. Existing /items selectors remain compatible.
+        // generated handoff.
         value["summarized_items"] = serde_json::json!(
             summarized_items
                 .iter()

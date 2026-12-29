@@ -1,6 +1,6 @@
 //! Bounded delivery for nested tool contracts.
 //!
-//! `resolve_tool(name).description` and `ALL_TOOLS` hand a contract to a script, and scripts
+//! `resolve_tool(name).description` hands a contract to a script, and scripts
 //! print it. Complete contracts reach about 28 KB, so printing two or three overflowed the
 //! cell's display budget and cost a recovery generation. A large contract therefore renders as
 //! a bounded core plus named sections, each small enough to print. Together they keep every
@@ -17,7 +17,7 @@ const RESULT_IN_SECTION: &str = "type ToolResult = unknown; // See section(\"res
 const DETAIL_SECTIONS_HEADING: &str =
     "\n\nDetail sections: use `resolve_tool(name).section()` for the full index and `text(resolve_tool(name).section(\"<section>\"))` to print one. Available: ";
 
-/// Divides the core from its sections inside the one `description` string V1 hosts transport.
+/// Divides the core from its sections inside the one `description` string that the host transports.
 const SECTION_SEPARATOR: char = '\u{1e}';
 /// Contracts up to this size stay whole: splitting them would only add a lookup.
 const WHOLE_CONTRACT_BYTES: usize = 6_000;

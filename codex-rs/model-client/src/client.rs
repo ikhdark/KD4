@@ -55,7 +55,6 @@ use codex_api::Provider as ApiProvider;
 use codex_api::ResponsesApiRequest;
 use codex_api::ResponsesWebsocketConnection as ApiWebSocketConnection;
 use codex_api::SharedAuthProvider;
-use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_model_provider::SharedModelProvider;
@@ -82,10 +81,7 @@ use uuid::Uuid;
 use crate::attestation::AttestationProvider;
 use crate::client_common::ResponseAttemptIdentity;
 use crate::responses_metadata::CodexResponsesMetadata;
-use history::{
-    PendingWebsocketHistory, WebsocketHistoryBaseline, WebsocketHistorySeed,
-    ordered_json_values_match,
-};
+use history::ordered_json_values_match;
 use request::{RequestSchemaSerializationCache, ResponsesLitePrefixCache};
 use session::WebsocketTransportCache;
 use telemetry::PreconnectedWebsocketTiming;
@@ -132,11 +128,9 @@ fn new_attempt_identity(sampling_request_id: &str) -> ResponseAttemptIdentity {
 struct ModelClientState {
     thread_id: ThreadId,
     provider: SharedModelProvider,
-    exec_cache_group: Option<Uuid>,
     session_source: SessionSource,
     originator: String,
     model_verbosity: Option<VerbosityConfig>,
-    beta_features_header: Option<String>,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     cached_websocket_transport: StdMutex<WebsocketTransportCache>,
     request_schema_cache: StdMutex<RequestSchemaSerializationCache>,
@@ -188,7 +182,6 @@ pub type AttemptPreparedCallback = Arc<
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     state: Arc<ModelClientState>,
-    http_client_factory: HttpClientFactory,
     models_manager: Option<SharedModelsManager>,
 }
 
@@ -218,10 +211,6 @@ pub struct ModelClientSession {
     // This stream-open result only; never search older turn entries for a source.
     stream_retry_source: Option<ResponseAttemptIdentity>,
     preconnect_failure_credit: bool,
-    /// A receipt-bearing request invalidated provider inheritance. Subsequent
-    /// requests must keep using the unreplaced logical history while those
-    /// substitutions remain, though they may inherit a replacement response.
-    tool_history_fail_open_pending: bool,
     // Per stream-open call; cancellation is conservative after transport handoff.
     request_entered_transport: bool,
     /// Managed route, seat and credential epoch for the handed-off stream.
@@ -229,8 +218,8 @@ pub struct ModelClientSession {
     /// One-shot replacement dial for this turn's interrupted response.
     steer_redial: Option<session::SteerRedial>,
     effective_input: Option<codex_api::ResponsesInput>,
-    /// Exact source of the selected full logical input, before lossless request-local
-    /// body sharing. Transport suffixes and unselected fallbacks are not consumption.
+    /// Exact source of the full logical input, before lossless request-local
+    /// body sharing. Transport suffixes are not consumption.
     effective_consumption_input: Option<Arc<[ResponseItem]>>,
     turn_timing: Option<Arc<TurnTimingState>>,
     startup_timing: Option<Arc<codex_turn_timing::startup_timing::StartupTimingState>>,
@@ -283,11 +272,6 @@ struct WebsocketSession {
     last_request: Option<ResponsesApiRequest>,
     /// Set only for ancestry admitted to the shared cache after a completed turn.
     cached_accepted_ancestry: bool,
-    last_request_history: Option<WebsocketHistoryBaseline>,
-    pending_history: Option<PendingWebsocketHistory>,
-    /// Survives a transport reset, where `last_request` and its baseline do not.
-    history_seed: Option<WebsocketHistorySeed>,
-    next_history_generation: u64,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response: Option<Arc<LastResponse>>,
     connection_reused: StdMutex<bool>,
@@ -312,10 +296,6 @@ impl WebsocketSession {
     fn into_transport_only(mut self) -> Self {
         self.last_request = None;
         self.cached_accepted_ancestry = false;
-        self.last_request_history = None;
-        self.pending_history = None;
-        self.history_seed = None;
-        self.next_history_generation = 0;
         self.last_response_rx = None;
         self.last_response = None;
         self.set_connection_reused(/*connection_reused*/ false);
@@ -342,38 +322,23 @@ impl ModelClient {
     /// Creates a new session-scoped `ModelClient`.
     ///
     /// All arguments are expected to be stable for the lifetime of a Codex session. Per-turn values
-    /// are passed to [`ModelClientSession::stream`] (and other turn-scoped methods) explicitly. The
-    /// HTTP client factory must come from the effective session configuration so every transport
-    /// observes the resolved outbound proxy policy.
+    /// are passed to [`ModelClientSession::stream`] (and other turn-scoped methods) explicitly.
     pub fn new(
         auth_manager: Option<Arc<AuthManager>>,
         thread_id: ThreadId,
         session_source: SessionSource,
         originator: String,
         model_verbosity: Option<VerbosityConfig>,
-        beta_features_header: Option<String>,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
-        http_client_factory: HttpClientFactory,
     ) -> Self {
         let model_provider = create_model_provider(auth_manager);
         Self {
             state: Arc::new(ModelClientState {
                 thread_id,
                 provider: model_provider,
-                // Snapshot the opt-in once, for root exec jobs only. Keep the raw
-                // caller label out of metadata, headers, debug state and requests.
-                exec_cache_group: if matches!(session_source, SessionSource::Exec) {
-                    std::env::var("CODEX_EXEC_CACHE_GROUP")
-                        .ok()
-                        .filter(|group| !group.trim().is_empty())
-                        .map(|group| Uuid::new_v5(&Uuid::NAMESPACE_OID, group.trim().as_bytes()))
-                } else {
-                    None
-                },
                 session_source,
                 originator,
                 model_verbosity,
-                beta_features_header,
                 attestation_provider,
                 cached_websocket_transport: StdMutex::new(WebsocketTransportCache::default()),
                 request_schema_cache: StdMutex::new(RequestSchemaSerializationCache::default()),
@@ -383,7 +348,6 @@ impl ModelClient {
                 retained_capture: StdMutex::default(),
                 scripted_model: None,
             }),
-            http_client_factory,
             models_manager: None,
         }
     }

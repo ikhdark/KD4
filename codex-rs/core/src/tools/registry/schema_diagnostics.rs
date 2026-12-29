@@ -1,27 +1,23 @@
 //! Explains an argument that its tool's schema rejected.
 
 mod example;
+mod expectation;
 
 use serde_json::Value;
 use std::time::Instant;
 
 const REQUIRED_FIELDS: &str = "; required: ";
-const ALLOWED_VALUES: &str = "allowed values: ";
 const REQUIRED_PROPERTY_VALUE: &str = "a value for this required property";
-const SUPPLY_REQUIRED_FIELD: &str = "Supply this required field using the advertised contract.";
+const SUPPLY_REQUIRED_FIELD: &str = "Add this missing field with the expected value.";
 const ADVERTISED_PROPERTIES_ONLY: &str = "only properties accepted by the advertised schema";
 const REMOVE_UNSUPPORTED_FIELD: &str =
     "Remove this unsupported field; use an advertised property instead.";
-const CORRECT_PROPERTY_NAMES: &str =
-    "Use property names satisfying the advertised propertyNames constraint.";
+const CORRECT_PROPERTY_NAMES: &str = "Use property names of the expected form.";
 const SCHEMA_ALTERNATIVES: &str = "the advertised schema alternatives";
 const CHOOSE_ALTERNATIVE: &str =
     "Choose an advertised form and satisfy its fields; branch diagnostics are alternatives, not cumulative requirements.";
 const CUSTOM_CONSTRAINT: &str = "the advertised custom constraint";
 const CORRECT_CUSTOM_FIELD: &str = "Correct this field using the advertised contract.";
-const CHOOSE_ALLOWED_VALUE: &str =
-    "Choose one of the allowed values without changing other arguments.";
-const SATISFY_CONSTRAINT: &str = "Set this field to a value satisfying the stated constraint.";
 const SEE_FIRST_FIELD: &str = "See the first field in this schema diagnostic for accepted inputs.";
 const VALIDATOR_LIMITATION: &str = concat!(
     "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. ",
@@ -474,10 +470,9 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                     .and_then(|node| node.get("properties"))
                     .and_then(|properties| properties.get(property.as_str()?))
                     .or_else(|| schema_at(schema, &path));
-                let expected = property_schema.and_then(|node| node.get("enum").or_else(|| node.get("const")).or_else(|| node.get("type")))
-                    .map(bounded_preflight_diagnostic)
+                let expected = property_schema.and_then(expectation::accepted_value)
                     .unwrap_or_else(|| REQUIRED_PROPERTY_VALUE.into());
-                (vec![path], expected, SUPPLY_REQUIRED_FIELD)
+                (vec![path], expected, SUPPLY_REQUIRED_FIELD.to_string())
             }
             ValidationErrorKind::AdditionalProperties { unexpected }
             | ValidationErrorKind::UnevaluatedProperties { unexpected } => (
@@ -487,35 +482,40 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                     path
                 }).collect(),
                 accepted_shape(error, schema).unwrap_or_else(|| ADVERTISED_PROPERTIES_ONLY.into()),
-                REMOVE_UNSUPPORTED_FIELD,
+                REMOVE_UNSUPPORTED_FIELD.into(),
             ),
             // Do not display the rejected key or the nested unmasked instance.
-            ValidationErrorKind::PropertyNames { error } => (
-                vec![pointer.to_string()], bounded_preflight_diagnostic(error.masked()),
-                CORRECT_PROPERTY_NAMES,
+            ValidationErrorKind::PropertyNames { error: name } => (
+                vec![pointer.to_string()],
+                validation_schema(error, schema).and_then(|node| expectation::accepted_value(node.get("propertyNames")?))
+                    .unwrap_or_else(|| bounded_preflight_diagnostic(name.masked())),
+                CORRECT_PROPERTY_NAMES.into(),
             ),
             ValidationErrorKind::AnyOf { .. } | ValidationErrorKind::OneOfNotValid { .. }
             | ValidationErrorKind::OneOfMultipleValid { .. } => (
                 vec![pointer.to_string()], accepted_shape(error, schema)
                     .unwrap_or_else(|| SCHEMA_ALTERNATIVES.into()),
-                CHOOSE_ALTERNATIVE,
+                CHOOSE_ALTERNATIVE.into(),
             ),
             ValidationErrorKind::Custom { .. } => (
                 vec![pointer.to_string()], CUSTOM_CONSTRAINT.into(),
-                CORRECT_CUSTOM_FIELD,
+                CORRECT_CUSTOM_FIELD.into(),
             ),
-            ValidationErrorKind::Enum { options } => (
-                vec![pointer.to_string()], format!("{ALLOWED_VALUES}{}", bounded_preflight_diagnostic(options)),
-                CHOOSE_ALLOWED_VALUE,
-            ),
-            _ => (vec![pointer.to_string()], bounded_preflight_diagnostic(error.masked()),
-                SATISFY_CONSTRAINT),
+            // The message already names the violated constraint.
+            _ => {
+                let expected = validation_schema(error, schema)
+                    .filter(|_| expectation::states(error.kind().keyword()))
+                    .and_then(expectation::accepted_value)
+                    .unwrap_or_else(|| bounded_preflight_diagnostic(error.masked()));
+                let correction = expectation::correction(error, &expected);
+                (vec![pointer.to_string()], expected, correction)
+            }
         };
         let mut expected = Some(expected);
         (paths.into_iter().map(|path| ToolFieldError {
             path,
             expected: expected.take().unwrap_or_else(|| SEE_FIRST_FIELD.into()),
-            correction: correction.into(),
+            correction: correction.clone(),
         }).collect(), omitted)
     }
 
@@ -527,9 +527,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
             // unmasked nested error, whose instance is the rejected key.
             ValidationErrorKind::PropertyNames { error } => return describe(error, schema),
             ValidationErrorKind::Custom { .. } => "custom schema constraint failed".to_string(),
-            ValidationErrorKind::Enum { options } => {
-                format!("{ALLOWED_VALUES}{}", bounded_preflight_diagnostic(options))
-            }
+            ValidationErrorKind::Enum { options } => expectation::allowed_values(options),
             _ => bounded_preflight_diagnostic(error.masked()),
         };
         let pointer = error.instance_path().as_str();

@@ -63,6 +63,6 @@ pub(crate) async fn wait_for_observed_tool_environment(
     Ok(ready)
 }
 
-pub(crate) fn selected_environment_required(tool: &str) -> String {
-    format!("{tool} requires a selected execution environment")
+pub(crate) fn environment_required(tool: &str) -> String {
+    format!("{tool} requires an execution environment")
 }

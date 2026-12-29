@@ -14,7 +14,7 @@ impl Session {
         let coordinator = self.services.agent_control.task_coordinator();
         if let Some(binding) = coordinator.binding_for_turn(turn_context) {
             match coordinator
-                .heartbeat_typed_actor_binding(&binding, /*progress*/ true)
+                .heartbeat_typed_actor_binding(&binding)
                 .await
             {
                 Ok(true) => {}
@@ -94,7 +94,6 @@ impl Session {
                         limitations: vec![
                             HOST_CHECKPOINT_MEANING.to_string(),
                         ],
-                        findings: Vec::new(),
                     };
                     // Host rows are numbered apart from a worker's own versions and are written
                     // only while the worker has published none (`Ok(None)` = it has, nothing

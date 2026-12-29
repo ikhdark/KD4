@@ -7,9 +7,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 use std::sync::Arc;
-pub use crate::network_rule::NetworkRule;
-pub use crate::network_rule::NetworkRuleProtocol;
-pub(crate) use crate::network_rule::normalize_network_rule_host;
 
 /// Matches a single command token, either a fixed string or one of several allowed alternatives.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

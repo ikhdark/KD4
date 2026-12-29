@@ -27,6 +27,7 @@ use crate::GitSha;
 use crate::filter_config::FILTER_KEY_PATTERN;
 use crate::filter_config::disabling_filter_value;
 use crate::git_path::os_string_from_git_bytes;
+use crate::git_path::parse_diff_git_paths;
 
 const UNTRACKED_DIFF_CONCURRENCY: usize = 8;
 const MAX_DIFF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -101,7 +102,7 @@ async fn remote_ref_tips(cwd: &Path) -> Option<BTreeMap<String, String>> {
     for line in text.lines() {
         let (reference, tip) = line.split_once('\t')?;
         let (oid, symref) = tip.split_once('\t')?;
-        if !crate::historical::valid_oid(oid) {
+        if !crate::revision::valid_oid(oid) {
             return None;
         }
         if symref.is_empty() {
@@ -128,7 +129,7 @@ async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
     let mut head_fields = head_info.lines();
     let head = head_fields.next()?;
     let current_branch = head_fields.next()?.trim();
-    if !crate::historical::valid_oid(head) || head_fields.next().is_some() {
+    if !crate::revision::valid_oid(head) || head_fields.next().is_some() {
         return None;
     }
 
@@ -192,7 +193,7 @@ async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
             }
             let text = String::from_utf8(output.stdout).ok()?;
             let base = text.trim();
-            if !crate::historical::valid_oid(base) {
+            if !crate::revision::valid_oid(base) {
                 return None;
             }
             if base == head {
@@ -281,7 +282,6 @@ async fn remote_diff_private_index(
     let live = cwd.join(parse_git_path_record(&output.stdout)?);
     tokio::task::spawn_blocking(move || {
         let directory = tempfile::tempdir().ok()?;
-        #[cfg(windows)]
         let _ = std::fs::create_dir(directory.path().join("untracked-empty"));
         let copy = directory.path().join("index");
         match std::fs::File::open(live) {
@@ -381,7 +381,6 @@ async fn diff_against_sha(
         *unsupported = Some(path.clone());
         return None;
     }
-    #[cfg(windows)]
     append_windows_untracked_patches(
         git,
         cwd,
@@ -392,8 +391,6 @@ async fn diff_against_sha(
         &mut diff,
     )
     .await?;
-    #[cfg(not(windows))]
-    append_untracked_patches(git, cwd, fsmonitor, patch_options, &untracked, &mut diff).await?;
     Some(diff)
 }
 
@@ -457,7 +454,6 @@ async fn append_untracked_patches(
     Some(())
 }
 
-#[cfg(windows)]
 fn windows_untracked_batch_root(file: &std::ffi::OsStr) -> Option<&str> {
     let file = file.to_str()?;
     // This fast path validates the exact, unquoted patch headers without
@@ -471,7 +467,6 @@ fn windows_untracked_batch_root(file: &std::ffi::OsStr) -> Option<&str> {
     (!matches!(root, "" | "-" | "." | "..")).then_some(root)
 }
 
-#[cfg(windows)]
 async fn append_windows_untracked_patches(
     git: &Path,
     cwd: &Path,
@@ -539,7 +534,6 @@ async fn append_windows_untracked_patches(
     Some(())
 }
 
-#[cfg(windows)]
 async fn windows_untracked_objects(
     git: &Path,
     cwd: &Path,
@@ -576,7 +570,6 @@ async fn windows_untracked_objects(
     .ok()?
 }
 
-#[cfg(windows)]
 async fn capture_windows_untracked_index(
     git: &Path,
     cwd: &Path,
@@ -652,7 +645,6 @@ async fn capture_windows_untracked_index(
     append_validated_untracked_batch(paths, remaining, &output.stdout, diff)
 }
 
-#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 async fn capture_windows_untracked_batch(
     git: &Path,
@@ -697,7 +689,6 @@ async fn capture_windows_untracked_batch(
     append_validated_untracked_batch(paths, remaining, &output.stdout, diff)
 }
 
-#[cfg(windows)]
 fn append_validated_untracked_batch(
     paths: &[OsString],
     remaining: &AtomicUsize,
@@ -715,7 +706,7 @@ fn append_validated_untracked_batch(
         let block = patch.get(start..end)?;
         start = end;
         let (header, body) = block.split_once('\n')?;
-        let (a, b) = crate::apply::parse_diff_git_paths(header.strip_prefix("diff --git ")?)?;
+        let (a, b) = parse_diff_git_paths(header.strip_prefix("diff --git ")?)?;
         let a = a.strip_prefix(b"a/")?;
         let b = b.strip_prefix(b"b/")?;
         // Only accept a complete inventory of unchanged pathname identities

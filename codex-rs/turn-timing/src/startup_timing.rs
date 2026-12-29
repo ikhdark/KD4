@@ -15,9 +15,6 @@ pub use connection_observation::ReleaseFacts;
 pub use connection_observation::StartupConnectionObservation;
 pub use phase_log::StartupPhaseLog;
 
-const STARTUP_TIMING_SCHEMA_VERSION: u16 = 3;
-const FIRST_TRANSPORT_BOUNDARY: &str = "first_client_transport_attempt_entry";
-
 const MAX_STARTUP_LIFECYCLE_EVENTS: u32 = 128;
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -44,11 +41,7 @@ pub struct StartupLifecycleEvent {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum StartupDiagnostic {
     Lifecycle(StartupLifecycleEvent),
-    FirstTransportSnapshot {
-        startup_timing_boundary: &'static str,
-        #[serde(flatten)]
-        snapshot: StartupTimingSnapshot,
-    },
+    FirstTransportSnapshot(StartupTimingSnapshot),
 }
 
 impl StartupLifecycleEvent {
@@ -127,10 +120,6 @@ pub struct StartupPhaseTiming {
     pub transport_preconnect_ns: u128,
     #[serde(rename = "startup_prewarm_preparation_ns")]
     pub prewarm_preparation_ns: u128,
-    /// Always zero: startup no longer sends a prewarm request. Kept because
-    /// schema-3 consumers require `startup_prewarm_request_ns`.
-    #[serde(rename = "startup_prewarm_request_ns")]
-    pub prewarm_request_ns: u128,
     #[serde(rename = "startup_first_turn_wait_ns")]
     pub first_turn_prewarm_wait_ns: u128,
     #[serde(rename = "startup_executor_readiness_ns")]
@@ -143,8 +132,6 @@ pub struct StartupPhaseTiming {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct StartupTimingSnapshot {
-    #[serde(rename = "startup_timing_schema_version")]
-    pub schema_version: u16,
     #[serde(rename = "startup_timing_correlation_id")]
     pub correlation_id: String,
     #[serde(rename = "startup_timing_started_at_unix_ms")]
@@ -159,7 +146,7 @@ pub struct StartupTimingSnapshot {
     pub prewarm_status: Option<String>,
     #[serde(rename = "startup_prewarm_cancel_requested")]
     pub prewarm_cancel_requested: bool,
-    /// Aggregate of the initial selected environments, not process-manager allocation.
+    /// Status of the initial environment, not process-manager allocation.
     #[serde(rename = "startup_executor_status")]
     pub executor_status: &'static str,
     #[serde(flatten)]
@@ -176,8 +163,6 @@ impl StartupTimingSnapshot {
     pub fn trace_frozen_at_first_model_send(&self) {
         tracing::trace!(
             target: "codex_core::session::turn",
-            startup_timing_schema_version = self.schema_version,
-            startup_timing_boundary = FIRST_TRANSPORT_BOUNDARY,
             startup_timing_correlation_id = %self.correlation_id,
             startup_timing_started_at_unix_ms = self.started_at_unix_ms,
             startup_timing_completed_at_unix_ms = self.completed_at_unix_ms,
@@ -189,7 +174,6 @@ impl StartupTimingSnapshot {
             startup_session_initialization_ns = self.phases.session_initialization_ns,
             startup_transport_preconnect_ns = self.phases.transport_preconnect_ns,
             startup_prewarm_preparation_ns = self.phases.prewarm_preparation_ns,
-            startup_prewarm_request_ns = self.phases.prewarm_request_ns,
             startup_first_turn_wait_ns = self.phases.first_turn_prewarm_wait_ns,
             startup_executor_readiness_ns = self.phases.executor_readiness_ns,
             startup_preconnect_preparation_overlap_ns = self
@@ -411,8 +395,7 @@ impl StartupTimingState {
     pub fn freeze_at_first_transport_attempt(
         &self,
         connection_id: Option<&str>,
-        transport: &str,
-        attempt_id: Option<&str>,
+        attempt_id: &str,
     ) {
         let (snapshot, event) = {
             let mut inner = self.inner();
@@ -425,15 +408,12 @@ impl StartupTimingState {
                 "first_transport_attempt",
                 connection_id,
                 None,
-                Some(transport),
-                attempt_id,
+                None,
+                Some(attempt_id),
                 None,
             );
             let snapshot = inner.complete(sample);
-            inner.diagnostics.push(StartupDiagnostic::FirstTransportSnapshot {
-                startup_timing_boundary: FIRST_TRANSPORT_BOUNDARY,
-                snapshot: snapshot.clone(),
-            });
+            inner.diagnostics.push(StartupDiagnostic::FirstTransportSnapshot(snapshot.clone()));
             (snapshot, event)
         };
         if let Some(event) = event { event.trace(); }
@@ -607,7 +587,6 @@ impl StartupTimingInner {
             self.invalid_transition();
         }
         let snapshot = StartupTimingSnapshot {
-            schema_version: STARTUP_TIMING_SCHEMA_VERSION,
             correlation_id: self.correlation_id.clone(),
             started_at_unix_ms: self.started.wall_unix_ms,
             completed_at_unix_ms: sample.wall_unix_ms,

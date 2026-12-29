@@ -1,4 +1,5 @@
-//! Owns the search adapter for unindexed command logs.
+//! Owns the search adapter for unindexed command logs. It reuses the matcher,
+//! coordinates, hydration and pagination of indexed artifacts.
 
 use std::sync::OnceLock;
 
@@ -15,6 +16,8 @@ use crate::selector::ranges::invalid_selector_result;
 use super::SearchBudget;
 use super::search_logical_artifact;
 
+/// One observation that the caller bounds and pins. It is no authenticated producer
+/// receipt, so its matches do not enter the count cache.
 pub(crate) struct CommandSearchSnapshot {
     bytes: Vec<u8>,
     metadata: LogicalArtifactMetadata,

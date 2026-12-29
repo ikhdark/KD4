@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "codex-file-search"
-path = "src/main.rs"
-
 [lib]
 name = "codex_file_search"
 path = "src/lib.rs"
@@ -18,12 +14,9 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
 codex-file-system = { workspace = true }
 crossbeam-channel = { workspace = true }
 ignore = { workspace = true }
 nucleo = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 unicode-segmentation = { workspace = true }
 walkdir = { workspace = true }

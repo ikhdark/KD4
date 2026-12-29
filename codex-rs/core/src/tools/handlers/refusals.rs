@@ -2,12 +2,9 @@
 
 use crate::FunctionCallError;
 
-/// For `exec_command` returns made before the handler
-/// reserves a process or starts anything: the failure then
-/// says nothing ran instead of the legacy unknown certainty, which blocks an
-/// unchanged retry. Some of these returns hold a validation-policy permit; it
-/// is released on drop.
-/// A refusal of arguments the decoder accepted.
+/// For arguments that the decoder accepted and `exec_command` refuses before it reserves
+/// a process or starts anything. The failure then says that nothing ran: unknown
+/// certainty would block an unchanged retry.
 pub(crate) fn command_argument_refusal(message: String) -> FunctionCallError {
     argument_refusal(message, "command_arguments")
 }
@@ -22,26 +19,17 @@ pub(crate) fn argument_refusal(message: impl Into<String>, kind: &str) -> Functi
     ))
 }
 
-/// As above, for an environment, shell-discovery or analysis failure and for
-/// a suppressed repeat. No argument error is established, so it stays `failed`
-/// and makes no retry claim.
-pub(crate) fn command_not_started(message: String) -> FunctionCallError {
+/// For any other failure that is known to precede what the call asks for, such as
+/// a hook, an environment, shell discovery, an analysis or a suppressed repeat. No
+/// argument error is established, so it stays `failed` and makes no retry claim.
+pub(crate) fn call_not_started(message: String) -> FunctionCallError {
     FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
         codex_protocol::tool_failure::ToolFailureCode::Failed,
         message,
     ))
 }
 
-/// As above, for a request the active approval policy does not allow.
-pub(crate) fn command_permission_refusal(message: String) -> FunctionCallError {
-    FunctionCallError::permission_denied_before_execution(
-        message,
-        "approval_policy",
-        "command_sandbox_override",
-    )
-}
-
-/// Settles a shared helper's legacy text error at such a return; typed errors
+/// Settles a shared helper's plain text error at such a return; typed errors
 /// pass through unchanged.
 pub(crate) fn before_launch(
     settle: fn(String) -> FunctionCallError,
@@ -52,7 +40,7 @@ pub(crate) fn before_launch(
     }
 }
 
-// This handler only observes retained bytes. Settled legacy read failures do
+// This handler only observes retained bytes. Settled read failures do
 // not leave user mutations to reconcile; preserve any explicit owner contract.
 pub(in crate::tools::handlers) fn settled_recovery_failure(error: FunctionCallError) -> FunctionCallError {
     match error {

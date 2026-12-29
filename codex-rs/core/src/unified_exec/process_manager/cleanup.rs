@@ -285,11 +285,7 @@ impl UnifiedExecProcessManager {
                 if entry.process.incarnation() != incarnation {
                     return Err(ProcessTerminationError::Unavailable);
                 }
-                if entry.validation_launch {
-                    entry.process.request_validation_cancellation();
-                } else {
-                    entry.process.request_cancellation();
-                }
+                entry.process.request_cancellation();
             } else {
                 entry.process.request_cleanup();
             }

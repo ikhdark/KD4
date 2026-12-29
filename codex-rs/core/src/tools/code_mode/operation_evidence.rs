@@ -9,6 +9,7 @@ use codex_code_mode::CodeModeToolKind;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
+use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
@@ -96,7 +97,7 @@ fn result_diagnostics(result: &JsonValue, read: bool, failed: bool) -> Option<Js
         }));
     }
     let mut fields = serde_json::json!({"results": ranges});
-    for key in ["complete", "environment_id", "canonical_uri", "source_sha256",
+    for key in ["complete", "canonical_uri", "source_sha256",
         "readback_sha256", "source_encoding", "read_mode", "encoding"]
     {
         if let Some(value) = result.get(key) {
@@ -241,7 +242,7 @@ fn publish_envelope(
     // passive export evidence. Keep the plan before direct delivery and a
     // yielded command's launch receipt before the next callback can retire it.
     let ordered = (tool_is_launch && result["session_id"].is_number())
-        || native_name == Some("update_plan");
+        || native_name == Some(UPDATE_PLAN_TOOL_NAME);
     let session = Arc::clone(&exec.session);
     let turn = Arc::clone(&exec.turn);
     let call_id = call_id.to_string();
@@ -326,7 +327,7 @@ fn publish_envelope(
                     }
                 }
             };
-            // Materialized items persist in both legacy and paginated rollouts;
+            // Materialized items persist in every rollout;
             // a bare DynamicToolCallResponse is transient and would lose this
             // receipt on history export/resume. No actionable request is sent.
             session.emit_turn_item_completed(&turn, codex_protocol::items::TurnItem::DynamicToolCall(

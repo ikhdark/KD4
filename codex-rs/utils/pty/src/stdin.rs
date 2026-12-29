@@ -163,7 +163,6 @@ pub struct StdinPayload {
     diagnostics: Option<Arc<CustodyDiagnostics>>,
 }
 
-#[cfg(windows)]
 impl StdinPayload {
     /// Windows input normalization may shrink the bytes, but the allocation
     /// remains charged for its original length until the writer releases it.

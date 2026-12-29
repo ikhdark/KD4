@@ -127,6 +127,7 @@ where
             let mut first_actionable_output_recorded = false;
             let mut first_visible_output_recorded = false;
             let mut response_accepted = false;
+            let mut output_started = false;
             let mut api_stream = api_stream;
             loop {
                 let event = tokio::select! {
@@ -139,9 +140,11 @@ where
                     break;
                 };
                 let mut event: codex_api::response_event_channel::ChargedResponseEvent<ApiError> = event.into();
-                response_accepted |= event.event().as_ref().is_ok_and(|event| {
-                    event.advances_model_response() || matches!(event, ResponseEvent::Created { .. })
-                });
+                if let Ok(event) = event.event() {
+                    output_started |= event.advances_model_response();
+                    response_accepted |=
+                        output_started || matches!(event, ResponseEvent::Created { .. });
+                }
                 if let Ok(ResponseEvent::OutputItemAdded(item)) = event.event()
                     && let ResponseItem::FunctionCall { call_id, .. }
                         | ResponseItem::CustomToolCall { call_id, .. } = item
@@ -314,6 +317,9 @@ where
                         {
                             error.refused_before_acceptance = true;
                         }
+                        if !output_started {
+                            mark_refused_before_output(&mut mapped);
+                        }
                         finish_with_deferred_diagnostics(
                             attempt,
                             selected_tools,
@@ -353,4 +359,16 @@ where
         },
         rx_last_response,
     )
+}
+
+/// Capacity refusals are safe to repeat only while the response has produced
+/// nothing. Provider-reported usage proves work even without output.
+fn mark_refused_before_output(error: &mut CodexErr) {
+    let refusal = match error {
+        CodexErr::TerminalResponse { source, token_usage: None, .. } => source.as_mut(),
+        other => other,
+    };
+    if let CodexErr::ServerOverloaded { refused_before_output, .. } = refusal {
+        *refused_before_output = true;
+    }
 }

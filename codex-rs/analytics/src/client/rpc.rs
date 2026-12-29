@@ -19,7 +19,6 @@ use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ThreadItem;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
 
 impl AnalyticsEventsClient {
     fn reserve_rpc(&self) -> Option<AnalyticsPermit<'_>> {
@@ -141,12 +140,11 @@ impl AnalyticsEventsClient {
         });
     }
 
-    pub fn track_server_request(&self, _connection_id: u64, request: &ServerRequest) {
+    pub fn track_server_request(&self, request: &ServerRequest) {
         if !matches!(
             request,
             ServerRequest::CommandExecutionRequestApproval { .. }
                 | ServerRequest::FileChangeRequestApproval { .. }
-                | ServerRequest::PermissionsRequestApproval { .. }
         ) {
             return;
         }
@@ -169,7 +167,6 @@ impl AnalyticsEventsClient {
     ) {
         // Only these responses are consumed by the reducer. In particular, do
         // not clone and decode large dynamic-tool results on their delivery path.
-        // Permissions telemetry uses the separately resolved effective response.
         if !matches!(
             request,
             ServerRequest::CommandExecutionRequestApproval { .. }
@@ -185,19 +182,6 @@ impl AnalyticsEventsClient {
         };
         permit.send(AnalyticsFact::ServerResponse {
             completed_at_ms,
-            response: Box::new(response),
-        });
-    }
-
-    pub fn track_effective_permissions_approval_response(
-        &self,
-        completed_at_ms: u64,
-        request_id: RequestId,
-        response: RequestPermissionsResponse,
-    ) {
-        self.record_fact(AnalyticsFact::EffectivePermissionsApprovalResponse {
-            completed_at_ms,
-            request_id,
             response: Box::new(response),
         });
     }

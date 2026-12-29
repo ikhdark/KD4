@@ -218,6 +218,7 @@ pub(super) fn fit_selected_lines(
     mut builder: SummaryBuilder,
     first_omitted_diagnostic_group: Option<(usize, usize)>,
 ) -> Option<ShellOutputSummary> {
+    let first_diagnosis = &selection.first_diagnosis;
     let mut lines = output.lines();
     let mut next_index = 0;
     let mut selected = selection
@@ -234,14 +235,14 @@ pub(super) fn fit_selected_lines(
     // the final status even though selection explicitly retained it.
     let available_lines =
         (SUMMARY_MAX_LINES - SUMMARY_FOOTER_LINES).saturating_sub(builder.lines);
-    let diagnostic_indexes = selected_diagnostic_indexes(&selected);
+    let diagnostic_indexes = selected_diagnostic_indexes(&selected, first_diagnosis);
     let mut removal_order = selected
         .iter()
         .map(|(index, line)| {
             let kind = classify_line(line);
             let priority = if kind.status {
                 4
-            } else if kind.critical || kind.advisory {
+            } else if kind.critical || kind.advisory || first_diagnosis.contains(index) {
                 3
             } else if progress_line_key(line).is_some() {
                 0
@@ -343,7 +344,7 @@ pub(super) fn fit_selected_lines(
         // downstream truncation cannot discard a middle diagnostic region.
         // Give diagnostic context priority over extra head/tail lines before
         // shortening diagnostics themselves. Every omission remains explicit.
-        let diagnostic_indexes = selected_diagnostic_indexes(&selected);
+        let diagnostic_indexes = selected_diagnostic_indexes(&selected, first_diagnosis);
         let (kept, mut pruned): (Vec<_>, Vec<_>) = std::mem::take(&mut selected)
             .into_iter()
             .partition(|(index, _)| {

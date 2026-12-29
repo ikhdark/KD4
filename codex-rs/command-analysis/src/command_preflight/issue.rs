@@ -23,14 +23,9 @@ pub enum CommandPreflightRetry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandPreflightRejected {
-    Argv(Vec<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommandPreflightIssue {
     pub(super) code: CommandPreflightIssueCode,
-    pub(super) rejected: CommandPreflightRejected,
+    pub(super) rejected: Vec<String>,
     detail: String,
     pub(super) guidance: Option<String>,
     pub(super) retry: Option<CommandPreflightRetry>,
@@ -39,7 +34,7 @@ pub(super) struct CommandPreflightIssue {
 impl CommandPreflightIssue {
     pub(super) fn reject(
         code: CommandPreflightIssueCode,
-        rejected: CommandPreflightRejected,
+        rejected: Vec<String>,
         detail: String,
         guidance: Option<String>,
         retry: Option<CommandPreflightRetry>,
@@ -56,7 +51,7 @@ impl CommandPreflightIssue {
     pub fn render_for_model(&self) -> String {
         let mut rendered = format!(
             "Command rejected: `{}`\nReason: {}",
-            self.rejected.render_for_model(),
+            truncate(&codex_shell_command::parse_command::shlex_join(&self.rejected)),
             self.detail
         );
         match &self.retry {
@@ -105,14 +100,6 @@ impl CommandPreflightIssueCode {
             Self::RgRustModulePath => "rg_rust_module_path",
             Self::SqliteOrderBy => "sqlite_order_by",
             Self::PowerShellSyntax => "powershell_syntax",
-        }
-    }
-}
-
-impl CommandPreflightRejected {
-    pub(super) fn render_for_model(&self) -> String {
-        match self {
-            Self::Argv(argv) => truncate(&codex_shell_command::parse_command::shlex_join(argv)),
         }
     }
 }

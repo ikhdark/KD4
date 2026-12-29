@@ -6,11 +6,7 @@ use super::super::*;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SpawnAgentResult {
-    pub(super) effective_capabilities: JsonValue,
     pub(super) task_name: String,
-    // Hidden metadata omits the key. A visible but unknown nickname is JSON null.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) nickname: Option<Option<String>>,
     pub(super) assignment_id: String,
     pub(super) attempt_id: String,
     pub(super) integration_plan: IntegrationPlan,
@@ -34,7 +30,7 @@ impl ToolOutput for SpawnAgentResult {
     }
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        Some(codex_tools::ToolOutputProjectionMetadata::from_json(&self.display_value(), true, None))
+        Some(codex_tools::ToolOutputProjectionMetadata::from_json(&self.display_value(), true))
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {

@@ -25,7 +25,7 @@ mod source;
 pub use discovery::ConfiguredMarketplaceRootObservation;
 pub(crate) use discovery::MarketplaceDiscoveryCache;
 pub(crate) use discovery::list_configured_marketplaces_with_home;
-pub use discovery::list_marketplaces_with_home;
+pub(crate) use discovery::list_marketplaces_from_roots;
 use source::RawMarketplaceManifestPluginSource;
 use source::resolve_supported_plugin_source;
 pub use layout::find_marketplace_manifest_path;
@@ -189,12 +189,6 @@ pub enum MarketplaceError {
     InvalidPlugin(String),
 }
 
-impl MarketplaceError {
-    fn io(context: &'static str, source: io::Error) -> Self {
-        Self::Io { context, source }
-    }
-}
-
 pub fn find_marketplace_plugin(
     marketplace_path: &AbsolutePathBuf,
     plugin_name: &str,
@@ -246,12 +240,9 @@ pub fn find_installable_marketplace_plugin(
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .filter(|value| !value.is_empty())
+    std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
-        .find(|path| path.is_absolute())
+        .filter(|path| path.is_absolute())
         .or_else(dirs::home_dir)
 }
 
@@ -424,7 +415,10 @@ fn load_raw_marketplace_manifest(
                 path: path.to_path_buf(),
             }
         } else {
-            MarketplaceError::io("failed to read marketplace file", err)
+            MarketplaceError::Io {
+                context: "failed to read marketplace file",
+                source: err,
+            }
         }
     })?;
     serde_json::from_str(&contents).map_err(|err| MarketplaceError::InvalidMarketplaceFile {

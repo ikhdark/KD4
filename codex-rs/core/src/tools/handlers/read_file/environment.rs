@@ -1,4 +1,4 @@
-//! Reads one path through the selected environment's filesystem.
+//! Reads one path of the workspace's filesystem.
 
 use codex_file_system::WalkStopReason;
 use codex_tool_artifacts::SelectionStatus;
@@ -18,6 +18,8 @@ use crate::tools::handlers::wait_for_tool_environment;
 use codex_tool_artifacts::source::encoding;
 
 use super::acquisition::EnvironmentFileRead;
+use super::acquisition::SourceOwner;
+use super::acquisition::SourceSnapshot;
 use super::MAX_FILE_BYTES;
 use super::MAX_FILE_MIB;
 use super::ReadFileArgs;
@@ -30,7 +32,7 @@ const SOURCE_INSPECTION_TARGET_UNBOUND: &str =
     "Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.";
 const RETRY_READ_ONLY_IF_REQUIRED: &str = concat!(
     "If the file is required, resolve its path from a known reference or use inspect_files with operation:\"list\" ",
-    "on a known existing parent in the same environment, if available. Treat suggested paths as unverified. ",
+    "on a known existing parent, if available. Treat suggested paths as unverified. ",
     "Repeat only read_file at the confirmed path; otherwise continue without this file.",
 );
 const PREFIX_DOES_NOT_ESTABLISH_FORMAT: &str =
@@ -40,7 +42,7 @@ const DECODED_UTF16_IS_NOT_INSPECTION: &str =
 
 fn path_not_found(native_path: impl std::fmt::Display) -> String {
     format!(
-        "Not found: {native_path} does not exist, so nothing was read. This is a settled observation; do not retry this path."
+        "Not found: {native_path} does not exist, so nothing was read. Do not read this path again unless something creates it."
     )
 }
 
@@ -61,7 +63,7 @@ fn file_over_snapshot_limit() -> String {
     format!("later metadata shows the file exceeds the {MAX_FILE_MIB} MiB snapshot limit; resolve the original read error before attempting a range read")
 }
 
-/// Reads an ordinary path through the selected environment's filesystem.
+/// Reads an ordinary path of the workspace's filesystem.
 pub(super) async fn read_environment_file(
     invocation: &ToolInvocation,
     args: &ReadFileArgs,
@@ -77,7 +79,7 @@ pub(super) async fn read_environment_file(
     .await?
     .ok_or_else(|| {
         FunctionCallError::RespondToModel(
-            "read_file requires a selected execution environment for filesystem paths.".to_string(),
+            "read_file requires an execution environment for filesystem paths.".to_string(),
         )
     })?;
     let path = environment
@@ -88,8 +90,7 @@ pub(super) async fn read_environment_file(
     let fs = environment.environment.get_filesystem();
     crate::tools::parallel::wait_for_workspace_baseline().await;
     if args.if_file_revision.is_some() || args.encoding.is_some() {
-        return ranges::read_ranges(invocation, args, fs.as_ref(), &path,
-            &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
+        return ranges::read_ranges(invocation, args, fs.as_ref(), &path).await.map(EnvironmentFileRead::Ranges);
     }
     let decode = async |bytes| {
         if args.selectors.is_some() {
@@ -99,10 +100,8 @@ pub(super) async fn read_environment_file(
         }
     };
     let coordinator = invocation.session.services.agent_control.task_coordinator();
-    // Assignment inspection resolves aliases by design. A confined read
-    // must never follow those aliases, even for proof metadata.
-    if !args.confined()
-        && let Some(binding) = coordinator.binding_for_turn(turn)
+    // Assignment inspection resolves aliases by design.
+    if let Some(binding) = coordinator.binding_for_turn(turn)
         && binding.thread_id.as_deref() == Some(invocation.session.thread_id.to_string().as_str())
         && let Some(store) = coordinator.store()
         && let Some(start) = store.prepare_source_inspection(
@@ -111,7 +110,7 @@ pub(super) async fn read_environment_file(
     {
         *source_inspection = Some(crate::tool_history::SourceInspectionOrigin {
             start,
-            environment_id: environment.environment_id.clone(),
+            environment_id: SourceOwner::Workspace.id().to_owned(),
             canonical_uri: path.to_string(),
         });
     }
@@ -120,8 +119,6 @@ pub(super) async fn read_environment_file(
     if args.browses_rust_module()
         && coordinator.binding_for_turn(turn).is_none()
         && source_inspection.is_none()
-        && turn.file_system_sandbox_policy().has_full_disk_read_access()
-        && fs.uses_host_native_paths()
         && let Ok(request) = path.to_abs_path()
         && crate::tools::registry::precomputed_projection_source_dependencies().is_some_and(|scope|
             scope.contains(&crate::tool_history::SourceDependencyV1::new(environment.native_cwd().as_path(), true)))
@@ -147,10 +144,12 @@ pub(super) async fn read_environment_file(
                 if let Ok(encoding::DecodedFile::Text(contents, encoding)) = decode(bytes).await {
                     *decoded_source = encoding;
                     *module_resolution = Some(route);
-                    return Ok(EnvironmentFileRead::Snapshot((
-                        contents, uri.inferred_native_path_string(),
-                        environment.environment_id.clone(), uri.to_string(),
-                    )));
+                    return Ok(EnvironmentFileRead::Snapshot(SourceSnapshot {
+                        contents,
+                        resolved_path: uri.inferred_native_path_string(),
+                        owner: SourceOwner::Workspace,
+                        canonical_uri: uri.to_string(),
+                    }));
                 }
             }
         }
@@ -158,18 +157,12 @@ pub(super) async fn read_environment_file(
             return Err(super::read_cancelled());
         }
     }
-    // Execution backends validate the opened regular file and enforce the
-    // byte limit during the stable read. Avoid a separate RPC/helper launch
-    // on success; retain metadata only to explain failures as before.
-    let result = if args.confined() || source_inspection.is_some() {
-        let read = if args.confined() {
-            fs.read_file_bounded_no_follow(&path, MAX_FILE_BYTES).await
-        } else {
-            fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES).await
-        };
-        read.map(|result| result.map(|(bytes, opened)| {
+    // The filesystem validates the opened regular file and enforces the byte
+    // limit during the stable read. Query metadata only to explain a failure.
+    let result = if source_inspection.is_some() {
+        fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES).await.map(|result| result.map(|(bytes, opened)| {
             if source_inspection.as_ref().is_some_and(|source|
-                !source.start.canonical_path().is_some_and(|expected| opened.as_deref() == Some(expected)))
+                opened.as_deref() != Some(source.start.canonical_path()))
             {
                 *source_inspection = None;
                 *inspection_proof_error = Some(SOURCE_INSPECTION_TARGET_UNBOUND.into());
@@ -183,16 +176,6 @@ pub(super) async fn read_environment_file(
     // with no effects; preserve the specific missing-path receipt below.
     let contents = match result {
         Ok(Some(contents)) => contents,
-        // Do not diagnose through metadata, suggestions or a range fallback
-        // that could follow a link after a guarded open failed.
-        Err(error) if args.confined() => {
-            return Err(FunctionCallError::RespondToModel(format!("confined read failed: {error}")));
-        }
-        Ok(None) if args.confined() => {
-            return Err(FunctionCallError::RespondToModel(
-                format!("confined file exceeds {MAX_FILE_MIB} MiB or changed during the read"),
-            ));
-        }
         failure => {
             // Metadata and listings are later observations, not the failed read.
             // Preserve its original cause even if diagnostic I/O fails or the
@@ -212,20 +195,13 @@ pub(super) async fn read_environment_file(
                 })
             };
             // Nearest-existing-path hints for a path that is simply not there.
-            // Host-side hints must not bypass read restrictions.
             // Failures other than NotFound need no guesses.
             //
-            // This is shared by the failed read below and the metadata failure:
-            // a read that fails with NotFound previously returned no hint at
-            // all, because only the metadata branch offered suggestions. That
-            // is the common case for a path the model guessed, so the whole
-            // rejection carried no way forward and the next turn guessed again.
+            // Shared by the failed read below and the metadata failure: a path
+            // that does not exist was usually guessed, and a rejection without
+            // a hint leads to the next guess.
             let existing_suggestions = async |kind: std::io::ErrorKind| -> Vec<std::path::PathBuf> {
-                if kind != std::io::ErrorKind::NotFound
-                    || !turn
-                        .file_system_sandbox_policy()
-                        .has_full_disk_read_access()
-                {
+                if kind != std::io::ErrorKind::NotFound {
                     return Vec::new();
                 }
                 let (Ok(missing), Ok(cwd)) = (path.to_abs_path(), environment.cwd().to_abs_path())
@@ -240,18 +216,12 @@ pub(super) async fn read_environment_file(
                 && err.kind() == std::io::ErrorKind::NotFound
             {
                 let native_path = path.inferred_native_path_string();
-                crate::session::turn_execution::record_missing_prerequisite_read(
-                    invocation, &args.path, path.to_string(), native_path.clone(),
-                    &environment.environment_id,
-                ).await;
                 // Keep this settled observation available to direct discovery
                 // without throwing and interrupting sibling work. Successful
                 // delivery does not mean that the requested source was acquired.
                 let discovery = uses_project_doc_discovery_receipt(&args.path);
                 let mut observed = discovery;
                 if !observed && matches!(&invocation.source, ToolCallSource::CodeMode { .. })
-                    && fs.uses_host_native_paths()
-                    && turn.file_system_sandbox_policy().has_full_disk_read_access()
                     && let Ok(local) = path.to_abs_path()
                     && absence_is_settled(
                         local.as_path(), environment.native_cwd().as_path(), &invocation.cancellation_token,
@@ -289,7 +259,7 @@ pub(super) async fn read_environment_file(
                     *source_inspection = None;
                     let output = JsonToolOutput::with_success(json!({
                         "path": native_path, "canonical_uri": path.to_string(),
-                        "environment_id": environment.environment_id, "read_mode": ReadMode::NotFound,
+                        "environment_id": SourceOwner::Workspace.id(), "read_mode": ReadMode::NotFound,
                         "source_bytes_acquired": 0,
                         "complete": false, "delivered_selection_complete": false,
                         "selection_status": SelectionStatus::Failed, "file_complete": false,
@@ -315,7 +285,6 @@ pub(super) async fn read_environment_file(
                     "kind": "native_read_not_found",
                     "receipt_call_id": invocation.call_id,
                     "path": args.path,
-                    "environment_id": environment.environment_id,
                 }));
                 return Err(FunctionCallError::structured(error));
             }
@@ -340,7 +309,6 @@ pub(super) async fn read_environment_file(
                             max_depth: 0,
                             max_directories: 1,
                             max_entries: 32,
-                            follow_directory_symlinks: false,
                             summary_only: false,
                             include_metadata: false,
                             prune_hidden_directories: true,
@@ -357,7 +325,7 @@ pub(super) async fn read_environment_file(
                         || listing
                             .unexplored
                             .iter()
-                            .any(|stop| stop.known_reason() != Some(WalkStopReason::DepthLimit)));
+                            .any(|stop| stop.reason != WalkStopReason::DepthLimit));
                 return Err(diagnostic_error(path_is_directory(json!({"path":path.inferred_native_path_string(), "entries":listing.entries,"complete": !truncated && listing.errors.is_empty(),"truncated":truncated, "errors":listing.errors}))));
             }
             if !metadata.is_file {
@@ -378,21 +346,21 @@ pub(super) async fn read_environment_file(
                         // displayable page is useful, but never a hash/freshness reply.
                         if args.if_source_hash.is_none() && prefix.file_bytes > MAX_FILE_BYTES as u64
                             && let Some(page) = codex_tool_artifacts::source::ranges::text_preview(
-                                &path, &environment.environment_id, &prefix,
+                                &path, &prefix,
                             )
                         {
-                            return ranges::deliver(invocation, args, &environment.environment_id, page)
+                            return ranges::deliver(invocation, page)
                                 .await.map(EnvironmentFileRead::Ranges);
                         }
-                        let classification = encoding::classify_page(&prefix.bytes, true)
+                        let classification = encoding::classify_page(&prefix.bytes)
                             .unwrap_or_else(|| encoding::Classification::unsupported(
                                 PREFIX_DOES_NOT_ESTABLISH_FORMAT.into(), None,
                             ));
-                        return unsupported_text_output(invocation, args, &path, &environment.environment_id,
+                        return unsupported_text_output(invocation, &path,
                             (prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision)), classification, (None, None)).await;
                     }
-                    return ranges::read_ranges(invocation, args, fs.as_ref(), &path,
-                        &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
+                    return ranges::read_ranges(invocation, args, fs.as_ref(), &path)
+                        .await.map(EnvironmentFileRead::Ranges);
                 }
                 return Err(diagnostic_error(file_over_snapshot_limit()));
             }
@@ -410,7 +378,7 @@ pub(super) async fn read_environment_file(
             } else {
                 (snapshot.filter(|_| source_inspection.is_none()), None)
             };
-            return unsupported_text_output(invocation, args, &path, &environment.environment_id,
+            return unsupported_text_output(invocation, &path,
                 (file_bytes as u64, file_bytes, None), classification, withheld).await;
         }
     };
@@ -418,10 +386,10 @@ pub(super) async fn read_environment_file(
         *inspection_proof_error = Some(DECODED_UTF16_IS_NOT_INSPECTION.into());
     }
     *decoded_source = decoded;
-    Ok(EnvironmentFileRead::Snapshot((
+    Ok(EnvironmentFileRead::Snapshot(SourceSnapshot {
         contents,
-        path.inferred_native_path_string(),
-        environment.environment_id.clone(),
-        path.to_string(),
-    )))
+        resolved_path: path.inferred_native_path_string(),
+        owner: SourceOwner::Workspace,
+        canonical_uri: path.to_string(),
+    }))
 }

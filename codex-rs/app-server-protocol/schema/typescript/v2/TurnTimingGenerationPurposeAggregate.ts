@@ -6,9 +6,8 @@ import type { TurnTimingGenerationPurpose } from "./TurnTimingGenerationPurpose"
 
 export type TurnTimingGenerationPurposeAggregate = { coverage?: TokenUsageCoverage,
 /**
- * Expected physical usage reports. Absent in legacy aggregates and when
- * model request history is truncated; in that case token totals cover
- * retained history only, not the whole turn.
+ * Expected physical usage reports. Absent when model request history is
+ * truncated; token totals then cover retained history only, not the whole turn.
  */
 expectedUsageCount?: number,
 /**
@@ -29,8 +28,4 @@ toolActiveUnionNs: number, outputTokens: number, reasoningOutputTokens: number, 
  * Provider remainder, not visible/final text. Completeness also requires
  * TurnTiming.model_request_history_truncated == Some(false).
  */
-outputExcludingReportedReasoningTokens?: number,
-/**
- * Deprecated compatibility remainder; never add it to the canonical field.
- */
-visibleOutputTokens: number, totalTokens: number, };
+outputExcludingReportedReasoningTokens?: number, totalTokens: number, };

@@ -21,9 +21,6 @@ pub(super) struct ClockSample {
 pub(super) struct SystemTurnClock;
 
 impl SystemTurnClock {
-    pub(super) fn domain_id(&self) -> Option<&str> {
-        Some(codex_protocol::timing::process_clock_domain_id())
-    }
     pub(super) fn sample(&self) -> ClockSample {
         ClockSample {
             time: TimeSample {

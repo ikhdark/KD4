@@ -5,11 +5,6 @@ use std::sync::Arc;
 use codex_api::ResponsesApiRequest;
 use codex_api::TextControls;
 use codex_protocol::models::ResponseItem;
-use sha2::Digest;
-use sha2::Sha256;
-
-use super::WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION;
-use super::WEBSOCKET_REQUEST_FINGERPRINT_DOMAIN;
 
 pub(crate) fn omit_response_item_id_from_wire(item: &ResponseItem) -> bool {
     item.id().is_some_and(|id| {
@@ -34,7 +29,7 @@ pub(super) fn clear_tool_search_count(item: &mut ResponseItem) {
     }
 }
 
-pub(super) fn normalized_websocket_history_item(
+fn normalized_websocket_history_item(
     item: &ResponseItem,
 ) -> std::borrow::Cow<'_, ResponseItem> {
     // Normal and rebuilt requests can reach prefix comparison before or after
@@ -55,15 +50,15 @@ pub(super) fn normalized_websocket_history_item(
     std::borrow::Cow::Owned(normalized)
 }
 
-// Input is compared through the normalized prefix chain. Per-request service tier,
+// Input is compared item by item. Per-request service tier,
 // delivery-only stream options, diagnostic comparisons and client metadata do not
 // affect previous_response_id reuse. Keep this destructuring exhaustive so new
 // fields require an explicit reuse decision.
-// Both equality and fingerprinting use this same ordered projection. Tool
-// choice is checked separately for generation-local changes on OpenAI Responses Lite.
+// Tool choice is checked separately for generation-local changes on OpenAI
+// Responses Lite.
 fn responses_request_reuse_properties(
     request: &ResponsesApiRequest,
-) -> impl serde::Serialize + PartialEq + '_ {
+) -> impl PartialEq + '_ {
     let ResponsesApiRequest {
         model,
         input: _,
@@ -91,18 +86,6 @@ fn responses_request_reuse_properties(
     )
 }
 
-pub(super) fn responses_request_properties_fingerprint(
-    request: &ResponsesApiRequest,
-) -> serde_json::Result<[u8; 32]> {
-    let serialized = serde_json::to_vec(&responses_request_reuse_properties(request))?;
-    let mut hasher = Sha256::new();
-    hasher.update(WEBSOCKET_REQUEST_FINGERPRINT_DOMAIN);
-    hasher.update(WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION.to_be_bytes());
-    hasher.update((serialized.len() as u64).to_be_bytes());
-    hasher.update(serialized);
-    Ok(hasher.finalize().into())
-}
-
 // This is intentionally not a `PartialEq` implementation: request equality includes `input` and
 // `client_metadata`, while websocket reuse compares the input separately and ignores metadata.
 pub(super) fn responses_request_properties_match(
@@ -113,8 +96,7 @@ pub(super) fn responses_request_properties_match(
         && responses_request_json_serialization_matches(previous, current)
 }
 
-// Value equality ignores object insertion order, while the reuse fingerprint
-// includes it. Check the JSON-bearing properties before inheriting that digest.
+// Value equality ignores object insertion order, but the provider saw one order.
 fn responses_request_json_serialization_matches(
     previous: &ResponsesApiRequest,
     current: &ResponsesApiRequest,

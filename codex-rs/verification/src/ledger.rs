@@ -1,19 +1,16 @@
 //! In-process binding of an armed case to the original command's terminal
-//! observation. Neither submitted JSON, historical replay nor a shell exit
+//! observation. Neither submitted JSON, a recorded run nor a shell exit
 //! can manufacture it. A cell receives only its own original observation.
 mod native;
 
 use self::native::Native;
 use crate::FeatureStatus;
-use crate::adapter::FileChanges;
 use crate::workload::IncompleteKind;
 use crate::workload::Launch;
 use crate::workload::Observation;
 use crate::workload::Session;
 use crate::workload::WorkloadSettlement;
-pub use crate::workload::VerifiedBinding;
 use crate::workload::build::Prerequisite;
-use crate::workload::identity::endpoint;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -24,8 +21,6 @@ use std::sync::Weak;
 use std::time::Instant;
 use tokio::sync::Notify;
 
-/// Proofs that a later turn of the same work starts with.
-const CARRIED_PROOFS: usize = 8;
 const COMMAND_ALREADY_OBSERVED: &str = "the original command already has an observer";
 const AMBIGUOUS_INVOCATION: &str = "ambiguous or modified workload invocation";
 const REPEATED_TERMINAL: &str = "ambiguous repeated launch";
@@ -395,18 +390,21 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn record(&self, key: String, result: &Value) {
-        Self::store(&mut self.lock(), key, result);
+    /// Its run is already settled as interrupted. Only the receipt is left to keep.
+    pub(crate) fn finish_abandoned(&self, key: &str, session: Session) -> Value {
+        let (result, _) = session.finish(Some("command collection did not settle".into()));
+        Self::store(&mut self.lock(), key.into(), &result);
+        result
     }
 
     pub(crate) fn finish_unlaunched(
         &self,
         key: &str,
         session: Session,
-        error: Option<String>,
+        error: String,
     ) -> Value {
         let recipe = session.recipe();
-        let (result, settlement) = session.finish_for_ledger(error);
+        let (result, settlement) = session.finish(Some(error));
         let mut state = self.lock();
         let run = state.native.start(recipe);
         state.native.finish(run, settlement, None);
@@ -428,80 +426,16 @@ impl Ledger {
         state.finished.insert(key, entry);
     }
 
-    /// Start with what earlier turns of the same work proved. Like any other proof it
-    /// counts only while every file it depends on is unchanged.
-    pub fn inherit(&self, proofs: Vec<VerifiedBinding>) {
-        self.lock().native.inherited = proofs;
-    }
-
-    /// What a later turn of the same work can start with, newest first. A proof that
-    /// adds no file to the newer ones is left out.
-    pub fn proofs(&self) -> Vec<VerifiedBinding> {
-        let mut covered = BTreeSet::new();
-        self.lock().native.proofs()
-            .filter(|proof| {
-                let before = covered.len();
-                covered.extend(proof.sources.keys().chain(&proof.removed).cloned());
-                covered.len() > before
-            })
-            .take(CARRIED_PROOFS)
-            .cloned()
-            .collect()
-    }
-
-    /// Consume only current source bindings. Recheck every dependency, including the
-    /// executable and harness, then fence retries or interruptions during those reads.
-    pub async fn reconcile_sources<F: Future<Output = Option<String>>>(
-        &self,
-        open: &mut FileChanges,
-        accepts_workdir: impl Fn(&std::path::Path) -> bool,
-        checksum: impl Fn(String) -> F,
-    ) {
-        let (revision, bindings) = {
-            let state = self.lock();
-            (
-                state.native.revision,
-                state
-                    .native
-                    .verified_bindings(state.armed.values().filter_map(|run| run.native.as_ref())),
-            )
-        };
-        let mut left = open.clone();
-        'binding: for binding in &bindings {
-            let files = left.changed.len() + left.removed.len();
-            if files == 0 {
-                break;
-            }
-            let mut rest = left.clone();
-            rest.changed.retain(|path| !binding.sources.contains_key(&endpoint(path)));
-            rest.removed.retain(|path| !binding.removed.contains(&endpoint(path)));
-            // Rechecking a program means reading all of it, so skip one that adds nothing.
-            if rest.changed.len() + rest.removed.len() == files || !accepts_workdir(&binding.workdir) {
-                continue;
-            }
-            for pin in &binding.pins {
-                if checksum(pin.path.clone()).await.as_ref() != Some(&pin.sha256) {
-                    continue 'binding;
-                }
-            }
-            if binding.absences_hold() {
-                left = rest;
-            }
+    /// The exit code that the running case of this cell states for this command.
+    pub fn expected_exit(&self, cell: &str, call: &str) -> Option<i32> {
+        let state = self.lock();
+        let armed = state.armed.get(cell).filter(|run| {
+            run.call.as_deref() == Some(call) && matches!(run.capture, Capture::Waiting)
+        })?;
+        match armed.job.as_ref()? {
+            Job::Case(session) => Some(session.current()?.exit_code),
+            Job::Build(_) => None,
         }
-        if self.lock().native.revision == revision {
-            *open = left;
-        }
-    }
-
-    /// Whether this is the build that this cell armed for a program that is already
-    /// up to date. Cargo compiles nothing then. It only names what it built, which
-    /// is not a repeat of an earlier check.
-    pub fn names_current_program(&self, cell: &str, command: &[String], cwd: &str) -> bool {
-        self.lock().armed.get(cell).is_some_and(|run| {
-            run.call.is_none()
-                && run.expected.matches(command, cwd)
-                && matches!(&run.job, Some(Job::Build(build)) if build.current)
-        })
     }
 
     pub fn completion_gap(&self, inspect_call: impl Fn(&str) -> Value) -> Option<String> {
@@ -555,8 +489,7 @@ impl Ledger {
         }).collect::<Vec<_>>();
         let failed_case_calls = state.native.failures().map(|case| {
             json!({"feature":short(&case.feature),"case_id":case.failure.id,
-                "original_command":lookup(&case.failure.target_call_id),
-                "baseline_command":case.failure.baseline_call_id.as_deref().map(&lookup)})
+                "original_command":lookup(&case.failure.call_id)})
         }).collect::<Vec<_>>();
         let coverage_gap_calls = state.native.recipe_gaps().filter_map(|gap| {
             let call = gap.original_call_id.as_deref()?;
@@ -604,7 +537,7 @@ impl Ledger {
         json!({"observations":state.finished.values().collect::<Vec<_>>(),"latest":latest,
             "pending":state.armed.len(),
             "interrupted":state.interrupted_builds.len() + count(|v| matches!(v, Latest::InterruptedWorkload)),
-            "unresolved":unresolved,"basis":"bound workloads and ordered traces only; not a verdict on other work"})
+            "unresolved":unresolved,"basis":"bound workloads only; not a verdict on other work"})
     }
 }
 
@@ -653,7 +586,7 @@ impl Transfer<'_> {
     ) -> Result<Value, String> {
         let failed = error.is_none().then(|| session.last_failed_case()).flatten();
         let unlaunched = self.prerequisite.then(|| session.recipe());
-        let (mut result, settlement) = session.finish_for_ledger(error);
+        let (mut result, settlement) = session.finish(error);
         if let WorkloadSettlement::Verified(binding) = &settlement {
             result["verified_sources"] = binding
                 .as_ref()
@@ -670,7 +603,7 @@ impl Transfer<'_> {
         if let Some(armed) = state.armed.remove(self.cell) {
             if let Some(run) = armed.native {
                 if let Some(failure) = failed {
-                    state.native.fail(&run, failure, armed.call.as_deref());
+                    state.native.fail(&run, failure);
                 }
                 state.native.finish(run, settlement, armed.call.as_deref());
             } else if let Some(recipe) = unlaunched {
@@ -713,7 +646,7 @@ impl Transfer<'_> {
         {
             Some((mut run, call)) => {
                 if let Some(failure) = session.last_failed_case() {
-                    state.native.fail(&run, failure, call.as_deref());
+                    state.native.fail(&run, failure);
                 }
                 run.last_observed_call_id = call;
                 run

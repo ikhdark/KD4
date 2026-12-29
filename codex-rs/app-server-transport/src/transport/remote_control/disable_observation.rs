@@ -19,8 +19,7 @@ pub(super) struct DisableObservation {
 }
 
 impl DisableObservation {
-    pub(super) fn new(request_id: Option<&str>) -> Option<Self> {
-        let request_id = request_id?;
+    pub(super) fn new(request_id: &str) -> Option<Self> {
         if !observations::runtime_async_enabled() {
             return None;
         }

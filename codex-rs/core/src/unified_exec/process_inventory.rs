@@ -1,6 +1,7 @@
 //! Read-only observations of the existing process owner.
 use super::UnifiedExecProcessManager;
 use crate::codex_thread::BackgroundTerminalInfo;
+use codex_command_analysis::checks::CommandChecks;
 use codex_protocol::tool_failure::ToolOperationHandle;
 use serde_json::Value;
 
@@ -12,6 +13,7 @@ pub(crate) use observation::{
     EventExitStatus, EventLifecycle, ObservationStatus, ObservedStream, OutputGapReason,
     ProcessEventKind, ProcessWaitStatus, SubscriptionEnd,
 };
+pub(crate) use compaction::command_preview;
 pub(crate) use compaction::is_process_inventory;
 pub(crate) use compaction::recorded_inventory;
 
@@ -33,6 +35,17 @@ impl UnifiedExecProcessManager {
     pub(crate) async fn pending_launch_calls(&self) -> Vec<(String, String)> {
         self.process_store.lock().await.processes.values()
             .map(|entry| (entry.launch_turn_id.clone(), entry.parent_call_id.as_ref().unwrap_or(&entry.call_id).clone())).collect()
+    }
+
+    /// The commands whose result nobody has collected, in the order of their launch: the
+    /// process, the call that launched it and the checks it makes.
+    pub(crate) async fn uncollected_commands(&self) -> Vec<(u32, String, Option<CommandChecks>)> {
+        let store = self.process_store.lock().await;
+        let mut entries = store.processes.values().collect::<Vec<_>>();
+        entries.sort_by_key(|entry| store.process_id_history.offset(entry.process_id));
+        entries.into_iter()
+            .map(|entry| (entry.process_id, entry.call_id.clone(), entry.process.checks().cloned()))
+            .collect()
     }
 
     /// The identities that control the processes still alive.
@@ -72,6 +85,12 @@ impl UnifiedExecProcessManager {
         self.process_store.lock().await.issued_process_incarnation(process_id)
     }
 
+    /// Whether an exec cell's result already told the model how the process ended.
+    pub(crate) async fn end_announced(&self, process_id: u32) -> bool {
+        self.process_store.lock().await.finished.iter()
+            .any(|finished| finished.id == process_id && finished.announced)
+    }
+
     pub(crate) async fn process_incarnation(&self, process_id: u32) -> Option<uuid::Uuid> {
         self.process_identity(process_id).await.map(|(incarnation, _)| incarnation)
     }
@@ -84,7 +103,7 @@ impl UnifiedExecProcessManager {
                 Some(entry.launch_turn_id.clone()),
             ));
         }
-        store.finished.iter().any(|(id, _, _)| *id == process_id)
+        store.finished.iter().any(|finished| finished.id == process_id)
             .then(|| store.issued_process_incarnation(process_id).map(|id| (id, None)))
             .flatten()
     }
@@ -140,9 +159,9 @@ impl UnifiedExecProcessManager {
         if store.issued_process_incarnation(process_id) != Some(incarnation) {
             return None;
         }
-        store.finished.iter().find(|(id, _, _)| *id == process_id).map(|(_, output, _)| {
+        store.finished.iter().find(|finished| finished.id == process_id).map(|finished| {
             ProcessOutputRecovery {
-                reference: crate::tools::command_output_artifact::RawOutputArtifact::output_reference(output.raw_output_artifact.as_ref()),
+                reference: crate::tools::command_output_artifact::RawOutputArtifact::output_reference(finished.response.raw_output_artifact.as_ref()),
                 live_operation: None,
             }
         })
@@ -176,8 +195,9 @@ impl UnifiedExecProcessManager {
                 if store.issued_process_incarnation(process_id) != Some(incarnation) {
                     return Err("process handle is unavailable or its incarnation is stale; no status observed".into());
                 }
-                match store.finished.iter().find(|(id, _, _)| *id == process_id) {
-                    Some((_, output, _)) => {
+                match store.finished.iter().find(|finished| finished.id == process_id) {
+                    Some(finished) => {
+                        let output = &finished.response;
                         let shutdown = output.session_capabilities.and_then(|caps| caps.shutdown);
                         (
                             ObservationStatus::retained(output.process_exited, shutdown),

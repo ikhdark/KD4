@@ -642,25 +642,21 @@ function existingDirs(...dirs: string[]): string[] {
 }
 
 export function prependPathDirs(env: Record<string, string>, pathDirs: string[]): void {
-  const windows = process.platform === "win32";
   const pathKey = childEnvKey(env, "PATH");
-  if (windows) {
-    for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === "path" && key !== pathKey) delete env[key];
-    }
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === "path" && key !== pathKey) delete env[key];
   }
 
   const prepend = [...new Set(pathDirs)];
   const existing = env[pathKey];
   const existingEntries = (existing === undefined ? [] : existing.split(path.delimiter))
-    .filter((entry) => (!windows || entry.length > 0) && !prepend.includes(entry));
+    .filter((entry) => entry.length > 0 && !prepend.includes(entry));
   env[pathKey] = [...prepend, ...existingEntries].join(path.delimiter);
 }
 
 function childEnvKey(env: Record<string, string>, name: string): string {
   // Match Node's Windows child-process environment deduplication. Updating a
   // different spelling may leave a caller override shadowed by an earlier key.
-  if (process.platform !== "win32") return name;
   return Object.keys(env).sort().find((key) => key.toUpperCase() === name) ?? name;
 }
 

@@ -19,19 +19,9 @@ pub(super) async fn admit_working_directory(
             return Err(argument_refusal("agent_control/spawn: cwd must be an existing local directory", "spawn_agent_cwd"
             ));
         }
-        if !config.permissions.file_system_sandbox_policy()
-            .can_read_path_with_cwd(&selected, admission_cwd.as_path())
-        {
-            return Err(argument_refusal("agent_control/spawn: selected cwd is outside inherited read permissions", "spawn_agent_cwd"
-            ));
-        }
-        // Changing a task's location is not a permission grant. Pin any implicit
-        // project root to the parent's directory before changing the child cwd.
-        if config.permissions.workspace_roots().is_empty() {
-            config.permissions.set_workspace_roots(vec![admission_cwd.clone()]);
-        }
+        // Pin an implicit project root to the parent's directory before changing the child cwd.
         if config.workspace_roots.is_empty() {
-            config.workspace_roots = config.permissions.workspace_roots().to_vec();
+            config.workspace_roots = vec![admission_cwd.clone()];
         }
         AbsolutePathBuf::from_absolute_path(selected)
             .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?

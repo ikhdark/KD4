@@ -5,14 +5,14 @@
       "description": "A directory entry returned by `fs/readDirectory`.",
       "properties": {
         "fileName": {
-          "description": "Direct child entry name only, not an absolute or relative path. Names follow the server filesystem's rules (for example, on POSIX a backslash is a literal character, not a separator).",
+          "description": "Direct child entry name only, not an absolute or relative path.",
           "not": {
             "enum": [
               ".",
               ".."
             ]
           },
-          "pattern": "^[^/\\u0000]+$",
+          "pattern": "^[^/\\\\\\u0000]+$",
           "type": "string"
         },
         "isDirectory": {

@@ -2,22 +2,13 @@ use super::ThreadState;
 use super::ThreadStateManager;
 use super::ThreadStateManagerInner;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
-use codex_core::CodexThread;
-use codex_core::OUT_OF_BAND_LEASE_EXISTS;
-use codex_core::OutOfBandElicitationLeaseId;
 use codex_protocol::ThreadId;
-use codex_protocol::error::CodexErr;
-use codex_protocol::error::Result as CodexResult;
 use crate::outgoing_message::ConnectionId;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::Weak;
 use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
-
-const LEASE_RELEASED_EARLY: &str = "elicitation lease was released before dispatch quiesced";
 
 pub(super) struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
@@ -50,79 +41,10 @@ pub(crate) struct ResumeSubscriptionFence {
     _state: tokio::sync::OwnedMutexGuard<ThreadStateManagerInner>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct OutOfBandElicitationLeaseKey {
-    connection_id: ConnectionId,
-    lease_id: String,
-}
-
-impl OutOfBandElicitationLeaseKey {
-    pub(crate) fn new(connection_id: ConnectionId, lease_id: String) -> Self {
-        Self {
-            connection_id,
-            lease_id,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ConnectionCapabilities {
     pub(crate) request_attestation: bool,
     pub(crate) experimental_api: bool,
-}
-
-fn core_lease_id(lease: &OutOfBandElicitationLeaseKey) -> OutOfBandElicitationLeaseId {
-    OutOfBandElicitationLeaseId::new(lease.connection_id.0, lease.lease_id.clone())
-}
-
-fn release_out_of_band_elicitation_leases(
-    leases: impl IntoIterator<Item = (OutOfBandElicitationLeaseKey, Weak<CodexThread>)>,
-) {
-    for (lease, thread) in leases {
-        if let Some(thread) = thread.upgrade() {
-            thread.release_out_of_band_elicitation_lease(&core_lease_id(&lease));
-        }
-    }
-}
-
-fn release_out_of_band_elicitation_leases_for_connection(
-    state: &mut ThreadStateManagerInner,
-    thread_id: ThreadId,
-    connection_id: ConnectionId,
-) {
-    let mut removed = Vec::new();
-    let mut remove_thread_entry = false;
-    if let Some(leases) = state.out_of_band_elicitation_leases.get_mut(&thread_id) {
-        let lease_keys = leases
-            .keys()
-            .filter(|lease| lease.connection_id == connection_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        for lease in lease_keys {
-            if let Some(thread) = leases.remove(&lease) {
-                removed.push((lease, thread));
-            }
-        }
-        remove_thread_entry = leases.is_empty();
-    }
-    if remove_thread_entry {
-        state.out_of_band_elicitation_leases.remove(&thread_id);
-    }
-    release_out_of_band_elicitation_leases(removed);
-}
-
-fn release_all_out_of_band_elicitation_leases_for_connection(
-    state: &mut ThreadStateManagerInner,
-    connection_id: ConnectionId,
-) {
-    let thread_ids = state
-        .out_of_band_elicitation_leases
-        .keys()
-        .copied()
-        .collect::<Vec<_>>();
-    for thread_id in thread_ids {
-        release_out_of_band_elicitation_leases_for_connection(state, thread_id, connection_id);
-    }
 }
 
 impl ThreadStateManager {
@@ -175,82 +97,6 @@ impl ThreadStateManager {
         let state = self.state.lock().await;
         state.live_connections.contains_key(&connection_id).then(publish)
     }
-
-    pub(crate) async fn acquire_out_of_band_elicitation_lease(
-        &self,
-        thread_id: ThreadId,
-        lease: OutOfBandElicitationLeaseKey,
-        thread: &Arc<CodexThread>,
-        hold_dispatch: bool,
-    ) -> CodexResult<i64> {
-        let count = {
-            let mut state = self.state.lock().await;
-            if !state.live_connections.contains_key(&lease.connection_id) {
-                return Err(CodexErr::InvalidRequest(
-                    "connection is no longer active".to_string(),
-                ));
-            }
-
-            let leases = state
-                .out_of_band_elicitation_leases
-                .entry(thread_id)
-                .or_default();
-            if leases.contains_key(&lease) {
-                return Err(CodexErr::InvalidRequest(
-                    OUT_OF_BAND_LEASE_EXISTS.to_string(),
-                ));
-            }
-
-            let count = thread.acquire_out_of_band_elicitation_lease(core_lease_id(&lease), hold_dispatch)?;
-            leases.insert(lease.clone(), Arc::downgrade(thread));
-            count
-        };
-        if hold_dispatch {
-            if !thread.wait_for_pending_dispatches(&core_lease_id(&lease)).await {
-                return Err(CodexErr::InvalidRequest(LEASE_RELEASED_EARLY.to_string()));
-            }
-            let state = self.state.lock().await;
-            if !state.live_connections.contains_key(&lease.connection_id)
-                || !state.out_of_band_elicitation_leases.get(&thread_id).is_some_and(|leases| leases.contains_key(&lease))
-                || !thread.has_out_of_band_elicitation_lease(&core_lease_id(&lease))
-            {
-                return Err(CodexErr::InvalidRequest(LEASE_RELEASED_EARLY.to_string()));
-            }
-        }
-        Ok(count)
-    }
-
-    pub(crate) async fn release_out_of_band_elicitation_lease(
-        &self,
-        thread_id: ThreadId,
-        lease: &OutOfBandElicitationLeaseKey,
-    ) -> Option<i64> {
-        let mut state = self.state.lock().await;
-        let entry = state
-            .out_of_band_elicitation_leases
-            .get_mut(&thread_id)
-            .and_then(|leases| leases.remove(lease));
-        if state
-            .out_of_band_elicitation_leases
-            .get(&thread_id)
-            .is_some_and(HashMap::is_empty)
-        {
-            state.out_of_band_elicitation_leases.remove(&thread_id);
-        }
-
-        entry.map(|thread| {
-            thread.upgrade().map_or(0, |thread| {
-                thread.release_out_of_band_elicitation_lease(&core_lease_id(lease))
-            })
-        })
-    }
-
-    pub(crate) async fn clear_all_out_of_band_elicitation_leases(&self) {
-        let mut state = self.state.lock().await;
-        let leases = std::mem::take(&mut state.out_of_band_elicitation_leases);
-        release_out_of_band_elicitation_leases(leases.into_values().flatten());
-    }
-
 
     pub(crate) async fn attestation_capable_connections_for_thread(
         &self,
@@ -340,18 +186,6 @@ impl ThreadStateManager {
         (subscribed, experimental)
     }
 
-    pub(crate) async fn connection_supports_experimental_api(
-        &self,
-        connection_id: ConnectionId,
-    ) -> bool {
-        self.state
-            .lock()
-            .await
-            .live_connections
-            .get(&connection_id)
-            .is_some_and(|capabilities| capabilities.experimental_api)
-    }
-
 
     pub(crate) async fn thread_state(&self, thread_id: ThreadId) -> Arc<Mutex<ThreadState>> {
         let mut state = self.state.lock().await;
@@ -383,9 +217,6 @@ impl ThreadStateManager {
                 thread_ids.remove(&thread_id);
                 !thread_ids.is_empty()
             });
-            if let Some(leases) = state.out_of_band_elicitation_leases.remove(&thread_id) {
-                release_out_of_band_elicitation_leases(leases);
-            }
             state.in_flight_turn_starts.remove(&thread_id);
             state.in_flight_client_submissions.remove(&thread_id);
             state.in_flight_turn_requests.remove(&thread_id);
@@ -462,11 +293,6 @@ impl ThreadStateManager {
                 thread_entry.connection_ids.remove(&connection_id);
                 thread_entry.update_has_connections();
             }
-            release_out_of_band_elicitation_leases_for_connection(
-                &mut state,
-                thread_id,
-                connection_id,
-            );
         };
 
         true
@@ -541,7 +367,6 @@ impl ThreadStateManager {
             if let Some(capabilities) = state.live_connections.remove(&connection_id) {
                 self.track_attestation_capable_connection(capabilities.request_attestation, false);
             }
-            release_all_out_of_band_elicitation_leases_for_connection(&mut state, connection_id);
             let thread_ids = state
                 .thread_ids_by_connection
                 .remove(&connection_id)

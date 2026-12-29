@@ -33,8 +33,6 @@ impl Drop for TurnEnvironmentLifecycle {
 
 #[derive(Clone)]
 pub(crate) struct TurnEnvironment {
-    /// Local owner label in operation and output receipts, not a routing selector.
-    pub(crate) environment_id: String,
     pub(crate) environment: Arc<Environment>,
     cwd: AbsolutePathBuf,
     cwd_uri: PathUri,
@@ -49,7 +47,7 @@ impl TurnEnvironment {
 
     pub(crate) fn provenance(&self) -> codex_protocol::items::EnvironmentProvenance {
         codex_protocol::items::EnvironmentProvenance {
-            environment_id: self.environment_id.clone(),
+            environment_id: codex_protocol::items::LOCAL_ENVIRONMENT_ID.to_owned(),
             owner_id: self.owner_id(),
         }
     }
@@ -62,7 +60,6 @@ impl TurnEnvironment {
     ) -> Self {
         let cwd_uri = PathUri::from_abs_path(&cwd);
         Self {
-            environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
             environment,
             cwd,
             cwd_uri,

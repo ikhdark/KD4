@@ -45,7 +45,7 @@ pub(super) fn unchanged_output(
     let SourceRead { origin, canonical, total_lines, .. } = source;
     let mut output = json!({
         "path": origin.resolved_path,
-        "environment_id": origin.environment_id,
+        "environment_id": origin.owner.id(),
         "canonical_uri": origin.canonical_uri,
         "source_sha256": canonical.sha256,
         "canonical_sha256": canonical.sha256,
@@ -69,7 +69,7 @@ pub(super) fn unchanged_output(
         &ToolName::plain("read_file"), &output,
     ).unwrap_or_else(|| output.clone());
     let scope = json!({
-        "path": origin.resolved_path, "environment": origin.environment_id, "canonical_uri": origin.canonical_uri,
+        "path": origin.resolved_path, "environment": origin.owner.id(), "canonical_uri": origin.canonical_uri,
     });
     let receipt = native_read_measurement(&output, &scope);
     let mut output = JsonToolOutput::with_success(output, Some(true))

@@ -23,7 +23,6 @@ mod released_output;
 
 pub(crate) use reconciliation::retain_blocking_process_reconciliation;
 pub(crate) use reconciliation::retain_process_reconciliation;
-#[cfg(windows)]
 pub(crate) use reconciliation::require_tree_empty;
 pub(crate) use reconciliation::retain_terminator;
 pub(crate) use released_output::RELEASED_OUTPUT_DRAIN_TIMEOUT;
@@ -43,17 +42,8 @@ pub(crate) const TREE_ACCOUNTING_UNAVAILABLE: &str = "tree accounting unavailabl
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessSignal {
-    Interrupt,
-}
-
 pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-
-    -1
+    status.code().unwrap_or(-1)
 }
 
 pub(crate) fn publish_exit_status(
@@ -68,15 +58,6 @@ pub(crate) fn publish_exit_status(
 }
 
 pub(crate) trait ChildTerminator: Send + Sync {
-    fn signal(&mut self, signal: ProcessSignal) -> io::Result<()> {
-        match signal {
-            ProcessSignal::Interrupt => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "process interrupt is not supported by this process backend",
-            )),
-        }
-    }
-
     fn kill(&mut self) -> io::Result<()>;
 
     // Native backends may provide a step that neither sleeps nor calls opaque
@@ -117,13 +98,9 @@ impl From<TerminalSize> for PtySize {
     }
 }
 
-pub(crate) enum PtyMasterHandle {
-    Resizable(Arc<StdMutex<Box<dyn MasterPty + Send>>>),
-}
-
 pub struct PtyHandles {
-    pub _slave: Option<Box<dyn SlavePty + Send>>,
-    pub(crate) _master: PtyMasterHandle,
+    pub(crate) _slave: Box<dyn SlavePty + Send>,
+    pub(crate) master: Arc<StdMutex<Box<dyn MasterPty + Send>>>,
 }
 
 impl fmt::Debug for PtyHandles {
@@ -180,6 +157,7 @@ pub struct ProcessHandle {
     stdin_close_request: Option<tokio::sync::watch::Sender<bool>>,
     stdin_close_receipt: Option<StdinCloseReceipt>,
     output_capture: OutputCapture,
+    programs: Option<Arc<crate::JobPrograms>>,
     writer_tx: StdMutex<Option<crate::StdinSender>>,
     killer: StdMutex<Option<Box<dyn ChildTerminator>>>,
     reader_handle: StdMutex<Option<JoinHandle<()>>>,
@@ -228,6 +206,7 @@ impl ProcessHandle {
             stdin_close_request: None,
             stdin_close_receipt: None,
             output_capture: OutputCapture::default(),
+            programs: None,
             writer_tx: StdMutex::new(Some(writer_tx)),
             killer: StdMutex::new(Some(killer)),
             reader_handle: StdMutex::new(Some(reader_handle)),
@@ -245,6 +224,16 @@ impl ProcessHandle {
     pub(crate) fn with_output_capture(mut self, capture: OutputCapture) -> Self {
         self.output_capture = capture;
         self
+    }
+
+    pub(crate) fn with_programs(mut self, programs: Option<Arc<crate::JobPrograms>>) -> Self {
+        self.programs = programs;
+        self
+    }
+
+    /// Every program that runs in its tree. Absent if nobody asked for it when it was started.
+    pub fn programs(&self) -> Option<Arc<crate::JobPrograms>> {
+        self.programs.clone()
     }
 
     /// The writer reports when accepted input has drained and its handle closed.
@@ -314,30 +303,12 @@ impl ProcessHandle {
 
     /// Resize from a runtime task without blocking an async executor worker.
     pub async fn resize_async(self: &Arc<Self>, size: TerminalSize) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        {
-            let session = Arc::clone(self);
-            let deadline = tokio::time::Instant::now() + crate::WINDOWS_PROCESS_OPERATION_TIMEOUT;
-            crate::managed_process::run_windows_process_operation_before(deadline, move |operation| {
-                operation.check()?;
-                session.resize(size)
-            }).await
-        }
-        #[cfg(not(windows))]
-        {
-            let session = Arc::clone(self);
-            let task = tokio::task::spawn_blocking(move || session.resize(size));
-            let abort = task.abort_handle();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(30), task).await;
-            match result {
-                Ok(result) => result?,
-                Err(_) => {
-                    // A running native call keeps the master alive until it returns.
-                    abort.abort();
-                    Err(anyhow!("PTY resize did not return within 30 seconds"))
-                }
-            }
-        }
+        let session = Arc::clone(self);
+        let deadline = tokio::time::Instant::now() + crate::WINDOWS_PROCESS_OPERATION_TIMEOUT;
+        crate::managed_process::run_windows_process_operation_before(deadline, move |operation| {
+            operation.check()?;
+            session.resize(size)
+        }).await
     }
 
     /// Resize the PTY in character cells.
@@ -346,10 +317,7 @@ impl ProcessHandle {
             let master = {
                 let handles = self.pty_handles.lock()
                     .map_err(|_| anyhow!("failed to lock PTY handles"))?;
-                handles.as_ref().map(|handles| {
-                    let PtyMasterHandle::Resizable(master) = &handles._master;
-                    Arc::clone(master)
-                })
+                handles.as_ref().map(|handles| Arc::clone(&handles.master))
             };
             if let Some(master) = master {
                 return master.lock()
@@ -482,8 +450,7 @@ impl ProcessHandle {
             killer.kill()
         };
         if let Err(error) = result {
-            // Unsupported control cannot become available by retrying (for
-            // example a Unix group disarmed before PID release).
+            // Unsupported control cannot become available by retrying.
             if error.kind() != io::ErrorKind::Unsupported {
                 self.termination.store(3, Ordering::Release);
             }
@@ -508,20 +475,6 @@ impl ProcessHandle {
 
     pub fn termination_is_confirmed(&self) -> bool {
         self.termination.load(Ordering::Acquire) == 2
-    }
-
-    pub fn signal(&self, signal: ProcessSignal) -> io::Result<()> {
-        let Ok(mut killer_opt) = self.killer.lock() else {
-            return Ok(());
-        };
-        if self.termination_was_requested() {
-            return Err(io::Error::other("process shutdown requested; interrupt not sent"));
-        }
-        let Some(killer) = killer_opt.as_mut() else {
-            return Ok(());
-        };
-
-        killer.signal(signal)
     }
 
     /// Attempts to kill the child and abort helper tasks.
@@ -646,7 +599,6 @@ impl ProcessHandle {
         let session = Arc::clone(self);
         let mut reported_failure = false;
         retain_process_reconciliation(
-            "codex-process-termination",
             move || {
                 let result = {
                     let mut slot = match session.killer.try_lock() {

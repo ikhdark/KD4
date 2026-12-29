@@ -96,14 +96,10 @@ struct ServerEnvironment<'a>(&'a HashMap<OsString, OsString>);
 
 impl ServerEnvironment<'_> {
     fn get(&self, name: &str) -> Option<OsString> {
-        if cfg!(windows) {
-            self.0
-                .iter()
-                .find(|(key, _)| crate::server_environment::local_env_keys_equal(key, OsStr::new(name)))
-                .map(|(_, value)| value.clone())
-        } else {
-            self.0.get(OsStr::new(name)).cloned()
-        }
+        self.0
+            .iter()
+            .find(|(key, _)| crate::server_environment::local_env_keys_equal(key, OsStr::new(name)))
+            .map(|(_, value)| value.clone())
     }
 }
 

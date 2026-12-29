@@ -4,6 +4,7 @@
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::request_user_input::MAX_QUESTIONS;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
@@ -17,8 +18,6 @@ pub(crate) const USER_DECISION_ITEM_ID_PREFIX: &str = "msg_user_decision_";
 
 const OPEN: &str = "<codex_accepted_user_decision>";
 const CLOSE: &str = "</codex_accepted_user_decision>";
-// Keep the v1 replay bound stable if live question limits change.
-const V1_MAX_QUESTIONS: usize = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,14 +27,11 @@ pub struct AcceptedUserDecision {
     pub call_id: String,
     pub questions: Vec<RequestUserInputQuestion>,
     pub answers: BTreeMap<String, Vec<String>>,
-    /// Older accepted snapshots contain text only, never native selection proof.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub selected_option_indexes: BTreeMap<String, u32>,
 }
 
 impl AcceptedUserDecision {
     /// Call only after the native pending-request owner matches a live waiter.
-    /// Negative dispositions, empty answers and secrets cannot grant plan scope.
+    /// Negative dispositions, empty answers and secrets are no decision.
     pub fn snapshot(
         turn_id: &str,
         call_id: &str,
@@ -44,7 +40,7 @@ impl AcceptedUserDecision {
     ) -> Result<Option<ResponseItem>, String> {
         if response.interrupted
             || turn_id.is_empty() || call_id.is_empty()
-            || args.questions.is_empty() || args.questions.len() > V1_MAX_QUESTIONS
+            || args.questions.is_empty() || args.questions.len() > MAX_QUESTIONS
             || response.disposition.as_ref().is_some_and(|value|
                 *value != RequestUserInputDisposition::Answered)
             || response.answers.is_empty()
@@ -63,9 +59,6 @@ impl AcceptedUserDecision {
             questions: args.questions.clone(),
             answers: response.answers.iter()
                 .map(|(id, answer)| (id.clone(), answer.answers.clone())).collect(),
-            selected_option_indexes: response.answers.iter()
-                .filter_map(|(id, answer)| answer.selected_option_index.map(|index| (id.clone(), index)))
-                .collect(),
         };
         let body = serde_json::to_string(&decision).map_err(|error| error.to_string())?;
         let mut item = ResponseItem::Message {
@@ -79,7 +72,7 @@ impl AcceptedUserDecision {
         Ok(Some(item))
     }
 
-    /// Historical text-only snapshots deliberately remain unauthenticated.
+    /// Reads only what `snapshot` recorded.
     pub fn from_item(item: &ResponseItem) -> Option<Self> {
         let ResponseItem::Message { id: Some(id), role, content, .. } = item else {
             return None;
@@ -96,11 +89,10 @@ impl AcceptedUserDecision {
             && item.turn_id() == Some(decision.turn_id.as_str())
             && !decision.call_id.is_empty()
             && !decision.questions.is_empty()
-            && decision.questions.len() <= V1_MAX_QUESTIONS
+            && decision.questions.len() <= MAX_QUESTIONS
             && decision.questions.iter().all(|question| !question.is_secret)
             && decision.answers.keys().all(|id|
-                decision.questions.iter().any(|question| &question.id == id))
-            && decision.selected_option_indexes.keys().all(|id| decision.answers.contains_key(id)))
+                decision.questions.iter().any(|question| &question.id == id)))
             .then_some(decision)
     }
 

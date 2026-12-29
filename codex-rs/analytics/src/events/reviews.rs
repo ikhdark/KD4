@@ -11,23 +11,6 @@ use super::CodexRuntimeMetadata;
 pub(crate) enum ReviewSubjectKind {
     CommandExecution,
     FileChange,
-    Permissions,
-    NetworkAccess,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Reviewer {
-    User,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewTrigger {
-    Initial,
-    SandboxDenial,
-    NetworkPolicyDenial,
-    ExecveIntercept,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -44,7 +27,6 @@ pub(crate) enum ReviewResolution {
     None,
     SessionApproval,
     ExecPolicyAmendment,
-    NetworkPolicyAmendment,
 }
 
 #[derive(Serialize)]
@@ -60,8 +42,8 @@ pub(crate) struct CodexReviewEventParams {
     pub(crate) parent_thread_id: Option<String>,
     pub(crate) subject_kind: ReviewSubjectKind,
     pub(crate) subject_name: String,
-    pub(crate) reviewer: Reviewer,
-    pub(crate) trigger: ReviewTrigger,
+    pub(crate) reviewer: &'static str,
+    pub(crate) trigger: &'static str,
     pub(crate) status: ReviewStatus,
     pub(crate) resolution: ReviewResolution,
     pub(crate) started_at_ms: u64,

@@ -28,10 +28,10 @@ use super::MaintenanceDecision;
 use super::RolloutCmd;
 use super::RolloutRecorder;
 use super::RolloutWriterTask;
-use super::append::ensure_rollout_is_newline_terminated;
 use super::append::open_log_file;
 use super::append::open_log_file_with_options;
 use super::append::open_rollout_for_append;
+use super::append::settle_rollout_tail;
 use super::is_unrecoverable_rollout_append_error;
 use super::lifecycle::share_io_error;
 use super::sync_rollout_namespace;
@@ -391,11 +391,11 @@ impl RolloutWriterState {
             // relocation, and a vanished materialized file must not be recreated.
             let file = tokio::task::spawn_blocking(move || {
                 let _write = compression::lock_rollout_for_write_blocking(&path)?;
-                let mut file = std::fs::OpenOptions::new()
+                let file = std::fs::OpenOptions::new()
                     .read(true)
                     .append(true)
                     .open(&path)?;
-                let _ = ensure_rollout_is_newline_terminated(&mut file)?;
+                settle_rollout_tail(&path)?;
                 Ok::<_, IoError>(file)
             })
             .await
@@ -466,10 +466,8 @@ impl RolloutWriterState {
         let Some(mut session_meta) = self.meta.as_ref().cloned() else {
             return Ok(None);
         };
-        if let Some(build) = session_meta.harness_build.as_mut()
-            && build.executable_sha256.is_none()
-        {
-            build.executable_sha256 =
+        if session_meta.harness_build.executable_sha256.is_none() {
+            session_meta.harness_build.executable_sha256 =
                 tokio::task::spawn_blocking(codex_utils_build_info::executable_identity_sha256)
                     .await
                     .ok()

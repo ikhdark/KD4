@@ -36,7 +36,7 @@ impl Session {
             .turn_metadata_state
             .cancel_git_enrichment_task();
 
-        let (requires_abort_cleanup, known_fatal_error) = self
+        let (requires_abort_cleanup, known_fatal_error, stopped_agents) = self
             .stop_worker_with_owned_agents(finalization, &turn_context)
             .await;
         if finalization.abort_reason.is_some() {
@@ -70,14 +70,17 @@ impl Session {
         // Execution and its durable record are separate outcomes, so a record
         // that could not be saved is reported to the client, not only logged.
         let mut unsaved_records = self.save_outstanding_records(finalization, &turn_context).await;
-        crate::session::candidate::save_unfinished_work(self, &turn_context).await;
+        let has_answer = finalization.abort_reason.is_none()
+            && matches!(&finalization.outcome, TurnTerminalOutcome::Completed { result }
+                if result.accepted_final_message.is_some() || result.surfaced_result.is_some());
+        crate::session::candidate::save_unfinished_work(self, &turn_context, has_answer).await;
         turn_context.turn_timing_state.begin_finalization();
 
         let abort_reason = finalization.abort_reason.clone();
         self.emit_worker_join_failure_before_terminal(finalization, turn_context.as_ref())
             .await;
 
-        self.record_interruption_marker(&turn_context, &mut unsaved_records, &abort_reason).await;
+        self.record_interruption_marker(&turn_context, &mut unsaved_records, &abort_reason, &stopped_agents).await;
         if !unsaved_records.is_empty() {
             self.send_terminal_record_warning(
                 &turn_context.sub_id,
@@ -156,7 +159,7 @@ impl Session {
         };
         // Required-operation stops are recoverable boundaries for the root, but
         // not successful worker handoffs. Preserve the typed tool diagnostic and
-        // prevent legacy auto-receipts from converting this stop into Completed.
+        // prevent auto-receipts from converting this stop into Completed.
         let error = error.or_else(|| {
             required_tool_terminal.as_ref()
                 .filter(|_| matches!(turn_context.session_source, codex_protocol::protocol::SessionSource::SubAgent(_)))
@@ -284,7 +287,7 @@ impl Session {
                 .analytics_events_client
                 .track_turn_profile(TurnProfileFact {
                     turn_id: turn_context.sub_id.clone(),
-                    profile: timing_snapshot.legacy_profile.clone(),
+                    profile: timing_snapshot.sampling_profile.clone(),
                     timing: Some(timing.clone()),
                 });
         }

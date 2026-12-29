@@ -166,13 +166,8 @@ impl ConnectionRpcGate {
     }
 
     pub async fn shutdown(&self) -> usize {
-        self.shutdown_with_grace(CONNECTION_RPC_SHUTDOWN_GRACE)
-            .await
-    }
-
-    async fn shutdown_with_grace(&self, grace: Duration) -> usize {
         self.close().await;
-        if timeout(grace, self.tasks.wait()).await.is_ok() {
+        if timeout(CONNECTION_RPC_SHUTDOWN_GRACE, self.tasks.wait()).await.is_ok() {
             self.settlements.wait().await;
             return 0;
         }

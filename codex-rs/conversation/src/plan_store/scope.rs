@@ -1,240 +1,90 @@
-//! The authenticated input references of a plan update.
+//! The accepted user inputs that a plan update may rely on.
 
-use super::PlanLineage;
-use super::SCOPE_REDUCTION_QUESTION_PREFIX;
-use super::ScopeReductionReceipt;
+use codex_protocol::ResponseItemId;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use sha2::Digest;
-use sha2::Sha256;
-use std::collections::HashSet;
 use serde::Deserialize;
 use serde::Serialize;
-use crate::plan_store::scope_reduction::APPROVE_REDUCTION_INDEX;
-use crate::plan_store::scope_reduction::APPROVE_REDUCTION_LABEL;
-use crate::user_decision::USER_DECISION_ITEM_ID_PREFIX;
+use sha2::Digest;
+use sha2::Sha256;
+
+mod whole_sentences;
+
+use crate::user_decision::AcceptedUserDecision;
+use whole_sentences::as_spoken;
+use whole_sentences::find_quote;
+
+pub(super) enum NativeInput<'a> {
+    Message(&'a [ContentItem]),
+    Answer(AcceptedUserDecision),
+}
+
+/// Live staging and ordered replay must agree on which items can be cited.
+pub(super) fn native_input(item: &ResponseItem) -> Option<(&ResponseItemId, NativeInput<'_>)> {
+    let id = item.id()?;
+    if let ResponseItem::Message { role, content, .. } = item
+        && role == "user" && crate::event_mapping::is_user_input_item_id(id)
+    {
+        return Some((id, NativeInput::Message(content)));
+    }
+    AcceptedUserDecision::from_item(item).map(|decision| (id, NativeInput::Answer(decision)))
+}
 
 impl PlanScopeInputs {
-    pub fn from_history(items: &[ResponseItem]) -> Self {
-        Self::scan(items, None)
-    }
-
-    pub fn for_turn<'a>(items: impl IntoIterator<Item = &'a ResponseItem>, turn_id: &str) -> Self {
-        Self::scan(items, Some(turn_id))
-    }
-
-    fn scan<'a>(
+    /// Read this turn's user texts, and find the accepted input that contains the quoted words.
+    /// The identity of a native input says who wrote it: no wording can turn it into host
+    /// context, and nothing else can pass for it.
+    pub fn for_turn<'a>(
         items: impl IntoIterator<Item = &'a ResponseItem>,
-        anchor_turn: Option<&str>,
+        turn_id: &str,
+        quote: Option<&str>,
     ) -> Self {
+        let quote = quote.map(as_spoken).filter(|words| !words.is_empty());
         let mut inputs = Self::default();
-        let mut hash = Sha256::new();
         for item in items {
-            if matches!(item, ResponseItem::Compaction { .. })
-            {
-                inputs.compacted = true;
-                inputs.reduction = None;
-                // Omitted steering must not resurrect a pre-compaction reviewed
-                // revision merely because the remaining input hashes match it.
-                hash.update(b"compacted_scope_inputs");
-                if let Some(id) = item.id() {
-                    hash.update((id.len() as u64).to_le_bytes());
-                    hash.update(id.as_bytes());
-                } else if let Ok(bytes) = serde_json::to_vec(item) {
-                    hash.update(Sha256::digest(bytes));
-                }
-            }
-            if let Some(decision) = crate::user_decision::AcceptedUserDecision::from_item(item) {
-                let Some(id) = item.id() else { continue };
-                inputs.latest = Some(id.to_string());
-                hash.update((id.len() as u64).to_le_bytes());
-                hash.update(id.as_bytes());
-                // Bind interpretation to the originating call and complete question,
-                // not only an option label that can recur in unrelated requests.
-                if let Ok(bytes) = serde_json::to_vec(&decision) {
-                    hash.update(Sha256::digest(bytes));
-                }
-                inputs.reduction = None;
-                if let [question] = decision.questions.as_slice()
-                    && question.id.starts_with(SCOPE_REDUCTION_QUESTION_PREFIX)
-                    && decision.selected_option_indexes.get(&question.id) == Some(&APPROVE_REDUCTION_INDEX)
-                    && decision.answers.get(&question.id).is_some_and(|answer| {
-                        matches!(answer.as_slice(), [label] if label == APPROVE_REDUCTION_LABEL)
-                    })
-                {
-                    inputs.reduction = Some(ScopeReductionReceipt {
-                        source: PlanInputReference {
-                            input_id: id.to_string(),
-                            sha256: hex::encode(Sha256::digest(APPROVE_REDUCTION_LABEL.as_bytes())),
-                        },
-                        question_id: question.id.clone(),
-                    });
-                }
-                for answer in decision.answers.values().flatten() {
-                    if !answer.trim().is_empty() {
-                        inputs.references.push(PlanInputReference {
-                            input_id: id.to_string(),
-                            sha256: hex::encode(Sha256::digest(answer.as_bytes())),
-                        });
-                    }
-                }
-                continue;
-            }
-            let ResponseItem::Message { id: Some(id), role, content, .. } = item else {
-                continue;
-            };
-            if role != "user" || !crate::event_mapping::is_user_input_item_id(id) {
-                continue;
-            }
-            inputs.reduction = None;
-            inputs.latest = Some(id.to_string());
-            if anchor_turn.is_none() {
-                inputs.initial_pins.clear();
-            }
-            hash.update((id.len() as u64).to_le_bytes());
-            hash.update(id.as_bytes());
-            // Include non-text boundaries too: image-only steering invalidates
-            // an interpretation of an earlier instruction.
-            // Native user-input identity already establishes source authority.
-            // Context-like wording cannot turn accepted user text into host context.
-            for (index, part) in content.iter().enumerate() {
-                if let codex_protocol::models::ContentItem::InputText { text } = part {
-                    let sha256 = hex::encode(Sha256::digest(text.as_bytes()));
-                    hash.update(sha256.as_bytes());
-                    if !text.trim().is_empty()
-                        && !crate::event_mapping::is_image_presentation_wrapper(content, index)
-                    {
-                        let source = PlanInputReference {
-                            input_id: id.to_string(),
-                            sha256,
-                        };
-                        inputs.references.push(source.clone());
-                        if anchor_turn.is_none_or(|turn_id| item.turn_id() == Some(turn_id)) {
-                            inputs.initial_pins.push(PinnedRequirementArg {
-                                text: text.clone(),
-                                source: Some(source),
-                            });
+            let Some((id, input)) = native_input(item) else { continue };
+            inputs.input_ids.push(id.to_string());
+            let content = match input {
+                NativeInput::Answer(decision) => {
+                    if let Some(words) = &quote {
+                        for answer in decision.answers.values().flatten() {
+                            inputs.look_for(words, id, answer);
                         }
                     }
+                    continue;
+                }
+                NativeInput::Message(content) => content,
+            };
+            let mut parts = Vec::new();
+            let this_turn = item.turn_id() == Some(turn_id);
+            for (index, part) in content.iter().enumerate() {
+                let ContentItem::InputText { text } = part else { continue };
+                if text.trim().is_empty() || crate::event_mapping::is_image_presentation_wrapper(content, index) {
+                    continue;
+                }
+                if quote.is_some() {
+                    parts.push(text.as_str());
+                }
+                if this_turn {
+                    let source = PlanInputReference::to(id, text);
+                    inputs.turn_inputs.push(AcceptedInput { text: text.clone(), source });
                 }
             }
+            // A part boundary, like a line break, cannot detach a negation.
+            if let Some(words) = &quote {
+                inputs.look_for(words, id, &parts.join("\n"));
+            }
         }
-        inputs.history_reference_count = inputs.references.len();
-        inputs.revision = hex::encode(hash.finalize());
         inputs
     }
 
-    /// Pins authenticated by the plan owner remain citeable after their source
-    /// leaves the model window, but do not become the latest accepted input.
-    pub(super) fn include_retained_sources(&mut self, lineage: &PlanLineage) {
-        let mut sources = lineage.requirements.values().filter_map(|r| r.source.as_ref()).peekable();
-        if sources.peek().is_none() {
-            return;
+    fn look_for(&mut self, words: &str, id: &ResponseItemId, text: &str) {
+        // Do not fall back to an older complete quote when the user has
+        // repeated it inside a later sentence that could reverse its meaning.
+        let found = find_quote(text, words, id);
+        if !matches!(found, Quoted::Missing) {
+            self.quoted = found;
         }
-        let retained = {
-            let mut seen = self.references.iter().collect::<HashSet<_>>();
-            sources.filter(|source| seen.insert(*source)).collect::<Vec<_>>()
-        };
-        if retained.is_empty() {
-            return;
-        }
-        let mut hash = Sha256::new();
-        hash.update(self.revision.as_bytes());
-        for source in retained {
-            self.references.push(source.clone());
-            hash.update((source.input_id.len() as u64).to_le_bytes());
-            hash.update(source.input_id.as_bytes());
-            hash.update(source.sha256.as_bytes());
-        }
-        self.revision = hex::encode(hash.finalize());
-    }
-
-    /// After compaction, the unresolved requirement itself must own the
-    /// exact retained source. A reference on a different row cannot lend it
-    /// authority, and native decision answers are not original requests.
-    pub fn authenticates_user_request(
-        &self,
-        source: &PlanInputReference,
-        retained: Option<&PlanInputReference>,
-    ) -> bool {
-        crate::event_mapping::is_user_input_item_id(source.input_id())
-            && !source.input_id().starts_with(USER_DECISION_ITEM_ID_PREFIX)
-            && self.references.iter().position(|reference| reference == source)
-                .is_some_and(|index| index < self.history_reference_count || retained == Some(source))
-    }
-
-    pub(super) fn permits(&self, reference: &PlanInputReference, reviewed: Option<&str>) -> bool {
-        let Some(index) = self.references.iter().position(|candidate| candidate == reference) else {
-            return false;
-        };
-        // A replayed pin might share the ID of a truncated message still in the
-        // window. Only a reference observed in history can be implicitly latest.
-        // Retained native decisions still require review after any compaction.
-        (index < self.history_reference_count
-            && self.latest.as_deref() == Some(reference.input_id.as_str())
-            && !(self.compacted && reference.input_id.starts_with(USER_DECISION_ITEM_ID_PREFIX)))
-            || reviewed == Some(self.revision.as_str())
-    }
-
-    pub(super) fn latest_source(&self) -> Option<PlanInputReference> {
-        self.references[..self.history_reference_count]
-            .iter()
-            .rev()
-            .find(|reference| Some(&reference.input_id) == self.latest.as_ref())
-            .cloned()
-    }
-
-    pub fn reconciliation_value(&self, proposed_decision_id: Option<&str>) -> serde_json::Value {
-        let mut result = serde_json::json!({
-            "scope_change_refs": self.references,
-            "scope_change_reviewed_revision": self.revision,
-        });
-        if let Some(receipt) = &self.reduction
-            && proposed_decision_id == Some(receipt.source.input_id())
-        {
-            result["scope_reduction_approval"] = serde_json::json!(receipt.source);
-        }
-        result
-    }
-
-    /// Errors prioritize the attempted citation and recent accepted input,
-    /// while authentication and the reviewed revision still use the full set.
-    pub(super) fn reconciliation(&self, input_id: Option<&str>, sha256: Option<&str>) -> String {
-        const MAX_REFERENCES: usize = 24;
-        const MAX_REFERENCE_BYTES: usize = 4096;
-        let recent = self.references.iter().rev();
-        let directly_relevant = |reference: &&PlanInputReference| {
-            (input_id.is_some() || sha256.is_some())
-                && input_id.is_none_or(|id| id == reference.input_id)
-                && sha256.is_none_or(|hash| hash == reference.sha256)
-        };
-        let mut references = Vec::new();
-        let mut retained_bytes = 0;
-        for reference in recent.clone().filter(directly_relevant)
-            .chain(recent.clone().filter(|reference| {
-                input_id == Some(reference.input_id.as_str())
-                    || sha256 == Some(reference.sha256.as_str())
-                    || self.latest.as_deref() == Some(reference.input_id.as_str())
-            }))
-            .chain(recent)
-        {
-            if references.contains(&reference) {
-                continue;
-            }
-            let encoded_bytes = serde_json::json!(reference).to_string().len() + 1;
-            if retained_bytes + encoded_bytes <= MAX_REFERENCE_BYTES {
-                references.push(reference);
-                retained_bytes += encoded_bytes;
-            }
-            if references.len() == MAX_REFERENCES || retained_bytes == MAX_REFERENCE_BYTES {
-                break;
-            }
-        }
-        serde_json::json!({
-            "scope_change_refs": references,
-            "scope_change_reviewed_revision": self.revision,
-            "scope_change_ref_occurrences": self.references.len(),
-            "scope_change_refs_partial": references.len() < self.references.len(),
-        }).to_string()
     }
 }
 
@@ -246,33 +96,31 @@ pub struct PlanInputReference {
 }
 
 impl PlanInputReference {
-    pub fn input_id(&self) -> &str {
-        &self.input_id
-    }
-
-    pub fn sha256(&self) -> &str {
-        &self.sha256
+    fn to(input: &ResponseItemId, text: &str) -> Self {
+        Self { input_id: input.to_string(), sha256: hex::encode(Sha256::digest(text.as_bytes())) }
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PinnedRequirementArg {
+/// One accepted user text that the ledger keeps.
+#[derive(Debug)]
+pub(super) struct AcceptedInput {
     pub(super) text: String,
-    /// Omission binds to the latest authentic user text, not model prose.
-    pub(super) source: Option<PlanInputReference>,
+    pub(super) source: PlanInputReference,
 }
 
-/// Reconstructed only for pinning or a structural scope retirement. Never populated from
-/// model arguments, rendered context, tool output, or inter-agent messages.
-/// Native clarification receipts use their own host-assigned history identity.
+/// Read from history only for a plan that starts new work, for steering and for a withdrawal.
+/// Never populated from model arguments, rendered context, tool output or inter-agent messages.
 #[derive(Debug, Default)]
 pub struct PlanScopeInputs {
-    latest: Option<String>,
-    references: Vec<PlanInputReference>,
-    history_reference_count: usize,
-    revision: String,
-    compacted: bool,
-    pub(super) initial_pins: Vec<PinnedRequirementArg>,
-    pub(super) reduction: Option<ScopeReductionReceipt>,
+    pub(super) turn_inputs: Vec<AcceptedInput>,
+    pub(super) input_ids: Vec<String>,
+    pub(super) quoted: Quoted,
+}
+
+#[derive(Debug, Default)]
+pub(super) enum Quoted {
+    #[default]
+    Missing,
+    Part,
+    Whole(PlanInputReference),
 }

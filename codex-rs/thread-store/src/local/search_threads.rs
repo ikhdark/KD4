@@ -265,9 +265,9 @@ async fn search_threads_fresh(
             .and_then(|cursor| backwards_search_cursor(&cursor, params.sort_direction));
         items.push(project_search_result(item.metadata, item.snippet, backwards_cursor));
     }
-    let next_cursor = if let (Some(snapshot), Some(legacy)) = (snapshot, next_cursor.as_ref()) {
+    let next_cursor = if let (Some(snapshot), Some(cursor)) = (snapshot, next_cursor.as_ref()) {
         store.search_snapshots.insert(snapshot)
-            .map(|id| encode_snapshot_cursor(id, params.page_size, legacy))
+            .map(|id| encode_snapshot_cursor(id, params.page_size, cursor))
             .or(next_cursor)
     } else {
         next_cursor

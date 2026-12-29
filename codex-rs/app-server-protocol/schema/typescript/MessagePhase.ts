@@ -6,6 +6,6 @@
  * Classifies assistant text as commentary, a partial answer, or a terminal answer.
  *
  * Providers do not emit this consistently, so callers must treat `None` as
- * "phase unknown" and keep compatibility behavior for legacy models.
+ * "phase unknown" and judge by position in the turn.
  */
 export type MessagePhase = "commentary" | "partial_answer" | "final_answer";

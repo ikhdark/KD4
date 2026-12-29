@@ -24,7 +24,6 @@ use self::request_tracker::RequestTracker;
 use self::session_registry::SessionRegistry;
 use super::ConnectionLifecycle;
 use super::backend_stall;
-use super::transport::NegotiatedCapabilities;
 
 mod abandoned_requests;
 mod cell_ids;
@@ -70,7 +69,6 @@ impl DriverOutgoingFrame {
 }
 
 pub(super) struct ConnectionDriver {
-    capabilities: NegotiatedCapabilities,
     command_rx: mpsc::Receiver<DriverCommand>,
     event_rx: mpsc::Receiver<DriverEvent>,
     event_tx: mpsc::Sender<DriverEvent>,
@@ -107,12 +105,10 @@ impl ConnectionDriver {
         event_tx: mpsc::Sender<DriverEvent>,
         outgoing_tx: mpsc::Sender<DriverOutgoingFrame>,
         lifecycle: Arc<ConnectionLifecycle>,
-        capabilities: NegotiatedCapabilities,
     ) -> (Self, Arc<ExecuteClaims>) {
         let execute_claims = Arc::new(ExecuteClaims::default());
         (
             Self {
-                capabilities,
                 command_rx,
                 event_rx,
                 event_tx: event_tx.clone(),
@@ -306,8 +302,7 @@ impl ConnectionDriver {
         if !self.lifecycle.is_alive() {
             return Some("code-mode host connection is retiring".into());
         }
-        // Even if a V1 host uses a single shared operation limit, ordinary
-        // work leaves room for control. One control slot remains available
+        // Ordinary work leaves room for control. One control slot remains available
         // for driver-owned cleanup when all caller control slots are occupied.
         let cleanup_frames = MAX_IN_FLIGHT_REQUESTS + MAX_PENDING_DELEGATE_REQUESTS + 1;
         let (full, frame_reserve) = if control {

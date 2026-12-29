@@ -18,6 +18,12 @@ use crate::tools::parallel::input_fence::admit_code_mode_user_intent;
 pub(super) const TOOL_HOOK_ENTERED: u8 = 1;
 pub(super) const TOOL_HOOK_CLOSED: u8 = 2;
 
+pub(in crate::tools) fn dispatch_hook_entered() -> bool {
+    TOOL_HOOK_EFFECTS.try_with(|effects|
+        effects.load(std::sync::atomic::Ordering::Acquire) & TOOL_HOOK_ENTERED != 0
+    ).unwrap_or(false)
+}
+
 pub(crate) async fn run_workspace_hook<T: Send + 'static>(
     session: Arc<Session>,
     turn: Arc<TurnContext>,
@@ -46,7 +52,7 @@ impl WorkspaceHookMutationReceipt {
                 tracker.lock(),
             ).await;
             let before_revision = tracker.current_mutation_revision();
-            tracker.record_unknown_mutation();
+            tracker.record_hook_command();
             Self { before_revision, after_revision: tracker.current_mutation_revision() }
         };
         session.invalidate_tool_history_sources(None, None).await;
@@ -68,7 +74,6 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<(T, Option<WorkspaceHookMutationReceipt>), FunctionCallError> {
     let inherited = HOOK_WORKSPACE_LEASE.try_with(Clone::clone).ok().flatten();
-    let pre_hook_dispatch = PRE_HOOK_DISPATCH.try_with(|_| ()).is_ok();
     let dispatch_hook_effects = TOOL_HOOK_EFFECTS.try_with(Clone::clone).ok();
     let user_intent = HOOK_USER_INTENT.try_with(Clone::clone).ok().flatten();
     let commit = session.retain_tool_dispatch_commit();
@@ -80,24 +85,14 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
         let _commit = commit;
         let cancelled = || FunctionCallError::RespondToModel("hook cancelled before execution".into());
         let coordinator = &turn.workspace_execution_coordinator;
-        let mut permit = None;
         let _lease = match inherited {
             Some(lease) => lease,
             None => {
-                let acquire = async {
-                    let acquire = || acquire_non_cohort_workspace_gate(
-                        Arc::clone(&coordinator.parallel_execution).write_owned(),
-                        &turn.turn_timing_state,
-                        &coordinator.global_gate_holders,
-                    );
-                    if pre_hook_dispatch {
-                        session.services.elicitations.acquire_while_dispatch_clear(
-                            &mut permit, acquire,
-                        ).await
-                    } else {
-                        acquire().await
-                    }
-                };
+                let acquire = acquire_non_cohort_workspace_gate(
+                    Arc::clone(&coordinator.parallel_execution).write_owned(),
+                    &turn.turn_timing_state,
+                    &coordinator.global_gate_holders,
+                );
                 tokio::select! {
                     lease = acquire => Arc::new(lease),
                     _ = cancellation.cancelled() => return Err(cancelled()),
@@ -115,9 +110,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
         let mut hook = Box::pin(futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
             codex_hooks::observe_command_effects(Arc::clone(&entered), work),
         )));
-        // Like handler admission, hook entry is its first poll, not future
-        // construction. Keep the reservation until that boundary so a hold
-        // cannot acknowledge between workspace acquisition and hook entry.
+        // Like handler admission, hook entry is its first poll, not future construction.
         let first_poll = std::future::poll_fn(|cx| {
             if let Some(effects) = dispatch_hook_effects.as_ref() {
                 use std::sync::atomic::Ordering;
@@ -128,9 +121,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
                     return std::task::Poll::Ready(Err(cancelled()));
                 }
             }
-            let result = std::future::Future::poll(hook.as_mut(), cx);
-            drop(permit.take());
-            std::task::Poll::Ready(Ok(result))
+            std::task::Poll::Ready(Ok(std::future::Future::poll(hook.as_mut(), cx)))
         }).await?;
         let result = match first_poll {
             std::task::Poll::Ready(result) => result,
@@ -165,5 +156,4 @@ tokio::task_local! {
 tokio::task_local! {
     pub(super) static HOOK_WORKSPACE_LEASE: Option<Arc<OwnedRwLockWriteGuard<()>>>;
     pub(super) static TOOL_HOOK_EFFECTS: Arc<std::sync::atomic::AtomicU8>;
-    pub(super) static PRE_HOOK_DISPATCH: ();
 }

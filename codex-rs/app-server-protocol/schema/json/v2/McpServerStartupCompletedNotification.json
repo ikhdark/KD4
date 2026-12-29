@@ -45,11 +45,8 @@
       ]
     },
     "startupAttemptId": {
-      "description": "Matches the initial statuses for this attempt; absent on older servers.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "Matches the initial statuses for this attempt.",
+      "type": "string"
     },
     "threadId": {
       "type": [
@@ -61,7 +58,8 @@
   "required": [
     "cancelled",
     "failed",
-    "ready"
+    "ready",
+    "startupAttemptId"
   ],
   "title": "McpServerStartupCompletedNotification",
   "type": "object"

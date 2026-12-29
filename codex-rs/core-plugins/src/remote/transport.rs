@@ -30,19 +30,6 @@ pub(super) async fn fetch_directory_plugins_for_scope_with_client(
     auth: &CodexAuth,
     scope: RemotePluginScope,
 ) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
-    fetch_directory_plugins_for_scope_with_optional_collection_with_client(
-        client, config, auth, scope, /*collection*/ None,
-    )
-    .await
-}
-
-pub(super) async fn fetch_directory_plugins_for_scope_with_optional_collection_with_client(
-    client: &RouteAwareClientPool,
-    config: &RemotePluginServiceConfig,
-    auth: &CodexAuth,
-    scope: RemotePluginScope,
-    collection: Option<&str>,
-) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
     fetch_plugin_list_pages("remote plugin catalog", |page_token, remaining| async move {
         get_remote_plugin_list_page(
             client,
@@ -50,7 +37,6 @@ pub(super) async fn fetch_directory_plugins_for_scope_with_optional_collection_w
             auth,
             scope,
             page_token.as_deref(),
-            collection,
             remaining,
         )
         .await
@@ -144,14 +130,13 @@ pub(super) async fn fetch_installed_plugins_for_scope_with_download_url(
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
     scope: RemotePluginScope,
-    include_download_urls: bool,
 ) -> Result<Vec<RemotePluginInstalledItem>, RemotePluginCatalogError> {
     fetch_installed_plugins_for_scope_with_download_url_with_client(
         &config.http_clients,
         config,
         auth,
         scope,
-        include_download_urls,
+        /*include_download_urls*/ true,
     )
     .await
 }
@@ -258,16 +243,12 @@ async fn get_remote_plugin_list_page(
     auth: &CodexAuth,
     scope: RemotePluginScope,
     page_token: Option<&str>,
-    collection: Option<&str>,
     remaining_bytes: usize,
 ) -> Result<(RemotePluginListResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "list"])?;
     let mut request = authenticated_request(client.get(&url), auth);
     request = request.query(&[("scope", scope.api_value())]);
     request = request.query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
-    if let Some(collection) = collection {
-        request = request.query(&[("collection", collection)]);
-    }
     if let Some(page_token) = page_token {
         request = request.query(&[("pageToken", page_token)]);
     }

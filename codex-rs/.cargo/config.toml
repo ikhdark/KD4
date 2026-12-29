@@ -1,7 +1,2 @@
 # The shared Cargo settings own target rustflags and the dev profile.
-# This checkout's mirror is used automatically when present. Other checkouts
-# keep their normal source configuration.
-include = [
-    { path = "../../scripts/build/cargo-config.toml" },
-    { path = "cargo-vendor.local.toml", optional = true },
-]
+include = [{ path = "../../scripts/build/cargo-config.toml" }]

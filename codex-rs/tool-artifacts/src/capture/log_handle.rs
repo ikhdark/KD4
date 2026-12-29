@@ -1,10 +1,8 @@
 //! Owns the native handles of a command log file.
 
 use std::fs::File;
-use std::path::Path;
 
-#[cfg(windows)]
-pub(super) fn discard_unpublished_command_log(file: &File, _path: &Path) -> std::io::Result<()> {
+pub(super) fn discard_unpublished_command_log(file: &File) -> std::io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -44,41 +42,7 @@ pub(super) fn discard_unpublished_command_log(file: &File, _path: &Path) -> std:
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub(super) fn discard_unpublished_command_log(file: &File, path: &Path) -> std::io::Result<()> {
-    // Only remove a path that still names the unpublished object we own.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let original = file.metadata()?;
-        let current = std::fs::symlink_metadata(path)?;
-        if current.is_file() && original.dev() == current.dev() && original.ino() == current.ino() {
-            return std::fs::remove_file(path);
-        }
-    }
-    let _ = (file, path);
-    Err(std::io::Error::other("command log path ownership could not be verified"))
-}
-
-#[cfg(not(windows))]
-pub(super) fn command_log_read_handle(file: &File, path: &Path) -> std::io::Result<File> {
-    let (read, _) = super::super::open_regular_artifact(path)
-        .map_err(|error| std::io::Error::other(error.for_model()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let original = file.metadata()?;
-        let current = read.metadata()?;
-        if original.dev() != current.dev() || original.ino() != current.ino() {
-            return Err(std::io::Error::other("command log path no longer names its writer"));
-        }
-    }
-    let _ = file;
-    Ok(read)
-}
-
-#[cfg(windows)]
-pub(super) fn command_log_read_handle(file: &File, _path: &Path) -> std::io::Result<File> {
+pub(super) fn command_log_read_handle(file: &File) -> std::io::Result<File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{

@@ -15,21 +15,6 @@ use super::ModelInfo;
 use super::ModelServiceTier;
 use super::ReasoningEffort;
 use super::ReasoningEffortPreset;
-use super::default_input_modalities;
-use super::deserialize_input_modalities;
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
-pub struct ModelUpgrade {
-    pub id: String,
-    pub migration_config_key: String,
-    pub model_link: Option<String>,
-    pub upgrade_copy: Option<String>,
-    pub migration_markdown: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_retirement")]
-    #[schemars(with = "Option<String>")]
-    #[ts(type = "string", optional)]
-    pub retirement_at: Option<chrono::DateTime<chrono::Utc>>,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
 pub struct ModelAvailabilityNux {
@@ -37,7 +22,7 @@ pub struct ModelAvailabilityNux {
 }
 
 /// Metadata describing a Codex-supported model.
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelPreset {
     /// Stable identifier for the preset.
     pub id: String,
@@ -45,11 +30,8 @@ pub struct ModelPreset {
     pub model: String,
     /// Display name shown in UIs.
     pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_specialty: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_agent_version: Option<ModelAgentVersion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_access_programs: Option<ModelAccessPrograms>,
     /// Short human description shown in UIs.
     pub description: String,
@@ -58,30 +40,20 @@ pub struct ModelPreset {
     /// Supported reasoning effort options.
     pub supported_reasoning_efforts: Vec<ReasoningEffortPreset>,
     /// Whether this model supports personality-specific instructions.
-    #[serde(default)]
     pub supports_personality: bool,
-    /// Deprecated: use `service_tiers` instead.
-    #[serde(default)]
-    pub additional_speed_tiers: Vec<String>,
     /// Service tiers this model can run with.
-    #[serde(default)]
     pub service_tiers: Vec<ModelServiceTier>,
     /// Catalog default service tier id for this model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_service_tier: Option<String>,
     /// Whether this is the default model for new users.
     pub is_default: bool,
-    /// recommended upgrade model
-    pub upgrade: Option<ModelUpgrade>,
+    /// Model to move to when this one retires.
+    pub upgrade: Option<ModelInfoUpgrade>,
     /// Whether this preset should appear in the picker UI.
     pub show_in_picker: bool,
     /// Availability NUX shown when this preset becomes accessible to the user.
     pub availability_nux: Option<ModelAvailabilityNux>,
     /// Input modalities accepted when composing user turns for this preset.
-    #[serde(
-        default = "default_input_modalities",
-        deserialize_with = "deserialize_input_modalities"
-    )]
     pub input_modalities: Vec<InputModality>,
 }
 
@@ -115,16 +87,6 @@ fn optional_retirement<'de, D: Deserializer<'de>>(
     Ok(value.as_str().and_then(|date| date.parse().ok()))
 }
 
-impl From<&ModelUpgrade> for ModelInfoUpgrade {
-    fn from(upgrade: &ModelUpgrade) -> Self {
-        ModelInfoUpgrade {
-            model: upgrade.id.clone(),
-            migration_markdown: upgrade.migration_markdown.clone().unwrap_or_default(),
-            retirement_at: upgrade.retirement_at,
-        }
-    }
-}
-
 // convert ModelInfo to ModelPreset
 impl From<ModelInfo> for ModelPreset {
     fn from(info: ModelInfo) -> Self {
@@ -149,19 +111,10 @@ impl From<&ModelInfo> for ModelPreset {
                 .unwrap_or(ReasoningEffort::None),
             supported_reasoning_efforts: info.supported_reasoning_levels.clone(),
             supports_personality,
-            additional_speed_tiers: info.additional_speed_tiers.clone(),
             service_tiers: info.service_tiers.clone(),
             default_service_tier: info.default_service_tier.clone(),
             is_default: false, // default is the highest priority available model
-            upgrade: info.upgrade.as_ref().map(|upgrade| ModelUpgrade {
-                id: upgrade.model.clone(),
-                migration_config_key: info.slug.clone(),
-                // todo(aibrahim): add the model link here.
-                model_link: None,
-                upgrade_copy: None,
-                migration_markdown: Some(upgrade.migration_markdown.clone()),
-                retirement_at: upgrade.retirement_at,
-            }),
+            upgrade: info.upgrade.clone(),
             show_in_picker: info.visibility == ModelVisibility::List,
             availability_nux: info.availability_nux.clone(),
             input_modalities: info.input_modalities.clone(),

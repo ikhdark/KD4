@@ -15,7 +15,6 @@ const KNOWN_ORIGINATOR_TAG_VALUES: &[&str] = &[
     "codex-app-server",
     "codex_mcp_server",
     "codex_cli_rs",
-    "codex-tui",
     "codex_vscode",
     "none",
     "codex_exec",

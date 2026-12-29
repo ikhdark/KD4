@@ -1,12 +1,10 @@
 //! Setting or removing a value at a path while preserving comments and layout.
 
-use std::collections::HashSet;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::Table as TomlTable;
 use toml_edit::value;
 
-use crate::types::ToolSuggestDisabledTool;
 use super::builder::ConfigEdit;
 use super::layout::TablePolicy;
 use super::layout::coerce_to_table;
@@ -15,7 +13,6 @@ use super::project_trust::set_project_trust_level;
 
 pub(super) struct ConfigDocument<'a> {
     pub(super) doc: &'a mut DocumentMut,
-    pub(super) disabled_tool_index: Option<HashSet<ToolSuggestDisabledTool>>,
 }
 
 #[derive(Copy, Clone)]
@@ -26,20 +23,11 @@ enum TraversalMode {
 
 impl<'a> ConfigDocument<'a> {
     pub(super) fn new(doc: &'a mut DocumentMut) -> Self {
-        Self {
-            doc,
-            disabled_tool_index: None,
-        }
+        Self { doc }
     }
 
     pub(super) fn apply(&mut self, edit: &ConfigEdit) -> anyhow::Result<bool> {
-        if !matches!(edit, ConfigEdit::AddToolSuggestDisabledTool(_)) {
-            self.disabled_tool_index = None;
-        }
         match edit {
-            ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => {
-                Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
-            }
             ConfigEdit::SetFeatureEnabled { key, enabled } => {
                 let segments = ["features".to_string(), key.clone()];
                 Ok(self.insert(&segments, value(*enabled)))
@@ -51,14 +39,6 @@ impl<'a> ConfigDocument<'a> {
                 Ok(true)
             }
         }
-    }
-
-    pub(super) fn write_value(&mut self, segments: &[&str], value: TomlItem) -> bool {
-        let resolved = segments
-            .iter()
-            .map(|segment| (*segment).to_string())
-            .collect::<Vec<_>>();
-        self.insert(&resolved, value)
     }
 
     fn insert(&mut self, segments: &[String], value: TomlItem) -> bool {

@@ -1,6 +1,5 @@
 //! Owns how many tokens a cell may deliver.
 
-use crate::session::turn_context::TurnContext;
 use super::ExecContext;
 use codex_code_mode::CellId;
 use codex_verification::intervention::PacketKind;
@@ -11,16 +10,7 @@ use crate::tools::code_mode::packet::CodeModePacketReceipt;
 
 pub(crate) const CELL_RECOVERY_NOTICE_RESERVE_TOKENS: usize = 192;
 
-pub(crate) fn packet_output_limit(turn: &TurnContext) -> usize {
-    let ceiling = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
-    turn.config.tool_output_token_limit.unwrap_or(ceiling).min(ceiling)
-}
-
 impl ExecContext {
-    pub(super) fn packet_output_limit(&self) -> usize {
-        packet_output_limit(&self.turn)
-    }
-
     /// The soft target for showing this packet.
     pub(super) fn display_token_limit(
         &self,
@@ -61,8 +51,8 @@ impl CodeModeService {
     }
 
     /// Gives a `cell_recovery` read's `tokens` room beyond the cell's own
-    /// budget, up to the turn's packet limit. Kept for the cell like a pragma.
-    pub(crate) fn raise_output_budget(&self, turn: &TurnContext, cell_id: &str, tokens: usize) {
+    /// budget, up to the packet limit. Kept for the cell like a pragma.
+    pub(crate) fn raise_output_budget(&self, cell_id: &str, tokens: usize) {
         if let Some(metrics) = self.lock_packets()
             .cells
             .get_mut(cell_id)
@@ -71,7 +61,7 @@ impl CodeModeService {
                 .output_budget
                 .unwrap_or_default()
                 .max(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL);
-            metrics.output_budget = Some(base.saturating_add(tokens).min(packet_output_limit(turn)));
+            metrics.output_budget = Some(base.saturating_add(tokens).min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL));
         }
     }
 

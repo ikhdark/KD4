@@ -1,9 +1,6 @@
 use codex_core::config::Config;
 use codex_features::FEATURES;
-use codex_protocol::permissions::FileSystemSandboxKind;
-use codex_protocol::permissions::NetworkSandboxPolicy;
 
-use super::CheckHighlight;
 use super::CheckStatus;
 use super::DoctorCheck;
 use crate::doctor::state::CODEX_HOME_LABEL;
@@ -21,8 +18,6 @@ pub(super) const CONFIG_TOML_LABEL: &str = "config.toml";
 pub(super) const CONFIG_TOML_PARSE_LABEL: &str = "config.toml parse";
 pub(super) const CONFIG_TOML_READ_LABEL: &str = "config.toml read";
 pub(super) const APPROVAL_POLICY_LABEL: &str = "approval policy";
-pub(super) const FILESYSTEM_SANDBOX_LABEL: &str = "filesystem sandbox";
-pub(super) const NETWORK_SANDBOX_LABEL: &str = "network sandbox";
 
 pub(super) fn config_check(config: &Config) -> DoctorCheck {
     let mut details = Vec::new();
@@ -32,7 +27,7 @@ pub(super) fn config_check(config: &Config) -> DoctorCheck {
         "{MODEL_LABEL}: {}",
         config.model.as_deref().unwrap_or("<default>")
     ));
-    details.push(format!("{LOG_DIR_LABEL}: {}", config.log_dir.display()));
+    details.push(format!("{LOG_DIR_LABEL}: {}", config.log_dir().display()));
     details.push(format!("{SQLITE_HOME_LABEL}: {}", config.sqlite_home.display()));
     details.push(format!("{MCP_SERVERS_LABEL}: {}", config.mcp_servers.get().len()));
     feature_flag_details(config, &mut details);
@@ -60,7 +55,6 @@ fn push_startup_warning_counts(details: &mut Vec<String>, warnings: &[String]) {
         ("startup warning hooks", "hook"),
         ("startup warning plugins", "plugin"),
         ("startup warning MCP", "mcp"),
-        ("startup warning deprecated", "deprecated"),
     ] {
         let count = warnings
             .iter()
@@ -120,27 +114,15 @@ fn display_list<T: AsRef<str>>(items: &[T]) -> String {
     }
 }
 
-pub(super) fn sandbox_check(config: &Config) -> DoctorCheck {
-    let mut details = Vec::new();
-    details.push(format!(
+pub(super) fn permissions_check(config: &Config) -> DoctorCheck {
+    DoctorCheck::new(
+        "permissions.access",
+        "permissions",
+        CheckStatus::Ok,
+        "KD4 runs with full access",
+    )
+    .details(vec![format!(
         "{APPROVAL_POLICY_LABEL}: {:?}",
         config.permissions.approval_policy.value()
-    ));
-    let file_system_sandbox = config.permissions.file_system_sandbox_policy();
-    details.push(format!("{FILESYSTEM_SANDBOX_LABEL}: {}", file_system_sandbox.kind));
-    let network_sandbox = config.permissions.network_sandbox_policy();
-    details.push(format!("{NETWORK_SANDBOX_LABEL}: {network_sandbox}"));
-    let mut check = DoctorCheck::new(
-        "sandbox.helpers",
-        "sandbox",
-        CheckStatus::Ok,
-        "KD4 runs with full access; native sandbox helpers are not used",
-    )
-    .details(details);
-    if file_system_sandbox.kind != FileSystemSandboxKind::Restricted
-        || network_sandbox != NetworkSandboxPolicy::Restricted
-    {
-        check.highlight = Some(CheckHighlight::SandboxAccess);
-    }
-    check
+    )])
 }

@@ -12,9 +12,9 @@ use super::DiffEndpointKind;
 use super::DiffComparison;
 use super::MergeBaseSelection;
 
-pub(super) const INVALID_MERGE_BASE: &str = "invalid merge-base identity";
+const INVALID_MERGE_BASE: &str = "invalid merge-base identity";
 
-pub(super) fn endpoint(
+fn endpoint(
     root: &Path,
     revision: String,
     control: &GitCommandControl,
@@ -39,7 +39,7 @@ pub(super) fn endpoint(
     })
 }
 
-pub(super) fn sole_merge_base(
+fn sole_merge_base(
     root: &Path,
     base: &DiffEndpoint,
     head: &DiffEndpoint,
@@ -64,7 +64,7 @@ pub(super) fn sole_merge_base(
         }
         return Err(format!(
             "merge-base ancestry unavailable: {}",
-            crate::historical::git_diagnostic(&output.stderr)
+            crate::operations::read::git_diagnostic(&output.stderr)
         ));
     }
     let ids = String::from_utf8(output.stdout).map_err(|_| "invalid merge-base identities")?;
@@ -79,7 +79,7 @@ pub(super) fn sole_merge_base(
     }
 }
 
-pub(super) fn live_endpoint(kind: DiffEndpointKind) -> DiffEndpoint {
+fn live_endpoint(kind: DiffEndpointKind) -> DiffEndpoint {
     DiffEndpoint {
         kind,
         revision: None,
@@ -172,5 +172,5 @@ pub(super) fn resolve_endpoints(
     } else {
         (from, None)
     };
-    Ok((to, from, merge_base_selection))
+    Ok((from, to, merge_base_selection))
 }

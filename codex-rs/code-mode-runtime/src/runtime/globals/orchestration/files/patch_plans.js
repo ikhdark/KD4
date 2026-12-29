@@ -1,7 +1,6 @@
 // Normalize and serialize patch plans and guarded literal edits.
 const EndpointState = Object.freeze({Present: "present", Absent: "absent"});
 const patchChangeKinds = Object.freeze(Object.values(PatchChangeKind));
-const EditStatus = Object.freeze({Unchanged: "unchanged", Verified: "verified", Compensated: "compensated"});
 const publishedOutcome = outcome => outcome === PatchOutcome.Committed || outcome === PatchOutcome.Unchanged;
 // A matching digest or ordinal alone cannot tie a hook-rewritten patch
 // to the requested file, dependency guards, or cleanup authority.
@@ -9,99 +8,9 @@ const exactPublication = patch =>
   patch.success === true && patch.changes_exact === true && publishedOutcome(patch.outcome) &&
   Object.hasOwn(patch, "patch_input_unchanged") && patch.patch_input_unchanged === true;
 const exactCommit = patch => exactPublication(patch) && patch.outcome === PatchOutcome.Committed;
+const wroteNothing = patch => patch.success === false && patch.changes_exact === true && patch.changes?.length === 0;
 
-// A value match alone does not prove that the observed file is still the
-// single guarded update. Compare the full native source identity as well.
-function matchesUpdatedSource(patch, before, after) {
-  const change = patch.changes?.[0];
-  return patch.changes?.length === 1 && change?.kind === PatchChangeKind.Update &&
-    !!patch.environment_id && !!change.canonical_uri &&
-    change.outcome === PatchOutcome.Committed && change.move_path === null &&
-    before.environment_id === patch.environment_id && after.environment_id === patch.environment_id &&
-    before.canonical_uri === change.canonical_uri && after.canonical_uri === change.canonical_uri &&
-    typeof change.write_receipt?.sha256 === "string" && after.source_sha256 === change.write_receipt.sha256;
-}
-
-const endpointExpected = "expected a workspace endpoint URI";
-
-function installPatchPlans({
-  patchPath, patchHash, patchLimit, fileOptions, apply, exactTextAdd, checksum, acquirePatchSources,
-  publishedPathKey,
-}) {
-  Object.defineProperty(globalThis, "apply_literal_edits", {
-    value: async function apply_literal_edits(from, to, files) {
-      if (typeof from !== "string" || !from || typeof to !== "string" ||
-          !Array.isArray(files) || !files.length || files.length > patchLimit)
-        throw new TypeError("expected a nonempty search literal, replacement text and 1–64 file selections");
-      const search = JSON.stringify(from), replacement = JSON.stringify(to);
-      const edits = Array.from(files, file => {
-        const { path, source_sha256, count = 1 } = file ?? {};
-        if (!patchPath(path) || (source_sha256 !== undefined && !patchHash(source_sha256)) ||
-            !Number.isSafeInteger(count) || count < 0)
-          throw new TypeError("expected a patch-safe path, optional full source hash and nonnegative count");
-        return {path, source_sha256, count};
-      });
-      // Exact preimages don't require delivery of the rest of a generated
-      // bundle. Acquire the original-byte guard through the native checksum
-      // owner; the normal patch owner still checks scope, revision, and count.
-      const paths = [...new Set(edits.filter(edit => edit.source_sha256 === undefined).map(edit => edit.path))];
-      const sources = paths.length ? await acquirePatchSources(paths) : new Map();
-      const body = edits.map(({path, source_sha256, count}) => {
-        const source = sources.get(path);
-        return "*** Update File: " + (source_sha256 === undefined ? source.path : path) +
-          "\n@@ codex-replace " + count + " sha256:" + (source_sha256 ?? source.sha256) +
-          "\n-" + search + "\n+" + replacement + "\n";
-      }).join("");
-      const patch = await apply(body);
-      if (patch.success !== true) return patch;
-
-      const unverified = readback => Object.assign(
-        new Error("patch succeeded but readback was not verified; do not retry"),
-        {evidence: {patch, readback}},
-      );
-      if (!exactPublication(patch) || !Array.isArray(patch.manifest) || typeof patch.environment_id !== "string")
-        throw unverified(null);
-
-      // Bind every requested hunk to the native final endpoint receipt. The
-      // committed changes list omits no-ops and can contain intermediate writes.
-      const covered = new Set();
-      const readbackTargets = [];
-      for (const entry of patch.manifest) {
-        const ordinals = entry?.hunk_ordinals;
-        const receipt = entry?.after;
-        if (entry?.operation !== PatchChangeKind.Update || entry.role != null || entry.rolled_back !== false ||
-            !publishedOutcome(entry.outcome) ||
-            !Array.isArray(ordinals) || ordinals.length === 0 ||
-            receipt?.state !== EndpointState.Present || !patchHash(receipt.sha256) ||
-            !Number.isSafeInteger(receipt.bytes) || receipt.bytes < 0)
-          throw unverified(null);
-        for (const ordinal of ordinals) {
-          if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > edits.length || covered.has(ordinal))
-            throw unverified(null);
-          covered.add(ordinal);
-        }
-        const edit = edits[ordinals[0] - 1];
-        const source = edit.source_sha256 === undefined ? sources.get(edit.path) : undefined;
-        readbackTargets.push({path: source?.path ?? edit.path, source, receipt});
-      }
-      if (covered.size !== edits.length) throw unverified(null);
-      const reads = await Promise.allSettled(readbackTargets.map(async ({path, source, receipt}) => {
-        const readback = await checksum(path, receipt.sha256);
-        const key = publishedPathKey(readback.path);
-        if (key === undefined ||
-            (source && (publishedPathKey(source.path) !== key || source.environment_id !== patch.environment_id)) ||
-            readback.environment_id !== patch.environment_id ||
-            readback.unchanged !== true || readback.sha256 !== receipt.sha256 ||
-            readback.bytes_hashed !== receipt.bytes)
-          throw Object.assign(new Error("readback differs from the native receipt"), {evidence: readback});
-        return readback;
-      }));
-      if (reads.some(row => row.status !== BatchStatus.Fulfilled))
-        throw unverified(reads.map((row, index) => ({path: readbackTargets[index].path, ...row})));
-      return {...patch, readbacks: reads.map(row => row.value)};
-    },
-  });
-
+function installPatchPlans({patchPath, patchHash, fileOptions, exactTextAdd, acquirePatchSources, publishedPathKey}) {
   // Resolve chained hunks from the guarded disk revision, not by asking
   // the filesystem for an intermediate hash that has not been published.
   function rangeChain(path, edits, original, deletion) {
@@ -125,8 +34,8 @@ function installPatchPlans({
     return {path, source_sha256: edits[0][1], text};
   }
 
-  // One builder for staging and publication. Staging resolves fresh literals
-  // once. Publishing the resulting tuples never refreshes their guards.
+  // One builder for previews and publication. Fresh literals resolve once.
+  // Publishing the resulting tuples never refreshes their guards.
   const planBuilder = {
     rangeChain,
     // `previewText(path, hash)` marks a preview: it supplies the caller's retained original.
@@ -146,7 +55,8 @@ function installPatchPlans({
         throw new TypeError("expected at least one edit; guards alone cannot be published");
       const tuple = (row, size) => {
         if (!Array.isArray(row) || row.length !== size || !patchPath(row[0]))
-          throw new TypeError("expected a patch-safe path and exactly " + size + " tuple fields");
+          throw new TypeError("expected an array row of exactly " + size + " fields starting with a patch-safe path; got " +
+            (Array.isArray(row) ? row.length + " fields starting with " + JSON.stringify(row[0]) : typeof row));
         return row;
       };
       // Capture the actual primitive values used to build the patch, not live
@@ -154,13 +64,12 @@ function installPatchPlans({
       const draft = {guard: [], update: [], replace: [], add: [], remove: []};
       const plus = lines => lines.map(line => "+" + line + "\n").join("");
       const guardText = (path, hash, endpoint, object) => {
-        const revision = hash === null ? "absent" : "sha256:" + hash;
         if (object !== undefined && (!endpoint || typeof object !== "string" ||
             !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(object)))
           throw new TypeError("expected a native publication object");
         if (endpoint !== undefined && (typeof endpoint !== "string" || !endpoint || /[\r\n\0]/.test(endpoint)))
-          throw new TypeError(endpointExpected);
-        return "*** Guard File: " + path + "\n*** Expect: " + revision +
+          throw new TypeError("expected a workspace endpoint URI");
+        return "*** Guard File: " + path + "\n*** Expect: sha256:" + hash +
           (object ? " object:" + object : "") +
           (endpoint ? " endpoint:" + endpoint : "") + "\n";
       };
@@ -170,13 +79,11 @@ function installPatchPlans({
         return guardText(path, hash, ...claim);
       };
       const guards = Array.from(guard, row => {
-        const bound = row?.length === 3;
-        const [path, hash, endpoint] = tuple(row, bound ? 3 : 2);
-        if (bound && !endpoint) throw new TypeError(endpointExpected);
-        if (!(bound && hash === null) && !patchHash(hash))
+        const [path, hash] = tuple(row, 2);
+        if (!patchHash(hash))
           throw new TypeError("expected a full dependency source hash");
-        draft.guard.push(bound ? [path, hash, endpoint] : [path, hash]);
-        return guardText(path, hash, endpoint);
+        draft.guard.push([path, hash]);
+        return guardText(path, hash);
       });
       // Keep the caller's file order, but serialize each snapshot at its first
       // appearance. A new guard starts a new boundary even if an older hash
@@ -207,7 +114,8 @@ function installPatchPlans({
         const [path, hash, start, end, text] = tuple(row, 5);
         if (!patchHash(hash) || !Number.isSafeInteger(end) ||
             (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
-          throw new TypeError("expected a full source hash and an inclusive range or 'after' position");
+          throw new TypeError(`update[${index}] for ${path}: expected [path, full 64-character source_sha256, start, end, lines] ` +
+            `with an inclusive range, or [path, source_sha256, "after", N, lines]`);
         const lines = replacementLines(text, `update[${index}][4]`, start === "after");
         if (start === "after" && !lines.length)
           throw new TypeError("update[" + index + "][4] needs a line to insert; [] deletes an inclusive range only");
@@ -227,7 +135,9 @@ function installPatchPlans({
         if (!patchPath(path) || (!fresh && !patchHash(hash)) || typeof from !== "string" || !from ||
             typeof to !== "string" || !Number.isSafeInteger(count) || count < 0)
           throw new TypeError("expected a patch path, guarded tuple or fresh literal object, and nonnegative count");
-        if (fresh && preview) throw new TypeError("preview needs guarded literal tuples");
+        if (fresh && preview)
+          throw new TypeError(`replace[${index}] for ${path}: a preview or a plan with beforeRows needs [path, source_sha256, from, to, count?]; ` +
+            "without a hash call apply_patch_plan(plan) with no beforeRows");
         if (fresh) acquire.add(path);
         return {path, hash, from, to, count, index};
       });
@@ -272,7 +182,7 @@ function installPatchPlans({
       const removals = Array.from(remove, row => {
         const [path, hash] = tuple(row, 2);
         if (!patchHash(hash)) throw new TypeError("expected a full removal source hash");
-        draft?.remove.push([path, hash]);
+        draft.remove.push([path, hash]);
         if (!draft.guard.some(([target, revision]) => target === path && revision === hash))
           guards.push(claims ? inverseGuard(path, hash) : guardText(path, hash));
         return "*** Delete File: " + path + "\n";
@@ -304,7 +214,7 @@ function installPatchPlans({
           throw new Error("invalid deletion preimage");
         parts[position] += old.map(line => "-" + line + "\n").join("");
       };
-      // Batch up to 32 paths; one read_files call admits 64 line ranges.
+      // One read_files call takes 64 ranges per path and readFilePathLimit in total.
       const reads = [];
       if (!preview) for (const [path, removed] of deletions) {
         const edits = draft.update.filter(edit => edit[0] === path);
@@ -312,7 +222,7 @@ function installPatchPlans({
         if (edits.every(edit => edit[1] === hash)) {
           for (const range of removed) {
             let read = reads.at(-1);
-            if (!read || read.ranges === 64 || (read.paths.size === 32 && !read.paths.has(path)))
+            if (!read || read.ranges === readFilePathLimit || read.paths.get(path)?.length === 64)
               reads.push(read = {ranges: 0, paths: new Map()});
             const selected = read.paths.get(path) ?? [];
             read.paths.set(path, selected);
@@ -328,7 +238,6 @@ function installPatchPlans({
       }
       for (const {paths} of reads) {
         const rows = await read_files([...paths.keys()], {
-          intent: "exact",
           source_hashes: Object.fromEntries(Array.from(paths, ([path, [{edit}]]) => [path, edit[1]])),
           line_ranges: Object.fromEntries(Array.from(paths, ([path, selected]) =>
             [path, selected.map(({start, end}) => [start, end])])),

@@ -271,7 +271,7 @@ async fn load_project_layer(
                 hooks_config_folder_override.clone(),
             );
             Ok(Some((
-                entry.with_raw_toml(contents, dot_codex_abs.clone()),
+                entry.with_raw_toml(contents),
                 startup_warning,
             )))
         }

@@ -3,20 +3,22 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use codex_protocol::models::BASE_POLICY_REFERENCES;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::default_base_instructions_shared;
 
 use crate::session::turn::answer_delivery::NoProseAuthorization;
 use crate::session::turn_context::TurnContext;
 
 enum RequestPolicySource {
-    Live(Arc<str>),
+    Default(Arc<str>),
     Prepared(Arc<BaseInstructions>),
 }
 
 impl RequestPolicySource {
     pub(super) fn matches(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Live(left), Self::Live(right)) => Arc::ptr_eq(left, right),
+            (Self::Default(left), Self::Default(right)) => Arc::ptr_eq(left, right),
             (Self::Prepared(left), Self::Prepared(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
@@ -24,7 +26,7 @@ impl RequestPolicySource {
 
     pub(super) fn text(&self) -> &str {
         match self {
-            Self::Live(text) => text,
+            Self::Default(text) => text,
             Self::Prepared(base) => &base.text,
         }
     }
@@ -44,27 +46,20 @@ pub(in crate::session::turn) fn no_prose_authorized(turn: &TurnContext) -> bool 
         && turn.extension_data.get::<NoProseAuthorization>().is_some()
 }
 
-/// Refresh the default policy for normal sampling and compaction alike. Explicit
-/// overrides and authored catalog policies retain their replacement semantics.
-pub(crate) async fn validation_mode_base_instructions(turn: &TurnContext) -> Arc<BaseInstructions> {
-    request_policy(turn).await.0
+/// The instructions of normal sampling and compaction alike: the compiled default, or the
+/// configured instructions in its place.
+pub(crate) fn policy_base_instructions(turn: &TurnContext) -> Arc<BaseInstructions> {
+    request_policy(turn).0
 }
 
-pub(in crate::session::turn) async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'static str>) {
+pub(in crate::session::turn) fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'static str>) {
     let (source, embedded_policy_source) = if !turn.model_info.uses_default_base_instructions {
         (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
-    } else if let Some((text, policy)) =
-        codex_protocol::models::embedded_base_policy_if_not_overridden()
-    {
-        (RequestPolicySource::Live(text), policy)
     } else {
-        match tokio::task::spawn_blocking(codex_protocol::models::default_base_policy_shared).await {
-            Ok((text, policy)) => (RequestPolicySource::Live(text), policy),
-            Err(error) => {
-                tracing::warn!(target: "codex_core::session::turn", %error, "retaining prepared default instructions after reload worker failure");
-                (RequestPolicySource::Prepared(Arc::clone(&turn.base_instructions)), None)
-            }
-        }
+        (
+            RequestPolicySource::Default(default_base_instructions_shared()),
+            Some(BASE_POLICY_REFERENCES),
+        )
     };
     let allow_no_prose = no_prose_authorized(turn);
     let cache = turn.extension_data.get_or_init(RequestPolicyCache::default);
@@ -76,29 +71,23 @@ pub(in crate::session::turn) async fn request_policy(turn: &TurnContext) -> (Arc
         return (Arc::clone(&entry.instructions), embedded_policy_source);
     }
 
-    // Each request uses the policy it just observed. The single-entry cache
-    // only avoids combining unchanged text and overlays again; it does not
-    // participate in observing the file or deciding current turn authority.
+    // The single-entry cache only avoids combining unchanged text and overlays
+    // again; it does not decide the current turn's authority.
     const POLICY_OVERLAY: &str = concat!(
-        "\n\n<validation_mode>\n",
-        "Full .5 is the only validation policy. ",
-        "Do not run validation checks, including compilation checks, syntax checks, lint, formatting verification, and schema checks. ",
-        "The ban applies whether launched directly or through a wrapper. ",
-        "Tests and test suites must not be run, and authoring test code is forbidden in every language. ",
-        "Byte-for-byte preservation of independently verified, pinned upstream source is not test authorship; keep its existing tests and templates unchanged and do not run them. ",
-        "Actual builds are permitted, not required by default. ",
-        "Build only a requested artifact or the smallest target needed to run a specific authorized case against the final source. ",
-        "Choose the case and observable result first; reuse current artifacts or a narrower renderer, script or component when it reaches the affected consumer. ",
-        "Do not run cargo build or another build as a compilation check, or build the full CLI and host just because prompts or Rust files changed. ",
-        "Before retrying a failed build, confirm the target is still necessary. ",
-        "Formatting that rewrites files, editing and benchmarks remain allowed; no operation may execute a prohibited workload. ",
-        "Running the changed code on a real case with a throwaway script or program is neither a test nor a validation check and remains allowed. ",
-        "Preserve permissions and built-in safeguards.\n",
-        "Follow the base instructions for validation authorization, retry, evidence, and completion rules.\n",
-        "There is no validation attempt cap. ",
-        "Explicit user restrictions still apply. ",
+        "\n\n<validation_policy>\n",
+        "Only behavioral verification validates work: run the changed code on a real case after the last edit that can affect it and observe the actual result.\n",
+        "A compile, build, type check, linter, format check or test run is feedback for your next edit. It never validates anything, whatever it reports: ",
+        "do not call it verification, and do not use it to say that something works or is done. ",
+        "When permitted, use compiler feedback such as cargo check or tsc --noEmit on the affected package if it can change your next edit, not after every edit. ",
+        "Build a requested artifact or the smallest target that a run needs. Before retrying a failed build, confirm the target is still necessary.\n",
+        "Which changed files have run is seen without any special tool or report. In every language a command counts that visibly runs them: the script or program itself, one that was built from them after the edit, or a server or page that something then uses. ",
+        "KD4 holds a finished answer once for missing runs. It recognizes some comment and spacing edits automatically; they never count as runs. ",
+        "If the user excluded runs, or nothing you may do reaches a file, say in the answer what stays unverified and why.\n",
+        "Never create tests that would be saved in a project, whether by patch, script or command: the user wants no tests to maintain. ",
+        "Changing or deleting existing tests where the requested change calls for it is allowed, and existing tests may run as feedback only when permitted.\n",
+        "Explicit user restrictions, permissions and built-in safeguards still apply. ",
         "Consume already-running work through its owner without launching duplicates.\n",
-        "</validation_mode>\n",
+        "</validation_policy>\n",
         "\n<task_authorization>\n",
         "A planning-only or read-only request authorizes analysis and reporting, not implementation or workspace edits. ",
         "Authorized implementation does not require a mode switch. ",

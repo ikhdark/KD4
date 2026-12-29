@@ -31,21 +31,18 @@ impl HookProcess {
         child: HookChild,
         managed: codex_utils_pty::ManagedRootProcess,
         runtime: tokio::runtime::Handle,
-        #[cfg(windows)] plugin_snapshot: Option<Arc<super::super::plugin_trust::snapshot::PluginSnapshot>>,
+        plugin_snapshot: Option<Arc<super::super::plugin_trust::snapshot::PluginSnapshot>>,
     ) -> Self {
         Self {
             running: Some(RunningHook {
                 child,
-                #[cfg(windows)]
                 managed: HookJobTermination::new(managed),
-                #[cfg(windows)]
                 _plugin_snapshot: plugin_snapshot,
             }),
             runtime,
         }
     }
 
-    #[cfg(windows)]
     pub(super) fn running(&self) -> &RunningHook {
         self.running.as_ref().unwrap_or_else(|| unreachable!("owned hook process"))
     }
@@ -93,10 +90,8 @@ impl Drop for HookProcess {
 
 pub(super) struct RunningHook {
     pub(super) child: HookChild,
-    #[cfg(windows)]
     pub(super) managed: HookJobTermination,
     // The exact version survives a cancelled caller and retained Job cleanup.
-    #[cfg(windows)]
     _plugin_snapshot: Option<Arc<super::super::plugin_trust::snapshot::PluginSnapshot>>,
 }
 
@@ -128,7 +123,6 @@ impl RunningHook {
 
     pub(super) async fn wait_for_tree(&mut self, root_status: &mut Option<ExitStatus>) -> io::Result<()> {
         *root_status = Some(self.child.wait().await?);
-        #[cfg(windows)]
         self.managed.terminate().await?;
         Ok(())
     }
@@ -137,12 +131,11 @@ impl RunningHook {
         // Send the root kill immediately, rather than waiting out the Job
         // termination budget before trying the fallback. Waiting for both
         // operations happens under one caller budget; this task retains custody.
-        // On Windows forced termination can report an ordinary-looking
+        // Forced termination can report an ordinary-looking
         // numeric exit code. Only a status observed before our kill is
         // authoritative for interpreting hook decisions.
         let before_kill = self.child.try_wait().ok().flatten();
         Self::log_root_kill(self.child.start_kill());
-        #[cfg(windows)]
         if let Err(err) = self.managed.terminate().await {
             tracing::warn!(target: super::LOG_TARGET, "failed to terminate hook process Job Object: {err:?}");
         }
@@ -165,13 +158,11 @@ impl RunningHook {
 // The normal wait and its timeout recovery must observe the same native
 // termination attempt. Dropping their wait future leaves the blocking owner
 // in custody of the job and its admission.
-#[cfg(windows)]
 pub(super) struct HookJobTermination {
     pub(super) root: Arc<codex_utils_pty::ManagedRootProcess>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
-#[cfg(windows)]
 impl HookJobTermination {
     pub(super) fn new(root: codex_utils_pty::ManagedRootProcess) -> Self {
         Self {

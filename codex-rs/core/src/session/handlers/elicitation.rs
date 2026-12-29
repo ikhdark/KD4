@@ -30,7 +30,7 @@ pub async fn resolve_elicitation(
         codex_protocol::approvals::ElicitationAction::Cancel => ElicitationAction::Cancel,
     };
     let content = match action {
-        // Preserve the legacy fallback for clients that only send an action.
+        // MCP requires content on acceptance; a client may send only an action.
         ElicitationAction::Accept => Some(content.unwrap_or_else(|| serde_json::json!({}))),
         ElicitationAction::Decline | ElicitationAction::Cancel => None,
         _ => None,

@@ -10,7 +10,6 @@ use codex_http_client::EncodedJsonBody;
 use codex_http_client::HttpTransport;
 use codex_http_client::RequestTelemetry;
 use http::HeaderMap;
-use http::Method;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -41,7 +40,6 @@ impl<T: HttpTransport> ImagesClient<T> {
             request,
             extra_headers,
             "image generation",
-            request.n.unwrap_or(1),
         )
         .await
     }
@@ -56,7 +54,6 @@ impl<T: HttpTransport> ImagesClient<T> {
             request,
             extra_headers,
             "image edit",
-            request.n.unwrap_or(1),
         )
         .await
     }
@@ -67,28 +64,20 @@ impl<T: HttpTransport> ImagesClient<T> {
         request: &R,
         extra_headers: HeaderMap,
         operation: &'static str,
-        image_count: u64,
     ) -> Result<ImageResponse, ApiError> {
-        // Each supported image may contain 64 MiB of decoded data. Allow base64
-        // plus worst-case JSON Unicode escapes and one MiB of envelope metadata.
-        let per_image = (64_usize * 1024 * 1024).div_ceil(3) * 4 * 6;
-        let max_response_bytes = usize::try_from(image_count.max(1))
-            .ok()
-            .and_then(|count| per_image.checked_mul(count))
-            .and_then(|bytes| bytes.checked_add(1024 * 1024))
-            .ok_or_else(|| ApiError::InvalidRequest {
-                message: "image response budget overflow".into(),
-            })?;
+        // The one image may contain 64 MiB of decoded data. Allow base64 plus
+        // worst-case JSON Unicode escapes and one MiB of envelope metadata.
+        let max_response_bytes = (64_usize * 1024 * 1024).div_ceil(3) * 4 * 6 + 1024 * 1024;
         let body = EncodedJsonBody::encode(request)
             .map_err(|e| ApiError::Stream(format!("failed to encode {operation} request: {e}")))?;
         let resp = self
             .session
-            .execute_non_idempotent(
-                Method::POST,
+            .execute_non_idempotent_with_deadline(
                 path,
                 extra_headers,
                 body,
                 max_response_bytes,
+                None,
             )
             .await?;
         process_json_response(resp.body, move |body| {

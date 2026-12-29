@@ -28,7 +28,6 @@ pub(crate) struct EnabledToolCatalog {
     by_requested_name: HashMap<String, Option<usize>>,
     native_owners: Vec<bool>,
     operation_semantics: HashMap<usize, BTreeMap<String, ToolName>>,
-    pub(super) read_file_full_snapshot: bool,
     input_bytes: usize,
 }
 
@@ -68,7 +67,6 @@ impl EnabledToolCatalog {
                     },
                     tool_name: definition.tool_name.clone(),
                     description: Arc::clone(&definition.description),
-                    namespace_description: definition.namespace_description.clone(),
                     kind: definition.kind,
                     default_timeout_ms: definition
                         .default_timeout_ms
@@ -77,22 +75,6 @@ impl EnabledToolCatalog {
                 .collect(),
         )?;
         catalog.configure_operation_semantics(definitions)?;
-        // The V1 CLI stripped external schemas. Its exact full-snapshot marker
-        // identifies the utility catalog, not an arbitrary read_file schema.
-        // Never extend this inference to optional command or edit tools.
-        let legacy_utilities = catalog.index_of("read_file").is_some_and(|index| {
-            let reader = &definitions[index];
-            reader.tool_name == ToolName::plain("read_file")
-                && reader.name == "read_file"
-                && catalog.resolve_requested_name("read_file") == Some(index)
-                && reader.kind == CodeModeToolKind::Function
-                && reader.input_schema.as_ref().is_some_and(|metadata| {
-                    metadata == &serde_json::json!({"properties":{"full_snapshot":{"type":"boolean"}}})
-                })
-                && !definitions.iter().any(|tool| tool.input_schema.as_ref().is_some_and(|schema| {
-                    schema.get(codex_code_mode_protocol::ToolDefinition::NATIVE_OWNER_KEY).is_some()
-                }))
-        });
         // Never use a normalized alias or namespace leaf for implicit dispatch.
         catalog.native_owners = definitions.iter().enumerate().map(|(index, definition)| {
             let name = definition.tool_name.name.as_str();
@@ -102,30 +84,12 @@ impl EnabledToolCatalog {
             {
                 return false;
             }
-            match definition.input_schema.as_ref().and_then(|schema| {
+            definition.input_schema.as_ref().is_some_and(|schema| {
                 schema.get(codex_code_mode_protocol::ToolDefinition::NATIVE_OWNER_KEY)
-            }) {
-                Some(owner) => owner.as_str() == Some(name),
-                // In V1 these utilities preceded all supplied tools. The limited
-                // retrieval fixture admits neither the other utilities nor externals.
-                None if matches!(name, "read_file" | "read_tool_output" | "update_plan") => {
-                    legacy_utilities && definition.kind == CodeModeToolKind::Function
-                        && (name == "read_file" || definition.input_schema.is_none())
-                }
-                // Other legacy owners must have validated native group routing.
-                None => matches!(name, "manage_process" | "inspect_files" | "inspect_git")
-                    && catalog.operation_semantics.contains_key(&index),
-            }
+                    .and_then(JsonValue::as_str) == Some(name)
+            })
         }).collect();
         catalog.input_bytes = catalog.input_bytes.saturating_add(catalog.native_owners.capacity());
-        // A newer host can serve an older CLI. Check support separately from
-        // ownership rather than probing a producer with an unsupported request.
-        catalog.read_file_full_snapshot = catalog.native_index("read_file").is_some_and(|index| {
-            definitions[index].input_schema.as_ref().is_some_and(|schema| {
-                schema.pointer("/properties/full_snapshot/type").and_then(serde_json::Value::as_str)
-                    == Some("boolean")
-            })
-        });
         Ok(catalog)
     }
 
@@ -214,7 +178,11 @@ impl EnabledToolCatalog {
             return Err("native groups accept only operation and arguments".into());
         }
         let name = operations.get(operation)
-            .ok_or_else(|| format!("native operation {operation:?} is unavailable"))?;
+            .ok_or_else(|| format!(
+                "operation {operation:?} is unavailable for {}; available operations: {}",
+                self.tools[index].tool_name.name,
+                operations.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+            ))?;
         Ok(Some((name, arguments)))
     }
 
@@ -357,7 +325,6 @@ impl EnabledToolCatalog {
                 .saturating_add(tool.tool_name.name.len())
                 .saturating_add(tool.tool_name.namespace.as_ref().map_or(0, String::len))
                 .saturating_add(tool.description.len())
-                .saturating_add(tool.namespace_description.as_ref().map_or(0, |description| description.len()))
         });
         let input_bytes = presentation_names.iter().fold(input_bytes, |bytes, name|
             bytes.saturating_add(std::mem::size_of::<String>()).saturating_add(name.len()));
@@ -372,7 +339,6 @@ impl EnabledToolCatalog {
             by_requested_name,
             native_owners: Vec::new(),
             operation_semantics: HashMap::new(),
-            read_file_full_snapshot: false,
             input_bytes,
         })
     }

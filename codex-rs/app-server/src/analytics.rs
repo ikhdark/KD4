@@ -25,7 +25,6 @@ pub(crate) fn analytics_events_client_from_config(
         auth_manager,
         config.chatgpt_base_url.clone(),
         Some(app_server_analytics_enabled(config.analytics_enabled)),
-        config.http_client_factory(),
     )
 }
 

@@ -53,19 +53,6 @@ pub struct RateLimitStatusPayload {
     pub rate_limit_reached_type: Option<Option<RateLimitReachedType>>,
 }
 
-impl RateLimitStatusPayload {
-    pub fn new(plan_type: PlanType) -> RateLimitStatusPayload {
-        RateLimitStatusPayload {
-            plan_type,
-            rate_limit: None,
-            credits: None,
-            spend_control: None,
-            additional_rate_limits: None,
-            rate_limit_reached_type: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitReachedType {
     #[serde(rename = "type")]

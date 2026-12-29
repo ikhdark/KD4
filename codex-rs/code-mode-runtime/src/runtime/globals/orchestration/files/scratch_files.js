@@ -15,7 +15,7 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
         name.split(/[\\/]/).some(part => !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part) ||
           part.endsWith(".") || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(part)))
       throw new TypeError("expected a relative scratch filename without traversal or device names");
-    return ".local/scratch/" + name.replaceAll("\\", "/");
+    return scratchDir + "/" + name.replaceAll("\\", "/");
   };
   const writeScratch = async (files, replacing = true) => {
     if (!Array.isArray(files) || !files.length || files.length > 32)
@@ -31,7 +31,8 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
     const replace = claims.size ? await ownTexts(add, claims) : [];
     const patch = replace.length ? await applyInverse({replace, add:add.filter(([path]) => !claims.has(path))},
       new Map(replace.map(([path]) => [path, claims.get(path).slice(2)]))) : await publishPlan({add});
-    registerCommandEvidence.rememberOwnEdits(patch);
+    if (wroteNothing(patch))
+      throw Object.assign(new Error("nothing was written: " + patch.text), {evidence:patch});
     // A file that already holds the requested text is an unchanged endpoint, not a change.
     const pending = add.map(([path], i) => [path, i]).filter(([path, i]) => claims.get(path)?.[1] !== hashes[i]);
     const kind = path => claims.has(path) ? PatchChangeKind.Update : PatchChangeKind.Add;
@@ -48,7 +49,8 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
   };
   const publishedAt = (published, path) => {
     const spelling = published.replaceAll("\\", "/").toLowerCase();
-    return spelling === path.toLowerCase() || spelling.endsWith("/" + path.toLowerCase());
+    const expected = path.replaceAll("\\", "/").toLowerCase();
+    return spelling === expected || spelling.endsWith("/" + expected);
   };
   // The current text must still be what this session wrote. The guarded patch checks
   // digest, endpoint and object once more when it publishes.
@@ -95,7 +97,7 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
       const names = batch.map(file => file.path);
       // The files are removed afterwards, so this never takes over an existing one.
       await writeScratch(batch, false);
-      const [result] = await Promise.allSettled([Promise.resolve().then(() => work(".local/scratch"))]);
+      const [result] = await Promise.allSettled([Promise.resolve().then(() => work(scratchDir))]);
       try { await removeScratch(names); }
       catch (error) {
         throw Object.assign(new Error("scratch cleanup failed; do not replay work", {cause:error}),

@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_search::missing_rg_path_advisory_with_cancellation;
 use codex_command_analysis::command_preflight::RG_LITERAL_GLOB_PATH;
@@ -20,17 +19,8 @@ fn hidden_directories_skipped(directories: impl std::fmt::Display) -> String {
 pub(super) async fn attach_search_advisories(
     response: &mut ExecCommandToolOutput,
     cwd: &Path,
-    turn: &TurnContext,
     workspace: Option<&crate::git_workspace::GitWorkspaceCache>,
 ) {
-    // Raw command output is untrusted: an apparent rg error can name any host
-    // path. Match read_file's policy before probing for diagnostic suggestions.
-    if !turn
-        .file_system_sandbox_policy()
-        .has_full_disk_read_access()
-    {
-        return;
-    }
     attach_missing_rg_path_advisory(response, cwd).await;
     if let Some(workspace) = workspace {
         attach_hidden_rg_directory_advisory(response, cwd, workspace).await;
@@ -43,9 +33,7 @@ async fn attach_missing_rg_path_advisory(response: &mut ExecCommandToolOutput, c
         || response
             .repair_notice
             .as_deref()
-            .is_some_and(|notice| {
-                notice.contains("rg_missing_path") || notice.contains(RG_LITERAL_GLOB_PATH)
-            })
+            .is_some_and(|notice| notice.contains(RG_LITERAL_GLOB_PATH))
         || !response
             .raw_output
             .windows(RG_ERROR.len())

@@ -29,12 +29,3 @@ pub struct ConfigBundleResponse {
     )]
     pub requirements_toml: Option<Option<Box<models::DeliveredRequirementsToml>>>,
 }
-
-impl ConfigBundleResponse {
-    pub fn new() -> ConfigBundleResponse {
-        ConfigBundleResponse {
-            config_toml: None,
-            requirements_toml: None,
-        }
-    }
-}

@@ -27,8 +27,6 @@ pub struct TaskOverlapWarning {
     pub kind: TaskOverlapKind,
     pub objective_matches: bool,
     pub deliverable_overlap: bool,
-    pub contract_overlap: bool,
-    pub scope_overlap: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub existing_write_scope: Option<RepoScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,11 +41,8 @@ pub struct TaskOverlapWarning {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOverlapKind {
-    PotentialDuplicate,
-    RelatedWork,
     WriteScopeConflict,
     ReadWriteDependency,
-    ContractOverlap,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

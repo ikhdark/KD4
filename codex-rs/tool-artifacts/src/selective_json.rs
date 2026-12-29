@@ -117,15 +117,9 @@ fn empty_index() -> Index {
 }
 
 pub(super) fn index(bytes: &[u8], targets: &[String]) -> Result<Index, IndexError> {
-    index_cancellable(bytes, targets, None)
-}
-
-pub(super) fn index_cancellable(
-    bytes: &[u8], targets: &[String], cancelled: Option<&dyn Fn() -> bool>,
-) -> Result<Index, IndexError> {
-    let text = validated_text(bytes, cancelled)?;
+    let text = validated_text(bytes, None)?;
     let offset = text.as_ptr() as usize - bytes.as_ptr() as usize;
-    index_bytes(text.as_bytes(), offset, targets, MAX_POINTER_ENTRIES, MAX_POINTER_BYTES, cancelled)
+    index_bytes(text.as_bytes(), offset, targets, MAX_POINTER_ENTRIES, MAX_POINTER_BYTES, None)
 }
 
 fn index_bytes(
@@ -628,8 +622,7 @@ pub(super) fn semantic_bytes_exceed(
     bytes: &[u8], limit: usize, cancelled: Option<&dyn Fn() -> bool>,
 ) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else { return false };
-    // This fallback keeps serde_json's legacy interpretation of its private
-    // map keys. Search the decoded keys as well as literal spellings.
+    // serde_json interprets its private map keys itself. Search the decoded keys as well as literal spellings.
     if text.starts_with(['{', '['])
         && (text.contains("$serde_json::private::") || text.as_bytes().contains(&b'\\'))
         && has_private_key(text, cancelled).unwrap_or(true)

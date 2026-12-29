@@ -61,29 +61,16 @@ impl Config {
         &self,
         plugins_manager: &codex_core_plugins::PluginsManager,
     ) -> McpConfig {
-        self.to_mcp_config_with_plugin_registrations(
-            plugins_manager,
-            std::iter::empty::<McpServerRegistration>(),
-        )
-        .await
-    }
-
-    pub async fn to_mcp_config_with_plugin_registrations(
-        &self,
-        plugins_manager: &codex_core_plugins::PluginsManager,
-        additional_plugin_registrations: impl IntoIterator<Item = McpServerRegistration>,
-    ) -> McpConfig {
-        let plugins_input = self.plugins_config_input();
-        match plugins_manager.plugins_for_mcp(&plugins_input).await {
-            Some(loaded) => self.to_mcp_config_with_loaded_plugins(&loaded, additional_plugin_registrations),
-            None => self.to_mcp_config_with_loaded_plugins(&PluginLoadOutcome::default(), std::iter::empty()),
-        }
+        let loaded = plugins_manager
+            .plugins_for_mcp(&self.plugins_config_input())
+            .await
+            .unwrap_or_default();
+        self.to_mcp_config_with_loaded_plugins(&loaded)
     }
 
     pub fn to_mcp_config_with_loaded_plugins(
         &self,
         loaded_plugins: &PluginLoadOutcome,
-        additional_plugin_registrations: impl IntoIterator<Item = McpServerRegistration>,
     ) -> McpConfig {
         let mut catalog = ResolvedMcpCatalog::builder();
         for (plugin_order, plugin) in loaded_plugins
@@ -107,12 +94,6 @@ impl Config {
                 ));
             }
         }
-        for mut registration in additional_plugin_registrations {
-            registration.edit_plugin_config(|plugin, name, server| {
-                self.apply_plugin_mcp_requirement(plugin, name, server);
-            });
-            catalog.register(registration);
-        }
         for (name, server) in self.mcp_servers.get() {
             catalog.register(McpServerRegistration::from_config(
                 name.clone(),
@@ -122,7 +103,6 @@ impl Config {
 
         McpConfig {
             approval_policy: self.permissions.approval_policy.clone(),
-            prefix_mcp_tool_names: true,
             client_elicitation_capability: if self.features.enabled(Feature::AuthElicitation) {
                 ElicitationCapability::new()
                     .with_form(FormElicitationCapability::new())
@@ -146,9 +126,7 @@ fn apply_mcp_requirement(
         server.disabled_reason = None;
     } else {
         server.enabled = false;
-        server.disabled_reason = Some(McpServerDisabledReason::Requirements {
-            source: source.clone(),
-        });
+        server.disabled_reason = Some(McpServerDisabledReason(source.clone()));
     }
 }
 

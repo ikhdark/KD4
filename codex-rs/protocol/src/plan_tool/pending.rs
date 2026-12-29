@@ -5,7 +5,6 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    Pin,
     ApprovedPlan,
     Checklist,
     Inventory,

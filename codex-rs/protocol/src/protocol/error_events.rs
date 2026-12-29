@@ -10,7 +10,6 @@ use ts_rs::TS;
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum NonSteerableTurnKind {
-    Review,
     Compact,
 }
 
@@ -33,8 +32,7 @@ pub enum CodexErrorInfo {
     InternalServerError,
     Unauthorized,
     BadRequest,
-    SandboxError,
-    /// The response SSE stream disconnected in the middle of a turnbefore completion.
+    /// The response SSE stream disconnected in the middle of a turn before completion.
     ResponseStreamDisconnected {
         http_status_code: Option<u16>,
     },
@@ -65,7 +63,6 @@ impl CodexErrorInfo {
             | Self::InternalServerError
             | Self::Unauthorized
             | Self::BadRequest
-            | Self::SandboxError
             | Self::ResponseStreamDisconnected { .. }
             | Self::ResponseTooManyFailedAttempts { .. }
             | Self::Other => true,

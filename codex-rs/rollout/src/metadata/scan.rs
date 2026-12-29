@@ -4,12 +4,12 @@ mod record_filter;
 
 use crate::compression;
 use crate::list::parse_timestamp_uuid_from_filename;
-use crate::payload_artifact::PayloadDependencyVersion;
 use crate::wire::RolloutWireFormat;
 use crate::wire::decode_rollout_line;
+use crate::wire::is_unwritten_tail;
 use codex_protocol::ThreadId;
 use codex_state::ExtractionOutcome;
-use std::collections::BTreeMap;
+use codex_state::UnreadableRollout;
 use std::path::Path;
 
 use super::BackfillReadStop;
@@ -37,41 +37,83 @@ pub(super) async fn extract_metadata_inner(
     let RolloutMetadataScan {
         accumulator,
         parse_errors,
-        unresolved_payloads,
+        payload_error,
     } = scan;
-    let mut outcome = accumulator
-        .finish(rollout_path, parse_errors)
-        .await
-        .map_err(|error| {
-            if unresolved_payloads != 0 {
-                anyhow::Error::from(std::io::Error::other(RepairablePayloadGap(format!(
-                    "rollout metadata has repairable payload gaps: {error}"
-                ))))
-            } else {
-                error
-            }
-        })?;
-    outcome.unresolved_payloads = unresolved_payloads;
+    let mut outcome = accumulator.finish(rollout_path, parse_errors).await?;
+    outcome.payload_error = payload_error;
     Ok(outcome)
 }
 
-/// Whether this extraction can certify metadata coverage. Parse failures
-/// alone are not a coverage verdict: the metadata scan omits records that
-/// cannot affect this projection and retains its legacy recovery behavior.
-pub(crate) enum MetadataSourceCoverage {
-    Complete,
-    MissingCanonicalMetadata,
-    PayloadGap,
+/// Why the bytes on disk yield no canonical metadata for a rollout.
+pub(crate) struct UnreadableCause {
+    pub(crate) text: String,
+    /// The same rollout file can read differently next time.
+    pub(crate) may_recover: bool,
 }
 
-pub(crate) fn metadata_source_coverage(outcome: &ExtractionOutcome) -> MetadataSourceCoverage {
-    if outcome.unresolved_payloads != 0 {
-        MetadataSourceCoverage::PayloadGap
-    } else if !outcome.has_canonical_session_meta {
-        MetadataSourceCoverage::MissingCanonicalMetadata
-    } else {
-        MetadataSourceCoverage::Complete
+/// Tells a rollout that nobody can read as it is from one that is still to be read.
+/// `None` covers both a complete extraction and a read that is worth repeating. Parse
+/// failures alone are no cause: the metadata scan omits records that cannot affect this
+/// projection and reads on after a damaged one.
+pub(crate) fn unreadable_cause(
+    extraction: Result<&ExtractionOutcome, &anyhow::Error>,
+) -> Option<UnreadableCause> {
+    match extraction {
+        Ok(outcome) => match &outcome.payload_error {
+            Some(error) => Some(UnreadableCause {
+                text: format!("the payload file with its session metadata cannot be read: {error}"),
+                may_recover: true,
+            }),
+            None => (!outcome.has_canonical_session_meta).then(|| UnreadableCause {
+                text: "it has no valid session metadata".to_string(),
+                may_recover: false,
+            }),
+        },
+        Err(error) => {
+            let io_error = error.downcast_ref::<std::io::Error>();
+            (!io_error.is_some_and(is_transient)).then(|| UnreadableCause {
+                text: error.to_string(),
+                may_recover: io_error.is_some_and(|error| error.raw_os_error().is_some()),
+            })
+        }
     }
+}
+
+/// Whether repeating the read can succeed without a repair. Errors that this build raises
+/// about the content carry no system code.
+fn is_transient(error: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_CRC: i32 = 23;
+    const ERROR_IO_DEVICE: i32 = 1117;
+    const ERROR_FILE_CORRUPT: i32 = 1392;
+    match error.raw_os_error() {
+        Some(code) => {
+            !matches!(code, ERROR_ACCESS_DENIED | ERROR_CRC | ERROR_IO_DEVICE | ERROR_FILE_CORRUPT)
+        }
+        None => error.kind() == std::io::ErrorKind::Interrupted,
+    }
+}
+
+/// The rollout file named for this thread, if it cannot be read as it is.
+pub async fn unreadable_rollout_of_thread(
+    codex_home: &Path,
+    thread_id: ThreadId,
+) -> Option<UnreadableRollout> {
+    let inventory = crate::ThreadRolloutInventory::scan(codex_home, &[thread_id]).await;
+    for path in inventory.named_paths(thread_id) {
+        if let Some(rollout) = unreadable_rollout(path).await {
+            return Some(rollout);
+        }
+    }
+    None
+}
+
+pub async fn unreadable_rollout(path: &Path) -> Option<UnreadableRollout> {
+    let extraction = extract_metadata_from_rollout(path).await;
+    unreadable_cause(extraction.as_ref()).map(|cause| UnreadableRollout {
+        path: path.to_path_buf(),
+        cause: cause.text,
+    })
 }
 
 /// Size of the buffered window over one rollout; large enough that typical lines
@@ -84,11 +126,11 @@ const METADATA_RECORD_LOOKAHEAD_BYTES: usize = 1024;
 struct RolloutMetadataScan {
     pub(crate) accumulator: RolloutMetadataAccumulator,
     pub(crate) parse_errors: usize,
-    pub(crate) unresolved_payloads: usize,
+    pub(crate) payload_error: Option<String>,
 }
 
 /// True only for a rollout of the expected filename identity that yields no
-/// readable session metadata: an unreadable or legacy reference, a corrupt or
+/// readable session metadata: an unreadable reference, a corrupt or
 /// torn record, or other records without any session metadata. Such a rollout
 /// proves no identity, so its provisional row stays unavailable. A readable
 /// session metadata record that names no agent is not unavailable when the scan
@@ -136,16 +178,14 @@ fn scan_rollout_metadata(
         stop.check()?;
     }
     let (physical, file) = compression::open_rollout_file_with_retry(rollout_path)?;
-    let mut payload_versions = BTreeMap::new();
-    let mut all_payload_versions_known = true;
-    let backfill_read = stop.is_some_and(|stop| stop.runtime.is_some());
+
     let file = BackfillReader(file, stop);
     let input = compression::scan_input(&physical, file)?;
     let mut reader =
         std::io::BufReader::with_capacity(METADATA_SCAN_BUFFER_BYTES, BackfillReader(input, stop));
     let mut decoder = crate::recorder::RolloutRecordDecoder::default();
     let mut accumulator = RolloutMetadataAccumulator::default();
-    let mut unresolved_payloads = 0usize;
+    let mut payload_error = None;
     let mut raw = Vec::new();
     let mut wire_format = RolloutWireFormat::default();
     loop {
@@ -185,15 +225,11 @@ fn scan_rollout_metadata(
             continue;
         }
         let text = decode_rollout_line(std::mem::take(&mut raw));
-        if let Err(error) = wire_format.observe_line(&text) {
-            return Err(metadata_decode_error(
-                error,
-                backfill_read,
-                unresolved_payloads,
-                all_payload_versions_known,
-                payload_versions.into_values(),
-            ));
+        if !terminated && is_unwritten_tail(&text) {
+            break;
         }
+        wire_format.observe_line(&text)?;
+
         if text.trim().is_empty() {
             continue;
         }
@@ -203,20 +239,28 @@ fn scan_rollout_metadata(
             continue;
         }
         let line = if crate::payload_artifact::may_be_reference(&text) {
-            if backfill_read {
-                let versions = crate::payload_artifact::named_payload_version(&physical, &text);
-                all_payload_versions_known &= !versions.is_empty();
-                for version in versions {
-                    version.record(&mut payload_versions);
-                }
-            }
+
+            let reference = text.clone();
             match crate::payload_artifact::hydrate_line(&physical, text) {
                 Ok(line) => line,
+                // The rollout names this payload, so its absence is as final as damage.
+                Err(error) if is_transient(&error) && error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error);
+                }
                 Err(error) => {
                     // The caller reports the repairable gap once per rollout; one
                     // missing artifact must not warn per record across a whole corpus.
                     tracing::debug!(target: super::LOG_TARGET, path = %rollout_path.display(), %error, "unreadable session metadata payload");
-                    unresolved_payloads = unresolved_payloads.saturating_add(1);
+                    // Later session metadata only amends the first, which names the thread.
+                    if !accumulator.saw_first_session_meta {
+                        payload_error.get_or_insert_with(|| {
+                            let named = crate::payload_artifact::named_payload_version(&physical, &reference);
+                            match named.first() {
+                                Some(payload) => format!("{}: {error}", payload.path.display()),
+                                None => error.to_string(),
+                            }
+                        });
+                    }
                     decoder.note_unreadable_record();
                     continue;
                 }
@@ -224,7 +268,7 @@ fn scan_rollout_metadata(
         } else {
             text
         };
-        match decoder.decode(&line, terminated) {
+        match decoder.decode(&line) {
             Ok(Some(item)) => {
                 accumulator.push(item, rollout_path);
             }
@@ -232,48 +276,16 @@ fn scan_rollout_metadata(
             Err(error) if is_unknown_record_type(&error, &line) => {
                 accumulator.note_undecoded_record(rollout_path);
             }
-            Err(error) => {
-                return Err(metadata_decode_error(
-                    error,
-                    backfill_read,
-                    unresolved_payloads,
-                    all_payload_versions_known,
-                    payload_versions.into_values(),
-                ));
-            }
+            Err(error) => return Err(error),
+
         }
     }
     decoder.finish(rollout_path)?;
     Ok(RolloutMetadataScan {
         accumulator,
         parse_errors: decoder.parse_errors(),
-        unresolved_payloads,
+        payload_error,
     })
-}
-
-fn metadata_decode_error(
-    error: std::io::Error,
-    backfill_read: bool,
-    unresolved_payloads: usize,
-    all_payload_versions_known: bool,
-    payload_versions: impl Iterator<Item = PayloadDependencyVersion>,
-) -> std::io::Error {
-    if error.kind() == std::io::ErrorKind::Unsupported
-        && backfill_read
-        && unresolved_payloads == 0
-        && all_payload_versions_known
-    {
-        // Unlike the same I/O kind from the filesystem or decompressor, this
-        // error is a decision by this build's wire parser or record decoder.
-        return std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            UnsupportedRollout {
-                error,
-                dependencies: payload_versions.collect(),
-            },
-        );
-    }
-    error
 }
 
 /// A record whose own type this build does not know names nothing its projection reads, so
@@ -295,53 +307,4 @@ fn is_unknown_record_type(error: &std::io::Error, line: &str) -> bool {
                 .to_string()
                 .contains(&format!("unknown variant `{record_type}`"))
         })
-}
-
-/// Extraction failed only after referenced payload artifacts were unreadable.
-#[derive(Debug)]
-struct RepairablePayloadGap(String);
-
-impl std::fmt::Display for RepairablePayloadGap {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RepairablePayloadGap {}
-
-pub(super) fn is_repairable_payload_gap(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<std::io::Error>()
-        .and_then(std::io::Error::get_ref)
-        .is_some_and(
-            <dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<
-                RepairablePayloadGap,
-            >,
-        )
-}
-
-#[derive(Debug)]
-struct UnsupportedRollout {
-    error: std::io::Error,
-    dependencies: Vec<PayloadDependencyVersion>,
-}
-
-impl std::fmt::Display for UnsupportedRollout {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.error, formatter)
-    }
-}
-
-impl std::error::Error for UnsupportedRollout {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-pub(super) fn unsupported_rollout_dependencies(error: &anyhow::Error) -> Option<&[PayloadDependencyVersion]> {
-    error
-        .downcast_ref::<std::io::Error>()?
-        .get_ref()?
-        .downcast_ref::<UnsupportedRollout>()
-        .map(|failure| failure.dependencies.as_slice())
 }

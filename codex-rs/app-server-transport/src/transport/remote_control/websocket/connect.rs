@@ -401,10 +401,9 @@ async fn connect_remote_control_websocket(
             connector.clone()
         } else {
             if preparation.task.is_none() {
-                let factory = connect_options.http_clients.http_client_factory().clone();
                 preparation.task = Some(tokio::task::spawn_blocking(move || {
                     ensure_rustls_crypto_provider();
-                    WebSocketConnector::new(&factory).map_err(io::Error::from)
+                    WebSocketConnector::new().map_err(io::Error::from)
                 }));
             }
             let task = preparation.task.as_mut().ok_or_else(|| io::Error::other("missing TLS preparation owner"))?;

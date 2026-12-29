@@ -22,7 +22,7 @@ use crate::session::turn::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use crate::session::turn::build_projected_prompt;
 use crate::session::turn::built_tools;
 use crate::session::turn::prompt_token_estimates;
-use crate::session::turn::validation_mode_base_instructions;
+use crate::session::turn::policy_base_instructions;
 use crate::tools::ToolRouter;
 use crate::turn_timing::TurnTimingState;
 use codex_protocol::error::Result as CodexResult;
@@ -30,7 +30,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use crate::compact::remote::fit::largest_compaction_request_input;
 
 /// How the provider request relates to the turn.
 pub(in crate::compact) enum RequestLane<'a> {
@@ -70,7 +69,7 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
     let turn_context = &step_context.turn;
     let mut history = source_history.clone();
     // The turn's own rendered instructions, so the compaction request shares its cached prefix.
-    let base_instructions = validation_mode_base_instructions(turn_context).await.as_ref().clone();
+    let base_instructions = policy_base_instructions(turn_context).as_ref().clone();
     let tool_router = match &lane {
         RequestLane::Turn(_) => {
             built_tools(
@@ -101,7 +100,6 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
             base_instructions.clone(),
         );
         prompt.output_schema = None;
-        prompt.output_schema_strict = true;
         let effort_update = Session::compaction_reasoning_effort_update(
             turn_context,
             &prompt.input,
@@ -119,7 +117,6 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
             build_prompt(&prepared)
         };
         let mut prompt = project(history.clone());
-        let measured_input = largest_compaction_request_input(&prompt);
         let tool_tokens =
             i64::try_from(prompt.tools.serialized().len().div_ceil(4)).unwrap_or(i64::MAX);
         let estimates = prompt_token_estimates(sess, turn_context, &prompt).await;
@@ -134,7 +131,7 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
                 &mut history,
                 turn_context.as_ref(),
                 &base_instructions,
-                Some(&measured_input),
+                &prompt.input,
                 tool_tokens,
                 estimates.calibrated_tokens,
             )
@@ -400,11 +397,7 @@ fn append_compaction_trigger(prompt: &mut Prompt, effort_update: Option<Response
     prompt.prompt_provenance = prompt
         .prompt_provenance
         .with_appended_items(&suffix, &prompt.stable_context_manifest);
-    prompt.update_input_sources(|_, input| {
-        let mut items = input.to_vec();
-        items.extend(suffix.iter().cloned());
-        *input = items.into();
-    });
+    prompt.input = prompt.input.iter().cloned().chain(suffix).collect();
 }
 
 pub(super) async fn prepare_v2_retained_input_source(

@@ -359,9 +359,6 @@ impl CodexThread {
         validation_origin: Option<(String, String)>,
         task_message: Option<crate::agent::control::MailboxTaskMessage>,
     ) -> CodexResult<()> {
-        if matches!(&sub.op, Op::Shutdown) {
-            self.out_of_band_elicitations.close();
-        }
         // Keep idle selection out until the receiver owns the pending input.
         // Capacity is reserved by the caller before taking this pin.
         let _residency_pin = self.residency_gate.read().await;

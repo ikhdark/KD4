@@ -20,24 +20,10 @@ use crate::types::ThreadGitInfoOrigin;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppendBarrier {
     Ordered,
-    Flush,
     Compaction,
 }
 
 impl LiveThread {
-    #[tracing::instrument(
-        target = "codex_thread_store::live_thread",
-        level = "trace",
-        skip_all,
-        fields(item_count = raw_items.len())
-    )]
-    /// Append history and apply its metadata. A metadata failure can occur after history
-    /// was accepted; retry pending metadata with a barrier instead of replaying the batch.
-    pub async fn append_items(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        self.append_items_with_durability(raw_items, AppendBarrier::Flush, None)
-            .await
-    }
-
     /// Queue items in canonical order and defer rollout plus metadata durability to the next
     /// persist/flush/shutdown barrier.
     pub async fn append_items_ordered(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
@@ -234,7 +220,7 @@ impl LiveThread {
                     | RolloutItem::EventMsg(
                         EventMsg::ItemStarted(_) | EventMsg::ItemCompleted(_)
                             | EventMsg::TurnStarted(_) | EventMsg::TurnAborted(_)
-                            | EventMsg::TurnComplete(_) | EventMsg::ImportedTurnClosed(_)
+                            | EventMsg::TurnComplete(_)
                             | EventMsg::ThreadRolledBack(_) | EventMsg::Error(_)
                             | EventMsg::TokenCount(_)
                     )
@@ -248,7 +234,7 @@ impl LiveThread {
                     self.thread_id, items.to_vec(), &origins, &self.compaction_uncertain,
                 ).await?;
             }
-            AppendBarrier::Ordered | AppendBarrier::Flush => {
+            AppendBarrier::Ordered => {
                 self.thread_store
                     .append_persisted_items_ordered_with_origins(self.thread_id, items.as_slice(), origins)
                     .await?;
@@ -279,12 +265,6 @@ impl LiveThread {
                     );
                 }
                 self.compaction_uncertain.store(false, Ordering::Release);
-            }
-            AppendBarrier::Flush => {
-                // Acceptance and durability are separate: a failed barrier retains
-                // observations for recovery without resubmitting the batch.
-                self.thread_store.flush_thread(self.thread_id).await?;
-                self.settle_due_metadata_after_barrier(&mut metadata_sync).await?;
             }
         }
         Ok(())

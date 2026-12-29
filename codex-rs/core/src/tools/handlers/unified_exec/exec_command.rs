@@ -1,14 +1,13 @@
 //! Coordinates one exec_command call: handler registration plus the ordered launch.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::FunctionCallError;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::handlers::call_not_started;
 use crate::tools::handlers::command_argument_refusal;
-use crate::tools::handlers::command_not_started;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::rewrite_function_command_invocation;
 use crate::tools::handlers::unsupported_payload;
@@ -21,6 +20,7 @@ use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecProcessManager;
+use codex_command_analysis::checks::CommandChecks;
 use codex_otel::SessionTelemetry;
 use codex_otel::TOOL_CALL_UNIFIED_EXEC_METRIC;
 use codex_tools::ToolName;
@@ -31,6 +31,7 @@ use super::super::shell_spec::create_exec_command_tool_for_policy;
 use super::ExecCommandArgs;
 use super::ExecCommandEnvironmentArgs;
 use super::post_unified_exec_tool_use_payload;
+use crate::tools::handlers::workspace::edits_during_run;
 
 mod attempt_identity;
 mod diagnostics;
@@ -40,9 +41,8 @@ mod launch_failure;
 mod launch_result;
 mod nested_failure;
 mod observed_receipt;
-mod permissions;
+mod policy_refusal;
 mod request;
-mod validation_reservation;
 
 use attempt_identity::attempt_context;
 use attempt_identity::identify_attempt;
@@ -53,14 +53,12 @@ use launch_analysis::LaunchDecision;
 use launch_analysis::analyze_launch;
 use launch_result::LaunchedCommand;
 use launch_result::settle_launch;
-use permissions::resolve_permissions;
 use request::resolve_request;
-use validation_reservation::reserve_validation;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) allow_login_shell: bool,
-    pub(crate) allow_escalated_sandbox_permissions: bool,
+    pub(crate) offer_approval_hints: bool,
 }
 
 pub struct ExecCommandHandler {
@@ -72,7 +70,7 @@ impl Default for ExecCommandHandler {
         Self {
             options: ExecCommandHandlerOptions {
                 allow_login_shell: false,
-                allow_escalated_sandbox_permissions: false,
+                offer_approval_hints: false,
             },
         }
     }
@@ -94,7 +92,7 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
             CommandToolOptions {
                 allow_login_shell: self.options.allow_login_shell,
             },
-            self.options.allow_escalated_sandbox_permissions,
+            self.options.offer_approval_hints,
         )
     }
 
@@ -123,9 +121,6 @@ impl ExecCommandHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let preparation_phase =
             crate::tools::tool_dispatch_trace::begin_tool_phase("exec_handler_preparation");
-        let allow_native_analysis = crate::tools::parallel::native_workspace_analysis_cwd(
-            &invocation.step_context, &invocation.payload,
-        ).is_some();
         let ToolInvocation {
             session,
             step_context,
@@ -153,12 +148,9 @@ impl ExecCommandHandler {
             tracker.clone(),
             source,
         );
-        let (site, args) = resolve_request(
-            &arguments, nested, allow_native_analysis, &step_context, &cancellation_token,
-        ).await?;
+        let (site, args) = resolve_request(&arguments, &step_context, &cancellation_token).await?;
         context.env_overrides.clone_from(&args.env);
-        let quiet_on_success = args.quiet_on_success;
-        let mut analysis = match analyze_launch(&context, &site, args, nested).await? {
+        let analysis = match analyze_launch(&context, &site, args, nested).await? {
             LaunchDecision::Launch(analysis) => analysis,
             LaunchDecision::Refused(refusal) => return Ok(refusal),
         };
@@ -174,19 +166,7 @@ impl ExecCommandHandler {
             crate::tools::shell_output_summary::source_read_output_budget(&hook_command)
         });
 
-        let additional_permissions = analysis.args.additional_permissions.take();
-        let permissions = resolve_permissions(
-            &context, &site, analysis.args.sandbox_permissions, additional_permissions,
-        ).await?;
-        let attempt_context = attempt_context(&turn, &analysis, &permissions);
-        if let Some(validation) = analysis.validation.as_mut() {
-            validation.execution_context = Some(crate::validation::ValidationExecutionContext {
-                environment_id: site.turn_environment.environment_id.clone(),
-                cwd: site.policy_cwd().map(Path::to_path_buf),
-                command: analysis.resolved_command.command.clone(),
-                environment_fingerprint: attempt_context.environment_hash.clone(),
-            });
-        }
+        let attempt_context = attempt_context(&turn, &analysis);
         drop(preparation_phase);
         let attempt = identify_attempt(&context, &site, &tracker, &analysis, &attempt_context).await;
         if let Some(key) = &attempt.managed_build_wait_key
@@ -194,12 +174,6 @@ impl ExecCommandHandler {
         {
             return Err(FunctionCallError::structured(refusal));
         }
-        let _suite_permit = match reserve_validation(
-            &context, &site, &analysis, &attempt_context, attempt.workspace_identity.as_deref(),
-        ).await {
-            Ok(permit) => permit,
-            Err(refusal) => return Ok(refusal),
-        };
         let LaunchAnalysis {
             args,
             effective_environment,
@@ -208,13 +182,15 @@ impl ExecCommandHandler {
             invocation_changed,
             resolved_command,
             shell_wrapper_is_owned,
-            validation,
-            validation_launch,
+            contents,
+            checks,
             ..
         } = *analysis;
         let command = resolved_command.command;
         let safety_command = resolved_command.safety_command;
-        let ExecCommandArgs { tty, pipe_stdin, stall_timeout_ms, justification, prefix_rule, .. } = args;
+        let ExecCommandArgs {
+            tty, pipe_stdin, stall_timeout_ms, quiet_on_success, justification, prefix_rule, ..
+        } = args;
         // Carry only an in-memory target through launch. The output task
         // materializes durable storage only after output exceeds the inline
         // projection threshold, so process startup never waits on artifact
@@ -233,17 +209,8 @@ impl ExecCommandHandler {
         let process_id_reservation = manager
             .reserve_process_id()
             .await
-            .map_err(|error| command_not_started(error.to_string()))?;
+            .map_err(|error| call_not_started(error.to_string()))?;
         let process_id = process_id_reservation.process_id();
-        let validation_targets = if !shell_wrapper_is_owned && !tty && !pipe_stdin
-            && turn.full_suite_budget.compilation_evidence_inputs(
-                &crate::validation_task::reservation_owner(&session, &turn, &call_id),
-            ).is_some()
-        {
-            Some(crate::validation_task::native_validation_targets(&session, &turn).await)
-        } else { None };
-        let mut validation_owner =
-            crate::validation_task::ExecValidationOwner::Direct(validation_targets);
         let layout_probe = if !shell_wrapper_is_owned && !tty && !pipe_stdin {
             crate::tools::source_path_repair::completion::begin_probe(
                 &turn, site.native_cwd.as_path(), &command,
@@ -258,14 +225,30 @@ impl ExecCommandHandler {
         {
             ledger.bind(cell_id, &call_id, &command, &site.cwd.inferred_native_path_string(), exact);
         }
-        crate::tools::reruns::launching(
-            &session, &call_id, &command, site.native_cwd.as_path(), &effective_environment, exact,
+        crate::session::candidate::may_continue_work(&turn);
+        crate::tools::command_edits::launching(&tracker, &call_id, &contents, &hook_command, site.native_cwd.as_path()).await;
+        let edited = tracker.lock().await.behavior_edits().into_keys().collect();
+        crate::tools::runs::launching(
+            &session, &call_id, &effective_environment, edited,
         ).await;
+        if exact {
+            crate::tools::reruns::launching(
+                &session, &call_id, &contents, &command, site.native_cwd.as_path(), &effective_environment,
+            );
+        }
+        if checks.as_ref().is_some_and(CommandChecks::has_checks) {
+            edits_during_run::launched(&turn, &call_id, edits_during_run::Run {
+                preview: crate::unified_exec::process_inventory::command_preview(&hook_command),
+                contents,
+                cwd: site.native_cwd.as_path().to_path_buf(),
+                environment: effective_environment.clone(),
+            }).await;
+        }
         let exec_result = manager
             .exec_command(
                 ExecCommandRequest {
                     effective_environment,
-                    validation,
+                    checks,
                     command,
                     command_for_safety: safety_command,
                     attempt_key: attempt.key,
@@ -279,23 +262,16 @@ impl ExecCommandHandler {
                     max_output_tokens,
                     cwd: site.cwd.clone(),
 
-                    normalization_cwd: Some(site.native_cwd.as_path().to_path_buf()),
+                    normalization_cwd: site.native_cwd.as_path().to_path_buf(),
                     turn_environment: site.turn_environment.clone(),
                     tty,
                     pipe_stdin,
-                    sandbox_permissions: permissions.effective.sandbox_permissions,
-                    additional_permissions: permissions.additional_permissions,
-                    additional_permissions_uri: permissions.additional_permissions_uri,
-                    additional_permissions_preapproved: permissions.effective
-                        .permissions_preapproved,
                     justification,
                     prefix_rule,
-                    validation_launch,
                 },
                 process_id_reservation,
                 &context,
                 &cancellation_token,
-                &mut validation_owner,
             )
             .await;
         settle_launch(
@@ -312,7 +288,6 @@ impl ExecCommandHandler {
                 nested_search_window,
             },
             exec_result,
-            validation_owner,
             layout_probe,
         ).await
     }
@@ -390,8 +365,6 @@ impl CoreToolRuntime for ExecCommandHandler {
         invocation.payload = ToolPayload::Function {
             arguments: rewrite_function_command_invocation(
                 &arguments,
-                "exec_command",
-                "cmd",
                 &command_invocation,
                 &updated_input,
             )?,

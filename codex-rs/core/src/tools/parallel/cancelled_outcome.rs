@@ -4,10 +4,16 @@ use std::sync::Arc;
 
 use tokio_util::task::AbortOnDropHandle;
 
+use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolExecutionState;
+
 use crate::FunctionCallError;
 use crate::tools::context::AbortedToolOutput;
+use crate::tools::context::CancellationRecovery;
 use crate::tools::context::ToolInvocation;
 use crate::tools::parallel::ToolCallRuntime;
+use crate::tools::parallel::cancellation::NEVER_STARTED;
+use crate::tools::parallel::cancellation::reconcile_effects;
 use crate::tools::parallel::cancellation::supervise_cancelled_dispatch_cleanup;
 use crate::tools::parallel::dispatch_supervisor::DispatchSupervisor;
 use crate::tools::parallel::workspace_hooks::TOOL_HOOK_CLOSED;
@@ -18,10 +24,8 @@ use crate::tools::registry::record_synthetic_terminal_attempt;
 use crate::tools::router::ToolCall;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 
-const CALL_NOT_ADMITTED: &str =
-    "This call did not reach admission; preserve effects of earlier calls and retry only if still authorized.";
 const CLEANUP_IN_BACKGROUND: &str =
-    "Runtime cleanup is still supervised in the background; cancellation does not establish that effects stopped.";
+    "Its cleanup still runs in the background, so it may still take effect: check the current state before repeating this call.";
 
 impl DispatchSupervisor {
     /// Runs only for the abort that owns the terminal outcome.
@@ -43,16 +47,9 @@ impl DispatchSupervisor {
         if !journal_nested_cancellation {
             drop(self.deadline_gate.take());
         }
-        let mut cancellation_recovery: Option<serde_json::Value>;
         let secs = self.started.elapsed().as_secs_f32();
         self.abort_dispatch_span.record("aborted", true);
-        if cancelled_before_admission {
-            cancellation_recovery = Some(serde_json::json!({
-                "kind": "cancellation_recovery",
-                "effects_state": codex_protocol::tool_failure::ToolEffectsState::None,
-                "retry_safe":false,
-                "required_action":CALL_NOT_ADMITTED,
-            }));
+        let mut recovery = if cancelled_before_admission {
             dispatch_handle.abort();
             match dispatch_handle.await {
                 Ok(result) => return result,
@@ -60,6 +57,14 @@ impl DispatchSupervisor {
                 Err(err) => return Err(ToolCallRuntime::tool_task_join_error(err)),
             }
             self.timing.mark_handler_exit_if_entered();
+            CancellationRecovery {
+                execution_state: ToolExecutionState::NotStarted,
+                effects: ToolEffectsState::None,
+                repeatable: false,
+                next_action: NEVER_STARTED,
+                live_operations: Vec::new(),
+                details: serde_json::Map::new(),
+            }
         } else {
             if cleanup_policy.wait_for_runtime_cancellation {
                 self.runtime_cancellation_token.cancel();
@@ -78,27 +83,23 @@ impl DispatchSupervisor {
                 // State commits likewise publish their update before the response.
                 // A cancelled finite nested call
                 // must account for that invocation before releasing it.
-                cancellation_recovery = cleanup.await;
+                cleanup.await
             } else {
                 // Other runtimes retain their owned dispatch future in a
                 // supervised task so user-visible cancellation does not wait
                 // for teardown beyond the terminal result they already own.
-                cancellation_recovery = Some(serde_json::json!({
-                    "kind": "cancellation_recovery",
-                    "cleanup_state": "pending",
-                    "effects": crate::tools::context::ToolEffectRecovery::unknown(
-                        None,
-                        Some(CLEANUP_IN_BACKGROUND),
-                    ),
-                }));
                 abort_session.terminal_tasks.spawn(cleanup);
+                CancellationRecovery {
+                    execution_state: ToolExecutionState::Unknown,
+                    effects: ToolEffectsState::Unknown,
+                    repeatable: false,
+                    next_action: CLEANUP_IN_BACKGROUND,
+                    live_operations: Vec::new(),
+                    details: serde_json::Map::new(),
+                }
             }
-        }
-        cleanup_policy.reconcile_effects(
-            &mut cancellation_recovery,
-            hook_entered,
-            cancelled_before_admission,
-        );
+        };
+        reconcile_effects(&mut recovery, self.dispatch_state.access(), hook_entered);
         // Required state/process cleanup has joined. What follows does not
         // extend the turn's durable-commit barrier.
         drop(self.commit_guard.take());
@@ -109,17 +110,16 @@ impl DispatchSupervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .recovery_for_call(&self.call.call_id);
         if let Some(retry) = patch_retry {
-            let receipt = serde_json::json!({"kind": "retained_patch_recovery", "retry": retry});
-            let recovery = cancellation_recovery.get_or_insert_with(|| serde_json::json!({}));
-            recovery["retained_patch_recovery"] = receipt;
+            recovery.details.insert("retained_patch_recovery".into(), serde_json::json!({"retry": retry}));
         }
-        let mut response = ToolCallRuntime::aborted_response(&self.call, secs, &self.abort_invocation);
-        if let Some(recovery) = cancellation_recovery {
-            response.result = Box::new(AbortedToolOutput {
+        let mut response = AnyToolResult::new(
+            self.call.call_id.clone(),
+            self.call.payload.clone(),
+            Box::new(AbortedToolOutput {
                 message: ToolCallRuntime::abort_message_for(&self.abort_invocation, &self.call, secs),
-                recovery: Some(recovery),
-            });
-        }
+                recovery,
+            }),
+        );
         record_synthetic_terminal_attempt(
             &self.abort_invocation, &mut response, &self.dispatch_state,
         ).await;
@@ -142,23 +142,12 @@ impl DispatchSupervisor {
 }
 
 impl ToolCallRuntime {
-    pub(in crate::tools::parallel) fn aborted_response(call: &ToolCall, secs: f32, invocation: &ToolInvocation) -> AnyToolResult {
-        AnyToolResult::new(
-            call.call_id.clone(),
-            call.payload.clone(),
-            Box::new(AbortedToolOutput {
-                message: Self::abort_message_for(invocation, call, secs),
-                recovery: None,
-            }),
-        )
-    }
-
     /// Renders a cancelled call from whatever origin recorded itself.
     ///
     /// The call's own cause wins over the turn's: a nested runtime deadline is
     /// more specific than the turn tearing down around it. Only a cancellation
-    /// no origin recorded falls back to the historical user wording.
-    pub(in crate::tools::parallel) fn abort_message_for(invocation: &ToolInvocation, call: &ToolCall, secs: f32) -> String {
+    /// no origin recorded reads as aborted by the user.
+    fn abort_message_for(invocation: &ToolInvocation, call: &ToolCall, secs: f32) -> String {
         let cause = invocation.source.cancellation_cause().or_else(|| {
             invocation
                 .step_context

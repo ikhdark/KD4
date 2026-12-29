@@ -78,11 +78,11 @@ impl Session {
     }
 
     pub(super) fn mcp_diagnostics(&self)
-        -> impl Fn(Event, Option<String>, std::time::SystemTime) -> codex_mcp::McpDiagnosticFuture + Send + Sync + 'static
+        -> impl Fn(Event, std::time::SystemTime) -> codex_mcp::McpDiagnosticFuture + Send + Sync + 'static
     {
         let live_thread = self.live_thread().clone();
         let thread_id = self.thread_id;
-        move |event, parent_mcp_startup_attempt_id, observed_at| {
+        move |event, observed_at| {
             let live_thread = live_thread.clone();
             Box::pin(async move {
                 // The MCP owner projects only redacted diagnostic fields before
@@ -91,7 +91,6 @@ impl Session {
                     thread_id, observed_at.into(),
                 );
                 origin.event_id = (!event.id.is_empty()).then_some(event.id);
-                origin.parent_mcp_startup_attempt_id = parent_mcp_startup_attempt_id;
                 if let Err(error) = live_thread.append_diagnostic_event_ordered(&event.msg, origin).await {
                     error!(target: "codex_core::session", "failed to queue MCP diagnostic: {error:#}");
                 }
@@ -192,7 +191,7 @@ impl Session {
         // Keep the timer alive until after the publication receipt is stored:
         // telemetry must not run between channel acceptance and receipt ownership.
         let _send_wait_timer =
-            codex_otel::start_global_timer("codex.event_channel.send_wait.duration_ms", &[]);
+            codex_otel::start_global_timer("codex.event_channel.send_wait.duration_ms");
         let result = codex_mcp::event_queue::send_event(&self.tx_event, event).await;
         match result {
             Ok(()) => {

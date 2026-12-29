@@ -7,7 +7,6 @@ use super::admission::reject_callback_limit;
 use super::admission::reject_unavailable_callback;
 use super::super::RuntimeEvent;
 use super::super::RuntimeState;
-use super::super::observation_callbacks::graph_trace_operation;
 use super::super::value::throw_type_error;
 use super::super::value::v8_value_to_json;
 
@@ -23,7 +22,7 @@ pub(in crate::runtime) fn tool_callback(
             return;
         }
     };
-    if reject_unavailable_callback(scope, Some(tool_index), &mut retval) {
+    if reject_unavailable_callback(scope, tool_index, &mut retval) {
         return;
     }
     let input = if args.length() == 0 {
@@ -48,6 +47,7 @@ pub(in crate::runtime) fn tool_callback(
             .enabled_tools
             .get(tool_index)
             .ok_or_else(|| "tool callback data is out of range".to_string())?;
+        let native = state.enabled_tools.native_index(&tool.global_name) == Some(tool_index);
         let (semantic_name, timeout_input, timeout_override) = match state
             .enabled_tools
             .operation_semantics(tool_index, input.as_ref())?
@@ -61,18 +61,6 @@ pub(in crate::runtime) fn tool_callback(
                     (None, "wait_for_file") => arguments["timeout_ms"].as_u64()
                         .filter(|ms| (1..=300_000).contains(ms))
                         .map(codex_code_mode_protocol::tool_owned_timeout_with_grace),
-                    (None, "git_status") => arguments["wait_ms"].as_u64()
-                        // Even ordinary status can acquire bounded competing-writer hints.
-                        .or_else(|| (arguments["include_ownership"] != false).then_some(0))
-                        .filter(|ms| *ms <= 300_000)
-                        .map(|ms| {
-                            // The producer allowance already includes grace. Older
-                            // producers supplied none, so still protect the wait.
-                            tool.default_timeout_ms.map_or_else(
-                                || codex_code_mode_protocol::tool_owned_timeout_with_grace(ms),
-                                |base| if base == 0 { 0 } else { base.saturating_add(ms) },
-                            )
-                        }),
                     _ => None,
                 };
                 (name, Some(arguments), timeout_override)
@@ -80,9 +68,7 @@ pub(in crate::runtime) fn tool_callback(
             None => {
                 // Only native process owners can select a passive wait or
                 // extend the wrapper timeout from their payload.
-                let timeout_input = input.as_ref().filter(|_| {
-                    state.enabled_tools.native_index(&tool.global_name) == Some(tool_index)
-                });
+                let timeout_input = input.as_ref().filter(|_| native);
                 (&tool.tool_name, timeout_input, tool.default_timeout_ms)
             }
         };
@@ -91,7 +77,7 @@ pub(in crate::runtime) fn tool_callback(
         let timeout_override = timeout_override.or_else(|| {
             if state.default_tool_timeout_ms != codex_code_mode_protocol::DEFAULT_TOOL_TIMEOUT_MS
                 || semantic_name.namespace.is_some()
-                || state.enabled_tools.native_index(&tool.global_name) != Some(tool_index)
+                || !native
             {
                 return None;
             }
@@ -107,26 +93,31 @@ pub(in crate::runtime) fn tool_callback(
             tool.tool_name.clone(),
             tool.kind,
             semantic_name.clone(),
+            native,
             default_timeout_ms,
         ))
     })();
-    let (tool_name, tool_kind, semantic_name, default_timeout_ms) = match invocation {
+    let (tool_name, tool_kind, semantic_name, native, default_timeout_ms) = match invocation {
         Ok(invocation) => invocation,
         Err(error) => {
             throw_type_error(scope, &error);
             return;
         }
     };
-    let timeout_ms = match tool_timeout_ms(scope, args, default_timeout_ms) {
-        Ok(timeout_ms) => timeout_ms,
+    let timeout_ms = match explicit_timeout_ms(scope, args) {
+        Ok(Some(timeout_ms)) => codex_code_mode_protocol::explicit_tool_timeout(
+            native.then_some(semantic_name.name.as_str()),
+            timeout_ms,
+        ),
+        Ok(None) => default_timeout_ms,
         Err(error_text) => {
             throw_type_error(scope, &error_text);
             return;
         }
     };
 
-    // Serialization and option getters can call exit() reentrantly.
-    if reject_unavailable_callback(scope, Some(tool_index), &mut retval) {
+    // Serialization and option getters can dispatch calls of their own.
+    if reject_unavailable_callback(scope, tool_index, &mut retval) {
         return;
     }
 
@@ -140,7 +131,7 @@ pub(in crate::runtime) fn tool_callback(
         .get_slot::<RuntimeState>()
         .is_some_and(|state| !state.can_admit_callback())
     {
-        reject_callback_limit(scope, resolver, promise, Some(tool_index), &mut retval);
+        reject_callback_limit(scope, resolver, promise, tool_index, &mut retval);
         return;
     }
 
@@ -176,11 +167,10 @@ pub(in crate::runtime) fn tool_callback(
     if codex_protocol::timing::observations::enabled() {
         let cell = scope.get_slot::<RuntimeState>().map(|state| state.tool_call_id.clone());
         let context = scope.get_continuation_preserved_embedder_data();
-        let graph_node = v8::Local::<v8::String>::try_from(context).ok()
-            .map(|value| value.to_rust_string_lossy(scope))
-            .map(|context| graph_trace_operation(&context).unwrap_or(context));
+        let helper = v8::Local::<v8::String>::try_from(context).ok()
+            .map(|value| value.to_rust_string_lossy(scope));
         let _ = codex_protocol::timing::observations::record("nested_tool_dispatched", "", "", &id,
-            serde_json::json!({"cell_call_id":cell, "graph_node":graph_node,
+            serde_json::json!({"cell_call_id":cell, "helper":helper,
                 "shared_ns":codex_code_mode_protocol::shared_monotonic_now()}));
     }
     retval.set(promise.into());
@@ -223,13 +213,12 @@ fn tool_timeout_default(
     }
 }
 
-fn tool_timeout_ms(
+fn explicit_timeout_ms(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
-    default_timeout_ms: u64,
-) -> Result<u64, String> {
+) -> Result<Option<u64>, String> {
     if args.length() < 2 || args.get(1).is_undefined() {
-        return Ok(default_timeout_ms);
+        return Ok(None);
     }
     let options = v8::Local::<v8::Object>::try_from(args.get(1))
         .map_err(|_| "nested tool options must be an object containing `timeout_ms`".to_string())?;
@@ -239,7 +228,7 @@ fn tool_timeout_ms(
         .get(scope, key.into())
         .ok_or_else(|| "failed to read nested tool timeout_ms".to_string())?;
     if value.is_undefined() {
-        return Ok(default_timeout_ms);
+        return Ok(None);
     }
     // Control options are typed, not JavaScript-coercible inputs. In particular
     // do not invoke user valueOf/toString code before dispatch admission.
@@ -258,5 +247,5 @@ fn tool_timeout_ms(
             "nested tool timeout_ms must be a positive integer no greater than {MAX_TOOL_TIMEOUT_MS}"
         ));
     }
-    Ok(timeout_ms as u64)
+    Ok(Some(timeout_ms as u64))
 }

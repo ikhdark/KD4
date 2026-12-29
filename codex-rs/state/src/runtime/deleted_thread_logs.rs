@@ -34,7 +34,7 @@ impl StateRuntime {
             let mut failures = 0;
             while !runtime.is_closed() {
                 cleanup.requested.store(false, Ordering::SeqCst);
-                match runtime.drain_deleted_thread_logs(None).await {
+                match runtime.drain_deleted_thread_logs().await {
                     Ok(false) => break,
                     Ok(true) => {
                         failures = 0;
@@ -61,15 +61,10 @@ impl StateRuntime {
 
     /// Drain one bounded quantum. Select and verify the state fence only after
     /// reserving the log writer, matching insertion's lock order.
-    pub(super) async fn drain_deleted_thread_logs(
-        &self,
-        only_thread_ids_json: Option<&str>,
-    ) -> anyhow::Result<bool> {
+    async fn drain_deleted_thread_logs(&self) -> anyhow::Result<bool> {
         let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pending_deleted_thread_log_cleanup
-              WHERE ?1 IS NULL OR thread_id IN (SELECT value FROM json_each(?1)))",
+            "SELECT EXISTS(SELECT 1 FROM pending_deleted_thread_log_cleanup)",
         )
-        .bind(only_thread_ids_json)
         .fetch_one(self.pool.as_ref())
         .await?;
         if !pending {
@@ -83,10 +78,8 @@ impl StateRuntime {
             "SELECT pending.thread_id, pending.deletion_token, deleted.thread_id IS NOT NULL
              FROM pending_deleted_thread_log_cleanup AS pending
              LEFT JOIN deleted_thread_owners AS deleted USING (thread_id)
-             WHERE ?1 IS NULL OR pending.thread_id IN (SELECT value FROM json_each(?1))
-             ORDER BY pending.thread_id LIMIT ?2",
+             ORDER BY pending.thread_id LIMIT ?",
         )
-        .bind(only_thread_ids_json)
         .bind(DELETED_LOG_CLEANUP_THREAD_BATCH)
         .fetch_all(&mut *state)
         .await?;

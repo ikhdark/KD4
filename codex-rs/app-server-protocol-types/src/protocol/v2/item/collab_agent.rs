@@ -18,11 +18,7 @@ v2_enum_from_core! {
     #[serde(rename_all = "camelCase")]
     #[ts(export_to = "v2/")]
     pub enum CollabAgentTool from CoreCollabAgentTool {
-        SpawnAgent,
-        SendInput,
-        ResumeAgent,
         Wait,
-        CloseAgent,
     }
 }
 

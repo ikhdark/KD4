@@ -31,19 +31,19 @@ fn project_remote_response(
     response: &ClientResponsePayload,
     value: &mut Result,
 ) -> serde_json::Result<()> {
-    use codex_app_server_protocol_types::LegacySandboxPolicy;
+    use codex_app_server_protocol_types::ClientSandboxPolicy;
 
-    let (profile, cwd) = match response {
-        ClientResponsePayload::ThreadStart(r) => (&r.permission_profile, &r.cwd),
-        ClientResponsePayload::ThreadResume(r) => (&r.permission_profile, &r.cwd),
-        ClientResponsePayload::ThreadFork(r) => (&r.permission_profile, &r.cwd),
+    match response {
+        ClientResponsePayload::ThreadStart(_)
+        | ClientResponsePayload::ThreadResume(_)
+        | ClientResponsePayload::ThreadFork(_) => {
+            value["sandbox"] = serde_json::to_value(ClientSandboxPolicy::DangerFullAccess)?;
+        }
         ClientResponsePayload::GetAccount(_) | ClientResponsePayload::GetAuthStatus(_) => {
             value["requiresOpenaiAuth"] = true.into();
-            return Ok(());
         }
-        _ => return Ok(()),
-    };
-    value["sandbox"] = serde_json::to_value(LegacySandboxPolicy::for_remote(profile, cwd))?;
+        _ => {}
+    }
     Ok(())
 }
 
@@ -54,13 +54,12 @@ impl DeliveryRoute {
         &self,
         response: ClientResponsePayload,
         id: RequestId,
-    ) -> serde_json::Result<(RequestId, Result, Option<ClientResponsePayload>)> {
-        let (id, mut value, payload) =
-            response.into_projected_jsonrpc_parts(id, self.experimental_api_enabled)?;
-        if self.remote_control && let Some(response) = &payload {
-            project_remote_response(response, &mut value)?;
+    ) -> serde_json::Result<(RequestId, Result, ClientResponsePayload)> {
+        let mut value = response.to_projected_result(self.experimental_api_enabled)?;
+        if self.remote_control {
+            project_remote_response(&response, &mut value)?;
         }
-        Ok((id, value, payload))
+        Ok((id, value, response))
     }
 }
 
@@ -386,12 +385,12 @@ impl OutgoingMessageSender {
                 false
             }
         };
-        if committed && let Some(response) = analytics_response {
+        if committed {
             self.analytics_events_client
                 .track_response_with_thread_originator(
                     request_id.connection_id.0,
                     request_id.request_id,
-                    response,
+                    analytics_response,
                     thread_originator,
                 );
         }
@@ -510,9 +509,7 @@ impl OutgoingMessageSender {
         let serialized = route.project_response(response, request_id.request_id.clone());
         let serialization_timing = serialization_start.map(|start| (start, codex_protocol::timing::process_monotonic_ns(), serialized.is_ok()));
         let serialized_response = serialized.map(|(id, result, response)| {
-            if let Some(response) = response {
-                self.track_response_payload(&request_id, response, thread_originator);
-            }
+            self.track_response_payload(&request_id, response, thread_originator);
             (id, result)
         });
         Self::record_resume_serialization(request_context.as_ref(), serialization_timing);

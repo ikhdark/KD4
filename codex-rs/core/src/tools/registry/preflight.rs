@@ -85,16 +85,21 @@ impl CodeModeArgumentPreflight {
         schema: Option<&Value>,
         payload: &ToolPayload,
         parsed_function_arguments: Option<&ParsedFunctionArguments>,
-        native_compatibility: bool,
+        native: bool,
     ) -> Result<(), codex_protocol::tool_failure::ToolFailure> {
         use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
         let reject = |message| ToolFailure::no_effects(ToolFailureCode::InvalidInput, message);
+        let operation = native
+            .then(|| crate::tools::handlers::native_tools::operation_name(&tool_name.name))
+            .flatten()
+            .map(ToolName::plain);
+        let called_name = operation.as_ref().unwrap_or(tool_name);
         let ToolPayload::Function { arguments } = payload else {
             return Ok(());
         };
-        // Preserve the native decoders' compatibility rules. Consult the
+        // These native decoders decide what they accept. Consult the
         // advertised validator only to explain an already rejected payload.
-        let native_rejection = if native_compatibility && tool_name.namespace.is_none() {
+        let native_rejection = if native && tool_name.namespace.is_none() {
             match tool_name.name.as_str() {
                 "exec_command" => Some(crate::tools::handlers::validate_exec_command_arguments(arguments)),
                 "read_file" => Some(crate::tools::handlers::validate_read_file_arguments(arguments)),
@@ -105,11 +110,15 @@ impl CodeModeArgumentPreflight {
         };
         let native_rejection = match native_rejection {
             Some(Ok(())) => return Ok(()),
-            Some(Err(message)) => Some(message),
+            Some(Err(mut failure)) if failure.is_handler_refusal() => {
+                failure.message = rejection_message(called_name, &failure.message);
+                return Err(failure);
+            }
+            Some(Err(failure)) => Some(failure.message),
             None => None,
         };
         // Mistakes the schema can reject but not explain.
-        if native_compatibility
+        if native
             && tool_name.namespace.is_none()
             && tool_name.name == "read_tool_output"
             && let Some(hint) =
@@ -130,7 +139,7 @@ impl CodeModeArgumentPreflight {
             })?;
         if !value.is_object() {
             let mut failure = reject(rejection_message(
-                tool_name,
+                called_name,
                 "$: expected a JSON object for arguments",
             ));
             failure.field_errors.push(ToolFieldError {
@@ -139,8 +148,14 @@ impl CodeModeArgumentPreflight {
             });
             return Err(failure);
         }
+        if native && tool_name.namespace.is_none() && tool_name.name == "write_stdin"
+            && crate::tools::handlers::unified_exec::is_build_wait_acknowledgement(value)
+        {
+            // Its handler checks the whole acknowledgement.
+            return Ok(());
+        }
         let mut value = std::borrow::Cow::Borrowed(value);
-        if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "write_stdin"
+        if native && tool_name.namespace.is_none() && tool_name.name == "write_stdin"
             && value.get("yield_time_ms").and_then(Value::as_u64)
                 .is_some_and(|ms| ms < crate::unified_exec::MIN_YIELD_TIME_MS)
         {
@@ -153,7 +168,7 @@ impl CodeModeArgumentPreflight {
         let validator = validator.as_ref().map_err(|message| {
             ToolFailure::no_effects(ToolFailureCode::Failed, message.clone())
         })?;
-        let native_read = native_compatibility && tool_name.namespace.is_none();
+        let native_read = native && tool_name.namespace.is_none();
         let focus_read_file_selectors = native_read && tool_name.name == "read_file";
         let focus_selectors = focus_read_file_selectors || (native_read && tool_name.name == "read_tool_output");
         let mut tail_selector_errors = None;
@@ -175,7 +190,7 @@ impl CodeModeArgumentPreflight {
         let diagnostic = match diagnostic {
             Some(failure) if is_validator_indeterminate(&failure) => {
                 let mut failure = native_rejection.map(reject).unwrap_or(failure);
-                failure.message = rejection_message(tool_name, &failure.message);
+                failure.message = rejection_message(called_name, &failure.message);
                 return Err(failure);
             }
             diagnostic => diagnostic,
@@ -264,10 +279,12 @@ impl CodeModeArgumentPreflight {
                         "selector_branches": details,
                     }));
                 }
-                if tool_name.namespace.is_none() && tool_name.name == "update_plan" {
+                if tool_name.namespace.is_none()
+                    && tool_name.name == codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME
+                {
                     failure.safe_next_actions.push(codex_tools::builtin_specs::PLAN_CLOSING_EXAMPLE.into());
                 }
-                failure.message = rejection_message(tool_name, &failure.message);
+                failure.message = rejection_message(called_name, &failure.message);
                 Err(failure)
             }
             None => Ok(()),

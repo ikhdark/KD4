@@ -69,7 +69,7 @@ def _dependency_hint(package: str, *, upgrade: bool = False) -> str:
     return (
         "Activate the repo-selected environment first, then install it with "
         f"`{command}`. If this repo uses a local virtualenv, start with "
-        "`source .venv/bin/activate`; otherwise use this repo's configured shared fallback "
+        "`.venv\\Scripts\\Activate.ps1`; otherwise use this repo's configured shared fallback "
         "environment. If your project declares dependencies, prefer that project's normal "
         "`uv sync` flow."
     )
@@ -408,11 +408,8 @@ def _publish_image(staged: Path, path: Path, *, force: bool) -> None:
     try:
         if force:
             os.replace(staged, path)
-        elif os.name == "nt":
-            os.rename(staged, path)  # Windows rename refuses an existing target.
         else:
-            os.link(staged, path)  # Atomic no-replace publication.
-            staged.unlink(missing_ok=True)
+            os.rename(staged, path)  # Windows rename refuses an existing target.
     except FileExistsError as error:
         raise _OutputAlreadyExists(
             f"Output already exists: {path} (use --force to overwrite)"

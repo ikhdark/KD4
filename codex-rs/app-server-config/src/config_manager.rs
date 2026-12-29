@@ -7,11 +7,9 @@ mod runtime_features;
 
 use self::load_cache::ConfigLoadCache;
 use codex_app_server_transport::RemoteControlHandle;
-use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
 use codex_config::LoaderOverrides;
-use codex_config::ThreadConfigLoader;
 use codex_config::loader::load_config_layers_state;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
@@ -45,8 +43,6 @@ pub struct ConfigManager {
     loader_overrides: LoaderOverrides,
     pub(crate) strict_config: bool,
     cloud_config_bundle: Arc<RwLock<CloudConfigLoader>>,
-    arg0_paths: Arg0DispatchPaths,
-    thread_config_loader: Arc<RwLock<Arc<dyn ThreadConfigLoader>>>,
     load_cache: Arc<RwLock<ConfigLoadCache>>,
     load_generation: Arc<AtomicU64>,
     // One publication owner across plugin/account/MCP and explicit user-layer
@@ -63,8 +59,6 @@ impl ConfigManager {
         loader_overrides: LoaderOverrides,
         strict_config: bool,
         cloud_config_bundle: CloudConfigBundleLoader,
-        arg0_paths: Arg0DispatchPaths,
-        thread_config_loader: Arc<dyn ThreadConfigLoader>,
     ) -> Self {
         Self {
             codex_home,
@@ -76,8 +70,6 @@ impl ConfigManager {
                 bundle: cloud_config_bundle,
                 supplied_at_startup: true,
             })),
-            arg0_paths,
-            thread_config_loader: Arc::new(RwLock::new(thread_config_loader)),
             load_cache: Arc::new(RwLock::new(ConfigLoadCache::default())),
             load_generation: Arc::new(AtomicU64::new(0)),
             runtime_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -94,38 +86,12 @@ impl ConfigManager {
         self.runtime_refresh_lock.lock().await
     }
 
-    pub(crate) fn user_config_path(&self) -> std::io::Result<AbsolutePathBuf> {
+    pub(crate) fn user_config_path(&self) -> AbsolutePathBuf {
         self.loader_overrides.user_config_path(self.codex_home())
     }
 
     pub fn current_cli_overrides(&self) -> Vec<(String, TomlValue)> {
         self.cli_overrides.as_ref().clone()
-    }
-
-    pub fn replace_thread_config_loader(
-        &self,
-        thread_config_loader: Arc<dyn ThreadConfigLoader>,
-    ) {
-        let policy = self.cloud_config_bundle.write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut guard = self
-            .thread_config_loader
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = std::mem::replace(&mut *guard, thread_config_loader);
-        self.invalidate_load_cache_locked("thread_config_loader");
-        drop(guard);
-        drop(policy);
-        drop(previous);
-    }
-
-    fn current_thread_config_loader(&self) -> Arc<dyn ThreadConfigLoader> {
-        Arc::clone(
-            &*self
-                .thread_config_loader
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
     }
 
     /// Loads the latest config for `fallback_cwd`. Without a cwd the request is
@@ -164,7 +130,6 @@ impl ConfigManager {
             .loader_overrides(self.loader_overrides.clone())
             .strict_config(self.strict_config)
             .cloud_config_bundle(self.current_cloud_config_bundle())
-            .thread_config_loader(self.current_thread_config_loader())
             .fallback_cwd(fallback_cwd)
             .ignore_project_config(ignore_project_config)
     }
@@ -202,15 +167,12 @@ impl ConfigManager {
             self.current_cli_overrides(),
         )
         .await?;
-        if self.loader_overrides.user_config_path.is_some()
-            || self.loader_overrides.user_config_profile.is_some()
-        {
-            let user_config_path = self.loader_overrides.user_config_path(self.codex_home())?;
+        if let Some(profile) = &self.loader_overrides.user_config_profile {
             config.config_layer_stack = config
                 .config_layer_stack
                 .with_user_config_profile(
-                    &user_config_path,
-                    self.loader_overrides.user_config_profile.as_ref(),
+                    &self.user_config_path(),
+                    Some(profile),
                     TomlValue::Table(toml::map::Map::new()),
                 )
                 .into();
@@ -333,7 +295,6 @@ impl ConfigManager {
     ) -> std::io::Result<(ConfigLayerStack, CloudConfigBundleLoader)> {
         let generation = self.policy_generation();
         self.validate_policy_generation(generation)?;
-        let thread_config_loader = self.current_thread_config_loader();
         let loader = self.current_cloud_config_bundle().for_load();
         let layers = load_config_layers_state(
             LOCAL_FS.as_ref(),
@@ -345,7 +306,6 @@ impl ConfigManager {
                 strict_config: self.strict_config,
                 cloud_config_bundle: loader.clone(),
             },
-            thread_config_loader.as_ref(),
         )
         .await;
         match layers {
@@ -359,6 +319,5 @@ impl ConfigManager {
 
     fn apply_runtime_overrides(&self, config: &mut Config) {
         self.apply_runtime_feature_enablement(config);
-        config.codex_self_exe = self.arg0_paths.codex_self_exe.clone();
     }
 }

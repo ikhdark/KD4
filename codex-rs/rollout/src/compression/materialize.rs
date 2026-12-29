@@ -52,7 +52,7 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
         return Ok(plain_path);
     }
 
-    let temp_path = temp_path_for(plain_path.as_path(), "decompress");
+    let temp_path = temp_path_for(plain_path.as_path());
     if let Some(parent) = plain_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -115,14 +115,14 @@ fn create_file_with_permissions(path: &Path, permissions: &Permissions) -> io::R
     Ok(file)
 }
 
-fn temp_path_for(path: &Path, operation: &str) -> PathBuf {
+fn temp_path_for(path: &Path) -> PathBuf {
     let mut file_name = path
         .file_name()
         .map(OsStr::to_os_string)
         .unwrap_or_else(|| OsStr::new("rollout").to_os_string());
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     file_name.push(format!(
-        ".{operation}.{}.{counter}{TEMP_SUFFIX}",
+        ".decompress.{}.{counter}{TEMP_SUFFIX}",
         std::process::id()
     ));
     path.with_file_name(file_name)

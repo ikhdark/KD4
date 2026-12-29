@@ -615,12 +615,9 @@ impl ConnectorService {
                     let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
                     let conn = TokioIo::new(conn);
                     let conn = TokioIo::new(conn);
-                    let observation = hyper_util::kd4_timing::Span::start("tls_handshake");
-                    let result = RustlsConnector::from(tls)
+                    let io = RustlsConnector::from(tls)
                         .connect(server_name, conn)
-                        .await;
-                    observation.finish(result.is_ok());
-                    let io = result?;
+                        .await?;
                     let io = TokioIo::new(io);
                     return Ok(Conn {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: io }),
@@ -895,12 +892,9 @@ impl ConnectorService {
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
                     let tunneled = tunnel.call(dst).await?;
-                    let observation = hyper_util::kd4_timing::Span::start("tls_handshake");
-                    let result = RustlsConnector::from(tls.clone())
+                    let io = RustlsConnector::from(tls.clone())
                         .connect(server_name, TokioIo::new(tunneled))
-                        .await;
-                    observation.finish(result.is_ok());
-                    let io = result?;
+                        .await?;
 
                     return Ok(Conn {
                         inner: self.verbose.wrap(RustlsTlsConn {
@@ -953,9 +947,7 @@ impl Service<Uri> for ConnectorService {
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
-        let context = hyper_util::kd4_timing::connection();
-        let future = with_timeout(self.clone().connect(dst), self.simple_timeout);
-        Box::pin(hyper_util::kd4_timing::scope(context, future))
+        Box::pin(with_timeout(self.clone().connect(dst), self.simple_timeout))
     }
 }
 

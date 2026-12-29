@@ -1,12 +1,11 @@
 //! Bounded walk results, diagnostic accounting and truncation markers.
 
 use crate::walk::entry::WalkFileMetadata;
-use crate::WalkFilters;
 use codex_utils_path_uri::PathUri;
 use std::collections::BTreeMap;
 use std::io;
 
-/// Limit for compact walk outcome JSON, before RPC framing.
+/// Limit for compact walk outcome JSON.
 pub const MAX_WALK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WALK_FRONTIER: usize = 64;
 
@@ -16,7 +15,7 @@ fn is_zero(value: &usize) -> bool {
 }
 
 /// Type of a filesystem entry returned by a walk.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WalkEntryKind {
     Directory,
@@ -24,19 +23,17 @@ pub enum WalkEntryKind {
 }
 
 /// One entry returned by a walk.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalkEntry {
     pub path: PathUri,
     pub kind: WalkEntryKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Box<WalkFileMetadata>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata_error: Option<String>,
 }
 
 /// A descendant that could not be inspected during a walk.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalkError {
     pub path: PathUri,
@@ -44,16 +41,17 @@ pub struct WalkError {
 }
 
 /// A scope to re-examine, not a resumable offset into a mutable directory.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalkStop {
     pub path: PathUri,
-    pub reason: String,
+    pub reason: WalkStopReason,
     pub effective_limit: usize,
     pub partially_examined: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WalkStopReason {
     ExaminationLimit,
     EntryLimit,
@@ -75,23 +73,6 @@ impl WalkStopReason {
             Self::DirectoryLimit => "directory_limit",
             Self::FrontierLimit => "frontier_limit",
         }
-    }
-}
-
-impl WalkStop {
-    /// Preserve unknown reasons from other peers without inferring a known cutoff.
-    pub fn known_reason(&self) -> Option<WalkStopReason> {
-        [
-            WalkStopReason::ExaminationLimit,
-            WalkStopReason::EntryLimit,
-            WalkStopReason::ResponseBytes,
-            WalkStopReason::GitignoreUnavailable,
-            WalkStopReason::DepthLimit,
-            WalkStopReason::DirectoryLimit,
-            WalkStopReason::FrontierLimit,
-        ]
-        .into_iter()
-        .find(|reason| reason.as_str() == self.reason)
     }
 }
 
@@ -123,7 +104,7 @@ impl WalkSkip {
 /// Totals for eligible descendants observed during the same bounded scan.
 /// The root is excluded. Bytes are logical file sizes counted per path,
 /// not unique objects or allocated storage. Errors/cutoffs make totals partial.
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalkSummary {
     pub files: usize,
@@ -137,49 +118,28 @@ pub struct WalkSummary {
 }
 
 /// Entries and recoverable errors collected by a bounded walk.
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalkOutcome {
-    /// Acknowledges handle-bound no-follow enumeration, not a frozen tree.
-    /// Absence from older peers must never certify strict source scope.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub no_follow_enforced: bool,
-    /// Positive acknowledgement even on entry-returning walks. False for
-    /// older peers and when traversal omitted links or other unclassified entries.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub all_entries_classified: bool,
-    /// Older peers omit this and cannot certify gitignore-filtered scope.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub gitignore_applied: bool,
     /// Observed entries omitted by gitignore rules; an ignored directory counts
     /// once and its contents are not examined.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub gitignored_entries: usize,
-    /// Older peers cannot silently acknowledge requested metadata.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub metadata_included: bool,
-    /// Presence acknowledges summary-only execution, including on empty trees.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Present for a summary-only walk, including on empty trees.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<WalkSummary>,
     pub entries: Vec<WalkEntry>,
     pub errors: Vec<WalkError>,
     /// Whether a traversal budget prevented inspecting all eligible descendants.
     pub truncated: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unexplored: Vec<WalkStop>,
-    /// Omitted cutoff records (not unvisited descendants). Absent on legacy peers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unexplored_omitted: Option<usize>,
-    /// Echo only when filters were applied. Older remote backends omit this;
-    /// their unfiltered response must not certify a filtered requested scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_filters: Option<WalkFilters>,
+    /// Omitted cutoff records (not unvisited descendants).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unexplored_omitted: usize,
 }
 
 pub(super) fn record_walk_skip(outcome: &mut WalkOutcome, reason: WalkSkip) {
-    if !matches!(reason, WalkSkip::PatternFilter | WalkSkip::Gitignored) {
-        outcome.all_entries_classified = false;
-    }
     if let Some(summary) = &mut outcome.summary {
         *summary.skipped.entry(reason.as_str().into()).or_default() += 1;
     }
@@ -196,12 +156,12 @@ pub(crate) fn record_walk_stop(
 ) {
     outcome.truncated = true;
     if budget.frontier_collapsed {
-        outcome.unexplored_omitted = outcome.unexplored_omitted.map(|n| n.saturating_add(1));
+        outcome.unexplored_omitted = outcome.unexplored_omitted.saturating_add(1);
         return;
     }
     let stop = WalkStop {
         path,
-        reason: reason.as_str().into(),
+        reason,
         effective_limit,
         partially_examined,
     };
@@ -210,7 +170,7 @@ pub(crate) fn record_walk_stop(
         outcome.unexplored.push(stop);
     } else {
         outcome.unexplored.push(frontier_fallback(root));
-        outcome.unexplored_omitted = Some(1);
+        outcome.unexplored_omitted = 1;
         budget.frontier_collapsed = true;
     }
 }
@@ -218,7 +178,7 @@ pub(crate) fn record_walk_stop(
 fn frontier_fallback(root: &PathUri) -> WalkStop {
     WalkStop {
         path: root.clone(),
-        reason: WalkStopReason::FrontierLimit.as_str().into(),
+        reason: WalkStopReason::FrontierLimit,
         effective_limit: MAX_WALK_FRONTIER,
         partially_examined: true,
     }
@@ -257,7 +217,7 @@ pub(crate) struct WalkResponseBudget {
 
 impl WalkResponseBudget {
     pub(crate) fn new(outcome: &WalkOutcome, root: &PathUri) -> io::Result<Self> {
-        // The envelope includes filters. The fixed reserve covers the
+        // The fixed reserve covers the
         // frontier key/brackets, gitignore count, and growth of the summary's
         // counters and seven fixed skip keys. The root stop is reserved separately.
         const MAX_DYNAMIC_FIELDS_BYTES: usize = 1024;

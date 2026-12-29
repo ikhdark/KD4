@@ -27,7 +27,7 @@ stdout: string,
 stderr: string,
 /**
  * Exact undelivered stdout suffix, appended after streamed raw deltas.
- * When present use these bytes, not the lossy legacy `stdout` projection.
+ * When present use these bytes, not the lossy `stdout`.
  */
 stdoutBase64?: string,
 /**

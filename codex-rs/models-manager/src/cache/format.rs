@@ -21,9 +21,8 @@ use std::time::Duration;
 const MAX_CACHED_SCOPES: usize = 8;
 // Each scoped remote listing is bounded to 32 MiB by ModelsClient.
 pub(super) const MAX_CACHE_BYTES: usize = MAX_CACHED_SCOPES * 32 * 1024 * 1024;
-// Keep the envelope's schema key to fence publications by cache format across
-// processes. Older rows lost Ultra preferences, access metadata and retirement
-// dates; their validators must not renew a partial catalog on a 304.
+// Fences rows by what a catalog contains: the validator of a catalog saved with
+// other contents must not renew it on a 304.
 const CACHE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Clone)]
@@ -97,7 +96,10 @@ impl ModelsCacheHeader {
         let _: u64 = required_cache_field(fields, "revision")?;
         Ok(Self {
             fetched_at: required_cache_field(fields, "fetched_at")?,
-            etag: optional_cache_field(fields, "etag")?,
+            etag: match fields.get("etag") {
+                Some(raw) => serde_json::from_str(raw.get()).map_err(invalid_json)?,
+                None => None,
+            },
         })
     }
 
@@ -140,7 +142,7 @@ impl<'de> Deserialize<'de> for IndexedFields<'de> {
                         "revision"
                             | "fetched_at"
                             | "etag"
-                            | "effort_updates_schema"
+                            | "cache_schema"
                             | "client_version"
                             | "provider_cache_identity"
                             | "models"
@@ -198,7 +200,7 @@ struct CacheEntryKey<'a> {
     #[serde(borrow)]
     revision: Option<&'a RawValue>,
     #[serde(borrow)]
-    effort_updates_schema: Option<&'a RawValue>,
+    cache_schema: Option<&'a RawValue>,
 }
 
 impl<'a> CacheEntryKey<'a> {
@@ -207,7 +209,7 @@ impl<'a> CacheEntryKey<'a> {
             provider_cache_identity: top.get("provider_cache_identity").copied(),
             client_version: top.get("client_version").copied(),
             revision: top.get("revision").copied(),
-            effort_updates_schema: top.get("effort_updates_schema").copied(),
+            cache_schema: top.get("cache_schema").copied(),
         }
     }
 
@@ -230,26 +232,20 @@ impl<'a> CacheEntryKey<'a> {
         serde_json::from_str(self.revision?.get()).ok()
     }
 
-    fn effort_updates_schema(&self) -> Option<u32> {
-        serde_json::from_str(self.effort_updates_schema?.get()).ok()
+    fn has_current_schema(&self) -> bool {
+        self.cache_schema.and_then(|schema| serde_json::from_str(schema.get()).ok()) == Some(CACHE_SCHEMA_VERSION)
     }
 
     fn matches(&self, expected_version: &str, expected_identity: &str) -> bool {
         self.provider_cache_identity().as_deref() == Some(expected_identity)
             && self.client_version().as_deref() == Some(expected_version)
-            && self.effort_updates_schema() == Some(CACHE_SCHEMA_VERSION)
+            && self.has_current_schema()
     }
 
     fn should_retain(&self, version: &str, identity: &str) -> bool {
-        // Do not carry legacy catalogs or synthesized metadata into a new
-        // publication. Preserve future versions opaquely for their own writers.
-        self.provider_cache_identity()
-            .is_some_and(|other_identity| match self.effort_updates_schema() {
-                Some(schema) if schema > CACHE_SCHEMA_VERSION => true,
-                Some(CACHE_SCHEMA_VERSION) => {
-                    other_identity != identity || self.client_version().as_deref() != Some(version)
-                }
-                _ => false,
+        self.has_current_schema()
+            && self.provider_cache_identity().is_some_and(|other_identity| {
+                other_identity != identity || self.client_version().as_deref() != Some(version)
             })
     }
 }
@@ -279,7 +275,7 @@ impl CachePublication {
         let mut retained_previous = Vec::new();
         if let Some(existing) = &existing {
             // A readable revision participates in anti-ABA allocation even
-            // when the corresponding catalog was written by a newer binary.
+            // when its catalog is not retained.
             let key = CacheEntryKey::from_top(&existing.top);
             last_revision = key.revision().unwrap_or(0);
             if key.should_retain(version, identity) {
@@ -297,7 +293,7 @@ impl CachePublication {
                 }
             }
         }
-        // Never reuse a numeric revision that an older writer may be
+        // Never reuse a numeric revision that another writer may be
         // comparing. Exhaustion is a failed optional write, not a wrap.
         let revision = last_revision.checked_add(1).ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidData, "models cache revision exhausted")
@@ -336,7 +332,7 @@ impl CachePublication {
             } => {
                 #[derive(Serialize)]
                 struct Catalog {
-                    effort_updates_schema: u32,
+                    cache_schema: u32,
                     revision: u64,
                     fetched_at: DateTime<Utc>,
                     client_version: String,
@@ -346,7 +342,7 @@ impl CachePublication {
                 }
 
                 let current = Catalog {
-                    effort_updates_schema: CACHE_SCHEMA_VERSION,
+                    cache_schema: CACHE_SCHEMA_VERSION,
                     revision,
                     fetched_at,
                     client_version,
@@ -497,16 +493,6 @@ pub(super) fn write_basis_from_entry(
 
 fn invalid_json(err: serde_json::Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, err.to_string())
-}
-
-fn optional_cache_field<T: DeserializeOwned>(
-    fields: &RawFields<'_>,
-    name: &str,
-) -> io::Result<Option<T>> {
-    match fields.get(name) {
-        Some(raw) => serde_json::from_str(raw.get()).map_err(invalid_json),
-        None => Ok(None),
-    }
 }
 
 fn required_cache_field<T: DeserializeOwned>(fields: &RawFields<'_>, name: &str) -> io::Result<T> {

@@ -2,10 +2,7 @@
 
 mod native_handle;
 mod retained;
-mod rewrite;
 
-use self::rewrite::rewrite_captured_original;
-use self::rewrite::security_install_denied;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
@@ -71,13 +68,10 @@ pub enum FileMutationOutcome {
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", content = "file", rename_all = "camelCase")]
+/// What a mutation binds to, and which displaced object it restores or discards.
+/// A replaced or deleted original is always kept until the patch settles it.
+#[derive(Clone, Debug)]
 pub enum FileMutationRetention {
-    #[default]
-    None,
-    RetainDeleted,
-    RetainReplaced,
     /// Ordinary patch publication may follow an existing final link for an
     /// update, but must still open the verified endpoint. A vacant move also
     /// pins its source (requested path, verified endpoint, expected bytes).
@@ -97,56 +91,7 @@ pub enum FileMutationRetention {
         object: Option<String>,
         original: Option<RetainedFile>,
     },
-    CopySourceSecurity {
-        source: codex_utils_path_uri::PathUri,
-        expected: Vec<u8>,
-    },
-    RestoreDeleted(RetainedFile),
     DiscardDeleted(RetainedFile),
-}
-
-/// Windows guarantee: deny concurrent write/delete opens on the actual old
-/// object, compare under that mandatory share policy, then mutate that handle.
-/// Replacement captures the old object and publishes with NO replace-existing
-/// flag. There is a brief absent-name interval, never a torn file or overwrite
-/// of a competing creator. Failures in that interval retain a recovery object.
-/// A token that cannot install the old object's owner and DACL on a new file
-/// can rewrite a single-link old object instead, but not when exact retention
-/// was requested; see `rewrite_captured_original`.
-pub fn mutate_file_if_matches(
-    path: &Path,
-    expected: Option<&[u8]>,
-    replacement: Option<&[u8]>,
-) -> io::Result<FileMutationOutcome> {
-    mutate_file_if_matches_with_retention(path, expected, replacement, FileMutationRetention::None)
-}
-
-pub fn mutate_file_if_matches_with_retention(
-    path: &Path,
-    expected: Option<&[u8]>,
-    replacement: Option<&[u8]>,
-    retention: FileMutationRetention,
-) -> io::Result<FileMutationOutcome> {
-    mutate_file_if_matches_impl(path, expected, replacement, retention, None)
-}
-
-/// Observe an access-denied delete disposition on the displaced file after
-/// publishing its replacement. The observer runs with the mutation's guards
-/// held and must not reenter operations that acquire them.
-#[doc(hidden)]
-pub fn mutate_file_if_matches_observing_displaced_delete_denial(
-    path: &Path,
-    expected: Option<&[u8]>,
-    replacement: Option<&[u8]>,
-    mut on_access_denied: impl FnMut(),
-) -> io::Result<FileMutationOutcome> {
-    mutate_file_if_matches_impl(
-        path,
-        expected,
-        replacement,
-        FileMutationRetention::None,
-        Some(&mut on_access_denied),
-    )
 }
 
 struct PinnedStage {
@@ -220,7 +165,6 @@ impl PinnedMutationTarget {
                     &self.directory,
                     mutation_file_name(path)?,
                     GENERIC_READ | GENERIC_WRITE | DELETE,
-                    FILE_SHARE_READ,
                 )
             })?;
         let (file, path) = stage.into_parts();
@@ -281,136 +225,93 @@ impl PinnedMutationTarget {
     }
 }
 
-fn mutate_file_if_matches_impl(
+/// Windows guarantee: deny concurrent write/delete opens on the actual old
+/// object, compare under that mandatory share policy, then mutate that handle.
+/// Replacement captures the old object and publishes with NO replace-existing
+/// flag. There is a brief absent-name interval, never a torn file or overwrite
+/// of a competing creator. Failures in that interval retain a recovery object.
+pub fn mutate_file_if_matches_with_retention(
     path: &Path,
     expected: Option<&[u8]>,
     replacement: Option<&[u8]>,
     retention: FileMutationRetention,
-    mut on_access_denied: Option<&mut dyn FnMut()>,
 ) -> io::Result<FileMutationOutcome> {
-    let (retention, required_object) = match retention {
-        FileMutationRetention::GuardedObject { endpoint, object } =>
-            (FileMutationRetention::GuardedPublish(endpoint), Some(object)),
-        other => (other, None),
-    };
-    let bound = matches!(retention,
-        FileMutationRetention::PatchPublish { .. }
-            | FileMutationRetention::GuardedPublish(_)
-            | FileMutationRetention::GuardedRollback { .. });
     // Only translate proven conflicts before any capture, write or rename.
     macro_rules! preimage {
         ($result:expr) => {
             match $result {
-                Err(error) if bound && crate::is_guarded_path_mismatch(&error) =>
+                Err(error) if crate::is_guarded_path_mismatch(&error) =>
                     return Ok(FileMutationOutcome::Conflict),
                 result => result?,
             }
         };
     }
     let mut target = match PinnedMutationTarget::new(path) {
-        Err(error) if bound && (crate::is_guarded_path_mismatch(&error)
-            || (expected.is_some() && error.kind() == io::ErrorKind::NotFound)) =>
+        Err(error) if !matches!(retention, FileMutationRetention::DiscardDeleted(_))
+            && (crate::is_guarded_path_mismatch(&error)
+                || (expected.is_some() && error.kind() == io::ErrorKind::NotFound)) =>
             return Ok(FileMutationOutcome::Conflict),
         result => result?,
     };
-    target.required_object = required_object;
     let _capture = target.acquire_capture()?;
     let parent = path
         .parent()
         .ok_or_else(missing_parent)?;
-    let mut source_endpoint = None;
-    let retention = match retention {
-        FileMutationRetention::PatchPublish {
-            endpoint,
-            copy_source_security: Some((source, verified, expected)),
-        } => {
+    let mut copy_security = None;
+    let mut restored = None;
+    // Undoing a create removes this patch's own object, so there is nothing to keep.
+    let undoes_create = matches!(retention, FileMutationRetention::GuardedRollback { .. });
+    match retention {
+        FileMutationRetention::PatchPublish { endpoint, copy_source_security } => {
             target.endpoint = Some(endpoint);
-            source_endpoint = Some(verified);
-            FileMutationRetention::CopySourceSecurity { source, expected }
+            copy_security = copy_source_security;
         }
-        FileMutationRetention::PatchPublish { endpoint, copy_source_security: None }
-        | FileMutationRetention::GuardedPublish(endpoint) => {
+        FileMutationRetention::GuardedPublish(endpoint) => target.endpoint = Some(endpoint),
+        FileMutationRetention::GuardedObject { endpoint, object } => {
             target.endpoint = Some(endpoint);
-            match (expected, replacement) {
-                (Some(_), Some(_)) => FileMutationRetention::RetainReplaced,
-                (Some(_), None) => FileMutationRetention::RetainDeleted,
-                (None, Some(_)) => FileMutationRetention::None,
-                (None, None) => return Err(io::Error::other("missing workspace mutation")),
-            }
+            target.required_object = Some(object);
         }
         FileMutationRetention::GuardedRollback { endpoint, object, original } => {
             if expected.is_some() != object.is_some() {
                 return Ok(FileMutationOutcome::Conflict);
             }
+            if original.is_none() && (expected.is_none() || replacement.is_some()) {
+                return Err(io::Error::other("missing workspace rollback preimage"));
+            }
             target.required_object = object;
             target.endpoint = Some(endpoint);
-            match original {
-                Some(file) => FileMutationRetention::RestoreDeleted(file),
-                None if expected.is_some() && replacement.is_none() => FileMutationRetention::None,
-                None => return Err(io::Error::other("missing workspace rollback preimage")),
-            }
-        }
-        other => other,
-    };
-    if target.endpoint.is_some() && expected.is_none() && !target.bind_leaf(None)? {
-        return Ok(FileMutationOutcome::Conflict);
-    }
-    match &retention {
-        FileMutationRetention::RestoreDeleted(file) => {
-            if replacement.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "restore requires original bytes",
-                ));
-            }
-            return settle_retained(
-                path,
-                &mut target,
-                file,
-                replacement.unwrap_or_default(),
-                true,
-                expected,
-            );
+            restored = original;
         }
         FileMutationRetention::DiscardDeleted(file) => {
-            if expected.is_none() || replacement.is_some() {
+            let (Some(original), None) = (expected, replacement) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "discard requires original bytes and no replacement",
                 ));
-            }
-            return settle_retained(
-                path,
-                &mut target,
-                file,
-                expected.unwrap_or_default(),
-                false,
-                None,
-            );
+            };
+            return settle_retained(path, &mut target, &file, original, false, None);
         }
-        FileMutationRetention::RetainDeleted if expected.is_none() || replacement.is_some() => {
-            return Err(io::Error::new(
+    }
+    if expected.is_none() && replacement.is_none() {
+        return Err(io::Error::other("missing workspace mutation"));
+    }
+    if expected.is_none() && !target.bind_leaf(None)? {
+        return Ok(FileMutationOutcome::Conflict);
+    }
+    if let Some(file) = &restored {
+        let original = replacement.ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "retention requires deletion of an existing file",
-            ));
-        }
-        FileMutationRetention::RetainReplaced if expected.is_none() || replacement.is_none() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "replacement retention requires an existing file and replacement bytes",
-            ));
-        }
-        _ => {}
+                "restore requires original bytes",
+            )
+        })?;
+        return settle_retained(path, &mut target, file, original, true, expected);
     }
     // An absent move destination inherits source security, not the parent's
     // broader defaults. Pin the compared source and its directory chain through
     // publication; inability to reproduce security fails before new bytes exist.
-    let security_source = if let FileMutationRetention::CopySourceSecurity {
-        source,
-        expected: source_bytes,
-    } = &retention
-    {
-        if expected.is_some() || replacement.is_none() {
+    let security_source = if let Some((source, verified, source_bytes)) = copy_security {
+        if expected.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "source-security copy requires an absent destination and replacement bytes",
@@ -418,10 +319,10 @@ fn mutate_file_if_matches_impl(
         }
         let source = source.to_abs_path()?;
         let mut pinned_source = preimage!(PinnedMutationTarget::new(source.as_path()));
-        pinned_source.endpoint = source_endpoint;
+        pinned_source.endpoint = Some(verified);
         let file = preimage!(pinned_source.open(GENERIC_READ, FILE_SHARE_READ));
-        if !preimage!(preimage_matches(&file, source_bytes))
-            || (pinned_source.endpoint.is_some() && !pinned_source.bind_leaf(Some(&file))?)
+        if !preimage!(preimage_matches(&file, &source_bytes))
+            || !pinned_source.bind_leaf(Some(&file))?
         {
             return Ok(FileMutationOutcome::Conflict);
         }
@@ -429,10 +330,10 @@ fn mutate_file_if_matches_impl(
     } else {
         None
     };
-    let mut old = match target.open(GENERIC_READ | DELETE, FILE_SHARE_READ) {
+    let old = match target.open(GENERIC_READ | DELETE, FILE_SHARE_READ) {
         Ok(file) => Some(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) if bound && crate::is_guarded_path_mismatch(&error) =>
+        Err(error) if crate::is_guarded_path_mismatch(&error) =>
             return Ok(FileMutationOutcome::Conflict),
         Err(error) => return Err(error),
     };
@@ -447,9 +348,8 @@ fn mutate_file_if_matches_impl(
         _ => return Ok(FileMutationOutcome::Conflict),
     };
     // Compare only after validating the opened preimage. Do not stage, rename,
-    // rewrite or touch timestamps for an identical replacement (or absent delete).
+    // rewrite or touch timestamps for an identical replacement.
     if let Some(file) = &old
-        && (target.endpoint.is_some() || (preimage != replacement && retention == FileMutationRetention::RetainReplaced))
         && !target.bind_leaf(Some(file))?
     {
         return Ok(FileMutationOutcome::Conflict);
@@ -459,7 +359,7 @@ fn mutate_file_if_matches_impl(
     }
     let Some(replacement) = replacement else {
         if let Some(file) = &old {
-            if retention == FileMutationRetention::RetainDeleted {
+            if !undoes_create {
                 let retained_path = target.capture(file, parent)?;
                 return Ok(match retained_identity(file) {
                     Ok(identity) => FileMutationOutcome::CommittedRetained {
@@ -474,7 +374,7 @@ fn mutate_file_if_matches_impl(
     };
     // Create relative to the pinned parent before any further pathname
     // operations. The held, no-delete-sharing child keeps the parent nonempty
-    // while preserving security and while staging fallback recovery bytes.
+    // while preserving security.
     let mut staged = target.stage(parent)?;
     // Handle every pre-publication exit while the stage is still pinned.
     let publication = (|| -> io::Result<Result<_, FileMutationOutcome>> {
@@ -482,52 +382,39 @@ fn mutate_file_if_matches_impl(
             crate::file_security::copy_file_security(source.as_path(), &staged.path)?;
         }
         // Preserve Windows security before the replacement bytes exist.
-        if let Some(expected) = preimage
-            && let Err(denied) = crate::file_security::copy_file_security(path, &staged.path)
-        {
-            // The in-place rewrite republishes the original object with new
-            // bytes. It cannot return that same object as an exact preimage.
-            if retention == FileMutationRetention::RetainReplaced || !security_install_denied(&denied) {
-                return Err(denied);
-            }
-            // Retain the stage while the fallback creates and settles its preimage.
-            // The original's pin must close before the exclusive rewrite open.
-            drop(old.take());
-            return rewrite_captured_original(parent, &target, expected, replacement, denied).map(Err);
+        if old.is_some() {
+            crate::file_security::copy_file_security(path, &staged.path)?;
         }
         staged.file.write_all(replacement)?;
         staged.file.flush()?;
-        if let Some(file) = &old {
-            staged.file.set_permissions(file.metadata()?.permissions())?;
-        }
-        let retained_path = old.as_ref().map(|file| target.capture(file, parent)).transpose()?;
-        let retained_identity = if retention == FileMutationRetention::RetainReplaced
-            && let (Some(file), Some(path)) = (&old, &retained_path)
-        {
-            match retained_identity(file) {
-                Ok(identity) => Some(identity),
-                Err(error) => return Ok(Err(unidentified_capture(path.clone(), error))),
+        let retained = match &old {
+            Some(file) => {
+                staged.file.set_permissions(file.metadata()?.permissions())?;
+                let path = target.capture(file, parent)?;
+                match retained_identity(file) {
+                    Ok(identity) => Some(RetainedFile { path, identity }),
+                    Err(error) => return Ok(Err(unidentified_capture(path, error))),
+                }
             }
-        } else {
-            None
+            None => None,
         };
         let published = retry_transient_denial(|| target.publish(&staged.file));
         staged.settled = published.is_ok();
         if let Err(error) = published {
-            return match retained_path {
-                Some(retained_path) => Ok(Err(FileMutationOutcome::RecoveryRequired {
-                    retained_path,
+            return match retained {
+                Some(file) => Ok(Err(FileMutationOutcome::RecoveryRequired {
+                    retained_path: file.path,
                     message: error.to_string(),
                 })),
-                None if bound && expected.is_none() && error.kind() == io::ErrorKind::AlreadyExists =>
+                None if error.kind() == io::ErrorKind::AlreadyExists =>
                     Ok(Err(FileMutationOutcome::Conflict)),
                 None => Err(error),
             };
         }
-        Ok(Ok((retained_path, retained_identity)))
+        Ok(Ok(retained))
     })();
-    let (retained_path, retained_identity) = match publication {
-        Ok(Ok(published)) => published,
+    let retained = match publication {
+        Ok(Ok(retained)) => retained,
         failure => {
             // The explicit disposal owns its result. Do not retry a reported
             // failure in Drop after recording the recovery locator.
@@ -536,11 +423,6 @@ fn mutate_file_if_matches_impl(
                 let retained_path = staged.path.clone();
                 let message = format!("unpublished stage cleanup failed: {error}");
                 return Ok(match failure {
-                    // The exclusive-rewrite fallback may have already
-                    // committed using the original object, not this stage.
-                    Ok(Err(FileMutationOutcome::Committed)) => {
-                        FileMutationOutcome::CommittedCleanupRequired { retained_path, message }
-                    }
                     Ok(Err(FileMutationOutcome::RecoveryRequired {
                         retained_path: original_path,
                         message: original_message,
@@ -566,38 +448,12 @@ fn mutate_file_if_matches_impl(
     });
     // Do not hold write/delete access on the published name during cleanup.
     drop(staged);
-    if let (Some(identity), Some(path)) = (retained_identity, &retained_path) {
-        let file = RetainedFile { path: path.clone(), identity };
-        return Ok(match publication {
-            Some((endpoint, object)) => FileMutationOutcome::CommittedObject {
-                endpoint, object, original: Some(file),
-            },
-            None => FileMutationOutcome::CommittedRetained { file },
-        });
-    }
-    if let (Some(file), Some(retained_path)) = (&old, retained_path)
-        && let Err(error) = retry_transient_denial(|| {
-            let result = delete_handle(file);
-            if let Some(observer) = on_access_denied.as_deref_mut()
-                && result.as_ref().is_err_and(|error| {
-                    error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-                })
-            {
-                observer();
-            }
-            result
-        })
-    {
-        return Ok(FileMutationOutcome::CommittedCleanupRequired {
-            retained_path,
-            message: error.to_string(),
-        });
-    }
-    Ok(match publication {
-        Some((endpoint, object)) => FileMutationOutcome::CommittedObject {
-            endpoint, object, original: None,
+    Ok(match (publication, retained) {
+        (Some((endpoint, object)), original) => FileMutationOutcome::CommittedObject {
+            endpoint, object, original,
         },
-        None => FileMutationOutcome::Committed,
+        (None, Some(file)) => FileMutationOutcome::CommittedRetained { file },
+        (None, None) => FileMutationOutcome::Committed,
     })
 }
 

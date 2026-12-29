@@ -8,24 +8,19 @@ use codex_verification::adapter::FileChanges;
 use codex_verification::workload::Installed;
 use std::collections::BTreeSet;
 
-const CODE_CHANGED: &str = concat!(
-    "This turn changed KD4 program code. Plan one run of it for after the last edit, within the validation policy. Do not build after every edit. ",
-    "If no authorized route reaches a change, say in the answer what stays unverified and why.",
-);
+const CODE_CHANGED: &str =
+    "This turn changed KD4 program code. Plan one run of it for after the last relevant edit, and no build after every edit. ";
 
 pub(super) const ROUTES: &str = concat!(
-    "Use verify_feature with a case that reaches the changed behavior. One run covers every changed file that its program was built from. ",
-    "Take the cheapest route that reaches the change: ",
-    "(1) A program that was already built from the current files, such as the installed KD4, needs no build. ",
-    "(2) For a crate whose changed behavior can be called from outside, write one small program under .local/scratch that depends on that crate by path. ",
-    "Keep this package and its --target-dir for the whole task, put every case in it, and build it after the last edit. ",
-    "(3) Otherwise build the real program once, after the last edit. Its `debug run-turn` command runs a whole turn offline with scripted model replies; see /workflows/prototypes/offline_turn. ",
-    "Never copy harness source into a scratch program. A missing run is not by itself a request to rebuild KD4. ",
-    "Set workdir to .local/scratch/ or a KDB or KDR project directory.",
+    "Cheapest ways to run KD4 code: ",
+    "(1) One small program under .local/scratch that depends on the changed crate by path, started with cargo run. ",
+    "Keep this package and its --target-dir for the whole task and put every case in it. Never copy KD4 source into it. ",
+    "(2) For behavior that only a whole turn shows, build codex-cli and codex-code-mode-host once after the last relevant edit and start `codex.exe debug run-turn`. ",
+    "It runs offline with scripted model replies; see /workflows/prototypes/offline_turn.",
 );
 
 const INSTALLED_IS_CURRENT: &str =
-    "The installed KD4 was already built from the current content of every changed file that belongs to a KD4 program. Use the program that contains the changed behavior as target and omit build:";
+    "The installed KD4 was already built from the current content of every changed file that belongs to a KD4 program, so running it needs no build:";
 const CONTAINED_ONCE_BUILT: &str = "The installed KD4 is older than these changes. The program that contains them once built:";
 
 /// Present once this turn was told.
@@ -33,20 +28,21 @@ struct Told;
 
 /// The routes, at the first request after this turn itself changed KD4 program code.
 pub(crate) async fn first_run_route(turn: &TurnContext, tracker: &SharedTurnDiffTracker) -> Option<String> {
+    let project = super::project(turn);
     if turn.session_source.is_non_root_agent()
-        || !super::requires_runtime(turn)
+        || !project.is_harness()
         || turn.extension_data.get::<Told>().is_some()
     {
         return None;
     }
-    let files = {
-        let tracker = tracker.lock().await;
-        let files = Required::observe(&tracker, turn).into_files();
-        tracker.edited_any(&files).then_some(files)?
-    };
+    let required = Required::observe(&*tracker.lock().await);
+    let files = required.into_files(&project).await;
+    if !tracker.lock().await.edited_any(&files) {
+        return None;
+    }
     turn.extension_data.insert(Told);
     let installed = installed(files).await.map(|installed| format!(" {installed}")).unwrap_or_default();
-    Some(format!("{CODE_CHANGED} {ROUTES}{installed} {}", codex_code_mode::VERIFY_FEATURE_GUIDANCE))
+    Some(format!("{CODE_CHANGED}{ROUTES}{installed}"))
 }
 
 /// What the running KD4 build has to do with these files, if its receipt says so.

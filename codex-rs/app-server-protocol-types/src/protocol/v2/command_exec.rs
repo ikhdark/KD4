@@ -24,10 +24,6 @@ use crate::protocol::schema_fragments::required_property;
 pub struct CommandExecTerminalSize(pub PtyTerminalSize);
 
 impl CommandExecTerminalSize {
-    pub const fn new(rows: u16, cols: u16) -> Self {
-        Self(PtyTerminalSize { rows, cols })
-    }
-
     pub const fn into_inner(self) -> PtyTerminalSize {
         self.0
     }
@@ -55,9 +51,9 @@ macro_rules! command_exec_params {
             /// Must be at most 8192 UTF-8 bytes.
             ///
             /// Required for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`,
-            /// and follow-up `command/exec/write`, `command/exec/resize`, and
-            /// `command/exec/terminate` calls. When omitted, buffered execution gets an
-            /// internal id that is not exposed to the client.
+            /// and follow-up `command/exec/write` and `command/exec/terminate` calls.
+            /// When omitted, buffered execution gets an internal id that is not exposed
+            /// to the client.
             $(#[$ts(optional = nullable)])?
             pub process_id: Option<String>,
             /// Enable PTY mode.
@@ -215,7 +211,7 @@ pub struct CommandExecResponse {
     /// When streaming, contains only the suffix not handed off for delta delivery.
     pub stderr: String,
     /// Exact undelivered stdout suffix, appended after streamed raw deltas.
-    /// When present use these bytes, not the lossy legacy `stdout` projection.
+    /// When present use these bytes, not the lossy `stdout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional)]
@@ -275,24 +271,6 @@ pub struct CommandExecTerminateParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct CommandExecTerminateResponse {}
-
-/// Resize a running PTY-backed `command/exec` session.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct CommandExecResizeParams {
-    /// Client-supplied, connection-scoped `processId` from the original
-    /// `command/exec` request.
-    pub process_id: String,
-    /// New PTY size in character cells.
-    pub size: CommandExecTerminalSize,
-}
-
-/// Empty success response for `command/exec/resize`.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct CommandExecResizeResponse {}
 
 /// Stream label for `command/exec/outputDelta` notifications.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]

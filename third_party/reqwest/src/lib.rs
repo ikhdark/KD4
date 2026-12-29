@@ -287,8 +287,6 @@ mod error;
 // TODO: remove `if_hyper` if wasm has been migrated to new config system.
 if_hyper! {
     mod config;
-    /// KD4's optional content-free transport hook contract.
-    pub use hyper_util::kd4_timing;
 }
 mod into_url;
 mod response;

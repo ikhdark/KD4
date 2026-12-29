@@ -12,20 +12,13 @@ use tracing::warn;
 
 use super::OutboundConnectionState;
 
+#[derive(Default)]
 pub(crate) struct OutboundNotificationOptOuts {
     methods: RwLock<HashSet<String>>,
     has_any: AtomicBool,
 }
 
 impl OutboundNotificationOptOuts {
-    pub(crate) fn new(methods: HashSet<String>) -> Self {
-        let has_any = !methods.is_empty();
-        Self {
-            methods: RwLock::new(methods),
-            has_any: AtomicBool::new(has_any),
-        }
-    }
-
     pub(crate) fn replace(&self, methods: HashSet<String>) -> bool {
         let Ok(mut current) = self.methods.write() else {
             return false;
@@ -100,24 +93,4 @@ pub(super) fn should_skip_notification(
         }
         _ => false,
     }
-}
-
-pub(super) fn filter_outgoing_message_for_connection(
-    connection_state: &OutboundConnectionState,
-    mut message: OutgoingMessage,
-) -> OutgoingMessage {
-    if !connection_state
-        .experimental_api_enabled
-        .load(Ordering::Acquire)
-    {
-        match &mut message {
-            OutgoingMessage::AppServerNotification(notification) => {
-                notification.strip_experimental_output_fields();
-            }
-            OutgoingMessage::Request(request) => request.strip_experimental_output_fields(),
-            // Replies were stripped before they were serialized.
-            OutgoingMessage::Response(_) | OutgoingMessage::Error(_) => {}
-        }
-    }
-    message
 }

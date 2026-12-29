@@ -39,12 +39,10 @@ impl ConfigManager {
         &self,
         auth_manager: Arc<AuthManager>,
         chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
     ) {
         self.install_cloud_config_bundle_loader(
             auth_manager,
             chatgpt_base_url,
-            http_client_factory,
             |_| true,
         );
     }
@@ -93,7 +91,7 @@ impl ConfigManager {
         let _policy = self.read_policy_generation(generation)?;
         auth.set_login_restrictions(
             config.forced_chatgpt_workspace_id.clone(),
-            config.managed_auth_policy(),
+            config.allow_chatgpt_login(),
         )
     }
 
@@ -108,7 +106,6 @@ impl ConfigManager {
         &self,
         auth_manager: Arc<AuthManager>,
         chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
         startup_identity_changed: bool,
     ) -> bool {
         let needs_rebind = |loader: &CloudConfigLoader| {
@@ -126,7 +123,6 @@ impl ConfigManager {
         self.install_cloud_config_bundle_loader(
             auth_manager,
             chatgpt_base_url,
-            http_client_factory,
             needs_rebind,
         )
     }
@@ -138,7 +134,6 @@ impl ConfigManager {
         &self,
         auth_manager: Arc<AuthManager>,
         chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
         should_replace: impl FnOnce(&CloudConfigLoader) -> bool,
     ) -> bool {
         let mut guard = self
@@ -154,7 +149,6 @@ impl ConfigManager {
             auth_manager,
             chatgpt_base_url,
             self.codex_home.clone(),
-            http_client_factory,
         );
         let previous = std::mem::replace(
             &mut *guard,

@@ -24,7 +24,6 @@ pub(super) struct FailureOutputContext {
     pub(super) tty: bool,
     pub(super) truncation_policy: codex_utils_output_truncation::TruncationPolicy,
     pub(super) max_output_tokens: Option<usize>,
-    pub(super) executor_cancelled: bool,
 }
 
 impl FailureOutputContext {
@@ -36,7 +35,6 @@ impl FailureOutputContext {
             tty: request.tty,
             truncation_policy: context.turn.model_info.truncation_policy.into(),
             max_output_tokens: request.max_output_tokens,
-            executor_cancelled: false,
         }
     }
 }
@@ -63,11 +61,7 @@ impl UnifiedExecProcessManager {
                 if process.termination_was_requested() {
                     None
                 } else {
-                    if metadata.executor_cancelled {
-                        process.request_executor_cancellation();
-                    } else {
-                        process.request_cancellation();
-                    }
+                    process.request_cancellation();
                     let process = Arc::clone(process);
                     let owners = Arc::clone(&self.pending_cleanup_owners);
                     Some(tasks.spawn(async move {
@@ -232,7 +226,6 @@ impl FailureOutputContext {
             tty: handles.tty,
             truncation_policy: request.truncation_policy,
             max_output_tokens: request.max_output_tokens,
-            executor_cancelled: false,
         }
     }
 }

@@ -25,14 +25,10 @@ use crate::store::PluginStore;
 pub async fn install_remote_plugin(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    _marketplace_name: &str,
     plugin_id: &str,
     install_attempt_id: Option<&str>,
 ) -> Result<RemotePluginInstallResult, RemotePluginCatalogError> {
     let auth = ensure_chatgpt_auth(auth)?;
-    // Remote plugin IDs uniquely identify remote plugins, so the caller-provided
-    // marketplace name is not validated before sending the install mutation.
-
     let url = remote_plugin_service_url(config, &["ps", "plugins", plugin_id, "install"])?;
     let client = &config.http_clients;
     let request = authenticated_request(

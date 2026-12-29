@@ -3,8 +3,6 @@
 use std::fmt::Debug;
 
 use codex_protocol::approvals::ExecPolicyAmendment;
-use codex_protocol::permissions::FileSystemSandboxKind;
-use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 
 const PROMPT_CONFLICT_REASON: &str =
@@ -42,9 +40,9 @@ impl ApprovalPrompt {
 pub(crate) enum ExecApprovalRequirement {
     /// No approval required for this tool call.
     Skip {
-        /// True only when every command segment was explicitly allowed. Readonly
-        /// provenance checks consume this; launch profile enforcement is independent.
-        bypass_sandbox: bool,
+        /// A rule allows every command segment, so none rests on the read-only
+        /// heuristic that is proven again before launch.
+        explicitly_allowed: bool,
         /// Retained as part of the authorization envelope, even without a prompt.
         proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
     },
@@ -85,42 +83,4 @@ pub(crate) fn same_exec_authorization_envelope(
     // amendments. The canonical target is an internal compatibility check only; the original
     // PowerShell requirement remains the one consumed by the execution path.
     original == canonical
-}
-
-/// - Never: do not ask
-/// - OnRequest: ask unless filesystem access is unrestricted
-/// - Granular: ask unless filesystem access is unrestricted, but auto-reject
-///   when granular sandbox approval is disabled.
-/// - UnlessTrusted: always ask
-pub(crate) fn default_exec_approval_requirement(
-    policy: AskForApproval,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-) -> ExecApprovalRequirement {
-    let needs_approval = match policy {
-        AskForApproval::Never => false,
-        AskForApproval::OnRequest | AskForApproval::Granular(_) => {
-            matches!(
-                file_system_sandbox_policy.kind,
-                FileSystemSandboxKind::Restricted
-            )
-        }
-        AskForApproval::UnlessTrusted => true,
-    };
-
-    if needs_approval && ApprovalPrompt::Sandbox.rejection_reason(policy).is_some() {
-        ExecApprovalRequirement::Forbidden {
-            reason: "approval policy disallowed sandbox approval prompt".to_string(),
-            source: "approval_policy",
-        }
-    } else if needs_approval {
-        ExecApprovalRequirement::NeedsApproval {
-            reason: None,
-            proposed_execpolicy_amendment: None,
-        }
-    } else {
-        ExecApprovalRequirement::Skip {
-            bypass_sandbox: false,
-            proposed_execpolicy_amendment: None,
-        }
-    }
 }

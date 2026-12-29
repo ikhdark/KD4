@@ -35,10 +35,7 @@ pub struct LiveModelRequest {
     pub attempt_kind: TurnTimingAttemptKind,
     pub sampling_request_id: Option<String>,
     pub physical_attempt_ids: Vec<String>,
-    /// Older live snapshots omitted this status; absence is not pending.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub request_diagnostics_status: Option<TurnTimingRequestDiagnosticsStatus>,
+    pub request_diagnostics_status: TurnTimingRequestDiagnosticsStatus,
     /// Content-free delivery summaries for retained attempts that published one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stream_delivery_by_attempt: BTreeMap<String, String>,
@@ -51,7 +48,7 @@ pub struct LiveModelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub token_usage_physical_attempt_id: Option<String>,
-    /// One compatibility receipt, never an additional contribution to the attempt map.
+    /// One receipt, never an additional contribution to the attempt map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub token_usage: Option<TurnTimingProviderTokenUsage>,

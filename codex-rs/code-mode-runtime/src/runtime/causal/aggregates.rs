@@ -21,8 +21,8 @@ fn descriptor_matches<'s>(
 /// Keeping the apply trap native avoids JS wrapper frames and forwards the
 /// engine-provided raw receiver (including undefined and primitive receivers).
 pub(in crate::runtime) fn aggregate(
-    scope: &mut v8::PinScope<'_, '_>, _bootstrap: bool,
-    constructor: v8::Local<'_, v8::Value>, prototypes: v8::Local<'_, v8::Value>,
+    scope: &mut v8::PinScope<'_, '_>, constructor: v8::Local<'_, v8::Value>,
+    prototypes: v8::Local<'_, v8::Value>,
 ) {
     let _ = install_aggregates(scope, constructor, prototypes);
 }

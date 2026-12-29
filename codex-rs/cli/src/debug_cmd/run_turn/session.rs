@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use codex_arg0::Arg0DispatchPaths;
-use codex_builtin_extensions::BuiltinExtensionDependencies;
 use codex_builtin_extensions::install_builtin_extensions;
 use codex_code_mode::SCRIPT_RUNNING;
 use codex_core::CodexThread;
@@ -18,7 +16,6 @@ use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_core::offline_driver::OfflineDriver;
 use codex_exec_server::EnvironmentManager;
-use codex_exec_server::ExecServerRuntimePaths;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
@@ -77,7 +74,6 @@ pub(super) async fn run(
     command: DebugRunTurnCommand,
     home: PathBuf,
     config_overrides: CliConfigOverrides,
-    arg0_paths: Arg0DispatchPaths,
 ) -> anyhow::Result<EndState> {
     let deadline = Instant::now() + Duration::from_secs(command.time_limit);
     let workspace = dunce::canonicalize(&command.workspace)
@@ -87,8 +83,7 @@ pub(super) async fn run(
     let tools = resolve_tools(command.tools, &mut source, &workspace)?;
     // Only the isolated child owns a runtime home. Select it before any writer starts.
     observations::configure_process(&home);
-    let config =
-        load_config(&source, &home, &workspace, config_overrides, &arg0_paths).await?;
+    let config = load_config(&source, &home, &workspace, config_overrides).await?;
 
     let mut folders = vec![(workspace.as_path(), "<workspace>"), (home.as_path(), "<home>")];
     if let Some(recording) = &source.recording {
@@ -210,7 +205,6 @@ async fn load_config(
     home: &Path,
     workspace: &Path,
     config_overrides: CliConfigOverrides,
-    arg0_paths: &Arg0DispatchPaths,
 ) -> anyhow::Result<Config> {
     // The command line comes last, so that it wins.
     let approval_policy = source
@@ -233,7 +227,6 @@ async fn load_config(
         .harness_overrides(ConfigOverrides {
             model: Some(source.model.slug.clone()),
             cwd: Some(workspace.to_path_buf()),
-            codex_self_exe: arg0_paths.codex_self_exe.clone(),
             ..Default::default()
         })
         .build()
@@ -245,19 +238,11 @@ async fn thread_manager(config: &Config, driver: OfflineDriver) -> anyhow::Resul
     let auth_manager = AuthManager::shared_from_config(config).await;
     let state_db = codex_core::init_state_db(config).await;
     let installation_id = codex_core::resolve_installation_id(&config.codex_home).await?;
-    let environment_manager = Arc::new(EnvironmentManager::local(
-        ExecServerRuntimePaths::from_optional_path(config.codex_self_exe.clone())?,
-    ));
+    let environment_manager = Arc::new(EnvironmentManager::local());
     let config = config.clone();
     tokio::task::spawn_blocking(move || {
         let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-        install_builtin_extensions(
-            &mut extensions,
-            BuiltinExtensionDependencies {
-                auth_manager: Arc::clone(&auth_manager),
-                environment_manager: Arc::clone(&environment_manager),
-            },
-        );
+        install_builtin_extensions(&mut extensions, Arc::clone(&auth_manager));
         let thread_store = codex_core::local_thread_store(&config, state_db.clone());
         let manager = ThreadManager::new(
             &config,
@@ -367,10 +352,6 @@ impl TurnRun {
             }
             EventMsg::ApplyPatchApprovalRequest(_) => {
                 let detail = "approval was requested for a file change".to_string();
-                self.stop(EndState::ApprovalRequested, detail).await?;
-            }
-            EventMsg::RequestPermissions(_) => {
-                let detail = "additional permissions were requested".to_string();
                 self.stop(EndState::ApprovalRequested, detail).await?;
             }
             EventMsg::RequestUserInput(_) | EventMsg::ElicitationRequest(_) => {

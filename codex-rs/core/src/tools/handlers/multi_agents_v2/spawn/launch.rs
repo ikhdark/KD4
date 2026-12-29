@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 pub(super) fn spawn_cancelled() -> FunctionCallError {
-    FunctionCallError::RespondToModel("spawn_agent cancelled".to_string())
+    FunctionCallError::RespondToModel("agent_control/spawn cancelled".to_string())
 }
 
 // Race only read-only pre-admission work, never reservation consumption or

@@ -65,10 +65,7 @@ pub(super) fn desired_state_from_persisted_enrollment(
 }
 
 impl RemoteControlHandle {
-    pub async fn resolve_persisted_preference(
-        &self,
-        app_server_client_name: Option<&str>,
-    ) -> io::Result<bool> {
+    pub async fn resolve_persisted_preference(&self) -> io::Result<bool> {
         if self.ensure_remote_control_allowed().is_err() {
             return Ok(false);
         }
@@ -90,7 +87,8 @@ impl RemoteControlHandle {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, RemoteControlUnavailable))?;
         let auth = super::auth::load_remote_control_auth(&self.auth_manager).await?;
         let remote_control_target = normalize_remote_control_url(&self.remote_control_url)?;
-        let app_server_client_name = self.pairing_persistence_key(app_server_client_name)?;
+        let app_server_client_name =
+            self.pairing_persistence_key(/*app_server_client_name*/ None)?;
         let mut current_enrollment = self.current_enrollment.lock().await;
         let enrollment = state_db
             .get_remote_control_enrollment(
@@ -152,8 +150,7 @@ impl RemoteControlHandle {
                 Ok(self.current_enrollment.lock().await)
             }).await?;
             let (enrollment, _) = self.run_with_lifecycle(&lifecycle, self
-                .load_or_enroll_server_with_source(
-                    super::RemoteControlHttpClientSource::Pool(&self.http_clients, &self.current_enrollment),
+                .load_or_enroll_server(
                     &current_enrollment,
                     &mut auth,
                     &status.installation_id,

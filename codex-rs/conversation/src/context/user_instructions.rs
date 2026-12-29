@@ -39,8 +39,6 @@ impl ContextualUserFragment for UserInstructions {
 impl UserInstructions {
     pub const OPEN_MARKER: &str = codex_context_fragments::user_context::INSTRUCTIONS.0;
     pub const CLOSE_MARKER: &str = codex_context_fragments::user_context::INSTRUCTIONS.1;
-    pub(crate) const LEGACY_OBSERVATION_BODY: &str =
-        "<INSTRUCTIONS>\nThe previously provided instruction body is unchanged.\n</INSTRUCTIONS>";
 
     /// Exact body size after the same delimiter encoding used by `render`.
     pub fn escaped_text_len(text: &str) -> usize {

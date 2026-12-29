@@ -2,6 +2,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::RolloutItem;
 use codex_rollout::PayloadDependencyVersion;
 use codex_rollout::RolloutRecorder;
 use codex_state::ThreadMetadata;
@@ -65,9 +66,9 @@ pub(super) async fn validate_metadata_update_target(
     thread_id: ThreadId,
     include_archived: bool,
 ) -> ThreadStoreResult<()> {
-    let resolved = resolve_rollout_path(store, thread_id, include_archived, false)
-        .await?
-        .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
+    let Some(resolved) = resolve_rollout_path(store, thread_id, include_archived, false).await? else {
+        return Err(absent_thread(store, thread_id).await);
+    };
     match codex_rollout::try_existing_rollout_path(&resolved.path)
         .await
         .map_err(crate::error::thread_store_io_error)?
@@ -75,6 +76,15 @@ pub(super) async fn validate_metadata_update_target(
         Some(path) if rollout_identity(&path).await? == thread_id => Ok(()),
         None if store.live_recorders.lock().await.contains_key(&thread_id) => Ok(()),
         _ => Err(ThreadStoreError::ThreadNotFound { thread_id }),
+    }
+}
+
+/// Why neither the index nor a readable rollout knows this thread. An unreadable rollout
+/// proves no identity, but its file name says which thread the caller misses.
+pub(super) async fn absent_thread(store: &LocalThreadStore, thread_id: ThreadId) -> ThreadStoreError {
+    match codex_rollout::unreadable_rollout_of_thread(&store.config.codex_home, thread_id).await {
+        Some(rollout) => ThreadStoreError::RolloutUnreadable(rollout),
+        None => ThreadStoreError::ThreadNotFound { thread_id },
     }
 }
 
@@ -94,9 +104,13 @@ async fn read_indexed_metadata(
                 })?
         }
     };
-    metadata
-        .filter(|row| include_archived || row.archived_at.is_none())
-        .ok_or(ThreadStoreError::ThreadNotFound { thread_id })
+    let Some(metadata) = metadata else {
+        return Err(absent_thread(store, thread_id).await);
+    };
+    if !include_archived && metadata.archived_at.is_some() {
+        return Err(ThreadStoreError::ThreadNotFound { thread_id });
+    }
+    Ok(metadata)
 }
 
 /// A row answers for its own thread once that thread's publications and move
@@ -125,28 +139,11 @@ pub(super) async fn read_thread_by_rollout_path(
     include_archived: bool,
     include_history: bool,
 ) -> ThreadStoreResult<StoredThread> {
-    read_thread_by_rollout_path_with_payload_versions(
-        store,
-        rollout_path,
-        include_archived,
-        include_history,
-        None,
-    )
-    .await
-}
-
-pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
-    store: &LocalThreadStore,
-    rollout_path: std::path::PathBuf,
-    include_archived: bool,
-    include_history: bool,
-    payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
-) -> ThreadStoreResult<StoredThread> {
     let path = resolve_requested_rollout_path(store, rollout_path).await?;
     let metadata = indexed_metadata_at_path(store, &path, include_archived).await?;
     let mut thread = stored_thread_from_index(metadata);
     if include_history {
-        attach_history(&mut thread, payload_versions).await?;
+        attach_history(&mut thread, None).await?;
     }
     Ok(thread)
 }
@@ -313,6 +310,13 @@ pub(super) async fn load_history_at_known_path(
                     message: format!("failed to load thread history {} for {thread_id}: {error}", path.display()),
                 },
             })?;
+    // An indexed rollout can lose its session metadata later. What is left of it is no
+    // conversation to continue.
+    if !items.iter().any(|item| matches!(item, RolloutItem::SessionMeta(_)))
+        && let Some(rollout) = codex_rollout::unreadable_rollout(path).await
+    {
+        return Err(ThreadStoreError::RolloutUnreadable(rollout));
+    }
     if loaded_id != Some(thread_id) {
         return Err(ThreadStoreError::Internal {
             message: format!("indexed rollout identity does not match thread {thread_id}"),

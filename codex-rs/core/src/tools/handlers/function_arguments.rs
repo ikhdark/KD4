@@ -2,17 +2,13 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
-use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::AbsolutePathBufGuard;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::FunctionCallError;
 
-const ARGUMENTS_REJECTED_BEFORE_EXECUTION: &str =
-    "Arguments rejected before execution: a field does not satisfy the advertised contract.";
-const ADVERTISED_FIELD_VALUE: &str = "a value accepted by the advertised field contract";
 const CORRECT_FIELD_BY_ADVERTISED_TYPE: &str =
     "Correct this field using its advertised type, allowed values and bounds.";
 
@@ -158,27 +154,98 @@ where
             path.push('/');
             path.push_str(&name.replace('~', "~0").replace('/', "~1"));
         }
-        // Serde's error text can contain a rejected credential or source body.
-        // The registry adds schema-derived expectations where available.
-        let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
-        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-            ARGUMENTS_REJECTED_BEFORE_EXECUTION,
-        );
-        failure.field_errors.push(codex_protocol::tool_failure::ToolFieldError {
-            path, expected: ADVERTISED_FIELD_VALUE.into(),
-            correction: CORRECT_FIELD_BY_ADVERTISED_TYPE.into(),
-        });
-        FunctionCallError::structured(failure)
+        let code = codex_protocol::tool_failure::ToolFailureCode::InvalidInput;
+        let located = |text: String| if path.is_empty() { text } else { format!("argument {path}: {text}") };
+        match DecoderRefusal::without_rejected_value(error.inner()) {
+            DecoderRefusal::Own(text) => super::argument_refusal(located(text), "argument_decoder"),
+            DecoderRefusal::Type { text, expected } => {
+                let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(code, located(text));
+                if let Some(expected) = expected {
+                    failure.field_errors.push(codex_protocol::tool_failure::ToolFieldError {
+                        path, expected, correction: CORRECT_FIELD_BY_ADVERTISED_TYPE.into(),
+                    });
+                }
+                FunctionCallError::structured(failure)
+            }
+        }
     })
 }
 
-pub(super) fn parse_arguments_with_base_path<T>(
-    arguments: &str,
-    base_path: &AbsolutePathBuf,
-) -> Result<T, FunctionCallError>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    let _guard = AbsolutePathBufGuard::new(base_path);
-    parse_arguments(arguments)
+/// What a decoder says without the value it rejected, which can be a credential or a source body.
+enum DecoderRefusal {
+    /// A sentence that KD4 wrote for this argument.
+    Own(String),
+    /// Serde's account of the type. The registry explains it by the advertised schema where it can.
+    Type { text: String, expected: Option<String> },
 }
+
+impl DecoderRefusal {
+    fn without_rejected_value(error: &serde_json::Error) -> Self {
+        let text = error.to_string();
+        let SerdeTexts { quoting, plain, before_expected } = &*SERDE_TEXTS;
+        if plain.iter().any(|opening| text.starts_with(opening.as_str())) {
+            return Self::Type { text, expected: None };
+        }
+        // The value stands between the opening and what the type accepts.
+        let Some(opening) = quoting.iter().find(|opening| text.starts_with(opening.as_str())) else {
+            return Self::Own(text);
+        };
+        let problem = opening.trim_end_matches([' ', ':', '`']);
+        match text.rsplit_once(before_expected.as_str()) {
+            Some((_, expected)) => {
+                // Serde names the Rust type where the caller owes an object.
+                let names_type = expected.starts_with("struct ") || expected.contains(" tagged enum ");
+                let expected = if names_type { "an object" } else { expected };
+                Self::Type {
+                    text: format!("{problem}{before_expected}{expected}"),
+                    expected: Some(expected.to_string()),
+                }
+            }
+            None => Self::Type { text: problem.to_string(), expected: None },
+        }
+    }
+}
+
+/// How serde words its errors, read from the errors it builds: those that quote a value, and the rest.
+struct SerdeTexts {
+    quoting: [String; 5],
+    plain: [String; 3],
+    before_expected: String,
+}
+
+static SERDE_TEXTS: LazyLock<SerdeTexts> = LazyLock::new(|| {
+    use serde::de::Error as _;
+    use serde::de::Unexpected;
+    use serde_json::Error;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(untagged, rename = "\0")]
+    enum NoForm {
+        Nothing(()),
+    }
+
+    const VALUE: &str = "\0";
+    let around_value = |error: Error, part: usize| {
+        error.to_string().split(VALUE).nth(part).unwrap_or_default().to_string()
+    };
+    let wrong_type = || Error::invalid_type(Unexpected::Other(VALUE), &VALUE);
+    let no_form = match NoForm::deserialize(&Value::Bool(true)) {
+        Ok(form) => unreachable!("a boolean is no {form:?}"),
+        Err(error) => error,
+    };
+    SerdeTexts {
+        quoting: [
+            around_value(wrong_type(), 0),
+            around_value(Error::invalid_value(Unexpected::Other(VALUE), &VALUE), 0),
+            around_value(Error::unknown_variant(VALUE, &[]), 0),
+            around_value(Error::unknown_field(VALUE, &[]), 0),
+            Error::invalid_length(0, &VALUE).to_string().split('0').next().unwrap_or_default().to_string(),
+        ],
+        plain: [
+            around_value(Error::missing_field(VALUE), 0),
+            around_value(Error::duplicate_field(VALUE), 0),
+            around_value(no_form, 0),
+        ],
+        before_expected: around_value(wrong_type(), 1),
+    }
+});

@@ -8,7 +8,7 @@ export type PermissionProfileSummary = {
  */
 id: string,
 /**
- * Optional user-facing description for display in clients.
+ * Always null.
  */
 description: string | null,
 /**

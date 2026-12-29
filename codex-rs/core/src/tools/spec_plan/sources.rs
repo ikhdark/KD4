@@ -1,32 +1,25 @@
+//! Collects the native tools that a turn can offer.
+
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::session::turn_context::TurnContext;
 use crate::tools::handlers::ApplyPatchHandler;
-use crate::tools::handlers::CanonicalPathsHandler;
-use crate::tools::handlers::CargoWorkspaceHandler;
 use crate::tools::handlers::ChecksumFileHandler;
-use crate::tools::handlers::ClassifyPathsHandler;
-use crate::tools::handlers::CompareArtifactsHandler;
 use crate::tools::handlers::DynamicToolHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
 use crate::tools::handlers::GitBlameHandler;
-use crate::tools::handlers::LineEndingDiagnosticsHandler;
-use crate::tools::handlers::LineMapHandler;
-use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
+use crate::tools::handlers::GitInspectionHandler;
 use crate::tools::handlers::ListFilesHandler;
 use crate::tools::handlers::ListMcpResourcesHandler;
-use crate::tools::handlers::LookupExecutableHandler;
 use crate::tools::handlers::McpHandler;
 use crate::tools::handlers::PlanHandler;
 use crate::tools::handlers::ReadFileHandler;
 use crate::tools::handlers::ReadMcpResourceHandler;
 use crate::tools::handlers::ReadToolOutputHandler;
-use crate::tools::handlers::RequestPluginInstallHandler;
 use crate::tools::handlers::RequestUserInputHandler;
 use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
 use crate::tools::handlers::WriteStdinHandler;
-use crate::tools::handlers::allows_inline_sandbox_approval;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
 use codex_tools::builtin_specs::ViewImageToolOptions;
 use crate::tools::registry::ToolExposure;
@@ -34,6 +27,7 @@ use codex_mcp::ToolInfo;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::openai_models::InputModality;
+use codex_protocol::protocol::AskForApproval;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
@@ -51,27 +45,7 @@ use codex_login::AuthManager;
 
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]
 pub(super) fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) -> Result<(), String> {
-    // Build the benchmark catalog from scratch, before Code Mode records
-    // nested capabilities. No shell, process aliases, edits, agents, plugins,
-    // recovery readers, or caller-supplied tools enter this registry.
-    if codex_sandboxing::retrieval_fixture().is_some() {
-        planned_tools.add_with_authorization_class(ReadFileHandler, TypedToolClass::ReadSearch);
-        planned_tools.add_with_authorization_class(ListFilesHandler, TypedToolClass::ReadSearch);
-        crate::tools::handlers::FileSearchHandler::bundled_rg()
-            .map_err(|e| format!("retrieval fixture requires trusted bundled ripgrep: {e}"))?;
-        planned_tools.add_with_authorization_class(
-            crate::tools::handlers::FileSearchHandler, TypedToolClass::ReadSearch,
-        );
-        return crate::tools::handlers::native_tools::consolidate_native_tools(
-            &mut planned_tools.runtimes, search_tool_enabled(context.step_context.turn.as_ref()),
-        );
-    }
     add_unified_exec_tools(context, planned_tools);
-    if !cfg!(windows) {
-        for runtime in &mut planned_tools.runtimes {
-            crate::tools::handlers::shell_spec::omit_windows_shell_guidance(runtime.spec_mut());
-        }
-    }
     add_mcp_resource_tools(context, planned_tools);
     add_core_utility_tools(context, planned_tools);
     add_collaboration_tools(context, planned_tools);
@@ -93,7 +67,12 @@ pub(super) fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools:
 
 /// The current approval policy determines whether command approval hints are advertised.
 pub(crate) fn shell_approval_surface(turn_context: &TurnContext) -> bool {
-    allows_inline_sandbox_approval(turn_context.approval_policy.value())
+    match turn_context.approval_policy.value() {
+        AskForApproval::OnRequest => true,
+        AskForApproval::Granular(config) => config.allows_sandbox_approval(),
+        // Untrusted mode classifies commands by itself, without hints from the model.
+        AskForApproval::UnlessTrusted | AskForApproval::Never => false,
+    }
 }
 
 fn searchable_exposure(turn_context: &TurnContext) -> ToolExposure {
@@ -111,26 +90,20 @@ fn add_unified_exec_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         return;
     }
 
-    let allow_escalated_sandbox_permissions = shell_approval_surface(turn_context);
+    let offer_approval_hints = shell_approval_surface(turn_context);
     planned_tools.add_with_authorization_class(
         ExecCommandHandler::new(ExecCommandHandlerOptions {
             allow_login_shell: turn_context.config.permissions.allow_login_shell,
-            allow_escalated_sandbox_permissions,
+            offer_approval_hints,
         }),
         TypedToolClass::Shell,
     );
-    planned_tools.add_with_exposure_and_authorization_class(
-        CargoWorkspaceHandler,
-        searchable_exposure(turn_context),
-        TypedToolClass::Shell,
-    );
-    let terminal_timeout = turn_context.config.background_terminal_max_timeout;
     planned_tools.add_with_authorization_class(
-        WriteStdinHandler::new(terminal_timeout),
+        WriteStdinHandler::default(),
         TypedToolClass::Shell,
     );
     planned_tools.add_with_authorization_class(
-        crate::tools::handlers::WaitProcessesHandler::new(terminal_timeout),
+        crate::tools::handlers::WaitProcessesHandler,
         TypedToolClass::Shell,
     );
 }
@@ -159,35 +132,10 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     let local_ready = environments.primary().is_some();
     let searchable = searchable_exposure(turn_context);
     planned_tools.add_with_authorization_class(ReadToolOutputHandler, TypedToolClass::ReadSearch);
-    planned_tools.add_with_exposure_and_authorization_class(
-        CompareArtifactsHandler,
-        searchable,
-        TypedToolClass::ReadSearch,
-    );
-    planned_tools.add_with_exposure_and_authorization_class(
-        LineMapHandler,
-        searchable,
-        TypedToolClass::ReadSearch,
-    );
     // Host context locators remain readable even when no execution environment exists.
     // The handler still requires an environment for ordinary filesystem paths.
     planned_tools.add_with_authorization_class(ReadFileHandler, TypedToolClass::ReadSearch);
     if local_ready || environments.starting().is_some() {
-        planned_tools.add_with_exposure_and_authorization_class(
-            LookupExecutableHandler,
-            searchable,
-            TypedToolClass::ReadSearch,
-        );
-        planned_tools.add_with_exposure_and_authorization_class(
-            crate::tools::handlers::BackendCapabilitiesHandler,
-            searchable,
-            TypedToolClass::ReadSearch,
-        );
-        planned_tools.add_with_exposure_and_authorization_class(
-            CanonicalPathsHandler,
-            searchable,
-            TypedToolClass::ReadSearch,
-        );
         planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::StructuredQueryHandler,
             searchable,
@@ -204,17 +152,8 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
-            LineEndingDiagnosticsHandler,
-            searchable,
-            TypedToolClass::ReadSearch,
-        );
-        planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::CheckSnapshotFreshnessHandler,
             searchable,
-            TypedToolClass::ReadSearch,
-        );
-        planned_tools.add_with_authorization_class(
-            crate::tools::handlers::ReadStatusHandler,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
@@ -225,55 +164,21 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     }
     if local_ready {
         planned_tools.add_with_authorization_class(ListFilesHandler, TypedToolClass::ReadSearch);
-        // Native Git tools require full disk read access.
-        if turn_context
-            .file_system_sandbox_policy()
-            .has_full_disk_read_access()
-        {
-            if crate::tools::handlers::FileSearchHandler::bundled_rg().is_ok() {
-                planned_tools.add_with_authorization_class(
-                    crate::tools::handlers::FileSearchHandler,
-                    TypedToolClass::ReadSearch,
-                );
-            }
-            planned_tools.add_with_exposure_and_authorization_class(
-                crate::tools::handlers::GitInspectionHandler,
-                searchable,
+        if crate::tools::handlers::FileSearchHandler::bundled_rg().is_ok() {
+            planned_tools.add_with_authorization_class(
+                crate::tools::handlers::FileSearchHandler,
                 TypedToolClass::ReadSearch,
             );
-            planned_tools.add_with_exposure_and_authorization_class(
-                crate::tools::handlers::GitStatusHandler,
-                searchable,
-                TypedToolClass::ReadSearch,
-            );
-            planned_tools.add_with_exposure_and_authorization_class(
-                crate::tools::handlers::GitConflictsHandler,
-                searchable,
-                TypedToolClass::ReadSearch,
-            );
-            planned_tools.add_with_exposure_and_authorization_class(
-                ClassifyPathsHandler,
-                searchable,
-                TypedToolClass::ReadSearch,
-            );
-            planned_tools.add_with_exposure_and_authorization_class(
-                GitBlameHandler,
-                searchable,
-                TypedToolClass::ReadSearch,
-            );
-            // Host-side readers, gated like Git: they read local files or
-            // processes directly rather than through the environment.
-            if cfg!(windows) {
-                planned_tools.add_with_exposure_and_authorization_class(
-                    crate::tools::handlers::ListProcessesHandler,
-                    searchable,
-                    TypedToolClass::ReadSearch,
-                );
-            }
         }
-        planned_tools.add_with_authorization_class(
-            crate::tools::handlers::SaveTurnDiffHandler,
-            TypedToolClass::StructuredEdit,
+        planned_tools.add_with_exposure_and_authorization_class(
+            GitBlameHandler,
+            searchable,
+            TypedToolClass::ReadSearch,
+        );
+        planned_tools.add_with_exposure_and_authorization_class(
+            GitInspectionHandler,
+            searchable,
+            TypedToolClass::ReadSearch,
         );
     }
 
@@ -292,34 +197,9 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
 
     if context.exposure_identity.request_user_input_eligible {
         planned_tools.add_with_exposure_and_authorization_class(
-            RequestUserInputHandler::for_role(is_worker),
+            RequestUserInputHandler,
             ToolExposure::DirectModelOnly,
             TypedToolClass::OwnTask,
-        );
-    }
-
-    // KD4 has no sandbox: commands and file tools already run with full access,
-    // so the legacy `request_permissions` tool is not offered.
-
-    // An empty recommendation set suppresses installation; only an absent
-    // recommendation source permits on-demand discovery.
-    let request = match context.tool_suggest_candidates {
-        Some([]) => None,
-        Some(tools) => Some(RequestPluginInstallHandler::Recommended(tools.to_vec())),
-        None => {
-            planned_tools.add_with_exposure_and_authorization_class(
-                ListAvailablePluginsToInstallHandler,
-                searchable,
-                TypedToolClass::ReadSearch,
-            );
-            Some(RequestPluginInstallHandler::OnDemand)
-        }
-    };
-    if let Some(request) = request {
-        planned_tools.add_with_exposure_and_authorization_class(
-            request,
-            searchable,
-            TypedToolClass::DynamicExternal,
         );
     }
 
@@ -327,11 +207,6 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     if local_ready {
         planned_tools.add_with_authorization_class(
             ApplyPatchHandler,
-            TypedToolClass::StructuredEdit,
-        );
-        planned_tools.add_with_exposure_and_authorization_class(
-            crate::tools::handlers::workspace::WorkspaceHandler,
-            searchable,
             TypedToolClass::StructuredEdit,
         );
     }

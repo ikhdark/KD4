@@ -2,7 +2,6 @@
 
 mod accounting;
 mod connection;
-mod representation;
 mod send_entry;
 
 use std::collections::HashMap;
@@ -30,7 +29,6 @@ use tracing::instrument;
 
 use crate::client_common::Prompt;
 use crate::client_common::ResponseStream;
-use crate::client_common::SelectedInputRepresentation;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::attempt::ModelAttemptClock;
 use super::attempt::ModelAttemptState;
@@ -51,8 +49,6 @@ use super::{
 use accounting::AttemptAccounting;
 use connection::AttemptConnect;
 use connection::AttemptConnection;
-use representation::RequestInputs;
-use representation::SelectedPayload;
 use send_entry::PreparedPayload;
 use send_entry::SendEntryRecorder;
 use send_entry::SendEvidence;
@@ -126,7 +122,6 @@ impl ModelClientSession {
                 self.turn_timing.as_ref().map(|timing| {
                     timing.begin_local_phase(TurnLocalPhase::RequestTransformation)
                 });
-            let selected_representation = SelectedInputRepresentation::Projected;
             let mut request = self.client.build_responses_request(
                 &client_setup,
                 prompt,
@@ -135,7 +130,6 @@ impl ModelClientSession {
                 summary,
                 service_tier.clone(),
                 responses_metadata,
-                selected_representation,
             ).await?;
             let mut cache_comparison =
                 self.client.attach_cache_comparison(&client_setup, model_info, &mut request);
@@ -192,33 +186,8 @@ impl ModelClientSession {
                 .turn_timing
                 .as_ref()
                 .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
-            let SelectedPayload {
-                mut ws_request,
-                request,
-                selected_representation,
-                verified_history,
-            } = self.select_history_payload(
-                RequestInputs {
-                    prompt,
-                    model_info,
-                    effort: &effort,
-                    summary,
-                    service_tier: &service_tier,
-                    responses_metadata,
-                },
-                &client_setup,
-                request,
-                selected_representation,
-                ws_payload,
-            ).await?;
-            let ResponsesWsRequest::ResponseCreate(final_payload) = &mut ws_request;
+            let mut final_payload = self.prepare_websocket_request(ws_payload, &request);
             let previous_response_id_present = final_payload.previous_response_id.is_some();
-            let baseline_generation = self
-                .websocket_session
-                .last_request_history
-                .as_ref()
-                .filter(|_| previous_response_id_present)
-                .map(|baseline| baseline.generation);
             let provider_baseline = if previous_response_id_present {
                 ModelAttemptProviderBaseline::ExactPrefixInherited
             } else {
@@ -232,7 +201,8 @@ impl ModelClientSession {
             }
             self.client
                 .prepare_response_items_for_request(&mut final_payload.input);
-            attempt_clock.record_request_projection(final_payload, service_tier.as_deref());
+            attempt_clock.record_request_projection(&final_payload, service_tier.as_deref());
+            let mut ws_request = ResponsesWsRequest::ResponseCreate(final_payload);
             // Preserve the full logical request for accounting even when the WebSocket
             // transport sends a delta, and normalize it exactly like the wire payload.
             let mut logical_request = request.clone();
@@ -250,10 +220,8 @@ impl ModelClientSession {
                 prompt,
                 request_kind,
                 connection_reused,
-                baseline_generation,
                 provider_baseline,
                 previous_response_id_present,
-                selected_representation,
             };
             let essential = accounting.essential(self, &attempt_identity, &attempt_clock);
             if let Some(timing) = &self.turn_timing {
@@ -284,7 +252,6 @@ impl ModelClientSession {
                     identity: RetainedRequestIdentity {
                         attempt: attempt_identity.clone(),
                         turn_id: responses_metadata.turn_id.clone(),
-                        selected_representation: selected_representation.as_str(),
                         has_sampling_boundary: attempt_prepared.is_some(),
                     },
                     logical_request: request.clone(),
@@ -336,10 +303,6 @@ impl ModelClientSession {
                     .map(|observation| observation.connection_id().to_owned()),
                 connection_reused,
             };
-            let stable_context_fingerprint = prompt.stable_context_manifest.fingerprint();
-            let pending_history = verified_history.is_none().then(|| {
-                self.spawn_websocket_history(&request, stable_context_fingerprint)
-            });
             // Own delivery evidence across the send itself: a dispatched request
             // can fail or be cancelled before a response stream is handed back.
             let mut delivery = ModelStreamDeliveryObserver::new(
@@ -351,7 +314,7 @@ impl ModelClientSession {
             self.request_entered_transport = true;
             self.dispatched_cache_scope = None;
             let hint_target = self.client.models_manager.as_ref().and_then(|manager| {
-                manager.hint_target(model_info, self.client.http_client_factory.clone())
+                manager.hint_target(model_info)
             });
             let stream_result = websocket_connection
                 .stream_request_with_catalog_observer(
@@ -424,24 +387,8 @@ impl ModelClientSession {
             // Bound to the returned stream; timing will require its send-entry callback.
             self.stream_retry_source = Some(attempt.response_identity());
             self.effective_input = Some(request.input.clone());
-            self.effective_consumption_input =
-                Some(Arc::clone(selected_representation.source_input(prompt)));
+            self.effective_consumption_input = Some(Arc::clone(&prompt.input));
             if may_have_sent {
-                // This full replay's own proof is still pending. Keep its
-                // predecessor's, which a transport reset would otherwise lose
-                // with the baseline cleared here.
-                if pending_history.is_some()
-                    && let Some(seed) = self.websocket_session.proven_history_seed()
-                {
-                    self.websocket_session.history_seed = Some(seed);
-                }
-                self.websocket_session.last_request_history = None;
-                self.websocket_session.pending_history = pending_history;
-                if let Some(verified) = verified_history {
-                    self.remember_verified_request_history(stable_context_fingerprint, Ok(verified));
-                }
-                self.tool_history_fail_open_pending =
-                    selected_representation.uses_tool_history_fallback();
                 self.websocket_session.last_request = Some(request);
                 self.dispatched_cache_scope = cache_comparison.as_ref().map(|current| current.scope);
                 self.websocket_session.last_response = None;
@@ -463,7 +410,7 @@ impl ModelClientSession {
     }
 }
 
-/// Stamp the last pre-capture preparation boundary using the legacy wire key.
+/// Stamp the last pre-capture preparation boundary under the provider's wire key.
 /// This precedes retention, encoding, and socket admission. For transport
 /// timing use the separate socket send-entry receipt.
 fn stamp_ws_stream_request_preparation_ms(request: &mut ResponsesWsRequest) {

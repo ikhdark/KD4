@@ -104,7 +104,6 @@ pub(super) async fn drain_host_stderr(stderr: tokio::process::ChildStderr, host_
 }
 
 /// Whether this process is attached to a console, with or without a window.
-#[cfg(windows)]
 pub(super) fn process_has_console() -> bool {
     let mut process_id = 0;
     // SAFETY: the buffer is the one u32 its length declares; the call only

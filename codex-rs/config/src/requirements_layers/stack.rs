@@ -9,9 +9,7 @@
 //! - `remote_sandbox_config` is evaluated within each layer before merging.
 //! - `rules.prefix_rules` append high-priority rules first.
 //! - `hooks` append high-priority event groups first while failing closed on
-//!   active managed-dir conflicts.
-//! - `permissions.filesystem.deny_read` is a high-priority-first union across
-//!   layers.
+//!   managed-dir conflicts.
 
 use crate::ConfigRequirementsToml;
 use crate::ConfigRequirementsWithSources;
@@ -23,11 +21,9 @@ use std::io;
 use thiserror::Error;
 use toml::Value as TomlValue;
 
-use super::hooks::HookDirectoryField;
 use super::hooks::HookMergeState;
 use super::layer::ComposableRequirementsLayer;
 use super::layer::RequirementsLayerEntry;
-use super::permissions::DenyReadMergeState;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RequirementsCompositionError {
@@ -58,49 +54,23 @@ impl From<RequirementsCompositionError> for io::Error {
 pub fn compose_requirements(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-    compose_requirements_with_hostname_resolver(layers, crate::host_name)
-}
-
-fn compose_requirements_with_hostname_resolver(
-    layers: impl IntoIterator<Item = RequirementsLayerEntry>,
-    hostname_resolver: impl Fn() -> Option<String>,
-) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-    compose_requirements_with_hostname_resolver_and_hook_directory(
-        layers,
-        hostname_resolver,
-        HookDirectoryField::current_platform(),
-    )
-}
-
-fn compose_requirements_with_hostname_resolver_and_hook_directory(
-    layers: impl IntoIterator<Item = RequirementsLayerEntry>,
-    hostname_resolver: impl Fn() -> Option<String>,
-    hook_directory_field: HookDirectoryField,
-) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
     // Evaluate every layer in this composition against the same hostname while
     // keeping resolution lazy when no layer needs remote sandbox matching.
     let hostname = OnceCell::new();
-    let cached_hostname_resolver = || hostname.get_or_init(&hostname_resolver).clone();
-    let mut stack = RequirementsLayerStack::new(hook_directory_field);
+    let cached_hostname_resolver = || hostname.get_or_init(crate::host_name).clone();
+    let mut stack = RequirementsLayerStack::default();
     for layer in layers {
         stack.add_layer(layer, &cached_hostname_resolver)?;
     }
     stack.compose()
 }
 
+#[derive(Default)]
 struct RequirementsLayerStack {
     layers: Vec<ComposableRequirementsLayer>,
-    hook_directory_field: HookDirectoryField,
 }
 
 impl RequirementsLayerStack {
-    fn new(hook_directory_field: HookDirectoryField) -> Self {
-        Self {
-            layers: Vec::new(),
-            hook_directory_field,
-        }
-    }
-
     fn add_layer(
         &mut self,
         layer: RequirementsLayerEntry,
@@ -116,10 +86,7 @@ impl RequirementsLayerStack {
     fn compose(
         self,
     ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-        let Self {
-            mut layers,
-            hook_directory_field,
-        } = self;
+        let Self { mut layers } = self;
 
         let mut merged_toml = TomlValue::Table(toml::map::Map::new());
         for layer in &mut layers {
@@ -151,43 +118,18 @@ impl RequirementsLayerStack {
         let mut output = ConfigRequirementsWithSources::default();
         populate_merged_regular_fields_with_sources(&mut output, requirements, &layers);
         let mut rules = None;
-        let mut hooks = HookMergeState::new(hook_directory_field);
+        let mut hooks = HookMergeState::default();
         let mut hooks_output = None;
-        let mut deny_read = DenyReadMergeState::default();
-        let source_order = layers
-            .iter()
-            .rev()
-            .map(|layer| layer.source.clone())
-            .collect::<Vec<_>>();
         // Regular TOML fields are folded low-to-high like config. These custom
-        // fields append or union values, so process them high-to-low to keep
+        // fields append values, so process them high-to-low to keep
         // priority order visible in the output.
         for layer in layers.into_iter().rev() {
             let domain_fields = layer.domain_fields;
             super::rules::merge(&mut rules, domain_fields.rules, &layer.source);
             hooks.merge(&mut hooks_output, domain_fields.hooks, &layer.source)?;
-            deny_read.merge(domain_fields.deny_read, &layer.source);
         }
         output.rules = rules;
         output.hooks = hooks_output;
-        deny_read.apply_to(&mut output.permissions);
-        if let Some(permissions) = &mut output.permissions {
-            // Regular profiles and additive deny paths are merged independently.
-            // Restore their shared global priority rather than concatenating them.
-            let contributing = match permissions.source.clone() {
-                RequirementSource::Composite { sources } => sources,
-                source => vec![source],
-            };
-            let ordered = match RequirementSource::composite(source_order) {
-                RequirementSource::Composite { sources } => sources,
-                source => vec![source],
-            };
-            permissions.source = RequirementSource::composite(
-                ordered
-                    .into_iter()
-                    .filter(|source| contributing.contains(source)),
-            );
-        }
 
         let output_is_empty = output.is_empty();
         Ok((!output_is_empty).then_some(output))
@@ -200,11 +142,11 @@ fn populate_merged_regular_fields_with_sources(
     layers: &[ComposableRequirementsLayer],
 ) {
     macro_rules! set_sourced {
-        ($field:ident, $keys:expr) => {
+        ($field:ident, $key:literal) => {
             if let Some(value) = $field {
                 output.$field = Some(Sourced::new(
                     value,
-                    source_for_top_level_keys(layers, $keys),
+                    source_for_top_level_key(layers, $key),
                 ));
             }
         };
@@ -237,36 +179,36 @@ fn populate_merged_regular_fields_with_sources(
         models,
     } = requirements;
 
-    set_sourced!(allowed_approval_policies, &["allowed_approval_policies"]);
-    set_sourced!(allowed_sandbox_modes, &["allowed_sandbox_modes"]);
+    set_sourced!(allowed_approval_policies, "allowed_approval_policies");
+    set_sourced!(allowed_sandbox_modes, "allowed_sandbox_modes");
     set_sourced!(
         allowed_permission_profiles,
-        &["allowed_permission_profiles"]
+        "allowed_permission_profiles"
     );
-    set_sourced!(default_permissions, &["default_permissions"]);
-    set_sourced!(allow_managed_hooks_only, &["allow_managed_hooks_only"]);
-    set_sourced!(allow_appshots, &["allow_appshots"]);
-    set_sourced!(allow_remote_control, &["allow_remote_control"]);
-    set_sourced!(allow_chatgpt_login, &["allow_chatgpt_login"]);
-    set_sourced!(computer_use, &["computer_use"]);
-    set_sourced!(windows, &["windows"]);
-    set_sourced!(feature_requirements, &["features"]);
-    set_sourced!(mcp_servers, &["mcp_servers"]);
-    set_sourced!(plugins, &["plugins"]);
-    set_sourced!(marketplaces, &["marketplaces"]);
-    set_sourced!(apps, &["apps"]);
-    set_sourced!(enforce_residency, &["enforce_residency"]);
-    set_sourced!(network, &["experimental_network"]);
-    set_sourced!(permissions, &["permissions"]);
-    set_sourced!(models, &["models"]);
+    set_sourced!(default_permissions, "default_permissions");
+    set_sourced!(allow_managed_hooks_only, "allow_managed_hooks_only");
+    set_sourced!(allow_appshots, "allow_appshots");
+    set_sourced!(allow_remote_control, "allow_remote_control");
+    set_sourced!(allow_chatgpt_login, "allow_chatgpt_login");
+    set_sourced!(computer_use, "computer_use");
+    set_sourced!(windows, "windows");
+    set_sourced!(feature_requirements, "features");
+    set_sourced!(mcp_servers, "mcp_servers");
+    set_sourced!(plugins, "plugins");
+    set_sourced!(marketplaces, "marketplaces");
+    set_sourced!(apps, "apps");
+    set_sourced!(enforce_residency, "enforce_residency");
+    set_sourced!(network, "experimental_network");
+    set_sourced!(permissions, "permissions");
+    set_sourced!(models, "models");
 }
 
-fn source_for_top_level_keys(
+fn source_for_top_level_key(
     layers: &[ComposableRequirementsLayer],
-    keys: &[&str],
+    key: &str,
 ) -> RequirementSource {
     let mut matching_layers = layers.iter().rev().filter_map(|layer| {
-        top_level_value_for_keys(&layer.regular_toml, keys).map(|value| (&layer.source, value))
+        layer.regular_toml.get(key).map(|value| (&layer.source, value))
     });
     let Some((winning_source, winning_value)) = matching_layers.next() else {
         return RequirementSource::Unknown;
@@ -283,11 +225,6 @@ fn source_for_top_level_keys(
     RequirementSource::composite(
         [winning_source, second].into_iter().chain(lower_tables).cloned(),
     )
-}
-
-fn top_level_value_for_keys<'a>(value: &'a TomlValue, keys: &[&str]) -> Option<&'a TomlValue> {
-    let table = value.as_table()?;
-    keys.iter().find_map(|key| table.get(*key))
 }
 
 pub(super) fn merge_output_source(existing: &mut RequirementSource, incoming: &RequirementSource) {

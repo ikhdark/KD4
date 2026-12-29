@@ -186,12 +186,6 @@
             }
           ]
         },
-        "review_model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "service_tier": {
           "type": [
             "string",
@@ -252,7 +246,7 @@
     "ConfigLayerSource": {
       "oneOf": [
         {
-          "description": "Managed config layer from a file (usually `managed_config.toml`).",
+          "description": "Machine-wide config layer. User and project config override it.",
           "properties": {
             "file": {
               "allOf": [
@@ -376,7 +370,7 @@
           "type": "object"
         },
         {
-          "description": "`managed_config.toml` was designed to be a config that was loaded as the last layer on top of everything else. This scheme did not quite work out as intended, but we keep this variant as a \"best effort\" while we phase out `managed_config.toml` in favor of `requirements.toml`.",
+          "description": "Config layer from `managed_config.toml`. It overrides every other layer.",
           "properties": {
             "file": {
               "$ref": "#/definitions/AbsolutePathBuf"
@@ -410,7 +404,7 @@
           "type": "array"
         }
       ],
-      "description": "Backward-compatible API shape for ChatGPT workspace login restrictions."
+      "description": "The ChatGPT workspaces that may log in: one workspace ID, or a list of them."
     },
     "ReasoningEffort": {
       "description": "A non-empty reasoning effort value advertised by the model.",
@@ -552,16 +546,8 @@
       "additionalProperties": {
         "$ref": "#/definitions/ConfigLayerMetadata"
       },
-      "description": "Origin metadata for each effective configuration path. Entries can share the same layer. For selected-path diagnostics, request `explainPaths` instead.",
+      "description": "Origin metadata for each effective configuration path. Entries can share the same layer.",
       "type": "object"
-    },
-    "provenance": {
-      "additionalProperties": true,
-      "description": "Present only for an explainPaths request. Keys are the requested paths.",
-      "type": [
-        "object",
-        "null"
-      ]
     }
   },
   "required": [

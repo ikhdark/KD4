@@ -8,7 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 
 [lib]

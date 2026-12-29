@@ -40,14 +40,6 @@ pub struct ThreadHistoryChangeSet {
     pub removed_turn_ids: Vec<String>,
 }
 
-impl ThreadHistoryChangeSet {
-    pub fn is_empty(&self) -> bool {
-        self.changed_items.is_empty()
-            && self.changed_turns.is_empty()
-            && self.removed_turn_ids.is_empty()
-    }
-}
-
 impl ThreadHistoryTurnChange {
     fn from_turn(turn: &Turn) -> Self {
         Self {

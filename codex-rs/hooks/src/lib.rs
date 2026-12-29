@@ -39,7 +39,7 @@ pub use events::stop::StopOutcome;
 pub use events::stop::StopRequest;
 pub use events::user_prompt_submit::UserPromptSubmitRequest;
 pub use matcher::hook_event_supports_matcher;
-pub use mcp::{HookMcpCall, HookMcpExecutor};
+pub use mcp::{HookMcpCall, HookMcpExecutor, MAX_MCP_HOOK_OUTPUT_BYTES};
 pub use output_spill::hook_output_fits_inline;
 pub use output_spill::retain_hook_completion_output;
 pub use registry::HookListOutcome;

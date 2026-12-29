@@ -42,9 +42,6 @@ function Get-LocalPublishProcessPaths {
         $layout.CodeModeHost
         $layout.Ripgrep
     }
-    # Protect legacy children too, without installing those helpers anew.
-    Join-Path $InstallDir "codex-resources\codex-windows-sandbox-setup.exe"
-    Join-Path $InstallDir "codex-resources\codex-command-runner.exe"
 }
 
 function Assert-LocalPublishLayout {

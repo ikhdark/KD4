@@ -19,12 +19,12 @@ pub(super) use prompt_form::select_admitted_prompt;
 pub(crate) use read_offers::ProviderReadOffers;
 pub(super) use read_offers::FinishReadOfferMeasurements;
 pub(super) use read_offers::project_provider_read_outputs;
-pub(super) use read_offers::provider_read_indexes;
+pub(super) use read_offers::provider_read_index;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-/// Token estimates for the largest transport representation of a prepared prompt.
+/// Token estimates of a prepared prompt's complete input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PromptTokenEstimates {
     /// The content-based local estimate, with no provider calibration.
@@ -34,39 +34,20 @@ pub(crate) struct PromptTokenEstimates {
     pub(crate) calibrated_tokens: i64,
 }
 
-/// Estimates immutable prepared inputs, including their eligible full-reseed representations.
-/// No session lock is held while projecting or estimating admission candidates.
+/// No session lock is held while formatting or estimating the input.
 pub(crate) async fn prompt_token_estimates(
     sess: &Session,
     turn: &TurnContext,
     prompt: &Prompt,
 ) -> PromptTokenEstimates {
-    let inputs = prompt.get_formatted_admission_views();
-    let bases = inputs
-        .into_iter()
-        .map(|input| prompt.calibration_basis_for_provider_view(input, 0))
-        .collect::<Vec<_>>();
-    let local_tokens = bases
-        .iter()
-        .map(|basis| basis.local_tokens)
-        .max()
-        .unwrap_or(0);
-    let calibrated_tokens = {
-        let state = sess.state.lock().await;
-        bases
-            .iter()
-            .map(|basis| {
-                state.prompt_token_calibration.estimate_prompt(
-                    &turn.model_info.slug,
-                    basis,
-                )
-            })
-            .max()
-            .unwrap_or(0)
-    };
+    let basis = prompt.calibration_basis_for_provider_view(prompt.formatted_admission_view());
+    let state = sess.state.lock().await;
     PromptTokenEstimates {
-        local_tokens,
-        calibrated_tokens,
+        local_tokens: basis.local_tokens,
+        calibrated_tokens: state.prompt_token_calibration.estimate_prompt(
+            &turn.model_info.slug,
+            &basis,
+        ),
     }
 }
 
@@ -120,7 +101,7 @@ pub(super) async fn prepared_prompt_admission(
     }
 }
 
-/// Admit immutable prepared inputs, including their eligible full-reseed representations.
+/// Admit an immutable prepared input.
 pub(super) async fn admit_prepared_prompt(
     sess: &Session,
     turn: &TurnContext,
@@ -157,7 +138,7 @@ pub(super) async fn admit_prepared_prompt(
         }
         let requires_compaction = terminal_read_projection || (prompt.tool_calls_disabled
             && turn.extension_data.get::<ProviderReadOffers>().is_some_and(|offers| {
-                prompt.input_sources().into_iter().any(|input| offers.applies_to(input))
+                offers.applies_to(&prompt.input)
             }));
         turn.extension_data.insert(AdmissionRefusedProjection {
             // Keep the crossing that refused dispatch, including an upward

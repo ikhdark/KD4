@@ -198,7 +198,6 @@ impl WebSearchTool {
         let request = SearchRequest {
             id: self.session_id.clone(),
             model: call.model.clone(),
-            reasoning: None,
             input: recent_input(call.conversation_history.items()),
             commands: Some(commands),
             settings: self.settings.clone(),

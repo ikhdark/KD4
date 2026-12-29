@@ -17,7 +17,7 @@ static APP_SERVER_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
 /// Shared embedded-runtime handles must not select or drain this process lane.
 pub fn configure_process(codex_home: &Path) {
     let _ = APP_SERVER_SELECTION.get_or_init(|| {
-        let override_dir = legacy_selection()
+        let override_dir = environment_selection()
             .directory
             .as_ref()
             .filter(|path| path.is_absolute())
@@ -30,9 +30,10 @@ pub fn configure_process(codex_home: &Path) {
     });
 }
 
-fn legacy_selection() -> &'static JournalSelection {
-    static LEGACY_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
-    LEGACY_SELECTION.get_or_init(|| {
+/// The benchmark script and the code mode host choose a destination this way.
+fn environment_selection() -> &'static JournalSelection {
+    static ENVIRONMENT_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
+    ENVIRONMENT_SELECTION.get_or_init(|| {
         let requested = std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() == Ok("1");
         JournalSelection {
             requested,
@@ -46,7 +47,7 @@ fn legacy_selection() -> &'static JournalSelection {
 }
 
 pub(super) fn selection() -> &'static JournalSelection {
-    APP_SERVER_SELECTION.get().unwrap_or_else(|| legacy_selection())
+    APP_SERVER_SELECTION.get().unwrap_or_else(|| environment_selection())
 }
 
 /// Where this process keeps its observation journals, once one is selected.

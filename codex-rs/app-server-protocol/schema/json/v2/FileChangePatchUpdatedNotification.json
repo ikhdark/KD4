@@ -10,7 +10,7 @@
           "$ref": "#/definitions/PatchChangeKind"
         },
         "path": {
-          "description": "Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.",
+          "description": "Display spelling. Prefer `pathUri` for non-Unicode native paths.",
           "type": "string"
         },
         "pathUri": {
@@ -80,7 +80,7 @@
               "description": "Lossless destination identity when `move_path` does not round-trip."
             },
             "move_path": {
-              "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
+              "description": "Display spelling of the rename destination, or null for an in-place update.",
               "type": [
                 "string",
                 "null"

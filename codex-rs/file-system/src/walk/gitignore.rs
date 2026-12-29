@@ -156,8 +156,7 @@ impl WalkGitignore {
         batch: &ReadDirectoryOutcome<WalkDirectoryEntry>,
     ) -> io::Result<Option<Arc<WalkIgnoreRules>>> {
         // An incomplete listing cannot prove either marker absent.
-        let incomplete_listing = batch.limit_reached
-            || batch.entries.iter().any(|entry| matches!(entry, WalkDirectoryEntry::Error { .. }));
+        let incomplete_listing = batch.limit_reached;
         let marker = batch
             .entries
             .iter()
@@ -245,7 +244,7 @@ impl WalkGitignore {
                         Ok(Some(case)) => Some(case),
                         uncertain => {
                             let detail = uncertain.err().map_or_else(
-                                || "selected executor cannot query Git policy".to_owned(),
+                                || "Git policy is unknown".to_owned(),
                                 |error| error.to_string(),
                             );
                             self.problems.push((repository.clone(), case_policy_unavailable(&detail)));

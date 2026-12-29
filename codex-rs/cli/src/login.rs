@@ -1,15 +1,11 @@
 //! CLI login commands and their direct-user observability surfaces.
 //!
-//! The TUI path already installs a broader tracing stack with OpenTelemetry and other
-//! interactive-session layers. Direct `codex login` intentionally does less: it preserves the
-//! existing stderr/browser UX and adds only a small file-backed tracing layer for login-specific
-//! targets. Keeping that setup local avoids pulling the TUI's session-oriented logging machinery
-//! into a one-shot CLI command while still producing a durable `codex-login.log` artifact that
-//! support can request from users.
+//! The app server installs a broader tracing stack with OpenTelemetry. `codex login` keeps to
+//! stderr and the browser and adds only a small file-backed tracing layer for login targets, so
+//! a one-shot command still leaves a `codex-login.log` to read when sign-in fails.
 
 use codex_core::config::Config;
 use codex_login::AuthConfig;
-use codex_login::AuthRouteConfig;
 use codex_login::CLIENT_ID;
 use codex_login::CodexAuth;
 use codex_login::ServerOptions;
@@ -34,8 +30,8 @@ const LOGIN_SUCCESS_MESSAGE: &str = "Successfully logged in";
 ///
 /// Login diagnostics are independent of session telemetry.
 fn init_login_file_logging(config: &Config) -> Option<WorkerGuard> {
-    let log_dir = &config.log_dir;
-    if let Err(err) = std::fs::create_dir_all(log_dir) {
+    let log_dir = config.log_dir();
+    if let Err(err) = std::fs::create_dir_all(&log_dir) {
         eprintln!(
             "Warning: failed to create login log directory {}: {err}",
             log_dir.display()
@@ -60,7 +56,7 @@ fn init_login_file_logging(config: &Config) -> Option<WorkerGuard> {
 
     let (non_blocking, guard) = non_blocking(log_file);
     let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("codex_cli=info,codex_core=info,codex_login=info"));
+        .unwrap_or_else(|_| EnvFilter::new("codex::login=info,codex_core=info,codex_login=info"));
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(non_blocking)
         .with_target(true)
@@ -68,8 +64,8 @@ fn init_login_file_logging(config: &Config) -> Option<WorkerGuard> {
         .with_filter(env_filter);
 
     // Direct `codex login` otherwise relies on ephemeral stderr and browser output.
-    // Persist the same login targets to a file so support can inspect auth failures
-    // without reproducing them through TUI or app-server.
+    // Persist the same login targets to a file so a failed sign-in can be read later
+    // without repeating it.
     if let Err(err) = tracing_subscriber::registry().with(file_layer).try_init() {
         if !err.subscriber_installed() {
             eprintln!(
@@ -95,13 +91,11 @@ fn print_login_server_start(actual_port: u16, auth_url: &str) {
 pub async fn login_with_chatgpt(
     codex_home: PathBuf,
     forced_chatgpt_workspace_id: Option<Vec<String>>,
-    auth_route_config: AuthRouteConfig,
 ) -> std::io::Result<()> {
     let opts = ServerOptions::new(
         codex_home,
         CLIENT_ID.to_string(),
         forced_chatgpt_workspace_id,
-        auth_route_config,
     );
     let server = run_login_server_async(opts).await?;
 
@@ -116,17 +110,16 @@ pub async fn run_login_with_chatgpt(cli_config_overrides: CliConfigOverrides) ->
     tracing::info!("starting browser login flow");
 
     let auth_config = AuthConfig::from_config(&config);
-    if !auth_config.is_chatgpt_login_allowed() {
+    if !auth_config.allow_chatgpt_login {
         eprintln!("{CHATGPT_LOGIN_DISABLED_MESSAGE}");
         drop(login_log_guard);
         std::process::exit(1);
     }
 
-    let forced_chatgpt_workspace_id = auth_config.effective_chatgpt_workspaces();
+    let forced_chatgpt_workspace_id = auth_config.forced_chatgpt_workspace_id;
     match login_with_chatgpt(
         config.codex_home.to_path_buf(),
         forced_chatgpt_workspace_id,
-        config.auth_route_config(),
     )
     .await
     {
@@ -152,18 +145,16 @@ pub async fn run_login_with_device_code(
     let login_log_guard = init_login_file_logging(&config);
     tracing::info!("starting device code login flow");
     let auth_config = AuthConfig::from_config(&config);
-    if !auth_config.is_chatgpt_login_allowed() {
+    if !auth_config.allow_chatgpt_login {
         eprintln!("{CHATGPT_LOGIN_DISABLED_MESSAGE}");
         drop(login_log_guard);
         std::process::exit(1);
     }
-    let auth_route_config = config.auth_route_config();
-    let forced_chatgpt_workspace_id = auth_config.effective_chatgpt_workspaces();
+    let forced_chatgpt_workspace_id = auth_config.forced_chatgpt_workspace_id;
     let mut opts = ServerOptions::new(
         config.codex_home.to_path_buf(),
         CLIENT_ID.to_string(),
         forced_chatgpt_workspace_id,
-        auth_route_config,
     );
     if let Some(iss) = issuer_base_url {
         opts.issuer = iss;
@@ -204,9 +195,8 @@ pub async fn run_login_status(cli_config_overrides: CliConfigOverrides) -> ! {
 
 pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
     let config = load_config_or_exit(cli_config_overrides).await;
-    let auth_route_config = config.auth_route_config();
 
-    match logout_with_revoke(&config.codex_home, &auth_route_config).await {
+    match logout_with_revoke(&config.codex_home).await {
         Ok(true) => {
             eprintln!("Successfully logged out");
             std::process::exit(0);

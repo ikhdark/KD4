@@ -17,10 +17,8 @@ impl ThreadManagerState {
         session_source: SessionSource,
         parent_thread_id: Option<ThreadId>,
         thread_source: Option<ThreadSource>,
-        metrics_service_name: Option<String>,
         inherited_environments: Option<TurnEnvironmentSnapshot>,
         inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
-        thread_extension_init: ExtensionDataInit,
     ) -> CodexResult<NewThread> {
         Box::pin(self.spawn_thread_with_source(
             config,
@@ -34,13 +32,12 @@ impl ThreadManagerState {
             /*forked_from_thread_id*/ None,
             thread_source,
             Vec::new(),
-            metrics_service_name,
+            /*metrics_service_name*/ None,
             inherited_environments,
             inherited_exec_policy,
             /*parent_trace*/ None,
-            thread_extension_init,
             /*supports_openai_form_elicitation*/ false,
-            /*resume_setup*/ None,
+            /*recover_descendants*/ false,
         ))
         .await
     }
@@ -68,7 +65,7 @@ impl ThreadManagerState {
         } = options;
         let _resume_guard = self.acquire_resume_lease(&initial_history).await;
         // Restore the child's persisted identity and settings, not the sender's.
-        let (config, persisted) = ThreadSettingsReconstruction::default()
+        let config = ThreadSettingsReconstruction::default()
             .apply_to(config, &initial_history, &self.models_manager)
             .await?;
         if !tokio::fs::metadata(config.cwd.as_path())
@@ -98,12 +95,8 @@ impl ThreadManagerState {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             /*parent_trace*/ None,
-            /*thread_extension_init*/ ExtensionDataInit::default(),
             /*supports_openai_form_elicitation*/ false,
-            Some(ResumedRuntimeSetup {
-                settings: persisted,
-                recover_descendants: false,
-            }),
+            /*recover_descendants*/ false,
         ))
         .await
     }
@@ -116,7 +109,7 @@ impl ThreadManagerState {
         fork_origins: DiagnosticOrigins,
         auth_manager: Arc<AuthManager>,
         models_manager: SharedModelsManager,
-        mut agent_control: AgentControl,
+        agent_control: AgentControl,
         mut session_source: SessionSource,
         mut parent_thread_id: Option<ThreadId>,
         forked_from_thread_id: Option<ThreadId>,
@@ -126,16 +119,14 @@ impl ThreadManagerState {
         inherited_environments: Option<TurnEnvironmentSnapshot>,
         inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
         parent_trace: Option<W3cTraceContext>,
-        thread_extension_init: ExtensionDataInit,
         supports_openai_form_elicitation: bool,
-        resume_setup: Option<ResumedRuntimeSetup>,
+        recover_descendants: bool,
     ) -> CodexResult<NewThread> {
-        // Session metadata predates the cwd-typed settings records. Empty metadata
-        // is absence, but a supplied non-native cwd must not select the host default.
+        // A non-native cwd must not select the host default.
         if let Some(cwd) = initial_history.get_rollout_items().iter().find_map(|item| match item {
             RolloutItem::SessionMeta(meta) => Some(&meta.meta.cwd),
             _ => None,
-        }) && !cwd.as_os_str().is_empty() && !cwd.is_absolute() {
+        }) && !cwd.is_absolute() {
             return Err(CodexErr::InvalidRequest(format!(
                 "thread history cwd is not an absolute native path: {}",
                 cwd.display(),
@@ -216,20 +207,6 @@ impl ThreadManagerState {
                     *parent_thread_id = current_parent;
                 }
             }
-            // A legacy child header decodes a missing session ID as its own
-            // thread ID. A directly resumed child has no root-bound controller
-            // to supply the fallback that the root-mediated loader uses.
-            if matches!(
-                session_source,
-                SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
-            ) && !resumed.history.iter().find_map(|item| match item {
-                RolloutItem::SessionMeta(line) => Some(line.meta.session_id),
-                _ => None,
-            }).is_some_and(|id| id != SessionId::from(resumed.conversation_id))
-                && let Some(session_id) = self.legacy_worker_session_id(stored).await
-            {
-                agent_control.restore_session_id(session_id);
-            }
         }
         let user_instructions = self
             .user_instructions_for_spawn(&initial_history, &session_source, parent_thread_id, forked_from_thread_id)
@@ -269,7 +246,6 @@ impl ThreadManagerState {
             inherited_environments,
             inherited_exec_policy,
             parent_trace,
-            thread_extension_init,
             supports_openai_form_elicitation,
             analytics_events_client: self.analytics_events_client.clone(),
             thread_store: Arc::clone(&self.thread_store),
@@ -282,7 +258,7 @@ impl ThreadManagerState {
             thread_id,
             tracked_session_source,
             rollback_persistence_on_finalize_error,
-            resume_setup,
+            recover_descendants,
         )
         .await
     }
@@ -293,7 +269,7 @@ impl ThreadManagerState {
         thread_id: ThreadId,
         session_source: SessionSource,
         rollback_persistence_on_error: bool,
-        resume_setup: Option<ResumedRuntimeSetup>,
+        recover_descendants: bool,
     ) -> CodexResult<NewThread> {
         let configured = codex.next_event().await.and_then(|event| match event {
             Event {
@@ -327,22 +303,13 @@ impl ThreadManagerState {
             session_configured,
             was_already_running: false,
         };
-        if let Some(setup) = resume_setup {
-            let restored = async {
-                // Historical resume is runtime-only until the first turn.
-                self.restore_reconstructed_runtime_settings(
-                    &new_thread, &setup.settings, false,
-                ).await?;
-                if setup.recover_descendants
-                    && !thread.session_source.is_non_root_agent()
-                    && thread.session_source.parent_thread_id().is_none()
-                {
-                    let control = &thread.codex.session.services.agent_control;
-                    control.register_session_root(thread_id, None);
-                    control.restore_cold_descendants(thread_id).await?;
-                }
-                Ok::<_, CodexErr>(())
-            }.await;
+        if recover_descendants
+            && !thread.session_source.is_non_root_agent()
+            && thread.session_source.parent_thread_id().is_none()
+        {
+            let control = &thread.codex.session.services.agent_control;
+            control.register_session_root(thread_id, None);
+            let restored = control.restore_cold_descendants(thread_id).await;
             if let Err(error) = restored {
                 if let Err(shutdown_error) = thread.codex.shutdown_and_wait_for_terminals().await {
                     warn!(target: "codex_core::thread_manager", %thread_id, %shutdown_error, "failed to shut down unpublished resumed thread");

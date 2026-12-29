@@ -155,7 +155,7 @@ fn operation_qualified(row: &Value, kind: Option<NativeOperationKind>) -> bool {
         && match kind {
             Some(NativeOperationKind::Read) => {
                 // Empty is a known zero-byte delivery. Keep independent ranges
-                // intact; the legacy scalar extent is only for a single range.
+                // intact; the scalar extent is only for a single range.
                 row["resourceId"].is_string() && row["contentSha256"].is_string()
                     && row["contentBytes"].as_u64().is_some_and(|size| {
                         row["ranges"].as_array().is_some_and(|ranges| {
@@ -237,7 +237,6 @@ impl TurnTimingState {
             row["observedInputSha256"] = instance["input_revision"].clone();
             row["observedStateSha256"] = instance["observed_state_revision"].clone();
             row["configurationSha256"] = instance["configuration_revision"].clone();
-            row["stateCoverage"] = history["state_coverage"].clone();
             // This is an owner-observed repeat candidate, not proof the
             // external state stayed unchanged or an effects-safe retry.
             let previous = &history["last_unsuccessful_attempt"];

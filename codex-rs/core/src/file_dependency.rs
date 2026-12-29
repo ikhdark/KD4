@@ -1,13 +1,16 @@
-//! Bounded, stable file observations shared by Git markers and compilation inputs.
+//! Bounded, stable observations of the files that mark a Git root.
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+const MAX_GIT_MARKER_BYTES: u64 = 64 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum StableFileIdentity {
-    Windows { volume: u64, index: [u8; 16] },
+pub(crate) struct StableFileIdentity {
+    volume: u64,
+    index: [u8; 16],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,38 +29,31 @@ pub(crate) enum DependencyState {
     },
 }
 
-pub(crate) fn file_dependency_state(
-    mut file: File, max_bytes: Option<u64>, mut read_budget: Option<&mut u64>,
-) -> Option<DependencyState> {
+pub(crate) fn file_dependency_state(mut file: File) -> Option<DependencyState> {
     let metadata = file.metadata().ok()?;
-    if max_bytes.is_some_and(|limit| metadata.len() > limit) { return None; }
+    if metadata.len() > MAX_GIT_MARKER_BYTES { return None; }
     let stable_id = stable_file_identity(&file);
     let digest = {
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 8192];
         let mut read_bytes = 0u64;
         loop {
-            let capacity = max_bytes.map_or(buffer.len(), |limit|
-                limit.saturating_sub(read_bytes).saturating_add(1).min(buffer.len() as u64) as usize);
+            let capacity =
+                MAX_GIT_MARKER_BYTES.saturating_sub(read_bytes).saturating_add(1).min(buffer.len() as u64) as usize;
             match file.read(&mut buffer[..capacity]) {
                 Ok(0) => break,
                 Ok(count) => {
-                    if let Some(remaining) = read_budget.as_deref_mut() {
-                        *remaining = remaining.saturating_sub(count as u64);
-                    }
                     read_bytes = read_bytes.saturating_add(count as u64);
-                    if max_bytes.is_some_and(|limit| read_bytes > limit) { return None; }
+                    if read_bytes > MAX_GIT_MARKER_BYTES { return None; }
                     hasher.update(&buffer[..count]);
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             }
         }
-        if max_bytes.is_some() {
-            let after = file.metadata().ok()?;
-            if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok()
-                || stable_file_identity(&file) != stable_id { return None; }
-        }
+        let after = file.metadata().ok()?;
+        if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok()
+            || stable_file_identity(&file) != stable_id { return None; }
         hasher.finalize().into()
     };
     Some(DependencyState::File {
@@ -94,7 +90,7 @@ fn stable_file_identity(file: &File) -> Option<StableFileIdentity> {
     let info = unsafe { info.assume_init() };
     let index = info.FileId.Identifier;
     (info.VolumeSerialNumber != 0 || index.iter().any(|byte| *byte != 0)).then_some(
-        StableFileIdentity::Windows {
+        StableFileIdentity {
             volume: info.VolumeSerialNumber,
             index,
         },

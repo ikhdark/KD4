@@ -1,5 +1,6 @@
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolPayload;
 use codex_tools::builtin_specs::create_read_mcp_resource_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -93,6 +94,10 @@ impl ReadMcpResourceHandler {
 }
 
 impl CoreToolRuntime for ReadMcpResourceHandler {
+    fn only_observes(&self, _payload: &ToolPayload) -> bool {
+        true
+    }
+
     fn waits_for_runtime_cancellation(&self) -> bool {
         true
     }

@@ -47,7 +47,7 @@ pub(crate) fn collab_agent_error(agent_id: ThreadId, err: CodexErr) -> FunctionC
         // about the agent's task; do not let it read as a closed or lost agent.
         CodexErr::AgentDeliveryIncomplete { reason } => FunctionCallError::RespondToModel(format!(
             "agent with id {agent_id} is not running: its runtime ended after its live event stream closed early ({reason}), which is not evidence that its task failed. {} Do not spawn a duplicate agent or repeat its task.",
-            codex_mcp::event_queue::DeliveryIncomplete::RECOVERY
+            codex_mcp::event_queue::DELIVERY_RECOVERY
         )),
         err => collab_error("tool", err),
     }

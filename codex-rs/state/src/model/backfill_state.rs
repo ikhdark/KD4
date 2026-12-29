@@ -15,6 +15,14 @@ pub struct BackfillStats {
     pub failed: usize,
 }
 
+/// A rollout that the thread index settled without reading it: the file is on disk, but
+/// its bytes yield no thread metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableRollout {
+    pub path: std::path::PathBuf,
+    pub cause: String,
+}
+
 /// One successful lease admission. Each reacquisition creates a new identity.
 #[derive(Debug, Clone)]
 pub struct BackfillClaim {
@@ -31,16 +39,6 @@ pub struct BackfillState {
     pub last_watermark: Option<String>,
     /// Last successful completion time.
     pub last_success_at: Option<DateTime<Utc>>,
-}
-
-impl Default for BackfillState {
-    fn default() -> Self {
-        Self {
-            status: BackfillStatus::Pending,
-            last_watermark: None,
-            last_success_at: None,
-        }
-    }
 }
 
 impl BackfillState {

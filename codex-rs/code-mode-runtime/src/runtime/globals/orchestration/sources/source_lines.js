@@ -41,7 +41,7 @@ async function completeLiveLines(evidence, requested, { path, dispatch, reserve,
   const args = recovery?.arguments;
   const same = (a, b) => a?.kind === b.kind && a.start === b.start && a.end === b.end;
   if (!revision || initial.complete !== false || initial.delivered_selection_complete !== false ||
-      initial.retained_artifact_complete !== false || !initial.environment_id || !initial.canonical_uri ||
+      initial.retained_artifact_complete !== false || !initial.canonical_uri ||
       !Number.isSafeInteger(initial.file_bytes) || !Number.isSafeInteger(initial.total_lines) ||
       recovery?.tool !== "read_file" || args?.path !== initial.path || args.if_file_revision !== revision ||
       !Array.isArray(args.selectors) || !Array.isArray(initial.results) ||
@@ -109,7 +109,7 @@ async function completeLiveLines(evidence, requested, { path, dispatch, reserve,
         const row = page?.results?.[0], range = row?.canonical_range;
         if (page?.tool_failure || liveFileRevision(page) !== revision ||
             page.path !== initial.path || page.canonical_uri !== initial.canonical_uri ||
-            page.environment_id !== initial.environment_id || page.file_bytes !== initial.file_bytes ||
+            page.file_bytes !== initial.file_bytes ||
             page.retained_artifact_complete !== false || page.results?.length !== 1 ||
             row?.selector_index !== 0 || !same(row.selector, selector) ||
             row.status !== SelectorStatus.Ok || range?.start !== offset ||
@@ -171,12 +171,11 @@ function installSourceLines({fail, isLineWindow, arrayMap}) {
       // invalidate the exact lines and source identity already delivered.
       if (!row || !selectorComplete(row) ||
           typeof read.path !== "string" || !read.path ||
-          typeof read.environment_id !== "string" || !read.environment_id ||
           (!revision && (typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))))
         return null;
       const span = exactLineSpan(row);
       if (!span) return null;
-      const source = { path: read.path, environment_id: read.environment_id,
+      const source = { path: read.path,
         ...(revision ? { file_revision: revision } : { sha256: read.source_sha256 }) };
       if (read.retained_artifact_complete === true && typeof read.artifact_id === "string" &&
           read.artifact_id && typeof read.canonical_sha256 === "string" &&
@@ -226,44 +225,4 @@ function installSourceLines({fail, isLineWindow, arrayMap}) {
     });
   }
   return {exactLineSpan, restoreLineWindows};
-}
-
-function installEditEvidence({fail, capability, isLineWindow}, restoreLineWindows) {
-  // Project one caller-selected edit window; the native reader owns the full
-  // snapshot. A saved locator selects only the old snapshot, never a live path.
-  Object.defineProperty(globalThis, "read_edit_evidence", {
-    value: async function read_edit_evidence(pathOrSnapshot, start, end) {
-      if (!isLineWindow("lines", start, end))
-        throw new TypeError("read_edit_evidence requires positive inclusive line bounds");
-      const selectors = [{ kind: "lines", start, end }];
-      if (pathOrSnapshot && typeof pathOrSnapshot === "object") {
-        const { artifact_id, sha256, bytes } = pathOrSnapshot;
-        if (typeof artifact_id !== "string" || !artifact_id ||
-            typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
-            !Number.isSafeInteger(bytes) || bytes < 1)
-          throw new TypeError("read_edit_evidence requires a complete snapshot locator");
-        const selected = await globalThis.select_output({ artifact_id, selectors }, {
-          expected_sha256: sha256, expected_bytes: bytes, preserve_line_windows: true,
-        });
-        return { artifact_id, sha256, bytes, ...selected.line_windows[0] };
-      }
-      if (typeof pathOrSnapshot !== "string" || !pathOrSnapshot.trim() ||
-          /^context:/.test(pathOrSnapshot))
-        throw new TypeError("read_edit_evidence requires a source path or snapshot locator");
-      const receipt = await capability("read_file")({ path: pathOrSnapshot, selectors });
-      const reject = message => fail("read_edit_evidence: " + message, receipt);
-      const artifact_id = receipt?.artifact_id;
-      const sha256 = receipt?.canonical_sha256 ?? receipt?.source_sha256;
-      const bytes = receipt?.canonical_bytes;
-      const row = receipt?.results?.[0];
-      if (receipt?.complete !== true || receipt.retained_artifact_complete !== true ||
-          typeof artifact_id !== "string" || !artifact_id ||
-          typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
-          !Number.isSafeInteger(bytes) || bytes < 1 ||
-          receipt.results?.length !== 1 || row == null || !selectorComplete(row) ||
-          row.selector?.kind !== "lines" || row.selector.start !== start || row.selector.end !== end)
-        reject(fileReadFailure(receipt, "complete selection and retained source snapshot required"));
-      return { artifact_id, sha256, bytes, ...restoreLineWindows(selectors, [row], reject, receipt.total_lines)[0] };
-    },
-  });
 }

@@ -7,7 +7,6 @@ use crate::session::turn_context::TurnContext;
 use serde_json::Value as JsonValue;
 use super::CodeModeDeliveryIntent;
 use super::DeliveryRefusal;
-use super::super::output_budget::packet_output_limit;
 
 const RETAINED_ANSWER_DISCARDED: &str =
     "discarded as stale; recover the evidence and print a new answer.";
@@ -96,7 +95,7 @@ pub(super) fn resolve_retained_answer(
             "category": DeliveryRefusal::OutputBudget,
             "limit": limit,
             "required_tokens": required_tokens,
-            "max_retry_tokens": packet_output_limit(turn),
+            "max_retry_tokens": codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
             "retained_answer": "kept",
         }));
     }

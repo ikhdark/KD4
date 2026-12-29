@@ -12,10 +12,7 @@ use crate::context_manager::ContextManager;
 use crate::context_manager::estimate_item_token_count;
 use crate::session::turn_context::TurnContext;
 use crate::tool_history::ToolSearchReceiptV1 as RemoteToolSearchReceiptV1;
-use crate::tool_history::response_item_has_valid_tool_history_receipt;
 use crate::tool_history::tool_search_receipt_id as remote_tool_search_receipt_id;
-use crate::Prompt;
-use std::sync::Arc;
 
 pub(crate) const REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS: i64 = 512;
 
@@ -88,10 +85,9 @@ fn remote_tool_search_receipt(
     let result_count = prior_receipt
         .as_ref()
         .map_or(tools.len(), |receipt| receipt.result_count);
-    // Old receipts may contain container names: never upgrade that lost knowledge.
     let callable_count = prior_receipt
         .as_ref()
-        .map_or(Some(total_identity_count), |receipt| receipt.callable_count);
+        .map_or(total_identity_count, |receipt| receipt.callable_count);
     let receipt_arguments = prior_receipt.as_ref().map_or_else(
         || compact_tool_search_arguments(arguments),
         |receipt| receipt.arguments.clone(),
@@ -125,10 +121,7 @@ fn remote_tool_search_receipt(
             &ordered_tool_identities[..retained],
         );
         let receipt = RemoteToolSearchReceiptV1 {
-            version: prior_receipt.as_ref().map_or(
-                crate::tool_history::TOOL_SEARCH_RECEIPT_VERSION,
-                |receipt| receipt.version,
-            ),
+            version: crate::tool_history::TOOL_SEARCH_RECEIPT_VERSION,
             receipt_id,
             call_id: call_id.clone(),
             status: status.clone(),
@@ -214,7 +207,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     history: &mut ContextManager,
     turn_context: &TurnContext,
     base_instructions: &BaseInstructions,
-    prepared_items: Option<&[ResponseItem]>,
+    prepared_items: &[ResponseItem],
     request_overhead_tokens: i64,
     calibrated_tokens: i64,
 ) -> (usize, i64) {
@@ -224,8 +217,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     let mut estimated_tokens =
         i128::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i128::MAX);
     estimated_tokens = estimated_tokens.saturating_add(i128::from(request_overhead_tokens));
-    let measured_items = prepared_items.unwrap_or_else(|| history.raw_items());
-    for item_tokens in measured_items.iter().map(|item| history.estimate_history_item_tokens(item)) {
+    for item_tokens in prepared_items.iter().map(|item| history.estimate_history_item_tokens(item)) {
         estimated_tokens = estimated_tokens.saturating_add(i128::from(item_tokens));
     }
     // The caller admitted trimming on the calibrated prepared request.
@@ -238,15 +230,13 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     }
     let receipt_index = crate::tool_occurrence::pairs(history.raw_items());
     let reused = crate::tool_occurrence::reused_call_ids(history.raw_items());
-    let prepared_outputs = prepared_items.map(|items| {
-        items
-            .iter()
-            .filter_map(|item| {
-                let (kind, is_call, call_id) = crate::tool_occurrence::identity(item)?;
-                (!is_call).then_some(((kind, call_id), item))
-            })
-            .collect::<HashMap<_, _>>()
-    });
+    let prepared_outputs = prepared_items
+        .iter()
+        .filter_map(|item| {
+            let (kind, is_call, call_id) = crate::tool_occurrence::identity(item)?;
+            (!is_call).then_some(((kind, call_id), item))
+        })
+        .collect::<HashMap<_, _>>();
     let mut replacements = Vec::new();
 
     for index in (0..history.raw_items().len()).rev() {
@@ -258,29 +248,19 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         {
             continue;
         }
-        let current_model_item = if let Some(prepared_outputs) = prepared_outputs.as_ref() {
-            let Some((kind, is_call, call_id)) = crate::tool_occurrence::identity(raw_item) else {
-                continue;
-            };
-            if is_call {
-                continue;
-            }
-            let Some(item) = prepared_outputs.get(&(kind, call_id)) else {
-                // The prepared prompt already omitted this raw output, so replacing it cannot
-                // reduce the request that is actually about to be sent.
-                continue;
-            };
-            *item
-        } else {
-            raw_item
+        let Some((kind, false, call_id)) = crate::tool_occurrence::identity(raw_item) else {
+            continue;
         };
-        if response_item_has_valid_tool_history_receipt(current_model_item)
-            || matches!(
-                current_model_item,
-                ResponseItem::ToolSearchOutput { tools, .. }
-                    if tools.first().and_then(parse_remote_tool_search_receipt).is_some()
-            )
-        {
+        let Some(&current_model_item) = prepared_outputs.get(&(kind, call_id)) else {
+            // The prepared prompt already omitted this raw output, so replacing it cannot
+            // reduce the request that is actually about to be sent.
+            continue;
+        };
+        if matches!(
+            current_model_item,
+            ResponseItem::ToolSearchOutput { tools, .. }
+                if tools.first().and_then(parse_remote_tool_search_receipt).is_some()
+        ) {
             continue;
         }
         let Some(call_index) = receipt_index[index] else {
@@ -324,19 +304,3 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     (rewritten_outputs, estimated_deleted_tokens)
 }
 
-pub(super) fn largest_compaction_request_input(prompt: &Prompt) -> Arc<[ResponseItem]> {
-    // WebSocket reseeding and history repair need a complete representation.
-    // Estimate shared sources once, but keep aliases in the last-wins tie order.
-    prompt
-        .map_input_sources(|input| {
-            let tokens = input
-                .iter()
-                .map(|item| prompt.estimate_history_item_tokens(item))
-                .fold(0_i64, i64::saturating_add);
-            (input, tokens)
-        })
-        .into_iter()
-        .max_by_key(|(_, tokens)| *tokens)
-        .map(|(input, _)| Arc::clone(input))
-        .unwrap_or_else(|| Arc::clone(&prompt.input))
-}

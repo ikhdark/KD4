@@ -14,17 +14,15 @@ workspace = true
 base64 = { workspace = true }
 codex-file-system = { workspace = true }
 codex-git-utils = { workspace = true }
-codex-protocol = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true, features = [
     "fs",
     "io-util",
-    "rt-multi-thread",
+    "rt",
 ] }
-tokio-util = { workspace = true, features = ["io", "rt"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 

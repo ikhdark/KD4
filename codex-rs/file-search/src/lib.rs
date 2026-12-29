@@ -5,7 +5,6 @@ use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
 use nucleo::Config;
 use nucleo::Nucleo;
-use serde::Serialize;
 use std::collections::HashSet;
 use std::num::NonZero;
 use std::path::PathBuf;
@@ -25,13 +24,10 @@ mod walk_limits;
 mod walker;
 
 use matcher::matcher_worker;
-use walk_limits::FILE_SEARCH_WALK_LIMITS;
 pub use walk_limits::FileSearchIncompletenessDetail;
 pub use walk_limits::FileSearchIncompletenessReason;
 pub use walk_limits::FileSearchWalkLimit;
-use walk_limits::FileSearchWalkLimits;
 use walk_limits::WalkDiagnostics;
-use walker::build_override_matcher;
 use walker::walker_worker;
 
 /// A single match result returned from the search.
@@ -40,32 +36,23 @@ use walker::walker_worker;
 /// * `path`  – Path to the matched entry (file or directory), relative to the
 ///   search directory, or to the parent of an explicit file root.
 /// * `match_type` – Whether this match is a file or directory.
-/// * `indices` – Optional list of character indices into `path` that matched
-///   the query. These are only filled when the caller of [`run`] sets
-///   `options.compute_indices` to `true`. They are unique and sorted in
-///   ascending order so that callers can use them directly for highlighting.
+/// * `indices` – Character indices into `path` that matched the query. They
+///   are unique and sorted in ascending order so that callers can use them
+///   directly for highlighting.
 ///   A matched multi-character grapheme contributes all of its characters.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMatch {
     pub score: u32,
     pub path: PathBuf,
     pub match_type: MatchType,
     pub root: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indices: Option<Vec<u32>>, // Sorted & deduplicated when present
+    pub indices: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchType {
     File,
     Directory,
-}
-
-impl FileMatch {
-    pub fn full_path(&self) -> PathBuf {
-        self.root.join(&self.path)
-    }
 }
 
 #[derive(Debug)]
@@ -79,10 +66,9 @@ pub struct FileSearchResults {
     pub incompleteness_details: Vec<FileSearchIncompletenessDetail>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileSearchSnapshot {
     pub query: String,
-    #[serde(skip)]
     pub generation: usize,
     pub matches: Vec<FileMatch>,
     pub total_match_count: usize,
@@ -90,9 +76,7 @@ pub struct FileSearchSnapshot {
     /// True only after the walker finishes without omitting paths from the walk.
     pub walk_complete: bool,
     /// Known reasons for omissions once the walk finishes, or for interrupted matching.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub incompleteness_reasons: Vec<FileSearchIncompletenessReason>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub incompleteness_details: Vec<FileSearchIncompletenessDetail>,
     /// The current query has evaluated the entire admitted walk snapshot.
     pub match_complete: bool,
@@ -103,31 +87,7 @@ pub struct FileSearchSnapshot {
 #[derive(Debug, Clone)]
 pub struct FileSearchOptions {
     pub limit: NonZero<usize>,
-    pub exclude: Vec<String>,
     pub threads: NonZero<usize>,
-    pub compute_indices: bool,
-    /// Toggle git ignore-file processing in the walker.
-    ///
-    /// When enabled, `.gitignore` files are scoped by
-    /// `WalkBuilder::require_git(true)`, so they are honored only when the
-    /// traversed path is inside a git repository. When disabled, the walker
-    /// turns off `.gitignore` and git-global/exclude rules. Local and ancestor
-    /// `.ignore` and `.rgignore` rules remain active in either mode.
-    pub respect_gitignore: bool,
-}
-
-impl Default for FileSearchOptions {
-    fn default() -> Self {
-        Self {
-            #[expect(clippy::unwrap_used)]
-            limit: NonZero::new(20).unwrap(),
-            exclude: Vec::new(),
-            #[expect(clippy::unwrap_used)]
-            threads: NonZero::new(2).unwrap(),
-            compute_indices: false,
-            respect_gitignore: true,
-        }
-    }
 }
 
 pub trait SessionReporter: Send + Sync + 'static {
@@ -138,12 +98,7 @@ pub trait SessionReporter: Send + Sync + 'static {
     ///
     /// Rapid query updates may be coalesced, so completion is not reported once
     /// per call to [`FileSearchSession::update_query`].
-    fn on_complete(&self, query: &str);
-
-    /// Terminal data is published before completion, including interrupted searches.
-    fn on_complete_snapshot(&self, snapshot: &FileSearchSnapshot) {
-        self.on_complete(&snapshot.query);
-    }
+    fn on_complete(&self, snapshot: &FileSearchSnapshot);
 }
 
 pub struct FileSearchSession {
@@ -174,29 +129,7 @@ pub fn create_session(
     reporter: Arc<dyn SessionReporter>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> anyhow::Result<FileSearchSession> {
-    create_session_with_walk_limits(
-        search_directories,
-        options,
-        reporter,
-        cancel_flag,
-        FILE_SEARCH_WALK_LIMITS,
-    )
-}
-
-fn create_session_with_walk_limits(
-    search_directories: Vec<PathBuf>,
-    options: FileSearchOptions,
-    reporter: Arc<dyn SessionReporter>,
-    cancel_flag: Option<Arc<AtomicBool>>,
-    walk_limits: FileSearchWalkLimits,
-) -> anyhow::Result<FileSearchSession> {
-    let FileSearchOptions {
-        limit,
-        exclude,
-        threads,
-        compute_indices,
-        respect_gitignore,
-    } = options;
+    let FileSearchOptions { limit, threads } = options;
 
     if search_directories.is_empty() {
         anyhow::bail!("at least one search directory is required");
@@ -204,13 +137,11 @@ fn create_session_with_walk_limits(
     // Keep the first spelling of each lexical root. Nested and symlink roots
     // can have distinct relative paths and ignore contexts.
     let mut seen_roots = HashSet::new();
-    let mut walk_roots = Vec::new();
-    for root in &search_directories {
-        if seen_roots.insert(root) {
-            walk_roots.push((root.clone(), build_override_matcher(root, &exclude)?));
-        }
-    }
-    let search_directories = walk_roots.iter().map(|(root, _)| root.clone()).collect();
+    let search_directories = search_directories
+        .iter()
+        .filter(|root| seen_roots.insert(*root))
+        .cloned()
+        .collect();
     let (work_tx, work_rx) = unbounded();
     let nucleo_notify_queued = Arc::new(AtomicBool::new(false));
     let notify = coalescing_nucleo_notify(work_tx.clone(), Arc::clone(&nucleo_notify_queued));
@@ -227,9 +158,6 @@ fn create_session_with_walk_limits(
     let inner = Arc::new(SessionInner {
         search_directories,
         limit: limit.get(),
-        compute_indices,
-        respect_gitignore,
-        walk_limits,
         walk_diagnostics: Mutex::default(),
         stop: Arc::new(SearchStop {
             cancelled,
@@ -244,7 +172,7 @@ fn create_session_with_walk_limits(
     thread::spawn(move || matcher_worker(matcher_inner, work_rx, nucleo_notify_queued, nucleo));
 
     let walker_inner = inner.clone();
-    thread::spawn(move || walker_worker(walker_inner, walk_roots, injector));
+    thread::spawn(move || walker_worker(walker_inner, injector));
 
     Ok(FileSearchSession { inner })
 }
@@ -288,9 +216,6 @@ impl SearchStop {
 struct SessionInner {
     search_directories: Vec<PathBuf>,
     limit: usize,
-    compute_indices: bool,
-    respect_gitignore: bool,
-    walk_limits: FileSearchWalkLimits,
     walk_diagnostics: Mutex<WalkDiagnostics>,
     stop: Arc<SearchStop>,
     reporter: Arc<dyn SessionReporter>,
@@ -407,7 +332,7 @@ impl SessionReporter for RunReporter {
         *guard = snapshot.clone();
     }
 
-    fn on_complete(&self, _query: &str) {
+    fn on_complete(&self, _snapshot: &FileSearchSnapshot) {
         let (cv, mutex) = &self.completed;
         #[allow(clippy::unwrap_used)]
         let mut completed = mutex.lock().unwrap();

@@ -122,16 +122,13 @@ function installReviewPagination(reviewBudget) {
   });
 
   Object.defineProperty(review_patch, "pages", {
-    value: function pages(file, {preferred = false, remaining = false} = {}) {
-      if (typeof remaining !== "boolean" || (remaining && preferred))
-        throw new TypeError("review_patch.pages remaining must be boolean and cannot be combined with preferred");
-      const context = preferred && file.preferred_view === ReviewView.Context && file.complete;
-      const sections = context ? file.sections : review_patch.sections(file);
-      const view = !context && (file.changed?.complete || file.changed?.remaining)
-        ? ReviewView.Changes : ReviewView.Context;
+    value: function pages(file, {remaining = false} = {}) {
+      if (typeof remaining !== "boolean") throw new TypeError("review_patch.pages remaining must be boolean");
+      const sections = review_patch.sections(file);
+      const view = file.changed?.complete || file.changed?.remaining ? ReviewView.Changes : ReviewView.Context;
       if (remaining && file.next_page === undefined) return {view, pages:[]};
-      // next_page is 0 or 1. Reuse the emitted prefix length, including for
-      // older stored reviews, without creating a second page-zero string.
+      // next_page is 0 or 1. Reuse the emitted prefix length without
+      // creating a second page-zero string.
       const skip = remaining && file.next_page === 1 ? file.change_page_0?.length : 0;
       if (remaining && (file.next_page !== (skip ? 1 : 0) ||
           (skip && typeof file.change_page_0 !== "string")))

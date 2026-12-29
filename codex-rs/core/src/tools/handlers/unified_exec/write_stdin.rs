@@ -10,7 +10,7 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
-use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
+use crate::unified_exec::MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use crate::unified_exec::process_manager::ProcessTerminationError;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 use codex_async_utils::OrCancelExt;
@@ -24,6 +24,7 @@ use super::super::shell_spec::create_write_stdin_tool_with_max_timeout;
 use super::post_unified_exec_tool_use_payload;
 
 mod build_wait;
+pub(crate) use build_wait::is_build_wait_acknowledgement;
 mod event_subscription;
 mod handle_authority;
 mod interaction_event;
@@ -47,12 +48,14 @@ use crate::tools::handlers::unified_exec::observation_window::owner_wait_yield_t
 use crate::tools::handlers::unsupported_payload;
 
 const ACKNOWLEDGE_ONLY_CONFLICT: &str =
-    "acknowledge_only requires nonempty data (not an interrupt) and cannot be combined with a close, termination, status, or output wait";
+    "acknowledge_only requires nonempty data and cannot be combined with a close, termination, status, or output wait";
 const CLOSE_STDIN_CONFLICT: &str =
     "close_stdin requires empty chars and cannot be combined with terminate or wait_for_output=true; send input separately";
 const TERMINATE_WITH_INPUT: &str = "terminate requires empty chars; send input separately";
 const WAIT_FOR_OUTPUT_WITH_INPUT: &str =
     "wait_for_output requires empty chars; send input separately";
+const RECOVER_STREAMS_CONFLICT: &str =
+    "recover_streams is for ordinary polling without input, shutdown, quiet_on_success or observation-only options";
 
 const SHUTDOWN_OWNER_UNAVAILABLE: &str =
     "No shutdown was dispatched: this incarnation no longer has a live owner.";
@@ -126,7 +129,7 @@ impl WriteStdinHandler {
 
 impl Default for WriteStdinHandler {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
+        Self::new(MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
     }
 }
 
@@ -182,7 +185,7 @@ impl WriteStdinHandler {
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::RespondToModel(unsupported_payload("write_stdin")));
+                return Err(FunctionCallError::RespondToModel(unsupported_payload("manage_process/interact")));
             }
         };
 
@@ -192,15 +195,13 @@ impl WriteStdinHandler {
                 || args.acknowledge_only || args.status_only || args.event_filter.is_some()
                 || args.record_build_wait_timeout || args.quiet_on_success)
         {
-            return Err(argument_refusal(
-                "recover_streams is for ordinary polling without input, shutdown, quiet output or observation-only options",
-            ));
+            return Err(argument_refusal(RECOVER_STREAMS_CONFLICT));
         }
         if args.record_build_wait_timeout {
             return acknowledge_build_wait(&session, &turn, &source, &args).await;
         }
         if args.acknowledge_only
-            && (args.chars.is_empty() || args.chars == "\u{3}" || args.close_stdin || args.terminate
+            && (args.chars.is_empty() || args.close_stdin || args.terminate
                 || args.status_only || args.event_filter.is_some()
                 || args.wait_for_output == Some(true))
         {
@@ -324,7 +325,14 @@ impl WriteStdinHandler {
                 break response;
             }
         };
-        let quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
+        // Ctrl-C and end of input stop a program. They show nothing of it.
+        let uses_program = args.chars.chars().any(|char| !matches!(char, '\u{3}' | '\u{4}' | '\u{1a}'));
+        if input_dispatched && uses_program && let Ok(output) = &response {
+            crate::tools::runs::received_input(&session, &output.event_call_id).await;
+        }
+        if let Ok(output) = &response && !output.process_exited {
+            crate::tools::runs::printed(&session, &output.event_call_id, &output.raw_output).await;
+        }
         let interaction = DispatchedInteraction {
             session: &session,
             turn: &turn,
@@ -336,7 +344,6 @@ impl WriteStdinHandler {
             passive_wait_started,
             input_operation,
             input_dispatched,
-            quiet_on_success,
             failure_bound,
         };
         match settle_outcome(&interaction, response).await? {

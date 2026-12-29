@@ -8,6 +8,7 @@ pub use self::hints::CatalogHintTarget;
 use self::hints::HintQueue;
 use self::hints::RefreshReason;
 use self::refresh_failure::ModelsRefreshFailure;
+use super::cache::MODEL_CACHE_TTL;
 use super::cache::ModelsCacheManager;
 use crate::ModelsManagerConfig;
 pub use crate::cache::ModelsCacheIdentity;
@@ -17,7 +18,6 @@ use crate::catalog::default_model_from_available;
 use crate::catalog::prepare_catalog;
 use crate::catalog::require_model;
 use crate::model_info::construct_model_info_from_selected;
-use codex_http_client::HttpClientFactory;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
 use codex_protocol::openai_models::ModelInfo;
@@ -41,7 +41,6 @@ use catalog_persistence::PendingCatalogPersistence;
 const LOG_TARGET: &str = module_path!();
 
 const MODEL_CACHE_FILE: &str = "models_cache.json";
-const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 // The periodic worker revalidates this long before the catalog expires, so its
 // conditional fetch settles while consumers still read the fresh snapshot.
 // Expiry itself is unchanged: an unrevalidated catalog is never served past it.
@@ -56,7 +55,6 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
     fn list_models_for_identity<'a>(
         &'a self,
         client_version: &'a str,
-        http_client_factory: HttpClientFactory,
         etag: Option<&'a str>,
         expected_identity: &'a str,
     ) -> ModelsEndpointFuture<'a, CoreResult<ModelsFetchResult>>;
@@ -245,7 +243,6 @@ impl OpenAiModelsManager {
     ) -> Self {
         let cache_manager = ModelsCacheManager::new(
             codex_home.join(MODEL_CACHE_FILE),
-            DEFAULT_MODEL_CACHE_TTL,
             cache_identity,
         );
         let state = ModelState::new(cache_manager.current_identity());
@@ -271,9 +268,8 @@ impl OpenAiModelsManager {
     /// of expiring; a catalog fresh beyond the margin is left alone.
     pub async fn refresh_models_for_background(
         &self,
-        http_client_factory: HttpClientFactory,
     ) -> CoreResult<()> {
-        self.refresh_available_models_ahead(&http_client_factory, MODEL_REFRESH_AHEAD_MARGIN)
+        self.refresh_available_models_ahead(MODEL_REFRESH_AHEAD_MARGIN)
             .await?;
         Ok(())
     }
@@ -296,27 +292,18 @@ impl OpenAiModelsManager {
             })
     }
 
-    pub async fn list_models(
-        &self,
-        http_client_factory: HttpClientFactory,
-    ) -> CoreResult<Vec<ModelPreset>> {
-        Ok(self.list_models_shared(http_client_factory).await?.as_ref().clone())
-    }
-
     pub async fn list_models_shared(
         &self,
-        http_client_factory: HttpClientFactory,
     ) -> CoreResult<Arc<Vec<ModelPreset>>> {
-        let scope = self.catalog_for_consumer(&http_client_factory).await?;
+        let scope = self.catalog_for_consumer().await?;
         self.with_fresh_snapshot(&scope, |state| Arc::clone(&state.available_models))
             .await
     }
 
     pub async fn raw_model_catalog(
         &self,
-        http_client_factory: HttpClientFactory,
     ) -> CoreResult<ModelsResponse> {
-        let scope = self.catalog_for_consumer(&http_client_factory).await?;
+        let scope = self.catalog_for_consumer().await?;
         self.with_fresh_snapshot(&scope, |state| ModelsResponse {
             models: state.remote_models.clone(),
         })
@@ -326,9 +313,8 @@ impl OpenAiModelsManager {
     pub async fn get_default_model(
         &self,
         model: &Option<String>,
-        http_client_factory: HttpClientFactory,
     ) -> CoreResult<String> {
-        let scope = self.catalog_for_consumer(&http_client_factory).await?;
+        let scope = self.catalog_for_consumer().await?;
         self.with_fresh_snapshot(&scope, |state| match model {
             Some(model) => {
                 state.select_model_info(model)?;
@@ -353,10 +339,9 @@ impl OpenAiModelsManager {
         &self,
         model: &str,
         config: &ModelsManagerConfig,
-        http_client_factory: HttpClientFactory,
     ) -> CoreResult<ModelInfo> {
         Ok(self
-            .get_model_info_and_available_models(model, config, http_client_factory)
+            .get_model_info_and_available_models(model, config)
             .await?
             .model_info)
     }
@@ -365,9 +350,8 @@ impl OpenAiModelsManager {
         &self,
         model: &str,
         config: &ModelsManagerConfig,
-        http_client_factory: HttpClientFactory,
     ) -> CoreResult<ModelCatalogSelection> {
-        let scope = self.catalog_for_consumer(&http_client_factory).await?;
+        let scope = self.catalog_for_consumer().await?;
         let (selected, available_models) = self
             .with_fresh_snapshot(&scope, |state| {
                 (
@@ -376,18 +360,7 @@ impl OpenAiModelsManager {
                 )
             })
             .await?;
-        let mut model_info = construct_model_info_from_selected(selected?, config).await?;
-        // Local prompt preparation may yield across a new catalog publication.
-        let unchanged = self
-            .with_fresh_snapshot(&scope, |state| {
-                Arc::ptr_eq(&state.available_models, &available_models)
-            })
-            .await?;
-        if !unchanged {
-            return Err(CodexErr::InvalidRequest(
-                "model catalog changed while preparing model metadata; retry the request".into(),
-            ));
-        }
+        let mut model_info = construct_model_info_from_selected(selected?, config);
         model_info.catalog_identity = Some(scope.identity);
         model_info.catalog_generation = scope.generation;
         Ok(ModelCatalogSelection {
@@ -398,10 +371,9 @@ impl OpenAiModelsManager {
 
     async fn catalog_for_consumer(
         &self,
-        http_client_factory: &HttpClientFactory,
     ) -> CoreResult<CatalogScope> {
         self.model_catalog_activity.note_activity();
-        self.refresh_available_models(http_client_factory).await
+        self.refresh_available_models().await
     }
 
     async fn with_fresh_snapshot<T>(
@@ -463,9 +435,8 @@ impl OpenAiModelsManager {
 
     async fn refresh_available_models(
         &self,
-        http_client_factory: &HttpClientFactory,
     ) -> CoreResult<CatalogScope> {
-        self.refresh_available_models_ahead(http_client_factory, Duration::ZERO)
+        self.refresh_available_models_ahead(Duration::ZERO)
             .await
     }
 
@@ -473,10 +444,9 @@ impl OpenAiModelsManager {
     /// checks. Only a mismatched hint bypasses both memory and disk freshness.
     async fn refresh_available_models_ahead(
         &self,
-        http_client_factory: &HttpClientFactory,
         refresh_ahead: Duration,
     ) -> CoreResult<CatalogScope> {
-        self.refresh_catalog(http_client_factory, RefreshReason::Deadline(refresh_ahead)).await
+        self.refresh_catalog(RefreshReason::Deadline(refresh_ahead)).await
     }
 
     #[expect(
@@ -485,7 +455,6 @@ impl OpenAiModelsManager {
     )]
     async fn refresh_catalog(
         &self,
-        http_client_factory: &HttpClientFactory,
         reason: RefreshReason<'_>,
     ) -> CoreResult<CatalogScope> {
         if let RefreshReason::Deadline(margin) = reason
@@ -575,7 +544,7 @@ impl OpenAiModelsManager {
         }
         if let Some(failure) = gate.last_failure.as_ref()
             && let Some(error) =
-                failure.replay(&scope, current_etag.as_deref(), http_client_factory)
+                failure.replay(&scope, current_etag.as_deref())
         {
             return Err(error);
         }
@@ -585,7 +554,6 @@ impl OpenAiModelsManager {
                 .endpoint_client
                 .list_models_for_identity(
                     &client_version,
-                    http_client_factory.clone(),
                     current_etag.as_deref(),
                     &scope.identity,
                 )
@@ -597,7 +565,7 @@ impl OpenAiModelsManager {
                         &scope,
                         catalog,
                         etag.clone(),
-                        Some(Instant::now() + self.cache_manager.ttl()),
+                        Some(Instant::now() + MODEL_CACHE_TTL),
                     ).await {
                         return Err(catalog_scope_changed());
                     }
@@ -642,7 +610,6 @@ impl OpenAiModelsManager {
                 gate.last_failure = Some(ModelsRefreshFailure::new(
                     scope,
                     current_etag,
-                    http_client_factory,
                     &error,
                 ));
                 Err(error)
@@ -660,7 +627,7 @@ impl OpenAiModelsManager {
         if !self.scope_matches(&state, scope) {
             return false;
         }
-        let fresh_until = Some(Instant::now() + self.cache_manager.ttl());
+        let fresh_until = Some(Instant::now() + MODEL_CACHE_TTL);
         if let Some(catalog) = disk_catalog {
             state.install_catalog(catalog, Some(etag.to_owned()), fresh_until);
         } else if state.etag.as_deref() == Some(etag) {

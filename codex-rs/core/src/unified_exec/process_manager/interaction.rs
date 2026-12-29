@@ -86,7 +86,6 @@ pub(super) struct PreparedProcessHandles {
     process_id: u32,
     search_exit_one_is_no_match: bool,
     pub(super) tty: bool,
-    validation_launch: bool,
     terminal_tasks: Option<tokio_util::task::TaskTracker>,
 }
 
@@ -231,7 +230,6 @@ impl UnifiedExecProcessManager {
             search_scope,
             search_exit_one_is_no_match,
             tty,
-            validation_launch,
             terminal_tasks,
             ..
         } = admitted.handles;
@@ -255,12 +253,13 @@ impl UnifiedExecProcessManager {
             collection_bound,
             *observation_deadline,
             // Only a successful TTY write may use the interactive quiet
-            // policy. Piped writes and validation progress keep their waits.
+            // policy. The output of a build or test run comes in bursts with
+            // long silences between them. Ending a wait at the first gap would
+            // cost another model round trip.
             ((tty && input_error.is_none()
                 || !input_operation && observation == WriteStdinObservation::UntilOutput)
                 && !request.acknowledge_only
-                && !validation_launch
-                && process.validation().is_none())
+                && !process.is_check())
             .then_some(INITIAL_OUTPUT_QUIET_PERIOD),
             Duration::ZERO,
             &mut admitted.handoff,

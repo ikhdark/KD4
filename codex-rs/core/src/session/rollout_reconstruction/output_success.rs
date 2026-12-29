@@ -106,8 +106,8 @@ impl<'a> SuccessfulOutputs<'a> {
     }
 
     /// Sets the mark on a proven output. Everything else stays as it was saved.
-    pub(super) fn mark<'i>(&self, item: Cow<'i, ResponseItem>) -> Cow<'i, ResponseItem> {
-        let proven = match item.as_ref() {
+    pub(super) fn mark<'i>(&self, item: &'i ResponseItem) -> Cow<'i, ResponseItem> {
+        let proven = match item {
             ResponseItem::CustomToolCallOutput { call_id, output, .. }
             | ResponseItem::FunctionCallOutput { call_id, output, .. } => {
                 output.success.is_none() && self.0.contains(call_id.as_str())
@@ -115,9 +115,9 @@ impl<'a> SuccessfulOutputs<'a> {
             _ => false,
         };
         if !proven {
-            return item;
+            return Cow::Borrowed(item);
         }
-        let mut item = item.into_owned();
+        let mut item = item.clone();
         if let ResponseItem::CustomToolCallOutput { output, .. }
         | ResponseItem::FunctionCallOutput { output, .. } = &mut item
         {

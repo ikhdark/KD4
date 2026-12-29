@@ -312,18 +312,6 @@ impl ThreadRequestProcessor {
         }))
     }
 
-    pub(super) fn stored_thread_to_api_thread(
-        &self,
-        stored_thread: StoredThread,
-        include_turns: bool,
-    ) -> Thread {
-        self.stored_thread_to_api_thread_with_token_usage(
-            stored_thread,
-            include_turns,
-        )
-        .0
-    }
-
     pub(super) fn stored_thread_to_api_thread_with_token_usage(
         &self,
         stored_thread: StoredThread,

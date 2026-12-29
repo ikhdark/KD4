@@ -164,7 +164,6 @@ impl LocalAgentTaskStore {
                 "typed assignment admitted; integration={integration_plan:?}; benign_read_overlap={}",
                 overlaps.benign_read_overlap_count
             ),
-            None,
         )
         .await?;
         transaction.commit().await?;

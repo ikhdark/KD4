@@ -26,7 +26,7 @@ pub(crate) use record_decoder::RolloutRecordDecoder;
 use record_decoder::discard_verified_replay_capture;
 
 const UNRESOLVED_PAYLOAD_GUIDANCE: &str = " Unresolved payload artifacts are record bodies under rollout-payloads/ that are missing or failed verification; restoring those exact files restores the records.";
-const RECONSTRUCTION_GAP_GUIDANCE: &str = "A trailing partial record indicates an interrupted append; other gaps may omit interior tool results or rollback markers. Missing records may include user constraints, context, rollback markers, or tool results. Do not treat this reconstruction as complete evidence or assume external effects were undone; reconcile affected work before relying on it.";
+const RECONSTRUCTION_GAP_GUIDANCE: &str = "Missing records may include user constraints, context, rollback markers, or tool results. Do not treat this reconstruction as complete evidence or assume external effects were undone; reconcile affected work before relying on it.";
 
 impl RolloutRecorder {
     /// Load valid records plus a bounded, synthetic reconstruction notice when
@@ -85,7 +85,7 @@ impl RolloutRecorder {
     )> {
         let mut items = Vec::new();
         let mut origins = DiagnosticOrigins::new();
-        let (thread_id, parse_errors, trailing_partial_records, unresolved_payloads, versions) =
+        let (thread_id, parse_errors, unresolved_payloads, versions) =
             Self::visit_rollout_with_origins(
                 path,
                 false,
@@ -110,27 +110,19 @@ impl RolloutRecorder {
             thread_id,
             parse_errors,
         );
-        Self::append_reconstruction_notice(
-            &mut items,
-            parse_errors,
-            trailing_partial_records,
-            unresolved_payloads,
-        );
+        Self::append_reconstruction_notice(&mut items, parse_errors, unresolved_payloads);
         Ok((items, thread_id, parse_errors, versions, origins))
     }
 
     pub(super) fn append_reconstruction_notice(
         items: &mut Vec<RolloutItem>,
         parse_errors: usize,
-        trailing_partial_records: usize,
         unresolved_payloads: usize,
     ) {
         if parse_errors > 0 {
             // A reference whose payload body is unreadable keeps its slot as a parse
             // error, but restoring that body restores the record: it is not malformed.
-            let malformed_records = parse_errors
-                .saturating_sub(trailing_partial_records)
-                .saturating_sub(unresolved_payloads);
+            let malformed_records = parse_errors.saturating_sub(unresolved_payloads);
             let (skipped, payload_integrity, payload_guidance) = if unresolved_payloads == 0 {
                 ("malformed", String::new(), "")
             } else {
@@ -146,7 +138,7 @@ impl RolloutRecorder {
                     role: "developer".to_string(),
                     content: vec![codex_protocol::models::ContentItem::InputText {
                         text: format!(
-                            "<rollout_reconstruction_gap>\nHistory is incomplete: {parse_errors} {skipped} rollout records were skipped. Integrity: malformed_records={malformed_records}, trailing_partial_records={trailing_partial_records}{payload_integrity}, complete=false.{payload_guidance} {RECONSTRUCTION_GAP_GUIDANCE}\n</rollout_reconstruction_gap>"
+                            "<rollout_reconstruction_gap>\nHistory is incomplete: {parse_errors} {skipped} rollout records were skipped. Integrity: malformed_records={malformed_records}{payload_integrity}, complete=false.{payload_guidance} {RECONSTRUCTION_GAP_GUIDANCE}\n</rollout_reconstruction_gap>"
                         ),
                     }],
                     phase: None,
@@ -179,9 +171,9 @@ impl RolloutRecorder {
         mut visit: impl FnMut(usize, RolloutItem),
     ) -> std::io::Result<(usize, Vec<crate::PayloadDependencyVersion>)> {
         let mut index = 0usize;
-        let (_, errors, _, _, dependencies) = Self::for_each_rollout_item_with_versions_inner(
-            path, false, capture_dependencies, true,
-            |item, _| {
+        let (_, errors, _, dependencies) = Self::visit_rollout_with_origins(
+            path, false, capture_dependencies, true, false, None,
+            |item, _, _| {
                 if !matches!(item, RolloutItem::ContextReplay { .. }) {
                     visit(index, item);
                     index += 1;
@@ -199,8 +191,10 @@ impl RolloutRecorder {
     where
         F: FnMut(RolloutItem),
     {
-        Self::for_each_rollout_item_with_record_number(path, |item, _record_number| visit(item))
-            .await
+        let (thread_id, errors, _, _) = Self::visit_rollout_with_origins(
+            path, false, false, false, false, None, |item, _, _| visit(item),
+        ).await?;
+        Ok((thread_id, errors))
     }
 
     /// Visit each typed item with async backpressure rather than building a
@@ -214,74 +208,10 @@ impl RolloutRecorder {
         F: FnMut(RolloutItem) -> Fut,
         Fut: std::future::Future<Output = std::io::Result<()>>,
     {
-        let (thread_id, errors, _, _, _) = Self::try_visit_rollout_with_origins(
+        let (thread_id, errors, _, _) = Self::try_visit_rollout_with_origins(
             path, false, false, true, false, None, |item, _, _| visit(item),
         ).await?;
         Ok((thread_id, errors))
-    }
-
-    /// Visit each valid rollout item together with its one-based non-empty record number.
-    pub(crate) async fn for_each_rollout_item_with_record_number<F>(
-        path: &Path,
-        visit: F,
-    ) -> std::io::Result<(Option<ThreadId>, usize)>
-    where
-        F: FnMut(RolloutItem, usize),
-    {
-        let (thread_id, errors, _, _) =
-            Self::for_each_rollout_item_with_integrity(path, false, visit).await?;
-        Ok((thread_id, errors))
-    }
-
-    pub(crate) async fn for_each_rollout_item_with_integrity<F>(
-        path: &Path,
-        enroll_dependencies: bool,
-        visit: F,
-    ) -> std::io::Result<(Option<ThreadId>, usize, usize, usize)>
-    where
-        F: FnMut(RolloutItem, usize),
-    {
-        let (id, errors, partial, unresolved, _) =
-            Self::for_each_rollout_item_with_versions(path, enroll_dependencies, false, visit).await?;
-        Ok((id, errors, partial, unresolved))
-    }
-
-    pub(crate) async fn for_each_rollout_item_with_versions<F>(
-        path: &Path,
-        enroll_dependencies: bool,
-        capture_payload_versions: bool,
-        visit: F,
-    ) -> std::io::Result<(
-        Option<ThreadId>, usize, usize, usize, Vec<crate::PayloadDependencyVersion>,
-    )>
-    where
-        F: FnMut(RolloutItem, usize),
-    {
-        Self::for_each_rollout_item_with_versions_inner(
-            path, enroll_dependencies, capture_payload_versions, false, visit,
-        ).await
-    }
-
-    pub(crate) async fn for_each_rollout_item_with_versions_inner<F>(
-        path: &Path,
-        enroll_dependencies: bool,
-        capture_payload_versions: bool,
-        exclude_context_replay: bool,
-        mut visit: F,
-    ) -> std::io::Result<(
-        Option<ThreadId>,
-        usize,
-        usize,
-        usize,
-        Vec<crate::PayloadDependencyVersion>,
-    )>
-    where
-        F: FnMut(RolloutItem, usize),
-    {
-        Self::visit_rollout_with_origins(
-            path, enroll_dependencies, capture_payload_versions, exclude_context_replay, false,
-            None, |item, record, _| visit(item, record),
-        ).await
     }
 
     pub(super) async fn visit_rollout_with_origins<F>(
@@ -294,7 +224,6 @@ impl RolloutRecorder {
         mut visit: F,
     ) -> std::io::Result<(
         Option<ThreadId>,
-        usize,
         usize,
         usize,
         Vec<crate::PayloadDependencyVersion>,
@@ -311,7 +240,7 @@ impl RolloutRecorder {
         ).await
     }
 
-    /// V1 pair witness for new checkpoints. Legacy records may be standalone.
+    /// Binds a checkpoint to the context record that follows it.
     pub fn checkpoint_pair(
         commit_id: &str,
         source_version: u64,
@@ -339,7 +268,6 @@ impl RolloutRecorder {
         mut visit: F,
     ) -> std::io::Result<(
         Option<ThreadId>,
-        usize,
         usize,
         usize,
         Vec<crate::PayloadDependencyVersion>,
@@ -390,12 +318,11 @@ impl RolloutRecorder {
             // async worker while parsing a large hydrated payload. Decode in
             // sequence and move the decoder/string rather than cloning them.
             const BLOCKING_DECODE_THRESHOLD_BYTES: usize = 256 * 1024;
-            let terminated = reader.last_line_terminated();
             let decoded = if let HydratedRecord::Text(line) = &record
                 && line.len() < BLOCKING_DECODE_THRESHOLD_BYTES
             {
                 time_append_stage(timing.as_mut().map(|t| &mut t.decode), || {
-                    decoder.decode(line, terminated)
+                    decoder.decode(line)
                 })
             } else {
                 let (returned_decoder, result, measured) = tokio::task::spawn_blocking(move || {
@@ -404,7 +331,7 @@ impl RolloutRecorder {
                     let result = match record {
                         HydratedRecord::Text(line) => {
                             time_append_stage(measured.as_mut().map(|t| &mut t.0), || {
-                                decoder.decode(&line, terminated)
+                                decoder.decode(&line)
                             })
                         }
                         HydratedRecord::Parsed(mut value) => {
@@ -437,11 +364,11 @@ impl RolloutRecorder {
                     let RolloutItem::Compacted(compacted) = &prior else {
                         return Err(invalid_pair());
                     };
-                    let provenance = compacted.provenance.as_ref().ok_or_else(invalid_pair)?;
+                    let provenance = &compacted.provenance;
                     let witness = &provenance.operation.request["checkpoint_pair"];
                     let version = witness["expected_source_history_version"].as_u64().ok_or_else(invalid_pair)?;
-                    if position + 1 != decoder.record_number || !terminated
-                        || compacted.window_id.as_ref() != Some(&provenance.operation_id)
+                    if position + 1 != decoder.record_number
+                        || compacted.window_id != provenance.operation_id
                         || !matches!(&item, RolloutItem::AdditionalContextState { version: 1, turn_id, .. }
                             if turn_id == &provenance.turn_id)
                         || Self::checkpoint_pair(&provenance.operation_id, version, &item)? != *witness
@@ -450,17 +377,16 @@ impl RolloutRecorder {
                     }
                     visit(prior, position, origin).await?;
                 }
-                if matches!(&item, RolloutItem::Compacted(compacted)
-                    if compacted.provenance.as_ref().is_some_and(|p|
-                        p.operation.request.get("checkpoint_pair").is_some()))
-                {
+                if matches!(&item, RolloutItem::Compacted(_)) {
                     checkpoint = Some((item, decoder.record_number, decoder.diagnostic_origin.take()));
                     continue;
                 }
                 visit(item, decoder.record_number, decoder.diagnostic_origin.take()).await?;
             }
         }
-        if checkpoint.is_some() {
+        // The writer appends both records of a pair at once. A checkpoint that ends the
+        // rollout was cut off with its partner, and the history before it still applies.
+        if checkpoint.is_some_and(|(_, position, _)| position != decoder.record_number) {
             return Err(invalid_pair());
         }
         let thread_id = decoder.finish(path)?;
@@ -471,7 +397,6 @@ impl RolloutRecorder {
                     "revision":revision.value(), "parse_errors":decoder.parse_errors,
                     "replay_body_policy": if exclude_context_replay { "excluded" }
                         else if enroll_dependencies { "reference_size_only" } else { "verified_on_hydration" },
-                    "partial_tail":decoder.last_record_partial,
                     "unresolved_payloads":reader.unresolved_payloads(),
                     "atomic_snapshot":false,
                     "scope":"exact_index_record_stream_read; concurrent_append_may_extend_source"}));
@@ -482,7 +407,6 @@ impl RolloutRecorder {
         Ok((
             thread_id,
             decoder.parse_errors,
-            usize::from(decoder.last_record_partial),
             reader.unresolved_payloads(),
             reader.take_payload_versions(),
         ))

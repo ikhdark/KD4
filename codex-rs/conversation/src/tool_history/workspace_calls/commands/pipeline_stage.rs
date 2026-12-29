@@ -87,7 +87,7 @@ pub(in crate::tool_history::workspace_calls) fn plain_command_source_dependencie
             }) else {
                 return PlainCommandDependencies::Unknown;
             };
-            let Some((git_dir, common_dir, _)) = crate::workspace::resolve_git_dirs(&root)
+            let Some((git_dir, common_dir, _)) = codex_command_analysis::git_dirs::resolve_git_dirs(&root)
             else {
                 return PlainCommandDependencies::Unknown;
             };

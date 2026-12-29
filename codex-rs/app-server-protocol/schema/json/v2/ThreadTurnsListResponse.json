@@ -29,12 +29,21 @@
       "type": "object"
     },
     "AcceptedFinalMessageOrigin": {
-      "enum": [
-        "assistant_final",
-        "legacy_unphased",
-        "plan"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "assistant_final"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Text of a model that names no message phase.",
+          "enum": [
+            "legacy_unphased"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "ByteRange": {
       "properties": {
@@ -71,7 +80,6 @@
             "unauthorized",
             "badRequest",
             "threadRollbackFailed",
-            "sandboxError",
             "other"
           ],
           "type": "string"
@@ -208,7 +216,6 @@
               "unauthorized",
               "badRequest",
               "threadRollbackFailed",
-              "sandboxError",
               "other",
               "httpConnectionFailed",
               "responseStreamConnectionFailed",
@@ -233,7 +240,6 @@
                 "unauthorized",
                 "badRequest",
                 "threadRollbackFailed",
-                "sandboxError",
                 "other",
                 "httpConnectionFailed",
                 "responseStreamConnectionFailed",
@@ -306,11 +312,7 @@
     },
     "CollabAgentTool": {
       "enum": [
-        "spawnAgent",
-        "sendInput",
-        "resumeAgent",
-        "wait",
-        "closeAgent"
+        "wait"
       ],
       "type": "string"
     },
@@ -456,7 +458,7 @@
           ]
         },
         "incarnation": {
-          "description": "Identity of the process owner that observed these facts; absent in legacy records.",
+          "description": "Identity of the process owner that observed these facts; absent when nobody owned the process.",
           "type": [
             "string",
             "null"
@@ -480,13 +482,6 @@
           "description": "Existing retained-output locator, when available at delivery time.",
           "type": [
             "string",
-            "null"
-          ]
-        },
-        "sandbox_denied": {
-          "description": "Explicit post-launch denial from the executor, not inferred from exit or text.",
-          "type": [
-            "boolean",
             "null"
           ]
         },
@@ -522,10 +517,8 @@
     },
     "CommandExecutionSource": {
       "enum": [
-        "agent",
         "userShell",
-        "unifiedExecStartup",
-        "unifiedExecInteraction"
+        "unifiedExecStartup"
       ],
       "type": "string"
     },
@@ -683,7 +676,7 @@
           "$ref": "#/definitions/PatchChangeKind"
         },
         "path": {
-          "description": "Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.",
+          "description": "Display spelling. Prefer `pathUri` for non-Unicode native paths.",
           "type": "string"
         },
         "pathUri": {
@@ -877,7 +870,7 @@
       "properties": {
         "_meta": true,
         "content": {
-          "description": "Thread items may be reconstructed from older rollout records whose MCP result content was stored as arbitrary JSON. Preserve those records; the direct tool-call response has a separate live content-block contract.",
+          "description": "Arbitrary JSON, as the server returned and the rollout recorded it. The direct tool-call response has a separate content-block contract.",
           "items": true,
           "type": "array"
         },
@@ -903,7 +896,7 @@
       "type": "string"
     },
     "MessagePhase": {
-      "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models.",
+      "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and judge by position in the turn.",
       "oneOf": [
         {
           "description": "Mid-turn assistant text (for example preamble/progress narration).\n\nAdditional tool calls or assistant output may follow before turn completion.",
@@ -940,7 +933,6 @@
     },
     "NonSteerableTurnKind": {
       "enum": [
-        "review",
         "compact"
       ],
       "type": "string"
@@ -1002,7 +994,7 @@
               "description": "Lossless destination identity when `move_path` does not round-trip."
             },
             "move_path": {
-              "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
+              "description": "Display spelling of the rename destination, or null for an in-place update.",
               "type": [
                 "string",
                 "null"
@@ -1025,11 +1017,6 @@
       ]
     },
     "PathUri": {
-      "type": "string"
-    },
-    "ReasoningEffort": {
-      "description": "A non-empty reasoning effort value advertised by the model.",
-      "minLength": 1,
       "type": "string"
     },
     "ResponseQueueTiming": {
@@ -1095,7 +1082,7 @@
       "type": "string"
     },
     "SurfacedToolResult": {
-      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
+      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged to readers of the last message. `value` is never rendered into synthetic assistant prose by the host.",
       "properties": {
         "adapter": {
           "type": "string"
@@ -1163,7 +1150,7 @@
               "type": "string"
             },
             "isTurnStart": {
-              "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+              "description": "True for a receipted turn start, false for a steer, absent for input without a receipt.",
               "type": [
                 "boolean",
                 "null"
@@ -1405,12 +1392,7 @@
               ]
             },
             "source": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/CommandExecutionSource"
-                }
-              ],
-              "default": "agent"
+              "$ref": "#/definitions/CommandExecutionSource"
             },
             "status": {
               "$ref": "#/definitions/CommandExecutionStatus"
@@ -1440,6 +1422,7 @@
             "commandActions",
             "cwd",
             "id",
+            "source",
             "status",
             "type"
           ],
@@ -1654,33 +1637,15 @@
               "description": "Unique identifier for this collab tool call.",
               "type": "string"
             },
-            "model": {
-              "description": "Model requested for the spawned agent, when applicable.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "prompt": {
-              "description": "Prompt text sent as part of the collab tool call, when available.",
+              "description": "Always null: waiting sends no text. Clients require the key.",
               "type": [
                 "string",
                 "null"
               ]
-            },
-            "reasoningEffort": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/ReasoningEffort"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Reasoning effort requested for the spawned agent, when applicable."
             },
             "receiverThreadIds": {
-              "description": "Thread ID of the receiving agent, when applicable. In case of spawn operation, this corresponds to the newly spawned agent.",
+              "description": "Thread IDs of the agents whose results the call received.",
               "items": {
                 "type": "string"
               },
@@ -1831,33 +1796,6 @@
         },
         {
           "properties": {
-            "durationMs": {
-              "format": "uint64",
-              "maximum": 18446744073709551615,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "id": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "sleep"
-              ],
-              "title": "SleepThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "durationMs",
-            "id",
-            "type"
-          ],
-          "title": "SleepThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
             "error": true,
             "id": {
               "type": "string"
@@ -1927,54 +1865,6 @@
             "type"
           ],
           "title": "ImageGenerationThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "enteredReviewMode"
-              ],
-              "title": "EnteredReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "EnteredReviewModeThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "exitedReviewMode"
-              ],
-              "title": "ExitedReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "ExitedReviewModeThreadItem",
           "type": "object"
         },
         {
@@ -2115,7 +2005,7 @@
           "type": "integer"
         },
         "reported_receipts": {
-          "description": "Whole usage objects received. None preserves legacy coverage uncertainty.",
+          "description": "Whole usage objects received. None means their number is unknown.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -2431,7 +2321,7 @@
               "type": "null"
             }
           ],
-          "description": "Versioned declared-scope verdict, independent of diagnostic severity. Missing on older records means unavailable, never inferred complete."
+          "description": "Versioned declared-scope verdict, independent of diagnostic severity. Missing means unavailable, never inferred complete."
         },
         "validationUncertainty": {
           "anyOf": [
@@ -2514,35 +2404,9 @@
               "type": "null"
             }
           ],
-          "description": "Absent in older records. Final-specific observations, not task acceptance."
+          "description": "Final-specific observations, not task acceptance."
         }
       },
-      "type": "object"
-    },
-    "TurnFinalRenderAck": {
-      "properties": {
-        "canonicalSha256": {
-          "type": "string"
-        },
-        "clientId": {
-          "type": "string"
-        },
-        "clockDomain": {
-          "type": "string"
-        },
-        "renderedAtMs": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "canonicalSha256",
-        "clientId",
-        "clockDomain",
-        "renderedAtMs"
-      ],
       "type": "object"
     },
     "TurnFinalTail": {
@@ -2596,17 +2460,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "nativeRenderAck": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/TurnFinalRenderAck"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Requires a capable native client. Server writer receipts are NOT render acknowledgments and cannot populate this field."
-        },
         "reconciledHostMs": {
           "description": "Host observation of the admitted final candidate, not proof that every user obligation or external evidence source was reconciled.",
           "format": "uint64",
@@ -2616,17 +2469,6 @@
             "integer",
             "null"
           ]
-        },
-        "requiredEvidence": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/TurnRequiredEvidenceFrontier"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Unknown unless an authoritative task oracle supplies required evidence; never substitute the most recent tool, status call, or plan completion."
         },
         "sourceCallId": {
           "type": [
@@ -2697,36 +2539,6 @@
           "type": "string"
         }
       ]
-    },
-    "TurnRequiredEvidenceFrontier": {
-      "properties": {
-        "availableHostMs": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "provenance": {
-          "type": "string"
-        },
-        "resultIds": {
-          "description": "Oracle-owned references; not final-answer prose.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "sourceSnapshot": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "availableHostMs",
-        "provenance",
-        "resultIds",
-        "sourceSnapshot"
-      ],
-      "type": "object"
     },
     "TurnStatus": {
       "enum": [
@@ -2886,7 +2698,7 @@
               "type": "null"
             }
           ],
-          "description": "Accepted answer identity frozen after completion hooks and pending-input admission. Some with no message explicitly means no accepted answer; absence is legacy unknown. This is not the last visible/partial message."
+          "description": "Accepted answer identity frozen after completion hooks and pending-input admission. Some with no message explicitly means no accepted answer; absence means unknown. This is not the last visible/partial message."
         },
         "inclusiveDurationMs": {
           "format": "uint64",
@@ -2919,19 +2731,19 @@
         "measurementEvidence": {
           "anyOf": [
             {
-              "$ref": "#/definitions/TurnTimingMeasurementEvidenceSchema"
+              "$ref": "#/definitions/TurnTimingMeasurementEvidenceV1Schema"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Versioned identity-backed output/context evidence and explicit request classifications. Absence is legacy unknown, never a measured zero."
+          "description": "Versioned identity-backed output/context evidence and explicit request classifications. Absence means unknown, never a measured zero."
         },
         "milestones": {
           "$ref": "#/definitions/TurnTimingMilestones"
         },
         "modelRequestHistoryTruncated": {
-          "description": "True qualifies all history-derived purpose, failure, wait-signature and nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.",
+          "description": "True qualifies all history-derived purpose, failure, wait-signature and nonprogress aggregates as retained-tail lower bounds. None means unknown.",
           "type": [
             "boolean",
             "null"
@@ -2973,8 +2785,7 @@
             "inputTokens": 0,
             "logicalGenerations": 0,
             "reasoningTokens": 0,
-            "totalTokens": 0,
-            "visibleOutputTokens": 0
+            "totalTokens": 0
           },
           "description": "Provider usage observed on generations with no recorded progress kinds and unchanged relevant state. A changed next action alone is not progress under this predicate; useful inference or diagnosis may still occur. Final-answer publication is excluded. This observational diagnostic is neither measured avoidable savings nor authority to stop a turn."
         },
@@ -3038,7 +2849,7 @@
               "type": "null"
             }
           ],
-          "description": "Scheduling cause, not an acceptance verdict. Absent on older records."
+          "description": "Scheduling cause, not an acceptance verdict."
         },
         "terminalPublicationDurationExcluded": {
           "description": "Frozen-core duration excludes subsequent detail export and event enqueue; it is not a client-delivery or terminal-publication latency measurement.",
@@ -3396,13 +3207,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "batchingAdviceCount": {
-          "default": 0,
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
         "clockRegressionCount": {
           "format": "uint32",
           "maximum": 4294967295,
@@ -3507,7 +3311,7 @@
         },
         "logicalGenerationCount": {
           "default": 0,
-          "description": "Logical workflow generations. `model_request_count` remains the authoritative physical transport-attempt aggregate in timing schema 34+: each identity is counted once at transport entry, including internal auth retries. This does not prove provider receipt. Older schemas may count only the first dispatch/readiness in a sampling row.",
+          "description": "Logical workflow generations. `model_request_count` remains the authoritative physical transport-attempt aggregate: each identity is counted once at transport entry, including internal auth retries. This does not prove provider receipt.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -3550,12 +3354,6 @@
         "ownerDrainedContinuationCount": {
           "default": 0,
           "description": "Continuations drained and recorded by their code-mode owner.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "permissionWaitCount": {
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -3842,7 +3640,6 @@
         "mcpElicitationWaitCount",
         "modelRequestCount",
         "modelRetryCount",
-        "permissionWaitCount",
         "saturationCount",
         "toolCallCount",
         "userInputWaitCount"
@@ -3960,33 +3757,8 @@
         "id": {
           "type": "string"
         },
-        "inputIdentity": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "kind": {
           "$ref": "#/definitions/TurnTimingDependencyNodeKind"
-        },
-        "necessity": {
-          "description": "Explicit referenced assessment, never inferred from equal identities.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "necessityEvidence": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "repeatOf": {
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "samplingRequestId": {
           "type": [
@@ -4000,12 +3772,6 @@
           "minimum": 0,
           "type": [
             "integer",
-            "null"
-          ]
-        },
-        "workIdentity": {
-          "type": [
-            "string",
             "null"
           ]
         }
@@ -4135,7 +3901,7 @@
           ]
         },
         "expectedUsageCount": {
-          "description": "Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
+          "description": "Expected physical usage reports. Absent when model request history is truncated; token totals then cover retained history only, not the whole turn.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -4187,13 +3953,6 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
-        },
-        "visibleOutputTokens": {
-          "description": "Deprecated compatibility remainder; never add it to the canonical field.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
@@ -4201,8 +3960,7 @@
         "inputTokens",
         "logicalGenerations",
         "reasoningTokens",
-        "totalTokens",
-        "visibleOutputTokens"
+        "totalTokens"
       ],
       "type": "object"
     },
@@ -4447,7 +4205,7 @@
           "type": "integer"
         },
         "expectedUsageCount": {
-          "description": "Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
+          "description": "Expected physical usage reports. Absent when model request history is truncated; token totals then cover retained history only, not the whole turn.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -4526,14 +4284,6 @@
         },
         "totalTokens": {
           "default": 0,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "visibleOutputTokens": {
-          "default": 0,
-          "description": "Deprecated compatibility remainder; never add it to the canonical field.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -4679,36 +4429,6 @@
       ],
       "type": "object"
     },
-    "TurnTimingLegacyArchiveEvidenceSchema": {
-      "properties": {
-        "schemaVersion": {
-          "type": "null"
-        },
-        "toolTimingOverflow": {
-          "additionalProperties": true,
-          "type": "object"
-        }
-      },
-      "required": [
-        "toolTimingOverflow"
-      ],
-      "type": "object"
-    },
-    "TurnTimingLegacyProcessWaitEvidenceSchema": {
-      "properties": {
-        "processWaitAttribution": {
-          "additionalProperties": true,
-          "type": "object"
-        },
-        "schemaVersion": {
-          "type": "null"
-        }
-      },
-      "required": [
-        "processWaitAttribution"
-      ],
-      "type": "object"
-    },
     "TurnTimingLocal": {
       "properties": {
         "compactionUnionNs": {
@@ -4788,19 +4508,6 @@
         "startupPrewarmWaitUnionNs"
       ],
       "type": "object"
-    },
-    "TurnTimingMeasurementEvidenceSchema": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/TurnTimingMeasurementEvidenceV1Schema"
-        },
-        {
-          "$ref": "#/definitions/TurnTimingLegacyArchiveEvidenceSchema"
-        },
-        {
-          "$ref": "#/definitions/TurnTimingLegacyProcessWaitEvidenceSchema"
-        }
-      ]
     },
     "TurnTimingMeasurementEvidenceV1Schema": {
       "properties": {
@@ -5357,7 +5064,7 @@
             "minimum": 0,
             "type": "integer"
           },
-          "description": "Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for older records or attempts that never dispatched.",
+          "description": "Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for attempts that never dispatched.",
           "type": "object"
         },
         "streamDeliveryByAttempt": {
@@ -5376,17 +5083,17 @@
               "type": "null"
             }
           ],
-          "description": "Compatibility view of one receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`."
+          "description": "One receipt, never a logical-request total. For attributed usage, this is the last retained attempt in dispatch order with a receipt and duplicates its entry in `tokenUsageByAttempt`."
         },
         "tokenUsageByAttempt": {
           "additionalProperties": {
             "$ref": "#/definitions/TurnTimingProviderTokenUsage"
           },
-          "description": "Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the compatibility receipt below.",
+          "description": "Provider-reported receipts keyed by retained physical attempt ID. A missing key is unknown, not zero. Sum this map only with appropriate receipt and attempt-retention coverage; never add the single `tokenUsage` receipt below.",
           "type": "object"
         },
         "tokenUsagePhysicalAttemptId": {
-          "description": "Owner of the compatibility `tokenUsage` receipt when observed. Absent for legacy or unattributed usage.",
+          "description": "Owner of the `tokenUsage` receipt when observed. Absent for unattributed usage.",
           "type": [
             "string",
             "null"
@@ -5640,21 +5347,13 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
-        },
-        "visibleOutputTokens": {
-          "description": "Deprecated compatibility remainder. Not a final-answer text count; consult coverage and the canonical optional field before interpreting it.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
         "cachedInputTokens",
         "inputTokens",
         "reasoningTokens",
-        "totalTokens",
-        "visibleOutputTokens"
+        "totalTokens"
       ],
       "type": "object"
     },
@@ -5969,10 +5668,10 @@
               "type": "null"
             }
           ],
-          "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence is legacy unknown; idle time is never a blocking wait."
+          "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence means unknown; idle time is never a blocking wait."
         },
         "clockDomainId": {
-          "description": "Absent for clocks without proven alignment (including legacy records).",
+          "description": "Absent for clocks without proven alignment.",
           "type": [
             "string",
             "null"
@@ -5989,7 +5688,7 @@
           "type": "boolean"
         },
         "coverageIncludingCoarseComplete": {
-          "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent for legacy records; independent of exact `coverage_complete`.",
+          "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent when not recorded; independent of exact `coverage_complete`.",
           "type": [
             "boolean",
             "null"
@@ -6090,7 +5789,7 @@
         },
         "deliveredAtMs": {
           "default": null,
-          "description": "Historical relay-completion boundary. This predates persistence timing and therefore does not prove that the output reached conversation history or the rollout recorder.",
+          "description": "The relay finished with the output. This does not prove that the output reached conversation history or the rollout recorder.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -6192,7 +5891,7 @@
         },
         "lifecycleEvents": {
           "default": [],
-          "description": "Exact event-site lifecycle records. Older timestamp fields remain as compatibility projections of these boundaries.",
+          "description": "Exact event-site lifecycle records. The timestamp fields above are the same boundaries, one value each.",
           "items": {
             "$ref": "#/definitions/TurnTimingToolLifecycleEvent"
           },
@@ -6430,32 +6129,6 @@
             "integer",
             "null"
           ]
-        },
-        "workspaceEvidenceBeforeCacheHit": {
-          "default": null,
-          "description": "Whether the pre-handler workspace identity came from the latest authoritative capture instead of running a fresh capture.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "workspaceEvidenceBeforeMs": {
-          "default": null,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "workspaceEvidenceBeforeTimedOutGitDependencies": {
-          "default": [],
-          "description": "Git dependencies that crossed the bounded capture deadline during a fresh pre-handler workspace capture.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         }
       },
       "required": [
@@ -6631,7 +6304,7 @@
         },
         "measurementAvailable": {
           "default": true,
-          "description": "False when a legacy record omitted the entire closure ledger. Its zero counts and incomplete verdict are unavailable evidence, not observations.",
+          "description": "False when a record has no closure ledger at all. Its zero counts and incomplete verdict are unavailable evidence, not observations.",
           "type": "boolean"
         },
         "orphanCalls": {
@@ -6692,7 +6365,7 @@
       "type": "object"
     },
     "TurnTimingToolDurationsNs": {
-      "description": "Native-precision durations, alongside legacy millisecond projections.",
+      "description": "Native-precision durations, next to the same durations in milliseconds.",
       "properties": {
         "authorizationStateCoordination": {
           "format": "uint64",
@@ -6846,15 +6519,6 @@
             "integer",
             "null"
           ]
-        },
-        "workspaceEvidenceBefore": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "type": "object"
@@ -6880,12 +6544,6 @@
           "default": {}
         },
         "reentryCount": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "retryCount": {
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
@@ -6967,12 +6625,6 @@
           "description": "True only for observed capture loss; false is not proof of full capture.",
           "type": "boolean"
         },
-        "failedChecks": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
         "pendingChecks": {
           "description": "Checks with no terminal observation at settlement, not live operations.",
           "items": {
@@ -6989,7 +6641,6 @@
       },
       "required": [
         "captureIncomplete",
-        "failedChecks",
         "pendingChecks",
         "version"
       ],

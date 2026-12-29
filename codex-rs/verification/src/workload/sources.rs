@@ -3,34 +3,19 @@
 use super::identity::Identity;
 use super::identity::endpoint;
 use super::*;
-use crate::assurance::CommandScope;
-use crate::assurance::command_scope;
-use crate::assurance::tool_name;
+use codex_shell_command::launch::CommandClass;
+use codex_shell_command::launch::program_name;
+use codex_shell_command::launch::tool_class;
 use std::path::Path;
 use std::path::PathBuf;
 
-/// Recheck the whole recipe, not just the edited paths, before using any source.
 /// Files are keyed by their `endpoint` identity, never by one caller's spelling.
-#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
-pub struct VerifiedBinding {
-    pub workdir: PathBuf,
-    pub pins: Vec<Pin>,
-    pub absent: Vec<String>,
-    pub removed: BTreeSet<PathBuf>,
-    pub sources: BTreeMap<PathBuf, String>,
+pub(crate) struct VerifiedBinding {
+    pub(crate) removed: BTreeSet<PathBuf>,
+    pub(crate) sources: BTreeMap<PathBuf, String>,
     /// The part of the above with evidence of its own. The rest is only known to
     /// be in the program, which does not show that a changed line was reached.
-    pub observed: BTreeSet<PathBuf>,
-}
-
-impl VerifiedBinding {
-    pub fn absences_hold(&self) -> bool {
-        absences_hold(&self.absent)
-    }
-}
-
-pub(super) fn absences_hold<'a>(paths: impl IntoIterator<Item = &'a String>) -> bool {
-    paths.into_iter().all(|s| absent(Path::new(s)))
+    pub(crate) observed: BTreeSet<PathBuf>,
 }
 
 fn absent(path: &Path) -> bool {
@@ -61,6 +46,11 @@ fn unescape(segment: &str) -> String {
 }
 
 impl Case {
+    /// Whether this case says what the program should print, in full or at named places.
+    pub(super) fn states_result(&self) -> bool {
+        self.expected.is_some() || self.states_values()
+    }
+
     /// Exact values the case expects at named places, other than a bare status.
     fn states_values(&self) -> bool {
         self.observe.keys().any(|pointer| {
@@ -73,13 +63,6 @@ impl Case {
 }
 
 impl Binding {
-    /// Whether this case says what the program should print, in full or at named places.
-    pub(super) fn states_result(&self, case: &Case) -> bool {
-        self.baseline.is_some()
-            || case.expected.as_ref().is_some_and(Expected::states_output)
-            || case.states_values()
-    }
-
     // Require actual output besides a successful status, argument echo or the
     // coverage counters themselves. Plain text needs no special envelope.
     pub(super) fn has_consumer(
@@ -127,11 +110,11 @@ fn entry_script<'a>(target: &str, case: &'a Case) -> Option<&'a str> {
         .extension()?
         .to_str()?
         .eq_ignore_ascii_case("exe")
-        || command_scope(target, &case.args) != CommandScope::Interpreter
+        || tool_class(target, &case.args) != Some(CommandClass::Run)
     {
         return None;
     }
-    let tool = tool_name(target);
+    let tool = program_name(target);
     let args = match (tool.as_str(), case.args.as_slice()) {
         ("deno" | "bun", [verb, rest @ ..]) if verb == "run" => rest,
         ("deno", _) => return None,
@@ -178,7 +161,7 @@ pub(super) struct SourceCoverage {
 impl SourceCoverage {
     pub(super) fn new(binding: &Binding) -> Self {
         let mut unique = BTreeMap::new();
-        for source in binding.inputs.iter().chain(&binding.absent) {
+        for source in &binding.inputs {
             if let Some(pointer) = binding.coverage.get(source)
                 && !pointer.is_empty()
             {
@@ -212,6 +195,7 @@ impl SourceCoverage {
                 .inputs
                 .iter()
                 .find(|input| endpoint(input) == endpoint(entry))
+            && self.program.as_ref().is_none_or(|program| program.inputs.contains(input))
         {
             self.observed
                 .entry(input.clone())
@@ -221,17 +205,12 @@ impl SourceCoverage {
     }
 
     pub(super) fn record_hit(&mut self, key: &str, binding: &Binding, case: &Case, round: usize) {
-        let entry = entry_script(&binding.target, case);
-        let included = entry == Some(key)
-            || self
-                .program
-                .as_ref()
-                .is_some_and(|program| program.inputs.contains(key));
-        let removed = binding.absent.iter().any(|path| path == key)
-            && (self.program.is_some()
-                || entry.is_some_and(|p| binding.inputs.iter().any(|i| i == p)));
+        let included = match &self.program {
+            Some(program) => program.inputs.contains(key),
+            None => entry_script(&binding.target, case) == Some(key),
+        };
         if let Some(rounds) = self.observed.get_mut(key)
-            && (included || removed)
+            && included
         {
             rounds.insert(round);
         }
@@ -240,8 +219,11 @@ impl SourceCoverage {
 
 impl Session {
     pub(super) fn link_program(&mut self, program: Program, pins: Vec<Pin>) {
-        self.sources.program = Some(program);
+        // Automatically discovered sources need the same before/after freshness
+        // checks as explicitly declared inputs, including during the last case.
         self.pins.extend(pins);
+        self.pins.extend(program.changed.iter().cloned());
+        self.sources.program = Some(program);
     }
 
     pub(super) fn build_identity(&self) -> Option<Identity> {
@@ -249,13 +231,8 @@ impl Session {
     }
 
     pub(crate) fn absences_hold(&self) -> bool {
-        let program = self.sources.program.as_ref();
-        absences_hold(
-            self.binding
-                .absent
-                .iter()
-                .chain(program.into_iter().flat_map(|program| &program.removed)),
-        )
+        let mut removed = self.sources.program.iter().flat_map(|program| &program.removed);
+        removed.all(|path| absent(Path::new(path)))
     }
 
     pub(crate) fn source_binding(&self) -> Option<VerifiedBinding> {
@@ -276,33 +253,18 @@ impl Session {
             .chain(changed)
             .map(|pin| (endpoint(&pin.path), pin.sha256.clone()))
             .collect();
-        let mut absent = self.binding.absent.clone();
-        let mut removed: BTreeSet<_> = absent
-            .iter()
-            .filter(|path| observed(path))
+        let removed: BTreeSet<_> = program
+            .into_iter()
+            .flat_map(|program| &program.removed)
             .map(endpoint)
             .collect();
-        for path in program.into_iter().flat_map(|program| &program.removed) {
-            if !absent.contains(path) {
-                absent.push(path.clone());
-            }
-            removed.insert(endpoint(path));
-        }
         let observed = coverage
             .observed
             .keys()
             .filter(|path| observed(path))
             .map(endpoint)
-            .filter(|path| sources.contains_key(path) || removed.contains(path))
+            .filter(|path| sources.contains_key(path))
             .collect();
-        let workdir = PathBuf::from(self.binding.workdir.as_ref()?);
-        (!sources.is_empty() || !removed.is_empty()).then(|| VerifiedBinding {
-            workdir,
-            pins: self.pins.iter().chain(changed).cloned().collect(),
-            absent,
-            removed,
-            sources,
-            observed,
-        })
+        (!sources.is_empty() || !removed.is_empty()).then_some(VerifiedBinding { removed, sources, observed })
     }
 }

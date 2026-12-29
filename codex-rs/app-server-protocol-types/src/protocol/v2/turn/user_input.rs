@@ -55,20 +55,11 @@ impl TextElement {
             placeholder,
         }
     }
-
-    pub fn set_placeholder(&mut self, placeholder: Option<String>) {
-        self.placeholder = placeholder;
-    }
-
-    pub fn placeholder(&self) -> Option<&str> {
-        self.placeholder.as_deref()
-    }
 }
 
 impl From<CoreTextElement> for TextElement {
     fn from(value: CoreTextElement) -> Self {
-        let (byte_range, placeholder) = value._into_parts_for_conversion_only();
-        Self::new(byte_range.into(), placeholder)
+        Self::new(value.byte_range.into(), value.placeholder)
     }
 }
 

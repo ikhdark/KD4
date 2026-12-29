@@ -39,6 +39,8 @@ pub(crate) use terminal::turn_interrupted_boundary;
 use metrics::TaskMetricIndex;
 use terminal::TerminalDispatchRetry;
 
+/// Absolute path selected from the admitted repository, even for a nested cwd.
+pub(crate) struct WorkerScratch(pub(crate) String);
 pub(crate) const TASK_STORE_UNAVAILABLE: &str = "task store unavailable";
 const ASSIGNMENT_SLOT_OWNED: &str = "assignment update slot is owned";
 const UNAVAILABLE_DESCENDANT: &str =
@@ -105,23 +107,9 @@ struct InitializedTaskStore {
     state_runtime: Arc<StateRuntime>,
 }
 
-/// Per-call full-suite launch ownership shared within a validation task scope.
-type SuiteBudgets =
-    HashMap<(String, String), Arc<codex_command_analysis::command_preflight::FullSuiteBudget>>;
-
 /// Last successful heartbeat renewal per assignment; each slot serializes one actor's renewals.
 type HeartbeatReceipts =
     HashMap<AssignmentId, Arc<tokio::sync::Mutex<Option<TypedActorHeartbeatReceipt>>>>;
-
-/// Trusted validation policy captured from the current root turn before child startup.
-#[derive(Clone, Debug)]
-pub(crate) struct ValidationTurnContext {
-    pub(crate) scope: (String, String),
-    pub(crate) mode: codex_protocol::validation::ValidationMode,
-    /// Retains shared launch ownership while child initialization can suspend
-    /// after its parent turn has stopped.
-    pub(crate) budget: Arc<codex_command_analysis::command_preflight::FullSuiteBudget>,
-}
 
 /// This turn's bound attempt has sealed an authored receipt in the task store.
 /// `handoff` is the parent-facing result built from that receipt.
@@ -132,14 +120,13 @@ pub(crate) struct AuthoredReceiptSealed {
 /// Shared typed-task persistence and identity index for one root agent tree.
 ///
 /// The coordinator is cloned with [`super::AgentControl`], so every child resolves the same
-/// assignment/attempt identity. Legacy agents simply have no binding and bypass this layer.
+/// assignment/attempt identity. An agent without an assignment has no binding and bypasses this layer.
 #[derive(Clone, Default)]
 pub(crate) struct AgentTaskCoordinator {
     store: Arc<OnceCell<InitializedTaskStore>>,
     binding_updates: Arc<Mutex<AssignmentUpdates>>,
     bindings: Arc<RwLock<BindingIndex>>,
     metrics: Arc<Mutex<TaskMetricIndex>>,
-    suite_budgets: Arc<Mutex<SuiteBudgets>>,
     unavailable_descendants: Arc<RwLock<HashMap<ThreadId, String>>>,
     /// One owner for retry dispatch and durable reconciliation, not delivery.
     terminal_recovery: Arc<tokio::sync::Mutex<()>>,
@@ -169,27 +156,6 @@ impl AgentTaskCoordinator {
             index: Arc::clone(&self.binding_updates),
             lock: Some(lock),
         }
-    }
-
-    pub(crate) fn validation_budget_for_turn(
-        &self,
-        scope: &(String, String),
-    ) -> Arc<codex_command_analysis::command_preflight::FullSuiteBudget> {
-        let mut retired = Vec::new();
-        let budget = {
-            let mut budgets = self
-                .suite_budgets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Keep live root/child contexts, not every historical turn in a long session.
-            retired.extend(
-                budgets.extract_if(|key, budget| key != scope && Arc::strong_count(budget) == 1),
-            );
-            Arc::clone(budgets.entry(scope.clone()).or_default())
-        };
-        // Destroy retired budget state without holding the shared map lock.
-        drop(retired);
-        budget
     }
 
     pub(crate) fn record_unavailable_descendant(&self, thread: ThreadId, unavailable: bool) {
@@ -239,7 +205,7 @@ impl AgentTaskCoordinator {
             .get_or_try_init(|| async {
                 let store = LocalAgentTaskStore::initialize_shared(state_runtime.as_ref()).await?;
                 let persisted = store
-                    .list_agent_task_bindings(root_session_id.clone(), None)
+                    .list_agent_task_bindings(root_session_id.clone())
                     .await?;
                 // No store consumer can mutate bindings until this entire initializer is published.
                 for binding in persisted {

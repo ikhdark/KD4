@@ -11,7 +11,6 @@ use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeError;
 use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeOutcome;
 use crate::marketplace_upgrade::upgrade_configured_git_marketplaces;
 use crate::startup_sync::sync_openai_plugins_repo;
-use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -53,18 +52,6 @@ pub(super) struct ConfiguredMarketplaceUpgradeState {
 }
 
 impl PluginsManager {
-    fn clear_caches_after_marketplace_source_refresh(
-        &self,
-        installed_plugin_cache_refreshed: bool,
-        on_effective_plugins_changed: Option<&EffectivePluginsChangedNotifier>,
-    ) {
-        if installed_plugin_cache_refreshed {
-            self.publish_installed_plugin_cache_refresh(on_effective_plugins_changed);
-        } else {
-            self.tool_suggest_metadata_cache.clear();
-        }
-    }
-
     /// Publishes a background rewrite of installed plugin roots. Besides this manager's caches,
     /// the host derives config and running MCP servers from those roots.
     pub(super) fn publish_installed_plugin_cache_refresh(
@@ -90,7 +77,6 @@ impl PluginsManager {
             EffectivePluginsChangedNotifier::capture(on_effective_plugins_changed.clone());
         if !auth_manager.has_auth() {
             self.start_curated_repo_sync(
-                config.http_client_factory.clone(),
                 Arc::clone(&reload_config),
                 local_cache_refresh_notifier.clone(),
             );
@@ -162,22 +148,17 @@ impl PluginsManager {
         let on_effective_plugins_changed = on_effective_plugins_changed.clone();
         tokio::spawn(async move {
             let auth = auth_manager_for_remote_sync.auth().await;
-            if auth.as_ref().is_some() {
-                manager.maybe_start_recommended_plugins_refresh(&config_for_remote_sync, auth.clone());
-            } else {
-                manager.maybe_start_remote_plugin_caches_refresh(
+            if auth.is_none() {
+                manager.maybe_start_remote_installed_plugins_cache_refresh(
                     &config_for_remote_sync,
-                    auth.clone(),
+                    /*auth*/ None,
                     on_effective_plugins_changed.clone(),
                 );
             }
-            let bundle_manager = Arc::clone(&manager);
-            let bundle_config = config_for_remote_sync.clone();
-            let bundle_auth = auth.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || {
-                bundle_manager.maybe_start_remote_installed_plugin_bundle_sync(
-                    &bundle_config,
-                    bundle_auth,
+                manager.maybe_start_remote_installed_plugin_bundle_sync(
+                    &config_for_remote_sync,
+                    auth,
                     on_effective_plugins_changed,
                 );
             })
@@ -188,7 +169,6 @@ impl PluginsManager {
                     %error, "remote installed plugin startup worker failed"
                 );
             }
-            manager.maybe_start_global_remote_catalog_cache_refresh(&config_for_remote_sync, auth);
         });
     }
 
@@ -240,10 +220,9 @@ impl PluginsManager {
                 &configured_plugin_keys,
             ) {
                 Ok(refresh_outcome) => {
-                    self.clear_caches_after_marketplace_source_refresh(
-                        refresh_outcome.cache_refreshed,
-                        on_effective_plugins_changed,
-                    );
+                    if refresh_outcome.cache_refreshed {
+                        self.publish_installed_plugin_cache_refresh(on_effective_plugins_changed);
+                    }
                     outcome
                         .errors
                         .extend(refresh_outcome.errors.into_iter().map(|error| {
@@ -271,7 +250,6 @@ impl PluginsManager {
 
     fn start_curated_repo_sync(
         self: &Arc<Self>,
-        http_client_factory: HttpClientFactory,
         reload_config: ConfigLayerReload,
         on_effective_plugins_changed: Option<EffectivePluginsChangedNotifier>,
     ) {
@@ -304,16 +282,12 @@ impl PluginsManager {
                     homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&codex_home);
                 };
-                match sync_openai_plugins_repo(codex_home.as_path(), http_client_factory) {
-                    Ok(curated_plugin_version) => {
+                match sync_openai_plugins_repo(codex_home.as_path()) {
+                    Ok(_) => {
                         let config_layer_stack = match reload_config() {
                             Ok(config_layer_stack) => config_layer_stack,
                             Err(err) => {
                                 // Without the layers the managed policy is unknown.
-                                manager.clear_caches_after_marketplace_source_refresh(
-                                    /*installed_plugin_cache_refreshed*/ false,
-                                    on_effective_plugins_changed.as_ref(),
-                                );
                                 release_failed_sync();
                                 warn!(
                                     target: "codex_core_plugins::manager",
@@ -328,14 +302,14 @@ impl PluginsManager {
                         );
                         match refresh_curated_plugin_cache(
                             codex_home.as_path(),
-                            &curated_plugin_version,
                             &configured_curated_plugin_ids,
                         ) {
                             Ok(cache_refreshed) => {
-                                manager.clear_caches_after_marketplace_source_refresh(
-                                    cache_refreshed,
-                                    on_effective_plugins_changed.as_ref(),
-                                );
+                                if cache_refreshed {
+                                    manager.publish_installed_plugin_cache_refresh(
+                                        on_effective_plugins_changed.as_ref(),
+                                    );
+                                }
                             }
                             Err(err) => {
                                 // Earlier plugins in this pass may already have been reinstalled.

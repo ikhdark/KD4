@@ -4,9 +4,10 @@ mod matching;
 use crate::ContextualUserFragment;
 use self::escaping::Escaping;
 use self::matching::matches_explicit_context;
-use self::matching::matches_legacy_external_context;
 
-const MAX_ADDITIONAL_CONTEXT_VALUE_BYTES: usize = 4_000;
+/// Holds what the host tells at once: a finished background command with its output preview, or
+/// the change notice for all sources that a turn tracks.
+const MAX_ADDITIONAL_CONTEXT_VALUE_BYTES: usize = 12_000;
 const MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES: usize = 1_536;
 pub const APPLICATION_CONTEXT_OPEN: &str = "<application_context source=\"";
 const APPLICATION_CONTEXT_BODY_START: &str = "\" kind=\"application\">\n";
@@ -64,7 +65,7 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
             EXTERNAL_CONTEXT_BODY_START,
             EXTERNAL_CONTEXT_CLOSE,
             Some(MAX_ADDITIONAL_CONTEXT_VALUE_BYTES),
-        ) || matches_legacy_external_context(trimmed)
+        )
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
@@ -94,38 +95,28 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdditionalContextDeveloperFragment {
-    key: String,
-    value: String,
-}
+pub struct AdditionalContextDeveloperFragment;
 
 impl AdditionalContextDeveloperFragment {
-    pub fn new(key: String, value: String) -> Self {
-        Self { key, value }
-    }
-
     /// Render a complete developer-owned value without copying the source first.
     pub fn render_value(key: &str, value: &str) -> String {
         let source = Escaping::Attribute.render_bounded(key);
-        application_context_body(&source, value, value.len())
-    }
-}
-
-impl ContextualUserFragment for AdditionalContextDeveloperFragment {
-    fn role(&self) -> &'static str {
-        "developer"
-    }
-
-    fn markers(&self) -> (&'static str, &'static str) {
-        Self::type_markers()
-    }
-
-    fn type_markers() -> (&'static str, &'static str) {
-        ("", "")
+        let mut rendered = String::with_capacity(
+            (APPLICATION_CONTEXT_OPEN.len()
+                + APPLICATION_CONTEXT_BODY_START.len()
+                + APPLICATION_CONTEXT_CLOSE.len())
+                .saturating_add(source.len())
+                .saturating_add(value.len()),
+        );
+        rendered.push_str(APPLICATION_CONTEXT_OPEN);
+        rendered.push_str(&source);
+        rendered.push_str(APPLICATION_CONTEXT_BODY_START);
+        Escaping::Text.push(&mut rendered, value);
+        rendered.push_str(APPLICATION_CONTEXT_CLOSE);
+        rendered
     }
 
-    fn matches_text(text: &str) -> bool {
+    pub fn matches_text(text: &str) -> bool {
         matches_explicit_context(
             text.trim(),
             APPLICATION_CONTEXT_OPEN,
@@ -134,45 +125,4 @@ impl ContextualUserFragment for AdditionalContextDeveloperFragment {
             None,
         )
     }
-
-    fn body(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Owned(Self::render_value(&self.key, &self.value))
-    }
-
-    fn body_if_fits(&self, max_bytes: usize) -> Option<std::borrow::Cow<'_, str>> {
-        // Every source byte becomes at least one rendered byte. Avoid even the
-        // escaping preflight when the original value cannot fit the envelope.
-        let overhead = application_context_envelope_bytes();
-        let allowance = max_bytes.checked_sub(overhead)?;
-        if self.value.len() > allowance {
-            return None;
-        }
-        let source = Escaping::Attribute.render_bounded(&self.key);
-        let escaped_bytes = Escaping::Text.len_if_fits(&self.value, allowance.checked_sub(source.len())?)?;
-        Some(std::borrow::Cow::Owned(application_context_body(
-            &source,
-            &self.value,
-            escaped_bytes,
-        )))
-    }
-}
-
-fn application_context_envelope_bytes() -> usize {
-    APPLICATION_CONTEXT_OPEN.len()
-        + APPLICATION_CONTEXT_BODY_START.len()
-        + APPLICATION_CONTEXT_CLOSE.len()
-}
-
-fn application_context_body(source: &str, value: &str, escaped_bytes_hint: usize) -> String {
-    let mut rendered = String::with_capacity(
-        application_context_envelope_bytes()
-            .saturating_add(source.len())
-            .saturating_add(escaped_bytes_hint),
-    );
-    rendered.push_str(APPLICATION_CONTEXT_OPEN);
-    rendered.push_str(source);
-    rendered.push_str(APPLICATION_CONTEXT_BODY_START);
-    Escaping::Text.push(&mut rendered, value);
-    rendered.push_str(APPLICATION_CONTEXT_CLOSE);
-    rendered
 }

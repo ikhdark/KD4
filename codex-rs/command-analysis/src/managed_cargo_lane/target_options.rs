@@ -3,11 +3,10 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_shell_command::validation::cargo_option;
-use codex_shell_command::validation::cargo_option_args;
+use codex_shell_command::launch::cargo_option;
+use codex_shell_command::launch::cargo_option_args;
 
 use super::cargo_command::cargo_builtin;
-use super::rejection::rejected;
 
 pub(super) struct TargetOptions<'a> {
     pub(super) cwd: PathBuf,
@@ -47,7 +46,7 @@ pub(super) fn read_target_options<'a>(
         let mut value = || {
             inline
                 .or_else(|| tokens.next().map(|(_, value)| value.as_str()))
-                .ok_or_else(|| rejected("A target-affecting Cargo option has no value."))
+                .ok_or_else(|| "A target-affecting Cargo option has no value.".to_owned())
         };
         match key {
             "--target-dir" => target = Some(value()?.to_string()),

@@ -75,10 +75,6 @@ where
 /// Captures a user's answer to a request_user_input question.
 pub struct ToolRequestUserInputAnswer {
     pub answers: Vec<String>,
-    /// Zero-based index of an actual displayed choice, never of typed Other text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub selected_option_index: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -87,11 +83,11 @@ pub struct ToolRequestUserInputAnswer {
 /// Response payload mapping question ids to answers.
 pub struct ToolRequestUserInputResponse {
     pub answers: HashMap<String, ToolRequestUserInputAnswer>,
-    /// Legacy interruption flag, also a veto on accepting a modern answer.
+    /// Whether the prompt was interrupted; also a veto on accepting an answer.
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub interrupted: bool,
-    /// Absent or null for legacy clients. An interrupted or transport-error
+    /// Optional; the answers alone decide without it. An interrupted or transport-error
     /// disposition is treated as an interruption even if the flag is false.
     /// An answered disposition with the flag set is treated as interrupted,
     /// not accepted. Timeout, skip and transport failure never imply approval.

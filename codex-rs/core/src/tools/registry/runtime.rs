@@ -94,12 +94,10 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         false
     }
 
-    fn cancellation_recovery(
-        &self,
-        result: Option<&Value>,
-        error: Option<&str>,
-    ) -> crate::tools::context::ToolEffectRecovery {
-        crate::tools::context::ToolEffectRecovery::unknown(result, error)
+    /// The next step after a cancellation, when the `result` that still arrived states every effect
+    /// of the call. Only a runtime that finishes its commit before it answers can say so.
+    fn reported_effects_action(&self, _result: &Value) -> Option<&'static str> {
+        None
     }
 
     fn terminal_failure_reuse(&self) -> TerminalFailureReuse {
@@ -163,6 +161,13 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
     /// Unknown runtimes remain exclusive; aliases inherit their runtime.
     fn permits_shared_workspace_observation(&self, _payload: &ToolPayload) -> bool {
         false
+    }
+
+    /// Whether this payload only asks for something. Such a call changes nothing and can be
+    /// repeated whatever became of it. That includes waits and status requests, which need no share
+    /// of the workspace. Never taken from what an external tool says about itself.
+    fn only_observes(&self, payload: &ToolPayload) -> bool {
+        self.permits_shared_workspace_observation(payload)
     }
 
     /// Trusted passive runtimes neither read nor mutate the workspace and need

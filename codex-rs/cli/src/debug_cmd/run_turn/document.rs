@@ -328,7 +328,7 @@ impl Observed {
                 "fired": diagnostics(&["steering"]),
                 "notices": self.notices,
             },
-            "gates": diagnostics(&["terminal_generation", "terminal_tool_call_refused", "cargo_admission"]),
+            "gates": diagnostics(&["terminal_generation", "terminal_tool_call_refused"]),
             "relief": diagnostics(&["context_pressure_relief", "context_relief_outcome"]),
             "warnings": self.warnings,
             "answers": self.answers,

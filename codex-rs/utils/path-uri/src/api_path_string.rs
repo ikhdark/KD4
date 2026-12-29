@@ -13,8 +13,8 @@ use std::path::Path;
 use thiserror::Error;
 use ts_rs::TS;
 
-/// A UTF-8 path for preserving raw path compatibility at the app-server API
-/// boundary while Codex migrates to [`PathUri`].
+/// A path as app-server clients send and read it: plain native text such as
+/// `C:\src`, where KD4 itself works with [`PathUri`].
 ///
 /// Supports storing arbitrary strings read from the API and converting to and
 /// from [`PathUri`] using an explicitly selected native path convention.
@@ -36,10 +36,10 @@ use ts_rs::TS;
 /// rather than assigning it to a field that expects a file URI.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, TS)]
 #[serde(transparent)]
-#[ts(type = "string")]
-pub struct LegacyAppPathString(String);
+#[ts(type = "string", rename = "LegacyAppPathString")]
+pub struct ApiPathString(String);
 
-impl LegacyAppPathString {
+impl ApiPathString {
     /// Preserves path text without interpreting it using the current host.
     pub fn from_path(path: &Path) -> Self {
         Self(path.to_string_lossy().into_owned())
@@ -60,14 +60,14 @@ impl LegacyAppPathString {
     pub fn from_path_uri(
         path: &PathUri,
         convention: PathConvention,
-    ) -> Result<Self, LegacyAppPathStringError> {
+    ) -> Result<Self, ApiPathStringError> {
         if let Some(opaque) = path.decode_opaque_path() {
             if opaque.convention() == Some(convention)
                 && let Some(rendered) = render_opaque_fallback(opaque)
             {
                 return Ok(Self(rendered));
             }
-            return Err(LegacyAppPathStringError::OpaqueFallback {
+            return Err(ApiPathStringError::OpaqueFallback {
                 path: path.to_string(),
             });
         }
@@ -79,9 +79,9 @@ impl LegacyAppPathString {
     pub fn to_path_uri(
         &self,
         convention: PathConvention,
-    ) -> Result<PathUri, LegacyAppPathStringError> {
+    ) -> Result<PathUri, ApiPathStringError> {
         PathUri::from_absolute_native_path(&self.0, convention).ok_or_else(|| {
-            LegacyAppPathStringError::InvalidNativePath {
+            ApiPathStringError::InvalidNativePath {
                 path: self.0.clone(),
                 convention: Some(convention),
             }
@@ -118,30 +118,30 @@ impl LegacyAppPathString {
     }
 }
 
-impl From<AbsolutePathBuf> for LegacyAppPathString {
+impl From<AbsolutePathBuf> for ApiPathString {
     fn from(path: AbsolutePathBuf) -> Self {
         Self::from_abs_path(&path)
     }
 }
 
-impl From<PathUri> for LegacyAppPathString {
+impl From<PathUri> for ApiPathString {
     fn from(path: PathUri) -> Self {
         Self(path.inferred_native_path_string())
     }
 }
 
-impl TryFrom<LegacyAppPathString> for PathUri {
-    type Error = LegacyAppPathStringError;
+impl TryFrom<ApiPathString> for PathUri {
+    type Error = ApiPathStringError;
 
-    fn try_from(path: LegacyAppPathString) -> Result<Self, Self::Error> {
+    fn try_from(path: ApiPathString) -> Result<Self, Self::Error> {
         let Some(convention) = path.infer_absolute_path_convention() else {
-            return Err(LegacyAppPathStringError::InvalidNativePath {
+            return Err(ApiPathStringError::InvalidNativePath {
                 path: path.0,
                 convention: None,
             });
         };
         PathUri::from_absolute_native_path(path.as_str(), convention).ok_or({
-            LegacyAppPathStringError::InvalidNativePath {
+            ApiPathStringError::InvalidNativePath {
                 path: path.0,
                 convention: Some(convention),
             }
@@ -149,12 +149,12 @@ impl TryFrom<LegacyAppPathString> for PathUri {
     }
 }
 
-impl TryFrom<LegacyAppPathString> for AbsolutePathBuf {
-    type Error = LegacyAppPathStringError;
+impl TryFrom<ApiPathString> for AbsolutePathBuf {
+    type Error = ApiPathStringError;
 
-    fn try_from(path: LegacyAppPathString) -> Result<Self, Self::Error> {
+    fn try_from(path: ApiPathString) -> Result<Self, Self::Error> {
         AbsolutePathBuf::from_absolute_path_checked(path.as_str()).map_err(|_| {
-            LegacyAppPathStringError::InvalidNativePath {
+            ApiPathStringError::InvalidNativePath {
                 path: path.0,
                 convention: None,
             }
@@ -183,20 +183,20 @@ fn render_opaque_fallback(path: OpaquePath) -> Option<String> {
 fn render_ordinary_path(
     path: &PathUri,
     convention: PathConvention,
-) -> Result<String, LegacyAppPathStringError> {
+) -> Result<String, ApiPathStringError> {
     match convention {
         PathConvention::Posix => render_posix_path(path),
         PathConvention::Windows => render_windows_path(path),
     }
 }
 
-impl fmt::Display for LegacyAppPathString {
+impl fmt::Display for ApiPathString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl Serialize for LegacyAppPathString {
+impl Serialize for ApiPathString {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -205,8 +205,9 @@ impl Serialize for LegacyAppPathString {
     }
 }
 
-impl JsonSchema for LegacyAppPathString {
+impl JsonSchema for ApiPathString {
     fn schema_name() -> String {
+        // Name in the published protocol files.
         "LegacyAppPathString".to_string()
     }
 
@@ -215,7 +216,7 @@ impl JsonSchema for LegacyAppPathString {
     }
 }
 
-fn render_posix_path(path: &PathUri) -> Result<String, LegacyAppPathStringError> {
+fn render_posix_path(path: &PathUri) -> Result<String, ApiPathStringError> {
     let url = &path.0;
     // POSIX file paths do not have a UNC authority, so `file://server/share`
     // cannot be represented as `/share` without losing the server identity.
@@ -233,7 +234,7 @@ fn render_posix_path(path: &PathUri) -> Result<String, LegacyAppPathStringError>
     Ok(rendered)
 }
 
-fn render_windows_path(path: &PathUri) -> Result<String, LegacyAppPathStringError> {
+fn render_windows_path(path: &PathUri) -> Result<String, ApiPathStringError> {
     let url = &path.0;
     let host = url.host_str();
     let mut segments = path_segments(url);
@@ -292,15 +293,15 @@ fn append_native_segment(rendered: &mut String, segment: &str) {
     }
 }
 
-fn incompatible_convention(path: &PathUri, convention: PathConvention) -> LegacyAppPathStringError {
-    LegacyAppPathStringError::IncompatibleConvention {
+fn incompatible_convention(path: &PathUri, convention: PathConvention) -> ApiPathStringError {
+    ApiPathStringError::IncompatibleConvention {
         path: path.to_string(),
         convention,
     }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum LegacyAppPathStringError {
+pub enum ApiPathStringError {
     #[error("opaque fallback path URI `{path}` cannot be recovered as a native path")]
     OpaqueFallback { path: String },
     #[error("path URI `{path}` cannot be rendered using {convention} path syntax")]

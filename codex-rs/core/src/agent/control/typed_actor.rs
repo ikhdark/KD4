@@ -1,58 +1,14 @@
 use super::*;
-use codex_protocol::protocol::RolloutItem;
 
 const TYPED_ACTOR_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl AgentControl {
-    /// Mirror child admission facts into the owning root rollout. The caller
-    /// holds the shared budget's checkpoint guard through local and root writes.
-    /// Root callers persist their own context and need no second checkpoint.
-    /// Neither does a child that outlives its root turn: that turn is not resumed,
-    /// and the next one starts its own budget. The child's own record is enough.
-    pub(crate) async fn persist_root_validation_checkpoint(
-        &self,
-        turn: &crate::session::turn_context::TurnContext,
-    ) -> Result<(), String> {
-        if !turn.session_source.is_non_root_agent() {
-            return Ok(());
-        }
-        let root_id = ThreadId::from_string(&turn.validation_root_turn.0)
-            .map_err(|error| format!("invalid validation root thread: {error}"))?;
-        let manager = self.upgrade().map_err(|error| error.to_string())?;
-        let root = manager.get_thread(root_id).await
-            .map_err(|error| format!("validation root is unavailable: {error}"))?;
-        let session = &root.codex.session;
-        // Serialize with turn installation, but never hold active_turn across
-        // storage I/O: interruption and terminal cleanup must remain available.
-        let _start_guard = session.task_start_gate.acquire().await
-            .map_err(|_| "validation root turn admission is closed".to_string())?;
-        let owner = async || {
-            let active = session.active_turn.lock().await;
-            active.as_ref().and_then(|active| active.task.as_ref())
-                .map(|task| &task.turn_context)
-                .filter(|root| root.validation_root_turn == turn.validation_root_turn
-                    && Arc::ptr_eq(&root.full_suite_budget, &turn.full_suite_budget))
-                .cloned()
-        };
-        let Some(root_turn) = owner().await else {
-            return Ok(());
-        };
-        let item = root_turn.to_turn_context_item_async().await;
-        if !owner().await.is_some_and(|current| Arc::ptr_eq(&current, &root_turn)) {
-            return Ok(());
-        }
-        session.persist_rollout_items_then_sync(&[RolloutItem::TurnContext(item)]).await
-            .map_err(|error| format!("failed to checkpoint root validation admissions: {error}"))
-    }
-
-    /// The scope, mode and exact shared budget of the turn this tree's root is
-    /// running now, for a non-root agent whose captured scope names that root.
-    /// `None` without such an active root turn. The caller decides whether its
-    /// turn may act for it; this never mints a scope or budget.
-    pub(crate) async fn current_root_validation_context(
+    /// The turn that this tree's root is running now, for a non-root agent whose captured
+    /// work belongs to that root. The caller decides whether its turn may act for it.
+    pub(crate) async fn current_root_turn(
         &self,
         captured: &(String, String),
-    ) -> Option<super::super::task_coordinator::ValidationTurnContext> {
+    ) -> Option<(String, String)> {
         let root_id = ThreadId::from(self.session_id);
         if root_id.to_string() != captured.0 {
             return None;
@@ -63,11 +19,7 @@ impl AgentControl {
         let root_turn = &active.as_ref()?.task.as_ref()?.turn_context;
         (root_turn.validation_root_turn.0 == captured.0
             && !root_turn.session_source.is_non_root_agent())
-        .then(|| super::super::task_coordinator::ValidationTurnContext {
-            scope: root_turn.validation_root_turn.clone(),
-            mode: root_turn.validation_mode,
-            budget: Arc::clone(&root_turn.full_suite_budget),
-        })
+        .then(|| root_turn.validation_root_turn.clone())
     }
 
     /// Heartbeats a bound typed agent for as long as this loaded runtime lives. A finished turn

@@ -6,8 +6,7 @@ use crate::tools::sandboxing::ExecApprovalRequirement;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::FileSystemSandboxPolicy;
-use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::ApiPathString;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -20,22 +19,15 @@ pub(crate) struct ApplyPatchRuntimeInvocation {
 
 pub(crate) fn assess_apply_patch(
     turn_context: &TurnContext,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
     action: ApplyPatchAction,
 ) -> Result<ApplyPatchRuntimeInvocation, FunctionCallError> {
-    match assess_patch_safety(
-        &action,
-        turn_context.approval_policy.value(),
-        &turn_context.permission_profile(),
-        file_system_sandbox_policy,
-        &action.cwd,
-    ) {
+    match assess_patch_safety(&action, turn_context.approval_policy.value()) {
         SafetyCheck::AutoApprove => {
             Ok(ApplyPatchRuntimeInvocation {
                 action,
                 auto_approved: true,
                 exec_approval_requirement: ExecApprovalRequirement::Skip {
-                    bypass_sandbox: false,
+                    explicitly_allowed: false,
                     proposed_execpolicy_amendment: None,
                 },
             })
@@ -93,7 +85,7 @@ pub(crate) fn convert_apply_patch_to_protocol(
                     .as_ref()
                     .zip(display_path.as_deref())
                     .filter(|(uri, display)| {
-                        LegacyAppPathString::from_path(display)
+                        ApiPathString::from_path(display)
                             .to_inferred_path_uri()
                             .as_ref()
                             != Some(*uri)
@@ -106,8 +98,6 @@ pub(crate) fn convert_apply_patch_to_protocol(
                 }
             }
         };
-        // TODO(anp): Carry PathUri through patch protocol events once app-server and rollout
-        // compatibility no longer require path-flavored strings.
         result.insert(path.to_path_buf(), protocol_change);
     }
     result

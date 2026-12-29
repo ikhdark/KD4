@@ -150,8 +150,6 @@ impl RetirementCause {
 
 struct RetainedPatch {
     patch: String,
-    environment_id: String,
-    environment_instance: String,
     cwd: PathUri,
     hook_recovery: Option<(String, Value)>,
 }
@@ -159,8 +157,6 @@ struct RetainedPatch {
 pub(in crate::tools::handlers) struct PreparedRetry {
     pub(in crate::tools::handlers) id: String,
     pub(in crate::tools::handlers) args: ApplyPatchArgs,
-    pub(in crate::tools::handlers) environment_id: String,
-    pub(in crate::tools::handlers) environment_instance: String,
     pub(in crate::tools::handlers) cwd: PathUri,
 }
 
@@ -315,8 +311,6 @@ impl RetainedPatches {
         let saved = self.take(id)?;
         let receipt = self.retain(
             patch,
-            &saved.environment_id,
-            &saved.environment_instance,
             &saved.cwd,
             &Default::default(),
             None,
@@ -388,8 +382,6 @@ impl RetainedPatches {
         Ok(PreparedRetry {
             id,
             args,
-            environment_id: saved.environment_id.clone(),
-            environment_instance: saved.environment_instance.clone(),
             cwd: saved.cwd.clone(),
         })
     }
@@ -431,8 +423,6 @@ impl RetainedPatches {
     pub(in crate::tools::handlers) fn retain(
         &mut self,
         patch: &str,
-        environment_id: &str,
-        environment_instance: &str,
         cwd: &PathUri,
         committed: &AppliedPatchDelta,
         observed_source: Option<Value>,
@@ -497,8 +487,6 @@ impl RetainedPatches {
             id.clone(),
             RetainedPatch {
                 patch,
-                environment_id: environment_id.into(),
-                environment_instance: environment_instance.into(),
                 cwd: cwd.clone(),
                 hook_recovery: None,
             },
@@ -564,32 +552,22 @@ fn render_patch(hunks: &[Hunk], guards: &[FileRevisionGuard]) -> String {
                         Some(context) => append_patch_line(&mut text, CHANGE_CONTEXT_MARKER, context),
                         None => text.push_str(&format!("{EMPTY_CHANGE_CONTEXT_MARKER}\n")),
                     }
-                    if chunk.line_kinds.is_empty() {
-                        // Legacy programmatic chunks have no marker provenance.
-                        for line in &chunk.old_lines {
-                            append_patch_line(&mut text, "-", line);
-                        }
-                        for line in &chunk.new_lines {
-                            append_patch_line(&mut text, "+", line);
-                        }
-                    } else {
-                        let (mut old, mut new) = (0, 0);
-                        for kind in &chunk.line_kinds {
-                            match kind {
-                                UpdateLineKind::Context | UpdateLineKind::BareBlank => {
-                                    let prefix = if *kind == UpdateLineKind::BareBlank { "" } else { " " };
-                                    append_patch_line(&mut text, prefix, &chunk.old_lines[old]);
-                                    old += 1;
-                                    new += 1;
-                                }
-                                UpdateLineKind::Remove => {
-                                    append_patch_line(&mut text, "-", &chunk.old_lines[old]);
-                                    old += 1;
-                                }
-                                UpdateLineKind::Add => {
-                                    append_patch_line(&mut text, "+", &chunk.new_lines[new]);
-                                    new += 1;
-                                }
+                    let (mut old, mut new) = (0, 0);
+                    for kind in &chunk.line_kinds {
+                        match kind {
+                            UpdateLineKind::Context | UpdateLineKind::BareBlank => {
+                                let prefix = if *kind == UpdateLineKind::BareBlank { "" } else { " " };
+                                append_patch_line(&mut text, prefix, &chunk.old_lines[old]);
+                                old += 1;
+                                new += 1;
+                            }
+                            UpdateLineKind::Remove => {
+                                append_patch_line(&mut text, "-", &chunk.old_lines[old]);
+                                old += 1;
+                            }
+                            UpdateLineKind::Add => {
+                                append_patch_line(&mut text, "+", &chunk.new_lines[new]);
+                                new += 1;
                             }
                         }
                     }

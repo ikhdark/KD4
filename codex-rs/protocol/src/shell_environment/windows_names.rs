@@ -1,34 +1,23 @@
 //! Compares environment variable names the way Windows does.
 
-#[cfg(windows)]
 use std::cmp::Ordering;
-#[cfg(windows)]
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-#[cfg(windows)]
 use std::ffi::OsStr;
-#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
 /// Apply an explicit overlay after an earlier environment layer.
 /// Windows names use ordinal case-insensitive identity. Within a layer, the
 /// lexicographically last spelling wins; across layers, the overlay wins.
-/// On other platforms, case-distinct names remain independent.
 pub fn apply_env_overlay(env: &mut HashMap<String, String>, overlay: HashMap<String, String>) {
-    #[cfg(windows)]
-    {
-        *env = WindowsEnvironment::from_layer(std::mem::take(env))
-            .with_overlay(overlay)
-            .into_map();
-    }
-    #[cfg(not(windows))]
-    env.extend(overlay);
+    *env = WindowsEnvironment::from_layer(std::mem::take(env))
+        .with_overlay(overlay)
+        .into_map();
 }
 
 /// Runtime defaults and reserved names are case-insensitive. Match native
 /// Windows identity even when a caller supplies a non-ASCII spelling.
 pub fn env_name_eq_ignore_case(left: &str, right: &str) -> bool {
-    #[cfg(windows)]
     if !left.is_ascii() || !right.is_ascii() {
         return WindowsEnvironmentKey::new(left.as_ref()) == WindowsEnvironmentKey::new(right.as_ref());
     }
@@ -37,10 +26,8 @@ pub fn env_name_eq_ignore_case(left: &str, right: &str) -> bool {
 
 /// The identity of a Windows environment name, with its UTF-16 representation
 /// prepared once for ordered lookups.
-#[cfg(windows)]
 pub struct WindowsEnvironmentKey(Vec<u16>);
 
-#[cfg(windows)]
 impl WindowsEnvironmentKey {
     pub fn new(name: &OsStr) -> Self {
         Self(name.encode_wide().collect())
@@ -51,7 +38,6 @@ impl WindowsEnvironmentKey {
     }
 }
 
-#[cfg(windows)]
 impl Ord for WindowsEnvironmentKey {
     fn cmp(&self, other: &Self) -> Ordering {
         let (left, right) = (&self.0, &other.0);
@@ -82,28 +68,23 @@ impl Ord for WindowsEnvironmentKey {
     }
 }
 
-#[cfg(windows)]
 impl PartialOrd for WindowsEnvironmentKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(windows)]
 impl PartialEq for WindowsEnvironmentKey {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-#[cfg(windows)]
 impl Eq for WindowsEnvironmentKey {}
 
-#[cfg(windows)]
 #[derive(Default)]
 pub(super) struct WindowsEnvironment(BTreeMap<WindowsEnvironmentKey, (String, String)>);
 
-#[cfg(windows)]
 impl WindowsEnvironment {
     pub(super) fn from_layer(layer: impl IntoIterator<Item = (String, String)>) -> Self {
         Self::from_filtered_layer(layer, |_| true)
@@ -146,10 +127,6 @@ impl WindowsEnvironment {
     pub(super) fn contains_key(&self, key: &str) -> bool {
         self.0
             .contains_key(&WindowsEnvironmentKey::new(key.as_ref()))
-    }
-
-    pub(super) fn remove(&mut self, key: &str) {
-        self.0.remove(&WindowsEnvironmentKey::new(key.as_ref()));
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {

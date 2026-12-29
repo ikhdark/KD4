@@ -4,16 +4,16 @@ use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AttemptId;
 use codex_protocol::AgentPath;
+use codex_protocol::ThreadId;
 use codex_protocol::items::SubAgentActivityItem;
 use codex_protocol::protocol::SubAgentActivityKind;
 
-use crate::agent::control::LiveAgent;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::handlers::multi_agents_v2::emit_sub_agent_activity;
 
 pub(super) struct StartedWorker<'a> {
-    pub(super) agent: LiveAgent,
+    pub(super) thread_id: ThreadId,
     pub(super) agent_path: &'a AgentPath,
     pub(super) assignment_id: AssignmentId,
     pub(super) attempt_id: AttemptId,
@@ -22,15 +22,13 @@ pub(super) struct StartedWorker<'a> {
     pub(super) coverage_id: &'a str,
 }
 
-/// Returns the worker's nickname, if it has one.
 pub(super) async fn record_started_worker(
     session: &Session,
     turn: &TurnContext,
     call_id: &str,
     started: StartedWorker<'_>,
-) -> Option<String> {
-    let StartedWorker { agent, agent_path, assignment_id, attempt_id, assignment_kind, dispatch_id, coverage_id } = started;
-    let new_thread_id = agent.thread_id;
+) {
+    let StartedWorker { thread_id: new_thread_id, agent_path, assignment_id, attempt_id, assignment_kind, dispatch_id, coverage_id } = started;
     if turn.turn_timing_state.runtime_async_observations_enabled() {
         turn.turn_timing_state.observe_runtime_queued("agent_spawned", call_id, serde_json::json!({
             "parent_thread_id":session.thread_id, "parent_turn_id":turn.sub_id,
@@ -42,15 +40,6 @@ pub(super) async fn record_started_worker(
     if assignment_kind == AssignmentKind::ScopedWrite {
         crate::session::candidate::track(turn, assignment_id, attempt_id);
     }
-    let agent_snapshot = session
-        .services
-        .agent_control
-        .get_agent_config_snapshot(new_thread_id)
-        .await;
-    let nickname = agent_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.session_source.get_nickname())
-        .or(agent.metadata.agent_nickname);
     emit_sub_agent_activity(
         session,
         turn,
@@ -67,5 +56,4 @@ pub(super) async fn record_started_worker(
         /*inc*/ 1,
         &[("assignment_kind", assignment_kind.as_str()), ("version", "v2")],
     );
-    nickname
 }

@@ -14,9 +14,7 @@ use ts_rs::TS;
 
 use crate::SessionId;
 use crate::ThreadId;
-use crate::capabilities::SelectedCapabilityRoot;
 use crate::dynamic_tools::DynamicToolSpec;
-use crate::default_instructions::BaseInstructions;
 
 pub use configured_event::SessionConfiguredEvent;
 pub use initial_history::DiagnosticOrigin;
@@ -59,15 +57,13 @@ pub struct SessionBuildInfo {
     pub profile: String,
     pub built: String,
     /// SHA-256 of the running executable; the fields above cannot tell two
-    /// dirty builds of one commit apart. Absent in older rollouts.
+    /// dirty builds of one commit apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub executable_sha256: Option<String>,
-    /// Measurement names bind estimator and representation scope. Missing in
-    /// older rollouts means unknown, not compatible with the current estimator.
+    /// Measurement names bind estimator and representation scope.
     /// Compare ratios only within matching estimator AND scope; provider usage
     /// is not a local token estimate.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub token_accounting: BTreeMap<String, SessionTokenMeasurement>,
 }
 
@@ -79,9 +75,7 @@ pub struct SessionTokenMeasurement {
 
 /// SessionMeta contains session-level data that doesn't correspond to a specific turn.
 ///
-/// NOTE: There used to be an `instructions` field here, which stored user_instructions, but we
-/// now save that on TurnContext. base_instructions stores the base instructions for the session,
-/// and should be used when there is no config override.
+/// User instructions are recorded on TurnContext.
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
 pub struct SessionMeta {
     pub session_id: SessionId,
@@ -94,8 +88,7 @@ pub struct SessionMeta {
     pub cwd: PathBuf,
     pub originator: String,
     pub cli_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness_build: Option<SessionBuildInfo>,
+    pub harness_build: SessionBuildInfo,
     pub source: SessionSource,
     /// Optional analytics source classification for this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,50 +102,11 @@ pub struct SessionMeta {
     /// Optional canonical agent path assigned to an AgentControl-spawned sub-agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_path: Option<String>,
-    pub model_provider: Option<String>,
-    /// base_instructions for the session. This *should* always be present when creating a new session,
-    /// but may be missing for older sessions. If not present, fall back to rendering the base_instructions
-    /// from ModelsManager.
-    pub base_instructions: Option<BaseInstructions>,
-    #[serde(
-        default,
-        deserialize_with = "crate::dynamic_tools::deserialize_dynamic_tool_specs",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
-    /// Capability roots selected for this thread by the hosting platform.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub selected_capability_roots: Vec<SelectedCapabilityRoot>,
-    /// Initial context-window identity for consumers that tail rollout JSONL before compaction.
+    pub model_provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<SessionContextWindow>,
-}
-
-impl Default for SessionMeta {
-    fn default() -> Self {
-        let id = ThreadId::default();
-        SessionMeta {
-            session_id: id.into(),
-            id,
-            forked_from_id: None,
-            parent_thread_id: None,
-            timestamp: String::new(),
-            cwd: PathBuf::new(),
-            originator: String::new(),
-            cli_version: String::new(),
-            harness_build: None,
-            source: SessionSource::default(),
-            thread_source: None,
-            agent_nickname: None,
-            agent_role: None,
-            agent_path: None,
-            model_provider: None,
-            base_instructions: None,
-            dynamic_tools: None,
-            selected_capability_roots: Vec::new(),
-            context_window: None,
-        }
-    }
+    pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
+    /// Initial context-window identity for consumers that tail rollout JSONL before compaction.
+    pub context_window: SessionContextWindow,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema, TS)]

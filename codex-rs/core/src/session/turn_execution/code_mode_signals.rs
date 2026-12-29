@@ -24,7 +24,6 @@ use super::response_settlement::dispatch_failure_fingerprint;
 use super::response_settlement::dispatch_failure_value;
 use super::tool_outcomes::sampling_plan;
 use super::tool_outcomes::unstructured_failure_recovery;
-use super::tool_outcomes::validation_failure_excerpt;
 use super::tool_outcomes::value_evidence_identity;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::ToolOutputOutcomeContext;
@@ -71,7 +70,6 @@ impl SamplingRequestSignalCollector {
         let structured_action =
             structured_action_identity_from_canonical(tool_name, payload, &canonical);
         if outcome.is_failure_evidence() {
-            outcome.validation_failure_excerpt = validation_failure_excerpt(result);
             outcome.failure_recovery = dispatch_failure_value(settlement, None).or(outcome.failure_recovery);
             let own = dispatch_failure_fingerprint(settlement, call_id).unwrap_or_else(|| {
                 format!("code_mode.unclassified_instance.{}.{ordinal}", call_id.unwrap_or(cell_id))
@@ -95,7 +93,6 @@ impl SamplingRequestSignalCollector {
         outcome.scoped_wait_recovery = scoped_wait_recovery;
         outcome.code_mode_cell_id = Some(cell_id.to_string());
         let semantics = self.runtime_semantics(tool_name);
-        let validation = Self::validation_semantics(semantics, &canonical.value);
         let evidence_identity = outcome
             .observation_identity()
             .or_else(|| value_evidence_identity(result));
@@ -118,7 +115,7 @@ impl SamplingRequestSignalCollector {
         if let Some(call_id) = call_id {
             state.register_call_ordinal(call_id, ordinal);
         }
-        state.register_tool_action(ordinal, tool_name, &canonical.value, semantics, validation);
+        state.register_tool_action(ordinal, tool_name, &canonical.value, semantics);
         if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
             state.dependency_wait_ordinals.insert(ordinal);
         }
@@ -175,14 +172,11 @@ impl SamplingRequestSignalCollector {
     ) {
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
         let mut outcome =
-            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure, None);
+            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure);
         outcome.scoped_wait_recovery = scoped_wait_recovery;
-        let canonical = payload.map(canonical_tool_action);
-        let structured_action = payload
-            .zip(canonical.as_ref())
-            .and_then(|(payload, canonical)| {
-                structured_action_identity_from_canonical(tool_name, payload, canonical)
-            });
+        let structured_action = payload.and_then(|payload| {
+            structured_action_identity_from_canonical(tool_name, payload, &canonical_tool_action(payload))
+        });
         let failure_fingerprint = dispatch_failure_fingerprint(settlement, Some(call_id))
             .unwrap_or_else(|| format!("code_mode.unclassified_instance.{call_id}"));
         let owner_failure = dispatch_failure_value(settlement, failure);
@@ -199,10 +193,6 @@ impl SamplingRequestSignalCollector {
         outcome.nested_in_code_mode = true;
         outcome.code_mode_cell_id = Some(cell_id.to_string());
         let semantics = self.runtime_semantics(tool_name);
-        let validation = canonical
-            .as_ref()
-            .map(|canonical| Self::validation_semantics(semantics, &canonical.value))
-            .unwrap_or_default();
         let mutation = payload.is_some() && semantics.mutation;
         let coordination = payload.is_some() && semantics.coordination;
         let mut state = self
@@ -211,17 +201,8 @@ impl SamplingRequestSignalCollector {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.code_mode_nested_tool_count = state.code_mode_nested_tool_count.saturating_add(1);
         state.saw_artifact_read |= tool_name_matches(tool_name, "read_tool_output");
-        state.saw_validation |= validation;
         state.saw_mutation |= mutation;
         state.saw_coordination |= coordination;
-        if semantics.native_command
-            && let Some(canonical) = canonical.as_ref()
-        {
-            state.record_validation_check(ordinal, tool_name, &canonical.value);
-        }
-        // As in `record_failure`: a nested handler error has no native
-        // execution result, so it is a tool failure, not a failed check.
-        state.validation_ordinals.remove(&ordinal);
         state.accumulate_code_mode_source_dependencies(cell_id, source_dependencies);
         state.outcomes.push(outcome);
         if let Some(structured_action) = structured_action {

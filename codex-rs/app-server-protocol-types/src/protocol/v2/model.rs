@@ -10,8 +10,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
-pub use turn_notices::ModelRerouteReason;
-pub use turn_notices::ModelReroutedNotification;
 pub use turn_notices::ModelSafetyBufferingUpdatedNotification;
 pub use turn_notices::ModelVerification;
 pub use turn_notices::ModelVerificationNotification;
@@ -135,9 +133,6 @@ pub struct Model {
     pub input_modalities: Vec<InputModality>,
     #[serde(default)]
     pub supports_personality: bool,
-    /// Deprecated: use `serviceTiers` instead.
-    #[serde(default)]
-    pub additional_speed_tiers: Vec<String>,
     #[serde(default)]
     pub service_tiers: Vec<ModelServiceTier>,
     /// Catalog default service tier id for this model, when one is configured.
@@ -152,9 +147,7 @@ pub struct Model {
 #[ts(export_to = "v2/")]
 pub struct ModelUpgradeInfo {
     pub model: String,
-    pub upgrade_copy: Option<String>,
-    pub model_link: Option<String>,
-    pub migration_markdown: Option<String>,
+    pub migration_markdown: String,
     /// Scheduled retirement time in Unix seconds.
     #[serde(default)]
     #[ts(type = "number | null")]

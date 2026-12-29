@@ -24,14 +24,12 @@ struct TimeoutCatalogKey {
     mcp_runtime: Weak<crate::session::McpRuntimeSnapshot>,
     mcp_tool_revision: Option<u64>,
     router: Option<Weak<crate::tools::router::ToolRouter>>,
-    terminal_poll_ms: u64,
 }
 
 impl TimeoutCatalogKey {
     pub(super) fn matches(&self, other: &Self) -> bool {
         self.mcp_runtime.ptr_eq(&other.mcp_runtime)
             && self.mcp_tool_revision == other.mcp_tool_revision
-            && self.terminal_poll_ms == other.terminal_poll_ms
             && match (&self.router, &other.router) {
                 (Some(left), Some(right)) => left.ptr_eq(right),
                 (None, None) => true,
@@ -48,10 +46,7 @@ fn extended_nested_tool_timeout_ms(tool_timeout_ms: u64) -> u64 {
     codex_code_mode::tool_owned_timeout_with_grace(tool_timeout_ms)
 }
 
-fn nested_tool_timeout_override(
-    tool: &codex_code_mode::ToolDefinition,
-    terminal_poll_ms: u64,
-) -> Option<u64> {
+fn nested_tool_timeout_override(tool: &codex_code_mode::ToolDefinition) -> Option<u64> {
     let name = tool.input_schema.as_ref()?
         .get(codex_code_mode::ToolDefinition::NATIVE_OWNER_KEY)?.as_str()?;
     if tool.tool_name.namespace.is_some() || tool.tool_name.name != name {
@@ -59,9 +54,7 @@ fn nested_tool_timeout_override(
     }
     let timeout_ms = match name {
         name if codex_code_mode::is_command_launch_name(name) => crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
-        "manage_process" => terminal_poll_ms,
-        // A status watch adds its requested notification period to this allowance.
-        "inspect_git" => codex_git_utils::WATCH_CAPTURE_ALLOWANCE.as_millis() as u64,
+        "manage_process" => crate::unified_exec::MAX_BACKGROUND_TERMINAL_TIMEOUT_MS,
         "inspect_files" => crate::tools::handlers::FILE_SEARCH_TIMEOUT.as_millis() as u64,
         _ => return None,
     };
@@ -102,7 +95,7 @@ impl CodeModeExecuteHandler {
             let mut nested_tool_specs = direct_nested_tool_specs;
             // Deferred tools stay out of the model-visible `exec` description, but
             // code running inside the isolate can discover and invoke them through
-            // `ALL_TOOLS`. Cache the complete runtime registry once per handler so
+            // `ALL_TOOL_NAMES`. Cache the complete runtime registry once per handler so
             // every cell does not rebuild it from cloned tool specs.
             nested_tool_specs.extend(deferred_nested_tool_specs);
             // Keep multi-member namespace expansion and sorting with the shared
@@ -128,23 +121,8 @@ impl CodeModeExecuteHandler {
                 }
                 definition.output_schema = None;
                 // Send only the producer-owned metadata the host consumes, not
-                // the schema trees already rendered into the description. The
-                // native read capability must survive that projection; hosts use
-                // it to avoid preview custody without probing an older producer.
-                let mut metadata = runtime_metadata.remove(&definition.tool_name);
-                if let Some(metadata) = &mut metadata
-                    && metadata[codex_code_mode::ToolDefinition::NATIVE_OWNER_KEY] == "read_file"
-                    && definition.input_schema.as_ref().is_some_and(|schema| {
-                        schema
-                            .pointer("/properties/full_snapshot/type")
-                            .and_then(serde_json::Value::as_str)
-                            == Some("boolean")
-                    })
-                {
-                    metadata["properties"] =
-                        serde_json::json!({ "full_snapshot": { "type": "boolean" } });
-                }
-                definition.input_schema = metadata;
+                // the schema trees already rendered into the description.
+                definition.input_schema = runtime_metadata.remove(&definition.tool_name);
             }
             enabled_tools.into()
         });
@@ -167,7 +145,6 @@ impl CodeModeExecuteHandler {
     pub(super) async fn catalog_with_timeouts(
         &self,
         step_context: &crate::session::step_context::StepContext,
-        terminal_poll_ms: u64,
     ) -> Arc<[codex_code_mode::ToolDefinition]> {
         // Keep the per-step MCP snapshot and its auth freshness check authoritative,
         // including the empty projection while discovery or auth is unavailable.
@@ -177,7 +154,6 @@ impl CodeModeExecuteHandler {
             mcp_runtime: Arc::downgrade(&step_context.mcp),
             mcp_tool_revision: (!snapshot.temporarily_unavailable).then_some(snapshot.revision),
             router: router.map(Arc::downgrade),
-            terminal_poll_ms,
         };
         {
             let cached = self
@@ -235,7 +211,7 @@ impl CodeModeExecuteHandler {
                 let owner_manages_deadline = router.is_some_and(|router| {
                     let name = &tool.tool_name;
                     name.name == "wait_agent"
-                        && router.classify_tool_name(&step_context.turn, name)
+                        && router.classify_tool_name(name)
                             == TypedToolClass::AgentCommunication
                 });
                 let mut tool = tool.clone();
@@ -253,7 +229,7 @@ impl CodeModeExecuteHandler {
                     // Web operation plus terminal event settlement.
                     Some(extended_nested_tool_timeout_ms(60_000 + 10_000))
                 } else {
-                    nested_tool_timeout_override(&tool, terminal_poll_ms)
+                    nested_tool_timeout_override(&tool)
                 };
                 tool
             })

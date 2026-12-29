@@ -7,7 +7,6 @@ use codex_protocol::mcp::McpServerInfo;
 use codex_protocol::mcp::Resource;
 use codex_protocol::mcp::ResourceTemplate;
 use codex_protocol::mcp::Tool;
-use codex_protocol::models::PermissionProfile;
 use tokio_util::sync::CancellationToken;
 
 use crate::connection_manager::McpConnectionManager;
@@ -81,9 +80,7 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
         submit_id,
         tx_event,
         cancel_token.clone(),
-        PermissionProfile::default(),
         runtime_context,
-        config.prefix_mcp_tool_names,
         config.client_elicitation_capability.clone(),
         /*supports_openai_form_elicitation*/ false,
         ToolPluginProvenance::for_servers(config, Some(&mcp_servers)).with_workspace_access(workspace_access),

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -21,8 +21,8 @@ const RECEIVER_IDENTITY_CHANGED: &str = "durable mailbox receiver rollout identi
 const HISTORY_BACKFILL_FAILED: &str = "mailbox history backfill failed; using receiver rollout";
 const MAILBOX_PATH_HAS_NO_PARENT: &str = "mailbox path has no parent";
 
-// Includes the bounded live mailbox, the transferred prefix, and dedup IDs for
-// coalesced progress. Refuse new work rather than evict unrecorded envelopes.
+// Includes the bounded live mailbox and the transferred prefix. Refuse new work
+// rather than evict unrecorded envelopes.
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 const STALE_FOLLOWUP_RECORD: &str = "mailbox_stale_followup_ids";
 const STALE_FOLLOWUP_BATCH: usize = 128;
@@ -35,17 +35,12 @@ const MAX_HISTORY_INDEX_DEBT: usize = 1024;
 const MAX_HISTORY_INDEX_WRITE_FAILURES: u8 = 3;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct MailboxSnapshot {
     generation: Uuid,
     pub(super) pending: Vec<InterAgentCommunication>,
-    pub(super) superseded: VecDeque<ResponseItemId>,
     // Host-only metadata; the pending envelope retains its existing wire shape.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) typed_followups: HashMap<ResponseItemId, TypedFollowupAttempt>,
-    // Non-model terminal dispositions are also exact retry fences.
-    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
-    pub(super) stale_followups: HashSet<ResponseItemId>,
 }
 
 impl Default for MailboxSnapshot {
@@ -53,9 +48,7 @@ impl Default for MailboxSnapshot {
         Self {
             generation: Uuid::nil(),
             pending: Vec::new(),
-            superseded: VecDeque::new(),
             typed_followups: HashMap::new(),
-            stale_followups: HashSet::new(),
         }
     }
 }
@@ -88,7 +81,7 @@ pub(super) struct MailboxStorage {
 pub(super) struct MailboxRolloutFacts {
     pub(super) recorded: HashSet<ResponseItemId>,
     // Only one matching native response item with a stamped receiver turn
-    // can confirm typed coverage. Legacy or ambiguous records cannot.
+    // can confirm typed coverage. Ambiguous records cannot.
     pub(super) typed_turns: HashMap<ResponseItemId, Option<String>>,
 }
 
@@ -184,9 +177,6 @@ impl MailboxStorage {
     }
 
     pub(super) async fn has_terminal_identity(&self, id: &ResponseItemId) -> io::Result<bool> {
-        if self.snapshot.stale_followups.contains(id) {
-            return Ok(true);
-        }
         if let Some(index) = &self.history_index {
             if self.history_index_debt.contains(id.as_str()) {
                 return Ok(true);
@@ -323,7 +313,7 @@ impl MailboxStorage {
                     }
                     let terminal_ids = stale_followup_ids(&item, thread)?;
                     for id in terminal_ids {
-                        if pending.contains_key(&id) || self.snapshot.stale_followups.contains(&id) {
+                        if pending.contains_key(&id) {
                             facts.recorded.insert(id.clone());
                         }
                         if index.is_some() && !index_failed.load(Ordering::Relaxed) {
@@ -439,7 +429,7 @@ impl MailboxStorage {
             let bytes = serde_json::to_vec(&next)?;
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SNAPSHOT_BYTES {
                 tracing::warn!(receiver = %id, snapshot_bytes = bytes.len(),
-                    pending_count = next.pending.len(), stale_tombstones = next.stale_followups.len(),
+                    pending_count = next.pending.len(),
                     "durable mailbox snapshot size limit reached");
                 return Err(io::Error::other("durable mailbox storage is full"));
             }
@@ -459,15 +449,8 @@ impl MailboxStorage {
     }
 }
 
-#[cfg(not(windows))]
-fn sync_mailbox_parent(path: &Path) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| io::Error::other(MAILBOX_PATH_HAS_NO_PARENT))?;
-    std::fs::File::open(parent)?.sync_all()
-}
-
 // Match the Windows atomic writer's best-effort directory sync policy. A
 // mailbox retry only repeats this barrier; it must not replace the envelope.
-#[cfg(windows)]
 fn sync_mailbox_parent(path: &Path) -> io::Result<()> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
@@ -560,8 +543,6 @@ fn read_snapshot(path: &Path) -> io::Result<MailboxSnapshot> {
     if snapshot.typed_followups.keys().any(|id| !trigger_ids.contains(id))
         || trigger_ids.iter().any(|id| id.as_str().starts_with(TOOL_MESSAGE_ID_PREFIX)
             && !snapshot.typed_followups.contains_key(*id))
-        || snapshot.pending.iter().any(|mail| mail.id.as_ref().is_some_and(|id|
-            snapshot.stale_followups.contains(id)))
     {
         return Err(io::Error::other("invalid durable follow-up disposition"));
     }

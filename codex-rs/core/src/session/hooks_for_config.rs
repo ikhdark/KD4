@@ -33,12 +33,8 @@ pub(in crate::session) async fn build_hooks_for_config(
     shell: Arc<dyn codex_hooks::HookShell>,
     session_source: &SessionSource,
 ) -> std::result::Result<DiscoveredHooks, tokio::task::JoinError> {
-    // Hooks can launch commands independently of the tool registry.
-    if codex_sandboxing::retrieval_fixture().is_some() {
-        return Ok(DiscoveredHooks(Hooks::new(HooksConfig::default())));
-    }
-    // Opaque command/MCP hooks cannot enforce a worker's source-write contract.
-    // Apply at construction AND refresh, including unbound/CSV subagents.
+    // Opaque command/MCP hooks cannot enforce a worker's source-write contract,
+    // so no worker gets them, neither at construction nor at a refresh.
     if matches!(session_source, SessionSource::SubAgent(_)) {
         tracing::debug!(target: "codex_core::session", "subagent hooks are root-owned; no opaque worker hooks admitted");
         return Ok(DiscoveredHooks(Hooks::new(HooksConfig::default())));

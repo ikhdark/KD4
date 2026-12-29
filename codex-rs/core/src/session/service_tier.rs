@@ -79,7 +79,7 @@ pub(super) fn unsupported_service_tier_warning(
 impl Session {
     /// The current preference, including accepted updates after turn creation.
     /// Workers always read the tree's root preference at each request boundary.
-    /// A tier saved on a worker, including a pin from an older build, is ignored.
+    /// A tier saved on a worker is ignored.
     pub(crate) async fn configured_service_tier(&self) -> Option<String> {
         if let Some(root) = self.root_service_tier_for_worker() {
             return root;

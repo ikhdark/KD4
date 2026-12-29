@@ -6,18 +6,14 @@ use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use codex_agent_task_store::AgentTaskAuthorization;
 use codex_agent_task_store::AttemptState;
-use codex_agent_task_store::SourceWriteOperation;
 use codex_agent_task_store::StoreError;
-use codex_apply_patch::ApplyPatchFileChange;
 use codex_utils_path_uri::PathUri;
 use std::path::Path;
 use std::sync::Arc;
 
 struct AssignmentEndpointCheck {
     path: PathUri,
-    operation: SourceWriteOperation,
     verified: Option<PathUri>,
-    additional: &'static [SourceWriteOperation],
 }
 
 enum AssignmentEndpointError {
@@ -41,7 +37,7 @@ impl ApplyPatchRuntime {
         use crate::agent::task_capabilities::{CapabilityDenied, CapabilityRefusals, TypedToolClass};
         let refusals = ctx.turn.extension_data.get_or_init(CapabilityRefusals::default);
         match endpoint {
-            Some(endpoint) => refusals.record_target("apply_patch", TypedToolClass::StructuredEdit, endpoint),
+            Some(endpoint) => refusals.record_edit_target("apply_patch", endpoint),
             None => refusals.record("apply_patch", TypedToolClass::StructuredEdit),
         }
         let failure = CapabilityDenied::new("apply_patch", reason).tool_failure();
@@ -98,9 +94,7 @@ impl ApplyPatchRuntime {
             Ok(Some(authorization)) => {
                 let endpoints = paths.into_iter().map(|path| AssignmentEndpointCheck {
                     path,
-                    operation: SourceWriteOperation::Update,
                     verified: None,
-                    additional: &[],
                 }).collect();
                 tokio::task::spawn_blocking(move || {
                     Self::check_assignment_endpoints(&authorization, endpoints).is_ok()
@@ -114,24 +108,8 @@ impl ApplyPatchRuntime {
         let Some(authorization) = self.write_authority(ctx).await? else {
             return Ok(());
         };
-        // Never infer move semantics from a live lookup during authorization.
-        let destinations = req.action.changes().values().filter_map(|change| match change {
-            ApplyPatchFileChange::Update { move_path, .. } => move_path.as_ref(),
-            _ => None,
-        }).collect::<std::collections::HashSet<_>>();
         let endpoints = req.action.mutation_endpoints().map(|(path, verified)| {
-            use SourceWriteOperation as Op;
-            let (operation, additional): (_, &'static [SourceWriteOperation]) = match req.action.changes().get(path) {
-                Some(ApplyPatchFileChange::Add { .. }) => (Op::Create, &[]),
-                Some(ApplyPatchFileChange::Delete { .. }) => (Op::Delete, &[]),
-                Some(ApplyPatchFileChange::Update { move_path: Some(_), .. }) => (Op::Delete, &[Op::Move, Op::Update]),
-                None if destinations.contains(path) => {
-                    let write = if req.action.destination_preimage(path).is_some() { Op::Update } else { Op::Create };
-                    (write, &[Op::Move])
-                }
-                _ => (Op::Update, &[]),
-            };
-            AssignmentEndpointCheck { path: path.clone(), operation, verified: Some(verified.clone()), additional }
+            AssignmentEndpointCheck { path: path.clone(), verified: Some(verified.clone()) }
         }).collect::<Vec<_>>();
         let permit = Arc::clone(&req.workspace_lease);
         let attempt_id = authorization.current_attempt.attempt_id;
@@ -175,8 +153,8 @@ impl ApplyPatchRuntime {
                 }
             })
         };
-        let authorize = |path: &str, operation| {
-            codex_agent_task_store::authorize_source_write(root, assignment, amendment, path, operation)
+        let authorize = |path: &str| {
+            codex_agent_task_store::authorize_source_write(root, assignment, amendment, path)
                 .map_err(|error| AssignmentEndpointError::Refused {
                     endpoint: path.to_owned(),
                     reason: error.to_string(),
@@ -186,7 +164,7 @@ impl ApplyPatchRuntime {
         let mut admitted = std::collections::HashMap::new();
         let canonical_root = std::fs::canonicalize(root)
             .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
-        for AssignmentEndpointCheck { path, operation, verified, additional } in endpoints {
+        for AssignmentEndpointCheck { path, verified } in endpoints {
             let absolute = path.to_abs_path()
                 .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
             let relative = normalize(&absolute)?;
@@ -199,8 +177,7 @@ impl ApplyPatchRuntime {
                     });
                 }
             }
-            authorize(&relative, operation)?;
-            for &extra in additional { authorize(&relative, extra)?; }
+            authorize(&relative)?;
             admitted.insert(path, relative);
         }
         Ok(admitted)

@@ -5,7 +5,7 @@ import type { DynamicToolInputSchemaShape } from "./DynamicToolInputSchemaShape"
 
 export type DynamicToolFunctionSpec = { name: string, description: string,
 /**
- * JSON Schema object describing the function's arguments. The legacy
- * `true` spelling is accepted and normalized like an empty object.
+ * JSON Schema object describing the function's arguments. The JSON
+ * Schema value `true` is accepted and normalized like an empty object.
  */
 inputSchema: DynamicToolInputSchemaShape, deferLoading?: boolean, };

@@ -41,7 +41,7 @@ impl ThreadHistoryBuilder {
     }
 
     pub(super) fn handle_item_completed(&mut self, payload: &ItemCompletedEvent) {
-        // Legacy history may have a canonical user input without a start.
+        // History can hold a canonical user input without a turn start.
         // A raw message by itself is never proof of a visible submission.
         if let CoreItem::UserMessage(user) = &payload.item
             && user.id.starts_with("msg_user_")
@@ -79,22 +79,6 @@ impl ThreadHistoryBuilder {
     ) {
         if matches!(item, CoreItem::UserMessage(_)) && self.contains_turn(turn_id) {
             self.rollback_eligible_turn_ids.insert(turn_id.to_string());
-        }
-        // Review finalization can run before the worker publishes TurnStarted.
-        // The canonical exit carries its admitted owner even on that path.
-        if matches!(item, CoreItem::ExitedReviewMode(_))
-            && !turn_id.is_empty()
-            && !self.contains_turn(turn_id)
-            && !self.implicit_raw_boundaries.removed_owners.contains(turn_id)
-            && self.current_turn.is_none()
-        {
-            self.current_turn = Some(self.new_turn(
-                turn_id.to_string(),
-                TurnStatus::InProgress,
-                /*started_at*/ None,
-                /*opened_explicitly*/ false,
-            ));
-            self.record_changed_turn(self.turns.len());
         }
         let source = item;
         let mut item = self.materialize_item(source);

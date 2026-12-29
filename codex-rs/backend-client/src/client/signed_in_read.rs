@@ -119,7 +119,7 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
             while recovery.has_next() && Instant::now() < deadline {
                 match timeout_at(
                     deadline,
-                    recovery.next_with_auth_revision(revision, Some(auth)),
+                    recovery.next_with_auth_revision(revision),
                 )
                 .await
                 {

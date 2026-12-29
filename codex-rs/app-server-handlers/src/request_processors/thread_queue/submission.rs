@@ -1,7 +1,5 @@
 //! Owns what counts as a valid queued prompt.
 
-use codex_app_server_protocol_types::QueuedSubmission;
-
 use super::super::JSONRPCErrorError;
 use super::super::Result;
 use super::super::V2UserInput;
@@ -28,24 +26,6 @@ pub(super) fn validate_queue_text_spans(input: &[V2UserInput]) -> Result<(), JSO
         }
     }
     Ok(())
-}
-
-// Keep legacy persisted input for retry identity, but never emit or render a
-// broken marker. Dropping it preserves the literal text and other markers.
-pub(super) fn retain_valid_text_spans(input: &mut [V2UserInput]) {
-    for item in input {
-        if let V2UserInput::Text { text, text_elements } = item {
-            text_elements.retain(|element| {
-                let range = &element.byte_range;
-                text.get(range.start..range.end).is_some()
-            });
-        }
-    }
-}
-
-pub(super) fn queue_response_submission(mut submission: QueuedSubmission) -> QueuedSubmission {
-    retain_valid_text_spans(&mut submission.input);
-    submission
 }
 
 pub(super) fn validate_queue_submission_content(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {

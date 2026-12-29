@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use codex_app_server_protocol_types::DESKTOP_CLIENT_NAME;
 use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
+use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_VERSION;
 use codex_app_server_protocol_types::DesktopNativeDiagnostics;
 use codex_app_server_protocol_types::DesktopNativeDiagnosticsState;
 use codex_app_server_protocol_types::DesktopRuntimeReceipt;
-#[cfg(windows)]
 use codex_app_server_protocol_types::DesktopStdioPeer;
 use codex_protocol::timing::observations;
 use codex_utils_absolute_path as path_utils;
@@ -50,7 +50,7 @@ pub(crate) fn write_desktop_runtime_receipt(
         DesktopNativeDiagnosticsState::Failed
     };
     let receipt = DesktopRuntimeReceipt {
-        schema_version: 3,
+        schema_version: DESKTOP_RUNTIME_RECEIPT_VERSION,
         pid: std::process::id(),
         executable_path,
         executable_sha256,
@@ -59,17 +59,17 @@ pub(crate) fn write_desktop_runtime_receipt(
         // A client-supplied name does not attest the GUI process, its creation
         // identity, or ownership of this connection. Consumers must not treat
         // this backend-only receipt as successful Desktop activation proof.
-        process_rpc_transport: Some(process_rpc_transport.to_string()),
-        connection_id: Some(connection_id),
+        process_rpc_transport: process_rpc_transport.to_string(),
+        connection_id,
         enabled_features,
         stdio_peer: desktop_stdio_peer(process_rpc_transport, connection_id),
-        native_diagnostics: Some(DesktopNativeDiagnostics {
+        native_diagnostics: DesktopNativeDiagnostics {
             requested,
             state,
             directory,
             lanes: lanes.into_iter().map(str::to_owned).collect(),
             clock_id: codex_protocol::timing::process_clock_domain_id().to_owned(),
-        }),
+        },
         build_version: build_info.version.to_string(),
         build_commit: build_info.commit.to_string(),
         build_dirty: build_info.dirty.to_string(),
@@ -90,28 +90,21 @@ pub(crate) fn write_desktop_runtime_receipt(
 fn desktop_stdio_peer(
     transport: &str,
     connection_id: u64,
-) -> Option<codex_app_server_protocol_types::DesktopStdioPeer> {
+) -> Option<DesktopStdioPeer> {
     // The stdio listener is opened before remote-control listeners and receives
     // connection zero. A process-wide stdio label alone must not attest a later
     // remote connection initialized with a Desktop client name.
     if transport != "stdio" || connection_id != 0 {
         return None;
     }
-    #[cfg(windows)]
-    {
-        let peer = codex_utils_build_info::windows_process::stdio_peer()?;
-        Some(DesktopStdioPeer {
-            backend_creation_time: peer.backend_creation_time,
-            input_handle: peer.input_handle,
-            output_handle: peer.output_handle,
-            peer_pid: peer.peer_pid,
-            peer_creation_time: peer.peer_creation_time,
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    let peer = codex_utils_build_info::windows_process::stdio_peer()?;
+    Some(DesktopStdioPeer {
+        backend_creation_time: peer.backend_creation_time,
+        input_handle: peer.input_handle,
+        output_handle: peer.output_handle,
+        peer_pid: peer.peer_pid,
+        peer_creation_time: peer.peer_creation_time,
+    })
 }
 
 fn published_identity(

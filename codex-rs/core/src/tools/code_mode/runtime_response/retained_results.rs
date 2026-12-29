@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use codex_code_mode::RuntimeResponse;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_tools::builtin_specs::UPDATE_PLAN_TOOL_NAME;
 
 use crate::tools::code_mode::ExecContext;
 use crate::tools::code_mode::command_state::command_owns_work;
@@ -13,9 +14,10 @@ use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
 use crate::tools::code_mode::packet::CodeModePacketReceipt;
 use crate::tools::code_mode::response_projection::helper_failure_receipt;
 
-use super::plan_status::summarize_plan_updates;
+use super::plan_status::show_plan_updates;
 use super::recovery_directory::push_recovery_directory;
 use super::recovery_index::DirectoryIdentity;
+use super::running_command::present_running_commands;
 
 #[derive(Default)]
 pub(in crate::tools::code_mode) struct RetainedResults {
@@ -99,18 +101,20 @@ pub(super) async fn collect_retained_results(
             entry["outcome"]["result"] = presentation;
         }
     }
-    // A clean, silent plan cell needs a status receipt, not a failed-cell
+    // A clean, silent plan cell needs the plan result, not a failed-cell
     // recovery dump of the request and checklist. Keep the original packet
-    // for every error, interruption, inventory and non-inline result.
+    // for every error, interruption and non-inline result.
     if completed_cleanly && !observation_failed && packet.omitted_nested_result_count == 0 {
-        summarize_plan_updates(packet, &mut retained.nested_presentations);
+        show_plan_updates(packet, &mut retained.nested_presentations);
+        present_running_commands(packet, &mut retained.nested_presentations);
     }
     if packet.omitted_nested_result_count > 0
         || packet
             .nested_results
             .iter()
             .any(|result| result.output_truncated
-                && !(result.tool_name == "update_plan" && retained.nested_presentations.contains_key(&result.ordinal)))
+                && !((result.tool_name == UPDATE_PLAN_TOOL_NAME || codex_code_mode::is_command_name(&result.tool_name))
+                    && retained.nested_presentations.contains_key(&result.ordinal)))
     {
         push_recovery_directory(
             exec, packet, script_error, &emitted_text, reported_failure, &mut retained, post_tool_use_feedback,

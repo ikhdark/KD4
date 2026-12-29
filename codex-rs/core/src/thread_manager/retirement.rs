@@ -10,18 +10,6 @@ impl ThreadManager {
         self.state.remove_thread(thread_id).await
     }
 
-    /// Remove a thread only when the currently loaded instance is the expected one.
-    #[doc(hidden)]
-    pub async fn remove_thread_if_same(
-        &self,
-        thread_id: &ThreadId,
-        expected_thread: &Arc<CodexThread>,
-    ) -> bool {
-        self.state
-            .remove_thread_if_same(thread_id, expected_thread)
-            .await
-    }
-
     /// Observe positive shutdown proof, then retire this exact generation and
     /// ID-keyed consumers under the replacement publication lease (not the map
     /// lock). A replacement is not cleaned up and its creation is reannounced.

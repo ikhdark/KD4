@@ -63,9 +63,8 @@ impl JsonDepth {
 }
 
 struct LimitedPayload<F> {
+    /// Starts with the length prefix, which is outside the payload limit.
     bytes: Vec<u8>,
-    /// Leading bytes, such as the length prefix, outside the payload limit.
-    reserved: usize,
     limit: usize,
     depth: JsonDepth,
     admit_capacity: F,
@@ -73,7 +72,7 @@ struct LimitedPayload<F> {
 
 impl<F: FnMut(usize) -> io::Result<()>> io::Write for LimitedPayload<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - (self.bytes.len() - self.reserved) {
+        if bytes.len() > self.limit - (self.bytes.len() - LENGTH_PREFIX_BYTES) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("code-mode IPC frame exceeds {} bytes", self.limit),
@@ -107,31 +106,6 @@ pub struct EncodedFrame {
 }
 
 impl EncodedFrame {
-    /// Measure without allocating an encoded buffer so callers can admit bytes
-    /// before serialization. Encoding still independently enforces the limit.
-    pub fn encoded_len<T: Serialize>(message: &T) -> io::Result<usize> {
-        struct Counter(usize, JsonDepth);
-        impl io::Write for Counter {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0 = self.0.saturating_add(bytes.len());
-                if self.0 > MAX_FRAME_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "IPC frame exceeds byte limit",
-                    ));
-                }
-                self.1.admit(bytes)?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut count = Counter(0, JsonDepth::default());
-        serde_json::to_writer(&mut count, message).map_err(io::Error::other)?;
-        Ok(count.0 + LENGTH_PREFIX_BYTES)
-    }
-
     pub fn encode<T>(message: &T) -> io::Result<Self>
     where
         T: Serialize,
@@ -151,7 +125,6 @@ impl EncodedFrame {
         bytes.extend_from_slice(&[0; LENGTH_PREFIX_BYTES]);
         let mut frame = LimitedPayload {
             bytes,
-            reserved: LENGTH_PREFIX_BYTES,
             limit: MAX_FRAME_BYTES,
             depth: JsonDepth::default(),
             admit_capacity,

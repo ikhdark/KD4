@@ -15,7 +15,6 @@ pub use symlink_target::resolve_symlink_write_paths;
 pub use write_lock::AtomicWriteLock;
 pub use write_lock::acquire_atomic_write_lock;
 pub use write_lock::acquire_resolved_atomic_write_lock;
-pub use write_lock::atomic_write_lock_path;
 pub use write_lock::try_acquire_atomic_write_lock;
 
 #[derive(Debug)]
@@ -177,12 +176,6 @@ fn stage_and_replace_with_metadata(
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn sync_parent_directory(parent: &Path) -> io::Result<()> {
-    File::open(parent)?.sync_all()
-}
-
-#[cfg(windows)]
 fn sync_parent_directory(parent: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;

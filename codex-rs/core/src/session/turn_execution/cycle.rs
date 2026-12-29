@@ -163,7 +163,7 @@ impl SamplingRequestSignalCollector {
                         .get("identity")
                         .is_some_and(|identity| !identity.is_null())
             })
-        }) && !state.saw_validation
+        }) && !state.saw_check()
             && !state.saw_mutation
             && !state.saw_coordination;
         let ordered = outcomes
@@ -181,7 +181,7 @@ impl SamplingRequestSignalCollector {
             .iter()
             .all(|(_, action, _)| action.class == StructuredActionClass::BroadSource)
             && state.wait_call_count == 0
-            && !state.saw_validation
+            && !state.saw_check()
             && !state.saw_mutation
             && !state.saw_coordination;
         let residual_tool_continuation = !state.deterministic_continuation_receipts.is_empty();

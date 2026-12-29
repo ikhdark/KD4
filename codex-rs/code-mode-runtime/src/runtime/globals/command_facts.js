@@ -1,4 +1,4 @@
-// Private receipt adapter shared by graph and collection. Never send arbitrary
+// Decide what a native command receipt establishes. Never send arbitrary
 // receipt objects or stream data through the native exit classifier.
 function closedCommand(receipt) {
   return receipt?.execution_state === ExecutionState.Exited && receipt.process_exited === true &&

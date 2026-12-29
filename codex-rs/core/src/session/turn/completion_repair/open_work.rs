@@ -39,7 +39,7 @@ pub(in crate::session::turn) struct OpenWorkRepair {
 
 impl OpenWorkRepair {
     pub(super) fn admit(&mut self, plan: &PlanExecutionSnapshot) -> bool {
-        let current = plan.completion_work_ids().map(str::to_owned).collect::<BTreeSet<_>>();
+        let current = plan.obligations.unresolved.iter().cloned().collect::<BTreeSet<_>>();
         // Rewriting the checklist, replacing open IDs, or changing answer
         // format cannot renew credit. Actual closure must reduce known debt.
         if current.is_empty()
@@ -77,10 +77,7 @@ impl Session {
             return full;
         }
 
-        let ids = plan.completion_work_ids()
-            .chain(plan.obligations.unresolved.iter().map(String::as_str).filter(|id| plan.is_input_pin(id)))
-            .take(INLINE_ROWS)
-            .collect::<Vec<_>>();
+        let ids = indexed.keys().take(INLINE_ROWS).collect::<Vec<_>>();
         let mut preview = json!({
             "plan_revision": plan.revision,
             "status_and_resolution": full["status_and_resolution"],

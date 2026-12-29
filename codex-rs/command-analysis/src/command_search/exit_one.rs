@@ -15,10 +15,6 @@ pub(super) fn native_rg_argv(argv: &[String]) -> bool {
 }
 
 /// Classify an attributable search exit without filesystem probes or result reuse.
-pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: bool) -> bool {
-    rg_search_no_match_for_launch(command, shell_wrapper_is_owned, false)
-}
-
 /// Only a direct launch with closed stdin can disambiguate rg's implicit root.
 pub fn rg_search_no_match_for_launch(
     command: &[String],

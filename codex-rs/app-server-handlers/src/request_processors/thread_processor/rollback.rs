@@ -2,49 +2,25 @@
 
 use super::ThreadRequestProcessor;
 use crate::request_processors::ClientResponsePayload;
-use crate::request_processors::ConnectionId;
 use crate::request_processors::ConnectionRequestId;
-use crate::request_processors::DeprecationNoticeNotification;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Op;
 use crate::request_processors::Result;
-use crate::request_processors::ServerNotification;
 use crate::request_processors::ThreadRollbackParams;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::thread_access::load_thread;
 use crate::request_processors::thread_access::submit_core_op;
 
-const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
-const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
-    "thread/rollback is deprecated and will be removed soon";
-
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_rollback(
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadRollbackParams,
-        app_server_client_name: Option<&str>,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        if app_server_client_name != Some(CODEX_TUI_CLIENT_NAME) {
-            self.send_thread_rollback_deprecation_notice(request_id.connection_id)
-                .await;
-        }
         self.thread_rollback_start(request_id, params)
             .await
             .map(|()| None)
-    }
-
-    async fn send_thread_rollback_deprecation_notice(&self, connection_id: ConnectionId) {
-        self.outgoing
-            .send_server_notification_to_connections(
-                &[connection_id],
-                ServerNotification::DeprecationNotice(DeprecationNoticeNotification {
-                    summary: THREAD_ROLLBACK_DEPRECATION_SUMMARY.to_string(),
-                    details: None,
-                }),
-            )
-            .await;
     }
 
     async fn thread_rollback_start(

@@ -25,7 +25,6 @@ impl TurnTimingState {
             ConvergenceGuardNotice::ProgressAssessment => {
                 &mut state.counters.progress_assessment_count
             }
-            ConvergenceGuardNotice::BatchingAdvice => &mut state.counters.batching_advice_count,
             ConvergenceGuardNotice::WaitAdvice => &mut state.counters.wait_advice_count,
         };
         *counter = counter.saturating_add(1);

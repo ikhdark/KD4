@@ -28,7 +28,6 @@ use codex_protocol::timing::prompt_token_residual;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::client_common::SelectedInputRepresentation;
 use encoding::{EncodedRequestFields, serialized_digest};
 
 /// Independent component serialization adds small JSON wrappers that are represented as envelope
@@ -64,10 +63,8 @@ pub(super) struct ModelRequestMeasurements {
     pub(super) local_constructed_bytes: u64,
     pub(super) local_reused_bytes: u64,
     pub(super) local_component_reuse_count: u64,
-    pub(super) baseline_generation: Option<u64>,
     pub(super) provider_baseline: ModelAttemptProviderBaseline,
     pub(super) previous_response_id_present: bool,
-    pub(super) local_projection_policy_active: bool,
     /// Digest of each input item in the request that was actually sent, in
     /// order, after projection and normalization.
     ///
@@ -84,8 +81,6 @@ pub(super) struct ModelRequestMeasurements {
     fixed_prefix_change_reasons: Vec<String>,
     /// Filled by comparison against the preceding request; absent on the first.
     pub(super) history_divergence: Option<HistoryPrefixDivergence>,
-    /// Representation selected at dispatch, not inferred from the manifest.
-    pub(super) selected_representation: Option<SelectedInputRepresentation>,
 }
 
 /// How this request's input prefix relates to the preceding request's.
@@ -248,7 +243,7 @@ impl ModelRequestMeasurements {
             tool_schemas: self
                 .tokens(PromptContextCategory::ToolSchemas)
                 .saturating_add(self.tokens(PromptContextCategory::DiscoveredToolSchemas)),
-            // Compatibility total: tool results are attributed separately by
+            // Total: tool results are attributed separately by
             // name in the categories, but remain conversation history here.
             conversation_history: self
                 .tokens(PromptContextCategory::History)
@@ -341,10 +336,8 @@ impl ModelRequestMeasurements {
             local_constructed_bytes: 0,
             local_reused_bytes: 0,
             local_component_reuse_count: 0,
-            baseline_generation: None,
             provider_baseline: ModelAttemptProviderBaseline::StatelessFull,
             previous_response_id_present: false,
-            local_projection_policy_active: false,
             input_item_digests,
             fixed_prefix_item_count: context.fixed_prefix_item_count,
             tool_result_attribution: context.tool_result_attribution,
@@ -352,7 +345,6 @@ impl ModelRequestMeasurements {
             changed_request_settings: Vec::new(),
             fixed_prefix_change_reasons: Vec::new(),
             history_divergence: None,
-            selected_representation: None,
         })
     }
 
@@ -373,8 +365,6 @@ impl ModelRequestMeasurements {
         });
         if let Some(previous) = baseline.as_ref() {
             for measurement in &mut self.prompt_context_categories {
-                // Prepared digests precede fallback and provider formatting;
-                // only the measured dispatched representation proves equality.
                 measurement.unchanged_from_previous_request = previous
                         .category_hashes
                         .get(measurement.category)
@@ -462,23 +452,9 @@ impl ModelRequestMeasurements {
     pub(super) fn record_stable_context(
         &mut self,
         manifest: &StableContextManifest,
-        baseline_generation: Option<u64>,
         provider_baseline: ModelAttemptProviderBaseline,
         previous_response_id_present: bool,
     ) {
-        // The original scaffold cannot attest to any of the fail-open
-        // representations. Preserve attempt lineage but leave its stable
-        // components and projection-derived measurements unavailable.
-        let empty_manifest;
-        let manifest = if self
-            .selected_representation
-            .is_some_and(SelectedInputRepresentation::is_reprojected)
-        {
-            empty_manifest = StableContextManifest::default();
-            &empty_manifest
-        } else {
-            manifest
-        };
         self.stable_context_manifest = manifest.clone();
         self.logical_context_tokens = manifest.projected_tokens();
         self.active_component_bytes = manifest.projected_bytes();
@@ -502,11 +478,8 @@ impl ModelRequestMeasurements {
                 .count(),
         )
         .unwrap_or(u64::MAX);
-        self.baseline_generation = baseline_generation;
         self.provider_baseline = provider_baseline;
         self.previous_response_id_present = previous_response_id_present;
-        self.local_projection_policy_active =
-            manifest.projection_enabled() && !manifest.fail_open();
     }
 
     pub(super) fn expected_reusable_input_tokens(&self, input_tokens: Option<i64>) -> Option<i64> {

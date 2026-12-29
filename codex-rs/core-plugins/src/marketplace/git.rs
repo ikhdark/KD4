@@ -138,8 +138,8 @@ pub(crate) fn acquire_git_revision(
         if !targeted.status.success() {
             let fallback = fetch(selector, false)?;
             if !fallback.status.success() && resolved_ref.is_none() {
-                // Preserve the historical ability to select a reachable
-                // commit on servers that deny all direct OID fetches.
+                // Some servers deny every direct OID fetch; a reachable commit
+                // then arrives with the whole history.
                 let mut history = git_command();
                 history.arg("-C").arg(&git_destination).args(["fetch", "--no-tags", "--"])
                     .arg("origin")

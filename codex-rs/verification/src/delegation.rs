@@ -10,10 +10,6 @@ const DELIVERY_IS_NOT_ACCEPTANCE: &str =
 pub struct ReceiptScope {
     pub report_only: usize,
     pub source_acquisition: usize,
-    pub check_only: usize,
-    pub execution_only: usize,
-    /// A subset of the above, not additional observations.
-    pub historical_only: usize,
     pub prior_attempts_excluded: u8,
 }
 
@@ -21,12 +17,9 @@ impl std::fmt::Display for ReceiptScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Receipt delivery only. Criteria reported passed: {} report-only, {} source acquisition, {} check-only, {} other execution ({} historical). Prior attempts excluded: {}. {DELIVERY_IS_NOT_ACCEPTANCE}",
+            "Receipt delivery only. Criteria reported passed: {} report-only, {} source acquisition. Prior attempts excluded: {}. {DELIVERY_IS_NOT_ACCEPTANCE}",
             self.report_only,
             self.source_acquisition,
-            self.check_only,
-            self.execution_only,
-            self.historical_only,
             self.prior_attempts_excluded,
         )
     }
@@ -106,9 +99,7 @@ impl DelegationCoverage {
             other => other,
         };
         // Neither narrative, acquisition nor execution is an assessment.
-        // Historical evidence is useful for delivery but cannot certify current work.
-        let review = reviewed
-            && matches!(settlement, Settlement::ReceiptOnly(scope) if scope.historical_only == 0);
+        let review = reviewed && matches!(settlement, Settlement::ReceiptOnly(_));
         Self {
             settlement,
             substantive: if review {

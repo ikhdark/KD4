@@ -11,13 +11,11 @@ mod reconcile;
 mod registration;
 mod wait;
 
-pub use delivery::DebouncedWatchReceiver;
 pub use delivery::Receiver;
 pub use delivery::ThrottledWatchReceiver;
 pub use registration::FileWatcherSubscriber;
 pub use registration::WatchRegistration;
 pub use wait::WaitOutcome;
-pub use wait::Subscription;
 pub use wait::wait_until;
 
 use std::collections::HashMap;
@@ -190,11 +188,8 @@ struct FileWatcherInner {
     raw_ingress: Arc<RawEventIngress>,
     native_paths: HashMap<PathBuf, RecursiveMode>,
     needs_rebuild: bool,
-    #[cfg(windows)]
     native_reattach: HashSet<PathBuf>,
-    #[cfg(windows)]
     native_ids: HashMap<PathBuf, u64>,
-    #[cfg(windows)]
     next_native_id: u64,
     /// Explicit logical roots reconciled with the effective native coverage.
     watched_paths: HashMap<PathBuf, RecursiveMode>,
@@ -206,10 +201,10 @@ struct FileWatcherInner {
 pub struct FileWatcher {
     // Keep only this runtime's initialization slot alive while the watcher lives.
     _shared_slot: Option<Arc<SharedWatcherSlot>>,
-    inner: Option<Arc<Mutex<FileWatcherInner>>>,
+    inner: Arc<Mutex<FileWatcherInner>>,
     state: Arc<RwLock<WatchState>>,
-    reconcile_tx: Option<mpsc::Sender<()>>,
-    observer: Option<watch::Receiver<()>>,
+    reconcile_tx: mpsc::Sender<()>,
+    observer: watch::Receiver<()>,
 }
 
 fn no_tokio_runtime(err: &impl std::fmt::Display) -> String {
@@ -234,40 +229,24 @@ impl FileWatcher {
             raw_ingress: Arc::clone(&raw_ingress),
             native_paths: HashMap::new(),
             needs_rebuild: false,
-            #[cfg(windows)]
             native_reattach: HashSet::new(),
-            #[cfg(windows)]
             native_ids: HashMap::new(),
-            #[cfg(windows)]
             next_native_id: 0,
             watched_paths: HashMap::new(),
             degraded_paths: HashSet::new(),
         };
-        let state = Arc::new(RwLock::new(state));
-        let inner = Arc::new(Mutex::new(inner));
         let (reconcile_tx, reconcile_rx) = mpsc::channel(1);
         let (lifetime, observer) = watch::channel(());
         let file_watcher = Self {
             _shared_slot: None,
-            inner: Some(Arc::clone(&inner)),
-            state,
-            reconcile_tx: Some(reconcile_tx.clone()),
-            observer: Some(observer),
+            inner: Arc::new(Mutex::new(inner)),
+            state: Arc::new(RwLock::new(state)),
+            reconcile_tx: reconcile_tx.clone(),
+            observer,
         };
         file_watcher.spawn_event_loop(&handle, raw_rx, raw_ingress, reconcile_tx, lifetime);
-        file_watcher.spawn_reconcile_loop(&handle, reconcile_rx, &inner);
+        file_watcher.spawn_reconcile_loop(&handle, reconcile_rx);
         Ok(file_watcher)
-    }
-
-    /// Returns the live watcher shared by callers on the current Tokio
-    /// runtime, creating it on first use.
-    ///
-    /// Subscribers stay independent, while overlapping registrations share a
-    /// single backend watch and each backend event is reconciled once for all
-    /// of them. The registry holds watchers weakly, so a shared watcher stops
-    /// once its last user releases it.
-    pub fn shared() -> notify::Result<Arc<Self>> {
-        Self::shared_until_abandoned(None)
     }
 
     fn shared_until_abandoned(abandoned: Option<&AtomicBool>) -> notify::Result<Arc<Self>> {
@@ -314,18 +293,6 @@ impl FileWatcher {
         Ok(live)
     }
 
-    /// Creates an inert watcher that only supports test-driven synthetic
-    /// notifications.
-    pub fn noop() -> Self {
-        Self {
-            _shared_slot: None,
-            inner: None,
-            state: Arc::new(RwLock::new(WatchState::default())),
-            reconcile_tx: None,
-            observer: None,
-        }
-    }
-
     /// Adds a new subscriber and returns both its registration handle and its
     /// dedicated event receiver.
     pub fn add_subscriber(self: &Arc<Self>) -> (FileWatcherSubscriber, Receiver) {
@@ -360,58 +327,16 @@ impl FileWatcher {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .terminal
-            && self.inner.as_ref().is_none_or(|inner| {
-                inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .observer_live()
-            })
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observer_live()
     }
 
-    /// Whether this watcher's own bookkeeping shows every native watch the
-    /// subscriber relies on installed right now: no pending namespace, no
-    /// outstanding rebuild and no degraded path overlapping its coverage. This
-    /// is deliberately conservative and blocks on the watcher locks, so an
-    /// in-flight reconciliation pass finishes before the answer is read.
-    fn subscriber_coverage_live(&self, subscriber_id: SubscriberId) -> bool {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.terminal {
-            return false;
-        }
-        let Some(subscriber) = state.subscribers.get(&subscriber_id) else {
-            return false;
-        };
-        if state
-            .pending_requests
-            .iter()
-            .any(|(id, _)| *id == subscriber_id)
-        {
-            return false;
-        }
-        // An inert watcher has no native coverage to vouch for.
-        let Some(inner) = self.inner.as_ref() else {
-            return false;
-        };
-        let guard = inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.observer_live()
-            && !guard.coverage_needs_refresh(
-                subscriber.watched_paths.values().map(|watch| watch.actual.path.as_path()),
-            )
-    }
-
-    fn spawn_reconcile_loop(
-        &self,
-        handle: &Handle,
-        mut reconcile_rx: mpsc::Receiver<()>,
-        inner: &Arc<Mutex<FileWatcherInner>>,
-    ) {
+    fn spawn_reconcile_loop(&self, handle: &Handle, mut reconcile_rx: mpsc::Receiver<()>) {
         let state = Arc::clone(&self.state);
-        let inner = Arc::downgrade(inner);
+        let inner = Arc::downgrade(&self.inner);
         handle.spawn(async move {
             while reconcile_rx.recv().await.is_some() {
                 let mut retry_delay = DEGRADED_RECONCILE_INITIAL_DELAY;
@@ -448,7 +373,7 @@ impl FileWatcher {
 
     fn reconcile_degraded_paths(
         state: &RwLock<WatchState>,
-        inner: &Arc<Mutex<FileWatcherInner>>,
+        inner: &Mutex<FileWatcherInner>,
     ) -> bool {
         let pending = {
             let state = state
@@ -469,7 +394,7 @@ impl FileWatcher {
                 ..Default::default()
             };
             changes.normalize();
-            for (subscriber, _) in Self::reconcile_subscribers(state, Some(inner), None, &changes) {
+            for (subscriber, _) in Self::reconcile_subscribers(state, inner, None, &changes) {
                 // Coverage is restored before the refresh hint. Retry only
                 // pending namespaces, not every unrelated recursive tree.
                 subscriber.mark_rescan_required();
@@ -495,7 +420,7 @@ impl FileWatcher {
                 .copied()
                 .and_then(PathWatchCounts::effective_mode);
             if let Err(err) =
-                Self::reconfigure_watch_inner(Some(inner), &path, desired_mode, &mut inner_guard)
+                Self::reconfigure_watch_inner(inner, &path, desired_mode, &mut inner_guard)
             {
                 warn!(
                     "failed to reconcile degraded file watch {}: {err}",
@@ -513,7 +438,6 @@ impl FileWatcher {
             }
         }
 
-        #[cfg(windows)]
         if let Some(guard) = inner_guard.as_mut() {
             Self::reconcile_native_reattach(&state, guard, /* retry */ true);
             if !guard.native_reattach.is_empty() {
@@ -538,7 +462,7 @@ impl FileWatcher {
         lifetime: watch::Sender<()>,
     ) {
         let state = Arc::clone(&self.state);
-        let inner = self.inner.as_ref().map(Arc::downgrade);
+        let inner = Arc::downgrade(&self.inner);
         handle.spawn(async move {
             // The sole sender drops even if the task is cancelled before its first poll.
             let _lifetime = lifetime;
@@ -577,15 +501,12 @@ impl FileWatcher {
                             "file watcher lost exact changes; affected subscribers must rescan"
                         );
                     }
-                    let inner = inner.as_ref().and_then(std::sync::Weak::upgrade);
-                    if let Err(err) = Self::reconcile_changes(
-                        &state,
-                        inner.as_ref(),
-                        &reconcile_tx,
-                        raw_events,
-                        overflow,
-                    )
-                    .await
+                    // Every subscriber keeps the watcher, so nobody is left to notify.
+                    let Some(inner) = inner.upgrade() else {
+                        break;
+                    };
+                    if let Err(err) =
+                        Self::reconcile_changes(&state, inner, &reconcile_tx, raw_events, overflow).await
                     {
                         warn!("file watcher event reconciliation worker failed: {err}");
                         break;
@@ -604,18 +525,16 @@ impl FileWatcher {
 
     async fn reconcile_changes(
         state: &Arc<RwLock<WatchState>>,
-        inner: Option<&Arc<Mutex<FileWatcherInner>>>,
+        inner: Arc<Mutex<FileWatcherInner>>,
         reconcile_tx: &mpsc::Sender<()>,
         raw_events: Vec<QueuedRawEvent>,
         overflow: bool,
     ) -> Result<(), tokio::task::JoinError> {
         let state = Arc::clone(state);
-        let inner = inner.cloned();
         let reconcile_tx = reconcile_tx.clone();
         let subscribers_to_notify = tokio::task::spawn_blocking(move || {
             let mut changes = ObservedChanges {
                 rescan_required: overflow,
-                #[cfg(windows)]
                 rearm_all: overflow,
                 ..Default::default()
             };
@@ -628,7 +547,7 @@ impl FileWatcher {
                 return Vec::new();
             }
             changes.normalize();
-            Self::reconcile_subscribers(&state, inner.as_ref(), Some(&reconcile_tx), &changes)
+            Self::reconcile_subscribers(&state, &inner, Some(&reconcile_tx), &changes)
         })
         .await?;
         for (subscriber, changed_paths) in subscribers_to_notify {

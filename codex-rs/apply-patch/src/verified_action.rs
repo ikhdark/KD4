@@ -9,6 +9,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::PublicationPolicy;
+use super::PublishedFile;
 use super::approval_diff::AppliedPatch;
 use super::parser::FileRevisionGuard;
 use super::parser::Hunk;
@@ -63,38 +64,42 @@ impl ApplyPatchAction {
             .map(|(path, target)| (path, &target.continuity))
     }
 
-    pub fn check_publications(&self, policy: PublicationPolicy) -> Result<(), &'static str> {
-        self.check_candidates(&self.prepared, policy, false)
+    pub async fn check_publications(&self, policy: PublicationPolicy) -> Result<(), &'static str> {
+        self.check_candidates(&self.prepared, policy).await
     }
 
-    pub(super) fn check_candidates(
-        &self, prepared: &[Option<AppliedPatch>], policy: PublicationPolicy, rebased_only: bool,
+    /// `prepared` differs from the verified edits when a file changed in between.
+    pub(super) async fn check_candidates(
+        &self, prepared: &[Option<AppliedPatch>], policy: PublicationPolicy,
     ) -> Result<(), &'static str> {
+        let mut files = HashMap::<&PathUri, PublishedFile<'_>>::new();
         for (index, hunk) in self.prepared_hunks.iter().enumerate() {
-            if rebased_only && self.prepared[index] == prepared[index] { continue; }
-            let (before, after) = match hunk {
-                Hunk::DeleteFile { .. } => continue,
-                Hunk::AddFile { contents, .. } => (None, contents.as_str()),
-                Hunk::UpdateFile { .. } => {
-                    let edit = prepared[index].as_ref().ok_or("missing prepared publication")?;
-                    (Some(edit.original_contents.as_ref()), edit.new_contents.as_ref())
-                }
-            };
             let source = hunk.resolve_path(&self.cwd).map_err(|_| "invalid publication source")?;
             let destination = hunk.resolve_move_path(&self.cwd).map_err(|_| "invalid publication destination")?;
-            let destination = destination.as_ref().unwrap_or(&source);
-            let actual_source = &self.endpoints.resolved[&source].continuity;
-            let actual_destination = &self.endpoints.resolved[destination].continuity;
-            if let Some(reason) = policy(&source, before, destination, after) {
-                return Err(reason);
-            }
-            if (&source != actual_source || destination != actual_destination)
-                && let Some(reason) = policy(actual_source, before, actual_destination, after)
-            {
-                return Err(reason);
+            let edit = || prepared[index].as_ref().ok_or("missing prepared publication");
+            let (before, after) = match hunk {
+                Hunk::AddFile { contents, .. } => (self.destination_preimage(&source), Some(contents.as_str())),
+                Hunk::DeleteFile { .. } => (Some(edit()?.original_contents.as_ref()), None),
+                Hunk::UpdateFile { .. } => {
+                    let edit = edit()?;
+                    (Some(edit.original_contents.as_ref()), Some(edit.new_contents.as_ref()))
+                }
+            };
+            // A later hunk of the same file starts from the earlier hunk's result.
+            let mut publish = |path: &PathUri, before, after| {
+                let path = &self.endpoints.resolved[path].continuity;
+                files.entry(path).and_modify(|file| file.after = after)
+                    .or_insert(PublishedFile { path, before, after });
+            };
+            match &destination {
+                Some(destination) => {
+                    publish(&source, before, None);
+                    publish(destination, self.destination_preimage(destination), after);
+                }
+                None => publish(&source, before, after),
             }
         }
-        Ok(())
+        policy(&self.cwd, files.into_values().collect()).await.map_or(Ok(()), Err)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -108,17 +113,6 @@ impl ApplyPatchAction {
 
     pub fn revision_guards(&self) -> &[FileRevisionGuard] {
         &self.prepared_guards
-    }
-
-    /// Whether this action is one verified, create-only write of these bytes.
-    pub fn is_single_creation(&self, path: &PathUri, content: &str) -> bool {
-        let [hunk @ Hunk::AddFile { contents, .. }] = self.prepared_hunks.as_slice() else {
-            return false;
-        };
-        self.changes.len() == 1
-            && contents == content
-            && hunk.resolve_path(&self.cwd).ok().as_ref() == Some(path)
-            && self.destination_preimages.get(path) == Some(&None)
     }
 
     /// The first source for each prepared update, before any chained sections.

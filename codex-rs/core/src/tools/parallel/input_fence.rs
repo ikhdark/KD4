@@ -2,8 +2,7 @@
 
 use crate::FunctionCallError;
 use crate::session::session::Session;
-use crate::tools::parallel::workspace_hooks::TOOL_HOOK_EFFECTS;
-use crate::tools::parallel::workspace_hooks::TOOL_HOOK_ENTERED;
+use crate::tools::parallel::workspace_hooks::dispatch_hook_entered;
 
 const INPUT_CHANGED: &str =
     "Input changed before dispatch. Preserve completed results and incorporate the new input before continuing in a new cell. Do not replay prior effects.";
@@ -29,10 +28,7 @@ pub(in crate::tools) fn input_change_refusal(
     use codex_protocol::tool_failure::{ToolDispatchState, ToolFailure, ToolFailureCode};
 
     let message = INPUT_CHANGED;
-    let hook_entered = TOOL_HOOK_EFFECTS.try_with(|effects|
-        effects.load(std::sync::atomic::Ordering::Acquire) & TOOL_HOOK_ENTERED != 0
-    ).unwrap_or(false);
-    let mut failure = if hook_entered {
+    let mut failure = if dispatch_hook_entered() {
         ToolFailure::new(ToolFailureCode::StaleInput, message)
     } else {
         ToolFailure::no_effects(ToolFailureCode::StaleInput, message)

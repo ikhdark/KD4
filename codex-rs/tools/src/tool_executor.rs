@@ -15,7 +15,7 @@ pub type ToolExecutorFuture<'a> =
 /// Conversation history an extension needs for one tool invocation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ConversationHistoryRequirement {
-    /// Preserve compatibility by exposing the complete retained history.
+    /// The complete retained history.
     #[default]
     Full,
     /// Skip the history snapshot entirely for payloads that cannot read it.

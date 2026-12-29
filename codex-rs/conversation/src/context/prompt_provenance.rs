@@ -327,66 +327,6 @@ impl PromptProvenanceSidecar {
             .chain(std::iter::repeat(None))
     }
 
-    /// Rebuild alignment only when a full reseed changes the
-    /// assembled sequence. Canonical fingerprints are recovery hints here;
-    /// ordinary requests retain occurrence-specific aligned attribution.
-    pub fn for_reprojected_items(
-        &self,
-        original: &[ResponseItem],
-        items: &[impl Borrow<ResponseItem>],
-    ) -> Self {
-        if self.aligned_items.len == 0 {
-            return Self {
-                aligned_items: vec![PromptItemProvenance::default(); items.len()].into(),
-                ..self.clone()
-            };
-        }
-        // Fallback projection retains the order of equal messages. Carry each occurrence's
-        // aligned metadata from the actual source sequence, never a category per text value.
-        let offset = original.len().saturating_sub(self.aligned_items.len);
-        let mut origins = HashMap::<_, Vec<PromptItemProvenance>>::new();
-        for (item, aligned) in original.iter().zip(self.aligned_items_with_offset(offset)) {
-            if let Some(fingerprint) = response_item_fingerprint(item) {
-                let provenance = aligned.cloned().unwrap_or_default();
-                origins.entry(fingerprint).or_default().push(provenance);
-            }
-        }
-        let fingerprints = items
-            .iter()
-            .map(Borrow::borrow)
-            .map(response_item_fingerprint)
-            .collect::<Vec<_>>();
-        let mut counts = HashMap::<_, usize>::new();
-        for fingerprint in fingerprints.iter().flatten() {
-            *counts.entry(*fingerprint).or_default() += 1;
-        }
-        let mut used = HashMap::<_, usize>::new();
-        let aligned_items = fingerprints
-            .into_iter()
-            .map(|fingerprint| {
-                let Some(fingerprint) = fingerprint else {
-                    return PromptItemProvenance::default();
-                };
-                let Some(matches) = origins.get(&fingerprint) else {
-                    return PromptItemProvenance::default();
-                };
-                // If projection removed or added an indistinguishable occurrence, provenance is
-                // unresolved. Do not turn an older identical user request into current input.
-                if counts.get(&fingerprint) != Some(&matches.len()) {
-                    return PromptItemProvenance::default();
-                }
-                let index = used.entry(fingerprint).or_default();
-                let provenance = matches[*index].clone();
-                *index += 1;
-                provenance
-            })
-            .collect::<Vec<_>>();
-        Self {
-            aligned_items: aligned_items.into(),
-            ..self.clone()
-        }
-    }
-
     /// Re-align provenance to a dispatch that sends whole items out of their
     /// logical order. `items` is the sent sequence and `logical_positions[i]`
     /// is the position of `items[i]` in the logical sequence this sidecar

@@ -10,7 +10,6 @@ use ts_rs::TS;
 ///
 /// The first occurrence of a hash carries either `manifest` or a delta from
 /// `base_hash`. Later occurrences carry only `hash` and act as references.
-/// Legacy records with a required `manifest` field remain valid full entries.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
 pub struct ToolManifestItem {
     pub hash: String,

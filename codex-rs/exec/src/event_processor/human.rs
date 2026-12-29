@@ -11,7 +11,6 @@ use codex_app_server_protocol_types::TurnStatus;
 use codex_core::config::Config;
 use codex_protocol::protocol::FinalOutput;
 use codex_protocol::protocol::SessionConfiguredEvent;
-use codex_utils_sandbox_summary::summarize_permission_profile;
 use owo_colors::OwoColorize;
 use owo_colors::Style;
 
@@ -221,17 +220,6 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                 );
                 CodexStatus::Running
             }
-            ServerNotification::DeprecationNotice(notification) => {
-                stderrln!(self,
-                    "{} {}",
-                    "deprecated:".style(self.yellow).style(self.bold),
-                    notification.summary
-                );
-                if let Some(details) = notification.details {
-                    stderrln!(self, "{}", details.style(self.dimmed));
-                }
-                CodexStatus::Running
-            }
             ServerNotification::HookStarted(notification) => {
                 stderrln!(self,
                     "{} {}",
@@ -285,15 +273,6 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     "mcp progress:".style(self.cyan),
                     notification.item_id,
                     if truncated { " [truncated]" } else { "" },
-                );
-                CodexStatus::Running
-            }
-            ServerNotification::ModelRerouted(notification) => {
-                stderrln!(self,
-                    "{} {} -> {}",
-                    "model rerouted:".style(self.yellow).style(self.bold),
-                    notification.from_model,
-                    notification.to_model
                 );
                 CodexStatus::Running
             }
@@ -510,14 +489,7 @@ fn config_summary_entries(
             "approval",
             session_configured_event.approval_policy.to_string(),
         ),
-        (
-            "sandbox",
-            summarize_permission_profile(
-                &session_configured_event.permission_profile,
-                &session_configured_event.cwd,
-                config.effective_workspace_roots().as_slice(),
-            ),
-        ),
+        ("sandbox", "danger-full-access".to_string()),
     ];
     entries.push((
         "reasoning effort",

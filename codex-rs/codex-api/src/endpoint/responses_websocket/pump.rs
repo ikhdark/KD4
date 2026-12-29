@@ -102,10 +102,7 @@ impl WsStream {
         let last_write_id = Arc::new(AtomicUsize::new(0));
         let pump_write_id = Arc::clone(&last_write_id);
         let (tx_command, mut rx_command) = mpsc::channel::<WsCommand>(32);
-        let (tx_message, rx_message) = ws_ingress_channel(
-            WEBSOCKET_INGRESS_CAPACITY,
-            WEBSOCKET_INGRESS_MAX_QUEUED_BYTES,
-        );
+        let (tx_message, rx_message) = ws_ingress_channel();
         let (tx_failure, rx_failure) = oneshot::channel();
         let pump_task = tokio::spawn(async move {
             let mut inner = inner;

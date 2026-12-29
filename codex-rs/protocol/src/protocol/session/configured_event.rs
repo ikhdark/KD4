@@ -10,8 +10,6 @@ use ts_rs::TS;
 
 use crate::SessionId;
 use crate::ThreadId;
-use crate::models::ActivePermissionProfile;
-use crate::models::PermissionProfile;
 use crate::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use super::source::ThreadSource;
 use super::super::AskForApproval;
@@ -44,15 +42,6 @@ pub struct SessionConfiguredEvent {
 
     /// When to escalate for approval for execution
     pub approval_policy: AskForApproval,
-
-    /// Canonical effective permissions for commands executed in the session.
-    pub permission_profile: PermissionProfile,
-
-    /// Named or implicit built-in profile that produced `permission_profile`,
-    /// when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub active_permission_profile: Option<ActivePermissionProfile>,
 
     /// Working directory that should be treated as the *root* of the
     /// session.
@@ -93,9 +82,6 @@ impl<'de> Deserialize<'de> for SessionConfiguredEvent {
             model_provider_id: String,
             service_tier: Option<String>,
             approval_policy: AskForApproval,
-            permission_profile: PermissionProfile,
-            #[serde(default)]
-            active_permission_profile: Option<ActivePermissionProfile>,
             cwd: AbsolutePathBuf,
             reasoning_effort: Option<ReasoningEffortConfig>,
             initial_messages: Option<Vec<EventMsg>>,
@@ -103,7 +89,6 @@ impl<'de> Deserialize<'de> for SessionConfiguredEvent {
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        let permission_profile = wire.permission_profile;
 
         Ok(Self {
             session_id: wire.session_id,
@@ -116,8 +101,6 @@ impl<'de> Deserialize<'de> for SessionConfiguredEvent {
             model_provider_id: wire.model_provider_id,
             service_tier: wire.service_tier,
             approval_policy: wire.approval_policy,
-            permission_profile,
-            active_permission_profile: wire.active_permission_profile,
             cwd: wire.cwd,
             reasoning_effort: wire.reasoning_effort,
             initial_messages: wire.initial_messages,

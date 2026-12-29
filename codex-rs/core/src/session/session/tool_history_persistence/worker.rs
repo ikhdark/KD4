@@ -10,12 +10,12 @@ const TOOL_HISTORY_JOURNAL_COMPACTION_BYTES: u64 = 1024 * 1024;
 const TOOL_HISTORY_JOURNAL_DEFERRAL_FACTOR: u64 = 4;
 
 impl ToolHistoryPersistenceQueue {
-    pub(in crate::session::session) fn new_with_owner(
+    pub(in crate::session::session) fn new(
         io_gate: Arc<Semaphore>,
         codex_home: PathBuf,
         thread_id: ThreadId,
         initial_state: crate::tool_history::ToolHistoryState,
-        owner: Option<Arc<SessionStorageOwnership>>,
+        owner: Arc<SessionStorageOwnership>,
         read_only: bool,
     ) -> Self {
         let state = Arc::new(tokio::sync::Mutex::new(

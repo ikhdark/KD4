@@ -74,7 +74,7 @@ impl TurnTimingState {
         let observed_at_ms = state
             .elapsed_since_start(sample.time.monotonic_ns)
             .map(u128_to_u64_ms);
-        let legacy_first_poll_at_ms = observed_at_ms
+        let derived_first_poll_at_ms = observed_at_ms
             .zip(timing.total_duration_ms)
             .map(|(observed, total)| observed.saturating_sub(total));
         let request_created_at_ms = lifecycle_boundary_at(
@@ -82,7 +82,7 @@ impl TurnTimingState {
             ToolLifecycleBoundary::RequestCreated,
         )
         .or_else(|| {
-            legacy_first_poll_at_ms
+            derived_first_poll_at_ms
                 .zip(timing.item_to_first_poll_ms)
                 .map(|(first_poll, queued)| first_poll.saturating_sub(queued))
         });
@@ -128,7 +128,7 @@ impl TurnTimingState {
                     .zip(timing.item_to_first_poll_ms)
                     .map(|(accepted, queued)| accepted.saturating_add(queued))
             })
-            .or(legacy_first_poll_at_ms);
+            .or(derived_first_poll_at_ms);
         let generation_index = crate::turn_timing::sampling_generation_index(&timing.sampling_generation_id)
             .filter(|index| {
                 state
@@ -171,10 +171,6 @@ impl TurnTimingState {
             parallel_gate_wait_ms: timing.parallel_gate_wait_ms,
             authorization_state_coordination_ms: timing.authorization_state_coordination_ms,
             handler_duration_ms: timing.handler_duration_ms,
-            workspace_evidence_before_ms: timing.workspace_evidence_before_ms,
-            workspace_evidence_before_cache_hit: timing.workspace_evidence_before_cache_hit,
-            workspace_evidence_before_timed_out_git_dependencies: timing
-                .workspace_evidence_before_timed_out_git_dependencies,
             workspace_evidence_after_ms: timing.workspace_evidence_after_ms,
             pre_tool_hook_ms: timing.pre_tool_hook_ms,
             post_tool_hook_ms: timing.post_tool_hook_ms,
@@ -191,7 +187,8 @@ impl TurnTimingState {
             timer_waits: timing.timer_waits,
             timer_waits_omitted_count: timing.timer_waits_omitted_count,
             duration_ns: timing.duration_ns,
-            retry_count: timing.retry_count,
+            // Re-entering an output wait is not a new execution attempt.
+            retry_count: 0,
             reentry_count: timing.reentry_count,
             next_sample_block_reason: NextSampleBlockReason::ReadyToSample,
         };
@@ -243,7 +240,7 @@ impl TurnTimingState {
             state.archive_record(&mut archive, false, || ArchiveEvent::Lifecycle {
                 execution_id: execution_id.clone(), call_id: call_id.to_owned(),
                 lifecycle_events: timing.lifecycle_events, timer_waits: timing.timer_waits,
-                retry_count: timing.retry_count, reentry_count: timing.reentry_count,
+                reentry_count: timing.reentry_count,
                 timer_waits_omitted_count: timing.timer_waits_omitted_count,
                 handler_lifecycle_events_omitted_count: timing.handler_lifecycle_events_omitted_count,
                 output_collected_at_ms: timing.output_collected_at_ms,
@@ -288,7 +285,6 @@ impl TurnTimingState {
         tool_call.timer_waits_omitted_count = timing.timer_waits_omitted_count;
         tool_call.duration_ns.first_poll_to_output_collected =
             timing.duration_ns.first_poll_to_output_collected;
-        tool_call.retry_count = timing.retry_count;
         tool_call.reentry_count = timing.reentry_count;
         tool_call.delivered_at_ms = lifecycle_boundary_at(
             &tool_call.lifecycle_events,

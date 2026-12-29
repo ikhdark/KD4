@@ -25,7 +25,8 @@ const MAX_REFERENCED_FIELD_BYTES: usize = 6 * MAX_INPUT_BYTES;
 const MAX_CACHED_EVENT_FIELDS: usize = 64;
 const MAX_INPUT_NODES: usize = 64 * 1024;
 const MAX_INPUT_DEPTH: usize = 128;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 bytes of text accepted from one hook, including separators.
+pub const MAX_MCP_HOOK_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct McpHookTarget {
@@ -58,26 +59,23 @@ pub struct HookMcpCall {
     pub input: Map<String, Value>,
     /// Absolute wall-clock limit, shared by input preparation, plugin trust and the call.
     pub wall_deadline: TokioInstant,
-    /// Maximum UTF-8 bytes of text accepted from this hook, including separators.
-    pub max_output_bytes: usize,
 }
 
 impl HookMcpCall {
     /// Report text that would exceed the hook acceptance limit while collecting it.
-    pub fn output_limit_error(max_output_bytes: usize) -> anyhow::Error {
-        McpHookOutputLimit(max_output_bytes).into()
+    pub fn output_limit_error() -> anyhow::Error {
+        McpHookOutputLimit.into()
     }
 }
 
 #[derive(Debug)]
-struct McpHookOutputLimit(usize);
+struct McpHookOutputLimit;
 
 impl fmt::Display for McpHookOutputLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "MCP hook output exceeds its {}-byte text acceptance limit",
-            self.0
+            "MCP hook output exceeds its {MAX_MCP_HOOK_OUTPUT_BYTES}-byte text acceptance limit"
         )
     }
 }
@@ -122,7 +120,6 @@ pub(crate) async fn run_mcp_tool(
             tool: target.tool.clone(),
             input,
             wall_deadline,
-            max_output_bytes: MAX_OUTPUT_BYTES,
         };
         ensure!(
             TokioInstant::now() < wall_deadline,
@@ -136,8 +133,8 @@ pub(crate) async fn run_mcp_tool(
             execution.mark_entered();
         }
         let text = executor.execute(call).await?;
-        if text.len() > MAX_OUTPUT_BYTES {
-            return Err(HookMcpCall::output_limit_error(MAX_OUTPUT_BYTES));
+        if text.len() > MAX_MCP_HOOK_OUTPUT_BYTES {
+            return Err(HookMcpCall::output_limit_error());
         }
         Ok(text)
     }
@@ -147,7 +144,7 @@ pub(crate) async fn run_mcp_tool(
         Err(error) => (
             None,
             String::new(),
-            Some(error.to_string()),
+            Some(format!("{error:#}")),
             error
                 .is::<McpHookOutputLimit>()
                 .then_some(CommandOutputFailure::OutputLimit),

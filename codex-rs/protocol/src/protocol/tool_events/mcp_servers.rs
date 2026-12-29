@@ -36,9 +36,7 @@ pub fn new_mcp_startup_attempt_id() -> String {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct McpStartupUpdateEvent {
     /// Opaque identity shared by all events emitted for one startup attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub startup_attempt_id: Option<String>,
+    pub startup_attempt_id: String,
     /// The queued refresh that caused this attempt, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -62,9 +60,7 @@ pub enum McpStartupStatus {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, Default)]
 pub struct McpStartupCompleteEvent {
     /// Opaque identity shared by all events emitted for one startup attempt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub startup_attempt_id: Option<String>,
+    pub startup_attempt_id: String,
     /// The queued refresh that caused this attempt, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

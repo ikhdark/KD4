@@ -145,19 +145,6 @@ pub(super) fn actionable_plugin_summary_schema(
     schema.into()
 }
 
-impl PluginSummary {
-    /// Returns the user-facing plugin name, falling back to the manifest name.
-    pub fn display_name(&self) -> String {
-        self.interface
-            .as_ref()
-            .and_then(|interface| interface.display_name.as_deref())
-            .map(str::trim)
-            .filter(|display_name| !display_name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.name.clone())
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]

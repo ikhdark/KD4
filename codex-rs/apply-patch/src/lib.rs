@@ -12,7 +12,6 @@ mod manifest;
 mod parser;
 mod placeholder;
 mod preflight;
-mod provenance;
 mod rust_macro;
 mod seek_sequence;
 mod source_hash;
@@ -22,6 +21,7 @@ mod unique_anchor;
 mod verified_action;
 
 use std::io;
+use std::pin::Pin;
 
 use anyhow::Result;
 use codex_exec_server::ExecutorFileSystem;
@@ -64,9 +64,6 @@ pub use preflight::endpoints::mutation_continuity_identity;
 pub use preflight::verify_apply_patch_args;
 pub use source_hash::SourceHashRef;
 
-pub use provenance::CompetingChanges;
-pub use provenance::compact_change_ownership_hints;
-pub use provenance::invalidate_change_ownership_hints;
 pub use manifest::PatchByteIdentity;
 pub use manifest::PatchFileOutcome;
 pub use manifest::PatchManifestEntry;
@@ -98,28 +95,29 @@ pub struct ApplyPatchArgs {
     pub revision_guards: Vec<FileRevisionGuard>,
 }
 
-/// A policy can veto any concrete publication, including a rebased update.
-pub type PublicationPolicy = fn(&PathUri, Option<&str>, &PathUri, &str) -> Option<&'static str>;
+/// One file with its text before and after a whole patch; `None` where it does not exist.
+pub struct PublishedFile<'a> {
+    pub path: &'a PathUri,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
+/// A policy can veto the files a patch would publish, including rebased updates.
+/// Its first argument is the patch's working directory.
+pub type PublicationPolicy = for<'a> fn(
+    &'a PathUri,
+    Vec<PublishedFile<'a>>,
+) -> Pin<Box<dyn Future<Output = Option<&'static str>> + Send + 'a>>;
 
 /// Execute the verified destructive preimages, rather than selecting a newer
 /// delete/destination baseline when approval or scheduling took time.
-pub async fn apply_verified_patch_with_cancellation(
-    action: &ApplyPatchAction,
-    stdout: &mut impl std::io::Write,
-    stderr: &mut impl std::io::Write,
-    fs: &dyn ExecutorFileSystem,
-    is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
-    apply_checked_patch_with_cancellation(action, stdout, stderr, fs, is_cancelled, None).await
-}
-
 pub async fn apply_checked_patch_with_cancellation(
     action: &ApplyPatchAction,
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
     fs: &dyn ExecutorFileSystem,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-    policy: Option<PublicationPolicy>,
+    policy: PublicationPolicy,
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     check_patch_cancelled(is_cancelled).map_err(ApplyPatchFailure::without_delta)?;
     if action.prepared_request_sha256 != prepared_request_sha256(&action.patch, &action.cwd) {

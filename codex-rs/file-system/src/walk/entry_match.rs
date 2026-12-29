@@ -19,7 +19,6 @@ pub(super) struct EntryMatcher<'o> {
     options: &'o WalkOptions,
     filters: PreparedWalkFilters,
     name_chars: Vec<char>,
-    path_chars: Vec<char>,
 }
 
 impl<'o> EntryMatcher<'o> {
@@ -28,7 +27,6 @@ impl<'o> EntryMatcher<'o> {
             options,
             filters: PreparedWalkFilters::new(&options.filters),
             name_chars: Vec::new(),
-            path_chars: Vec::new(),
         }
     }
 
@@ -37,40 +35,24 @@ impl<'o> EntryMatcher<'o> {
         path: &PathUri,
         kind: WalkEntryKind,
         (file_name, name_is_lossless): (&str, bool),
-        relative_path: Option<&str>,
         ignore_rules: Option<&WalkIgnoreRules>,
     ) -> EntryVerdict {
-        let Self { options, filters, name_chars, path_chars } = self;
+        let Self { options, filters, name_chars } = self;
         // File filters cannot prune directories needed for coverage. Only
         // reject a non-Unicode label when this entry actually needs a text
         // match; never apply a Unicode pattern to its replacement label.
         let needs_text_match = match kind {
-            WalkEntryKind::File => {
-                options.filters.has_file_includes()
-                    || !options.filters.exclude.is_empty()
-                    || !options.filters.exclude_paths.is_empty()
-            }
-            WalkEntryKind::Directory => {
-                !options.filters.exclude_directories.is_empty()
-                    || !options.filters.exclude_directory_paths.is_empty()
-            }
-        };
-        let needs_path_match = match kind {
-            WalkEntryKind::File => {
-                !options.filters.include_paths.is_empty()
-                    || !options.filters.exclude_paths.is_empty()
-            }
-            WalkEntryKind::Directory => !options.filters.exclude_directory_paths.is_empty(),
+            WalkEntryKind::File => !options.filters.include.is_empty(),
+            WalkEntryKind::Directory => !options.filters.exclude_directories.is_empty(),
         };
         // A literal ASCII suffix in a basename include is a necessary
         // condition even for an opaque native name. Skip proven misses
         // without spending the response budget on errors; retain diagnostics
-        // for names that might match or still need a path/gitignore match.
+        // for names that might match or still need a gitignore match.
         if kind == WalkEntryKind::File
             && !name_is_lossless
             && !options.apply_gitignore
             && !options.filters.include.is_empty()
-            && options.filters.include_paths.is_empty()
             && path.to_abs_path().is_ok_and(|native| {
                 native.as_path().file_name().is_some_and(|name| {
                     options.filters.include.iter().all(|pattern| {
@@ -84,9 +66,7 @@ impl<'o> EntryMatcher<'o> {
         {
             return EntryVerdict::Excluded;
         }
-        if (!name_is_lossless && (needs_text_match || options.apply_gitignore))
-            || (needs_path_match && relative_path.is_none())
-        {
+        if !name_is_lossless && (needs_text_match || options.apply_gitignore) {
             return EntryVerdict::Unmatchable;
         }
         if ignore_rules
@@ -97,20 +77,11 @@ impl<'o> EntryMatcher<'o> {
         if needs_text_match {
             name_chars.clear();
             name_chars.extend(file_name.chars());
-            path_chars.clear();
-            if needs_path_match && let Some(relative_path) = relative_path {
-                path_chars.extend(relative_path.chars());
-            }
-            let path_segments = if needs_path_match {
-                path_chars.split(|c| *c == '/').collect::<Vec<_>>()
-            } else {
-                Vec::new()
+            let included = match kind {
+                WalkEntryKind::File => filters.includes_file(name_chars),
+                WalkEntryKind::Directory => !filters.excludes_directory(name_chars),
             };
-            if (kind == WalkEntryKind::File
-                && !filters.includes_file(name_chars, &path_segments))
-                || (kind == WalkEntryKind::Directory
-                    && filters.excludes_directory(name_chars, &path_segments))
-            {
+            if !included {
                 return EntryVerdict::Excluded;
             }
         }

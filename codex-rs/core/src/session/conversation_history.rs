@@ -421,6 +421,7 @@ impl Session {
                         crate::plan_store::PlanScopeInputs::for_turn(
                             state.history.raw_items().iter().chain(&items),
                             &turn_context.sub_id,
+                            None,
                         )
                     };
                     session.services.plan_store.stage_steering(inputs).await

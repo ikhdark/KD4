@@ -18,18 +18,16 @@ use shell_output_summary::summarize_shell_output_with_source;
 
 const OUTPUT_HEADING: &str = "Output:";
 
-pub(crate) fn project_exec_output_for_model_with_budget(
+pub(crate) fn project_exec_output_for_model(
     exec_output: &ExecToolCallOutput,
     truncation_policy: TruncationPolicy,
-    requested_limit: Option<usize>,
-    command_text: Option<&str>,
 ) -> FormattedExecOutput {
     let duration_seconds = ((exec_output.duration.as_secs_f32()) * 10.0).round() / 10.0;
     let exit_code = format!("Exit code: {}", exec_output.exit_code);
     let wall_time = format!("Wall time: {duration_seconds} seconds");
     let envelope_header = format!("{exit_code}\n{wall_time}\n{OUTPUT_HEADING}\n");
     let (content, limits, summarized) = exec_output_content(
-        exec_output, truncation_policy, requested_limit, command_text, approx_token_count(&envelope_header),
+        exec_output, truncation_policy, approx_token_count(&envelope_header),
     );
     let truncated = truncate_text_with_output_limit(&content, limits);
     let total_lines = content.lines().count();
@@ -53,7 +51,8 @@ pub fn format_exec_output_str(
     exec_output: &ExecToolCallOutput,
     truncation_policy: TruncationPolicy,
 ) -> String {
-    project_exec_output_text(exec_output, truncation_policy).text
+    let (content, limits, _) = exec_output_content(exec_output, truncation_policy, /*reserved_tokens*/ 0);
+    formatted_truncate_text_with_output_limit(&content, limits).text
 }
 
 pub(crate) struct FormattedExecOutput {
@@ -61,48 +60,17 @@ pub(crate) struct FormattedExecOutput {
     pub(crate) reduced: bool,
 }
 
-pub(crate) fn project_exec_output_text(
-    exec_output: &ExecToolCallOutput,
-    truncation_policy: TruncationPolicy,
-) -> FormattedExecOutput {
-    project_exec_output_text_with_budget(
-        exec_output,
-        truncation_policy,
-        /*requested_limit*/ None,
-        /*command_text*/ None,
-    )
-}
-
-pub(crate) fn project_exec_output_text_with_budget(
-    exec_output: &ExecToolCallOutput,
-    truncation_policy: TruncationPolicy,
-    requested_limit: Option<usize>,
-    command_text: Option<&str>,
-) -> FormattedExecOutput {
-    let (content, limits, summarized) = exec_output_content(
-        exec_output, truncation_policy, requested_limit, command_text, /*reserved_tokens*/ 0,
-    );
-    let truncated = formatted_truncate_text_with_output_limit(&content, limits);
-    FormattedExecOutput {
-        reduced: summarized || truncated.was_truncated,
-        text: truncated.text,
-    }
-}
-
 // Both projections choose the same source and summary. Only the model envelope
 // reserves header space, and each caller retains its own final truncation.
 fn exec_output_content<'a>(
     exec_output: &'a ExecToolCallOutput,
     truncation_policy: TruncationPolicy,
-    requested_limit: Option<usize>,
-    command_text: Option<&str>,
     reserved_tokens: usize,
 ) -> (Cow<'a, str>, OutputLimitResolution, bool) {
     let raw_content = build_content_with_timeout(exec_output);
     let limits = resolve_output_limits(
-        requested_limit,
+        /*requested_limit*/ None,
         OutputOutcome::from_exit_status(Some(exec_output.exit_code), exec_output.timed_out),
-        command_text,
         &raw_content,
         truncation_policy.token_budget(),
     );
@@ -114,9 +82,9 @@ fn exec_output_content<'a>(
                 exec_output.exit_code,
                 exec_output.timed_out,
                 ShellOutputSummaryOptions {
-                    enabled: true,
                     applied_token_limit: Some(content_limit),
-                    command_text,
+                    command_text: None,
+                    is_check: false,
                 },
                 complete_exec_output_streams(exec_output),
             )
@@ -159,6 +127,6 @@ fn with_timeout_notice<'a>(
     }
 }
 
-pub(super) fn build_content_with_timeout(exec_output: &ExecToolCallOutput) -> Cow<'_, str> {
+fn build_content_with_timeout(exec_output: &ExecToolCallOutput) -> Cow<'_, str> {
     with_timeout_notice(exec_output, Cow::Borrowed(&exec_output.aggregated_output.text), false)
 }

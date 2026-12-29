@@ -1,7 +1,6 @@
 //! Session-wide mutable state.
 
 use codex_protocol::models::ResponseItem;
-use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use std::collections::HashMap;
 
 use super::AdditionalContextStore;
@@ -9,7 +8,6 @@ use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
 use super::auto_compact_window::FirstRequestInput;
-use super::permission_grants::PermissionGrants;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
@@ -35,7 +33,7 @@ struct NonContextReceipt {
     usage: TokenUsage,
 }
 
-/// Persistent, session-scoped state previously stored directly on `Session`.
+/// Persistent, session-scoped state behind the session lock.
 pub(crate) struct SessionState {
     pub(crate) session_configuration: SessionConfiguration,
     pub(crate) history: ContextManager,
@@ -71,7 +69,6 @@ pub(crate) struct SessionState {
     pub(crate) startup_transport: Option<SessionStartupTransportHandle>,
     pending_initial_session_start_source: Option<codex_hooks::SessionStartSource>,
     pending_compact_session_starts: u64,
-    permission_grants: PermissionGrants,
     next_turn_is_first: bool,
     pending_context_baseline: Option<ContextBaselineCandidate>,
     /// CLAUDE-S02: generations counted for the session's current typed worker
@@ -107,7 +104,6 @@ impl SessionState {
             startup_transport: None,
             pending_initial_session_start_source: None,
             pending_compact_session_starts: 0,
-            permission_grants: PermissionGrants::default(),
             next_turn_is_first: true,
             pending_context_baseline: None,
             periodic_partial_generations: None,
@@ -289,10 +285,6 @@ impl SessionState {
         self.auto_compact_window.window_number()
     }
 
-    pub(crate) fn auto_compact_window_ids(&self) -> AutoCompactWindowIds {
-        self.auto_compact_window.ids()
-    }
-
     pub(crate) fn restore_auto_compact_window(
         &mut self,
         window_number: u64,
@@ -423,20 +415,5 @@ impl SessionState {
         }
         self.pending_compact_session_starts -= 1;
         Some(codex_hooks::SessionStartSource::Compact)
-    }
-
-    pub(crate) fn record_granted_permissions(
-        &mut self,
-        approval_scope_id: &str,
-        permissions: UriAdditionalPermissionProfile,
-    ) {
-        self.permission_grants.record(approval_scope_id, &permissions);
-    }
-
-    pub(crate) fn granted_permissions(
-        &self,
-        approval_scope_id: &str,
-    ) -> Option<UriAdditionalPermissionProfile> {
-        self.permission_grants.get(approval_scope_id)
     }
 }

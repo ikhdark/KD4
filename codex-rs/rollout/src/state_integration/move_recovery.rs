@@ -5,6 +5,7 @@ use std::path::Path;
 use codex_protocol::ThreadId;
 use tracing::warn;
 
+use super::recovery::ensure_rollout_of_thread;
 use super::row_repair::reconcile_rollout_for_coverage;
 
 /// Only this maintenance owner resolves abandoned moves. The stable logical
@@ -42,8 +43,7 @@ pub(in crate::state_integration) async fn recover_pending_indexed_rollout_moves(
                 (None, Some(path)) => (path, archive),
                 _ => anyhow::bail!("cannot establish one physical rollout after a pending move"),
             };
-            anyhow::ensure!(crate::verified_rollout_thread_id(&path).await? == id,
-                "pending rollout move path belongs to a different thread");
+            ensure_rollout_of_thread(&path, id).await?;
             let existing = runtime.get_thread(id).await?;
             let indexed = existing.as_ref().is_some_and(|row| {
                 crate::plain_rollout_path(&row.rollout_path) == crate::plain_rollout_path(&path)
@@ -52,6 +52,12 @@ pub(in crate::state_integration) async fn recover_pending_indexed_rollout_moves(
             if !indexed {
                 anyhow::ensure!(reconcile_rollout_for_coverage(runtime, &path, archived).await,
                     "failed to reconcile the committed rollout move");
+                if existing.is_some() {
+                    // An unreadable rollout moves its existing row without a new extraction.
+                    crate::state_integration::read_repair_rollout_path(
+                        Some(runtime), Some(id), Some(archived), &path,
+                    ).await;
+                }
             }
             runtime.finish_indexed_rollout_move(id).await
         }.await;

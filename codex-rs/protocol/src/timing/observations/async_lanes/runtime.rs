@@ -24,7 +24,6 @@ use super::super::RUNTIME_ASYNC_SUFFIX;
 use super::super::Receipt;
 use super::super::journal_directory;
 use super::super::occurrence_now;
-use super::super::rollover_enabled;
 pub use client_render::ClientRenderReceipt;
 pub use scoped_span::Span;
 
@@ -55,10 +54,9 @@ pub fn prepare_runtime_async_lane() -> bool {
         .get_or_init(|| {
             let directory = journal_directory()?.to_path_buf();
             let _ = super::process_clock_domain_id();
-            let rollover = rollover_enabled();
             RuntimeAsyncSink::spawn(AsyncLane::Runtime, "runtime-async-observations", move |reader| {
                 if let Some(lane) = Lane::open(&directory, RUNTIME_ASYNC_SUFFIX) {
-                    write_runtime_async_lane(lane, &directory, rollover, reader);
+                    write_runtime_async_lane(lane, &directory, reader);
                 }
             })
         })
@@ -174,7 +172,6 @@ fn charge_runtime_async_value(budget: &mut usize, value: &Value, depth: usize) -
 fn write_runtime_async_lane(
     mut lane: Lane,
     directory: &Path,
-    rollover: bool,
     mut reader: AsyncReader<RuntimeAsyncRow>,
 ) {
     let target = LaneTarget {
@@ -182,7 +179,6 @@ fn write_runtime_async_lane(
         name: RUNTIME_ASYNC_LANE,
         suffix: RUNTIME_ASYNC_SUFFIX,
         limit: MAX_BYTES,
-        rollover,
     };
     let mut previous_at_ns = 0;
     loop {

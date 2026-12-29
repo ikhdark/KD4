@@ -10,7 +10,6 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::TurnTimingGenerationDisposition;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::trace_span;
@@ -208,7 +207,6 @@ pub(super) fn run_sampling_request<'a>(
                 pending_continuation_cause,
                 &turn_context.session_source,
                 generation_request.purpose,
-                TurnTimingGenerationDisposition::DecisionBearing,
                 Some(generation_request.relevant_state_fingerprint.clone()),
                 generation_request.failure_fingerprint.clone(),
             );

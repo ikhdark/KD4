@@ -7,7 +7,6 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::io;
 
-use super::EnvironmentProjectInstructions;
 use super::INSTRUCTION_ENTRY_SEPARATOR;
 use super::InstructionEntry;
 use super::InstructionProvenance;
@@ -19,6 +18,7 @@ use super::ProjectDocCandidate;
 use super::ProjectDocOmission;
 use super::ProjectDocRead;
 use super::RetainedProjectDoc;
+use super::WorkspaceInstructions;
 use super::omission_recovery::RECOVERY_UNAVAILABLE;
 use super::project_instruction_source_header;
 
@@ -37,7 +37,7 @@ const TRUNCATED_DOC_GUIDANCE: &str =
 const LIVE_SOURCE_GUIDANCE: &str =
     "This reads the live source; if it changed, reread this file in full.";
 const UNREAD_DOC_GUIDANCE: &str =
-    "The following instruction files were found but could not be read completely. Before affected work, read the exact live files in their named environments; any cached bodies are not a fresh read.";
+    "The following instruction files were found but could not be read completely. Before affected work, read the exact live files; any cached bodies are not a fresh read.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetainedUtf8Boundary {
@@ -47,11 +47,10 @@ enum RetainedUtf8Boundary {
 }
 
 pub(super) fn render_project_docs(
-    environment_id: &str,
     cwd: &PathUri,
     project_docs: Vec<LoadedProjectDoc>,
     max_rendered_bytes: usize,
-) -> EnvironmentProjectInstructions {
+) -> WorkspaceInstructions {
     let mut remaining = max_rendered_bytes;
     let mut loaded = LoadedAgentsMd::default();
     let mut entries = Vec::new();
@@ -73,12 +72,11 @@ pub(super) fn render_project_docs(
         let Some((text, retained_bytes)) = render_project_doc_to_budget(
             &mut read,
             &candidate.path,
-            environment_id,
             remaining.saturating_sub(separator_bytes + source_header_bytes),
         ) else {
             let omitted = std::iter::once(LoadedProjectDoc { candidate, read }).chain(project_docs);
             omitted_documents.extend(omitted.map(|doc| {
-                ProjectDocOmission::new(environment_id, cwd, &doc.candidate.path, doc.read.original_bytes)
+                ProjectDocOmission::new(cwd, &doc.candidate.path, doc.read.original_bytes)
             }));
             // Do not let a shorter broad-file notice displace this nearer document.
             break;
@@ -96,7 +94,6 @@ pub(super) fn render_project_docs(
 
         let rendered_bytes = ContextUserInstructions::escaped_text_len(&text);
         retained_sources.push(RetainedProjectDoc {
-            environment_id: environment_id.to_string(),
             cwd: cwd.clone(),
             candidate: candidate.clone(),
             read,
@@ -105,7 +102,6 @@ pub(super) fn render_project_docs(
             contents: text,
             provenance: InstructionProvenance::Project {
                 source_path: candidate.path,
-                environment_id: environment_id.to_string(),
                 cwd: cwd.clone(),
             },
         });
@@ -115,7 +111,7 @@ pub(super) fn render_project_docs(
     entries.reverse();
     loaded.entries.extend(entries);
 
-    EnvironmentProjectInstructions {
+    WorkspaceInstructions {
         loaded: (!loaded.is_empty()).then_some(loaded),
         retained_sources,
         omitted_documents,
@@ -170,7 +166,7 @@ fn project_doc_path_rows(
     for document in documents {
         let row = format!(
             "\n{}",
-            serde_json::json!({"environment_id":document.environment_id,"path":document.path})
+            serde_json::json!({"path":document.path})
                 .to_string()
                 .replace('<', "\\u003c")
                 .replace('>', "\\u003e")
@@ -202,14 +198,12 @@ fn project_doc_path_rows(
 fn render_project_doc_to_budget(
     read: &mut ProjectDocRead,
     path: &PathUri,
-    environment_id: &str,
     max_bytes: usize,
 ) -> Option<(String, usize)> {
     fn render(
         raw: &[u8],
         original_bytes: u64,
         path: &PathUri,
-        environment_id: &str,
     ) -> String {
         let decoded = String::from_utf8_lossy(raw);
         let invalid_utf8 = matches!(decoded, std::borrow::Cow::Owned(_));
@@ -222,7 +216,7 @@ fn render_project_doc_to_budget(
                 text.push_str("\n\n");
             }
             text.push_str(&project_doc_truncation_notice(
-                path, environment_id, original_bytes, raw.len(), invalid_utf8,
+                path, original_bytes, raw.len(), invalid_utf8,
             ));
         }
         text
@@ -232,7 +226,7 @@ fn render_project_doc_to_budget(
     let limit = raw.len().min(max_bytes);
     let candidate = |probe| {
         let bytes = retained_project_doc_bytes(raw, probe);
-        let text = render(&raw[..bytes], read.original_bytes, path, environment_id);
+        let text = render(&raw[..bytes], read.original_bytes, path);
         (bytes, text)
     };
     // Full content has no omission notice and may fit even immediately above
@@ -458,7 +452,6 @@ fn classify_retained_utf8_boundary(
 
 fn project_doc_truncation_notice(
     source_path: &PathUri,
-    environment_id: &str,
     original_bytes: u64,
     retained_bytes: usize,
     invalid_utf8: bool,
@@ -480,7 +473,7 @@ fn project_doc_truncation_notice(
         arguments["encoding"] = serde_json::json!("base64");
     }
     notice.push_str(&format!(
-        "\n{TRUNCATED_DOC_GUIDANCE} In environment {environment_id}, continue with read_file: {arguments}. Follow any continuation and read the remaining bytes through {original_bytes}. {}",
+        "\n{TRUNCATED_DOC_GUIDANCE} Continue with read_file: {arguments}. Follow any continuation and read the remaining bytes through {original_bytes}. {}",
         instruction_recovery(LIVE_SOURCE_GUIDANCE),
     ));
     notice

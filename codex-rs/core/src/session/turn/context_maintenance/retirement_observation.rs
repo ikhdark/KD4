@@ -7,6 +7,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tool_history::PressureRetirementTrigger;
 
+use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use super::relief_ledger::ReliefLedger;
 use super::relief_ledger::ReliefPrediction;
 
@@ -63,7 +64,6 @@ pub(super) struct RetirementAttemptObservation<'a> {
     pub(super) trigger: PressureRetirementTrigger,
     pub(super) outcome: RetirementOutcome,
     projected: bool,
-    kept_generations: usize,
     limits_observed: bool,
     pressure_tokens: i64,
     scope_tokens: i64,
@@ -83,7 +83,6 @@ impl<'a> RetirementAttemptObservation<'a> {
         turn: &'a TurnContext,
         trigger: PressureRetirementTrigger,
         projected: bool,
-        kept_generations: usize,
     ) -> Self {
         Self {
             timing: &turn.turn_timing_state,
@@ -97,7 +96,6 @@ impl<'a> RetirementAttemptObservation<'a> {
             trigger,
             outcome: RetirementOutcome::CancelledOrAbandoned,
             projected,
-            kept_generations,
             limits_observed: false,
             pressure_tokens: 0,
             scope_tokens: 0,
@@ -156,7 +154,7 @@ impl<'a> RetirementAttemptObservation<'a> {
             .filter(|row| PressureRetirementReason::Selected.matches(&row["reason"])).collect::<Vec<_>>();
         serde_json::json!({
             "version":1, "event_id":self.event_id,
-            "trigger":self.trigger.as_str(), "kept_generations":self.kept_generations,
+            "trigger":self.trigger.as_str(), "kept_generations":CONTEXT_PRESSURE_KEPT_GENERATIONS,
             "pressure_tokens":self.limits_observed.then_some(self.pressure_tokens),
             "scope_tokens":self.limits_observed.then_some(self.scope_tokens),
             "scope_limit":self.scope_limit, "full_limit":self.full_limit,
@@ -173,7 +171,7 @@ impl Drop for RetirementAttemptObservation<'_> {
         self.timing.record_context_retirement(&self.event_id, self.started, serde_json::json!({
             "thread_id":self.thread_id, "turn_id":self.turn_id,
             "trigger":self.trigger.as_str(), "outcome":self.outcome.as_str(), "published":self.published,
-            "projected":self.projected, "kept_generations":self.kept_generations,
+            "projected":self.projected, "kept_generations":CONTEXT_PRESSURE_KEPT_GENERATIONS,
             "limits_observed":self.limits_observed, "pressure_tokens":self.pressure_tokens,
             "scope_tokens":self.scope_tokens, "scope_limit":self.scope_limit,
             "full_limit":self.full_limit, "selected_outputs":self.selected_outputs,
@@ -191,7 +189,7 @@ impl Drop for RetirementAttemptObservation<'_> {
                 trigger = self.trigger.as_str(),
                 outcome = self.outcome.as_str(),
                 projected = self.projected,
-                kept_generations = self.kept_generations,
+                kept_generations = CONTEXT_PRESSURE_KEPT_GENERATIONS,
                 limits_observed = self.limits_observed,
                 pressure_tokens = self.pressure_tokens,
                 scope_tokens = self.scope_tokens,

@@ -1,5 +1,4 @@
 //! Shared rollback eligibility for model reconstruction and client history.
-use crate::is_code_mode_notification_id;
 use crate::user_context::is_contextual_user_message_content;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ResponseItem;
@@ -18,8 +17,6 @@ pub fn is_user_turn_boundary(item: &ResponseItem) -> bool {
         // only by trusted context producers. Text alone is not provenance.
         ResponseItem::Message { id: Some(id), .. }
             if is_trusted_stable_context_id(id) => false,
-        ResponseItem::Message { id: Some(id), role, .. }
-            if role == "user" && is_code_mode_notification_id(id) => false,
         ResponseItem::AgentMessage { .. } => true,
         ResponseItem::Message {
             id, role, content, ..

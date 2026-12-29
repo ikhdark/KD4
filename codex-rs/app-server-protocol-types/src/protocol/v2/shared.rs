@@ -81,4 +81,4 @@ pub use crate::protocol::v2::approval_policy::ApprovalsReviewer;
 pub use crate::protocol::v2::approval_policy::AskForApproval;
 pub use crate::protocol::v2::error_info::CodexErrorInfo;
 pub use crate::protocol::v2::error_info::NonSteerableTurnKind;
-pub use crate::protocol::v2::legacy_sandbox::SandboxMode;
+pub use crate::protocol::v2::client_sandbox::SandboxMode;

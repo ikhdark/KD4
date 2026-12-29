@@ -27,10 +27,6 @@ fn is_rollout_temp_file_name(name: &str) -> bool {
     if !stem.starts_with("rollout-") {
         return false;
     }
-    // Retain cleanup of the legacy compression temporary name.
-    if stem.ends_with(".jsonl.zst") {
-        return true;
-    }
     let Some((_, process_and_counter)) = stem.rsplit_once(".jsonl.decompress.") else {
         return false;
     };

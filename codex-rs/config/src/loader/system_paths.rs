@@ -1,4 +1,3 @@
-use crate::loader::options::LoaderOverrides;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::io;
 use std::path::PathBuf;
@@ -10,30 +9,14 @@ pub(super) fn managed_config_default_path() -> PathBuf {
     windows_codex_system_dir().join("managed_config.toml")
 }
 
-fn system_requirements_toml_file() -> io::Result<AbsolutePathBuf> {
-    windows_system_requirements_toml_file()
+pub(super) fn system_requirements_toml_file() -> io::Result<AbsolutePathBuf> {
+    let requirements_toml_file = windows_codex_system_dir().join("requirements.toml");
+    AbsolutePathBuf::try_from(requirements_toml_file)
 }
 
-pub(super) fn system_requirements_toml_file_with_overrides(
-    overrides: &LoaderOverrides,
-) -> io::Result<AbsolutePathBuf> {
-    match &overrides.system_requirements_path {
-        Some(path) => AbsolutePathBuf::from_absolute_path(path),
-        None => system_requirements_toml_file(),
-    }
-}
-
-pub fn system_config_toml_file() -> io::Result<AbsolutePathBuf> {
-    windows_system_config_toml_file()
-}
-
-pub(super) fn system_config_toml_file_with_overrides(
-    overrides: &LoaderOverrides,
-) -> io::Result<AbsolutePathBuf> {
-    match &overrides.system_config_path {
-        Some(path) => AbsolutePathBuf::from_absolute_path(path),
-        None => system_config_toml_file(),
-    }
+pub(super) fn system_config_toml_file() -> io::Result<AbsolutePathBuf> {
+    let config_toml_file = windows_codex_system_dir().join("config.toml");
+    AbsolutePathBuf::try_from(config_toml_file)
 }
 
 fn windows_codex_system_dir() -> PathBuf {
@@ -46,16 +29,6 @@ fn windows_codex_system_dir() -> PathBuf {
         PathBuf::from(DEFAULT_PROGRAM_DATA_DIR_WINDOWS)
     });
     program_data.join("OpenAI").join("Codex")
-}
-
-fn windows_system_requirements_toml_file() -> io::Result<AbsolutePathBuf> {
-    let requirements_toml_file = windows_codex_system_dir().join("requirements.toml");
-    AbsolutePathBuf::try_from(requirements_toml_file)
-}
-
-fn windows_system_config_toml_file() -> io::Result<AbsolutePathBuf> {
-    let config_toml_file = windows_codex_system_dir().join("config.toml");
-    AbsolutePathBuf::try_from(config_toml_file)
 }
 
 fn windows_program_data_dir_from_known_folder() -> io::Result<PathBuf> {

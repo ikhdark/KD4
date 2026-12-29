@@ -50,7 +50,7 @@ where
 {
     serde_json::to_value(value)
         .ok()
-        .map(|value| ToolOutputProjectionMetadata::from_json(&value, success, None))
+        .map(|value| ToolOutputProjectionMetadata::from_json(&value, success))
 }
 
 // Pass-through JSON only. Wait leaves response success unspecified; metadata

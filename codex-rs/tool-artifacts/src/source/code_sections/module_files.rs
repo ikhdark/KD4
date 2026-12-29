@@ -11,7 +11,6 @@ use super::rust_attributes::module_directories;
 pub(super) struct LinkedModule {
     pub(super) linked_path: Option<String>,
     pub(super) linked_path_candidates: Vec<String>,
-    pub(super) module_candidate_group_size: usize,
     pub(super) module_discovery_incomplete: bool,
 }
 
@@ -38,7 +37,6 @@ impl ModuleFiles {
         let WalkedSource { path, source, deadline, .. } = walked;
         let mut linked_path_candidates = Vec::new();
         let mut linked_path = None;
-        let mut module_candidate_group_size = 0;
         let mut module_discovery_incomplete = false;
         let explicit = match module_path {
             ModulePath::Conventional => Some(None),
@@ -52,7 +50,6 @@ impl ModuleFiles {
         };
         if let Some((bases, explicit)) = bases.zip(explicit) {
             if let Some(value) = explicit {
-                module_candidate_group_size = 1;
                 for base in bases {
                     budget.charge(base.as_os_str().len().saturating_add(value.len()).saturating_add(2))?;
                     let candidate = base.join(value).to_string_lossy().into_owned();
@@ -64,7 +61,6 @@ impl ModuleFiles {
                     linked_path = linked_path_candidates.pop();
                 }
             } else {
-                module_candidate_group_size = 2;
                 let name = name.trim_start_matches("r#");
                 for base in bases {
                     budget.charge((base.as_os_str().len() + name.len() + 10).saturating_mul(2))?;
@@ -87,7 +83,6 @@ impl ModuleFiles {
         Some(LinkedModule {
             linked_path,
             linked_path_candidates,
-            module_candidate_group_size,
             module_discovery_incomplete,
         })
     }

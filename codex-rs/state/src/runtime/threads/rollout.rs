@@ -15,30 +15,6 @@ impl StateRuntime {
             .await
     }
 
-    /// Replace the fallback compatibility names observed for a discovery batch.
-    /// Existing explicit titles and clears are never altered here.
-    pub async fn update_backfill_legacy_names(
-        &self,
-        claim: &crate::BackfillClaim,
-        names: &std::collections::HashMap<ThreadId, Option<String>>,
-    ) -> anyhow::Result<()> {
-        if names.is_empty() {
-            return Ok(());
-        }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::ensure_backfill_claim_on_writer(&mut tx, claim).await?;
-        sqlx::query(
-            "UPDATE threads SET legacy_name = names.value FROM json_each(?) AS names
-             WHERE threads.id = names.key AND threads.legacy_name IS NOT names.value
-               AND NOT threads.title_is_explicit",
-        )
-        .bind(serde_json::to_string(names)?)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Publish a backfill candidate only under its current lease. Keep the row
     /// and edge commits separate so retryable inference failures don't discard
     /// indexed metadata. A handoff between commits prevents the old worker from
@@ -130,7 +106,7 @@ impl StateRuntime {
             // Repair only location now, then retry extraction from this base.
             current.rollout_path = extracted.rollout_path.clone();
             current.archived_at = extracted.archived_at;
-            self.upsert_thread_on_connection(&mut tx, &current, false)
+            self.upsert_thread_on_connection(&mut tx, &current)
                 .await?;
             tx.commit().await?;
             anyhow::bail!("rollout location repaired; retry metadata reconciliation");
@@ -143,7 +119,7 @@ impl StateRuntime {
         if let Some(current) = current {
             if extracted.updated_at < current.updated_at {
                 // Identity is immutable and can be recovered independently of newer
-                // mutable settings. Do not leave legacy rows permanently unknown.
+                // mutable settings. Do not leave rows permanently unknown.
                 if (current.session_id.is_none() && extracted.session_id.is_some())
                     || (current.forked_from_id.is_none() && extracted.forked_from_id.is_some())
                     || (current.rollout_parent_thread_id.is_none()
@@ -168,12 +144,11 @@ impl StateRuntime {
             }
             // The upsert itself keeps explicit names and clears, existing Git
             // values and the recorded lineage. Only rules it lacks belong here.
-            merged.prefer_existing_inferred_title(&current);
-            // A legacy rollout with no model observation cannot clear the last
+            // A rollout with no model observation cannot clear the last
             // observed model. A known canonical model still takes precedence.
             merged.model = merged.model.or(current.model);
         }
-        self.upsert_thread_on_connection(&mut tx, &merged, false)
+        self.upsert_thread_on_connection(&mut tx, &merged)
             .await?;
         tx.commit().await?;
         Ok(())

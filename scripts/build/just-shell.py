@@ -37,13 +37,6 @@ PYTHON_RECIPE_MARKER = "{python-recipe}"
 PYTHON_RECIPE_ACTIONS = {
     "target-disk": ("disk",),
     "target-prune": ("prune",),
-    "target-optimize": (
-        "optimize", "--keep-warm-per-base", "2", "--max-age-days", "14", "--max-lane-gib", "25",
-    ),
-    "target-optimize-dry-run": (
-        "optimize", "--dry-run", "--keep-warm-per-base", "2", "--max-age-days", "14",
-        "--max-lane-gib", "25",
-    ),
     "lanes": ("lanes",),
 }
 POWERSHELL_ARGS = "@($args | Select-Object -Skip 1)"
@@ -65,27 +58,24 @@ def main() -> int:
     recipe_name = sys.argv[2] if len(sys.argv) > 2 else ""
     recipe_args = sys.argv[3:]
     try:
-        if command.startswith(PYTHON_RECIPE_MARKER):
+        if command == PYTHON_RECIPE_MARKER:
             action = PYTHON_RECIPE_ACTIONS.get(recipe_name)
             if action is None:
                 raise ValueError(f"unknown structured Python recipe: {recipe_name}")
             return run_python(
                 str(SCRIPT_DIR / "scripts" / "build" / "rust_build_status.py"),
                 [*action, *recipe_args],
-                program=command.removeprefix(PYTHON_RECIPE_MARKER).strip(),
             )
-        which = prepare_recipe_environment(command)
+        which = prepare_recipe_environment(
+            needs_rust=command_needs_rust_tooling(command)
+        )
         return run_powershell(command, recipe_name, recipe_args, which=which)
     except ValueError as exc:
         print(f"just shell adapter: {exc}", file=sys.stderr)
         return 1
 
 
-def prepare_recipe_environment(
-    command: str,
-    *,
-    needs_rust: bool | None = None,
-) -> Callable[[str], str | None]:
+def prepare_recipe_environment(*, needs_rust: bool) -> Callable[[str], str | None]:
     """Set up Python and, for Rust recipes, the compiler environment."""
     repo_root = Path(__file__).resolve().parents[2]
     cache_dir = probe_cache_dir(repo_root)
@@ -99,8 +89,6 @@ def prepare_recipe_environment(
         os.environ.update(python_updates)
         os.environ.pop("PYTHONHOME", None)
     which = memoized_which(shutil.which)
-    if needs_rust is None:
-        needs_rust = command_needs_rust_tooling(command)
     if needs_rust:
         # New installs may not be on the parent shell's PATH yet. Keep this
         # preference local to the recipe and its children.
@@ -120,29 +108,15 @@ def prepare_recipe_environment(
     return which
 
 
-def run_python(script: str, arguments: list[str], *, program: str = "python") -> int:
+def run_python(script: str, arguments: list[str]) -> int:
     """Run an explicit Python recipe without parsing or launching a shell.
 
     Keep interpreter selection after environment setup: a local scripts venv or
     caller's active venv must be used just as it is by the PowerShell adapter.
     Inherit streams and process ownership; do not buffer, retry, or detach.
     """
-    # Structured actions are disk/maintenance only. Preserve heuristic setup
-    # for an explicitly overridden shell expression, whose work is unknown.
-    which = prepare_recipe_environment(
-        f"{program} {script}", needs_rust=False if program == "python" else None
-    )
-    if program != "python":
-        # The Just `python` variable historically accepts a shell expression
-        # (for example `python -I`). Preserve explicit overrides unchanged;
-        # only the known default takes the structured fast path.
-        quoted_script = "'" + script.replace("'", "''") + "'"
-        return run_powershell(
-            f"{program} {quoted_script} {{args}}; exit $LASTEXITCODE",
-            "python-recipe",
-            arguments,
-            which=which,
-        )
+    # These actions are disk maintenance only and never start the compiler.
+    which = prepare_recipe_environment(needs_rust=False)
     try:
         return subprocess.run(
             [which("python") or "python", script, *arguments], check=False

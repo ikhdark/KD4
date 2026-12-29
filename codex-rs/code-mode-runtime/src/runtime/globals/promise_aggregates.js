@@ -4,8 +4,7 @@
 (() => {
   const observe = globalThis.__codex_aggregate_observation;
   delete globalThis.__codex_aggregate_observation;
-  if (typeof observe !== "function") return;
-  observe(false, Promise, [
+  observe(Promise, [
     Array.prototype,
     Object.getPrototypeOf([][Symbol.iterator]()),
     Symbol.species,

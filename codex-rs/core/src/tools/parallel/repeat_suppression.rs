@@ -13,7 +13,7 @@ use crate::tools::router::ToolCall;
 const WAIT_STILL_BLOCKED: &str =
     "the exact authoritative wait remains blocked at the same owner revision; act on the blocker or report it";
 
-const NOT_REPEATED: &str = "Not executed: this call failed the same way before and nothing relevant changed since.";
+const NOT_REPEATED: &str = "Not executed: this exact call failed before and nothing changed since. Correct the arguments that the earlier error names, or do what it asks for, and call again.";
 
 fn reused_failure_diagnosis(
     tool_name: &codex_tools::ToolName,

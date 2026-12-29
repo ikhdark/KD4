@@ -7,10 +7,10 @@ pub const MCP_DISCOVERY_COMPLETE_NOTICE: &str =
 
 const OPEN: &str = "<mcp_catalog_availability>\n";
 const CLOSE: &str = "\n</mcp_catalog_availability>";
-const LEGACY_PREFIX: &str =
+const INCOMPLETE_PREFIX: &str =
     "MCP discovery is incomplete. Already advertised tools remain usable. Pending servers: ";
-const LEGACY_SEPARATOR: &str = ". Failed or cancelled servers: ";
-const LEGACY_SUFFIX: &str = ". A later step may discover more capabilities.";
+const FAILED_SERVERS_LABEL: &str = ". Failed or cancelled servers: ";
+const INCOMPLETE_SUFFIX: &str = ". A later step may discover more capabilities.";
 
 pub fn mcp_catalog_incomplete_notice<'a>(
     pending: impl IntoIterator<Item = &'a str>,
@@ -21,7 +21,7 @@ pub fn mcp_catalog_incomplete_notice<'a>(
     (!pending.is_empty() || !failed.is_empty()).then(|| {
         let pending: Vec<_> = pending.into_iter().collect();
         let failed: Vec<_> = failed.into_iter().collect();
-        format!("{LEGACY_PREFIX}{pending:?}{LEGACY_SEPARATOR}{failed:?}{LEGACY_SUFFIX}")
+        format!("{INCOMPLETE_PREFIX}{pending:?}{FAILED_SERVERS_LABEL}{failed:?}{INCOMPLETE_SUFFIX}")
     })
 }
 
@@ -33,10 +33,10 @@ enum Availability {
 
 fn normalize_incomplete_notice(body: &str) -> Option<Availability> {
     let lists = body
-        .strip_prefix(LEGACY_PREFIX)?
-        .strip_suffix(LEGACY_SUFFIX)?;
+        .strip_prefix(INCOMPLETE_PREFIX)?
+        .strip_suffix(INCOMPLETE_SUFFIX)?;
     let (mut pending, rest) = decode_debug_names(lists)?;
-    let (mut failed, rest) = decode_debug_names(rest.strip_prefix(LEGACY_SEPARATOR)?)?;
+    let (mut failed, rest) = decode_debug_names(rest.strip_prefix(FAILED_SERVERS_LABEL)?)?;
     if !rest.is_empty() || (pending.is_empty() && failed.is_empty()) {
         return None;
     }
@@ -121,29 +121,9 @@ pub fn same_mcp_catalog_availability(previous: &str, next: &str) -> bool {
 }
 
 /// Keep the first occurrence, byte for byte, in each run of equivalent
-/// catalog states. Preserve distinct transitions in sampling so a new state
-/// can append without rewriting the provider's accepted prefix. On an
-/// explicit reset, older snapshots are superseded by the latest recognized
-/// state; unknown notices and canonical history stay intact.
-pub(crate) fn project_mcp_catalog_notices(items: &mut Vec<ResponseItem>, reset: bool) {
-    if reset {
-        let Some(baseline) = items
-            .iter()
-            .rposition(|item| availability_text(item).and_then(normalized_body).is_some())
-        else {
-            return;
-        };
-        let mut index = 0;
-        items.retain(|item| {
-            let position = index;
-            index += 1;
-            // The baseline was recognized above; anything later is unknown or
-            // not a notice. Keep both without decoding their bodies again.
-            position >= baseline || availability_text(item).and_then(normalized_body).is_none()
-        });
-        return;
-    }
-
+/// catalog states. Preserve distinct transitions so a new state can append
+/// without rewriting the provider's accepted prefix.
+pub(crate) fn project_mcp_catalog_notices(items: &mut Vec<ResponseItem>) {
     let mut previous = None;
     items.retain(|item| {
         let Some(text) = availability_text(item) else {

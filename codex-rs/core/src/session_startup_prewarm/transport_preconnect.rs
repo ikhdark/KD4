@@ -91,7 +91,6 @@ impl Session {
                 result = models_manager.get_model_info(
                     &thread_config.model,
                     &models_config,
-                    config.http_client_factory(),
                 ) => result?,
             };
             let service_tier = crate::session::get_service_tier(

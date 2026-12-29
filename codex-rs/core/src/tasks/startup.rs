@@ -231,10 +231,10 @@ impl Session {
         // If cancellation removes the reservation during lookup, the final
         // identity check below drops this provisional context without a write.
         let rebind = self
-            .rebind_selected_start_validation(&mut turn_context, selected.validation_origin.as_ref())
+            .rebind_selected_root_turn(&mut turn_context, selected.validation_origin.as_ref())
             .await?;
-        // The selected envelope owns both wake and validation provenance. A
-        // replacement attempt may use neither. Keep the exact binding through
+        // The selected envelope owns both the wake and the root turn it was sent
+        // under. A replacement attempt may use neither. Keep the exact binding through
         // installation; turn preparation rechecks it before polling the model.
         let typed_followup = if let Some(mail) = selected.tool_followup_mail.as_ref() {
             let checked = match mail.typed_followup {
@@ -260,7 +260,7 @@ impl Session {
         } else {
             None
         };
-        let publish_validation = rebind
+        let publish_root_turn = rebind
             || (regular && !child && explicit_input
                 && turn_context.validation_root_turn
                     == (self.thread_id.to_string(), turn_context.sub_id.clone()));
@@ -296,8 +296,8 @@ impl Session {
                 // Take session state last; no queue locks or cross-session
                 // lookup occur while it is held. Publish after both task slots
                 // are installed and before the worker can observe the context.
-                let commit_validation = if publish_validation {
-                    Some(self.lock_turn_start_validation().await)
+                let commit_root_turn = if publish_root_turn {
+                    Some(self.lock_turn_start_root().await)
                 } else {
                     None
                 };
@@ -405,8 +405,8 @@ impl Session {
                 };
                 turn.task = Some(running_task);
                 turn.terminal = Some(terminal);
-                if let Some(commit_validation) = commit_validation {
-                    commit_validation(&turn_context);
+                if let Some(commit_root_turn) = commit_root_turn {
+                    commit_root_turn(&turn_context);
                 }
                 Ok(start_tx)
             }
@@ -449,9 +449,8 @@ impl Session {
 
 impl Session {
     pub(crate) async fn begin_shutdown(&self) {
-        // Fence starts before observing an admitted transaction's permit. A
-        // rollback may own that permit long after its caller stops waiting.
-        self.services.agent_control.registry().resource_locks.fence_session(self);
+        // An admitted transaction holds this permit. A rollback may own it
+        // long after its caller stops waiting.
         let Ok(_task_start_permit) = self.task_start_gate.acquire().await else {
             unreachable!("{TASK_START_GATE_OPEN}");
         };

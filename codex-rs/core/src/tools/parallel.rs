@@ -9,9 +9,11 @@ pub(crate) use crate::tools::parallel::required_terminal::required_tool_terminal
 pub(crate) use completion::ToolCallCompletion;
 pub(in crate::tools) use crate::tools::parallel::input_fence::input_change_refusal;
 pub(in crate::tools) use crate::tools::parallel::input_fence::is_input_change_refusal;
+pub(in crate::tools) use workspace_hooks::dispatch_hook_entered;
 pub(crate) use workspace_hooks::run_workspace_hook_with_receipt;
 pub(crate) use workspace_hooks::run_workspace_hook;
 pub(crate) use workspace_hooks::WorkspaceHookMutationReceipt;
+pub(crate) use cancellation::REUSE_COMMITTED_RESULT;
 
 mod cancellation;
 mod reporting;
@@ -34,7 +36,7 @@ mod dispatch_task;
 mod dispatch_input;
 mod dispatch_supervisor;
 mod handler_admission;
-mod read_only_command;
+mod call_access;
 mod workspace_lease_claim;
 mod continuation_custody;
 mod direct_evidence;
@@ -193,7 +195,6 @@ impl ToolCallRuntime {
             direct_workspace_classifications,
             baseline_slot: workspace_evidence_baseline_slot,
             history_gate_slot,
-            admitted_revision,
             dispatch_state,
         } = workspace_evidence;
         let reject = |error| {
@@ -230,12 +231,10 @@ impl ToolCallRuntime {
         // where code-mode dependency overrides are also available. Nested
         // code-mode calls have no such outer layer and register here.
         let model_issued = matches!(&source, ToolCallSource::Direct);
-        let dispatch_state = dispatch_state.unwrap_or_else(|| Arc::new(ToolDispatchState::new()));
         let deadline_gate = source.nested_deadline().is_some()
             .then(|| Arc::new(OnceLock::<Arc<WorkspaceGateGuard>>::new()));
         // Shared calls also need exact effective-input identity for timeout recovery.
-        // A guaranteed observational read has separate evidence of retry safety.
-        if deadline_gate.is_some() && !cleanup_policy.observational_call {
+        if deadline_gate.is_some() {
             dispatch_state.retain_nested_deadline_attempt();
         }
         let native_additions = router.native_addition_paths(&call);
@@ -286,7 +285,6 @@ impl ToolCallRuntime {
             model_issued,
             direct_workspace_classifications,
             workspace_evidence_baseline_slot,
-            admitted_revision,
         };
         let accepted = AcceptedDispatch {
             call: call.clone(),

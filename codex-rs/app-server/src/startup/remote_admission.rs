@@ -100,7 +100,7 @@ impl RemoteControlAdmission {
                 ErrorKind::TimedOut,
                 PREFERENCE_TIMED_OUT,
             )),
-            result = remote_control_handle.resolve_persisted_preference(/*app_server_client_name*/ None) => {
+            result = remote_control_handle.resolve_persisted_preference() => {
                 if tokio::time::Instant::now() >= startup.deadline {
                     Err(std::io::Error::new(
                         ErrorKind::TimedOut,

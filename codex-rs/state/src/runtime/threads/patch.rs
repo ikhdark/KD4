@@ -179,8 +179,8 @@ impl StateRuntime {
                 Some((fields, advance_recency_at.filter(|_| updates_current))),
             )
             .await?;
-            // A missing fallback row must seed legacy insert timestamps before an
-            // explicit recency touch, including the epoch-zero insert trigger.
+            // An inserted fallback row gets its first recency from the insert and its
+            // trigger. The explicit touch has to come after both.
             if !updates_current && let Some(recency) = advance_recency_at {
                 let recency = self.allocate_thread_recency_at(recency)?;
                 Self::touch_thread_recency_at_on_connection(&mut tx, metadata.id, recency).await?;
@@ -252,7 +252,7 @@ impl StateRuntime {
         let previous = current.clone();
         patch(&mut current);
         if current != previous {
-            self.upsert_thread_on_connection(&mut tx, &current, false)
+            self.upsert_thread_on_connection(&mut tx, &current)
                 .await?;
         }
         tx.commit().await?;

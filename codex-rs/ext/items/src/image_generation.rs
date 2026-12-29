@@ -44,7 +44,7 @@ pub struct ImageGenerationItem {
     pub status: String,
     pub revised_prompt: Option<String>,
     /// Inline image data as base64, including when the consumer cannot open the saved path.
-    // Share the base64 allocation with the tool output and legacy event.
+    // Share the base64 allocation with the tool output and its event.
     pub result: Option<Arc<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

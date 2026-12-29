@@ -440,7 +440,7 @@ async fn install_remote_checkpoint(
         // Refreshed instructions and local recovery/pin metadata were not part of
         // the provider's response. Send the complete installed checkpoint once;
         // never mark that locally injected content as already inherited.
-        client_session.invalidate_provider_history_inheritance("installed remote checkpoint");
+        client_session.invalidate_incremental_history("installed remote checkpoint");
     }
 
     compaction_item.tokens_before = analytics_details.active_context_tokens_before;

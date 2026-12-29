@@ -15,7 +15,6 @@ use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
 use crate::default_client::create_raw_auth_client_pool;
 use crate::oauth_login::TOKEN_ENDPOINT_PATH;
-use crate::outbound_proxy::AuthRouteConfig;
 use crate::pkce::PkceCodes;
 use error_redaction::parse_token_endpoint_error;
 use error_redaction::redact_sensitive_error_url;
@@ -48,7 +47,6 @@ pub(crate) async fn exchange_code_for_tokens(
     redirect_uri: &str,
     pkce: &PkceCodes,
     code: &str,
-    auth_route_config: &AuthRouteConfig,
 ) -> io::Result<ExchangedTokens> {
     const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
     tokio::time::timeout(
@@ -59,7 +57,6 @@ pub(crate) async fn exchange_code_for_tokens(
             redirect_uri,
             pkce,
             code,
-            auth_route_config,
         ),
     )
     .await
@@ -78,9 +75,8 @@ async fn exchange_code_for_tokens_unbounded(
     redirect_uri: &str,
     pkce: &PkceCodes,
     code: &str,
-    auth_route_config: &AuthRouteConfig,
 ) -> io::Result<ExchangedTokens> {
-    let client = create_raw_auth_client_pool(auth_route_config);
+    let client = create_raw_auth_client_pool();
     let token_endpoint = format!("{}{TOKEN_ENDPOINT_PATH}", issuer.trim_end_matches('/'));
     info!(target: LOG_TARGET,
         issuer = %sanitize_url_for_logging(issuer),

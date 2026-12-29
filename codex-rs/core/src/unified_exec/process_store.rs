@@ -15,6 +15,7 @@ use super::errors::UnifiedExecError;
 use super::head_tail_buffer;
 use super::process::UnifiedExecProcess;
 use super::process_ids::ProcessIdHistory;
+use super::process_inventory::command_preview;
 use super::process_inventory::managed_build_wait::ManagedBuildWaitKey;
 use super::process_manager::interaction::WriteStdinRequest;
 
@@ -25,9 +26,22 @@ pub(crate) struct ProcessStore {
     pub(super) processes: HashMap<u32, ProcessEntry>,
     pub(super) reserved_process_ids: HashSet<u32>,
     pub(super) process_id_history: ProcessIdHistory,
-    pub(super) finished: VecDeque<(u32, crate::tools::context::ExecCommandToolOutput, Option<[u64; 2]>)>,
+    pub(super) finished: VecDeque<FinishedProcess>,
     // Capacity admitted before launch, not yet transferred to `processes`.
     pub(super) reserved_process_slots: HashSet<u32>,
+}
+
+/// The last result of a process that left the store, kept for later polls.
+pub(super) struct FinishedProcess {
+    pub(super) id: u32,
+    pub(super) response: crate::tools::context::ExecCommandToolOutput,
+    /// Bytes seen on stdout and stderr, where the result recorded them.
+    pub(super) stream_totals: Option<[u64; 2]>,
+    /// Names the command to the model. The response has none, so that a replay
+    /// cannot run PostToolUse again.
+    pub(super) command_preview: Option<String>,
+    /// An exec cell's result already told the model how this process ended.
+    pub(super) announced: bool,
 }
 
 /// Owns a reserved process id and its pre-launch capacity admission until they
@@ -71,20 +85,21 @@ impl ProcessStore {
     }
 
     /// Removes a finished process and keeps `response` for later polls. The caller
-    /// decides that it may retire and adds any proof to the response first.
+    /// decides that it may retire.
     pub(super) fn retire(
         &mut self,
         id: u32,
         response: &crate::tools::context::ExecCommandToolOutput,
     ) {
-        self.remove(id);
-        self.remember_finished(id, response);
+        let command_preview = self.remove(id).map(|entry| command_preview(&entry.hook_command));
+        self.remember_finished(id, response, command_preview);
     }
 
     fn remember_finished(
         &mut self,
         id: u32,
         response: &crate::tools::context::ExecCommandToolOutput,
+        command_preview: Option<String>,
     ) {
         const MAX_FINISHED: usize = 32;
         if self.finished.len() == MAX_FINISHED {
@@ -103,7 +118,7 @@ impl ProcessStore {
             environment_receipt: response.environment_receipt.clone(),
             process_output: response.process_output.clone(),
             error: response.error.clone(),
-            validation: response.validation.clone(),
+            checks: response.checks.clone(),
             event_call_id: response.event_call_id.clone(),
             chunk_id: response.chunk_id.clone(),
             wall_time: response.wall_time,
@@ -114,7 +129,7 @@ impl ProcessStore {
             stream_chunks: None,
             truncation_policy: response.truncation_policy,
             max_output_tokens: response.max_output_tokens,
-            quiet_on_success: response.quiet_on_success,
+            quiet_on_success: false,
             process_id: response.process_id,
             session_capabilities: response.session_capabilities,
             exit_code: response.exit_code,
@@ -126,18 +141,16 @@ impl ProcessStore {
             raw_output_artifact: response.raw_output_artifact.clone(),
             repair_notice: response.repair_notice.clone(),
             end_publication: response.end_publication,
-            validation_receipt_id: response.validation_receipt_id.clone(),
-            criterion_evidence: response.criterion_evidence.clone(),
             pending_deferred_completions: response.pending_deferred_completions.clone(),
         };
-        self.finished.push_back((id, response, stream_totals));
+        self.finished.push_back(FinishedProcess { id, response, stream_totals, command_preview, announced: false });
         // Bound retained output as well as record count; never retain process
         // handles/tasks just to support an idempotent terminal poll.
         while self.finished.len() > 1
             && self
                 .finished
                 .iter()
-                .map(|(_, output, _)| {
+                .map(|FinishedProcess { response: output, .. }| {
                     output.raw_output.len()
                         + output.process_output.as_ref().map_or(0, |snapshot| {
                             snapshot.aggregated_output.len()
@@ -156,10 +169,10 @@ impl ProcessStore {
         &self,
         request: &WriteStdinRequest<'_>,
     ) -> Option<Result<crate::tools::context::ExecCommandToolOutput, UnifiedExecError>> {
-        let (_, response, _) = self
+        let FinishedProcess { response, .. } = self
             .finished
             .iter()
-            .find(|(id, _, _)| *id == request.process_id)?;
+            .find(|finished| finished.id == request.process_id)?;
         if !request.input.is_empty() {
             return Some(Err(UnifiedExecError::StdinProcessExited {
                 process_id: request.process_id,
@@ -182,7 +195,7 @@ impl ProcessStore {
         let entry = self.processes.remove(&process_id)?;
         // A transport ID can never authorize a previous owner's completion.
         // Retirement republishes this owner's result after removal.
-        self.finished.retain(|(id, _, _)| *id != process_id);
+        self.finished.retain(|finished| finished.id != process_id);
         Some(entry)
     }
 }
@@ -204,12 +217,6 @@ pub(super) struct ProcessEntry {
     pub(super) hook_cwd: Option<PathUri>,
     pub(super) search_exit_one_is_no_match: bool,
     pub(super) tty: bool,
-    /// This process was launched as a noninteractive validation run.
-    ///
-    /// Build and test output arrives in bursts with long silences between them.
-    /// A quiet period would end an empty poll at the first gap and bill another
-    /// model round trip, so later polls keep waiting for the requested yield.
-    pub(super) validation_launch: bool,
     pub(super) managed_build_wait: Option<(ManagedBuildWaitKey, bool)>,
     pub(super) session: Weak<Session>,
     pub(super) last_used: tokio::time::Instant,

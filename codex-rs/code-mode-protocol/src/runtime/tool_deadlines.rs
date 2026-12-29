@@ -1,5 +1,8 @@
 //! Owns the deadline applied to one nested tool call.
 
+use crate::command_outcome::NESTED_POLL_MARGIN;
+use crate::command_outcome::OUTPUT_FINALIZATION_RESERVE;
+
 /// Hard deadline applied to a single nested tool call when the host supplies no
 /// per-cell default. A host-supplied default must still leave room for the
 /// longest wait its own tools can be asked to perform.
@@ -19,6 +22,21 @@ pub const WORKSPACE_HANDOFF_MS: u64 =
 
 pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
     crate::is_workspace_read_name(native_name).then_some(WORKSPACE_HANDOFF_MS)
+}
+
+/// Hard deadline for an explicit `{timeout_ms}`. A tool that hands back live work
+/// observes for the whole requested time; its return needs time of its own.
+pub fn explicit_tool_timeout(native_name: Option<&str>, timeout_ms: u64) -> u64 {
+    let hands_back_live_work = native_name.is_some_and(|name| {
+        crate::is_command_name(name)
+            || matches!(name, "wait_processes" | "wait_for_file" | "wait_agent")
+    });
+    if hands_back_live_work {
+        let return_time = OUTPUT_FINALIZATION_RESERVE + NESTED_POLL_MARGIN;
+        timeout_ms + return_time.as_millis() as u64
+    } else {
+        timeout_ms
+    }
 }
 
 pub fn tool_owned_timeout_with_grace(timeout_ms: u64) -> u64 {

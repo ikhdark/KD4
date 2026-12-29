@@ -27,7 +27,7 @@ use super::Prompt;
 use super::Session;
 use super::TurnContext;
 use super::prepared_prompt::project_provider_read_outputs;
-use super::prepared_prompt::provider_read_indexes;
+use super::prepared_prompt::provider_read_index;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 use crate::compact::UNREAD_TOOL_OUTPUT_KIND;
 
@@ -345,19 +345,16 @@ pub(super) async fn project(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let indexes = provider_read_indexes(prompt);
+    let index = provider_read_index(prompt);
     let mut remaining = READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES as u64;
     let mut hydrated = Vec::new();
     let thread_id = sess.thread_id().to_string();
     for entry in &entries {
-        if !indexes.iter().any(|index| {
-            index.get(entry.call_id.as_str()).copied().flatten()
-                .is_some_and(|(_, text)| text == entry.original)
-        }) {
+        if !index.get(entry.call_id.as_str()).copied().flatten()
+            .is_some_and(|(_, text)| text == entry.original)
+        {
             continue;
         }
-        // All variants refer to the same authenticated snapshot. Load it
-        // once, then substitute only the exact matching original receipts.
         let mut packet: Map<String, Value> = serde_json::from_str(&entry.original).map_err(|_| {
             RecoverySource {
                 owner: &thread_id,
@@ -490,45 +487,40 @@ pub(super) async fn project(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     for (call_id, digest) in &exact {
-        for (i, index) in indexes.iter().enumerate() {
-            if indexes[..i].iter().any(|prior| Arc::ptr_eq(prior, index)) {
-                continue;
-            }
-            let Some((_, original)) = index.get(call_id.as_str()).copied().flatten() else {
-                continue;
-            };
-            // A full read is already usable. Only inspect the compaction
-            // owner's typed locator, not arbitrary tool output or plan pins.
-            if !original.contains(UNREAD_TOOL_OUTPUT_KIND)
-                || hydrated
-                    .iter()
-                    .any(|(id, body, _)| *id == call_id.as_str() && *body == original)
-            {
-                continue;
-            }
-            let Ok(pin) = serde_json::from_str::<Value>(original) else {
-                continue;
-            };
-            if pin["kind"] != UNREAD_TOOL_OUTPUT_KIND {
-                continue;
-            }
-            let full = recover_compacted_read(
-                turn,
-                &thread_id,
-                call_id,
-                digest,
-                &pin["recovery"],
-                &mut remaining,
-            )
-            .await?;
-            hydrated.push((call_id.as_str(), original, full));
+        let Some((_, original)) = index.get(call_id.as_str()).copied().flatten() else {
+            continue;
+        };
+        // A full read is already usable. Only inspect the compaction
+        // owner's typed locator, not arbitrary tool output or plan pins.
+        if !original.contains(UNREAD_TOOL_OUTPUT_KIND)
+            || hydrated
+                .iter()
+                .any(|(id, body, _)| *id == call_id.as_str() && *body == original)
+        {
+            continue;
         }
+        let Ok(pin) = serde_json::from_str::<Value>(original) else {
+            continue;
+        };
+        if pin["kind"] != UNREAD_TOOL_OUTPUT_KIND {
+            continue;
+        }
+        let full = recover_compacted_read(
+            turn,
+            &thread_id,
+            call_id,
+            digest,
+            &pin["recovery"],
+            &mut remaining,
+        )
+        .await?;
+        hydrated.push((call_id.as_str(), original, full));
     }
     let replacements = hydrated
         .iter()
         .map(|&(id, body, ref full)| (id, body, full.as_str()))
         .collect::<Vec<_>>();
-    Ok((!replacements.is_empty()).then(|| project_provider_read_outputs(prompt, &indexes, &replacements)))
+    Ok((!replacements.is_empty()).then(|| project_provider_read_outputs(prompt, &index, &replacements)))
 }
 
 async fn recover_compacted_read(

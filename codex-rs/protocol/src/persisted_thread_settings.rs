@@ -1,14 +1,13 @@
 //! Canonical reconstruction of persistent thread settings from rollout history.
 //!
-//! The reducer is deliberately presence-aware. Older rollout items only supply
-//! fields they actually carried, while each `ThreadSettingsApplied` snapshot is
+//! The reducer is deliberately presence-aware. A rollout item only supplies
+//! the fields it carries, while each `ThreadSettingsApplied` snapshot is
 //! replayed in rollout order. Callers pass only the history prefix that belongs
 //! to their resume or fork boundary, then remove fields covered by explicit
 //! request or startup CLI overrides before applying the result.
 
 use crate::config_types::Personality;
 use crate::config_types::ReasoningSummary;
-use crate::config_types::WindowsSandboxLevel;
 use crate::models::ActivePermissionProfile;
 use crate::models::PermissionProfile;
 use crate::openai_models::ReasoningEffort;
@@ -35,8 +34,6 @@ pub struct PersistedThreadSettings {
     pub active_permission_profile: Option<Option<ActivePermissionProfile>>,
     pub cwd: Option<AbsolutePathBuf>,
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    pub profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    pub windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     pub reasoning_summary: Option<Option<ReasoningSummary>>,
     pub personality: Option<Option<Personality>>,
@@ -62,8 +59,6 @@ impl PersistedThreadSettings {
             active_permission_profile,
             cwd,
             workspace_roots,
-            profile_workspace_roots,
-            windows_sandbox_level,
             reasoning_effort,
             reasoning_summary,
             personality,
@@ -77,8 +72,6 @@ impl PersistedThreadSettings {
             active_permission_profile: active_permission_profile_overridden,
             cwd: cwd_overridden,
             workspace_roots: workspace_roots_overridden,
-            profile_workspace_roots: profile_workspace_roots_overridden,
-            windows_sandbox_level: windows_sandbox_level_overridden,
             reasoning_effort: reasoning_effort_overridden,
             reasoning_summary: reasoning_summary_overridden,
             personality: personality_overridden,
@@ -91,8 +84,6 @@ impl PersistedThreadSettings {
         clear(active_permission_profile, active_permission_profile_overridden);
         clear(cwd, cwd_overridden);
         clear(workspace_roots, workspace_roots_overridden);
-        clear(profile_workspace_roots, profile_workspace_roots_overridden);
-        clear(windows_sandbox_level, windows_sandbox_level_overridden);
         clear(reasoning_effort, reasoning_effort_overridden);
         clear(reasoning_summary, reasoning_summary_overridden);
         clear(personality, personality_overridden);
@@ -110,17 +101,9 @@ pub struct PersistedThreadSettingsOverrideMask {
     pub active_permission_profile: bool,
     pub cwd: bool,
     pub workspace_roots: bool,
-    pub profile_workspace_roots: bool,
-    pub windows_sandbox_level: bool,
     pub reasoning_effort: bool,
     pub reasoning_summary: bool,
     pub personality: bool,
-}
-
-impl PersistedThreadSettingsOverrideMask {
-    pub fn any(self) -> bool {
-        self != Self::default()
-    }
 }
 
 /// Stateful form of the canonical reducer, useful for live rollout projection.
@@ -159,10 +142,10 @@ impl PersistedThreadSettingsReducer {
     /// Whether an incoming context can change settings in the current reducer
     /// state. An old context committed after a snapshot must not re-emit fields.
     pub fn accepts_turn_context(&self, turn: &TurnContextItem) -> bool {
-        turn.turn_id.is_none() || turn.turn_id != self.stale_turn_id
+        Some(&turn.turn_id) != self.stale_turn_id.as_ref()
     }
 
-    /// Legacy turn contexts no longer supply cwd after a full settings snapshot.
+    /// Turn contexts no longer supply cwd after a full settings snapshot.
     pub fn accepts_turn_context_cwd(&self) -> bool {
         !self.saw_authoritative_cwd
     }
@@ -171,9 +154,7 @@ impl PersistedThreadSettingsReducer {
         match item {
             RolloutItem::SessionMeta(meta_line) if !self.saw_initial_session_meta => {
                 self.saw_initial_session_meta = true;
-                if !meta_line.meta.cwd.as_os_str().is_empty()
-                    && let Ok(cwd) = AbsolutePathBuf::from_absolute_path(&meta_line.meta.cwd)
-                {
+                if let Ok(cwd) = AbsolutePathBuf::from_absolute_path(&meta_line.meta.cwd) {
                     self.settings.cwd = Some(cwd);
                 }
             }
@@ -210,22 +191,16 @@ impl PersistedThreadSettingsReducer {
 
     fn apply_turn_context(&mut self, turn_context: &TurnContextItem) {
         self.settings.model = Some(turn_context.model.clone());
-        if let Some(effort) = turn_context.effort.as_ref() {
-            self.settings.reasoning_effort = Some(effort.clone());
-        }
+        self.settings.reasoning_effort = Some(turn_context.effort.clone());
         self.settings.approval_policy = Some(turn_context.approval_policy);
-        if let Some(permission_profile) = turn_context.permission_profile.clone() {
-            self.settings.permission_profile = Some(permission_profile);
-        }
+        self.settings.permission_profile = Some(turn_context.permission_profile.clone());
         if self.accepts_turn_context_cwd() {
             self.settings.cwd = Some(turn_context.cwd.clone());
         }
         if let Some(workspace_roots) = turn_context.workspace_roots.clone() {
             self.settings.workspace_roots = Some(workspace_roots);
         }
-        if let Some(personality) = turn_context.personality {
-            self.settings.personality = Some(personality);
-        }
+        self.settings.personality = Some(turn_context.personality);
     }
 
     fn apply_snapshot(&mut self, snapshot: &ThreadSettingsSnapshot) {
@@ -240,45 +215,25 @@ impl PersistedThreadSettingsReducer {
             permission_profile,
             active_permission_profile,
             workspace_roots,
-            profile_workspace_roots,
-            windows_sandbox_level,
             cwd,
             reasoning_effort,
             reasoning_summary,
             personality,
         } = snapshot;
         self.settings.model = Some(model.clone());
-        if let Some(service_tier) = service_tier.as_ref() {
-            self.settings.service_tier = Some(service_tier.clone());
-        }
+        self.settings.service_tier = Some(service_tier.clone());
         if let Some(developer_instructions) = developer_instructions.as_ref() {
             self.settings.developer_instructions = Some(developer_instructions.clone());
         }
         self.settings.approval_policy = Some(*approval_policy);
         self.settings.permission_profile = Some(permission_profile.clone());
-        if let Some(active_permission_profile) = active_permission_profile.as_ref() {
-            self.settings.active_permission_profile = Some(active_permission_profile.clone());
-        }
+        self.settings.active_permission_profile = Some(active_permission_profile.clone());
         self.settings.cwd = Some(cwd.clone());
         self.saw_authoritative_cwd = true;
-        if let Some(workspace_roots) = workspace_roots.clone() {
-            self.settings.workspace_roots = Some(workspace_roots);
-        }
-        if let Some(profile_workspace_roots) = profile_workspace_roots.clone() {
-            self.settings.profile_workspace_roots = Some(profile_workspace_roots);
-        }
-        if let Some(windows_sandbox_level) = *windows_sandbox_level {
-            self.settings.windows_sandbox_level = Some(windows_sandbox_level);
-        }
-        if let Some(reasoning_effort) = reasoning_effort.as_ref() {
-            self.settings.reasoning_effort = Some(reasoning_effort.clone());
-        }
-        if let Some(reasoning_summary) = *reasoning_summary {
-            self.settings.reasoning_summary = Some(reasoning_summary);
-        }
-        if let Some(personality) = *personality {
-            self.settings.personality = Some(personality);
-        }
+        self.settings.workspace_roots = Some(workspace_roots.clone());
+        self.settings.reasoning_effort = Some(reasoning_effort.clone());
+        self.settings.reasoning_summary = Some(*reasoning_summary);
+        self.settings.personality = Some(*personality);
     }
 }
 

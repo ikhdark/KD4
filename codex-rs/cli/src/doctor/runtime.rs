@@ -15,7 +15,7 @@ use super::CheckStatus;
 use super::DoctorCheck;
 use super::installation::describe_install_context;
 use super::installation::doctor_install_context;
-use super::push_path_detail;
+use super::push_current_executable_detail;
 pub(super) use crate::doctor::companion_binaries::code_mode_check;
 pub(super) use crate::doctor::local_publish::local_publish_check;
 pub(super) use crate::doctor::local_publish::local_publish_target_path;
@@ -53,7 +53,7 @@ pub(super) fn runtime_check() -> DoctorCheck {
         format!("{PROFILE_LABEL}: {}", build_info.profile),
         format!("built: {}", build_info.built),
     ];
-    push_path_detail(&mut details, CURRENT_EXECUTABLE_LABEL, current_exe.as_deref());
+    push_current_executable_detail(&mut details, current_exe.as_deref());
 
     DoctorCheck::new(
         "runtime.provenance",

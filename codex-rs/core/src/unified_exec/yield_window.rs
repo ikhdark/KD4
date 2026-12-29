@@ -22,7 +22,7 @@ pub(crate) fn cold_start_yield_allowance(
     clamped_yield_time_ms: u64,
     executor_ready: bool,
 ) -> std::time::Duration {
-    if cfg!(windows) && !executor_ready {
+    if !executor_ready {
         std::time::Duration::from_millis(
             WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS.saturating_sub(clamped_yield_time_ms),
         )

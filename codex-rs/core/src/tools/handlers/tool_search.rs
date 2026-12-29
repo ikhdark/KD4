@@ -13,7 +13,6 @@ use crate::tools::handlers::unsupported_payload;
 use bm25::Tokenizer;
 use codex_tools::LoadableToolSpec;
 use codex_tools::ResponsesApiNamespaceTool;
-use codex_tools::TOOL_SEARCH_DEFAULT_LIMIT;
 use codex_tools::TOOL_SEARCH_TOOL_NAME;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
@@ -154,7 +153,7 @@ impl ToolSearchHandler {
                     .push(ToolSearchDocumentId(index));
             }
         }
-        let spec = create_tool_search_tool(TOOL_SEARCH_DEFAULT_LIMIT);
+        let spec = create_tool_search_tool();
         let search_index = Arc::new(ToolSearchIndex::new(&search_infos));
         let mut folded_name_index = HashMap::<String, Vec<String>>::new();
         for name in exact_name_index.keys() {
@@ -217,7 +216,7 @@ impl ToolExecutor<ToolInvocation> for ToolSearchHandler {
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        // Every legacy failure precedes activation and context queueing; the
+        // Every plain text failure precedes activation and context queueing; the
         // local search only fills its own result cache.
         Box::pin(async move {
             self.handle_call(invocation)

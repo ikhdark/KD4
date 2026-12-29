@@ -36,27 +36,6 @@ fn descendant_owned_handle_instruction() -> String {
     )
 }
 
-fn descendant_owned_handle_message(
-    artifact_id: impl std::fmt::Display,
-    owner_thread_id: impl std::fmt::Display,
-) -> String {
-    format!(
-        concat!(
-            "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; {OWNERSHIP_CAVEAT}",
-            "Cross-thread access requires verified descendant ownership. ",
-            "To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; ",
-            "{DESCENDANT_RECHECKED} ",
-            "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
-        ),
-        artifact_id = artifact_id,
-        owner_thread_id = owner_thread_id,
-        OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
-        PRIOR_OUTPUT = PRIOR_OUTPUT,
-        DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
-        DO_NOT_REPLAY = DO_NOT_REPLAY,
-    )
-}
-
 /// Audit through the same owners as recovery. This is a point-in-time access
 /// observation, not content delivery, semantic evidence or a retention lease.
 pub(super) async fn audit_evidence_handle(
@@ -187,46 +166,6 @@ fn caller_owned_handle_message(owner_thread_id: &str) -> String {
         PRIOR_OUTPUT = PRIOR_OUTPUT,
         DO_NOT_REPLAY = DO_NOT_REPLAY,
     )
-}
-
-/// `compare_artifacts` and `line_map` read only the calling thread's namespace,
-/// so the storage owner reports a known live descendant's handle as expired
-/// and invites a producer replay. Audit the handles in the tool's load order;
-/// the first one the calling thread cannot read is the one that failed. Name
-/// the `read_tool_output` route when its owner is a known live descendant.
-/// Every other outcome, including a non-descendant owner or an unknown
-/// relation, keeps the storage owner's answer.
-pub(in super::super) async fn thread_confined_artifact_error(
-    invocation: &ToolInvocation,
-    artifact_ids: [&str; 2],
-    error: ReadToolOutputError,
-) -> String {
-    if error != ReadToolOutputError::Expired {
-        return error.for_model();
-    }
-    let home = invocation.step_context.turn.config.codex_home.as_path();
-    let thread_id = invocation.session.thread_id.to_string();
-    for artifact_id in artifact_ids {
-        let (mut audit, _) = crate::tools::command_output_artifact::audit_tool_output_reference(
-            home,
-            &thread_id,
-            artifact_id,
-            READ_TOOL_OUTPUT_MAX_BYTES,
-        )
-        .await;
-        if audit["access"] == ArtifactAccess::Readable.as_str() {
-            continue;
-        }
-        if route_audit_to_readable_owner(&invocation.session, &mut audit, artifact_id, &mut None)
-            .await
-            && let Some(owner_thread_id) =
-                audit["recovery"]["arguments"]["source_thread_id"].as_str()
-        {
-            return descendant_owned_handle_message(artifact_id, owner_thread_id);
-        }
-        break;
-    }
-    error.for_model()
 }
 
 enum OwnerRelation {

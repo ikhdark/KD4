@@ -47,7 +47,6 @@ impl Drop for HookLaunchFence<'_> {
 pub(super) enum HookLaunchError {
     Deadline,
     Spawn(io::Error),
-    #[cfg(windows)]
     Containment(io::Error, Box<HookProcess>),
 }
 

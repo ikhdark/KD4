@@ -76,7 +76,7 @@ pub fn resolve_configured_marketplace_root(
             (metadata::installed_marketplace_source_identity(&root).ok().flatten().as_ref()
                 == Some(&expected)).then_some(root)
         }
-        // Name-only legacy installs have no evidence of their configured source.
+        // An entry that is only a name has no evidence of its configured source.
         // Re-adding/upgrading re-materializes them and writes the owning metadata.
         _ => None,
     }

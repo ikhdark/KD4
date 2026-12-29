@@ -1,4 +1,4 @@
-//! Owns the deprecated getAuthStatus payloads.
+//! Owns the getAuthStatus payloads.
 
 use schemars::JsonSchema;
 use serde::Deserialize;

@@ -290,7 +290,6 @@ impl ThreadRequestProcessor {
                 .await,
                 thread_id,
                 *connection_id,
-                "thread",
             );
         }
     }

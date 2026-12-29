@@ -28,7 +28,6 @@ pub(super) fn complete_read_summary(entry: &JsonValue, script_failed: bool) -> O
     {
         Some(serde_json::json!({
             "path": result["path"],
-            "environment_id": result["environment_id"],
             "source_sha256": result["source_sha256"],
             "complete": result["complete"],
             "file_complete": result["file_complete"],

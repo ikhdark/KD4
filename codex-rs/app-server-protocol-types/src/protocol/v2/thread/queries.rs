@@ -95,7 +95,7 @@ pub struct ThreadSearchParams {
     /// Nonblank query for persisted user and assistant message text. Unlike
     /// `thread/list.searchTerm`, results include a matching excerpt from the
     /// conversation. Tool calls, command output, and diagnostics do not produce results.
-    #[schemars(schema_with = "codex_protocol::validation::nonblank_text_schema")]
+    #[schemars(schema_with = "codex_protocol::nonblank_text::nonblank_text_schema")]
     pub search_term: String,
 }
 
@@ -118,10 +118,14 @@ pub enum ThreadSourceKind {
     AppServer,
     Custom,
     SubAgent,
-    SubAgentCompact,
     SubAgentThreadSpawn,
-    SubAgentOther,
     Unknown,
+    // A client that is updated separately can name kinds that no thread of this
+    // build has. Such a kind matches nothing; it does not fail the request.
+    #[serde(other)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    Unrecognized,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, JsonSchema, TS)]

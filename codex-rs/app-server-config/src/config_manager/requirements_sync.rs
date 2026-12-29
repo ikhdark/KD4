@@ -88,12 +88,10 @@ impl ConfigManager {
         &self,
         auth_manager: Arc<AuthManager>,
         chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
     ) {
         self.replace_cloud_config_bundle_loader(
             auth_manager,
             chatgpt_base_url,
-            http_client_factory,
         );
         if !self.sync_default_client_residency_requirement().await {
             self.requirements_sync_retry.notify_one();
@@ -113,7 +111,6 @@ impl ConfigManager {
         self,
         auth_manager: Arc<AuthManager>,
         chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
         shutdown: tokio_util::sync::CancellationToken,
     ) -> impl std::future::Future<Output = ()> + Send {
         // Capture both before spawning, not on the first poll: the embedded
@@ -132,7 +129,6 @@ impl ConfigManager {
                 requirements_sync_pending |= self.rebind_retired_cloud_config_bundle_loader(
                     Arc::clone(&auth_manager),
                     chatgpt_base_url.clone(),
-                    http_client_factory.clone(),
                     startup_identity_changed,
                 );
                 if requirements_sync_pending || self.remote_control_policy_recheck_pending() {

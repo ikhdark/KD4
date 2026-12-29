@@ -32,7 +32,6 @@ impl ThreadManager {
             dynamic_tools: Vec::new(),
             metrics_service_name: None,
             parent_trace: None,
-            thread_extension_init: ExtensionDataInit::default(),
             supports_openai_form_elicitation: false,
         }
     }
@@ -85,50 +84,9 @@ impl ThreadManager {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             options.parent_trace,
-            options.thread_extension_init,
             options.supports_openai_form_elicitation,
-            /*resume_setup*/ None,
+            /*recover_descendants*/ false,
         ))
-        .await
-    }
-
-    // TODO(jif) merge with fork_agent
-    pub async fn resume_thread_from_rollout(
-        &self,
-        config: Config,
-        rollout_path: PathBuf,
-        auth_manager: Arc<AuthManager>,
-        parent_trace: Option<W3cTraceContext>,
-        supports_openai_form_elicitation: bool,
-    ) -> CodexResult<NewThread> {
-        let initial_history = self.initial_history_from_rollout_path(rollout_path).await?;
-        Box::pin(self.resume_thread_with_history(
-            config,
-            initial_history,
-            auth_manager,
-            parent_trace,
-            supports_openai_form_elicitation,
-        ))
-        .await
-    }
-
-    #[instrument(target = "codex_core::thread_manager", level = "trace", skip_all)]
-    pub async fn resume_thread_with_history(
-        &self,
-        config: Config,
-        initial_history: InitialHistory,
-        auth_manager: Arc<AuthManager>,
-        parent_trace: Option<W3cTraceContext>,
-        supports_openai_form_elicitation: bool,
-    ) -> CodexResult<NewThread> {
-        self.resume_thread_with_history_and_settings(
-            config,
-            initial_history,
-            auth_manager,
-            parent_trace,
-            supports_openai_form_elicitation,
-            ThreadSettingsReconstruction::default(),
-        )
         .await
     }
 
@@ -173,7 +131,7 @@ impl ThreadManager {
         } else {
             build_models_manager(&config, Arc::clone(&auth_manager))
         };
-        let (config, persisted_settings) = reconstruction
+        let config = reconstruction
             .apply_to(config, &initial_history, &models_manager)
             .await?;
         let agent_control = self.agent_control(&config);
@@ -196,121 +154,17 @@ impl ThreadManager {
             /*inherited_environments*/ None,
             /*inherited_exec_policy*/ None,
             parent_trace,
-            /*thread_extension_init*/ ExtensionDataInit::default(),
             supports_openai_form_elicitation,
-            Some(ResumedRuntimeSetup {
-                settings: persisted_settings,
-                recover_descendants: true,
-            }),
+            /*recover_descendants*/ true,
         ))
         .await
     }
 
-    /// Fork an existing thread by snapshotting rollout history according to
-    /// `snapshot` and starting a new thread with identical configuration
-    /// (unless overridden by the caller's `config`). The new thread will have
-    /// a fresh id.
-    pub async fn fork_thread<S>(
-        &self,
-        snapshot: S,
-        config: Config,
-        path: PathBuf,
-        thread_source: Option<ThreadSource>,
-        parent_trace: Option<W3cTraceContext>,
-    ) -> CodexResult<NewThread>
-    where
-        S: Into<ForkSnapshot>,
-    {
-        let snapshot = snapshot.into();
-        let history = self.initial_history_from_rollout_path(path).await?;
-        self.fork_thread_from_history(
-            snapshot,
-            config,
-            history,
-            thread_source,
-            parent_trace,
-            /*supports_openai_form_elicitation*/ false,
-        )
-        .await
-    }
-
-    async fn initial_history_from_rollout_path(
-        &self,
-        rollout_path: PathBuf,
-    ) -> CodexResult<InitialHistory> {
-        let requested_rollout_path = codex_rollout::plain_rollout_path(&rollout_path);
-        let stored_thread = self
-            .state
-            .thread_store
-            .read_thread_by_rollout_path(
-                rollout_path,
-                /*include_archived*/ true,
-                /*include_history*/ true,
-            )
-            .await
-            .map_err(thread_store_rollout_read_error)?;
-        stored_thread_to_initial_history(stored_thread, Some(requested_rollout_path))
-    }
-
-    /// Fork an existing thread from already-loaded store history.
-    pub async fn fork_thread_from_history<S>(
-        &self,
-        snapshot: S,
-        config: Config,
-        history: InitialHistory,
-        thread_source: Option<ThreadSource>,
-        parent_trace: Option<W3cTraceContext>,
-        supports_openai_form_elicitation: bool,
-    ) -> CodexResult<NewThread>
-    where
-        S: Into<ForkSnapshot>,
-    {
-        self.fork_thread_from_history_with_settings(
-            snapshot,
-            config,
-            history,
-            thread_source,
-            parent_trace,
-            supports_openai_form_elicitation,
-            ThreadSettingsReconstruction::default(),
-        )
-        .await
-    }
-
-    /// Fork an already-loaded rollout after reconstructing settings from the
-    /// exact truncated history prefix.
+    /// Fork an already-loaded rollout. Its settings are reconstructed from
+    /// that same history.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fork_thread_from_history_with_settings<S>(
+    pub async fn fork_thread_from_history_with_settings(
         &self,
-        snapshot: S,
-        config: Config,
-        history: InitialHistory,
-        thread_source: Option<ThreadSource>,
-        parent_trace: Option<W3cTraceContext>,
-        supports_openai_form_elicitation: bool,
-        reconstruction: ThreadSettingsReconstruction,
-    ) -> CodexResult<NewThread>
-    where
-        S: Into<ForkSnapshot>,
-    {
-        self.fork_thread_with_initial_history(
-            snapshot.into(),
-            config,
-            history,
-            thread_source,
-            parent_trace,
-            supports_openai_form_elicitation,
-            reconstruction,
-        )
-        .await
-    }
-
-    // Keeping the lineage, transport, and reconstruction inputs explicit makes
-    // this private fork boundary auditable at its two construction sites.
-    #[allow(clippy::too_many_arguments)]
-    async fn fork_thread_with_initial_history(
-        &self,
-        snapshot: ForkSnapshot,
         config: Config,
         mut history: InitialHistory,
         thread_source: Option<ThreadSource>,
@@ -325,14 +179,12 @@ impl ThreadManager {
             InitialHistory::Forked(_) => history.forked_from_id(),
             InitialHistory::New | InitialHistory::Cleared => None,
         };
-        let interrupted_marker = InterruptedTurnHistoryMarker::from_config(&config);
-        let mut fork_origins = match &mut history {
+        let fork_origins = match &mut history {
             InitialHistory::Resumed(resumed) => std::mem::take(&mut resumed.diagnostic_origins),
             _ => DiagnosticOrigins::new(),
         };
-        let history =
-            fork_history_from_snapshot(snapshot, history, interrupted_marker, &mut fork_origins);
-        let (config, persisted_settings) = reconstruction
+        let history = fork_history(history);
+        let config = reconstruction
             .apply_to(config, &history, &self.state.models_manager)
             .await?;
         let options = StartThreadOptions {
@@ -348,18 +200,10 @@ impl ThreadManager {
             fork_origins,
         ))
         .await?;
-        if let Err(err) = self
-            .state
-            .restore_reconstructed_runtime_settings(
-                &new_thread,
-                &persisted_settings,
-                /*persist_snapshot*/ true,
-            )
-            .await
-        {
+        if let Err(err) = new_thread.thread.codex.session.persist_thread_settings_snapshot().await {
             self.rollback_thread_spawn(new_thread.thread_id, &new_thread.thread)
                 .await;
-            return Err(err);
+            return Err(err.into());
         }
         Ok(new_thread)
     }

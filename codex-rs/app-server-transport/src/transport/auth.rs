@@ -192,7 +192,7 @@ impl AppServerWebsocketAuthArgs {
                     }
                     (None, Some(token_sha256)) => {
                         AppServerWebsocketCapabilityTokenSource::TokenSha256 {
-                            token_sha256: sha256_digest_arg("--ws-token-sha256", &token_sha256)?,
+                            token_sha256: sha256_digest_arg(&token_sha256)?,
                         }
                     }
                     (None, None) => {
@@ -454,31 +454,30 @@ fn absolute_path_arg(flag_name: &str, path: PathBuf) -> anyhow::Result<AbsoluteP
     AbsolutePathBuf::try_from(path).with_context(|| format!("{flag_name} must be an absolute path"))
 }
 
-fn invalid_sha256_digest(flag_name: &impl std::fmt::Display) -> String {
-    format!("{flag_name} must be a 64-character hex SHA-256 digest")
-}
+const INVALID_TOKEN_SHA256: &str =
+    "--ws-token-sha256 must be a 64-character hex SHA-256 digest";
 
-fn sha256_digest_arg(flag_name: &str, value: &str) -> anyhow::Result<[u8; 32]> {
+fn sha256_digest_arg(value: &str) -> anyhow::Result<[u8; 32]> {
     let trimmed = value.trim();
     if trimmed.len() != 64 {
-        anyhow::bail!("{}", invalid_sha256_digest(&flag_name));
+        anyhow::bail!(INVALID_TOKEN_SHA256);
     }
 
     let mut digest = [0u8; 32];
     for (index, pair) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let high = hex_nibble(flag_name, pair[0])?;
-        let low = hex_nibble(flag_name, pair[1])?;
+        let high = hex_nibble(pair[0])?;
+        let low = hex_nibble(pair[1])?;
         digest[index] = (high << 4) | low;
     }
     Ok(digest)
 }
 
-fn hex_nibble(flag_name: &str, byte: u8) -> anyhow::Result<u8> {
+fn hex_nibble(byte: u8) -> anyhow::Result<u8> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => anyhow::bail!("{}", invalid_sha256_digest(&flag_name)),
+        _ => anyhow::bail!(INVALID_TOKEN_SHA256),
     }
 }
 

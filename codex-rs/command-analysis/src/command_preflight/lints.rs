@@ -2,7 +2,6 @@
 
 use super::CommandPreflightIssue;
 use super::CommandPreflightIssueCode;
-use super::CommandPreflightRejected;
 use super::CommandPreflightRetry;
 use crate::command_search::rg_search_path_operands;
 use crate::command_search::rg_search_paths_after_separator;
@@ -41,7 +40,7 @@ pub(super) fn preflight_command_issues(
     {
         return Err(CommandPreflightIssue::reject(
             CommandPreflightIssueCode::PowerShellSyntax,
-            CommandPreflightRejected::Argv(command.to_vec()),
+            command.to_vec(),
             format!(
                 "PowerShell reported invalid script syntax; no command was started.\n{diagnostic}"
             ),
@@ -92,7 +91,7 @@ fn lint_known_flag_typos(argv: &[String]) -> Result<(), CommandPreflightIssue> {
             let suggested = suggested_argv(argv, index, good);
             return Err(CommandPreflightIssue::reject(
                 CommandPreflightIssueCode::KnownFlagTypo,
-                CommandPreflightRejected::Argv(argv.to_vec()),
+                argv.to_vec(),
                 format!("`{program}` has no `{bad}` flag."),
                 None,
                 retry_argv_from_command(&suggested),
@@ -152,7 +151,7 @@ fn lint_rg_literal_glob_paths(
     argv: &[String],
     syntax: Option<CommandSyntax>,
 ) -> Result<(), CommandPreflightIssue> {
-    if (!cfg!(windows) && syntax.is_none()) || syntax == Some(CommandSyntax::Posix) {
+    if syntax == Some(CommandSyntax::Posix) {
         return Ok(());
     }
 
@@ -166,7 +165,7 @@ fn lint_rg_literal_glob_paths(
     if let Some((option, moved)) = rg_glob_option_after_separator(argv) {
         return Err(CommandPreflightIssue::reject(
             CommandPreflightIssueCode::RgLiteralGlobPath,
-            CommandPreflightRejected::Argv(argv.to_vec()),
+            argv.to_vec(),
             format!(
                 "`rg` stops reading options at `--`; `{option}` after it is read as a literal path, not as an option."
             ),
@@ -195,7 +194,7 @@ fn lint_rg_literal_glob_paths(
             };
             return Err(CommandPreflightIssue::reject(
                 CommandPreflightIssueCode::RgLiteralGlobPath,
-                CommandPreflightRejected::Argv(argv.to_vec()),
+                argv.to_vec(),
                 detail,
                 Some(if operands.len() > 1 {
                     RESOLVE_ONE_OF_SEVERAL_ROOTS.to_string()
@@ -305,7 +304,7 @@ fn lint_direct_argv_powershell_cmdlet(
     if is_known_powershell_cmdlet(program) || is_known_powershell_alias(program) {
         return Err(CommandPreflightIssue::reject(
             CommandPreflightIssueCode::DirectArgvPowerShellCmdlet,
-            CommandPreflightRejected::Argv(argv.to_vec()),
+            argv.to_vec(),
             format!(
                 "`{program}` also names a PowerShell cmdlet or alias. If no native executable resolves, use explicit PowerShell source; the direct invocation is unchanged."
             ),

@@ -16,8 +16,6 @@ use super::SyncError;
 
 const CURATED_PLUGINS_RELATIVE_DIR: &str = ".tmp/plugins";
 
-const CURATED_PLUGINS_SHA_FILE: &str = ".tmp/plugins.sha";
-
 const CURATED_PLUGINS_SYNC_LOCK_FILE: &str = ".tmp/plugins.sync.lock";
 
 pub(super) const CURATED_PLUGINS_PUBLICATION_LOCK_FILE: &str = ".tmp/plugins.publication.lock";
@@ -40,7 +38,8 @@ pub fn curated_plugins_api_marketplace_path(codex_home: &Path) -> PathBuf {
     curated_plugins_repo_path(codex_home).join(CURATED_API_MARKETPLACE_MANIFEST)
 }
 
-pub(super) const CURATED_TREE_REVISION: &str = ".codex-curated-revision";
+/// Moves with the tree, so a checkout never carries the revision of another one.
+const CURATED_TREE_REVISION: &str = ".codex-curated-revision";
 
 const CURATED_PREVIOUS_TREE: &str = ".tmp/plugins.previous";
 
@@ -49,10 +48,6 @@ pub(crate) const CURATED_SHA_UNAVAILABLE: &str = "local curated marketplace sha 
 
 pub fn read_curated_plugins_sha(codex_home: &Path) -> Option<String> {
     read_tree_revision(codex_home).ok().flatten()
-}
-
-pub(super) fn curated_plugins_sha_path(codex_home: &Path) -> PathBuf {
-    codex_home.join(CURATED_PLUGINS_SHA_FILE)
 }
 
 /// Exclusive snapshot authority shared by curated installs, cache refreshes, and publishers.
@@ -143,13 +138,13 @@ pub(super) fn lock_publication_until(codex_home: &Path, write: bool, deadline: D
     wait_for_lock(file, write, "publication", deadline)
 }
 
-pub(super) fn lock_snapshot_until(codex_home: &Path, deadline: Deadline) -> Result<File, SyncError> {
+fn lock_snapshot_until(codex_home: &Path, deadline: Deadline) -> Result<File, SyncError> {
     let file = open_curated_lock(codex_home, CURATED_PLUGINS_SYNC_LOCK_FILE, "sync")
         .map_err(SyncError::Local)?;
     wait_for_lock(file, true, "sync", deadline)
 }
 
-pub(super) fn marketplace_manifest_present(repo_path: &Path) -> Result<bool, SyncError> {
+fn marketplace_manifest_present(repo_path: &Path) -> Result<bool, SyncError> {
     let manifest_path = repo_path.join(CURATED_MARKETPLACE_MANIFEST);
     match std::fs::metadata(&manifest_path) {
         Ok(metadata) => Ok(metadata.is_file()
@@ -174,13 +169,8 @@ pub(super) fn committed_revision(codex_home: &Path) -> Result<Option<String>, Sy
 }
 
 fn read_tree_revision(codex_home: &Path) -> Result<Option<String>, SyncError> {
-    let embedded = curated_plugins_repo_path(codex_home).join(CURATED_TREE_REVISION);
-    let sha_path = match std::fs::symlink_metadata(&embedded) {
-        Ok(_) => embedded,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => curated_plugins_sha_path(codex_home),
-        Err(error) => return Err(SyncError::Local(format!("failed to inspect curated revision: {error}"))),
-    };
-    match std::fs::read_to_string(&sha_path) {
+    let path = curated_plugins_repo_path(codex_home).join(CURATED_TREE_REVISION);
+    match std::fs::read_to_string(&path) {
         Ok(sha) => {
             let sha = sha.trim();
             Ok((!sha.is_empty()).then(|| sha.to_string()))
@@ -190,7 +180,7 @@ fn read_tree_revision(codex_home: &Path) -> Result<Option<String>, SyncError> {
         }
         Err(err) => Err(SyncError::Local(format!(
             "failed to read curated plugins revision at {}: {err}",
-            sha_path.display()
+            path.display()
         ))),
     }
 }
@@ -211,14 +201,8 @@ pub(super) fn activate_curated_repo(
     revision: &str,
 ) -> Result<String, SyncError> {
     let repo_path = curated_plugins_repo_path(refresh.home);
-    let sha_path = curated_plugins_sha_path(refresh.home);
     refresh.deadline.remaining("preparing curated plugins publication")?;
-    // The revision moves with the tree. A crash between checkout activation
-    // and the compatibility sidecar update cannot associate it with an old SHA.
-    let tree_sha = staged_repo_dir.path().join(CURATED_TREE_REVISION);
-    let embedded = stage_curated_plugins_sha(&tree_sha, revision).map_err(SyncError::Local)?;
-    publish_curated_plugins_sha(embedded, &tree_sha).map_err(SyncError::Local)?;
-    let staged_sha = stage_curated_plugins_sha(&sha_path, revision).map_err(SyncError::Local)?;
+    write_tree_revision(staged_repo_dir.path(), revision)?;
     let parent = repo_path.parent().ok_or_else(|| {
         SyncError::Local(curated_repo_without_parent(&repo_path))
     })?;
@@ -229,9 +213,6 @@ pub(super) fn activate_curated_repo(
         let _snapshot = lock_snapshot_until(refresh.home, refresh.deadline)?;
         let _publication = lock_publication_until(refresh.home, true, refresh.deadline)?;
         restore_curated_checkout(refresh.home).map_err(SyncError::Local)?;
-        if let Some(sha) = refresh.superseding_revision()? {
-            return Ok(sha);
-        }
         refresh.deadline.remaining("publishing curated plugins")?;
         let local = |err: io::Error| SyncError::Local(format!("curated checkout publication failed: {err}"));
         if previous.try_exists().map_err(local)? {
@@ -244,13 +225,6 @@ pub(super) fn activate_curated_repo(
         if let Err(error) = std::fs::rename(staged_repo_dir.path(), &repo_path) {
             restore_curated_checkout(refresh.home).map_err(SyncError::Local)?;
             return Err(local(error));
-        }
-        if let Err(error) = publish_curated_plugins_sha(staged_sha, &sha_path) {
-            std::fs::rename(&repo_path, staged_repo_dir.path()).map_err(|rollback| {
-                SyncError::Local(format!("{error}; failed to retire replacement: {rollback}"))
-            })?;
-            restore_curated_checkout(refresh.home).map_err(SyncError::Local)?;
-            return Err(SyncError::Local(error));
         }
         if had_previous && let Err(err) = std::fs::rename(&previous, retired.path().join("repo")) {
             warn!(target: super::LOG_TARGET, "could not retire previous curated checkout; retained for next refresh: {err}");
@@ -269,8 +243,7 @@ fn curated_checkout_needs_restore(codex_home: &Path) -> Result<bool, String> {
         && inspect(&codex_home.join(CURATED_PREVIOUS_TREE))?)
 }
 
-// Restore a tree retired before activation. If the new tree is already live,
-// its embedded revision is authoritative even if the sidecar write was interrupted.
+// Restore a tree that was retired when its replacement never went live.
 pub(super) fn recover_and_read_committed_revision(
     codex_home: &Path,
     deadline: Deadline,
@@ -294,39 +267,19 @@ fn restore_curated_checkout(codex_home: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn stage_curated_plugins_sha(
-    sha_path: &Path,
-    revision: &str,
-) -> Result<tempfile::NamedTempFile, String> {
+/// Replaces whatever the fetched tree holds at this path; opening it for a write
+/// could follow a link out of the tree.
+fn write_tree_revision(tree: &Path, revision: &str) -> Result<(), SyncError> {
     use std::io::Write;
 
-    let stage_revision = || -> std::io::Result<_> {
-        let parent = sha_path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "SHA path has no parent")
-        })?;
-        std::fs::create_dir_all(parent)?;
-        let mut staged_sha = tempfile::NamedTempFile::new_in(parent)?;
-        writeln!(staged_sha, "{revision}")?;
-        staged_sha.as_file().sync_all()?;
-        Ok(staged_sha)
+    let path = tree.join(CURATED_TREE_REVISION);
+    let write = || -> io::Result<()> {
+        let mut staged = tempfile::NamedTempFile::new_in(tree)?;
+        writeln!(staged, "{revision}")?;
+        staged.as_file().sync_all()?;
+        staged.persist(&path).map(|_| ()).map_err(|err| err.error)
     };
-    stage_revision().map_err(|err| curated_plugins_sha_write_error(sha_path, err))
-}
-
-pub(super) fn publish_curated_plugins_sha(
-    staged_sha: tempfile::NamedTempFile,
-    sha_path: &Path,
-) -> Result<(), String> {
-    // Commit last: an error tells the caller to restore the previous checkout.
-    staged_sha
-        .persist(sha_path)
-        .map(|_| ())
-        .map_err(|err| curated_plugins_sha_write_error(sha_path, err.error))
-}
-
-fn curated_plugins_sha_write_error(sha_path: &Path, err: std::io::Error) -> String {
-    format!(
-        "failed to write curated plugins sha file {}: {err}",
-        sha_path.display()
-    )
+    write().map_err(|err| {
+        SyncError::Local(format!("failed to write curated plugins revision at {}: {err}", path.display()))
+    })
 }

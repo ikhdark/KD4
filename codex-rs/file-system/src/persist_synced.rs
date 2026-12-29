@@ -3,7 +3,6 @@
 use std::io;
 use std::path::Path;
 
-#[cfg(windows)]
 pub(crate) fn windows_path_z(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -18,11 +17,9 @@ pub(crate) fn windows_path_z(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-#[cfg(windows)]
 pub fn persist_synced_file(
     temporary: tempfile::NamedTempFile,
     cache_path: &Path,
-    _parent: &Path,
 ) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
     use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
@@ -48,14 +45,4 @@ pub fn persist_synced_file(
     }
     cleanup.disable_cleanup(true);
     Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn persist_synced_file(
-    temporary: tempfile::NamedTempFile,
-    cache_path: &Path,
-    parent: &Path,
-) -> io::Result<()> {
-    temporary.persist(cache_path).map_err(|error| error.error)?;
-    std::fs::File::open(parent)?.sync_all()
 }

@@ -269,7 +269,6 @@ fn truncate_code_mode_result_at_lines(
     let limits = resolve_output_limits(
         Some(requested_limit),
         outcome,
-        None,
         &diagnostic_text,
         hard_limit,
     );
@@ -336,7 +335,7 @@ fn truncate_code_mode_text(
     use codex_utils_output_truncation::{OutputAttribution, SearchRecord, SourceFrame};
     let Some(attribution) = attribution.filter(|a| a.source_frames.len() <= 256 && a.search_records.len() <= 256) else {
         return codex_utils_output_truncation::truncate_model_text_at_lines_with_limits(
-            text, limit, whole_packet_limit, offset, total, None,
+            text, limit, whole_packet_limit, offset, total,
         );
     };
     let source_frames = attribution.source_frames.iter().map(|frame| SourceFrame {
@@ -351,7 +350,7 @@ fn truncate_code_mode_text(
         hits: record.hits,
     }).collect::<Vec<_>>();
     codex_utils_output_truncation::truncate_model_text_with_attribution(
-        text, limit, whole_packet_limit, offset, total, None,
+        text, limit, whole_packet_limit, offset, total,
         OutputAttribution { source_frames: &source_frames, search_records: &search_records },
     )
 }
@@ -450,12 +449,12 @@ fn truncate_code_mode_failure<'a>(
         error_text
     } else {
         omitted = true;
-        let (text, gap) = codex_utils_output_truncation::truncate_model_text_at_lines_with_recovery(
+        let (text, gap) = codex_utils_output_truncation::truncate_model_text_at_lines_with_limits(
             &error_text,
+            reserved_error_tokens,
             reserved_error_tokens,
             error_offset,
             total,
-            None,
         );
         omitted_lines.extend(gap);
         text

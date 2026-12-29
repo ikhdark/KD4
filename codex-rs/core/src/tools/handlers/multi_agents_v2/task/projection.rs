@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use codex_agent_task_store::AgentReceipt;
-use codex_agent_task_store::CriterionEvidenceKind;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::GateStatus;
 use serde_json::json;
@@ -25,7 +24,7 @@ const CRITERION_ASSESSMENTS: &str = "/task/criterion_assessments";
 const DEPENDENCY_PROVENANCE_POLICY: &str =
     "pin_at_admission; current durable authority checked separately; not a filesystem-freshness claim";
 const CRITERION_ASSESSMENT_SCOPE: &str =
-    "Explicit policies only: source acquisition, exact historical execution, or source- and binary-bound native checks. Counts are criteria, not distinct inputs or semantic coverage.";
+    "Explicit source_inspection policies only. Counts are criteria, not distinct inputs or semantic coverage.";
 
 // Keep inline proof selection and the recovery pointers for omitted
 // references on the same limits. Task reads give blockers higher priority.
@@ -67,12 +66,9 @@ fn bounded_receipt_projection_with_proof_limit(
     );
     let mut passed = 0_usize;
     let mut failed = 0_usize;
-    let mut executions = 0_usize;
     let mut not_run = 0_usize;
     let mut inspections = 0_usize;
-    let mut passed_without_execution = 0_usize;
     let mut passed_without_evidence = 0_usize;
-    let mut execution_refs = Vec::new();
     let mut inspection_refs = Vec::new();
     for result in &receipt.criterion_results {
         match result.status {
@@ -83,33 +79,20 @@ fn bounded_receipt_projection_with_proof_limit(
         let reported_pass = result.status == CriterionStatus::Passed;
         let Some(reference) = &result.evidence_ref else {
             passed_without_evidence += usize::from(reported_pass);
-            passed_without_execution += usize::from(reported_pass);
             continue;
         };
-        let (references, key) = match reference.kind {
-            CriterionEvidenceKind::ValidationExecution => {
-                executions += 1;
-                (&mut execution_refs, "execution")
-            }
-            CriterionEvidenceKind::SourceInspection => {
-                inspections += 1;
-                passed_without_execution += usize::from(reported_pass);
-                (&mut inspection_refs, "source_inspection")
-            }
-        };
-        if references.len() < proof_limit
+        inspections += 1;
+        if inspection_refs.len() < proof_limit
             && result.criterion_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
             && reference.call_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
-            && reference.workspace_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
         {
-            references.push(json!({"criterion_id": result.criterion_id, (key): reference}));
+            inspection_refs.push(json!({"criterion_id": result.criterion_id, "source_inspection": reference}));
         }
     }
     json!({
         "assignment_id": receipt.assignment_id,
         "attempt_id": receipt.attempt_id,
         "status": receipt.status,
-        "evidence_epoch": receipt.evidence_epoch,
         "sealed_at": receipt.sealed_at,
         "changed_paths": changed_paths,
         "validation_call_ids": validation_call_ids,
@@ -117,17 +100,14 @@ fn bounded_receipt_projection_with_proof_limit(
             "total": receipt.criterion_results.len(),
             "passed": passed,
             "reported_passed": passed,
-            "with_evidence_reference": executions + inspections,
-            "with_execution_reference": executions,
             "with_source_inspection_reference": inspections,
-            "reported_passed_without_execution_reference": passed_without_execution,
             "reported_passed_without_evidence_reference": passed_without_evidence,
             "failed": failed,
             "not_run": not_run,
         },
-        "criterion_execution_references": execution_refs,
         "criterion_source_inspection_references": inspection_refs,
         "evidence_scope": WORKER_REPORTED,
+        "report_reads": receipt.report_reads,
         "omitted_item_counts": {
             "changed_paths": omitted_changed_paths,
             "proof_references": omitted_proof_references,
@@ -263,7 +243,6 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             "kind": gate.kind,
             "status": gate.status,
             "reason": bounded_detail(Some(&gate.reason)),
-            "evidence_epoch": gate.evidence_epoch,
         })).collect::<Vec<_>>(),
         "unresolved_obligations": {
             "acceptance_criteria": unresolved_criteria,
@@ -492,11 +471,13 @@ pub(super) fn task_projection_json_pointers(
             "/task/assignment/required_evidence",
         );
     }
-    for (id, pointer) in [
-        ("task:objective", "/task/assignment/objective"),
-        ("task:stop-condition", "/task/assignment/stop_condition"),
-    ] {
-        push_predetermined_json_pointer(&mut selectors, id, pointer);
+    push_predetermined_json_pointer(&mut selectors, "task:objective", "/task/assignment/objective");
+    if !task.assignment.stop_condition.is_empty() {
+        push_predetermined_json_pointer(
+            &mut selectors,
+            "task:stop-condition",
+            "/task/assignment/stop_condition",
+        );
     }
     if task.current_attempt.amendment.is_some() {
         push_predetermined_json_pointer(
@@ -517,16 +498,10 @@ pub(super) fn task_projection_json_pointers(
             "dependencies",
             task.assignment.dependencies.len(),
         ),
-        ("risk-hint", "risk_hints", task.assignment.risk_hints.len()),
         (
             "prohibited-change",
             "prohibited_changes",
             task.assignment.prohibited_changes.len(),
-        ),
-        (
-            "contract-claim",
-            "contract_claims",
-            task.assignment.contract_claims.len(),
         ),
     ] {
         for index in 0..values {

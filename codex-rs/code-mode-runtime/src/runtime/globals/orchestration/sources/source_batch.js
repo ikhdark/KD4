@@ -66,16 +66,9 @@ const SOURCE_LINE_INDEX_OVER_BUDGET =
   "source exceeds the 250000-line index limit; changing a window cannot shrink this index. Use exact line reads for windows or full_read_text for the original snapshot: ";
 const SOURCE_FIND_OVER_BUDGET =
   "more than 50000 matching lines; partition the original paths or line ranges and keep the same literals";
-const SOURCE_REFRESH_INPUT = "refresh requires full snapshots at their original paths: ";
-
-function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, exactLineSpan) {
+function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan) {
   const SourceState = Object.freeze({
-    Rejected: BatchStatus.Rejected, Unchanged: "unchanged", Clipped: "clipped", Full: "full", Partial: "partial",
-  });
-  const SourceChange = Object.freeze({
-    Unavailable: "unavailable", NewScope: "new_scope", Unknown: "unknown", DifferentSource: "different_source",
-    SameHash: "same_hash", Changed: "changed", OutsideScope: "outside_scope",
-    SameRevision: "same_revision", DifferentRevision: "different_revision",
+    Rejected: BatchStatus.Rejected, Clipped: "clipped", Full: "full", Partial: "partial",
   });
   // An index over existing receipts, never a replacement for their authority.
   // No cell-global cache: a new batch cannot inherit another read's coverage.
@@ -90,8 +83,10 @@ function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, 
       const relative = new Map();
       for (const row of rows) {
         const path = row?.path;
-        check(typeof path === "string" && path.trim() && !entries.has(path) &&
-          (row.status === BatchStatus.Fulfilled || row.status === BatchStatus.Rejected), "expected distinct read_files paths");
+        check(typeof path === "string" && path.trim() &&
+          (row.status === BatchStatus.Fulfilled || row.status === BatchStatus.Rejected),
+          "expected unmodified read_files rows with path and status");
+        check(!entries.has(path), "more than one row for " + path + "; pass one row per path");
         const value = row.value;
         const initial = value?.initial;
         if (row.status === BatchStatus.Rejected) {
@@ -101,46 +96,21 @@ function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, 
         }
         check(initial, "expected a read_files row with value.initial for " + path +
           "; for a direct read_file receipt use its results instead");
-        const { environment_id, path: resolved, source_sha256, git_source } = initial;
+        const { path: resolved, source_sha256, git_source } = initial;
         const live = liveFileRevision(initial) !== undefined;
-        check(typeof environment_id === "string" && environment_id && typeof resolved === "string" && resolved &&
+        check(typeof resolved === "string" && resolved &&
           (live || (typeof source_sha256 === "string" && /^[a-f0-9]{64}$/.test(source_sha256))),
           "missing source identity: " + path);
-        const state = value.unchanged === true ? SourceState.Unchanged :
-          value.selection_complete === false ? SourceState.Clipped :
+        const state = value.selection_complete === false ? SourceState.Clipped :
           !live && row.file_complete && value.file_complete ? SourceState.Full : SourceState.Partial;
-        const info = { path, state, environment_id, resolved, ...readIdentity(initial),
+        const info = { path, state, resolved, ...readIdentity(initial),
           ...(initial.module_resolution && { requested_path: initial.requested_path,
             resolved_path: resolved, module_resolution: initial.module_resolution }),
           ...(git_source && { commit: git_source.commit_oid }) };
-        entries.set(path, { row, info, confined: value.intent === ReadIntent.Confined,
-          git: git_source && { ...git_source, environment_id } });
+        entries.set(path, { row, info });
         const alias = state === SourceState.Full && snapshotRelativePath(row);
         if (alias) relative.set(alias, relative.has(alias) ? null : path);
       }
-      const manifest = () => Array.from(entries.values(), ({ info }) => ({ ...info }));
-      const delta = prior => {
-        check(Array.isArray(prior) && prior.length <= readFilePathLimit, "expected a prior manifest");
-        const before = new Map(prior.map(info => [info.path, info]));
-        check(before.size === prior.length, "duplicate prior paths");
-        const changes = [];
-        for (const [path, { info }] of entries) {
-          const old = before.get(path);
-          before.delete(path);
-          const status = info.state === SourceState.Rejected ? SourceChange.Unavailable : !old ? SourceChange.NewScope :
-            old.state === SourceState.Rejected ? SourceChange.Unknown :
-            old.environment_id !== info.environment_id || old.resolved !== info.resolved ||
-            old.commit !== info.commit ? SourceChange.DifferentSource :
-            info.file_revision !== undefined ?
-              typeof old.file_revision !== "string" || !old.file_revision ? SourceChange.Unknown :
-              old.file_revision === info.file_revision ? SourceChange.SameRevision : SourceChange.DifferentRevision :
-            !/^[a-f0-9]{64}$/.test(old.source_sha256) ? SourceChange.Unknown :
-            old.source_sha256 === info.source_sha256 ? SourceChange.SameHash : SourceChange.Changed;
-          changes.push({ path, status });
-        }
-        for (const path of before.keys()) changes.push({ path, status: SourceChange.OutsideScope });
-        return changes;
-      };
       const available = path => {
         const entry = entries.get(path);
         if (entry?.info.state === SourceState.Rejected)
@@ -154,7 +124,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, 
         const initial = row.value.initial;
         check(info.file_revision === undefined, "operation requires a snapshot, not live ranges: " + path);
         check(initial.source_sha256 === info.source_sha256 && initial.path === info.resolved &&
-          initial.environment_id === info.environment_id && row.path === path, "receipt changed: " + path);
+          row.path === path, "receipt changed: " + path);
         if (entry.text === undefined) entry.text = full_read_text(row);
         return entry;
       };
@@ -170,16 +140,15 @@ function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, 
         }
         return entry;
       };
-      const group = (requests, width, project, limit = readFilePathLimit) => {
-        check(Array.isArray(requests) && requests.length > 0 && requests.length <= limit,
-          "expected 1–" + limit + " requests" + (Array.isArray(requests) ? "; got " + requests.length : ""));
+      const group = (requests, width, project) => {
+        check(Array.isArray(requests) && requests.length > 0 && requests.length <= readFilePathLimit,
+          "expected 1–" + readFilePathLimit + " requests" + (Array.isArray(requests) ? "; got " + requests.length : ""));
         return Array.from(requests, tuple => {
           check(Array.isArray(tuple) && tuple.length === width, "invalid request tuple");
           return project(...tuple);
         });
       };
-      // Resolve only display queries. Keep the published path on every
-      // result, and never retarget drafts or refreshes through an alias.
+      // Resolve an alias for display only. Keep the published path on every result.
       const displayGroup = (requests, width, project) => group(requests, width, (path, ...args) => {
         if (typeof path === "string" && !entries.has(path)) {
           const key = relative.get(path.replaceAll("\\", "/"));
@@ -194,81 +163,32 @@ function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, 
         return { path, source_sha256: info.source_sha256, start, end,
           text: text.slice(offsets[start - 1], offsets[end]) };
       };
-      const unique = (path, needle) => {
-        const { text } = file(path);
-        check(typeof needle === "string" && needle.length, "expected a nonempty literal");
-        const at = text.indexOf(needle);
-        check(at >= 0 && text.indexOf(needle, at + 1) < 0, "missing or ambiguous literal: " + path);
-        return at;
-      };
-      const draft = (requests, width, build) => {
-        return group(requests, width, (path, ...args) => {
-          const entry = file(path);
-          const { info, row } = entry;
-          const initial = row.value.initial;
-          check(!initial.module_resolution && !initial.git_source && !info.commit &&
-            hasOriginalUtf8(initial, info.source_sha256),
-            "draft needs one live original UTF-8 snapshot per path: " + path);
-          // A retained row can keep its length and receipt fields after an
-          // in-memory edit. Bind the actual immutable text used for anchors
-          // and edge trimming to the publication guard, once per snapshot.
-          entry.draftDigest ??= snapshotBytes(entry.text);
-          check(entry.text.isWellFormed() && entry.draftDigest === info.source_sha256,
-            "draft source bytes differ from the guarded snapshot: " + path);
-          return [path, info.source_sha256, ...build(path, ...args)];
-        }, planRowLimit);
-      };
-      const inSourceOrder = update =>
-        rangeOrder(update, ([path]) => entries.get(path).info.resolved, () => ({update})).map(index => update[index]);
-
-      const batch = {
-        rows, manifest, delta,
-        async refresh() {
-          const hashes = [];
-          for (const path of entries.keys()) {
-            const { info, git } = available(path);
-            check(info.state === SourceState.Full && (!git || git.path === path), SOURCE_REFRESH_INPUT + path);
-            file(path);
-            hashes.push([path, info.source_sha256]);
-          }
-          const fresh = source_batch(await refreshFiles(entries, hashes));
-          return { rows: fresh.rows, delta: fresh.delta(manifest()) };
-        },
-        windows(requests) {
-          let remaining = 8 * 1024 * 1024;
-          const windows = displayGroup(requests, 3, (path, start, end) => {
-            // Display windows may clip like read_files. Drafts use strict window().
-            check(isLineWindow("lines", start, end), "invalid line window: " + path);
-            const result = window(path, start, Math.min(end, lines(path).offsets.length - 1));
-            if (result.end !== end) {
-              result.requested_end = end;
-              result.clamped = true;
-              result.selection_complete = false;
-            }
-            remaining -= bytes(result.text);
-            check(remaining >= 0, "requested windows exceed 8 MiB");
-            return result;
-          });
-          registerSourceWindows(windows, remaining, window);
-          return windows;
-        },
+      return {
+        rows,
         numbered(requests) {
           let remaining = 50000;
-          // Full snapshots use the same ordered windows and clipping evidence
-          // as windows(); no request means the original line_ranges selection.
+          // No request means the original line_ranges selection.
           const selected = new Map();
           if (requests === undefined) {
             for (const path of entries.keys()) {
               const { row, info } = available(path);
               const initial = row.value?.initial;
-              check(initial?.path === info.resolved && initial.environment_id === info.environment_id &&
+              check(initial?.path === info.resolved &&
                 liveFileRevision(initial) === info.file_revision && initial.source_sha256 === info.source_sha256,
                 "receipt changed: " + path);
               check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
               selected.set(path, row.value.line_windows);
             }
           } else {
-            for (const { path, source_sha256, ...range } of batch.windows(requests)) {
+            let bytesLeft = 8 * 1024 * 1024;
+            for (const { path, ...range } of displayGroup(requests, 3, (path, start, end) => {
+              // Display windows may clip like read_files.
+              check(isLineWindow("lines", start, end), "invalid line window: " + path);
+              const { source_sha256, ...shown } = window(path, start, Math.min(end, lines(path).offsets.length - 1));
+              bytesLeft -= bytes(shown.text);
+              check(bytesLeft >= 0, "requested windows exceed 8 MiB");
+              return shown.end === end ? shown : { ...shown, requested_end: end, clamped: true, selection_complete: false };
+            })) {
               if (!selected.has(path)) selected.set(path, []);
               selected.get(path).push(range);
             }
@@ -326,106 +246,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, 
             return { path, source_sha256: info.source_sha256, offset, line: lo + 1, column: offset - offsets[lo] + 1 };
           });
         },
-        between(requests) {
-          let remaining = 8 * 1024 * 1024;
-          return displayGroup(requests, 3, (path, left, right) => {
-            const { info, text } = file(path);
-            const start = unique(path, left) + left.length, end = unique(path, right);
-            check(start <= end, "overlapping or reversed anchors: " + path);
-            const body = text.slice(start, end);
-            remaining -= bytes(body);
-            check(remaining >= 0, "requested spans exceed 8 MiB");
-            return { path, source_sha256: info.source_sha256, start, end, text: body };
-          });
-        },
-        replace(requests) {
-          const seen = new Set();
-          return { replace: draft(requests, 3, (path, from, to) => {
-            check(!seen.has(path), "one literal per file in b.replace; use apply_patch_plan with original ranges or counted literals: " + path);
-            seen.add(path);
-            unique(path, from);
-            check(typeof to === "string" && from !== to, "expected a changed literal");
-            return [from, to, 1];
-          }) };
-        },
-        pinRanges(key, requests) {
-          return pinSourceRanges({check, draft, lines, batch}, key, requests);
-        },
-        ranges(requests) {
-          // KDA prepare_edits: validate the original ranges before trimming.
-          // Shared context must not conceal a conflict between two requests.
-          const before = [];
-          const update = draft(requests, 4, (path, start, end, replacement) => {
-            const { info } = entries.get(path);
-            if (start === "after") {
-              check(Number.isSafeInteger(end) && end >= 0 && end < lines(path).offsets.length,
-                "insertion outside source: " + path);
-              before.push({ path, source_sha256: info.source_sha256, after: end, text: "" });
-            } else {
-              before.push(window(path, start, end));
-            }
-            const body = replacementLines(replacement, "newLines", start === "after");
-            check(body.length || start !== "after", "[] deletes an inclusive range only");
-            return [start, end, body];
-          });
-          // Before and update rows stay aligned with the requests; publication sorts them.
-          inSourceOrder(update);
-          // Keep at least one line on each side of an ordinary replacement.
-          // Explicit gap insertions already have no preimage to trim.
-          for (const edit of update) {
-            const [path, , start, end, replacement] = edit;
-            if (start === "after") continue;
-            const entry = lines(path);
-            const { text, offsets } = entry;
-            const length = end - start + 1;
-            if (length === 1 || replacement.length <= 1) continue;
-            // A BOM can change the native hunk's interpretation of line one.
-            if (text.startsWith("\uFEFF") && replacement.some(line => line.startsWith("\uFEFF"))) continue;
-            const line = n => text.slice(offsets[n-1], offsets[n]).replace(/\r?\n$/, "");
-            const limit = Math.min(length, replacement.length) - 1;
-            let left = 0, right = 0;
-            while (left < limit && line(start + left) === replacement[left]) left++;
-            // When lines shift, mixed endings depend on the original donor
-            // positions. Don't move the suffix across different donors.
-            if (length !== replacement.length)
-              entry.mixedEndings ??= text.includes("\r\n") && /(?:^|[^\r])\n/.test(text);
-            if (length === replacement.length || !entry.mixedEndings) {
-              while (left + right < limit && line(end - right) === replacement.at(-1 - right)) right++;
-            }
-            if (left || right) {
-              edit[2] += left;
-              edit[3] -= right;
-              edit[4] = replacement.slice(left, replacement.length - right);
-            }
-          }
-          return { before, plan: { update } };
-        },
-        // Match materialize_line_edits: kept lines own their endings, but a generated
-        // separator at an unterminated EOF is only needed if another line follows.
-        previewRanges(requests) {
-          const result = batch.ranges(requests);
-          const expected = renderRangeUpdates(inSourceOrder(result.plan.update), lines, check);
-          return {...result, expected};
-        },
-        compose(path, start, end, parts) {
-          return composeSource({check, window, lines, batch}, path, start, end, parts);
-        },
-        move(path, start, end, after) {
-          const block = window(path, start, end);
-          check(Number.isSafeInteger(after) && (after < start - 1 || after > end),
-            "move destination must be outside the block and change its position: " + path);
-          const body = start === 1 ? block.text.replace(/^\uFEFF/, "") : block.text;
-          const insert = [path, "after", after, body.replace(/\r?\n$/, "").split(/\r?\n/)];
-          const remove = [path, start, end, []];
-          return batch.previewRanges(after < start ? [insert, remove] : [remove, insert]);
-        },
       };
-      return batch;
-    },
-  });
-  Object.defineProperty(globalThis, "read_sources", {
-    value: async function read_sources(paths, options) {
-      return source_batch(await read_files(paths, options));
     },
   });
 }

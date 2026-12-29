@@ -1,7 +1,6 @@
 //! AGENTS.md discovery and user instruction assembly.
 //!
 //! Project-level documentation is primarily stored in files named `AGENTS.md`.
-//! Additional fallback filenames can be configured via `project_doc_fallback_filenames`.
 //! We include the concatenation of all files found along the path from the
 //! project root to the current working directory as follows:
 //!
@@ -10,9 +9,9 @@
 //!     When `project_root_markers` is unset, the default marker list is used
 //!     (`.git`). If no marker is found, only the current working directory is
 //!     considered. An empty marker list disables parent traversal.
-//! 2.  Select the first file in each directory: AGENTS.override.md, AGENTS.md,
-//!     then configured fallbacks. Allocate space nearest-first and render the
-//!     retained entries in project-root-to-cwd order.
+//! 2.  In each directory, select `AGENTS.override.md` if present, otherwise
+//!     `AGENTS.md`. Allocate space nearest-first and render the retained
+//!     entries in project-root-to-cwd order.
 //! 3.  We do **not** walk past the project root.
 
 mod budget;
@@ -47,13 +46,13 @@ use serde::Deserialize;
 use serde::Serialize;
 pub use discovery::DEFAULT_AGENTS_MD_FILENAME;
 pub use discovery::LOCAL_AGENTS_MD_FILENAME;
-pub use discovery::project_doc_candidate_filenames;
+pub use discovery::PROJECT_DOC_FILENAMES;
 pub(crate) use discovery::ProjectInstructionsDiscovery;
 pub(crate) use discovery::effective_project_root_markers;
 pub(crate) use omission_recovery::ProjectDocOmissionRecovery;
 pub(crate) use omission_recovery::unread_sources_notice;
 use accepted_sources::PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES;
-use discovery::EnvironmentProjectInstructionsDiscovery;
+use discovery::WorkspaceInstructionsDiscovery;
 use discovery::ProjectDocCandidate;
 use omission_recovery::ProjectDocOmission;
 use omission_recovery::RECOVERY_PREFIX;
@@ -84,7 +83,7 @@ pub(crate) struct ProjectInstructionsLoad {
 
 pub(crate) use codex_conversation::instruction_snapshot::AgentsMdFreshness;
 
-struct EnvironmentProjectInstructions {
+struct WorkspaceInstructions {
     loaded: Option<LoadedAgentsMd>,
     retained_sources: Vec<RetainedProjectDoc>,
     omitted_documents: Vec<ProjectDocOmission>,
@@ -106,7 +105,6 @@ struct ProjectDocRead {
 /// Last accepted source bytes, separate from generated truncation/encoding notices.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RetainedProjectDoc {
-    environment_id: String,
     cwd: PathUri,
     candidate: ProjectDocCandidate,
     read: ProjectDocRead,
@@ -116,8 +114,6 @@ pub(crate) struct RetainedProjectDoc {
 /// guidance.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadedAgentsMd {
-    /// Labels are necessary even if only one selected environment has documents.
-    environment_labels_required: bool,
     /// Host-provided user instructions.
     user_instructions: Option<UserInstructions>,
 
@@ -221,9 +217,8 @@ impl InstructionEntry {
 enum InstructionProvenance {
     /// Workspace instructions discovered from project AGENTS.md files.
     Project {
-        /// Exact AGENTS.md file, distinct from the environment's selected cwd.
+        /// Exact AGENTS.md file, distinct from the session's cwd.
         source_path: PathUri,
-        environment_id: String,
         cwd: PathUri,
     },
 

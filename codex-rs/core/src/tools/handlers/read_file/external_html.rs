@@ -6,17 +6,16 @@ use crate::tools::context::ToolInvocation;
 
 use super::html_text;
 
-/// HTML documents outside the selected environment's working directory and the
-/// workspace roots, such as attached reports.
-pub(in crate::tools::handlers::read_file) fn html_outside_workspace(invocation: &ToolInvocation, environment_id: &str, path: &str) -> bool {
+/// HTML documents outside the working directory and the workspace roots, such
+/// as attached reports.
+pub(in crate::tools::handlers::read_file) fn html_outside_workspace(invocation: &ToolInvocation, path: &str) -> bool {
     let path = std::path::Path::new(path);
     let within = |root: &std::path::Path| {
         let mut components = path.components();
         root.components().all(|root| {
             components.next().is_some_and(|component| {
                 // Windows names one file in any ASCII case.
-                component == root
-                    || cfg!(windows) && component.as_os_str().eq_ignore_ascii_case(root.as_os_str())
+                component.as_os_str().eq_ignore_ascii_case(root.as_os_str())
             })
         })
     };
@@ -24,7 +23,6 @@ pub(in crate::tools::handlers::read_file) fn html_outside_workspace(invocation: 
         .step_context
         .environments
         .primary()
-        .filter(|environment| environment.environment_id == environment_id)
         .map(crate::session::turn_context::TurnEnvironment::native_cwd)
     else {
         return false;
@@ -43,33 +41,22 @@ pub(in crate::tools::handlers::read_file) fn html_outside_workspace(invocation: 
             .any(|root| within(root.as_path()))
 }
 
-/// The document a rendered text replaced.
-pub(super) struct RenderedFrom {
-    pub(super) bytes: usize,
-    pub(super) sha256: String,
-}
+/// Size in bytes of the document that a rendered text replaced.
+pub(super) struct RenderedFrom(usize);
 
 pub(super) fn render_as_text(contents: &mut String) -> Option<RenderedFrom> {
-    let mut rendered_from = None;
-    // A self-declared evidence header binds the exact document bytes.
-    if !contents.contains("\"evidence_lineage\"") {
-        let text = html_text::render(contents);
-        // Mostly-text pages read as well exact.
-        if !text.trim().is_empty()
-            && text.len().saturating_mul(10) <= contents.len().saturating_mul(9)
-        {
-            rendered_from = Some(RenderedFrom {
-                bytes: contents.len(),
-                sha256: crate::tool_history::sha256(contents.as_bytes()),
-            });
-            *contents = text;
-        }
+    let text = html_text::render(contents);
+    // Mostly-text pages read as well exact.
+    if text.trim().is_empty() || text.len().saturating_mul(10) > contents.len().saturating_mul(9) {
+        return None;
     }
-    rendered_from
+    let rendered_from = RenderedFrom(contents.len());
+    *contents = text;
+    Some(rendered_from)
 }
 
 pub(super) fn note_rendered_text(result: &mut ReadToolOutputResult, rendered_from: Option<&RenderedFrom>) {
-    if let Some(RenderedFrom { bytes: source_bytes, .. }) = rendered_from
+    if let Some(RenderedFrom(source_bytes)) = rendered_from
         && let Some(first) = result.results.first_mut()
     {
         let note = format!(

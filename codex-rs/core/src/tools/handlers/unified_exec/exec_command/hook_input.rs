@@ -14,8 +14,6 @@ pub(super) struct ExecCommandHookArgs {
     #[serde(default)]
     cmd: Option<String>,
     #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
     program: Option<String>,
     #[serde(default)]
     args: Option<Vec<String>>,
@@ -29,7 +27,6 @@ impl ExecCommandHookArgs {
             "exec_command",
             "cmd",
             self.cmd.as_deref(),
-            self.kind.as_deref(),
             self.program.as_deref(),
             self.args.as_deref(),
             self.script_body.as_deref(),

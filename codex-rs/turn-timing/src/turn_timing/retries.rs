@@ -64,7 +64,6 @@ pub enum RetryAction {
     NetworkRecovery,
     WebsocketRepair,
     AccountRecovery,
-    TransportRetry,
     AuthRecovery,
 }
 
@@ -84,7 +83,6 @@ pub enum RetrySourceAcceptance {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RetryDecision {
-    schema_version: u16,
     clock_id: &'static str,
     decision_id: u64,
     phase: RetryPhase,
@@ -182,7 +180,6 @@ impl RetryDecisionLedger {
         self.finish(now_ns, None);
         self.actual_decisions = self.actual_decisions.saturating_add(1);
         let decision = RetryDecision {
-            schema_version: 2,
             clock_id: plan.clock_id,
             decision_id: NEXT_DECISION_ID.fetch_add(1, Ordering::Relaxed),
             phase: RetryPhase::Planned,
@@ -282,7 +279,7 @@ impl TurnTimingState {
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
-        state.legacy.record_sampling_retry();
+        state.sampling_profile.record_sampling_retry();
         state.record_model_retry();
     }
 
@@ -294,7 +291,7 @@ impl TurnTimingState {
     }
 
     /// A policy choice is resolved only by a physical transport-entry callback.
-    /// Legacy attribution for callers without result-bound source plumbing.
+    /// For callers that cannot name the failed physical attempt.
     pub fn record_retry_decision_with_stream_failure(
         &self,
         trigger: RetryTrigger,

@@ -40,23 +40,7 @@ pub fn warm_model_tokenizer() {
 
 /// Returns the actual omitted source lines alongside presentation, even when
 /// the budget is too small to display a coordinate marker.
-pub fn truncate_model_text_at_lines_with_recovery(
-    text: &str,
-    limit: usize,
-    line_offset: usize,
-    total_lines: usize,
-    artifact_id: Option<&str>,
-) -> (String, Option<(usize, usize)>) {
-    truncate_model_text_at_lines_with_limits(
-        text,
-        limit,
-        limit,
-        line_offset,
-        total_lines,
-        artifact_id,
-    )
-}
-
+///
 /// Retain a whole packet up to `whole_packet_limit`, otherwise truncate to
 /// `limit`. Check admission exactly when a whole packet might fit. Callers own
 /// the hard cap; a zero truncation budget never admits a nonempty packet.
@@ -66,10 +50,9 @@ pub fn truncate_model_text_at_lines_with_limits(
     whole_packet_limit: usize,
     line_offset: usize,
     total_lines: usize,
-    artifact_id: Option<&str>,
 ) -> (String, Option<(usize, usize)>) {
     truncate_model_text_with_attribution(
-        text, limit, whole_packet_limit, line_offset, total_lines, artifact_id,
+        text, limit, whole_packet_limit, line_offset, total_lines,
         OutputAttribution::default(),
     )
 }
@@ -107,7 +90,6 @@ pub fn truncate_model_text_with_attribution(
     whole_packet_limit: usize,
     line_offset: usize,
     total_lines: usize,
-    artifact_id: Option<&str>,
     attribution: OutputAttribution<'_>,
 ) -> (String, Option<(usize, usize)>) {
     let all_lines = ||
@@ -190,19 +172,10 @@ pub fn truncate_model_text_with_attribution(
                 line_offset,
             );
 
-            // Try the real marker before spending evidence on it. Artifact
-            // identifiers are normally short; do not encode arbitrary metadata
-            // many times when it cannot usefully fit a projection.
+            // Try the real marker before spending evidence on it.
             let marker_budget = budget - evidence_reserve;
-            let artifact_marker = artifact_id
-                .filter(|id| id.len() <= marker_budget.saturating_mul(4))
-                .map(|id| span.marker(total_lines, Some(id)));
-            let marker = artifact_marker
+            let marker = Some(span.marker(total_lines))
                 .filter(|marker| model_token_count(marker) <= marker_budget)
-                .or_else(|| {
-                    let marker = span.marker(total_lines, None);
-                    (model_token_count(&marker) <= marker_budget).then_some(marker)
-                })
                 .unwrap_or_else(|| "…".to_owned());
 
             let packet = format!("{}{marker}{}", &text[..head], &text[tail..]);

@@ -11,6 +11,7 @@ use tokio::io::AsyncBufReadExt;
 use crate::payload_artifact::HydratedRecord;
 use crate::wire::RolloutWireFormat;
 use crate::wire::decode_rollout_line;
+use crate::wire::is_unwritten_tail;
 
 use super::path;
 
@@ -39,14 +40,13 @@ pub async fn open_rollout_line_reader(path: &Path) -> io::Result<RolloutLineRead
 fn is_retryable_open_error(error: &io::Error) -> bool {
     // ERROR_SHARING_VIOLATION can occur while another handle replaces a rollout.
     // Do not retry ordinary access-denied errors such as a persistent ACL failure.
-    error.kind() == io::ErrorKind::NotFound || (cfg!(windows) && error.raw_os_error() == Some(32))
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(32)
 }
 
 /// Line-oriented rollout reader returned by [`open_rollout_line_reader`].
 pub struct RolloutLineReader {
     inner: RolloutLineReaderInner,
     path: PathBuf,
-    last_line_terminated: bool,
     wire_format: RolloutWireFormat,
     source_revision: Option<crate::diagnostic_revision::Revision>,
     source_only: bool,
@@ -88,7 +88,7 @@ impl BlockingReaderState {
         use std::io::BufRead;
 
         let mut budget = RAW_READER_STEP_BYTES;
-        // Historical inline records have no format-level size limit. Only one
+        // Inline records have no format-level size limit. Only one
         // unfinished record can grow across steps; don't prefetch behind it.
         while budget != 0 && self.ready.len() < COMPRESSED_READER_BATCH_RECORDS {
             let buf = match self.reader.fill_buf() {
@@ -235,9 +235,6 @@ impl RolloutLineReader {
     pub(crate) fn enroll_payload_dependencies(&mut self) {
         self.enroll_payloads = true;
     }
-    pub(crate) fn last_line_terminated(&self) -> bool {
-        self.last_line_terminated
-    }
 
     pub(crate) fn unresolved_payloads(&self) -> usize {
         self.unresolved_payloads
@@ -274,7 +271,9 @@ impl RolloutLineReader {
         let Some((line, terminated)) = line else {
             return Ok(None);
         };
-        self.last_line_terminated = terminated;
+        if !terminated && is_unwritten_tail(&line) {
+            return Ok(None);
+        }
         if let Some(revision) = self.source_revision.as_mut() { revision.push(&line, terminated); }
         if self.source_only {
             return Ok(Some(HydratedRecord::Text(line)));
@@ -343,7 +342,7 @@ impl RolloutLineReader {
             Err(error) => {
                 self.unresolved_payloads = self.unresolved_payloads.saturating_add(1);
                 tracing::warn!(target: super::LOG_TARGET, path = %self.path.display(), %error, "skipping unreadable rollout payload");
-                // Keep the record slot, like torn UTF-8/JSON: consumers continue
+                // Keep the record slot, like damaged UTF-8/JSON: consumers continue
                 // and the recorder counts the malformed record.
                 Ok(Some(HydratedRecord::Text("invalid rollout payload record".to_owned())))
             }
@@ -415,7 +414,6 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
     };
     Ok(RolloutLineReader {
         path: source_path,
-        last_line_terminated: true,
         wire_format: Default::default(),
         source_revision: None,
         source_only: false,

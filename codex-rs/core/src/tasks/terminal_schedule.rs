@@ -227,7 +227,7 @@ impl Session {
                 let spawn_owned = match owner {
                     Some(OwnedInterrupt::SpawnBranch { registry, root }) => {
                         // Discovery may predate a real follow-up start. Do not
-                        // deliver the legacy branch interrupt to its successor.
+                        // deliver the branch interrupt to its successor.
                         if registry.has_followup_started(root) {
                             return TerminalSchedule::NotFound;
                         }
@@ -296,7 +296,7 @@ impl Session {
                         )
                     }
                     None => {
-                        // A legacy spawn-branch discovery does not identify a
+                        // A spawn-branch discovery does not identify a
                         // turn reservation. It may have been made by a valid
                         // successor wake after discovery; exact follow-up
                         // revocation already fences its own installation.

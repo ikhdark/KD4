@@ -56,8 +56,8 @@ impl PartialEq for AcceptedInputReceipt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum UserInputIdentity {
-    // An internal or legacy submission can carry a UI client ID without having
-    // passed durable receipt admission.
+    // An internal submission can carry a UI client ID without having passed
+    // durable receipt admission.
     Unreceipted(Option<String>),
     Receipted(Arc<AcceptedInputReceipt>),
 }

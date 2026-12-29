@@ -3,12 +3,10 @@
 use std::io;
 use std::path::Path;
 
-/// Collection is deferred until every authoritative rollout root and publisher
-/// participates in retention ownership. Explicit resume paths can live outside
-/// the session directories, and older writers do not take the retention lock.
-/// Neither a bounded directory scan nor an age cutoff proves a blob is unused.
-/// Without explicit home-authoritative cutover, blobs are retained by design. Only
-/// abandoned private stage files are reclaimed; returns how many were removed.
+/// Blobs are retained by design: a rollout that is resumed by path can live
+/// outside the session directories, so neither a bounded directory scan nor an
+/// age cutoff proves a blob is unused. Only abandoned private stage files are
+/// reclaimed; returns how many were removed.
 pub async fn reclaim_payload_artifacts(home: &Path) -> io::Result<usize> {
     let directory = home.join("rollout-payloads");
     tokio::task::spawn_blocking(move || {
@@ -84,8 +82,8 @@ fn reclaim_payload_stage(path: &Path, now: std::time::SystemTime) -> io::Result<
         Err(error) => return Err(error.into()),
     }
     // Recheck after admission; never remove a fresh/replaced pathname based
-    // on the inventory's age. Final CAS objects and legacy anonymous names
-    // are deliberately outside this private staging contract.
+    // on the inventory's age. Final CAS objects and names that no stage file
+    // has are deliberately outside this private staging contract.
     let current = std::fs::symlink_metadata(path)?;
     let held = owner.metadata()?;
     if !current.is_file()

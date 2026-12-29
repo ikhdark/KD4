@@ -12,57 +12,20 @@ use std::path::Path;
 pub(crate) use diff_line_counts::AcceptedLineCounts;
 pub(crate) use diff_line_counts::accepted_line_counts_from_unified_diff;
 
-pub(crate) struct AcceptedLineFingerprintEventInput {
-    pub(crate) event_type: &'static str,
-    pub(crate) turn_id: String,
-    pub(crate) thread_id: String,
-    pub(crate) product_surface: Option<String>,
-    pub(crate) model_slug: Option<String>,
-    pub(crate) completed_at: u64,
-    pub(crate) repo_hash: Option<String>,
-    pub(crate) accepted_added_lines: u64,
-    pub(crate) accepted_deleted_lines: u64,
-}
-
-fn fingerprint_hash(domain: &str, value: &str) -> String {
+fn repo_url_hash(url: &str) -> String {
     let mut hasher = sha1::Sha1::new();
-    hasher.update(b"file-line-v1\0");
-    hasher.update(domain.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(value.as_bytes());
+    hasher.update(b"file-line-v1\0repo\0");
+    hasher.update(url.as_bytes());
     hex::encode(hasher.finalize())
 }
 
 pub(crate) fn accepted_line_fingerprint_event_request(
-    input: AcceptedLineFingerprintEventInput,
+    event_params: CodexAcceptedLineFingerprintsEventParams,
 ) -> TrackEventRequest {
-    let AcceptedLineFingerprintEventInput {
-        event_type,
-        turn_id,
-        thread_id,
-        product_surface,
-        model_slug,
-        completed_at,
-        repo_hash,
-        accepted_added_lines,
-        accepted_deleted_lines,
-    } = input;
-
     TrackEventRequest::AcceptedLineFingerprints(Box::new(
         CodexAcceptedLineFingerprintsEventRequest {
             event_type: "codex_accepted_line_fingerprints",
-            event_params: CodexAcceptedLineFingerprintsEventParams {
-                event_type,
-                turn_id,
-                thread_id,
-                product_surface,
-                model_slug,
-                completed_at,
-                repo_hash,
-                accepted_added_lines,
-                accepted_deleted_lines,
-                line_fingerprints: Vec::new(),
-            },
+            event_params,
         },
     ))
 }
@@ -75,6 +38,6 @@ pub async fn accepted_line_repo_hash_for_cwd(cwd: &Path) -> Option<String> {
         .map(|remote_url| {
             let canonical_remote_url =
                 canonicalize_git_remote_url(remote_url).unwrap_or_else(|| remote_url.to_string());
-            fingerprint_hash("repo", &canonical_remote_url)
+            repo_url_hash(&canonical_remote_url)
         })
 }

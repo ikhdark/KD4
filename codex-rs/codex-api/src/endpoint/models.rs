@@ -92,7 +92,6 @@ impl<T: HttpTransport> ModelsClient<T> {
         let resp = self
             .session
             .execute_with(
-                Method::GET,
                 Self::path(),
                 extra_headers,
                 deadline,
@@ -185,7 +184,7 @@ fn concrete_etag(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
             !tag.contains('"') && !tag.bytes().any(|byte| byte.is_ascii_whitespace())
         })
     } else {
-        // Continue accepting legacy opaque tags, but not the wildcard, a
+        // Accept unquoted opaque tags, but not the wildcard, a
         // list of validators, or a fragment of a quoted tag.
         !opaque.is_empty() && opaque != "*"
             && !opaque.contains([',', '"'])

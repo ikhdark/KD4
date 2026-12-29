@@ -8,7 +8,7 @@
           "type": "boolean"
         },
         "description": {
-          "description": "Optional user-facing description for display in clients.",
+          "description": "Always null.",
           "type": [
             "string",
             "null"

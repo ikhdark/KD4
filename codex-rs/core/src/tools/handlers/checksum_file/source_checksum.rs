@@ -9,17 +9,15 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_file::sharing_violation;
 use crate::tools::handlers::wait_for_tool_environment;
-use crate::tools::handlers::selected_environment_required;
+use crate::tools::handlers::environment_required;
 
 const CORRECT_CHECKSUM_PATH: &str = "Supply an absolute or resolvable cwd-relative file path.";
 
 pub(in crate::tools::handlers) struct FileChecksum {
     pub(in crate::tools::handlers) path: String,
-    pub(in crate::tools::handlers) environment_id: String,
     pub(in crate::tools::handlers) sha256: String,
     pub(in crate::tools::handlers) bytes_hashed: u64,
     pub(in crate::tools::handlers) source_identity: String,
-    pub(in crate::tools::handlers) text_diagnostics: Option<codex_file_system::TextDiagnostics>,
 }
 
 pub(in crate::tools::handlers) struct ChecksumFailure {
@@ -35,7 +33,6 @@ pub(in crate::tools::handlers) enum ChecksumFailureReason {
     SourceUnavailable,
     Cancelled,
     AccessDenied,
-    UnsupportedBackend,
     IoFailure,
     SourceChangedDuringCheck,
 }
@@ -48,7 +45,7 @@ impl ChecksumFailure {
                     self.message,
                     "invalid_path",
                     "/path",
-                    "a regular file path resolvable in the selected execution environment",
+                    "a resolvable regular file path",
                     CORRECT_CHECKSUM_PATH,
                 ));
             }
@@ -57,7 +54,6 @@ impl ChecksumFailure {
             ChecksumFailureReason::SourceChangedDuringCheck => ToolFailureCode::StaleInput,
             ChecksumFailureReason::EnvironmentUnavailable
             | ChecksumFailureReason::SourceUnavailable
-            | ChecksumFailureReason::UnsupportedBackend
             | ChecksumFailureReason::IoFailure => ToolFailureCode::Failed,
         };
         let mut failure = ToolFailure::no_effects(code, self.message).with_completed_execution();
@@ -72,14 +68,6 @@ pub(in crate::tools::handlers) async fn checksum_source(
     invocation: &ToolInvocation,
     path: &str,
 ) -> Result<FileChecksum, ChecksumFailure> {
-    stream_source(invocation, path, false).await
-}
-
-pub(in crate::tools::handlers) async fn stream_source(
-    invocation: &ToolInvocation,
-    path: &str,
-    include_text_diagnostics: bool,
-) -> Result<FileChecksum, ChecksumFailure> {
     let environments = &invocation.step_context.environments;
     let environment = wait_for_tool_environment(environments, &invocation.cancellation_token)
         .await
@@ -89,14 +77,14 @@ pub(in crate::tools::handlers) async fn stream_source(
         })?
         .ok_or_else(|| ChecksumFailure {
             reason: ChecksumFailureReason::EnvironmentUnavailable,
-            message: selected_environment_required("checksum_file"),
+            message: environment_required("inspect_files/checksum"),
         })?;
     let path = environment.cwd().join(path).map_err(|error| {
-        // The resolver can reject the selected cwd as well as the supplied path.
+        // The resolver can reject the cwd as well as the supplied path.
         if matches!(&error, PathUriParseError::InvalidFileUriPath { path: rejected } if rejected == path) {
             ChecksumFailure {
                 reason: ChecksumFailureReason::InvalidPath,
-                message: "path cannot be resolved in the selected execution environment".into(),
+                message: "path cannot be resolved".into(),
             }
         } else {
             ChecksumFailure {
@@ -108,14 +96,13 @@ pub(in crate::tools::handlers) async fn stream_source(
     let filesystem = environment.environment.get_filesystem();
     let cancelled = || ChecksumFailure {
         reason: ChecksumFailureReason::Cancelled,
-        message: "checksum_file cancelled; no digest returned".into(),
+        message: "inspect_files/checksum cancelled; no digest returned".into(),
     };
-    // One backend operation streams one opened object; a sandboxed or remote
-    // backend hashes every byte within a single helper launch or request.
+    // One operation streams every byte of one opened object.
     let digest = tokio::select! {
         biased;
         _ = invocation.cancellation_token.cancelled() => return Err(cancelled()),
-        result = filesystem.checksum_file(&path, include_text_diagnostics) => result,
+        result = filesystem.checksum_file(&path) => result,
     }
     .map_err(|err| ChecksumFailure {
         reason: match err.kind() {
@@ -124,7 +111,6 @@ pub(in crate::tools::handlers) async fn stream_source(
             // though std::io does not classify them PermissionDenied.
             _ if sharing_violation(&err) => ChecksumFailureReason::AccessDenied,
             std::io::ErrorKind::NotFound => ChecksumFailureReason::SourceUnavailable,
-            std::io::ErrorKind::Unsupported => ChecksumFailureReason::UnsupportedBackend,
             _ => ChecksumFailureReason::IoFailure,
         },
         message: format!(
@@ -132,7 +118,7 @@ pub(in crate::tools::handlers) async fn stream_source(
             path.inferred_native_path_string()
         ),
     })?
-    // The backend reports a change or replacement as a typed absence.
+    // The filesystem reports a change or replacement as a typed absence.
     .ok_or_else(|| ChecksumFailure {
         reason: ChecksumFailureReason::SourceChangedDuringCheck,
         message: "file revision changed during checksum acquisition; no digest returned".into(),
@@ -142,10 +128,8 @@ pub(in crate::tools::handlers) async fn stream_source(
     }
     Ok(FileChecksum {
         path: path.inferred_native_path_string(),
-        environment_id: environment.environment_id.clone(),
         sha256: digest.sha256,
         bytes_hashed: digest.file_bytes,
         source_identity: digest.revision,
-        text_diagnostics: digest.text_diagnostics,
     })
 }

@@ -32,7 +32,6 @@ use self::enrollment_state::RemoteControlLifecycle;
 use self::enrollment_state::RemoteControlServiceDeferred;
 use self::enrollment_state::publish_current_enrollment;
 use self::enrollment_state::same_remote_control_enrollment;
-use self::pairing::RemoteControlHttpClientSource;
 
 pub use self::protocol::remote_control_user_agent;
 pub use self::segment::remote_control_response_size_error;
@@ -51,7 +50,6 @@ use codex_app_server_protocol_types::RemoteControlClientsRevokeParams;
 use codex_app_server_protocol_types::RemoteControlClientsRevokeResponse;
 use codex_app_server_protocol_types::RemoteControlConnectionStatus;
 use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
-use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_login::auth::PolicyIdentity;
@@ -92,7 +90,6 @@ pub struct RemoteControlStartConfig {
     pub remote_control_url: String,
     pub installation_id: String,
     pub policy: RemoteControlPolicy,
-    pub http_client_factory: HttpClientFactory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,25 +97,6 @@ pub enum RemoteControlStartupMode {
     ResolvePersisted,
     DisabledEphemeral,
     EnabledEphemeral,
-}
-
-/// Internal marker used by the daemon to disable remote control without requiring a new CLI flag.
-pub const REMOTE_CONTROL_DISABLED_ENV_VAR: &str =
-    "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED";
-
-/// Reads and removes the daemon's internal disabled-start marker before worker threads start.
-///
-/// # Safety
-///
-/// On non-Windows platforms, no other thread may concurrently read or write the
-/// process environment, including through C library calls or dependencies.
-/// Call this from single-threaded process startup.
-pub unsafe fn take_remote_control_disabled_env() -> bool {
-    let disabled =
-        std::env::var_os(REMOTE_CONTROL_DISABLED_ENV_VAR).is_some_and(|value| value == "1");
-    // SAFETY: The caller excludes concurrent environment access.
-    unsafe { std::env::remove_var(REMOTE_CONTROL_DISABLED_ENV_VAR) };
-    disabled
 }
 
 /// Formats a configured or derived endpoint for diagnostics, never for dispatch.
@@ -369,18 +347,11 @@ impl RemoteControlHandle {
     pub fn enable_ephemeral(
         &self,
     ) -> Result<RemoteControlStatusChangedNotification, RemoteControlEnableError> {
-        self.enable_with_preference(/*persistence_preference*/ None)
-    }
-
-    fn enable_with_preference(
-        &self,
-        persistence_preference: Option<bool>,
-    ) -> Result<RemoteControlStatusChangedNotification, RemoteControlEnableError> {
         self.auth_manager
             .with_policy_identity(|identity| {
                 let _lifecycle_commit = self.current_enrollment.lifecycle.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.enable_with_preference_at_identity(identity, persistence_preference)
+                self.enable_with_preference_at_identity(identity, /*persistence_preference*/ None)
             })
             .map_err(|_| {
                 RemoteControlEnableError::DisabledByRequirements(
@@ -467,14 +438,7 @@ impl RemoteControlHandle {
     pub async fn disable(
         &self,
         app_server_client_name: Option<&str>,
-    ) -> io::Result<RemoteControlStatusChangedNotification> {
-        self.disable_observed(app_server_client_name, None).await
-    }
-
-    pub async fn disable_observed(
-        &self,
-        app_server_client_name: Option<&str>,
-        request_id: Option<&str>,
+        request_id: &str,
     ) -> io::Result<RemoteControlStatusChangedNotification> {
         let observation = DisableObservation::new(request_id);
         self.ensure_remote_control_allowed_io()?;

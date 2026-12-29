@@ -43,7 +43,7 @@ pub(super) async fn nudge_stalled_assignments(
         .get_agent_path()
         .unwrap_or_else(AgentPath::root);
     let Ok(bindings) = store
-        .list_agent_task_bindings(root_session_id.to_string(), None)
+        .list_agent_task_bindings(root_session_id.to_string())
         .await
     else {
         return false;
@@ -106,7 +106,7 @@ pub(super) async fn nudge_stalled_assignments(
             break;
         }
         match coordinator.recover_stalled_binding(&binding, no_progress_before).await {
-            Ok(Some(NonproductiveRecovery::Recovered { productivity, receipt })) => {
+            Ok(Some(NonproductiveRecovery::Recovered(receipt))) => {
                 coordinator.maybe_emit_terminal_metrics(
                     receipt.assignment_id, &turn.session_telemetry,
                 ).await;
@@ -115,25 +115,10 @@ pub(super) async fn nudge_stalled_assignments(
                 {
                     let _ = session.services.agent_control.interrupt_agent(thread_id).await;
                 }
-                if productivity.cancelled_expired_operation_count > 0 {
-                    turn.session_telemetry.counter(
-                        "codex.multi_agent.bounded_operation",
-                        i64::from(productivity.cancelled_expired_operation_count),
-                        &[("outcome", "cancelled_at_deadline")],
-                    );
-                }
                 turn.session_telemetry.counter(
                     "codex.multi_agent.nonproductive_recovery",
                     1,
                     &[("outcome", "abandoned")],
-                );
-                continue;
-            }
-            Ok(Some(NonproductiveRecovery::Suspended(productivity))) => {
-                turn.session_telemetry.counter(
-                    "codex.multi_agent.bounded_operation",
-                    i64::from(productivity.active_owned_operation_count),
-                    &[("outcome", "suspended_recovery")],
                 );
                 continue;
             }

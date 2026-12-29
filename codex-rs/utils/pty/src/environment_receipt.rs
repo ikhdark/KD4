@@ -5,19 +5,23 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LaunchEnvironment {
-    pub environment_id: String,
     pub cwd: String,
     /// Lexically resolved operands, not proof that traversal or reads succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_roots: Option<Vec<SearchRoot>>,
-    pub launcher_kind: String,
+    pub launcher_kind: LauncherKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<ShellStartup>,
     pub selected_environment: BTreeMap<String, SelectedEnvironmentValue>,
-    pub environment_source: String,
-    pub dependency_capture: &'static str,
-    pub reproducibility: &'static str,
-    pub command_coverage: &'static str,
+}
+
+/// Whether the harness wrapped the command in its shell. Neither kind says
+/// which program a shell or an executable shim goes on to start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherKind {
+    DirectExecutable,
+    ShellLauncher,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,51 +45,6 @@ pub struct SelectedEnvironmentValue {
     pub status: SelectedEnvironmentStatus,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutableResolution {
-    CreatedProcessImage,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutableKind {
-    ShellLauncher,
-    Unknown,
-}
-
-/// Identity of the created image only. A shell or executable shim does not
-/// establish the identity of the program it eventually invokes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ExecutableIdentity {
-    pub resolution: ExecutableResolution,
-    pub kind: ExecutableKind,
-    pub shim: &'static str,
-    pub underlying_program: Option<String>,
-}
-
-impl ExecutableIdentity {
-    pub(crate) fn observed(image: Option<&str>, environment: Option<&LaunchEnvironment>) -> Self {
-        Self {
-            resolution: if image.is_some() {
-                ExecutableResolution::CreatedProcessImage
-            } else {
-                ExecutableResolution::Unknown
-            },
-            // Only the launch owner can establish shell provenance. Neither a
-            // filename nor the command payload proves program/shim identity.
-            kind: if image.is_some() && environment.is_some_and(|env| env.shell.is_some()) {
-                ExecutableKind::ShellLauncher
-            } else {
-                ExecutableKind::Unknown
-            },
-            shim: "unknown",
-            underlying_program: None,
-        }
-    }
-}
-
 /// Final prepared shell startup, excluding the command/script payload.
 /// The created image is observed separately by ProcessStart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -101,32 +60,21 @@ pub fn prepared_environment_value<'a>(
     env: &'a std::collections::HashMap<String, String>,
     name: &str,
 ) -> Option<&'a str> {
-    #[cfg(windows)]
-    {
-        crate::windows_environment::windows_environment_value(env, name)
-    }
-    #[cfg(not(windows))]
-    {
-        env.get(name).map(String::as_str)
-    }
+    crate::windows_environment::windows_environment_value(env, name)
 }
 
 impl LaunchEnvironment {
     /// Only caller-selected entries are retained. Never enumerate ambient secrets.
     pub fn new(
-        environment_id: String,
         cwd: String,
-        launcher_kind: String,
-        environment_source: String,
+        launcher_kind: LauncherKind,
         selected: impl IntoIterator<Item = (String, Option<String>)>,
     ) -> Self {
         Self {
-            environment_id,
             cwd,
             search_roots: None,
             launcher_kind,
             shell: None,
-            environment_source,
             selected_environment: selected
                 .into_iter()
                 .map(|(name, value)| {
@@ -150,9 +98,6 @@ impl LaunchEnvironment {
                     (name, entry)
                 })
                 .collect(),
-            dependency_capture: "not_captured",
-            reproducibility: "partial",
-            command_coverage: "created_root_only; shell_commands_and_descendants_not_captured",
         }
     }
 
@@ -335,7 +280,6 @@ fn sensitive_value(value: &str) -> bool {
 }
 
 /// Observe the created image, not a fresh PATH lookup or a parsed shell payload.
-#[cfg(windows)]
 pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
@@ -379,9 +323,4 @@ pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
         result => result,
     };
     image.ok()?.into_string().ok()
-}
-
-#[cfg(not(windows))]
-pub(crate) fn executable_for_pid(_pid: u32) -> Option<String> {
-    None
 }

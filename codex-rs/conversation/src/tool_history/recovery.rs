@@ -12,21 +12,11 @@ use super::ToolHistoryState;
 use super::canonical_textual_output_identity;
 use super::checkpoint_pins::FailureResolutionIndex;
 use super::phase_checkpoint_ids;
-use super::read_evidence::FORGOTTEN_COVERAGE;
 use super::read_evidence::recovered_byte_range;
 
 const HISTORY_COVERAGE_MEANING: &str =
     "canonical history and historical acquisition only; current model visibility and necessity remain unknown";
 pub const CHILD_REPORT_ORIGIN_PREFIX: &str = "context:child_report:";
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReportRetrieval {
-    Complete,
-    Unknown,
-    NotRecorded,
-    Partial,
-}
 
 impl ToolHistoryState {
     pub fn artifact_references(&self) -> BTreeMap<String, (u64, String)> {
@@ -112,40 +102,6 @@ impl ToolHistoryState {
         evidence
     }
 
-    /// Native content acquisition is observable; semantic review/integration is
-    /// not. Reuse immutable origins and the persisted recovery-range ledger.
-    pub fn child_report_retrieval(&self) -> Vec<serde_json::Value> {
-        self.internal_artifact_origins.iter().filter_map(|(id, origin)| {
-            let report = origin.0.strip_prefix(CHILD_REPORT_ORIGIN_PREFIX)?;
-            let mut parts = report.rsplitn(3, ':');
-            let handoff = parts.next()?;
-            let thread = parts.next()?;
-            let path = parts.next()?;
-            let selectors = self.recovered_artifact_selectors(id).unwrap_or_default();
-            let complete = selectors.iter().any(|selector| {
-                recovered_byte_range(selector) == Some((0, origin.1))
-                    || (selector["kind"] == "json_pointer" && selector["pointer"] == ""
-                        && selector["semantic_value"] == true)
-            });
-            let retrieval = if complete {
-                ReportRetrieval::Complete
-            } else if selectors.iter().any(|selector| selector["kind"] == FORGOTTEN_COVERAGE) {
-                ReportRetrieval::Unknown
-            } else if selectors.is_empty() {
-                ReportRetrieval::NotRecorded
-            } else {
-                ReportRetrieval::Partial
-            };
-            Some(serde_json::json!({
-                "agent_path": path, "source_thread_id": thread,
-                "handoff": handoff, "full_report_retrieval": retrieval,
-                "integration": "not_established_by_retrieval",
-                "recovery": codex_tool_artifacts::byte_recovery_recipe(id, origin.1),
-                "canonical_bytes":origin.1, "canonical_sha256":origin.2,
-            }))
-        }).collect()
-    }
-
     pub(super) fn recovered_artifact_selectors(&self, id: &str) -> Option<&[serde_json::Value]> {
         let coverage = self.recovered_artifacts.get(id)?;
         (self.artifact_identity(id) == Some((coverage.bytes, coverage.sha256.as_str())))
@@ -183,7 +139,7 @@ impl ToolHistoryState {
             return None;
         }
         // Reuse the bounded recovery ledger, but never promote search hydration,
-        // parsed values, legacy coverage or a requested cursor into acquisition.
+        // parsed values or a requested cursor into acquisition.
         let coverage = self.recovered_artifacts.get(artifact_id)?;
         if coverage.bytes != bytes || coverage.sha256 != sha256 {
             return None;

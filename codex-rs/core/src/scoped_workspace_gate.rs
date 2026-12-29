@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::Notify;
-pub(crate) use native_footprint::NativeAdditions;
+pub(crate) use native_footprint::NativeFootprint;
 
 // Scoped only around dispatch admission, including native-addition revalidation.
 tokio::task_local! {

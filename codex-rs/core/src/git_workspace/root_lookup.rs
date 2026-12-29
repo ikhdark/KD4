@@ -120,9 +120,7 @@ fn dependency_fingerprint(path: PathBuf) -> Option<DependencyFingerprint> {
         }),
         Ok(metadata) if metadata.is_file() => {
             // Do not cache an unverified marker or mistake a read failure for absence.
-            const MAX_GIT_MARKER_BYTES: u64 = 64 * 1024;
-            let state =
-                file_dependency_state(File::open(&path).ok()?, Some(MAX_GIT_MARKER_BYTES), None)?;
+            let state = file_dependency_state(File::open(&path).ok()?)?;
             Some(DependencyFingerprint { path, state })
         }
         Ok(_) => None,

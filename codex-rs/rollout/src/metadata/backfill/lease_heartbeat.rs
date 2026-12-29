@@ -12,10 +12,9 @@ impl BackfillHeartbeat {
     pub(super) fn start(
         runtime: codex_state::StateRuntime,
         claim: codex_state::BackfillClaim,
-        lease_seconds: i64,
         stop: BackfillReadStop,
     ) -> Self {
-        let cadence = std::time::Duration::from_secs(lease_seconds.max(1) as u64) / 3;
+        let cadence = std::time::Duration::from_secs(super::BACKFILL_LEASE_SECONDS as u64) / 3;
         Self(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(cadence).await;

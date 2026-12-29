@@ -1,6 +1,6 @@
 use super::ContextualUserFragment;
 
-/// The sole model-visible bootstrap for a typed TaskCapsule child.
+/// The contract of a typed child: its only bootstrap at launch, and later what an amendment added.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskCapsuleFragment {
     canonical_payload: String,

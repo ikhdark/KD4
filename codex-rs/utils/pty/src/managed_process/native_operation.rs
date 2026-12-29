@@ -9,18 +9,15 @@ use tokio::time::Instant;
 
 /// Upper bound for synchronous Windows process operations moved off Tokio's
 /// async worker threads.
-#[cfg(windows)]
 pub const WINDOWS_PROCESS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A blocking native operation checks this immediately before each commit point.
 /// Once a native call has started, its worker still owns the result and cleanup.
-#[cfg(windows)]
 pub(crate) struct WindowsOperation {
     deadline: Instant,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(windows)]
 impl WindowsOperation {
     pub(crate) fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
@@ -36,7 +33,6 @@ impl WindowsOperation {
     }
 }
 
-#[cfg(windows)]
 fn windows_operation_timeout() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
@@ -46,7 +42,6 @@ fn windows_operation_timeout() -> io::Error {
 
 /// Run a synchronous Windows process operation on Tokio's blocking pool with
 /// a bounded wait so a stuck loader cannot stall an async worker thread.
-#[cfg(windows)]
 pub(crate) async fn run_windows_process_operation_before<T, E, F>(
     deadline: Instant,
     operation: F,

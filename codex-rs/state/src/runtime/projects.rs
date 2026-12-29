@@ -631,10 +631,6 @@ fn push_project_order(
 }
 
 fn project_cursor(project: &Project, sort_key: ProjectSortKey, direction: SortDirection) -> String {
-    if sort_key == ProjectSortKey::Position && direction == SortDirection::Asc {
-        // Retain the existing format for clients reconnecting to an older server.
-        return format!("{}|{}", project.position, project.id);
-    }
     let (key, value) = match sort_key {
         ProjectSortKey::Position => ("position", project.position.to_string()),
         ProjectSortKey::RecencyAt => (
@@ -670,9 +666,6 @@ fn parse_project_cursor(
         SortDirection::Desc => "desc",
     };
     let (value, id) = match parts.as_slice() {
-        [value, id] if sort_key == ProjectSortKey::Position && direction == SortDirection::Asc => {
-            (*value, *id)
-        }
         ["v1", cursor_key, cursor_order, value, id]
             if *cursor_key == key && *cursor_order == order =>
         {

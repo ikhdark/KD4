@@ -10,7 +10,7 @@ use serde::Serialize;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AnalyticsConfigToml {
-    /// When `false`, disables built-in OpenAI analytics across Codex product surfaces in this profile.
+    /// When `false`, sends no built-in OpenAI usage events or metrics. When `true`, sends both.
     /// Explicit OTLP metrics collectors are controlled by `otel.metrics_exporter` instead.
     pub enabled: Option<bool>,
 }

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use codex_rollout::RolloutRecorder;
 use codex_utils_absolute_path::normalize_for_path_comparison;
 
-use super::super::CheckStatus;
 use super::super::DoctorIssue;
 use super::super::state::rollout_file_plain_path;
 
@@ -73,7 +72,7 @@ impl RolloutScan {
             return None;
         }
         Some(
-            DoctorIssue::new(CheckStatus::Warning, SCAN_ISSUE)
+            DoctorIssue::new(SCAN_ISSUE)
                 .measured(format!(
                     "{} scan errors, {} malformed names, scan cap reached: {}",
                     self.scan_errors.len(),
@@ -199,7 +198,7 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
 
 async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
     // Identity comes from the first session metadata line, so avoid parsing the rest of the
-    // rollout. Legacy rollouts without metadata, and unreadable heads, use the full scan below.
+    // rollout. A file without readable metadata at its start gets the full scan below.
     if let Ok(meta) = codex_rollout::read_session_meta_line(path).await
         && let Some(builder) = codex_rollout::builder_from_items(
             &[codex_protocol::protocol::RolloutItem::SessionMeta(meta)],

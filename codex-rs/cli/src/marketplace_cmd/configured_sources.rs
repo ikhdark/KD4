@@ -5,7 +5,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_config::types::MarketplaceSourceType;
+use codex_core_plugins::OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME;
 use codex_core_plugins::OPENAI_BUNDLED_MARKETPLACE_NAME;
+use codex_core_plugins::OPENAI_PRIMARY_RUNTIME_MARKETPLACE_NAME;
 use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::allowed_configured_marketplace_names;
 use codex_core_plugins::installed_marketplaces::marketplace_install_root;
@@ -16,10 +18,6 @@ use codex_core_plugins::marketplace::find_marketplace_manifest_path;
 use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Serialize;
-
-const OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME: &str = "openai-bundled-alpha";
-
-const OPENAI_PRIMARY_RUNTIME_MARKETPLACE_NAME: &str = "openai-primary-runtime";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

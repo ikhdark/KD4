@@ -280,30 +280,18 @@ macro_rules! client_request_definitions {
         }
 
         impl ClientResponsePayload {
-            pub fn into_jsonrpc_parts_and_payload(
-                self,
-                request_id: RequestId,
-            ) -> std::result::Result<
-                (RequestId, crate::Result, Option<ClientResponsePayload>),
-                serde_json::Error,
-            > {
-                let (id, result) = self.to_jsonrpc_parts(request_id)?;
-                Ok((id, result, Some(self)))
-            }
-
             /// Project a wire reply without redacting the authoritative payload used for analytics.
-            pub fn into_projected_jsonrpc_parts(
-                self,
-                request_id: RequestId,
+            pub fn to_projected_result(
+                &self,
                 experimental_api_enabled: bool,
-            ) -> std::result::Result<(RequestId, crate::Result, Option<Self>), serde_json::Error> {
-                let (id, mut value, response) = self.into_jsonrpc_parts_and_payload(request_id)?;
-                if !experimental_api_enabled
-                    && let Some(response) = &response
-                {
-                    response.strip_experimental_output_fields(&mut value);
+            ) -> std::result::Result<crate::Result, serde_json::Error> {
+                let mut value = match self {
+                    $( Self::$variant(response) => serde_json::to_value(response), )*
+                }?;
+                if !experimental_api_enabled {
+                    self.strip_experimental_output_fields(&mut value);
                 }
-                Ok((id, value, response))
+                Ok(value)
             }
 
             pub fn into_client_response(self, request_id: RequestId) -> Option<ClientResponse> {
@@ -314,19 +302,6 @@ macro_rules! client_request_definitions {
                                 request_id,
                                 response,
                             })
-                        }
-                    )*
-                }
-            }
-
-            pub fn to_jsonrpc_parts(
-                &self,
-                request_id: RequestId,
-            ) -> std::result::Result<(RequestId, crate::Result), serde_json::Error> {
-                match self {
-                    $(
-                        Self::$variant(response) => {
-                            serde_json::to_value(response).map(|result| (request_id, result))
                         }
                     )*
                 }

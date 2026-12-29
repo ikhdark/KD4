@@ -201,29 +201,29 @@
       ]
     },
     "scannedFileCount": {
-      "default": 0,
-      "description": "Number of indexed files and directories, including entries that did not match. If sent, this count must be at least the number of returned files.",
+      "description": "Number of indexed files and directories, including entries that did not match.",
       "format": "uint",
       "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
     },
     "totalMatchCount": {
-      "default": 0,
-      "description": "Matches found among scanned entries, before the result limit is applied. If sent, this count must be at least the number of returned files.",
+      "description": "Matches found among scanned entries, before the result limit is applied.",
       "format": "uint",
       "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
     },
     "walkComplete": {
-      "default": false,
       "description": "False if scanning was skipped or paths were omitted due to limits, cancellation, or errors.",
       "type": "boolean"
     }
   },
   "required": [
-    "files"
+    "files",
+    "scannedFileCount",
+    "totalMatchCount",
+    "walkComplete"
   ],
   "title": "FuzzyFileSearchResponse",
   "type": "object"

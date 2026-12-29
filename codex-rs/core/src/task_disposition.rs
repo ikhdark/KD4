@@ -7,7 +7,6 @@ pub(crate) enum TaskSettlement {
     ChecklistOnly,
     Unverified,
     RequiredOperationBlocked,
-    MissingPrerequisite,
 }
 
 impl TaskSettlement {
@@ -17,12 +16,7 @@ impl TaskSettlement {
             Self::ChecklistOnly => ("checklist_settled", "handoff_checklist_only"),
             Self::Unverified => ("acceptance_unproven", "handoff_unverified"),
             Self::RequiredOperationBlocked => ("incomplete", "blocked_required_operation"),
-            Self::MissingPrerequisite => ("incomplete", "blocked_missing_prerequisite"),
         }
-    }
-
-    pub(crate) fn request_state(self) -> &'static str {
-        self.labels().0
     }
 
     pub(crate) fn disposition(self, authority: &str) -> TurnTaskDisposition {

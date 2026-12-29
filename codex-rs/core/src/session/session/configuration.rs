@@ -4,7 +4,6 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
-use codex_protocol::protocol::ValidationAttempt;
 
 #[derive(Clone)]
 pub(crate) struct SessionConfiguration {
@@ -16,9 +15,8 @@ pub(crate) struct SessionConfiguration {
     /// Unset workers follow the root; a concrete value, including `default`,
     /// is a persistent thread-local override.
     pub(in crate::session) service_tier: Option<String>,
-    pub(in crate::session) validation_mode: codex_protocol::validation::ValidationMode,
+    /// Root thread and turn that the next turn's work belongs to.
     pub(in crate::session) validation_root_turn: Option<(String, String)>,
-    pub(in crate::session) validation_attempts: Vec<ValidationAttempt>,
 
     /// Developer instructions that supplement the base instructions.
     pub(in crate::session) developer_instructions: Option<String>,
@@ -33,16 +31,12 @@ pub(crate) struct SessionConfiguration {
 
     /// When to escalate for approval for execution
     pub(in crate::session) approval_policy: Constrained<AskForApproval>,
-    /// Permission profile state for the session. Keep the constrained profile,
-    /// active profile id, and profile-defined workspace roots in sync by using
-    /// the methods below instead of mutating the fields independently.
+    /// The permission profile this session runs under.
     pub(in crate::session) permission_profile_state: PermissionProfileState,
-    pub(in crate::session) windows_sandbox_level: WindowsSandboxLevel,
 
     /// Sticky thread-level host-native working directory.
     pub(in crate::session) cwd: AbsolutePathBuf,
-    /// Thread-scoped runtime workspace roots for materializing symbolic
-    /// workspace permissions at session runtime.
+    /// Thread-scoped runtime workspace roots.
     pub(in crate::session) workspace_roots: Vec<AbsolutePathBuf>,
     /// Directory containing all Codex state for this session.
     pub(in crate::session) codex_home: AbsolutePathBuf,
@@ -73,6 +67,12 @@ impl SessionConfiguration {
         &self.cwd
     }
 
+    /// Only the client of a root can put a question to the user. A worker has no client.
+    pub(in crate::session) fn supports_interactive_user_input(&self) -> bool {
+        !matches!(self.session_source, SessionSource::Exec | SessionSource::Mcp | SessionSource::SubAgent(_))
+            && self.app_server_client_name.as_deref() != Some("codex_exec")
+    }
+
     /// Replace only roots tied to the former cwd. Preserve first occurrence
     /// order when the new cwd was also an explicit root.
     pub(crate) fn retarget_workspace_roots(
@@ -89,37 +89,12 @@ impl SessionConfiguration {
         });
     }
 
-    pub(crate) fn permission_profile_snapshot(
-        profile: PermissionProfile,
-        active: Option<ActivePermissionProfile>,
-        profile_roots: Option<Vec<AbsolutePathBuf>>,
-    ) -> crate::config::PermissionProfileSnapshot {
-        use crate::config::PermissionProfileSnapshot;
-
-        match active {
-            Some(active) => PermissionProfileSnapshot::active_with_profile_workspace_roots(
-                profile,
-                active,
-                profile_roots.unwrap_or_default(),
-            ),
-            None => PermissionProfileSnapshot::from_session_snapshot(profile, None),
-        }
-    }
-
     pub(crate) fn codex_home(&self) -> &AbsolutePathBuf {
         &self.codex_home
     }
 
-    pub(in crate::session) fn permission_profile(&self) -> PermissionProfile {
-        self.permission_profile_state.permission_profile().clone()
-    }
-
     pub(in crate::session) fn active_permission_profile(&self) -> Option<ActivePermissionProfile> {
         self.permission_profile_state.active_permission_profile()
-    }
-
-    pub(in crate::session) fn profile_workspace_roots(&self) -> &[AbsolutePathBuf] {
-        self.permission_profile_state.profile_workspace_roots()
     }
 
     pub(in crate::session) fn apply_permission_profile_to_permissions(
@@ -135,12 +110,9 @@ impl SessionConfiguration {
             service_tier: self.service_tier.clone(),
             developer_instructions: self.developer_instructions.clone(),
             approval_policy: self.approval_policy.value(),
-            permission_profile: self.permission_profile(),
             active_permission_profile: self.active_permission_profile(),
-            windows_sandbox_level: self.windows_sandbox_level,
             cwd: self.cwd.clone(),
             workspace_roots: self.workspace_roots.clone(),
-            profile_workspace_roots: self.profile_workspace_roots().to_vec(),
             reasoning_effort: self.model_reasoning_effort.clone(),
             reasoning_summary: self.model_reasoning_summary,
             personality: self.personality,
@@ -159,7 +131,7 @@ impl SessionConfiguration {
         effort: &ReasoningEffortConfig,
     ) -> CodexResult<Option<ReasoningEffortConfig>> {
         let info = models_manager
-            .get_model_info(model, &config.to_models_manager_config(), config.http_client_factory())
+            .get_model_info(model, &config.to_models_manager_config())
             .await?;
         Ok(Self::compatible_inherited_effort(&info, effort))
     }
@@ -177,7 +149,7 @@ impl SessionConfiguration {
     }
 
     /// The effort clients are told. It echoes the picker selection, not Ultra's internal
-    /// sampling effort. Preserve the legacy fallback for unsupported settings.
+    /// sampling effort. An unsupported setting shows the effort the request will carry.
     pub(in crate::session) fn selected_effort(
         info: &ModelInfo,
         configured: Option<&ReasoningEffortConfig>,
@@ -237,9 +209,6 @@ impl SessionConfiguration {
         if let Some(summary) = updates.reasoning_summary {
             next_configuration.model_reasoning_summary = Some(summary);
         }
-        if let Some(validation_mode) = updates.validation_mode {
-            next_configuration.validation_mode = validation_mode;
-        }
         if let Some(service_tier) = updates.service_tier.clone() {
             next_configuration.service_tier = match service_tier {
                 Some(service_tier) => Some(
@@ -258,8 +227,6 @@ impl SessionConfiguration {
             next_configuration.approval_policy.set(approval_policy)?;
         }
 
-        next_configuration.windows_sandbox_level = WindowsSandboxLevel::Disabled;
-
         let current_cwd = self.cwd().clone();
         if let Some(cwd) = updates.cwd.as_ref() {
             next_configuration.cwd = cwd.clone();
@@ -274,15 +241,8 @@ impl SessionConfiguration {
                 &next_configuration.cwd,
             );
         }
-        if let Some(permission_profile) = updates.permission_profile.clone() {
-            let snapshot = Self::permission_profile_snapshot(
-                permission_profile,
-                updates.active_permission_profile.clone(),
-                updates.profile_workspace_roots.clone(),
-            );
-            next_configuration
-                .permission_profile_state
-                .set_permission_profile_snapshot(snapshot)?;
+        if let Some(active) = updates.active_permission_profile.clone() {
+            next_configuration.permission_profile_state.set_active(active)?;
         }
         if let Some(app_server_client_name) = updates.app_server_client_name.clone() {
             next_configuration.app_server_client_name = Some(app_server_client_name);
@@ -298,16 +258,12 @@ impl SessionConfiguration {
 pub(crate) struct SessionSettingsUpdate {
     pub(crate) cwd: Option<AbsolutePathBuf>,
     pub(crate) workspace_roots: Option<Vec<AbsolutePathBuf>>,
-    pub(crate) profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
     pub(crate) approval_policy: Option<AskForApproval>,
-    pub(crate) permission_profile: Option<PermissionProfile>,
     pub(crate) active_permission_profile: Option<ActivePermissionProfile>,
-    pub(crate) windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub(crate) model: Option<String>,
     pub(crate) reasoning_effort: Option<Option<ReasoningEffortConfig>>,
     pub(crate) reasoning_summary: Option<ReasoningSummaryConfig>,
     pub(crate) service_tier: Option<Option<String>>,
-    pub(crate) validation_mode: Option<codex_protocol::validation::ValidationMode>,
     pub(crate) personality: Option<Personality>,
     pub(crate) app_server_client_name: Option<String>,
     pub(crate) app_server_client_version: Option<String>,
@@ -319,11 +275,8 @@ impl From<ThreadSettingsOverrides> for SessionSettingsUpdate {
             open_remote_project: _,
             cwd,
             workspace_roots,
-            profile_workspace_roots,
             approval_policy,
-            permission_profile,
             active_permission_profile,
-            windows_sandbox_level,
             model,
             effort,
             summary,
@@ -333,11 +286,8 @@ impl From<ThreadSettingsOverrides> for SessionSettingsUpdate {
         Self {
             cwd,
             workspace_roots,
-            profile_workspace_roots,
             approval_policy,
-            permission_profile,
             active_permission_profile,
-            windows_sandbox_level,
             model,
             reasoning_effort: effort,
             reasoning_summary: summary,
@@ -352,16 +302,12 @@ impl SessionSettingsUpdate {
     pub(crate) fn is_empty(&self) -> bool {
         self.cwd.is_none()
             && self.workspace_roots.is_none()
-            && self.profile_workspace_roots.is_none()
             && self.approval_policy.is_none()
-            && self.permission_profile.is_none()
             && self.active_permission_profile.is_none()
-            && self.windows_sandbox_level.is_none()
             && self.model.is_none()
             && self.reasoning_effort.is_none()
             && self.reasoning_summary.is_none()
             && self.service_tier.is_none()
-            && self.validation_mode.is_none()
             && self.personality.is_none()
             && self.app_server_client_name.is_none()
             && self.app_server_client_version.is_none()
@@ -381,27 +327,10 @@ pub(super) fn append_startup_config_warnings(
         });
     }
     let config_path = config.codex_home.join(CONFIG_TOML_FILE);
-    {
-        // Attribute each flagged key to the layer that set it. A key
-        // injected by a managed or bundled layer is not in the user's
-        // config.toml, so advising them to edit that file cannot help.
-        let effective_config = config.config_layer_stack.effective_config();
-        let feature_config = effective_config.get("features").and_then(TomlValue::as_table);
-        let user_config_file = config_path.display().to_string();
-        if let Some(event) = codex_features::unknown_features_warning_event_with_origins(
-            feature_config,
-            &user_config_file,
-            |key| config.config_layer_stack.feature_warning_origin(key),
-        ) {
-            post_session_configured_events.push(event);
-        }
-        if let Some(event) = unstable_features_warning_event(
-            feature_config,
-            config.suppress_unstable_features_warning,
-            &config.features,
-            &user_config_file,
-        ) {
-            post_session_configured_events.push(event);
-        }
-    }
+    let effective_config = config.config_layer_stack.effective_config();
+    post_session_configured_events.extend(codex_features::unknown_features_warning(
+        effective_config.get("features").and_then(TomlValue::as_table),
+        &config_path.display().to_string(),
+        |key| config.config_layer_stack.feature_origin(key),
+    ));
 }

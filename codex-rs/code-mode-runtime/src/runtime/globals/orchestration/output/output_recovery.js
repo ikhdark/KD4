@@ -1,3 +1,4 @@
+// Recover retained output by exact byte ranges.
 // Page identity, authority and cursor coverage are separate facts. The
 // requesting workflow still validates the exact selector and progress.
 function sameSnapshotPage(page, id, hash, size) {
@@ -45,10 +46,12 @@ function rejectRetainedReadFailure(evidence, reject, message, arguments_, cause,
   reject(message + failedRetainedRead(locator));
 }
 
+// One recovery's native calls and serialized receipts.
+const maxRecoveryCalls = 64, maxRecoveryBytes = 8 * 1024 * 1024;
+
 // A directory, its byte selections and their native cursors share one owner,
 // call count and serialized receipt budget. Never restart at a sibling.
-function snapshotRecovery({bytes, capability, nativeStringify}, evidence, reject,
-  max_calls = 64, max_bytes = 8 * 1024 * 1024) {
+function snapshotRecovery({bytes, capability, nativeStringify}, evidence, reject) {
   const { initial, pages } = evidence;
   const id = initial?.artifact_id, hash = initial?.canonical_sha256;
   const size = initial?.canonical_bytes, owner = initial?.source_thread_id;
@@ -71,7 +74,7 @@ function snapshotRecovery({bytes, capability, nativeStringify}, evidence, reject
         !Array.isArray(packet.results) || !packet.results.length)
       reject("snapshot identity, authority or retention is incomplete");
     retained += bytes(nativeStringify(packet));
-    if (retained > max_bytes) reject("aggregate byte limit reached");
+    if (retained > maxRecoveryBytes) reject("aggregate byte limit reached");
   };
   const consume = (packet, scope) => {
     accept(packet);
@@ -134,7 +137,7 @@ function snapshotRecovery({bytes, capability, nativeStringify}, evidence, reject
   async function next(selectors, limit, cell_recovery) {
     // Reserve a maximum native packet, including metadata and escaped text.
     const request = retainedReadArguments(initial, selectors, limit, cell_recovery);
-    if (pages.length >= max_calls || max_bytes - retained < packetLimit)
+    if (pages.length >= maxRecoveryCalls || maxRecoveryBytes - retained < packetLimit)
       rejectAtRetainedReadLimit(evidence, reject, "recovery call or aggregate byte limit reached", request);
     let page;
     try {
@@ -166,15 +169,12 @@ function snapshotRecovery({bytes, capability, nativeStringify}, evidence, reject
 }
 
 function installOutputRecovery(common) {
-  const {fail, integer, capped} = common;
+  const {fail} = common;
   Object.defineProperty(globalThis, "recover_output", {
-    value: async function recover_output(initial, { max_calls = 64, max_bytes = 8 * 1024 * 1024 } = {}) {
-      integer(max_calls, 1, 64, "max_calls");
-      max_bytes = capped(max_bytes, 8 * 1024 * 1024);
-      integer(max_bytes, 1, 8 * 1024 * 1024, "max_bytes");
+    value: async function recover_output(initial) {
       const evidence = { initial, pages: [], selection_complete: false };
       const reject = (message) => fail(`recover_output: ${message}`, evidence);
-      await snapshotRecovery(common, evidence, reject, max_calls, max_bytes).drain(initial);
+      await snapshotRecovery(common, evidence, reject).drain(initial);
       evidence.selection_complete = true;
       return evidence;
     },

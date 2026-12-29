@@ -1,7 +1,6 @@
 //! Owns refusing inspection commands whose Windows command line would be too long.
 
-#[cfg(windows)]
-pub(crate) fn windows_argument_units(arg: &str) -> usize {
+pub(super) fn windows_argument_units(arg: &str) -> usize {
     // std::process protects literal quotes and quotes empty/space/tab args.
     let quoted = arg.is_empty() || arg.contains([' ', '\t']);
     let mut units = 1 + 2 * usize::from(quoted); // separator and surrounding quotes
@@ -20,11 +19,9 @@ pub(crate) fn windows_argument_units(arg: &str) -> usize {
     units + usize::from(quoted) * backslashes
 }
 
-#[cfg(windows)]
 const COMMAND_LINE_TOO_LONG: &str = "Git inspection exceeds Windows' command-line limit for the requested selection; splitting can change rename or history selection";
 
-#[cfg(windows)]
-pub(crate) fn check_inspection_argv(args: &[&str]) -> Result<(), String> {
+pub(super) fn check_inspection_argv(args: &[&str]) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
 
     let launcher_units = crate::git_executable().as_os_str().encode_wide().count() + 3;

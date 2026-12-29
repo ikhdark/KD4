@@ -127,7 +127,6 @@ impl CloudConfigBundleLayers {
                     fragments,
                     base_dir,
                     tier,
-                    /*strict_config*/ false,
                 )
             },
         )

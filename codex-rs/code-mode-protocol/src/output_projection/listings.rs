@@ -9,9 +9,8 @@ const UNEXPLORED_SHAPE: &str = "script: unexplored is an array of {path, reason,
 const ENTRIES_SHAPE: &str = "script: entries is an array of {path, kind, ...}";
 
 pub(super) fn is_listing_tool(tool: &ToolName) -> bool {
-    // The native inspect_files list operation and its standalone compatibility
-    // tool both have plain registered names. An MCP tool can reuse either name.
-    tool.namespace.is_none() && matches!(tool.name.as_str(), "list_files" | "inspect_files")
+    // The owner of inspect_files' list operation. An MCP tool can reuse the name.
+    tool.namespace.is_none() && tool.name == "list_files"
 }
 
 /// A whole listing has room for a column header; a partial listing has the

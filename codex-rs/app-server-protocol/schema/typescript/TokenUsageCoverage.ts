@@ -8,7 +8,7 @@
  */
 export type TokenUsageCoverage = { receipts: number,
 /**
- * Whole usage objects received. None preserves legacy coverage uncertainty.
+ * Whole usage objects received. None means their number is unknown.
  */
 reported_receipts?: number,
 /**

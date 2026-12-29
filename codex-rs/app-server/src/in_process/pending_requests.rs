@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 
 use super::CONTROL_REQUEST_CAPACITY;
+use super::IN_PROCESS_CHANNEL_CAPACITY;
 use super::PendingClientRequestResponse;
 use super::shutdown::IN_PROCESS_SHUTTING_DOWN;
 use crate::error_code::internal_error;
@@ -27,12 +28,11 @@ impl PendingRequests {
         request_id: &RequestId,
         control: bool,
         response_tx: oneshot::Sender<PendingClientRequestResponse>,
-        channel_capacity: usize,
     ) -> bool {
         let at_capacity = if control {
             self.controls.len() >= CONTROL_REQUEST_CAPACITY
         } else {
-            self.responses.len().saturating_sub(self.controls.len()) >= channel_capacity
+            self.responses.len().saturating_sub(self.controls.len()) >= IN_PROCESS_CHANNEL_CAPACITY
         };
         match self.responses.entry(request_id.clone()) {
             Entry::Vacant(entry) => {

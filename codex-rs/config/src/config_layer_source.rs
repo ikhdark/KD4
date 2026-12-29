@@ -8,7 +8,7 @@ pub enum ConfigLayerSource {
     System { file: AbsolutePathBuf },
     /// Configuration from the cloud bundle's baseline tier.
     CloudBaseline { id: String, name: String },
-    /// Configuration from the cloud bundle's legacy enterprise tier.
+    /// Configuration from the cloud bundle's enterprise tier.
     EnterpriseManaged { id: String, name: String },
     /// Configuration from the cloud bundle's system overlay tier.
     CloudSystemOverlay { id: String, name: String },
@@ -21,8 +21,8 @@ pub enum ConfigLayerSource {
     Project { dot_codex_folder: AbsolutePathBuf },
     /// Overrides supplied for the current session.
     SessionFlags,
-    /// Legacy managed configuration loaded from a file.
-    LegacyManagedConfigTomlFromFile { file: AbsolutePathBuf },
+    /// Managed configuration loaded from `managed_config.toml`.
+    ManagedConfigToml { file: AbsolutePathBuf },
 }
 
 impl ConfigLayerSource {
@@ -43,7 +43,7 @@ impl ConfigLayerSource {
             }
             ConfigLayerSource::Project { .. } => 25,
             ConfigLayerSource::SessionFlags => 30,
-            ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. } => 40,
+            ConfigLayerSource::ManagedConfigToml { .. } => 40,
         }
     }
 }
@@ -62,8 +62,8 @@ impl PartialOrd for ConfigLayerSource {
         Some(match (self, other) {
             (Self::System { file }, Self::System { file: rhs })
             | (
-                Self::LegacyManagedConfigTomlFromFile { file },
-                Self::LegacyManagedConfigTomlFromFile { file: rhs },
+                Self::ManagedConfigToml { file },
+                Self::ManagedConfigToml { file: rhs },
             ) => file.cmp(rhs),
             (Self::CloudBaseline { id, name }, Self::CloudBaseline { id: rhs_id, name: rhs_name })
             | (
@@ -127,8 +127,8 @@ pub fn format_config_layer_source(source: &ConfigLayerSource, config_toml_file: 
             )
         }
         ConfigLayerSource::SessionFlags => "session-flags".to_string(),
-        ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => {
-            format!("legacy managed_config.toml ({})", file.as_path().display())
+        ConfigLayerSource::ManagedConfigToml { file } => {
+            format!("managed_config.toml ({})", file.as_path().display())
         }
     }
 }

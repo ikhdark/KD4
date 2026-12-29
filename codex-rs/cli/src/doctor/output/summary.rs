@@ -18,8 +18,6 @@ use crate::doctor::network;
 use crate::doctor::runtime;
 use crate::doctor::state;
 use crate::doctor::system;
-use crate::doctor::terminal;
-use crate::doctor::title;
 use crate::doctor::updates;
 
 /// Follows the version in the update note; the renderer splits the note at it.
@@ -70,11 +68,6 @@ pub(super) fn notes_for_report(report: &DoctorReport, options: HumanOutputOption
             .into_iter()
             .for_each(|note| notes.push(note));
     }
-    if let Some(check) = find_check(report, "sandbox") {
-        sandbox_note(check, options)
-            .into_iter()
-            .for_each(|note| notes.push(note));
-    }
     non_ok_notes(report)
         .into_iter()
         .for_each(|note| notes.push(note));
@@ -93,19 +86,11 @@ fn update_note(check: &DoctorCheck, report: &DoctorReport) -> Option<DoctorNote>
         return None;
     }
     let latest = detail::detail_value(check, updates::LATEST_VERSION_LABEL)
-        .or_else(|| detail::detail_value(check, updates::CACHED_LATEST_VERSION_LABEL))
         .unwrap_or_else(|| "newer version".to_string());
-    let dismissed = detail::detail_value(check, updates::DISMISSED_VERSION_LABEL);
-    let mut parenthetical = format!("current {}", report.codex_version);
-    if let Some(dismissed) = dismissed
-        && !detail::is_falsy(&dismissed)
-    {
-        parenthetical.push_str(&format!(", dismissed {dismissed}"));
-    }
     Some(DoctorNote {
         status: DisplayStatus::Update,
         name: "updates".to_string(),
-        summary: format!("{latest}{UPDATE_AVAILABLE} ({parenthetical})"),
+        summary: format!("{latest}{UPDATE_AVAILABLE} (current {})", report.codex_version),
     })
 }
 
@@ -124,20 +109,6 @@ fn rollout_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<Doct
             detail::format_count(files),
             detail::format_bytes(bytes)
         ),
-    })
-}
-
-fn sandbox_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<DoctorNote> {
-    if check.highlight != Some(CheckHighlight::SandboxAccess) {
-        return None;
-    }
-    let sep = inline_separator(options);
-    let filesystem = detail::detail_value(check, config::FILESYSTEM_SANDBOX_LABEL)?;
-    let network = detail::detail_value(check, config::NETWORK_SANDBOX_LABEL)?;
-    Some(DoctorNote {
-        status: DisplayStatus::Warning,
-        name: "sandbox".to_string(),
-        summary: format!("full access; configured filesystem {filesystem}{sep}network {network}"),
     })
 }
 
@@ -171,12 +142,10 @@ fn display_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
         "install" if check.status == CheckStatus::Ok => "consistent".to_string(),
         "search" => search_summary(check),
         "git" => git_summary(check),
-        "terminal" => terminal_summary(check, options),
-        "title" => title_summary(check, options),
         "state" => state_summary(check),
         "config" if check.status == CheckStatus::Ok => "loaded".to_string(),
         "mcp" => mcp_summary(check, options),
-        "sandbox" => sandbox_summary(check, options),
+        "permissions" => permissions_summary(check, options),
         "network" => network_summary(check),
         "websocket" => websocket_summary(check, options),
         _ => check.summary.clone(),
@@ -210,36 +179,6 @@ fn git_summary(check: &DoctorCheck) -> String {
     detail::detail_value(check, git::GIT_VERSION_LABEL)
         .or_else(|| detail::detail_value(check, git::SELECTED_GIT_LABEL))
         .unwrap_or_else(|| check.summary.clone())
-}
-
-fn terminal_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
-    let sep = inline_separator(options);
-    let mut parts = Vec::new();
-    if let Some(terminal) = detail::detail_value(check, terminal::TERMINAL_LABEL) {
-        let version = detail::detail_value(check, terminal::TERMINAL_VERSION_LABEL);
-        parts.push(version.map_or(terminal.clone(), |version| format!("{terminal} {version}")));
-    }
-    if let Some(term) = detail::detail_value(check, "TERM") {
-        parts.push(format!("TERM={term}"));
-    }
-    if parts.is_empty() {
-        check.summary.clone()
-    } else {
-        parts.join(sep)
-    }
-}
-
-fn title_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
-    let source = detail::detail_value(check, title::TITLE_SOURCE_LABEL);
-    let project = detail::detail_value(check, title::TITLE_PROJECT_VALUE_LABEL);
-    match (source, project) {
-        (Some(source), Some(project)) => {
-            let separator = if options.ascii { " | " } else { " · " };
-            format!("{source}{separator}project {project}")
-        }
-        (Some(source), None) => source,
-        _ => check.summary.clone(),
-    }
 }
 
 fn state_summary(check: &DoctorCheck) -> String {
@@ -276,16 +215,11 @@ fn mcp_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     }
 }
 
-fn sandbox_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
+fn permissions_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     let sep = inline_separator(options);
-    let approval = detail::detail_value(check, config::APPROVAL_POLICY_LABEL);
-    let filesystem = detail::detail_value(check, config::FILESYSTEM_SANDBOX_LABEL);
-    let network = detail::detail_value(check, config::NETWORK_SANDBOX_LABEL);
-    match (approval, filesystem, network) {
-        (Some(approval), Some(filesystem), Some(network)) => {
-            format!("full access; configured {filesystem} fs + {network} network{sep}approval {approval}")
-        }
-        _ => check.summary.clone(),
+    match detail::detail_value(check, config::APPROVAL_POLICY_LABEL) {
+        Some(approval) => format!("full access{sep}approval {approval}"),
+        None => check.summary.clone(),
     }
 }
 

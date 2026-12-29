@@ -2,9 +2,6 @@
 
 use std::time::Duration;
 
-use codex_agent_task_store::WakeEventId;
-
-use super::acceptance::wait_for_acceptance;
 use super::arguments::WaitArgs;
 use super::dependencies::wait_for_dependencies;
 use super::mailbox::wait_for_mailbox;
@@ -18,7 +15,6 @@ use super::selected_targets::wait_for_selected_targets;
 pub(super) async fn run_selected_mode(
     open: &mut OpenWait<'_>,
     args: &WaitArgs,
-    parsed_cursor: Option<WakeEventId>,
     call_id: &str,
     maintenance_interval: Duration,
     explicit_timeout: bool,
@@ -29,22 +25,12 @@ pub(super) async fn run_selected_mode(
     if open.cancellation_token.is_cancelled() {
         return Err(wait_cancelled().into());
     }
-    open.stop_for_input(parsed_cursor).await?;
+    open.stop_for_input(None).await?;
     if args.mailbox_only {
-        return Err(wait_for_mailbox(open, parsed_cursor).await);
-    }
-    if let Some(targets) = &args.acceptance {
-        return wait_for_acceptance(open, targets, args.acceptance_cursor.as_deref(), parsed_cursor).await;
+        return Err(wait_for_mailbox(open, None).await);
     }
     if args.dependencies_only {
-        return wait_for_dependencies(open, args.dependency_cursor.as_deref(), parsed_cursor).await;
+        return wait_for_dependencies(open, args.dependency_cursor.as_deref()).await;
     }
-    wait_for_progress(
-        open,
-        args.cursor.is_some(),
-        parsed_cursor,
-        maintenance_interval,
-        explicit_timeout,
-    )
-    .await
+    wait_for_progress(open, maintenance_interval, explicit_timeout).await
 }
