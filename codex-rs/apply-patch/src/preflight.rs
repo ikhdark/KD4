@@ -183,9 +183,9 @@ pub(super) async fn capture_destination_preimages_interruptible(
         let content = match fs.read_file_text(&path).await {
             Ok(content) => Some(content),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => return Err(ApplyPatchError::IoError(IoError {
-                context: format!("Failed to read patch destination {path}"), source,
-            })),
+            Err(source) => return Err(ApplyPatchError::text_read_error(
+                format!("Failed to read patch destination {path}"), source,
+            )),
         };
         // Validate both the original proposal and a candidate rebuilt
         // under the transaction, using the exact destination snapshot.

@@ -19,7 +19,7 @@ pub(super) fn terminal_wait_owner_signal(
         // owner state. Retained terminal receipts arrive as LiveCell.
         codex_code_mode::WaitOutcome::MissingCell(_) => return None,
     };
-    let state = response.state();
+    let state = super::runtime_response::observed_cell_state(response);
     if !state.is_terminal() {
         return None;
     }

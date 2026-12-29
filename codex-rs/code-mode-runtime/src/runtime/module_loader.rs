@@ -20,6 +20,7 @@ pub(super) const LOG_TARGET: &str = module_path!();
 
 const MAIN_MODULE: &str = "exec_main.mjs";
 const INVALID_REGEX: &str = "SyntaxError: Invalid regular expression: ";
+const INVALID_REGEX_FLAGS: &str = "SyntaxError: Invalid regular expression flags";
 const ILLEGAL_RETURN: &str = "SyntaxError: Illegal return statement";
 
 pub(super) fn evaluate_main_module(
@@ -134,9 +135,12 @@ fn compile_with_single_escapes<'s>(
         }
         // Each literal may carry the same slip. Any other error means the cell
         // needs its author, who should see the original source's diagnostic.
-        // A doubled `\\/` instead ends its literal, so V8 rejects what follows.
+        // A doubled `\\/` can close the literal early, or `\\[` can hide its
+        // delimiter. V8 reports the resulting invalid flags at the opening slash.
         let exception = tc.exception()?;
-        let invalid_regex = value_to_error_text(&mut tc, exception).starts_with(INVALID_REGEX);
+        let error = value_to_error_text(&mut tc, exception);
+        let invalid_regex = error.starts_with(INVALID_REGEX)
+            || error.lines().next() == Some(INVALID_REGEX_FLAGS);
         let message = tc.message()?;
         let rejected = usize::try_from(message.get_start_position()).ok()?;
         let offset = if invalid_regex {

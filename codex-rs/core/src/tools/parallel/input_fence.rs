@@ -12,9 +12,16 @@ const INPUT_CHANGED_KIND: &str = "input_changed_decision_required";
 /// Whether the envelope a script failed with is this refusal: new input
 /// stopped the script, no call failed.
 pub(in crate::tools) fn is_input_change_refusal(error_body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(error_body.lines().next().unwrap_or_default())
-        .is_ok_and(|error| error.pointer("/tool_failure/details/type")
-            .is_some_and(|kind| kind == INPUT_CHANGED_KIND))
+    // Helper evidence may carry megabytes of unrelated command output.
+    #[derive(serde::Deserialize)]
+    struct Envelope { tool_failure: Failure }
+    #[derive(serde::Deserialize)]
+    struct Failure { details: Details }
+    #[derive(serde::Deserialize)]
+    struct Details { r#type: String }
+
+    serde_json::from_str::<Envelope>(error_body.lines().next().unwrap_or_default())
+        .is_ok_and(|error| error.tool_failure.details.r#type == INPUT_CHANGED_KIND)
 }
 
 // Steering can win before packet admission, while waiting on a pre-hook,

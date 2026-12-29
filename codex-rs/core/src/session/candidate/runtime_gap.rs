@@ -24,7 +24,7 @@ const UNKNOWN_CHANGES: &str =
 /// The first words name the notice in recorded sessions.
 const ANSWER_DEFERRED: &str = "Final answer deferred: ";
 const NO_RUN: &str = "no run of these changed files was seen after their last relevant edit.";
-const ONLY_FAILED: &str = "every run of these changed files after their last relevant edit failed.";
+const ONLY_FAILED: &str = "KD4 could only link failed attempts to these files after their last relevant edit";
 const RUN_REQUIRED: &str = concat!(
     "Run the changed behavior on a real case and look at its result, with the project's own program or with a small throwaway script in a scratch folder that uses the changed code. ",
     "Compiling, building, type checks, linters and tests do not count, and neither does a command that only loads these files or leaves them unused. ",
@@ -33,8 +33,7 @@ const RUN_REQUIRED: &str = concat!(
 const WANTED_FAILURE: &str = "If one of these failures is the result that you wanted to see, say so in the answer.";
 /// The first words of the record, for a client that shows it.
 const NOT_RUN: &str = "No run of the changed code was seen after its last relevant edit";
-const RUNS_FAILED: &str = "Every run of the changed code after its last relevant edit failed";
-const NEWEST_RUN_FAILED: &str = "The newest run of the changed code failed, which can be intended:";
+const NEWEST_RUN_FAILED: &str = "The latest run KD4 linked to the changed code failed, which can be intended:";
 const NOT_PROVEN_BY_CHECKS: &str = "Compiling, checking or testing it does not show that it works.";
 
 const DIRECT_ROUTE: &str = "If permitted, start the file by its plain path or use a consumer that visibly exercises it.";
@@ -107,7 +106,7 @@ impl RuntimeGap {
     async fn request(&self, session: &Session) -> String {
         match self {
             Self::Uncovered(files) => {
-                let state = if files.only_failed() { ONLY_FAILED } else { NO_RUN };
+                let state = if files.only_failed() { format!("{ONLY_FAILED}.") } else { NO_RUN.to_owned() };
                 let nearest = files.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
                 let mut request = format!("{state}{nearest} {RUN_REQUIRED}");
                 if files.files.iter().all(|file| matches!(file.nearest, Some((_, Miss::Failed(_))))) {
@@ -201,7 +200,7 @@ impl Uncovered {
             more => format!(" and {more} more"),
         };
         let nearest = self.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
-        let state = if self.only_failed() { RUNS_FAILED } else { NOT_RUN };
+        let state = if self.only_failed() { ONLY_FAILED } else { NOT_RUN };
         format!("{state}: {named}{more}.{nearest} {NOT_PROVEN_BY_CHECKS}")
     }
 

@@ -20,7 +20,7 @@ use crate::tools::ToolRouter;
 use codex_conversation::context_manager::TURN_ADVICE_ITEM_ID_BASE;
 
 const RECONCILE_OPEN_CHECKLIST: &str =
-    "Change the plan only where the user's latest message changes the work.";
+    "Change the plan only where the user's messages change the work.";
 const UNCOLLECTED_COMMANDS: &str =
     "They may still run or have ended. Do not start them again; their results arrive by themselves.";
 const MCP_CATALOG_UNAVAILABLE: &str = concat!(
@@ -183,9 +183,12 @@ pub(super) async fn record_sampling_interventions(
     execution: &super::TurnExecutionControl,
 ) -> CodexResult<()> {
     use codex_verification::intervention::Notice;
-    let prior = execution.plan_snapshot().filter(|plan| plan.has_steps
-        && !plan.obligations.unresolved.is_empty());
-    turn.interventions.pending_work(prior.is_some(), execution.has_running_commands());
+    // A worker delivery can close the last row and advance the revision without
+    // an update_plan receipt. Keep that revision visible on actual steering,
+    // but never trigger steering just because a closed checklist exists.
+    let prior = execution.plan_snapshot().filter(|plan| plan.has_steps);
+    let open = prior.is_some_and(|plan| !plan.obligations.unresolved.is_empty());
+    turn.interventions.pending_work(open, execution.has_running_commands());
     let notices = turn.interventions.take_notices(
         std::time::Instant::now(),
         codex_verification::intervention::Sampling {

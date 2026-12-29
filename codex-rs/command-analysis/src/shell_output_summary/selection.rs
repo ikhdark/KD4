@@ -50,6 +50,7 @@ fn critical_line(line: &str, trimmed: &str) -> bool {
             || starts_with_diagnostic_label_ascii_case(trimmed, "panic")
             || starts_with_diagnostic_label_ascii_case(trimmed, "fatal")
             || compiler_location_error(trimmed)
+            || git_whitespace_error(trimmed)
             || strip_prefix_ascii_case(trimmed, "try ").is_some_and(|retry| {
                 find_ascii_case(retry, " fail [").is_some_and(|separator| {
                     let attempt = &retry[..separator];
@@ -75,6 +76,19 @@ fn critical_line(line: &str, trimmed: &str) -> bool {
             || eslint_error(trimmed)
             || go_compiler_error(trimmed)
             || trimmed.starts_with("Diff in ") && trimmed.trim_end().ends_with(':')
+}
+
+// git diff --check prints the offending addition after the diagnostic.
+// Anchor the reason to its path and line, not to text inside that addition.
+fn git_whitespace_error(line: &str) -> bool {
+    let Some((location, reasons)) = line.trim_end().rsplit_once(": ") else { return false };
+    let Some((path, number)) = location.rsplit_once(':') else { return false };
+    !path.is_empty() && !path.starts_with(['+', '-'])
+        && number.bytes().all(|byte| byte.is_ascii_digit()) && number.bytes().any(|byte| byte != b'0')
+        && reasons.strip_suffix('.').is_some_and(|list| list.split(", ").all(|reason| matches!(reason,
+            "trailing whitespace" | "space before tab in indent" | "indent with spaces"
+            | "tab in indent" | "new blank line at EOF"
+        )))
 }
 
 /// The line names what failed; the reason is given elsewhere.

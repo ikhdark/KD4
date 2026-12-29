@@ -34,6 +34,8 @@ function installCommandCollection({
     return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
   };
   const decisionRequired = "command collection stopped; inspect error.evidence.terminal for the native error, shutdown status or pending_deferred_completions. Use the original owner's evidence; do not relaunch";
+  const misplacedCollectionOptions = "Pass expected_exit_code and recover_streams in the second argument to run_command, not in exec_command arguments";
+  const invalidStreamRecovery = "recover_streams must be a boolean";
   const noStdinReplay = "Do not repeat finish_stdin, resend input or relaunch the command.";
   const resumeExisting = "Pass the matching live_operations entry's arguments unchanged to its tool; do not relaunch the command.";
   const retainWithoutReplay = "Retain the last observation and the failure; do not relaunch the command.";
@@ -120,25 +122,23 @@ function installCommandCollection({
   // surface as signed i32, so compare in that form.
   function expectedExitCodes(expected) {
     if (expected === undefined) return undefined;
-    const codes = nativeIsArray(expected) ? arrayMap(expected, code => code) : [expected];
-    integer(codes.length, 1, 16, "expected_exit_code count");
-    return arrayMap(codes, code => {
+    const codes = nativeIsArray(expected) ? expected : [expected];
+    const count = codes.length;
+    integer(count, 1, 16, "expected_exit_code count");
+    const normalized = [];
+    for (let i = 0; i < count; ++i) {
+      const code = codes[i];
       integer(code, -2147483648, 4294967295, "expected_exit_code");
-      return code | 0;
-    });
+      arrayPush(normalized, code | 0);
+    }
+    return normalized;
   }
-  async function collectCommand(initial, options = {}, prior = [], launch) {
-      let expected_exit_code, recover_streams, expectedCodes;
-      try {
-        ({ expected_exit_code, recover_streams } = options);
-        if (recover_streams !== undefined && typeof recover_streams !== "boolean")
-          throw new TypeError("recover_streams must be a boolean");
-        expectedCodes = expectedExitCodes(expected_exit_code);
-      } catch (error) {
-        // The producer may already be running. A bad collection option must
-        // not erase the caller's only receipt or invite a second launch.
-        throw retainInput(error, initial);
-      }
+  function collectionOptions({ expected_exit_code, recover_streams } = {}) {
+    if (recover_streams !== undefined && typeof recover_streams !== "boolean")
+      throw new TypeError(invalidStreamRecovery);
+    return { expectedCodes: expectedExitCodes(expected_exit_code), recover_streams };
+  }
+  async function collectCommand(initial, { expectedCodes, recover_streams } = {}, prior = [], launch) {
       // Capture the host's steady clock for this observation chain. Wall-clock
       // corrections must not lengthen the budget or invalidate a live handle.
       const now = globalThis.__codex_monotonic_now;
@@ -461,15 +461,24 @@ function installCommandCollection({
       const launch = { ...args };
       if (launch.pipe_stdin === true || launch.tty === true)
         throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
-      // Refuse a malformed expectation before the command exists.
-      expectedExitCodes(options?.expected_exit_code);
-      return collectCommand(await capability("exec_command")(launch), options, [], launch);
+      if (Object.hasOwn(launch, "expected_exit_code") || Object.hasOwn(launch, "recover_streams"))
+        throw new TypeError(misplacedCollectionOptions);
+      // Validate and snapshot once, before the command can have effects.
+      const collection = collectionOptions(options);
+      return collectCommand(await capability("exec_command")(launch), collection, [], launch);
     },
   });
 
   Object.defineProperty(globalThis, "await_command", {
     value: async function await_command(initial, options) {
-      return collectCommand(initial, options);
+      let collection;
+      try {
+        collection = collectionOptions(options);
+      } catch (error) {
+        // The producer may already be running. Keep the caller's only receipt.
+        throw retainInput(error, initial);
+      }
+      return collectCommand(initial, collection);
     },
   });
 }

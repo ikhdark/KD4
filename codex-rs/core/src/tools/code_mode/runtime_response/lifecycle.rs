@@ -37,6 +37,34 @@ pub(in crate::tools::code_mode) fn observation_error_response(cell_id: &CellId, 
     }
 }
 
+/// Use the uncaught failure, not a refusal elsewhere in the packet that the script handled.
+pub(in crate::tools::code_mode) fn observed_cell_state(response: &RuntimeResponse) -> CellState {
+    use super::super::response_projection::{helper_failure_receipt, matches_helper_evidence};
+    let RuntimeResponse::Result { error_text: Some(error), content_items, .. } = response else {
+        return response.state();
+    };
+    if script_error_body(error).is_some_and(is_input_change_refusal) {
+        return CellState::Interrupted;
+    }
+    // Helpers can attach the same structured refusal inline or in a retained item.
+    let evidence = if let Some(receipt) = helper_failure_receipt(error) {
+        content_items.iter().rev().find_map(|item| match item {
+            codex_code_mode::FunctionCallOutputContentItem::InputText { text }
+                if receipt["attachment"] == "evidence" && matches_helper_evidence(&receipt, text) => Some(text),
+            _ => None,
+        })
+    } else {
+        Some(error)
+    };
+    if evidence.and_then(|text| text.split_once(codex_code_mode::HELPER_EVIDENCE_HEADER))
+        .is_some_and(|(_, body)| is_input_change_refusal(body))
+    {
+        CellState::Interrupted
+    } else {
+        CellState::Failed
+    }
+}
+
 pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
     call_id: &str,
     response: &RuntimeResponse,
@@ -44,16 +72,13 @@ pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
     duration: Duration,
 ) -> Option<DynamicToolCallItem> {
     let cell_id = response.cell_id().as_str();
-    let mut state = response.state();
+    let mut state = observed_cell_state(response);
     let error = match response {
         RuntimeResponse::Result { error_text: Some(error), .. } if observation_failed => {
             state = CellState::InProgress;
             Some(bounded_failed_cell_error(error))
         }
         RuntimeResponse::Result { error_text: Some(error), .. } => {
-            if script_error_body(error).is_some_and(is_input_change_refusal) {
-                state = CellState::Interrupted;
-            }
             Some(failed_cell_diagnostic(call_id, error))
         }
         RuntimeResponse::Terminated { .. } => Some("code-mode cell terminated before completion".to_string()),

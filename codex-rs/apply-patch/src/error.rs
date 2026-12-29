@@ -18,6 +18,9 @@ pub enum ApplyPatchError {
     ParseError(#[from] ParseError),
     #[error(transparent)]
     IoError(#[from] IoError),
+    /// An unbound source or move destination could not be decoded as patch text.
+    #[error("{0}")]
+    NonUtf8(String),
     /// Error that occurs while computing replacements when applying patch chunks
     #[error("{0}")]
     ComputeReplacements(String),
@@ -73,6 +76,14 @@ fn stale_revision(
 }
 
 impl ApplyPatchError {
+    pub(crate) fn text_read_error(context: String, source: std::io::Error) -> Self {
+        if let Some(error) = source.get_ref().and_then(|err| err.downcast_ref::<std::string::FromUtf8Error>()) {
+            Self::NonUtf8(format!("{context}: {error}"))
+        } else {
+            Self::IoError(IoError { context, source })
+        }
+    }
+
     pub(crate) fn stale_chunk_revision(
         form: &str,
         path: &PathUri,

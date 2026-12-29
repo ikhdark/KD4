@@ -32,6 +32,7 @@ use budget::PacketFrame;
 use budget::PacketLimits;
 use budget::fit_packet;
 pub(super) use helper_failure::helper_failure_receipt;
+pub(super) use helper_failure::matches_helper_evidence;
 use failure_guidance::FailedCell;
 use failure_guidance::append_failure_guidance;
 use failure_guidance::next_step_after_failure;
@@ -44,6 +45,7 @@ use truncation_marker::mark_truncation;
 /// Opens the status line of a finished cell. The model sees that line only when
 /// a tool call the script required failed.
 pub(crate) const SCRIPT_COMPLETED: &str = "Script completed with cell ID";
+const SCRIPT_INTERRUPTED: &str = "Script interrupted by new input with cell ID";
 
 pub(super) fn merge_code_mode_signal(mut output: FunctionToolOutput, signal: JsonValue) -> FunctionToolOutput {
     if let (Some(existing), Some(additional)) = (
@@ -392,6 +394,8 @@ fn format_script_status(response: &RuntimeResponse, execution_unknown: bool) -> 
         } => {
             if error_text.is_none() {
                 format!("{SCRIPT_COMPLETED} {cell_id}")
+            } else if super::runtime_response::observed_cell_state(response) == codex_code_mode::CellState::Interrupted {
+                format!("{SCRIPT_INTERRUPTED} {cell_id}")
             } else {
                 format!("Script failed with cell ID {cell_id}")
             }

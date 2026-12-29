@@ -111,7 +111,12 @@ fn is_known_mutating_command(command: &[String]) -> bool {
         {
             return commands.iter().any(|argv| is_known_mutating_argv(argv));
         }
-        return opaque_shell_has_mutation_intent(script, RedirectSyntax::PowerShell);
+        // A discarded stream can still accompany a writer in any pipeline stage.
+        // Inspect source command positions, not synthetic Out-File redirects.
+        return opaque_shell_has_mutation_intent(script, RedirectSyntax::PowerShell)
+            || (script.contains('>') && crate::command_syntax::possible_powershell_commands(script)
+                .iter()
+                .any(|argv| is_known_mutating_argv(argv)));
     }
     if command
         .first()

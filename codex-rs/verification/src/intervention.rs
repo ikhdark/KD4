@@ -12,7 +12,10 @@ use std::time::Instant;
 
 const USER_STEERING: &str = concat!(
     "<user_steering>\n",
-    "Apply the user's latest message before the next step it affects.\n",
+    "Reconcile the full sequence of user messages before the next affected action.\n",
+    "Keep compatible requests and constraints; later instructions replace only what conflicts.\n",
+    "Answer status questions in progress, not instead of doing the work.\n",
+    "Respect pauses until the user authorizes resuming the affected work.\n",
     "</user_steering>",
 );
 const RAPID_REFILL: &str = concat!(

@@ -9,6 +9,11 @@ pub(in crate::tools::code_mode) fn helper_failure_receipt(error: &str) -> Option
         .filter(|receipt| receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1)
 }
 
+pub(in crate::tools::code_mode) fn matches_helper_evidence(receipt: &JsonValue, text: &str) -> bool {
+    receipt["evidence_bytes"].as_u64() == Some(text.len() as u64)
+        && receipt["evidence_prefix"].as_str().is_some_and(|prefix| text.starts_with(prefix))
+}
+
 pub(super) fn append_helper_summary(item: &mut FunctionCallOutputContentItem, receipt: &JsonValue) {
     if let FunctionCallOutputContentItem::InputText { text } = item {
         text.push_str(&format!("\nHelper summary:\n{receipt}"));
@@ -22,11 +27,9 @@ pub(super) fn extract_helper_evidence(
 ) -> (Option<JsonValue>, Option<FunctionCallOutputContentItem>) {
     let mut helper_failure = script_error.as_deref().and_then(helper_failure_receipt);
     let helper_evidence = helper_failure.as_mut().and_then(|receipt| {
-        let prefix = receipt["evidence_prefix"].as_str()?;
-        let bytes = receipt["evidence_bytes"].as_u64()?;
         let index = content_items.iter().rposition(|item| matches!(item,
             FunctionCallOutputContentItem::InputText { text }
-                if text.starts_with(prefix) && text.len() as u64 == bytes))?;
+                if matches_helper_evidence(receipt, text)))?;
         receipt.as_object_mut()?.remove("evidence_prefix");
         if index < attribution.len() {
             attribution.remove(index);

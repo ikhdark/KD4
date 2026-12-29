@@ -201,9 +201,9 @@ pub(crate) async fn read_text(
         let bytes = bound_bytes(fs, path, endpoint).await?;
         return String::from_utf8(bytes).map_err(|_| stale_endpoint(path));
     }
-    fs.read_file_text(path).await.map_err(|source| ApplyPatchError::IoError(IoError {
-        context: format!("Failed to read patch source {path}"), source,
-    }))
+    fs.read_file_text(path).await.map_err(|source| {
+        ApplyPatchError::text_read_error(format!("Failed to read patch source {path}"), source)
+    })
 }
 
 /// An ordinary preparation conflict can be amended. An endpoint-bound plan

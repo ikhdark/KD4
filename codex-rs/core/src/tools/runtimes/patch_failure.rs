@@ -1,5 +1,11 @@
 //! Owns the tool failure that describes a patch error.
 
+const NON_UTF8_SOURCE: (&str, &str, &str) = (
+    "The patch requires UTF-8 text, but a file is not valid UTF-8.",
+    "UTF-8 source and destination text",
+    "Exclude non-UTF-8 files from the text patch, including deletions.",
+);
+
 pub(crate) fn patch_failure_kind(error: &codex_apply_patch::ApplyPatchError) -> &'static str {
     use codex_apply_patch::ApplyPatchError;
     match error {
@@ -9,6 +15,7 @@ pub(crate) fn patch_failure_kind(error: &codex_apply_patch::ApplyPatchError) -> 
         },
         ApplyPatchError::ParseError(_) => "parse",
         ApplyPatchError::IoError(_) => "io",
+        ApplyPatchError::NonUtf8(_) => "non_utf8",
         ApplyPatchError::ComputeReplacements(_) => "replacement",
         ApplyPatchError::RevisionGuardMismatch(_) => "revision_guard_mismatch",
         ApplyPatchError::MultiplePatchConflicts { .. } => "multiple_conflicts",
@@ -49,7 +56,8 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         ToolFailureCode::AmbiguousAnchor => ("Patch anchor matches more than one location.", "one uniquely identified source location", "Add surrounding lines until one place matches, or use a range on the current revision."),
         ToolFailureCode::PermissionDenied => ("Patch filesystem access was denied.", "access permitted by the selected filesystem and host", "Continue permitted work; do not write through another route."),
         ToolFailureCode::Failed => ("Patch filesystem operation failed.", "an available target through the selected filesystem owner", "Resolve the reported filesystem error first."),
-        _ => ("Patch input does not match the source contract.", "valid paths and ordered, exact source preimages", "Correct the paths or old lines."),
+        _ if matches!(error, ApplyPatchError::NonUtf8(_)) => NON_UTF8_SOURCE,
+        _ => ("Patch input does not match the source contract.", "valid paths and ordered, exact UTF-8 source preimages", "Check the reported conflicts before correcting the patch."),
     };
     let mut failure = if matches!(error, ApplyPatchError::IoError(_)) {
         ToolFailure::new(code, message).with_completed_execution()
@@ -113,7 +121,7 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         failure.details.get_or_insert_with(|| serde_json::json!({}))["revision_guard_diagnostic"] =
             serde_json::Value::String(report.clone());
     }
-    if let ApplyPatchError::ComputeReplacements(diagnostic) = error {
+    if let ApplyPatchError::ComputeReplacements(diagnostic) | ApplyPatchError::NonUtf8(diagnostic) = error {
         failure.details = Some(serde_json::json!({"owner_diagnostic": diagnostic}));
     }
     failure

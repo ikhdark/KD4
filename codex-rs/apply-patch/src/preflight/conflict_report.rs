@@ -111,6 +111,7 @@ pub(crate) fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), A
             // Keep the typed mismatches in declaration order. Without them the
             // retry receipt reports no observed source, which costs a re-read
             // round trip that the single-conflict path does not need.
+            let non_utf8 = failures.errors.iter().all(|error| matches!(error, ApplyPatchError::NonUtf8(_)));
             let revision_guard_mismatch = failures.errors.iter()
                 .any(ApplyPatchError::is_revision_guard_mismatch);
             let mismatches = failures.errors.into_iter()
@@ -119,7 +120,9 @@ pub(crate) fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), A
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            if mismatches.is_empty() && !revision_guard_mismatch {
+            if non_utf8 {
+                ApplyPatchError::NonUtf8(report)
+            } else if mismatches.is_empty() && !revision_guard_mismatch {
                 ApplyPatchError::ComputeReplacements(report)
             } else {
                 ApplyPatchError::MultiplePatchConflicts {

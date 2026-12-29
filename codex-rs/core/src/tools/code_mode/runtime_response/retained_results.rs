@@ -86,10 +86,8 @@ pub(super) async fn collect_retained_results(
     // artifact. It cannot back an earlier-cell-output byte reference.
     if let Some(error) = script_error
         && let Some(helper) = helper_failure_receipt(error)
-        && let Some(prefix) = helper["evidence_prefix"].as_str()
-        && let Some(bytes) = helper["evidence_bytes"].as_u64()
         && let Some(index) = emitted_text.iter().rposition(|text| {
-            text.starts_with(prefix) && text.len() as u64 == bytes
+            super::super::response_projection::matches_helper_evidence(&helper, text)
         })
     {
         emitted_text.remove(index);

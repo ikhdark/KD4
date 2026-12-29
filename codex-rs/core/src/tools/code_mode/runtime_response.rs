@@ -37,6 +37,7 @@ pub(super) use lifecycle::emit_failed_code_mode_cell_item;
 pub(super) use lifecycle::failed_code_mode_cell_item;
 pub(crate) use lifecycle::is_code_mode_cell_item;
 pub(super) use lifecycle::observation_error_response;
+pub(super) use lifecycle::observed_cell_state;
 pub(super) use lifecycle::publish_code_mode_cell_item;
 use cancelled_calls::cancelled_call_dispositions;
 use command_notices::push_command_notices;
