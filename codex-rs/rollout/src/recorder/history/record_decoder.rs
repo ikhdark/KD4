@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
 use codex_protocol::protocol::DiagnosticOrigin;
 use codex_protocol::protocol::RolloutItem;
@@ -50,18 +51,18 @@ pub(super) fn discard_verified_replay_capture(value: &mut Value) {
     // enum. The canonical decoder still validates the whole current envelope.
     // Reserved serde_json map keys can change meaning during re-deserialization;
     // leave those and unusual numeric representations on the original path.
-    if is_plain_replay_json(capture) {
+    if is_plain_json(capture, |n| n.is_i64() || n.is_u64() || n.as_f64().is_some()) {
         *capture = Value::Null;
     }
 }
 
-fn is_plain_replay_json(value: &Value) -> bool {
+fn is_plain_json(value: &Value, plain_number: fn(&serde_json::Number) -> bool) -> bool {
     match value {
         Value::Object(fields) => fields.iter().all(|(key, child)| {
-            !key.starts_with("$serde_json::private::") && is_plain_replay_json(child)
+            !key.starts_with("$serde_json::private::") && is_plain_json(child, plain_number)
         }),
-        Value::Array(items) => items.iter().all(is_plain_replay_json),
-        Value::Number(number) => number.is_i64() || number.is_u64() || number.as_f64().is_some(),
+        Value::Array(items) => items.iter().all(|item| is_plain_json(item, plain_number)),
+        Value::Number(number) => plain_number(number),
         _ => true,
     }
 }
@@ -128,9 +129,33 @@ impl RolloutRecordDecoder {
             || (record_type == Some("event_msg")
                 && v.pointer("/payload/type").and_then(Value::as_str)
                     == Some("thread_settings_applied"));
+        // EventMsg's internally tagged decoder buffers every field. Move the
+        // already-decoded, untyped evidence around that buffer, keeping the
+        // typed timing and event envelope on the canonical validation path.
+        // Reserved keys and integers requiring a 128-bit visitor must still
+        // go through serde, including any rejection by the tag buffer.
+        let evidence = if record_type == Some("event_msg")
+            && matches!(v["payload"]["type"].as_str(), Some("task_complete" | "turn_aborted"))
+        {
+            v.pointer_mut("/payload/timing/measurementEvidence")
+                .filter(|e| e.is_object() && is_plain_json(e, |n| n.is_i64() || n.is_u64() || n.is_f64()))
+                .map(Value::take)
+        } else {
+            None
+        };
         match RolloutLine::from_json_value(v) {
             Ok(rollout_line) => {
-                let item = rollout_line.item;
+                let mut item = rollout_line.item;
+                if let Some(evidence) = evidence {
+                    let timing = match &mut item {
+                        RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => &mut event.timing,
+                        RolloutItem::EventMsg(EventMsg::TurnAborted(event)) => &mut event.timing,
+                        _ => unreachable!("only terminal events lend measurement evidence"),
+                    };
+                    if let Some(timing) = timing {
+                        timing.measurement_evidence = Some(evidence);
+                    }
+                }
                 // Use the FIRST SessionMeta encountered in the file as the canonical
                 // thread id and main session information. Keep all items intact.
                 if self.thread_id.is_none()

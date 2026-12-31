@@ -63,6 +63,7 @@ fn producer_line_starts(canonical: &CanonicalToolResult) -> Vec<u64> {
 fn producer_snapshot_metadata(
     canonical: &CanonicalToolResult,
     artifact_id: String,
+    selectors: &[ToolOutputSelector],
 ) -> LogicalArtifactMetadata {
     LogicalArtifactMetadata {
         version: LOGICAL_ARTIFACT_METADATA_VERSION,
@@ -78,7 +79,14 @@ fn producer_snapshot_metadata(
         json_pointers: canonical.json_pointers.clone(),
         sections: canonical.sections.clone(),
         // An absent dense table uses batch-local checkpoints on demand.
-        line_starts: producer_line_starts(canonical),
+        line_starts: if selectors.iter().any(|selector| matches!(selector,
+            ToolOutputSelector::Lines { .. } | ToolOutputSelector::Search { .. }
+            | ToolOutputSelector::Structured { .. }
+        )) {
+            producer_line_starts(canonical)
+        } else {
+            Vec::new()
+        },
         segments: Vec::new(),
     }
 }
@@ -92,7 +100,7 @@ pub fn select_producer_snapshot(
     token_ceiling: usize,
 ) -> Result<ReadToolOutputResult, ReadToolOutputError> {
     select_tool_output_snapshot(
-        &producer_snapshot_metadata(canonical, artifact_id.to_owned()),
+        &producer_snapshot_metadata(canonical, artifact_id.to_owned(), &selectors),
         &canonical.bytes,
         selectors,
         token_ceiling,
@@ -195,7 +203,7 @@ pub fn select_file_snapshot_with_ceiling(
     let token_ceiling = token_ceiling.min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000));
     let artifact_id = uuid::Uuid::nil().to_string();
     if let Some(selectors) = selectors {
-        let metadata = producer_snapshot_metadata(canonical, artifact_id);
+        let metadata = producer_snapshot_metadata(canonical, artifact_id, &selectors);
         return select_tool_output_snapshot(&metadata, &canonical.bytes, selectors, token_ceiling)
             .map(|result| (result, None));
     }

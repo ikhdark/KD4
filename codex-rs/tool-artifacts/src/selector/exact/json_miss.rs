@@ -1,14 +1,13 @@
 //! Owns the hint for a JSON pointer that does not exist.
 
-use crate::LogicalArtifactMetadata;
+use crate::selector::line_index::SelectorSource;
 use crate::snapshot::authentication::validated_snapshot_range;
 
 /// Recovery for an absent JSON pointer. Every present ancestor of a requested
 /// pointer is indexed, so the deepest one and its actual member addresses turn
 /// a guessed path into one corrected selector. Names only; never value previews.
 pub(super) fn json_pointer_miss_hint(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     pointer: &str,
 ) -> Option<String> {
     const LISTED: usize = 24;
@@ -83,7 +82,7 @@ pub(super) fn json_pointer_miss_hint(
     let mut end = pointer.len();
     let (parent, range) = loop {
         end = pointer[..end].rfind('/')?;
-        if let Some(range) = metadata.json_pointers.range(&pointer[..end]) {
+        if let Some(range) = source.metadata.json_pointers.range(&pointer[..end]) {
             break (&pointer[..end], range);
         }
     };
@@ -99,7 +98,24 @@ pub(super) fn json_pointer_miss_hint(
     } else {
         format!("the deepest present ancestor {}", quoted(parent))
     };
-    let text = std::str::from_utf8(validated_snapshot_range(snapshot, range).ok()?).ok()?;
+    let array_hint = |count: usize| {
+        let position = missing.parse::<usize>().ok().filter(|_| missing == "0" || !missing.starts_with('0'));
+        match (count, position) {
+            (0, _) => format!("{owner} is an empty array"),
+            (_, Some(position)) if position >= count => format!(
+                "{owner} is an array of {count} elements, so index {position} is past its end; valid members are {} through {}",
+                quoted(&format!("{parent}/0")), quoted(&format!("{parent}/{}", count - 1)),
+            ),
+            _ => format!(
+                "{owner} is an array of {count} elements; arrays are addressed by decimal index, {} through {}",
+                quoted(&format!("{parent}/0")), quoted(&format!("{parent}/{}", count - 1)),
+            ),
+        }
+    };
+    if let Some(&count) = source.array_counts.borrow().get(&range.start) {
+        return Some(array_hint(count));
+    }
+    let text = std::str::from_utf8(validated_snapshot_range(source.snapshot, range).ok()?).ok()?;
     let text = text.trim_start();
     let array = text.starts_with('[');
     if !array && !text.starts_with('{') {
@@ -125,18 +141,9 @@ pub(super) fn json_pointer_miss_hint(
     .ok()?;
     deserializer.end().ok()?;
     if array {
-        let position = missing.parse::<usize>().ok().filter(|_| missing == "0" || !missing.starts_with('0'));
-        return Some(match (count, position) {
-            (0, _) => format!("{owner} is an empty array"),
-            (_, Some(position)) if position >= count => format!(
-                "{owner} is an array of {count} elements, so index {position} is past its end; valid members are {} through {}",
-                quoted(&format!("{parent}/0")), quoted(&format!("{parent}/{}", count - 1)),
-            ),
-            _ => format!(
-                "{owner} is an array of {count} elements; arrays are addressed by decimal index, {} through {}",
-                quoted(&format!("{parent}/0")), quoted(&format!("{parent}/{}", count - 1)),
-            ),
-        });
+        // Only remember complete parses on this immutable selection.
+        source.array_counts.borrow_mut().insert(range.start, count);
+        return Some(array_hint(count));
     }
     if count == 0 {
         return Some(format!("{owner} is an empty object"));

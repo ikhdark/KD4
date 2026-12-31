@@ -42,6 +42,7 @@ struct ItemLocation {
 
 pub struct ThreadHistoryBuilder {
     omit_tool_payloads: bool,
+    omit_view_timing: bool,
     // Page replays also elide otherwise unreturned turn metadata and tool state.
     omit_page_payloads: bool,
     page_sources: Option<Vec<Vec<usize>>>,
@@ -79,6 +80,7 @@ impl ThreadHistoryBuilder {
     pub fn new() -> Self {
         Self {
             omit_tool_payloads: false,
+            omit_view_timing: false,
             omit_page_payloads: false,
             page_sources: None,
             capture_summary_sources: false,

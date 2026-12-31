@@ -119,6 +119,40 @@ fn insert_projected_control(
     }
 }
 
+// List rows carry externally tagged lifecycle states. Keep the name and
+// discriminant together: a terminal report must not spend the rest of the
+// list's control budget. The complete report stays in the canonical result.
+fn listed_agent(
+    row: &serde_json::Map<String, JsonValue>,
+    budget: &mut ControlProjectionBudget,
+) -> Option<JsonValue> {
+    if row.len() != 4 || !row.get("runtime_loaded")?.is_boolean() || !row.contains_key("last_task_message") {
+        return None;
+    }
+    let name = row.get("agent_name")?.as_str()?;
+    let (tag, cause) = match row.get("agent_status")? {
+        JsonValue::String(status) => (status.as_str(), None),
+        JsonValue::Object(status) if status.len() == 1 => {
+            let (tag, body) = status.iter().next()?;
+            (tag.as_str(), body.get("stop_cause").and_then(JsonValue::as_str))
+        }
+        _ => return None,
+    };
+    if name.len() + tag.len() + cause.map_or(0, str::len) > budget.bytes {
+        return Some(JsonValue::Null);
+    }
+    let mut state = serde_json::json!({"agent_name": name, "agent_status": tag});
+    if let Some(cause) = cause {
+        state["stop_cause"] = cause.into();
+    }
+    let mut remaining = budget.bytes;
+    if charge_small_control_value(&state, 0, &mut remaining).is_none() {
+        return Some(JsonValue::Null);
+    }
+    budget.bytes = remaining;
+    Some(state)
+}
+
 fn essential_projection_fields_bounded(
     value: &JsonValue,
     depth: usize,
@@ -129,6 +163,9 @@ fn essential_projection_fields_bounded(
     }
     match value {
         JsonValue::Object(object) => {
+            if let Some(agent) = listed_agent(object, budget) {
+                return agent;
+            }
             let before = budget.bytes;
             budget.bytes -= 2;
             let mut projected = serde_json::Map::new();

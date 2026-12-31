@@ -71,6 +71,7 @@ pub(super) struct CheckpointPins {
     stale: CheckpointPin,
 }
 
+#[derive(Clone)]
 struct CheckpointArgument<'a> {
     index: usize,
     original: &'a str,
@@ -81,6 +82,7 @@ struct CheckpointArgument<'a> {
     estimated_savings: usize,
 }
 
+#[derive(Clone)]
 struct CheckpointRewrite<'a> {
     pin: &'a CheckpointPin,
     argument: Option<CheckpointArgument<'a>>,
@@ -288,9 +290,9 @@ pub(super) fn tool_argument_text(item: &ResponseItem) -> Option<&str> {
 }
 
 fn checkpoint_argument(index: usize, item: &ResponseItem) -> Option<CheckpointArgument<'_>> {
-    let (call_id, original, function) = match item {
-        ResponseItem::FunctionCall { call_id, arguments, .. } => (call_id, arguments, true),
-        ResponseItem::CustomToolCall { call_id, input, .. } => (call_id, input, false),
+    let (call_id, original) = match item {
+        ResponseItem::FunctionCall { call_id, arguments, .. } => (call_id, arguments),
+        ResponseItem::CustomToolCall { call_id, input, .. } => (call_id, input),
         _ => return None,
     };
     if original.len() <= ARGUMENT_STUB_MIN_BYTES {
@@ -300,12 +302,7 @@ fn checkpoint_argument(index: usize, item: &ResponseItem) -> Option<CheckpointAr
     // trim says once how to read them. That takes the call ID, and only what is
     // written as text is known to reach the model.
     let sha256 = sha256(original.as_bytes());
-    let bytes = original.len();
-    let stub = if function {
-        serde_json::json!({"retired_arguments_bytes": bytes, "call_id": call_id}).to_string()
-    } else {
-        format!("/* retired script, {bytes} bytes, call_id={call_id} */")
-    };
+    let stub = super::retired_arguments::argument_stub(call_id, original.len())?;
     let estimated_savings = approx_token_count(original).checked_sub(approx_token_count(&stub))?;
     let original_tokens = codex_utils_output_truncation::model_token_count(original);
     let stub_tokens = codex_utils_output_truncation::model_token_count(&stub);

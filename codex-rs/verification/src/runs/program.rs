@@ -11,8 +11,16 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use super::crates::Unused;
+use super::crates::script_of;
+use super::crates::unused;
 use super::edit::Edit;
 use super::launch::newest;
+use super::libraries::has_hash;
+use super::modules::RUST;
+use super::names::Words;
+use super::names::file_key;
+use super::names::has_ending;
 use crate::workload::Installed;
 use crate::workload::build::dependencies;
 use crate::workload::build::package_contained;
@@ -52,20 +60,8 @@ impl Program {
         Self { path, written, parts, sources }
     }
 
-    pub(super) fn holds(&self, edit: &Edit) -> Holds {
-        match &self.sources {
-            ProgramSources::Unknown => Holds::Unknown,
-            ProgramSources::Installed(installed) => installed_content(installed, edit),
-            ProgramSources::Listed(sources) => {
-                let listed = if edit.deleted {
-                    package_contained(&edit.path, sources)
-                } else {
-                    sources.contains(&endpoint(&edit.path))
-                        || through_link(&self.path, &edit.path).is_some_and(|path| sources.contains(&path))
-                };
-                if listed { Holds::AsWritten(self.written) } else { Holds::Nothing }
-            }
-        }
+    fn state(&self) -> State {
+        (self.path.clone(), self.written)
     }
 }
 
@@ -102,29 +98,36 @@ impl ProgramSources {
         if !list.is_file() {
             return Self::Unknown;
         }
-        // A list for a different executable or an unreadable list proves no dependency.
-        let linked = dependencies(&list, &program.to_string_lossy(), || false);
-        Self::Listed(linked.map(|(sources, _)| sources).unwrap_or_default())
+        let linked = dependencies(&list, &program.to_string_lossy(), || false).map(|(sources, _)| sources);
+        if let Some(sources) = linked.filter(|sources| !sources.is_empty()) {
+            return Self::Listed(sources);
+        }
+        // A list for a different executable proves no dependency, and neither does that of a test
+        // program, which Cargo keeps under a name with a hash.
+        let is_test = program.file_stem().is_some_and(|name| has_hash(&name.to_string_lossy()));
+        if is_test || names_whole_paths(&list) { Self::Listed(BTreeSet::new()) } else { Self::Unknown }
     }
 }
 
-/// The name of the file for a build that reached the project through a link, such as a junction.
-fn through_link(program: &Path, file: &Path) -> Option<PathBuf> {
-    let (named, real) = (endpoint(program), endpoint(program.canonicalize().ok()?));
-    let (named, real) = (named.components().collect::<Vec<_>>(), real.components().collect::<Vec<_>>());
-    let is_same = |(a, b): &(&std::path::Component<'_>, &std::path::Component<'_>)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
-    let common = named.iter().rev().zip(real.iter().rev()).take_while(is_same).count();
-    if common == named.len() && common == real.len() {
-        return None;
-    }
-    let (link, target) = (&named[..named.len() - common], &real[..real.len() - common]);
-    let file = endpoint(file.canonicalize().ok()?);
-    let rest = file.strip_prefix(target.iter().collect::<PathBuf>()).ok()?;
-    Some(link.iter().collect::<PathBuf>().join(rest))
+/// Whether the list names sources by their whole paths, as Cargo does. A compiler that is called directly
+/// names them from a folder that the list does not tell.
+fn names_whole_paths(list: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(list) else { return true };
+    let sources = text.lines().filter_map(|line| line.split_once(": ")).flat_map(|(_, sources)| sources.split_whitespace());
+    sources.into_iter().any(|source| Path::new(source).is_absolute())
 }
 
-/// A program file in one of its states.
-type State = (PathBuf, Option<SystemTime>);
+/// Whether the build script of a listed package names the file or a folder on the way to it. Cargo does
+/// not see what a script compiles or reads.
+fn is_for_script(edit: &Edit, sources: &BTreeSet<PathBuf>) -> bool {
+    let Some(package) = edit.package().filter(|_| !has_ending(&edit.path, RUST)) else { return false };
+    let Ok(path) = edit.path.strip_prefix(package) else { return false };
+    let text = script_of(package).and_then(|script| std::fs::read_to_string(script).ok());
+    text.is_some_and(|text| Words::of(&text).name_part(path)) && package_contained(&edit.path, sources)
+}
+
+/// A program or library file in one of its states.
+pub(super) type State = (PathBuf, Option<SystemTime>);
 
 /// The names that a program was searched for, and those that it contains.
 #[derive(Default)]
@@ -137,13 +140,60 @@ struct Named {
 #[derive(Default)]
 pub(super) struct Sources {
     named: BTreeMap<State, Named>,
+    /// What a program of Cargo does not use, where that can be told.
+    unused: BTreeMap<State, Option<Unused>>,
+    /// The keys of the sources that a list names, once one of them was needed.
+    listed: BTreeMap<State, BTreeSet<String>>,
+    /// The keys of the folders of such sources.
+    folders: BTreeMap<PathBuf, String>,
 }
 
 impl Sources {
+    pub(super) fn held(&mut self, program: &Program, edit: &Edit) -> Holds {
+        match &program.sources {
+            ProgramSources::Unknown => Holds::Unknown,
+            ProgramSources::Installed(installed) => installed_content(installed, edit),
+            ProgramSources::Listed(sources) if self.lists(program.state(), sources, edit) || is_for_script(edit, sources) => {
+                Holds::AsWritten(program.written)
+            }
+            ProgramSources::Listed(_) => Holds::Nothing,
+        }
+    }
+
+    /// Whether the list that Cargo wrote for a file names the edited one. It has the names of the
+    /// command that built it: with other letters, or through a link.
+    pub(super) fn lists(&mut self, of: State, sources: &BTreeSet<PathBuf>, edit: &Edit) -> bool {
+        if edit.deleted {
+            return package_contained(&edit.path, sources);
+        }
+        if sources.contains(&endpoint(&edit.path)) {
+            return true;
+        }
+        let folders = &mut self.folders;
+        let keys = self.listed.entry(of).or_insert_with(|| {
+            let key = |source: &PathBuf| {
+                let (folder, name) = (source.parent()?, source.file_name()?.to_string_lossy().to_lowercase());
+                let folder = folders.entry(folder.to_path_buf()).or_insert_with(|| file_key(folder));
+                Some(format!("{folder}\\{name}"))
+            };
+            sources.iter().filter_map(key).collect()
+        });
+        keys.contains(&edit.key)
+    }
+
+    /// Whether nothing in the program uses the file, although Cargo built it as well.
+    pub(super) fn leave_out(&mut self, program: &Program, edit: &Edit) -> bool {
+        let ProgramSources::Listed(sources) = &program.sources else { return false };
+        let unused = self.unused.entry(program.state()).or_insert_with(|| {
+            unused(&program.path.file_stem()?.to_string_lossy(), sources, program.written?)
+        });
+        unused.as_ref().is_some_and(|unused| unused.contains(edit))
+    }
+
     /// Whether the program contains the name, as it must to start or load that file. All names
     /// that this decision can ask for are searched together.
     pub(super) fn names(&mut self, program: &Program, name: &str, all: &BTreeSet<String>) -> bool {
-        let named = self.named.entry((program.path.clone(), program.written)).or_default();
+        let named = self.named.entry(program.state()).or_default();
         if !named.searched.contains(name) {
             if program.written.is_none() || newest([&program.path]) != program.written {
                 return false;
@@ -175,10 +225,11 @@ fn installed_content(installed: &Installed, edit: &Edit) -> Holds {
     if installed.programs_of(&edit.path).next().is_none() {
         return Holds::Nothing;
     }
-    if edit.deleted {
+    if edit.deleted && edit.left.is_none() {
         return if installed.lists(&edit.path) { Holds::Older } else { Holds::Current };
     }
-    if digest(&edit.path).is_some_and(|hash| installed.contains(&edit.path, &hash)) {
+    let content = edit.left.clone().or_else(|| digest(&edit.path));
+    if content.is_some_and(|hash| installed.contains(&edit.path, &hash)) {
         Holds::Current
     } else {
         Holds::Older

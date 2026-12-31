@@ -67,7 +67,7 @@ pub(super) fn deliver_lines(
             while scanned_line < candidate {
                 let available = reader.fill_buf().map_err(io_error)?;
                 if available.is_empty() { break; }
-                let newline = available.iter().position(|byte| *byte == b'\n');
+                let newline = memchr::memchr(b'\n', available);
                 let count = newline.map_or(available.len(), |index| index + 1);
                 reader.consume(count);
                 offset += count as u64;
@@ -101,12 +101,15 @@ pub(super) fn deliver_lines(
         let mut error = None;
         let mut indexed_end = None;
         while line <= end {
-            let mut bytes = Vec::new();
+            let before = selection.len();
             let count = Read::by_ref(reader).take(remaining.saturating_add(1) as u64)
-                .read_until(b'\n', &mut bytes)
+                .read_until(b'\n', &mut selection)
                 .map_err(|error| crate::ReadToolOutputError::Io(error.to_string()))?;
             if count == 0 { break; }
+            let newline = selection.last() == Some(&b'\n');
             if count > *remaining {
+                // Keep only whole lines; the extra byte is a budget probe.
+                selection.truncate(before);
                 line_index.record(line, position + selection.len() as u64);
                 if selection.is_empty() && *remaining == max_bytes {
                     // Find the whole unconsumed selection's exact byte extent
@@ -117,7 +120,7 @@ pub(super) fn deliver_lines(
                     let mut lines_left = end - line + 1;
                     let mut line_at_end = line;
                     if let Some(stride) = &mut stride { stride.resume(start); }
-                    if bytes.last() == Some(&b'\n') {
+                    if newline {
                         lines_left -= 1;
                         line_at_end = line_at_end.saturating_add(1);
                         if let Some(stride) = &mut stride { stride.record(line_at_end, byte_end, &mut line_index); }
@@ -125,7 +128,7 @@ pub(super) fn deliver_lines(
                     while lines_left > 0 {
                         let available = reader.fill_buf().map_err(io_error)?;
                         if available.is_empty() { break; }
-                        let newline = available.iter().position(|byte| *byte == b'\n');
+                        let newline = memchr::memchr(b'\n', available);
                         let count = newline.map_or(available.len(), |index| index + 1);
                         reader.consume(count);
                         byte_end += count as u64;
@@ -144,8 +147,6 @@ pub(super) fn deliver_lines(
                 break;
             }
             *remaining -= count;
-            let newline = bytes.last() == Some(&b'\n');
-            selection.extend_from_slice(&bytes);
             line += 1;
             if newline { indexed_end = Some((line, position + selection.len() as u64)); }
         }

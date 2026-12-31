@@ -30,6 +30,8 @@ pub struct Surroundings {
 pub(super) struct Launch {
     pub(super) runs: Vec<Run>,
     pub(super) build: Option<Build>,
+    /// The sources of an object file or a test program that it makes. Neither is a program to run.
+    pub(super) part: Option<Build>,
     /// Running programs that it can use.
     pub(super) visits: Vec<Visit>,
     /// What it starts belongs to a build, a check or a test.

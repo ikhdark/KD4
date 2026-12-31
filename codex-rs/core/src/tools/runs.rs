@@ -164,7 +164,7 @@ pub(crate) async fn judge(session: &Session, edits: Vec<Edit>) -> Judgement {
     let inputs = edits.clone();
     run_blocking_command_analysis(move || runs.judge(inputs)).await.unwrap_or_else(|_| Judgement {
         not_run: edits.into_iter().map(|edit| NotRun { edit, nearest: None }).collect(),
-        failed_last: None,
+        ..Judgement::default()
     })
 }
 

@@ -87,8 +87,9 @@ async fn assess_completion_state(
     let mut stale_delivery = false;
     // The root agent answers for what its workers changed.
     if !turn_context.session_source.is_non_root_agent() {
-        let Candidate { scope: current, gap, failed_last } =
+        let Candidate { scope: current, gap, failed_last, ran } =
             crate::session::candidate::current(sess, turn_context, tracker).await;
+        crate::session::candidate::record_runs(sess, turn_context, &ran, gap.as_ref()).await;
         assessment.advisories.extend(failed_last);
         if let Some(scope) = delivery {
             stale_delivery = if hook_may_have_changed_state {

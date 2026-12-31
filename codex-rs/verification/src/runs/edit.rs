@@ -2,6 +2,8 @@
 
 use codex_file_system::file_change_time;
 use codex_file_system::open_regular_file_for_read;
+use std::fs::File;
+use std::fs::Metadata;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -12,7 +14,7 @@ use super::packages::home;
 
 const RUST: &str = "rs";
 /// A program has to be built before one of these can run.
-const COMPILED: &[&str] = &[
+pub(super) const COMPILED: &[&str] = &[
     RUST, "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "cs", "fs", "java", "kt", "scala", "swift", "go", "zig", "dart",
 ];
 /// A browser can run these, and a bundler can put them into one file.
@@ -89,6 +91,8 @@ pub struct Edit {
     pub(super) before: Option<SystemTime>,
     /// Exact version before a continuous chain of layout-only edits.
     pub before_layout: Option<String>,
+    /// The hash of what the session left in it, if others changed the file after that.
+    pub(super) left: Option<String>,
     pub(super) key: String,
     /// The extension, or Rust for a file that a Rust package embeds.
     language: String,
@@ -120,6 +124,11 @@ impl Edit {
         Some(self)
     }
 
+    /// Others changed the file after the session had left it with this content. It answers for that.
+    pub fn left_as(self, sha256: Option<String>) -> Self {
+        Self { left: sha256, ..self }
+    }
+
     /// Without a known time of the deletion, the folder tells when it last lost or got a file.
     pub fn of_deletion(path: PathBuf, at: Option<SystemTime>) -> Self {
         let folder = path.ancestors().skip(1).find(|folder| folder.is_dir());
@@ -143,7 +152,7 @@ impl Edit {
         let language = if is_embedded { RUST.to_owned() } else { extension };
         let package = package.map(|folder| { let key = file_key(&folder); (folder, key) });
         let app = path.parent().and_then(home).as_deref().map(file_key);
-        Self { key: file_key(&path), path, deleted, at, before: None, before_layout: None, language, is_embedded, repository, app, package }
+        Self { key: file_key(&path), path, deleted, at, before: None, before_layout: None, left: None, language, is_embedded, repository, app, package }
     }
 
     /// The same edit in a copy of the file.
@@ -190,8 +199,9 @@ impl Edit {
         self.package.as_ref().map(|(_, key)| key)
     }
 
-    pub(super) fn crate_name(&self) -> Option<String> {
-        Some(self.package.as_ref()?.0.file_name()?.to_str()?.replace('-', "_"))
+    /// The folder of its Cargo package.
+    pub(super) fn package(&self) -> Option<&Path> {
+        self.package.as_ref().map(|(folder, _)| folder.as_path())
     }
 
     /// Whether one of these folders holds it.
@@ -206,12 +216,12 @@ impl Edit {
             || self.repository.as_ref().is_some_and(|repository| Path::new(folder).starts_with(repository))
     }
 
-    /// Whether a compiler that is given this entry file finds the edited one by itself. A package
-    /// in between would be another program.
-    pub(super) fn is_module_of(&self, entry: &Path) -> bool {
-        let Some(folder) = entry.parent() else { return false };
-        self.path.starts_with(folder) && self.package.as_ref().is_none_or(|(package, _)| folder.starts_with(package))
+    /// Whether it lies below this folder, given as a key, where a compiler can find it by itself. A
+    /// package in between would be another program.
+    pub(super) fn is_beside(&self, folder: &String) -> bool {
+        self.is_below([folder]) && self.package_key().is_none_or(|package| Path::new(folder).starts_with(package))
     }
+
 
     /// Whether a script runs an embedded file without the program around it. It has to say which.
     pub(super) fn is_run_directly_by(&self, script: &Words) -> bool {
@@ -224,8 +234,12 @@ impl Edit {
     }
 }
 
-/// A copied file can keep the times of its original, but it was created when it was copied.
 fn last_change(path: &Path) -> Option<SystemTime> {
     let (file, metadata) = open_regular_file_for_read(path).ok()?;
-    [metadata.modified().ok(), metadata.created().ok(), file_change_time(&file).ok()].into_iter().flatten().max()
+    changed_at(&file, &metadata)
+}
+
+/// A copied file can keep the times of its original, but it was created when it was copied.
+pub(super) fn changed_at(file: &File, metadata: &Metadata) -> Option<SystemTime> {
+    [metadata.modified().ok(), metadata.created().ok(), file_change_time(file).ok()].into_iter().flatten().max()
 }

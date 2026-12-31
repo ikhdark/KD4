@@ -55,6 +55,9 @@ impl CodeModeExecuteHandler {
             .map(|timing| timing.execution_id().clone());
         let args = codex_code_mode::parse_exec_source(&code)
             .map_err(|message| crate::tools::handlers::argument_refusal(message, "exec_source"))?;
+        if let Some(notice) = crate::tool_history::retired_script_notice(args.code) {
+            return Err(crate::tools::handlers::argument_refusal(notice, "exec_source"));
+        }
         // Reserve the normal pre-dispatch proof for a possible checked answer.
         // A source occurrence is never permission to deliver any text.
         let checked_candidate = args.allow_checked_answer && args.code.contains("final_answer");

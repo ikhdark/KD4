@@ -418,6 +418,9 @@ impl Session {
         // This meets image resizing requirements without modifying persisted rollouts.
         // Those cold decodes run on the bounded blocking stage, not on this task.
         let history = crate::image_preparation::prepare_response_items_async(history).await;
+        let pending = rollout_reconstruction::recover_early_checkpoint(
+            self, turn_context, rollout_items, window, &history,
+        ).await;
         self.services
             .plan_store
             .restore_reconstructed(plan, plan_lineage)
@@ -448,6 +451,7 @@ impl Session {
             super::rollout_persistence::checkpoint_coverage::restore(self, &history, rollout_items);
             super::input_receipts::restore_interrupted_steer_artifacts(&mut state, rollout_items);
             state.replace_history(history, reference_context_item);
+            compact::ahead::reconstructed(self, pending);
             for (generation, usage) in reasoning_generations {
                 state.history.restore_reasoning_generation(generation, usage.as_ref());
             }

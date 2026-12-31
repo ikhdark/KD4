@@ -61,11 +61,21 @@ pub fn cargo_packages(
         return None;
     }
     let index = cargo_subcommand_index(args).ok()??;
-    if !matches!(args.get(index)?.as_str(), "run" | "r" | "build" | "b" | "rustc") {
-        return None;
-    }
+    let own = cargo_option_args(args, index);
     let directory = tool_directory(command, cwd)?;
-    cargo_inputs(cargo_option_args(args, index), &directory, environment)
+    match args.get(index)?.as_str() {
+        "run" | "r" | "build" | "b" | "rustc" => cargo_inputs(own, &directory, environment),
+        // It takes the folder of a local package where the others take its manifest.
+        "install" => {
+            let package = own.iter().enumerate().find_map(|(at, arg)| match arg.as_str() {
+                "--path" => own.get(at + 1).map(String::as_str),
+                arg => arg.strip_prefix("--path="),
+            })?;
+            let manifest = directory.join(package).join("Cargo.toml").to_string_lossy().into_owned();
+            cargo_inputs(&["--manifest-path".to_owned(), manifest], &directory, environment)
+        }
+        _ => None,
+    }
 }
 
 fn tool_directory(work: &FoundCommand, cwd: &Path) -> Option<PathBuf> {

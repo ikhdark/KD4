@@ -10,7 +10,6 @@ use codex_protocol::protocol::TokenUsage;
 
 use crate::client::CACHE_COLD_AFTER_SECS;
 use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
 use crate::turn_timing::now_unix_timestamp_ms;
 
 /// Recorded rewrites kept more than the fixed prefix cached only within about
@@ -23,15 +22,16 @@ const LATE_CUT_MIN_SHARED_TOKENS: i64 = 50_000;
 /// Growth over fewer requests is mostly noise.
 const GROWTH_MIN_REQUESTS: i64 = 6;
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub(super) struct ReliefPrediction {
+/// Cache assumptions at publication. Only admission knows the whole next prompt.
+#[derive(Clone, Debug)]
+pub(in crate::session::turn) struct ReliefPrediction {
     /// The retirement attempt, or none for a summary.
     pub(super) event_id: Option<String>,
     pub(super) relief: &'static str,
-    pub(super) prompt_tokens: i64,
-    pub(super) uncached_tokens: i64,
     /// Unchanged history before the cut, and the chance taken that it stays cached.
     pub(super) shared_tokens: i64,
+    /// Shared history excludes the estimated reusable prefix.
+    pub(super) fixed_prefix_tokens: i64,
     pub(super) prefix_credit: f64,
 }
 
@@ -83,14 +83,12 @@ impl ReliefLedger {
     }
 
     /// A summary went in, automatic or requested.
-    pub(crate) async fn expect_after_summary(sess: &Session, turn: &TurnContext, relief: &'static str, fixed_prefix_tokens: i64) {
-        let prompt_tokens = sess.get_context_tokens_for_turn(turn).await;
+    pub(crate) fn expect_after_summary(sess: &Session, relief: &'static str, fixed_prefix_tokens: i64) {
         Self::of(sess).expect(ReliefPrediction {
             event_id: None,
             relief,
-            prompt_tokens,
-            uncached_tokens: prompt_tokens.saturating_sub(fixed_prefix_tokens).max(0),
             shared_tokens: 0,
+            fixed_prefix_tokens,
             prefix_credit: 0.0,
         });
     }
@@ -119,15 +117,25 @@ impl ReliefLedger {
         }
     }
 
-    /// Take in the bill of a completed request. The first one after a relief
-    /// settles its prediction: the returned record holds both.
-    fn settle(&self, usage: &TokenUsage) -> Option<serde_json::Value> {
-        let input = usage.known_input()?;
-        let cached = usage.known_cached_input()?;
-        let uncached = input.saturating_sub(cached).max(0);
+    /// Transfer the prediction to the first accepted stream. If it is dropped
+    /// or never reports usage, a later continuation cannot settle its bill.
+    pub(in crate::session::turn) fn claim_prediction(&self) -> Option<ReliefPrediction> {
+        self.entries().awaiting_bill.take()
+    }
+
+    fn settle(
+        &self,
+        prediction: Option<ReliefPrediction>,
+        prompt_tokens: i64,
+        usage: Option<&TokenUsage>,
+    ) -> Option<serde_json::Value> {
         let now = now_unix_timestamp_ms();
         let mut entries = self.entries();
         entries.last_response_ms = Some(now);
+        let usage = usage?;
+        let input = usage.known_input()?;
+        let cached = usage.known_cached_input()?;
+        let uncached = input.saturating_sub(cached).max(0);
         entries.window = Some(match entries.window {
             Some((first, _, requests)) => (first, input, requests + 1),
             None => (input, input, 0),
@@ -135,26 +143,38 @@ impl ReliefLedger {
         let since_upload = entries.last_full_upload_ms.map(|sent| now.saturating_sub(sent));
         // The first request after a relief sends the whole history as well,
         // also when part of it was still cached.
-        if entries.awaiting_bill.is_some()
+        if prediction.is_some()
             || (uncached >= FULL_UPLOAD_MIN_TOKENS && uncached.saturating_mul(2) >= input)
         {
             entries.last_full_upload_ms = Some(now);
         }
-        let predicted = entries.awaiting_bill.take()?;
-        if predicted.prefix_credit > 0.0 && predicted.shared_tokens >= LATE_CUT_MIN_SHARED_TOKENS {
+        let predicted = prediction?;
+        let body = prompt_tokens.saturating_sub(predicted.fixed_prefix_tokens).max(0);
+        let shared = predicted.shared_tokens.min(body);
+        if predicted.prefix_credit > 0.0 && shared >= LATE_CUT_MIN_SHARED_TOKENS {
             entries.late_cuts += 1;
-            entries.late_cuts_credited += u32::from(cached.saturating_mul(2) >= predicted.shared_tokens);
+            let cached_history = cached.saturating_sub(predicted.fixed_prefix_tokens).max(0);
+            entries.late_cuts_credited += u32::from(cached_history.saturating_mul(2) >= shared);
         }
+        let forecast = super::relief_economics::expected_miss(body as f64, shared as f64, predicted.prefix_credit);
         Some(serde_json::json!({
-            "predicted": predicted,
+            "predicted": {
+                "event_id": predicted.event_id, "relief": predicted.relief,
+                "prompt_tokens": prompt_tokens, "uncached_tokens": forecast,
+                "shared_tokens": shared, "prefix_credit": predicted.prefix_credit,
+            },
             "billed": {"input_tokens": input, "cached_tokens": cached, "uncached_tokens": uncached},
             "since_full_upload_ms": since_upload,
         }))
     }
 
-    pub(in crate::session) async fn observe_response(sess: &Session, usage: Option<&TokenUsage>) {
-        let Some(usage) = usage else { return };
-        if let Some(outcome) = Self::of(sess).settle(usage) {
+    pub(in crate::session::turn) async fn observe_response(
+        sess: &Session,
+        prediction: Option<ReliefPrediction>,
+        prompt_tokens: i64,
+        usage: Option<&TokenUsage>,
+    ) {
+        if let Some(outcome) = Self::of(sess).settle(prediction, prompt_tokens, usage) {
             sess.record_diagnostic("context_relief_outcome", outcome).await;
         }
     }

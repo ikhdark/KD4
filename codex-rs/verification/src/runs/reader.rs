@@ -111,7 +111,7 @@ impl Reader<'_> {
             && matches!(cargo_subcommand_index(args), Ok(Some(at)) if args[at] == "install")
             && args.iter().any(|arg| arg == "--path" || arg.starts_with("--path="))
         {
-            self.launch.build = Some(Build::by(command, self.folder, None));
+            self.launch.build = Some(Build::by(command, self.folder, self.packages(command)));
             self.launch.checks = true;
             return;
         }
@@ -129,7 +129,10 @@ impl Reader<'_> {
                 self.launch.build = Some(Build::by(command, self.folder, self.packages(command)));
                 self.launch.checks = true;
             }
-            CommandClass::Compilation | CommandClass::Checks | CommandClass::Tests => self.launch.checks = true,
+            CommandClass::Compilation | CommandClass::Checks | CommandClass::Tests => {
+                self.launch.part = Build::of_part(command, self.folder);
+                self.launch.checks = true;
+            }
         }
     }
 

@@ -12,12 +12,13 @@ use crate::context_manager::SamplingHistoryExtent;
 use crate::output_item_completion::OrderedResponseItemRecorder;
 use crate::session::session::Session;
 use crate::session::turn::ReliefLedger;
+use crate::session::turn::context_maintenance::ReliefPrediction;
 use crate::session::turn_context::TurnContext;
 use crate::tool_history::ModelGenerationId;
 
 /// The history an attempt starts from, and the part its request really sent.
-#[derive(Clone, Copy)]
 pub(super) struct SampledHistory {
+    prediction: Option<ReliefPrediction>,
     generation_history_start: SamplingHistoryExtent,
     sent_history: Option<SamplingHistoryExtent>,
 }
@@ -31,7 +32,12 @@ impl SampledHistory {
         Self {
             generation_history_start,
             sent_history,
+            prediction: None,
         }
+    }
+
+    pub(super) fn accept(&mut self, sess: &Session) {
+        self.prediction = ReliefLedger::of(sess).claim_prediction();
     }
 }
 
@@ -47,11 +53,18 @@ pub(super) async fn account_failed_response(
     turn_context: &TurnContext,
     err: &CodexErr,
     attempt_identity: Option<&ResponseAttemptIdentity>,
+    sampled: &mut SampledHistory,
+    admitted_tokens: i64,
 ) -> CodexResult<()> {
     if let Some(token_usage) = err.terminal_usage() {
         turn_context
             .turn_timing_state
             .record_generation_token_usage(token_usage.as_ref());
+        if token_usage.is_some() {
+            // A terminal error can be the very first response event.
+            let prediction = sampled.prediction.take().or_else(|| ReliefLedger::of(sess).claim_prediction());
+            ReliefLedger::observe_response(sess, prediction, admitted_tokens, token_usage.as_ref()).await;
+        }
         sess
             .record_failed_attempt_usage(turn_context, token_usage.as_ref(), attempt_identity)
             .await?;
@@ -67,6 +80,7 @@ pub(super) async fn account_completed_response(
     prompt: &Prompt,
     generation_id: &ModelGenerationId,
     sampled_history: SampledHistory,
+    admitted_tokens: i64,
     token_usage: Option<&TokenUsage>,
     attempt_identity: Option<&ResponseAttemptIdentity>,
     response_item_recorder: &OrderedResponseItemRecorder,
@@ -75,11 +89,12 @@ pub(super) async fn account_completed_response(
     let SampledHistory {
         generation_history_start,
         sent_history,
+        prediction,
     } = sampled_history;
     turn_context
         .turn_timing_state
         .record_generation_token_usage(token_usage);
-    ReliefLedger::observe_response(sess, token_usage).await;
+    ReliefLedger::observe_response(sess, prediction, admitted_tokens, token_usage).await;
     // Anchor usage only after the response prefix is
     // published. Tool execution and auxiliary work still overlap.
     let (acknowledged_history, publication_error) =

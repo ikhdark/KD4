@@ -1,3 +1,5 @@
+//! Tracks the compaction window's identity, prefill and observed cache credit.
+
 use codex_protocol::protocol::TokenUsage;
 use uuid::Uuid;
 
@@ -22,7 +24,7 @@ impl AutoCompactWindowIds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AutoCompactWindowSnapshot {
     pub(crate) prefill_input_tokens: Option<i64>,
-    /// The part of a prompt that stays cached when the history behind it changes.
+    /// Estimated reusable prefix, bounded by observed cache hits, not total prefill.
     pub(crate) fixed_prefix_tokens: Option<i64>,
     /// Input of the first request after the summary that opened this window.
     pub(crate) after_summary_tokens: Option<i64>,
@@ -54,6 +56,8 @@ enum AutoCompactWindowPrefill {
 pub(super) struct AutoCompactWindow {
     window_number: u64,
     ids: AutoCompactWindowIds,
+    /// Turn cancellation stops the request but does not open another opportunity.
+    pub(super) ahead_attempted: bool,
     /// Absolute input-token baseline for the current compaction window.
     ///
     /// `body_after_prefix` subtracts this from later active-context usage. It is
@@ -67,6 +71,7 @@ impl AutoCompactWindow {
         Self {
             window_number: 0,
             ids,
+            ahead_attempted: false,
             prefill_input_tokens: None,
         }
     }
@@ -80,6 +85,9 @@ impl AutoCompactWindow {
     }
 
     pub(super) fn restore(&mut self, window_number: u64, ids: AutoCompactWindowIds) {
+        if self.ids.window_id != ids.window_id {
+            self.ahead_attempted = false;
+        }
         self.window_number = window_number;
         self.ids = ids;
     }
@@ -88,6 +96,7 @@ impl AutoCompactWindow {
         self.window_number = self.window_number.saturating_add(1);
         self.ids.previous_window_id = Some(self.ids.window_id);
         self.ids.window_id = Uuid::now_v7();
+        self.ahead_attempted = false;
         self.prefill_input_tokens = None;
         (self.window_number, self.ids)
     }
@@ -133,12 +142,9 @@ impl AutoCompactWindow {
                 Some(AutoCompactWindowPrefill::Estimated(tokens)) => Some(tokens),
                 _ => measured.map(|first| first.tokens),
             },
-            // A session's first request is little more than the fixed prefix. One that
-            // follows a summary is mostly summary: only the prefix was cached of it.
-            fixed_prefix_tokens: measured.map(|first| match follows_summary {
-                true => first.cached_tokens,
-                false => first.tokens,
-            }),
+            // Initial user input is variable too. Keep the entire first input
+            // for scope accounting, but never price all of it as a cache hit.
+            fixed_prefix_tokens: measured.map(|first| first.cached_tokens.clamp(0, first.tokens)),
             after_summary_tokens: measured.filter(|_| follows_summary).map(|first| first.tokens),
         }
     }

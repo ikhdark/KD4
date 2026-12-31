@@ -9,6 +9,7 @@ use codex_tools::CanonicalToolResult;
 use crate::selector::exact::aggregate_omitted_result;
 use crate::selector::exact::snapshot_tail_result;
 use crate::selector::line_index::SelectorSource;
+use crate::selector::pricing::largest_fitting_text_prefix;
 use super::producer_snapshot_metadata;
 use super::super::RECOVERY_AGGREGATE_TOKEN_CEILING;
 use super::super::ReadToolOutputError;
@@ -35,7 +36,6 @@ pub fn select_file_snapshot_for_script(
     canonical: &CanonicalToolResult,
     selectors: Option<Vec<ToolOutputSelector>>,
 ) -> Result<(ReadToolOutputResult, Option<ToolOutputSelector>), ReadToolOutputError> {
-    let metadata = producer_snapshot_metadata(canonical, uuid::Uuid::nil().to_string());
     let default_read = selectors.is_none();
     // Preview/full_snapshot callers reserve one page and consume a byte
     // continuation. Explicit requests instead span script pages of this same
@@ -61,6 +61,7 @@ pub fn select_file_snapshot_for_script(
             end: end as u64,
         }]
     });
+    let metadata = producer_snapshot_metadata(canonical, uuid::Uuid::nil().to_string(), &selectors);
     // Scripts get the same semantic-address validation as direct and recovered
     // selections: malformed, incomplete or ambiguous JSON never presents a
     // decoded value.
@@ -162,27 +163,12 @@ pub fn select_file_snapshot_for_script(
                 && range.end > 1
             {
                 if let Ok(text) = std::str::from_utf8(&canonical.bytes[..range.end as usize]) {
-                    // Prefix serialization is monotonic only on this UTF-8
-                    // byte-selector branch, not on merged search hydration.
-                    let mut low = 0;
-                    let mut high = text.len();
-                    let mut best = successful_byte_selector_result(CanonicalByteRange::new(0, 0), &[]);
-                    while low < high {
-                        let mut end = low + (high - low).div_ceil(2);
-                        while end > low && !text.is_char_boundary(end) { end -= 1; }
-                        if end == low {
-                            end += text[low..].chars().next().map_or(0, char::len_utf8);
-                        }
-                        let candidate = successful_byte_selector_result(CanonicalByteRange::new(0, end as u64), &canonical.bytes[..end]);
-                        let fits = script_pages::serialized_len(&candidate)
-                            .map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?
-                            <= remaining;
-                        if fits { low = end; best = candidate; } else {
-                            high = end.saturating_sub(1);
-                            while high > low && !text.is_char_boundary(high) { high -= 1; }
-                        }
-                    }
-                    selected = best;
+                    let end = largest_fitting_text_prefix(text, 0, remaining, |frame| {
+                        script_pages::serialized_len(&frame)
+                    }).map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?;
+                    selected = successful_byte_selector_result(
+                        CanonicalByteRange::new(0, end as u64), &canonical.bytes[..end],
+                    );
                     semantic_overflow = false;
                     // The common admission path below still checks the hard cap.
                     continue;

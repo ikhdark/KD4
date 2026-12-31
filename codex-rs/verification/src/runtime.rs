@@ -1,13 +1,17 @@
 //! Deferred Code Mode contracts, rendered independently of the stable prefix.
 pub const WORKLOAD_CONTRACT: &str = concat!(
     "await verify_feature({feature,target,cases:[{id,args,expected:{stdout:text}}],coverage?,workdir?,inputs?,runs?,build?}) executes real cases serially. ",
+    "Use it for live benchmarks with predictable results; outcomes include the actual process receipts and elapsed_ms per case. ",
+    "For live workloads needing process-specific environment settings or variable streams such as provider events, use run_command directly and inspect the results. ",
+    "Both paths track changed code that runs. ",
     "Absolute Windows paths for executables, workdir and input files. ",
     "Optional build:{program,args,workdir?} runs first. ",
     "If a long build or case leaves other work to do, call yield_control() before it, continue in other cells without editing the covered files, and collect this cell with wait when you need its result. ",
     "For a supplied build or an installed KD4 program, build_binding reports ordinary, unarmed (with reason), or native linkage (unlinked with reason, partially_linked with unlinked_inputs and outdated_inputs, or linked). ",
     "A failure before native linkage reports the last build_preflight state in error.evidence; build_binding is separate from source proof in verified_sources and verified_removed. ",
     "expected.stdout is the complete exact standard output. ",
-    "When the complete output varies between runs, omit expected and state exact values at named JSON pointers in observe. ",
+    "When only parts of a JSON result are predictable, omit expected and state exact values at named JSON pointers in observe. ",
+    "This does not relax output stability across repeated rounds. ",
     "Both cover stdout only: nonempty stderr also needs its complete text in the case's expected_stderr. ",
     "Case exit_code defaults to 0. ",
     "coverage:{behavior:'/JSON/pointer'} maps behaviors or changed paths to actual output counts, booleans or arrays. ",

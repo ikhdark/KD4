@@ -9,6 +9,7 @@ use crate::assurance::check_only;
 use codex_file_system::file_change_time;
 use codex_file_system::open_regular_file_for_read;
 use codex_shell_command::launch::program_name;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -393,6 +394,25 @@ impl Reused {
     }
 }
 
+// Cargo may retain `..` in an absolute --target-dir while Windows reports
+// the executable without it. Compare only absolute names on this fallback;
+// never open a path supplied by a build report or infer a working directory.
+fn same_product(reported: &str, target: &str) -> bool {
+    if same_path(reported, target) {
+        return true;
+    }
+    if !Path::new(reported).is_absolute() || !Path::new(target).is_absolute() {
+        return false;
+    }
+    matches!(
+        (
+            AbsolutePathBuf::from_absolute_path_checked(reported),
+            AbsolutePathBuf::from_absolute_path_checked(target),
+        ),
+        (Ok(left), Ok(right)) if same_path(&left.to_string_lossy(), &right.to_string_lossy())
+    )
+}
+
 // A successful cargo process could have built an entirely different binary.
 fn cargo_product(bytes: &[u8], target: &str) -> Option<CargoProduct> {
     let mut product = None;
@@ -406,7 +426,7 @@ fn cargo_product(bytes: &[u8], target: &str) -> Option<CargoProduct> {
             return None;
         }
         let artifact = item["reason"] == "compiler-artifact";
-        if artifact && item["executable"].as_str().is_some_and(|s| same_path(s, target)) {
+        if artifact && item["executable"].as_str().is_some_and(|s| same_product(s, target)) {
             if product.is_some() || item["target"]["kind"] != json!(["bin"]) {
                 return None;
             }
@@ -425,8 +445,26 @@ fn cargo_product(bytes: &[u8], target: &str) -> Option<CargoProduct> {
     Some(CargoProduct { entry, reused: Reused { program, libraries } })
 }
 
-// Read only the program's sibling .d. No path in this report is opened.
-// Accept absolute dependency tokens on the exact executable's makefile rule.
+// The list lies beside its product, so the name of the file tells which rule is its own. Cargo can
+// spell the folder in another way, with `..` or through a link. rustc leaves out the ending.
+fn names_product(reported: &str, target: &str) -> bool {
+    let lower = |name: Option<&std::ffi::OsStr>| name.map(|name| name.to_string_lossy().to_lowercase());
+    let target = Path::new(target);
+    lower(Path::new(reported).file_name()).is_some_and(|reported| {
+        Some(&reported) == lower(target.file_name()).as_ref() || Some(&reported) == lower(target.file_stem()).as_ref()
+    })
+}
+
+/// Without the `..` that a source such as `#[path = "../calc.rs"]` leaves in its name.
+fn plain(path: PathBuf) -> PathBuf {
+    if !path.components().any(|part| part == std::path::Component::ParentDir) {
+        return path;
+    }
+    AbsolutePathBuf::from_absolute_path_checked(&path).map_or(path, |path| path.to_path_buf())
+}
+
+// Read only the product's sibling .d. No path in this report is opened.
+// Accept absolute dependency tokens on the product's own makefile rule.
 pub(crate) fn dependencies(
     path: &Path,
     target: &str,
@@ -435,7 +473,7 @@ pub(crate) fn dependencies(
     let mut linked = None;
     let pin = crate::recorded::lines(path, None, &cancelled, |_, line| {
         if let Some((product, deps)) = line.split_once(": ")
-            && same_path(&product.replace("\\ ", " "), target)
+            && names_product(&product.replace("\\ ", " "), target)
         {
             if linked.is_some() {
                 return Err("duplicate executable dependency rule".into());
@@ -446,7 +484,7 @@ pub(crate) fn dependencies(
                     .split_ascii_whitespace()
                     .map(|s| PathBuf::from(s.replace('\0', " ")))
                     .filter(|path| path.is_absolute())
-                    .map(endpoint)
+                    .map(|path| endpoint(plain(path)))
                     .collect(),
             );
         }

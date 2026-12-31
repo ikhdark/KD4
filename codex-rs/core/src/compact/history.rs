@@ -28,6 +28,7 @@ use crate::stable_context::project_compaction_context;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_output_truncation::approx_token_count;
@@ -169,10 +170,25 @@ fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>
         .collect()
 }
 
-fn latest_assistant_index(items: &[ResponseItem]) -> Option<usize> {
-    items.iter().rposition(
+/// Progress after a follow-up must not displace the answer it refers to.
+fn assistant_handoffs(items: &[ResponseItem]) -> [Option<usize>; 2] {
+    let latest = items.iter().rposition(
         |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
-    )
+    );
+    let anchor = latest.and_then(|index| {
+        if matches!(items[index], ResponseItem::Message { phase: Some(MessagePhase::FinalAnswer), .. }) {
+            return None;
+        }
+        let request = items.iter().rposition(|item| {
+            matches!(item, ResponseItem::Message { .. })
+                && codex_context_fragments::is_user_turn_boundary(item)
+        })?;
+        items[..request].iter().rposition(|item| {
+            matches!(item, ResponseItem::Message { role, phase, .. }
+                if role == "assistant" && !matches!(phase, Some(MessagePhase::Commentary)))
+        }).filter(|&answer| answer != index)
+    });
+    [latest, anchor]
 }
 
 // These items cross consumed boundaries and bypass the ordinary message budgets.
@@ -189,13 +205,12 @@ pub(crate) fn compaction_context_message(text: String) -> ResponseItem {
     crate::context_manager::updates::trusted_text_message("user", [text])
 }
 
-/// Preserve the actual user requests and the latest
-/// assistant handoff as well as the unconsumed tail. A model-generated boundary
-/// means input was observed, not that the requested work was completed.
+/// Preserve actual requests, their assistant handoffs and the unconsumed tail.
+/// A model-generated boundary means input was observed, not completion.
 pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem> {
     let tail_start = compaction_tail_start(items);
     let tail_dependencies = compaction_tail_dependencies(items, tail_start);
-    let latest_assistant = latest_assistant_index(items);
+    let handoffs = assistant_handoffs(items);
     // Each resume appends its own notice, and the newest lists the latest handles.
     let latest_invalidation = items.iter()
         .rposition(crate::session::is_unified_exec_resume_invalidation);
@@ -218,7 +233,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
                     // has no authenticated session ancestry context.
                     || matches!(item, ResponseItem::AgentMessage { .. })
                     || is_verbatim_task_input(item)
-                    || Some(*index) == latest_assistant
+                    || handoffs.contains(&Some(*index))
                     || matches!(item, ResponseItem::Message { role, .. } if role == "user")
             })
             .map(|(_, item)| item.clone())
@@ -311,12 +326,18 @@ pub(super) fn build_task_input_checkpoint_with_details(
             // projection still controls which metadata reaches the model.
             .map(|(index, item)| (index, item.clone())),
     );
-    if let Some(source_index) = latest_assistant_index(unresolved)
-        && let ResponseItem::Message { content, .. } = &unresolved[source_index]
-        && let Some(text) = content_items_to_text(content)
-    {
-        let item = &unresolved[source_index];
-        let bounded = truncate_text_to_token_ceiling(&text, COMPACT_TASK_STATE_MAX_TOKENS);
+    // Spend the existing assistant budget newest first. The earlier answer
+    // gets only the remainder, with exact recovery even when nothing fits.
+    let mut remaining = COMPACT_TASK_STATE_MAX_TOKENS;
+    for (source_index, item) in unresolved.iter().enumerate().rev() {
+        let ResponseItem::Message { role, content, .. } = item else { continue };
+        if role != "assistant" {
+            continue;
+        }
+        let Some(text) = content_items_to_text(content) else { continue };
+        let bounded = truncate_text_to_token_ceiling(&text, remaining);
+        // A truncated handoff used the budget even if its marker rounded down.
+        remaining = remaining.saturating_sub(approx_token_count(&text));
         let mut retained = item.clone();
         if bounded != text
             && let ResponseItem::Message { content, .. } = &mut retained
@@ -325,7 +346,9 @@ pub(super) fn build_task_input_checkpoint_with_details(
                 text: bounded.clone(),
             }];
         }
-        indexed_items.push((source_index, retained));
+        if !bounded.is_empty() {
+            indexed_items.push((source_index, retained));
+        }
         if bounded != text {
             new_receipts.push((
                 source_index,

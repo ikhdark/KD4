@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::time::Duration;
 
+const INITIAL_JSON_BYTES: usize = 2048;
+
 /// A JSON request body serialized once into reference-counted bytes.
 ///
 /// Clones share the encoded allocation.
@@ -21,6 +23,58 @@ impl EncodedJsonBody {
         serde_json::to_vec(value).map(|bytes| Self {
             bytes: Bytes::from(bytes),
         })
+    }
+
+    /// Encode once, stopping at the first write beyond the output limit.
+    /// This bounds the buffered bytes, not the scan of a long unescaped string
+    /// the serializer may perform before a write.
+    pub fn encode_bounded<T: Serialize + ?Sized>(
+        value: &T,
+        limit: usize,
+    ) -> Result<Self, serde_json::Error> {
+        struct BoundedWriter {
+            bytes: Vec<u8>,
+            limit: usize,
+        }
+
+        impl Write for BoundedWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_all(bytes)?;
+                Ok(bytes.len())
+            }
+
+            fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+                let remaining = self.limit - self.bytes.len();
+                if bytes.len() > remaining {
+                    return Err(io::ErrorKind::Other.into());
+                }
+                // Don't let geometric growth reserve more than the lane budget.
+                let capacity = self.bytes.capacity();
+                if capacity > self.limit / 2 && self.bytes.len() + bytes.len() > capacity {
+                    self.bytes.reserve_exact(remaining);
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = BoundedWriter {
+            bytes: Vec::with_capacity(limit.min(INITIAL_JSON_BYTES)),
+            limit,
+        };
+        serde_json::to_writer(&mut writer, value)?;
+        Ok(Self {
+            bytes: Bytes::from(writer.bytes),
+        })
+    }
+
+    /// Hash the exact encoded bytes after a bounded request is known to fit.
+    pub fn sha256(&self) -> String {
+        hex::encode(Sha256::digest(&self.bytes))
     }
 
     /// Optionally preserve an identity of the exact JSON bytes without a second
@@ -38,12 +92,17 @@ impl EncodedJsonBody {
 
         impl Write for DigestWriter {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_all(bytes)?;
+                Ok(bytes.len())
+            }
+
+            fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
                 self.bytes.extend_from_slice(bytes);
                 if self.bytes.len() - self.hashed >= 16 * 1024 {
                     self.hasher.update(&self.bytes[self.hashed..]);
                     self.hashed = self.bytes.len();
                 }
-                Ok(bytes.len())
+                Ok(())
             }
 
             fn flush(&mut self) -> io::Result<()> {
@@ -51,7 +110,10 @@ impl EncodedJsonBody {
             }
         }
 
-        let mut writer = DigestWriter::default();
+        let mut writer = DigestWriter {
+            bytes: Vec::with_capacity(INITIAL_JSON_BYTES),
+            ..Default::default()
+        };
         serde_json::to_writer(&mut writer, value)?;
         writer.hasher.update(&writer.bytes[writer.hashed..]);
         let hash = hex::encode(writer.hasher.finalize());

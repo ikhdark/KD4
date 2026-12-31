@@ -6,7 +6,6 @@ use super::Session;
 use super::turn_context::TurnContext;
 use crate::state::SessionState;
 use crate::turn_timing::TurnTimingState;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SamplingAttemptUsageReceipt;
@@ -14,6 +13,14 @@ use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
 use tracing::warn;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum UsageOrigin {
+    Sampling,
+    FailedSampling,
+    Compaction,
+    Unclassified,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum UsageSource {
@@ -75,7 +82,7 @@ impl Session {
         token_usage: Option<&TokenUsage>,
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
-        self.record_and_publish_non_context_usage(turn_context, token_usage, identity)
+        self.record_and_publish_non_context_usage(turn_context, token_usage, identity, UsageOrigin::FailedSampling)
             .await
     }
 
@@ -97,7 +104,7 @@ impl Session {
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
         sent_history: Option<crate::context_manager::SamplingHistoryExtent>,
     ) -> CodexResult<()> {
-        self.record_token_usage_with_context(turn_context, token_usage, true, identity, sent_history)
+        self.record_token_usage_with_context(turn_context, token_usage, UsageOrigin::Sampling, identity, sent_history)
             .await
     }
 
@@ -107,7 +114,7 @@ impl Session {
         token_usage: Option<&TokenUsage>,
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
-        self.record_and_publish_non_context_usage(turn_context, token_usage, identity)
+        self.record_and_publish_non_context_usage(turn_context, token_usage, identity, UsageOrigin::Compaction)
             .await
     }
 
@@ -118,9 +125,10 @@ impl Session {
         turn_context: &TurnContext,
         token_usage: Option<&TokenUsage>,
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+        origin: UsageOrigin,
     ) -> CodexResult<()> {
         let result = self
-            .record_token_usage_with_context(turn_context, token_usage, false, identity, None)
+            .record_token_usage_with_context(turn_context, token_usage, origin, identity, None)
             .await;
         self.send_token_count_with_attempt(turn_context, identity.zip(token_usage))
             .await;
@@ -176,6 +184,9 @@ impl Session {
                 latest = Some(usage);
             }
             turn_context.record_current_turn_usage(usage);
+            // Requests running beside the turn are compactions, not opening prompts.
+            let origin = if own { UsageOrigin::Unclassified } else { UsageOrigin::Compaction };
+            turn_context.charge_persistent_usage(origin, usage);
             info.total_token_usage.add_assign(usage);
             self.record_task_model_usage(turn_context, usage, 1);
         }
@@ -206,6 +217,7 @@ impl Session {
             // terminal settlement will still count the unaccounted dispatch.
             let mut state = self.state.lock().await;
             turn_context.record_current_turn_usage(&missing);
+            turn_context.charge_persistent_usage(UsageOrigin::Unclassified, &missing);
             let mut info = state.token_info()
                 .unwrap_or_else(|| empty_usage_info(turn_context.model_context_window()));
             info.total_token_usage.add_assign(&missing);
@@ -264,10 +276,11 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         token_usage: Option<&TokenUsage>,
-        update_context: bool,
+        origin: UsageOrigin,
         attempt_identity: Option<&crate::client_common::ResponseAttemptIdentity>,
         sent_history: Option<crate::context_manager::SamplingHistoryExtent>,
     ) -> CodexResult<()> {
+        let update_context = origin == UsageOrigin::Sampling;
         if let Some(token_usage) = token_usage {
             // Release the timing lock before acquiring session state.
             let prepared_basis = turn_context.extension_data
@@ -288,6 +301,7 @@ impl Session {
                     return Ok(());
                 }
                 turn_context.record_current_turn_usage(token_usage);
+                turn_context.charge_persistent_usage(origin, token_usage);
                 if update_context {
                     if !valid_anchor {
                         state.prompt_token_calibration = Default::default();
@@ -324,12 +338,9 @@ impl Session {
                         info.estimated_context_tokens = Some(estimated.max(0));
                         state.set_token_info(Some(info));
                     }
-                    if valid_anchor && token_usage.known_input().is_some()
-                        && matches!(
-                            turn_context.config.model_auto_compact_token_limit_scope,
-                            AutoCompactTokenLimitScope::BodyAfterPrefix
-                        )
-                    {
+                    // Both scopes price rewrites against this measured prefix.
+                    // Only the body-after-prefix limit subtracts it from usage.
+                    if valid_anchor && token_usage.known_input().is_some() {
                         state.ensure_auto_compact_window_server_prefill_from_usage(token_usage);
                     }
                 } else {

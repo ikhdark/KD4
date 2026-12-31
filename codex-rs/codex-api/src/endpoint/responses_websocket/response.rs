@@ -142,8 +142,21 @@ pub(super) async fn run_websocket_response_stream(
                 Err(WsReceiveFailure::Local(error)) => Some(Err(error)),
             })
         });
+        let poll_duration = dequeued_at.duration_since(poll_start);
+        // Deliver staged sidebands and count them on the connection, but never
+        // time this response against data from before its write. Socket errors
+        // and closure still terminate the current wait.
+        let (response_telemetry, mut response_silence) = match &response {
+            Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))) if !current_write => {
+                if let Some(t) = telemetry.as_ref() {
+                    t.on_ws_connection_event(&response, poll_duration);
+                }
+                (None, None)
+            }
+            _ => (telemetry.as_ref(), silence.as_mut()),
+        };
         // Settle the silence observation at frame receipt, before poll telemetry.
-        if let Some(silence) = silence.as_mut() {
+        if let Some(silence) = response_silence.as_deref_mut() {
             match &response {
                 Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))) => {
                     report_silence(silence.frame_received(received_at));
@@ -159,12 +172,8 @@ pub(super) async fn run_websocket_response_stream(
                 Ok(Some(Ok(_))) | Err(_) => {}
             }
         }
-        if let Some(t) = telemetry.as_ref() {
-            t.on_ws_event_with_ingress(
-                &response,
-                dequeued_at.duration_since(poll_start),
-                raw_ingress_residence,
-            );
+        if let Some(t) = response_telemetry {
+            t.on_ws_event_with_ingress(&response, poll_duration, raw_ingress_residence);
         }
         let message = match response {
             Ok(Some(Ok(msg))) => msg,
@@ -187,7 +196,7 @@ pub(super) async fn run_websocket_response_stream(
         match message {
             Message::Text(text) => {
                 received_text = true;
-                let observe = telemetry.as_ref().map(|t| {
+                let observe = response_telemetry.map(|t| {
                     move |observation, created_with_response_id| {
                         if created_with_response_id {
                             t.on_response_created();
@@ -215,7 +224,7 @@ pub(super) async fn run_websocket_response_stream(
                             kind,
                             Some(FrameKind::Created | FrameKind::Queued | FrameKind::InProgress)
                         );
-                        if let Some(silence) = silence.as_mut() {
+                        if let Some(silence) = response_silence {
                             silence.retain_frame_type(kind);
                         }
                     },
@@ -266,11 +275,11 @@ pub(super) async fn run_websocket_response_stream(
                 };
                 let mut completed = false;
                 for event in events {
-                    if let Some(telemetry) = telemetry.as_ref() {
+                    if let Some(telemetry) = response_telemetry {
                         telemetry.on_response_event();
                     }
                     let advances = event.advances_model_response();
-                    response_accepted |= advances || matches!(event, ResponseEvent::Created { .. });
+                    response_accepted = response_accepted || event.confirms_request_acceptance();
                     let is_completed = matches!(event, ResponseEvent::Completed { .. });
                     let delivery_start = Instant::now();
                     tx_event.send(Ok(event)).await?;

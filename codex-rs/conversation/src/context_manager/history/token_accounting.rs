@@ -133,6 +133,28 @@ impl ContextManager {
         (Arc::clone(items), &[])
     }
 
+    /// Return the same local estimate as the active-history check and
+    /// its complete input for request-local formatting. Keep in-flight
+    /// pairing and the continuation anchor isolated from real dispatch.
+    pub fn retirement_sampling_input(
+        &self,
+        input_modalities: &[InputModality],
+        base_instructions: &BaseInstructions,
+    ) -> (Arc<[ResponseItem]>, Option<i64>) {
+        let (source, projection) = self.prepare_for_sampling_estimate(input_modalities);
+        let (projected, tail) = self.sampling_items_for_estimate(&source);
+        let tokens = self.estimate_projected_items_token_count(
+            &source, &projected, tail, base_instructions, projection,
+        );
+        let input = if tail.is_empty() {
+            projected
+        } else if projected.len() + tail.len() == source.len() && source.starts_with(&projected) {
+            source
+        } else {
+            projected.iter().chain(tail).cloned().collect()
+        };
+        (input, tokens)
+    }
     /// Estimate (total tokens, divergent suffix tokens) in the same sampling projection used for context-window estimates.
     /// This is a local comparison, not evidence of a provider cache hit.
     pub fn retirement_sampling_rewrite(

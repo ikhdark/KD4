@@ -6,6 +6,7 @@ use codex_conversation::plan_store::RestoredPlanLineage;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use std::collections::HashMap;
 
+mod early_checkpoint;
 mod history_replay;
 mod output_success;
 mod plan_replay;
@@ -17,6 +18,7 @@ mod tool_recovery;
 mod window_baseline;
 mod world_state_replay;
 
+pub(super) use early_checkpoint::recover_early_checkpoint;
 pub(super) use process_invalidation::historical_process_ids;
 pub(super) use process_invalidation::unified_exec_resume_invalidation;
 pub(crate) use process_invalidation::is_unified_exec_resume_invalidation;

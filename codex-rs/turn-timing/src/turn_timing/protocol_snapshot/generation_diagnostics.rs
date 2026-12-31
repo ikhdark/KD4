@@ -6,7 +6,6 @@ use codex_protocol::protocol::TurnTimingDiagnosticLatencyAggregate;
 use codex_protocol::protocol::TurnTimingDiagnosticTokenAggregate;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_protocol::protocol::TurnTimingGenerationPurposeAggregate;
-use codex_protocol::protocol::TurnTimingProviderTokenUsage;
 
 use super::ModelRequestTiming;
 use super::public_ns;
@@ -56,53 +55,143 @@ pub(in crate::turn_timing) fn wait_generations_with_same_revision_count(requests
         .unwrap_or(u32::MAX)
 }
 
-/// Coverage excludes registrations and transport entries proven never sent.
-fn usage_coverage<'a>(
-    requests: impl Iterator<Item = &'a ModelRequestTiming>,
-) -> (u64, u64, Option<codex_protocol::protocol::TokenUsageCoverage>) {
-    let mut expected = 0_u64;
-    let mut observed = 0_u64;
-    let mut coverage = Some(codex_protocol::protocol::TokenUsageCoverage {
-        reported_receipts: Some(0),
-        ..Default::default()
-    });
-    let mut seen = BTreeSet::new();
-    for request in requests {
+struct UsageTotals<'a> {
+    seen: BTreeSet<&'a str>,
+    expected: u64,
+    observed: u64,
+    output: u64,
+    tokens: TurnTimingDiagnosticTokenAggregate,
+}
+
+impl Default for UsageTotals<'_> {
+    fn default() -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            expected: 0,
+            observed: 0,
+            output: 0,
+            tokens: TurnTimingDiagnosticTokenAggregate {
+                coverage: Some(codex_protocol::protocol::TokenUsageCoverage {
+                    reported_receipts: Some(0),
+                    ..Default::default()
+                }),
+                output_excluding_reported_reasoning_tokens: Some(0),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl<'a> UsageTotals<'a> {
+    /// Coverage excludes registrations and transport entries proven never sent.
+    fn add(&mut self, request: &'a ModelRequestTiming) {
         let count = request.expected_usage_count();
-        expected = expected.saturating_add(count as u64);
+        self.expected = self.expected.saturating_add(count as u64);
         if count == 0 && request.token_usage.is_some() {
             // Retain the total without certifying an unbound receipt.
-            expected = expected.saturating_add(1);
-            coverage = None;
+            self.expected = self.expected.saturating_add(1);
+            self.tokens.coverage = None;
         }
         if request.physical_attempt_count() != request.dispatched_attempt_ids.len() {
-            coverage = None;
+            self.tokens.coverage = None;
         }
         for id in request.usage_attempt_ids() {
-            if id.is_empty() || !seen.insert(id.as_str()) {
-                coverage = None;
+            if id.is_empty() || !self.seen.insert(id.as_str()) {
+                self.tokens.coverage = None;
                 continue;
             }
             match request.usage_for_dispatched_attempt(id) {
                 Some(usage) => {
-                    observed = observed.saturating_add(1);
+                    self.observed = self.observed.saturating_add(1);
                     if let Some(receipt) = usage.coverage.as_ref().filter(|row| row.receipts == 1) {
-                        if let Some(coverage) = coverage.as_mut() {
+                        if let Some(coverage) = self.tokens.coverage.as_mut() {
                             coverage.add_assign(receipt);
                         }
                     } else {
-                        coverage = None;
+                        self.tokens.coverage = None;
                     }
                 }
                 None => {
-                    if let Some(coverage) = coverage.as_mut() {
+                    if let Some(coverage) = self.tokens.coverage.as_mut() {
                         coverage.receipts = coverage.receipts.saturating_add(1);
                     }
                 }
             }
         }
+        // Token totals also retain usage without an attributable attempt.
+        let aggregate = &mut self.tokens;
+        for (usage, output) in request.aggregate_usage() {
+            self.output = self.output.saturating_add(output);
+            aggregate.input_tokens = aggregate.input_tokens.saturating_add(usage.input_tokens);
+            aggregate.cached_input_tokens = aggregate
+                .cached_input_tokens
+                .saturating_add(usage.cached_input_tokens);
+            aggregate.output_excluding_reported_reasoning_tokens = aggregate
+                .output_excluding_reported_reasoning_tokens
+                .zip(usage.output_excluding_reported_reasoning_tokens)
+                .and_then(|(total, tokens)| total.checked_add(tokens));
+            aggregate.reasoning_tokens = aggregate
+                .reasoning_tokens
+                .saturating_add(usage.reasoning_tokens);
+            aggregate.total_tokens = aggregate.total_tokens.saturating_add(usage.total_tokens);
+        }
     }
-    (expected, observed, coverage)
+
+    fn finish(mut self, retained_only: bool) -> TurnTimingDiagnosticTokenAggregate {
+        self.tokens.observed_usage_count = Some(self.observed);
+        if retained_only {
+            self.tokens.coverage = None;
+        } else {
+            self.tokens.expected_usage_count = Some(self.expected);
+        }
+        if retained_only || self.expected != self.observed {
+            self.tokens.output_excluding_reported_reasoning_tokens = None;
+        }
+        self.tokens
+    }
+}
+
+#[derive(Default)]
+struct LatencyTotals {
+    physical_attempts: usize,
+    wait_ns: u128,
+    decision_ready: u32,
+    decision_ns: u128,
+    tool_calls: u32,
+    tool_active_ns: u128,
+}
+
+impl LatencyTotals {
+    fn add(&mut self, request: &ModelRequestTiming) {
+        self.physical_attempts = self.physical_attempts
+            .saturating_add(request.physical_attempt_count());
+        self.wait_ns = self.wait_ns.saturating_add(request.model_stream_wait_ns);
+        if let Some(latency) = request.decision_latency_ns() {
+            self.decision_ready = self.decision_ready.saturating_add(1);
+            self.decision_ns = self.decision_ns.saturating_add(latency);
+        }
+        self.tool_calls = self.tool_calls.saturating_add(request.tool_call_count);
+        self.tool_active_ns = self.tool_active_ns.saturating_add(request.tool_active_union_ns);
+    }
+
+    fn finish(self, generations: u32, saturation_count: &mut u32) -> TurnTimingDiagnosticLatencyAggregate {
+        TurnTimingDiagnosticLatencyAggregate {
+            logical_generations: generations,
+            physical_attempts: self.physical_attempts.try_into().unwrap_or(u32::MAX),
+            model_stream_wait_ns: public_ns(self.wait_ns, saturation_count),
+            decision_ready_attempts: self.decision_ready,
+            decision_latency_ns: public_ns(self.decision_ns, saturation_count),
+            tool_calls: self.tool_calls,
+            tool_active_union_ns: public_ns(self.tool_active_ns, saturation_count),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PurposeTotals<'a> {
+    generations: u32,
+    usage: UsageTotals<'a>,
+    latency: LatencyTotals,
 }
 
 pub(in crate::turn_timing) fn purpose_aggregates(
@@ -122,66 +211,46 @@ pub(in crate::turn_timing) fn purpose_aggregates(
         TurnTimingGenerationPurpose::CompactionRecovery,
         TurnTimingGenerationPurpose::TerminalCompletionReasoning,
     ];
+    let mut buckets: [Option<PurposeTotals<'_>>; PURPOSES.len()] = Default::default();
+    for request in requests {
+        let Some(purpose) = request.generation_purpose else {
+            continue;
+        };
+        let Some(slot) = PURPOSES.iter().position(|&value| value == purpose) else {
+            continue;
+        };
+        let totals = buckets[slot].get_or_insert_with(PurposeTotals::default);
+        if request.generation_owner {
+            totals.generations = totals.generations.saturating_add(1);
+        }
+        totals.usage.add(request);
+        totals.latency.add(request);
+    }
     PURPOSES
         .into_iter()
-        .filter_map(|purpose| {
-            let matching = requests
-                .iter()
-                .filter(|request| request.generation_purpose == Some(purpose))
-                .collect::<Vec<_>>();
-            if matching.is_empty() {
-                return None;
-            }
-            let generations = matching
-                .iter()
-                .filter(|request| request.generation_owner)
-                .count()
-                .try_into()
-                .unwrap_or(u32::MAX);
-            let wait_ns = matching.iter().fold(0_u128, |total, request| {
-                total.saturating_add(request.model_stream_wait_ns)
-            });
-            let decision_latencies = matching
-                .iter()
-                .filter_map(|request| request.decision_latency_ns())
-                .collect::<Vec<_>>();
-            let decision_latency_ns = decision_latencies
-                .iter()
-                .fold(0_u128, |total, value| total.saturating_add(*value));
-            let tool_active_union_ns = matching.iter().fold(0_u128, |total, request| {
-                total.saturating_add(request.tool_active_union_ns)
-            });
-            let (expected, observed, coverage) = usage_coverage(matching.iter().copied());
-            let sum_usage = |value: fn(&TurnTimingProviderTokenUsage, u64) -> u64| {
-                matching.iter().flat_map(|request| request.aggregate_usage())
-                    .fold(0_u64, |sum, (usage, output)| sum.saturating_add(value(usage, output)))
-            };
+        .zip(buckets)
+        .filter_map(|(purpose, totals)| {
+            let totals = totals?;
+            let output_tokens = totals.usage.output;
+            let usage = totals.usage.finish(retained_only);
+            let latency = totals.latency.finish(totals.generations, saturation_count);
             Some(TurnTimingGenerationPurposeAggregate {
-                coverage: if retained_only { None } else { coverage },
-                output_excluding_reported_reasoning_tokens: if !retained_only && expected == observed {
-                    matching.iter().flat_map(|request| request.aggregate_usage())
-                        .try_fold(0_u64, |total, (usage, _)| total.checked_add(
-                            usage.output_excluding_reported_reasoning_tokens?
-                        ))
-                } else {
-                    None
-                },
-                expected_usage_count: (!retained_only).then_some(expected),
-                observed_usage_count: Some(observed),
+                coverage: usage.coverage,
+                output_excluding_reported_reasoning_tokens: usage.output_excluding_reported_reasoning_tokens,
+                expected_usage_count: usage.expected_usage_count,
+                observed_usage_count: usage.observed_usage_count,
                 purpose,
-                generations,
-                model_stream_wait_ns: public_ns(wait_ns, saturation_count),
-                decision_latency_ns: public_ns(decision_latency_ns, saturation_count),
-                decision_ready_requests: decision_latencies.len().try_into().unwrap_or(u32::MAX),
-                tool_calls: matching.iter().fold(0_u32, |total, request| {
-                    total.saturating_add(request.tool_call_count)
-                }),
-                tool_active_union_ns: public_ns(tool_active_union_ns, saturation_count),
-                output_tokens: sum_usage(|_, output| output),
-                reasoning_output_tokens: sum_usage(|usage, _| usage.reasoning_tokens),
-                input_tokens: sum_usage(|usage, _| usage.input_tokens),
-                cached_input_tokens: sum_usage(|usage, _| usage.cached_input_tokens),
-                total_tokens: sum_usage(|usage, _| usage.total_tokens),
+                generations: totals.generations,
+                model_stream_wait_ns: latency.model_stream_wait_ns,
+                decision_latency_ns: latency.decision_latency_ns,
+                decision_ready_requests: latency.decision_ready_attempts,
+                tool_calls: latency.tool_calls,
+                tool_active_union_ns: latency.tool_active_union_ns,
+                output_tokens,
+                reasoning_output_tokens: usage.reasoning_tokens,
+                input_tokens: usage.input_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
+                total_tokens: usage.total_tokens,
             })
         })
         .collect()
@@ -193,38 +262,14 @@ pub(in crate::turn_timing) fn diagnostic_token_aggregate(
     retained_only: bool,
 ) -> TurnTimingDiagnosticTokenAggregate {
     let generation_ids = selected_generations(requests, includes);
-    let (expected, observed, coverage) = usage_coverage(
-        requests
-            .iter()
-            .filter(|request| generation_ids.contains(&request.generation_index)),
-    );
-    let mut aggregate = TurnTimingDiagnosticTokenAggregate {
-        output_excluding_reported_reasoning_tokens: (!retained_only && expected == observed)
-            .then_some(0),
-        coverage: if retained_only { None } else { coverage },
-        expected_usage_count: (!retained_only).then_some(expected),
-        observed_usage_count: Some(observed),
-        logical_generations: u32::try_from(generation_ids.len()).unwrap_or(u32::MAX),
-        ..Default::default()
-    };
-    for (usage, _) in requests
-        .iter()
-        .filter(|request| generation_ids.contains(&request.generation_index))
-        .flat_map(ModelRequestTiming::aggregate_usage)
-    {
-        aggregate.input_tokens = aggregate.input_tokens.saturating_add(usage.input_tokens);
-        aggregate.cached_input_tokens = aggregate
-            .cached_input_tokens
-            .saturating_add(usage.cached_input_tokens);
-        aggregate.output_excluding_reported_reasoning_tokens = aggregate
-            .output_excluding_reported_reasoning_tokens
-            .zip(usage.output_excluding_reported_reasoning_tokens)
-            .and_then(|(total, tokens)| total.checked_add(tokens));
-        aggregate.reasoning_tokens = aggregate
-            .reasoning_tokens
-            .saturating_add(usage.reasoning_tokens);
-        aggregate.total_tokens = aggregate.total_tokens.saturating_add(usage.total_tokens);
+    let mut totals = UsageTotals::default();
+    for request in requests {
+        if generation_ids.contains(&request.generation_index) {
+            totals.add(request);
+        }
     }
+    let mut aggregate = totals.finish(retained_only);
+    aggregate.logical_generations = generation_ids.len().try_into().unwrap_or(u32::MAX);
     aggregate
 }
 
@@ -234,44 +279,11 @@ pub(in crate::turn_timing) fn diagnostic_latency_aggregate(
     saturation_count: &mut u32,
 ) -> TurnTimingDiagnosticLatencyAggregate {
     let generation_ids = selected_generations(requests, includes);
-    let matching = requests
-        .iter()
-        .filter(|request| generation_ids.contains(&request.generation_index))
-        .collect::<Vec<_>>();
-    let decision_latencies = matching
-        .iter()
-        .filter_map(|request| request.decision_latency_ns())
-        .collect::<Vec<_>>();
-    TurnTimingDiagnosticLatencyAggregate {
-        logical_generations: generation_ids.len().try_into().unwrap_or(u32::MAX),
-        physical_attempts: matching
-            .iter()
-            .fold(0_usize, |total, request| {
-                total.saturating_add(request.physical_attempt_count())
-            })
-            .try_into()
-            .unwrap_or(u32::MAX),
-        model_stream_wait_ns: public_ns(
-            matching.iter().fold(0_u128, |total, request| {
-                total.saturating_add(request.model_stream_wait_ns)
-            }),
-            saturation_count,
-        ),
-        decision_ready_attempts: decision_latencies.len().try_into().unwrap_or(u32::MAX),
-        decision_latency_ns: public_ns(
-            decision_latencies
-                .iter()
-                .fold(0_u128, |total, value| total.saturating_add(*value)),
-            saturation_count,
-        ),
-        tool_calls: matching.iter().fold(0_u32, |total, request| {
-            total.saturating_add(request.tool_call_count)
-        }),
-        tool_active_union_ns: public_ns(
-            matching.iter().fold(0_u128, |total, request| {
-                total.saturating_add(request.tool_active_union_ns)
-            }),
-            saturation_count,
-        ),
+    let mut totals = LatencyTotals::default();
+    for request in requests {
+        if generation_ids.contains(&request.generation_index) {
+            totals.add(request);
+        }
     }
+    totals.finish(generation_ids.len().try_into().unwrap_or(u32::MAX), saturation_count)
 }

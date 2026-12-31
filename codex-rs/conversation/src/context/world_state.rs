@@ -6,6 +6,7 @@ mod environment;
 mod environment_time;
 mod merge_patch;
 mod nested_agents_md;
+mod persistent_mode;
 mod plugins_instructions;
 mod retained_delivery;
 mod section;
@@ -18,6 +19,8 @@ pub use crate::context::world_state::environment_time::EnvironmentTimeState;
 pub use environment::EnvironmentsState;
 pub use nested_agents_md::NestedAgentsMdDocument;
 pub use nested_agents_md::NestedAgentsMdState;
+pub use persistent_mode::PersistentModeState;
+pub use persistent_mode::PersistentTurnBudgetState;
 pub use plugins_instructions::PluginsInstructionsState;
 pub use subagents::SubagentsState;
 

@@ -71,7 +71,16 @@ const SPOOLED_RECORD_TOO_LARGE: &str = "spooled record exceeds rollout payload s
 const PAYLOAD_INCOMPLETE: &str = "rollout payload is missing, replaced, or incomplete";
 const CHECKSUM_MISMATCH: &str = "rollout payload checksum mismatch";
 
+struct PayloadLayout {
+    objects: Vec<(PathBuf, u64)>,
+    blocks: Option<Vec<replay_chunks::Block>>,
+}
+
 fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, u64)>> {
+    Ok(payload_layout(directory, p)?.objects)
+}
+
+fn payload_layout(directory: &Path, p: &serde_json::Value) -> io::Result<PayloadLayout> {
     let hash = p["sha256"]
         .as_str()
         .ok_or_else(|| io::Error::other(HASH_MISSING))?;
@@ -82,18 +91,21 @@ fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, 
     {
         return Err(io::Error::other(INVALID_REFERENCE));
     }
-    if let Some(blocks) = replay_chunks::manifest(p)? {
-        return Ok(blocks
-            .into_iter()
+    let blocks = replay_chunks::manifest(p)?;
+    let objects = if let Some(blocks) = &blocks {
+        blocks
+            .iter()
             .map(|(h, n, _)| {
                 (
                     directory.join(format!("{h}.{}", replay_chunks::SUFFIX)),
-                    n as u64,
+                    *n as u64,
                 )
             })
-            .collect());
-    }
-    Ok(vec![(directory.join(format!("{hash}.json")), size)])
+            .collect()
+    } else {
+        vec![(directory.join(format!("{hash}.json")), size)]
+    };
+    Ok(PayloadLayout { objects, blocks })
 }
 
 pub(crate) fn root(path: &Path) -> PathBuf {
@@ -393,10 +405,12 @@ fn open_payload_object(path: &Path, bytes: u64) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-fn read_object(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
-    let mut payload = Vec::new();
-    open_payload_object(path, bytes)?
-        .take(bytes.saturating_add(1))
-        .read_to_end(&mut payload)?;
-    Ok(payload)
+fn read_object(path: &Path, bytes: u64, payload: &mut Vec<u8>) -> io::Result<()> {
+    let file = open_payload_object(path, bytes)?;
+    payload.clear();
+    payload
+        .try_reserve_exact(bytes as usize + 1)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    file.take(bytes.saturating_add(1)).read_to_end(payload)?;
+    Ok(())
 }

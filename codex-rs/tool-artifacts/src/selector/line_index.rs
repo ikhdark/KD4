@@ -11,6 +11,8 @@ use crate::{LogicalArtifactMetadata, ReadToolOutputError, ToolOutputSelector, ch
 pub(crate) struct SelectorSource<'a> {
     pub metadata: &'a LogicalArtifactMetadata,
     pub snapshot: &'a [u8],
+    // Repeated missing indices on one array need only one count per batch.
+    pub array_counts: std::cell::RefCell<std::collections::BTreeMap<u64, usize>>,
     // prefix[i] counts line breaks before block i. The final LF terminates
     // the last line, never an additional empty line.
     prefix: &'a [usize],
@@ -26,7 +28,7 @@ impl<'a> SelectorSource<'a> {
         cancellation: Option<&CancellationToken>,
     ) -> Result<Self, ReadToolOutputError> {
         let block = snapshot.len().div_ceil(MAX_CANONICAL_LINE_OFFSETS - 1).max(1024);
-        let mut source = Self { metadata, snapshot, prefix: &[], block };
+        let mut source = Self { metadata, snapshot, prefix: &[], block, array_counts: Default::default() };
         if metadata.line_starts.is_empty() && selectors.iter().any(|selector| matches!(
             selector, ToolOutputSelector::Lines { .. } | ToolOutputSelector::Search { .. }
         )) {

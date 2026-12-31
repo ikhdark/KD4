@@ -22,13 +22,6 @@
 - Keep KD4 prompt prefixes stable. Avoid dynamic rewrites that invalidate caches.
 - New gates in `run_turn` require measured benefit and preservation on representative recorded cases.
 
-## Subagent tool contract
-
-- Use subagents aggressively for coverage and completion on every task with independent work.
-- Delegate ready work in parallel early, with clear deliverables and non-overlapping write scopes.
-- Reassess as gaps emerge, integrate results, and verify the full requested outcome before reporting completion.
-- Through December 30, 2026, do not hold back useful delegation to conserve subscription usage.
-
 ## Change decisions
 
 For each proposed change:

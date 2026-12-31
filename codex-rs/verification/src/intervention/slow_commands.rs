@@ -6,6 +6,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codex_shell_command::launch::program_name;
+use sha2::Digest;
 
 pub(super) const REMINDER: &str = concat!(
     "<slow_command>\n",
@@ -19,6 +20,7 @@ const REUSE_THE_PROGRAM: &str = "The program that a build wrote stays usable whi
 const SLOW_BATCH: Duration = Duration::from_secs(15);
 const REMINDER_INTERVAL: Duration = Duration::from_secs(60);
 const NAMED_COMMANDS: usize = 3;
+const INLINE_SCRIPT: &str = "script";
 const NAME_CHARS: usize = 100;
 const SUBCOMMAND_CHARS: usize = 40;
 
@@ -43,7 +45,19 @@ impl TimedCommand {
         wrote_program: bool,
     ) -> Self {
         let words = match script {
-            Some(script) => script.trim_start().lines().next().unwrap_or_default().split_whitespace().collect(),
+            // A setup statement, pipeline or conditional is not the program
+            // that ran. Identify opaque scripts without exposing their bodies
+            // or launching another parser on the command completion path.
+            Some(script) if script.trim().contains(['\n', '\r', ';', '|', '&', '$', '#', '(', ')', '{', '}'])
+                || script.trim_start().starts_with(['\'', '"']) => {
+                let shell = command.first().map(|word| program_name(word)).unwrap_or_default();
+                // Only suppress a repeat of the same opaque script, not
+                // unrelated programs launched by the same shell.
+                let digest = hex::encode(sha2::Sha256::digest(script.as_bytes()));
+                let name = format!("{shell} {INLINE_SCRIPT} {}", &digest[..10]);
+                return Self { start, elapsed, name, kind: digest, wrote_program };
+            }
+            Some(script) => script.split_whitespace().collect(),
             None => command.iter().map(String::as_str).collect::<Vec<_>>(),
         };
         let (program, args) = words

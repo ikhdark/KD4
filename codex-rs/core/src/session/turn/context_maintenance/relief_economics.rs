@@ -28,7 +28,7 @@ pub(super) struct FullWindow {
     /// The part of the total that counts against the limit.
     pub(super) scope_tokens: i64,
     pub(super) scope_limit: i64,
-    /// The part of the total that stays cached when the history behind it changes.
+    /// Estimated reuse of the first request's cached prefix after a rewrite.
     pub(super) fixed_tokens: i64,
     /// Prompt after this session's previous summary, if this window follows one.
     pub(super) after_summary_tokens: Option<i64>,
@@ -45,6 +45,11 @@ pub(super) struct TrimForecast {
     pub(super) uncached_tokens: i64,
     /// Share of the previous trim's text that was shown again, if there was one.
     pub(super) returned_share: Option<f64>,
+}
+
+/// Expected miss after fixed prefix credit, both at planning and at admission.
+pub(super) fn expected_miss(body: f64, shared: f64, credit: f64) -> i64 {
+    (body - shared.min(body) * credit) as i64
 }
 
 /// What stands against a trim.

@@ -110,6 +110,7 @@ impl PromptContextBreakdown {
         let retained_tokens = RetainedToolResultTokenLookup::new(sidecar, checkpoint)?;
         let aligned_offset = items.len().saturating_sub(sidecar.aligned_items.len);
         let aligned = sidecar.aligned_items_with_offset(aligned_offset);
+        let mut serialized_item = Vec::new();
         for (index, (item, aligned)) in items.iter().zip(aligned).enumerate() {
             checkpoint()?;
             let item = item.borrow();
@@ -117,10 +118,11 @@ impl PromptContextBreakdown {
                 ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. })
                 && tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG))
                 .then(std::time::Instant::now);
-            let mut writer = CheckpointWriter::new(Vec::new(), checkpoint);
+            serialized_item.clear();
+            let mut writer = CheckpointWriter::new(serialized_item, checkpoint);
             serde_json::to_writer(&mut writer, &codex_protocol::models::ProviderItem(item))?;
             checkpoint()?;
-            let serialized_item = writer.inner;
+            serialized_item = writer.inner;
             if let Some(started) = serialization_started {
                 tracing::debug!(target: "codex.prompt_measurement",
                     measurement_phase = "tool_result_serialization", input_index = index,

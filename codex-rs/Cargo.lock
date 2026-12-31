@@ -2435,6 +2435,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "toml",
  "windows-sys 0.101.0",
 ]
 

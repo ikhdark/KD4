@@ -61,6 +61,7 @@ pub(super) fn parse(text: &str, turn: Option<&str>) -> anyhow::Result<TurnSource
             .as_i64()
             .context("the recorded turn has no context window")?,
         reasoning_effort: context["effort"].as_str().map(str::to_owned),
+        model_messages: None,
     };
 
     let mut prompt = None;

@@ -48,6 +48,7 @@ pub(crate) enum ToolSource {
 pub(crate) struct DebugRunTurnCommand {
     /// A script (.json) or a recorded rollout (.jsonl).
     ///
+    /// Optional script fields include reasoning_effort and the catalog model_messages object.
     /// Script: {"prompt": "...", "responses": [[item, ...], ...]}, one entry per model
     /// request. An item is {"exec": "<Code Mode source>"}, {"wait": {}} for the cell that is
     /// still running, {"answer": "<final text>"}, {"say": "<progress text>"} or a raw

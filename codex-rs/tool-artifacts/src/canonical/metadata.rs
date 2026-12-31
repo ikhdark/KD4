@@ -45,18 +45,21 @@ pub(crate) const MAX_CANONICAL_LINE_OFFSETS: usize = 1024 * 1024;
 pub(crate) const MAX_CANONICAL_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const METADATA_TOO_LARGE: &str = "artifact metadata exceeds its bounded representation";
 
+// A trailing LF terminates the last line; it does not start an empty one.
+fn line_break_bytes(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.len().saturating_sub(1)]
+}
+
 fn canonical_line_count(bytes: &[u8]) -> Result<usize, ReadToolOutputError> {
-    let count = 1 + bytes
-        .iter()
-        .take(bytes.len().saturating_sub(1))
-        .filter(|byte| **byte == b'\n')
-        .take(MAX_CANONICAL_LINE_OFFSETS)
-        .count();
-    if count > MAX_CANONICAL_LINE_OFFSETS {
-        return Err(ReadToolOutputError::Io(
-            "artifact line index exceeds its bounded representation; exact capture unavailable"
-                .into(),
-        ));
+    let mut count = 1;
+    for chunk in line_break_bytes(bytes).chunks(64 * 1024) {
+        count += memchr::memchr_iter(b'\n', chunk).count();
+        if count > MAX_CANONICAL_LINE_OFFSETS {
+            return Err(ReadToolOutputError::Io(
+                "artifact line index exceeds its bounded representation; exact capture unavailable"
+                    .into(),
+            ));
+        }
     }
     Ok(count)
 }
@@ -133,8 +136,7 @@ impl CanonicalMetadataBudget {
         // Every retained body is a prefix of the immutable admitted bytes, so
         // its line count cannot exceed the bounded count already computed.
         self.line_count.map_or_else(Vec::new, |count| {
-            let capacity = if retained.len() == canonical_len { count } else { 1 };
-            canonical_line_starts_with_capacity(retained, capacity)
+            canonical_line_starts_with_count(retained, (retained.len() == canonical_len).then_some(count))
         })
     }
 }
@@ -169,18 +171,28 @@ pub(crate) fn canonical_invariant_metadata_bytes(
 }
 
 pub(crate) fn canonical_line_starts(bytes: &[u8]) -> Result<Vec<u64>, ReadToolOutputError> {
-    Ok(canonical_line_starts_with_capacity(bytes, canonical_line_count(bytes)?))
+    Ok(canonical_line_starts_with_count(bytes, Some(canonical_line_count(bytes)?)))
 }
 
-fn canonical_line_starts_with_capacity(bytes: &[u8], capacity: usize) -> Vec<u64> {
-    let mut starts = Vec::with_capacity(capacity);
+fn canonical_line_starts_with_count(bytes: &[u8], count: Option<usize>) -> Vec<u64> {
+    // The full input's count is exact, but a retained prefix may have fewer lines.
+    if count == Some(1) {
+        return vec![0];
+    }
+    let mut starts = Vec::with_capacity(count.unwrap_or(1));
     starts.push(0);
-    starts.extend(
-        bytes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index as u64 + 1))
-            .filter(|offset| *offset < bytes.len() as u64),
-    );
+    let body = line_break_bytes(bytes);
+    // Restarting a vector search for every LF costs more on dense inputs.
+    if count.is_some_and(|lines| lines <= body.len() / 16) {
+        starts.extend(memchr::memchr_iter(b'\n', body).map(|index| index as u64 + 1));
+    } else {
+        starts.extend(
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, byte)| (*byte == b'\n').then_some(index as u64 + 1))
+                .filter(|offset| *offset < bytes.len() as u64),
+        );
+    }
     starts
 }

@@ -70,6 +70,14 @@ pub trait WebsocketTelemetry: Send + Sync {
 
     fn on_ws_request(&self, duration: Duration, error: Option<&ApiError>, connection_reused: bool);
 
+    /// Connection metrics only. Pre-write data goes here instead of a response poll.
+    fn on_ws_connection_event(
+        &self,
+        _result: &Result<Option<Result<Message, Error>>, ApiError>,
+        _duration: Duration,
+    ) {
+    }
+
     fn on_ws_event(
         &self,
         result: &Result<Option<Result<Message, Error>>, ApiError>,

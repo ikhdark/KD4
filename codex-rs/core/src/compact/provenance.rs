@@ -13,6 +13,9 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+/// Only settled-prefix replacements can require recovery in the original order.
+pub(crate) const PREPARED_AHEAD: &str = "prepared_ahead";
+
 const PREFIX: &str = "<compaction_provenance>\n";
 const SUFFIX: &str = "\n</compaction_provenance>";
 const EVIDENCE_NOTICE: &str = "Context was compacted. The summary may omit things and is not evidence; what it leaves out is not resolved.\n";
@@ -56,6 +59,28 @@ fn digest(value: &impl Serialize) -> Result<String> {
     serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), value)
         .map_err(|error| CodexErr::Fatal(format!("failed to encode compaction source: {error}")))?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Compare the persisted items, not replay-only metadata such as tool success.
+/// A rollback can remove an old process inventory and shift a suffix item
+/// into the checkpoint's former extent.
+pub(crate) fn replacement_prefix<'a>(
+    checkpoint: &codex_protocol::protocol::CompactedItem,
+    history: &'a [ResponseItem],
+) -> Option<&'a [ResponseItem]> {
+    let prefix = history.get(..checkpoint.replacement_history.len())?;
+    if prefix.iter().find_map(provenance).as_ref() != Some(&checkpoint.provenance)
+        || digest(&prefix).ok()? != digest(&checkpoint.replacement_history).ok()?
+    {
+        return None;
+    }
+    Some(prefix)
+}
+
+pub(crate) fn source_matches(receipt: &CompactionProvenance, items: &[ResponseItem]) -> bool {
+    receipt.start_index == 0
+        && receipt.end_index_exclusive == items.len()
+        && digest(&items).is_ok_and(|hash| hash == receipt.source_sha256)
 }
 
 pub(crate) fn install(

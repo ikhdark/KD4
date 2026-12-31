@@ -225,7 +225,7 @@ async fn run_remote_compact_task_inner(
     )
     .await;
     if let Ok(Some(installed)) = &result {
-        ReliefLedger::expect_after_summary(sess, turn_context, installed.branch(), fixed_prefix.unwrap_or(0)).await;
+        ReliefLedger::expect_after_summary(sess, installed.branch(), fixed_prefix.unwrap_or(0));
     }
     if already_there {
         if matches!(result, Ok(None)) {

@@ -15,6 +15,9 @@ pub(super) fn class(binary: &str, args: &[String]) -> Class {
     if binary == "rustc" && (has(&["-V", "-vV", "-Vv", "--explain"]) || args.iter().any(|arg| arg.starts_with("--print"))) {
         return Class::Utility;
     }
+    if binary == "rustc" && has(&["--test"]) {
+        return Class::Tests;
+    }
     let checks = has(&["-fsyntax-only", "-typecheck", "/Zs", "-Zs", "--emit=metadata"])
         || args.windows(2).any(|pair| pair[0] == "--emit" && pair[1] == "metadata");
     // An object file, assembly or preprocessed source is nothing to start.

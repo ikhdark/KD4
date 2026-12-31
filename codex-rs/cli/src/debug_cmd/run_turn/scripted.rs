@@ -72,7 +72,7 @@ pub(super) fn estimated_usage(body: &Value, items: &[Value]) -> Usage {
 
 /// The catalog row of the stand-in model. Capabilities match the models in daily use.
 pub(super) fn catalog_entry(facts: &ModelFacts) -> anyhow::Result<ModelInfo> {
-    let efforts = ["low", "medium", "high", "xhigh", "max"]
+    let efforts = ["low", "medium", "high", "xhigh", "max", "persistent"]
         .map(|effort| json!({"effort": effort, "description": effort}));
     Ok(serde_json::from_value(json!({
         "slug": facts.slug,
@@ -85,6 +85,7 @@ pub(super) fn catalog_entry(facts: &ModelFacts) -> anyhow::Result<ModelInfo> {
         "availability_nux": null,
         "upgrade": null,
         "base_instructions": "",
+        "model_messages": facts.model_messages,
         "supports_reasoning_summaries": true,
         "supports_reasoning_effort_updates": true,
         "support_verbosity": true,

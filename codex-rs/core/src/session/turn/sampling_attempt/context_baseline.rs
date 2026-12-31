@@ -8,15 +8,14 @@ use crate::client_common::ResponseAttemptIdentity;
 use crate::session::session::Session;
 use crate::session::turn::sampling_admission::BoundContextAttempts;
 
-/// Runs on every response event; the first one settles `context_baseline_committed`.
+/// Called once when the response starts, before handling any accepted output.
 pub(super) async fn commit_accepted_context_baseline(
-    context_baseline_committed: &mut bool,
     attempt_identity: Option<&ResponseAttemptIdentity>,
     bound_context_attempts: &BoundContextAttempts,
     sess: &Session,
     client_session: &mut ModelClientSession,
 ) -> CodexResult<()> {
-    if !*context_baseline_committed && let Some(identity) = attempt_identity {
+    if let Some(identity) = attempt_identity {
         let context_baseline_was_bound = bound_context_attempts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -25,11 +24,8 @@ pub(super) async fn commit_accepted_context_baseline(
                 sampling_request_id == &identity.sampling_request_id
                     && physical_attempt_id == &identity.physical_attempt_id
             });
-        if !context_baseline_was_bound {
-            // Unchanged world state does not stage a context candidate. Avoid taking the
-            // session-state lock on the first response event when there is nothing to commit.
-            *context_baseline_committed = true;
-        } else {
+        // An unchanged world state stages no candidate and needs no session-state lock.
+        if context_baseline_was_bound {
             match sess
                 .commit_context_baseline_candidate(
                     &identity.sampling_request_id,
@@ -37,7 +33,7 @@ pub(super) async fn commit_accepted_context_baseline(
                 )
                 .await
             {
-                Ok(true) => *context_baseline_committed = true,
+                Ok(true) => {}
                 Ok(false) => {
                     sess.mark_context_baseline_unknown().await;
                     client_session.invalidate_incremental_history(

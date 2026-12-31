@@ -1,8 +1,11 @@
 //! Owns the stored record of which session changed which file.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use codex_apply_patch::AppliedPatchDelta;
 use codex_utils_path_uri::PathUri;
@@ -23,17 +26,16 @@ fn hash(text: &str) -> String {
 // A conservative locator for contention, uncaptured endpoints and the inputs of a run.
 // It can alias distinct Windows paths. Never use it as a replay path or proof.
 pub(super) fn key(path: &Path) -> String {
-    let canonical = std::fs::canonicalize(path)
-        .ok()
-        .or_else(|| {
-            Some(
-                std::fs::canonicalize(path.parent()?)
-                    .ok()?
-                    .join(path.file_name()?),
-            )
+    // A deleted file can have lost its folder as well.
+    let canonical = path.ancestors().find_map(|folder| {
+        let real = std::fs::canonicalize(folder).ok()?;
+        Some(match path.strip_prefix(folder) {
+            Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+            _ => real,
         })
-        .unwrap_or_else(|| path.to_owned());
+    });
     canonical
+        .unwrap_or_else(|| path.to_owned())
         .to_string_lossy()
         .replace('/', "\\")
         .to_lowercase()
@@ -124,6 +126,149 @@ pub(super) async fn edits_after(home: &Path, position: i64) -> Vec<Edit> {
     rows.into_iter().filter_map(|(seq, key, endpoint, owner, before)| {
         let path = PathUri::parse(&endpoint).ok()?.to_abs_path().ok()?.to_path_buf();
         Some(Edit { seq, key, path, owner, before })
+    }).collect()
+}
+
+/// The hash of a file's content. None where there is no file.
+pub(crate) type Content = Option<String>;
+
+/// More edits of one file than other sessions make while this one works on it.
+const MAX_CHAIN: i64 = 64;
+const CHAIN_LIMIT: Duration = Duration::from_secs(1);
+/// The record counts whole seconds, so an edit can be this much younger than its time says.
+const STAMP_STEP: Duration = Duration::from_secs(1);
+
+/// The last edit of a file, as the session that made it knows it itself.
+#[derive(Debug)]
+pub(crate) struct OwnEdit {
+    pub(crate) content: Content,
+    pub(crate) at: SystemTime,
+}
+
+/// What this session left of a file that others changed after it.
+#[derive(Debug)]
+pub(crate) struct Left {
+    pub(crate) content: Content,
+    /// A time at which this session was done with it.
+    pub(crate) done: SystemTime,
+    /// Nobody else changed it before this time.
+    pub(crate) until: SystemTime,
+}
+
+/// Who left a file in one of its states, by an unbroken chain of recorded edits.
+#[derive(Debug)]
+enum LeftBy {
+    /// Only other sessions, since it held the earlier content. That ended no earlier than this.
+    Others(SystemTime),
+    /// Other sessions, on top of an edit of this one.
+    OthersAfterOwn(Left),
+    /// This session, or an edit that nobody recorded.
+    Unknown,
+}
+
+/// One state of a file.
+struct State {
+    path: PathBuf,
+    content: Content,
+    /// An earlier content, at which the search for who changed it can end, and when an edit left that,
+    /// if it is known.
+    since: Option<(Content, Option<SystemTime>)>,
+}
+
+fn time(stamp: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(stamp.max(0).cast_unsigned())
+}
+
+/// Agents name the thread of their session, `root`, as their parent. `stored_at` is the second in which
+/// the state was stored, and edits after that say nothing about it. Without it the state is the one on
+/// disk: if the newest edit did not leave that, nobody recorded who did.
+async fn left_by(db: &SqlitePool, root: &str, state: &State, stored_at: Option<i64>) -> sqlx::Result<LeftBy> {
+    let rows = sqlx::query_as::<_, (String, Option<String>, Content, Content, i64, Option<String>)>(
+        "SELECT owner,parent,pre,post,stamp,endpoint FROM mutations WHERE path=? ORDER BY seq DESC LIMIT ?",
+    )
+    .bind(key(&state.path))
+    .bind(MAX_CHAIN)
+    .fetch_all(db)
+    .await?;
+    let is_later = |stamp: i64, after: &Content| {
+        stored_at.is_some_and(|stored| stamp > stored || stamp == stored && *after != state.content)
+    };
+    let mut rows = rows.into_iter().skip_while(|(_, _, _, after, stamp, _)| is_later(*stamp, after)).peekable();
+    let mut content = state.content.clone();
+    let mut until = None;
+    while let Some((owner, parent, before, after, stamp, endpoint)) = rows.next() {
+        // An endpoint that was not captured cannot continue the chain.
+        if endpoint.is_none() || after != content {
+            break;
+        }
+        if owner == root || parent.as_deref() == Some(root) {
+            let Some(until) = until else { break };
+            return Ok(LeftBy::OthersAfterOwn(Left { content, done: time(stamp) + STAMP_STEP, until }));
+        }
+        let since = time(stamp);
+        (content, until) = (before, Some(since));
+        // The same content can also have come back, after somebody had changed what the edit left.
+        let is_reached = state.since.as_ref().is_some_and(|(earlier, at)| {
+            let older = rows.peek().map(|(.., stamp, _)| time(*stamp));
+            *earlier == content && at.is_none_or(|at| older.is_none_or(|older| older <= at))
+        });
+        if is_reached {
+            return Ok(LeftBy::Others(since));
+        }
+    }
+    Ok(LeftBy::Unknown)
+}
+
+/// If the record does not answer in time, nothing is known about any of the files.
+async fn all_left_by(home: &Path, root: &str, files: Vec<State>, stored_at: Option<i64>) -> Vec<(PathBuf, LeftBy)> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let find = async {
+        let Some(db) = reader(home).await else { return Vec::new() };
+        let mut found = Vec::new();
+        for state in files {
+            let by = left_by(&db, root, &state, stored_at).await;
+            found.extend(by.ok().map(|by| (state.path, by)));
+        }
+        found
+    };
+    tokio::time::timeout(CHAIN_LIMIT, find).await.unwrap_or_default()
+}
+
+/// Those of the files that only other sessions have changed between the two contents, of which the later
+/// one is on disk or was stored in that second. Without a full record, a file stays with the session
+/// that asks.
+pub(crate) async fn changed_by_others(
+    home: &Path, root: &str, files: Vec<(PathBuf, Content, Content)>, stored_at: Option<i64>,
+) -> BTreeSet<PathBuf> {
+    let files = files.into_iter().map(|(path, before, content)| State { path, content, since: Some((before, None)) }).collect();
+    let found = all_left_by(home, root, files, stored_at).await.into_iter();
+    found.filter(|(_, by)| matches!(by, LeftBy::Others(_))).map(|(path, _)| path).collect()
+}
+
+/// Those of the files, as they are now, that other sessions changed after this one had. Each comes with
+/// the last edit that this session itself knows of, which the record can lack.
+pub(crate) async fn changed_later_by_others(
+    home: &Path, root: &str, files: Vec<(PathBuf, Content, Option<OwnEdit>)>,
+) -> BTreeMap<PathBuf, Left> {
+    let mut known = BTreeMap::new();
+    let files = files.into_iter().map(|(path, content, last)| {
+        let since = last.as_ref().map(|last| (last.content.clone(), Some(last.at)));
+        known.extend(last.map(|last| (path.clone(), last)));
+        State { path, content, since }
+    }).collect();
+    let found = all_left_by(home, root, files, /*stored_at*/ None).await.into_iter();
+    found.filter_map(|(path, by)| {
+        let left = match by {
+            LeftBy::Others(until) => {
+                let OwnEdit { content, at } = known.remove(&path)?;
+                Left { content, done: at, until }
+            }
+            LeftBy::OthersAfterOwn(left) => left,
+            LeftBy::Unknown => return None,
+        };
+        Some((path, left))
     }).collect()
 }
 

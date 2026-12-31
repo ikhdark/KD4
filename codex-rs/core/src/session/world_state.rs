@@ -8,7 +8,10 @@ use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::EnvironmentTimeState;
 use crate::context::world_state::EnvironmentsState;
+use crate::context::world_state::PersistentModeState;
+use crate::context::world_state::PersistentTurnBudgetState;
 use crate::context::world_state::PluginsInstructionsState;
+use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::SubagentsState;
 use crate::context::world_state::WorldState;
 use codex_conversation::context::world_state::EnvironmentState;
@@ -32,12 +35,19 @@ impl Session {
 
         // Capture uses the same local baseline as rendering. A staged context
         // is already in history even when no provider attempt has accepted it.
-        let previous_world_state = {
+        let (previous_world_state, recover_persistent, recover_budget) = {
             let state = self.state.lock().await;
-            state
-                .pending_context_baseline_ref()
+            let previous = state.pending_context_baseline_ref()
                 .map(|candidate| candidate.world_state_snapshot.clone())
-                .or_else(|| state.history.world_state_baseline())
+                .or_else(|| state.history.world_state_baseline());
+            // A fork or interrupted append may retain the messages without their snapshot.
+            // Only inspect retained context for retractions when the baseline is missing.
+            let history = state.history.raw_items();
+            let recover_mode = previous.is_none()
+                && PersistentModeState(String::new()).needs_full_history_retraction(history);
+            let recover_budget = previous.is_none()
+                && PersistentTurnBudgetState::default().needs_full_history_retraction(history);
+            (previous, recover_mode, recover_budget)
         };
         let recovered_agents =
             if step_context.agents_md_freshness != crate::agents_md::AgentsMdFreshness::Refreshed {
@@ -99,6 +109,22 @@ impl Session {
                 turn_context.model_info.include_plugin_usage_instructions
                     && step_context.mcp.plugins_available(),
             ));
+        }
+        if turn_context.persistent() {
+            world_state.add_section(turn_context.persistent_guidance());
+        } else if recover_persistent || tracked(PersistentModeState::ID) {
+            world_state.add_section(PersistentModeState(String::new()));
+        }
+        if let Some(budget) = turn_context.persistent_turn_budget()
+            && let Some(deadline) = turn_context.persistent_deadline(budget).await
+        {
+            world_state.add_section(PersistentTurnBudgetState::new(
+                &turn_context.sub_id, budget, &deadline,
+            ));
+        } else if !turn_context.session_source.is_non_root_agent()
+            && (recover_budget || tracked(PersistentTurnBudgetState::ID))
+        {
+            world_state.add_section(PersistentTurnBudgetState::default());
         }
         world_state
     }

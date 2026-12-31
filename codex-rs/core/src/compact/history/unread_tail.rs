@@ -46,7 +46,7 @@ pub(in crate::compact) fn source_observations(
     items: &[ResponseItem],
     window_start: usize,
     projected_items: &[ResponseItem],
-) -> Vec<ResponseItem> {
+) -> Vec<(usize, ResponseItem)> {
     // Expired advice is developer-only: it cannot change call pairing, model
     // boundaries, or summary identity. Select in the source index space before
     // cloning, then apply the history owner's exact advice-retention predicate.
@@ -78,7 +78,7 @@ pub(in crate::compact) fn source_observations(
                     || (*index >= window_start
                         && matches!(item, ResponseItem::Message { role, .. } if role == "assistant")))
         })
-        .map(|(_, item)| item.clone())
+        .map(|(index, item)| (index, item.clone()))
         .collect()
 }
 

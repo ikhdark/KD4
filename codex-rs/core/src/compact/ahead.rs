@@ -17,6 +17,8 @@
 //! the replaced history is kept. If the provider refuses, the turn compacts that
 //! history in the usual order and goes on, and this process stops starting early.
 
+mod order;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -64,26 +66,14 @@ static ORDER_REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// The early checkpoint of the running turn. Dropping it stops the request.
 #[derive(Default)]
-pub(crate) struct AheadCompaction(State);
+pub(crate) struct AheadCompaction(Option<Box<RunningAttempt>>);
 
 /// A finished checkpoint that applied to the history when it was taken.
 pub(crate) struct ReadyCheckpoint(pub(super) Box<RemoteCompactV2Attempt>);
 
-#[derive(Default)]
-enum State {
-    #[default]
-    Idle,
-    Running(Box<RunningAttempt>),
-    /// This window had its attempt.
-    Spent {
-        window_id: String,
-    },
-}
-
 struct RunningAttempt {
     checkpoint: oneshot::Receiver<Box<RemoteCompactV2Attempt>>,
     started: Instant,
-    window_id: String,
     /// Must still hold when the checkpoint goes in, like the history.
     settings: ThreadConfigSnapshot,
     _stop_on_drop: DropGuard,
@@ -132,11 +122,9 @@ impl Unused {
 
 impl AheadCompaction {
     /// Whether this window can still get an early attempt.
-    pub(crate) async fn can_start(&self, sess: &Session) -> bool {
-        match &self.0 {
-            State::Idle => {}
-            State::Spent { window_id } if *window_id != sess.current_window_id().await => {}
-            State::Running(_) | State::Spent { .. } => return false,
+    pub(crate) fn can_start(&self, sess: &Session) -> bool {
+        if self.is_running() {
+            return false;
         }
         if ORDER_REFUSED.load(Ordering::Relaxed) {
             return false;
@@ -157,12 +145,13 @@ impl AheadCompaction {
         client_session: &ModelClientSession,
         tool_router: &Arc<ToolRouter>,
     ) {
-        if !self.can_start(sess).await {
+        if !self.can_start(sess) {
             return;
         }
-        let window_id = sess.current_window_id().await;
         let settings = sess.thread_config_snapshot().await;
-        let snapshot = sess.clone_history().await;
+        let Some(snapshot) = sess.claim_ahead_snapshot().await else {
+            return;
+        };
         let timing = step_context.turn.open_request_beside_turn();
         let (sent, checkpoint) = oneshot::channel();
         let mut stop_on_drop = None;
@@ -211,29 +200,21 @@ impl AheadCompaction {
             }
         })
         .await;
-        self.0 = match stop_on_drop {
-            Some(stop_on_drop) => State::Running(Box::new(RunningAttempt {
-                checkpoint,
-                started: Instant::now(),
-                window_id,
-                settings,
-                _stop_on_drop: stop_on_drop,
-            })),
-            None => State::Spent { window_id },
-        };
+        self.0 = stop_on_drop.map(|guard| Box::new(RunningAttempt {
+            checkpoint,
+            started: Instant::now(),
+            settings,
+            _stop_on_drop: guard,
+        }));
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        matches!(self.0, State::Running(_))
+        self.0.is_some()
     }
 
-    /// Stop and forget the attempt. The window's next compaction asks anew.
+    /// Stop the request without reopening the window's early attempt.
     pub(crate) fn abandon(&mut self) {
-        if let State::Running(running) = &self.0 {
-            self.0 = State::Spent {
-                window_id: running.window_id.clone(),
-            };
-        }
+        self.0 = None;
     }
 
     /// The finished checkpoint, if there is one that still applies.
@@ -242,7 +223,7 @@ impl AheadCompaction {
         sess: &Session,
         turn_context: &TurnContext,
     ) -> Option<ReadyCheckpoint> {
-        let State::Running(running) = &mut self.0 else {
+        let Some(running) = &mut self.0 else {
             return None;
         };
         let arrived = match running.checkpoint.try_recv() {
@@ -259,7 +240,7 @@ impl AheadCompaction {
         turn_context: &TurnContext,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<Option<ReadyCheckpoint>> {
-        let State::Running(running) = &mut self.0 else {
+        let Some(running) = &mut self.0 else {
             return Ok(None);
         };
         let deadline = running.started + LONGEST_ATTEMPT;
@@ -281,15 +262,10 @@ impl AheadCompaction {
         turn_context: &TurnContext,
         arrived: Result<Box<RemoteCompactV2Attempt>, Unused>,
     ) -> Option<ReadyCheckpoint> {
-        let State::Running(attempt) = std::mem::take(&mut self.0) else {
+        let Some(attempt) = self.0.take() else {
             unreachable!("only a running attempt can arrive");
         };
-        let RunningAttempt {
-            window_id,
-            settings,
-            ..
-        } = *attempt;
-        self.0 = State::Spent { window_id };
+        let RunningAttempt { settings, .. } = *attempt;
         let unused = match arrived {
             Err(unused) => unused,
             Ok(attempt) if sess.latest_dispatched_account().await != attempt.account => {
@@ -340,10 +316,23 @@ pub(crate) fn replaced(sess: &Session) {
         .remove::<Unconfirmed>();
 }
 
+/// Replay changes the prompt even on rollback. A refusal in the displaced
+/// history must not turn a later answer into a process-wide order verdict.
+pub(crate) fn reconstructed(sess: &Session, pending: Option<(ContextManager, ContextManager)>) {
+    sess.services.session_extension_data.remove::<Refused>();
+    match pending {
+        Some((before, checkpoint)) => installed(sess, before, checkpoint),
+        None => replaced(sess),
+    }
+}
+
 /// The provider answered to the live history.
 pub(crate) fn confirm(sess: &Session) {
-    replaced(sess);
-    if sess.services.session_extension_data.remove::<Refused>().is_some() {
+    let marks = &sess.services.session_extension_data;
+    // If recovery stopped before the replacement committed, this answer
+    // accepted the early order itself, not its replacement.
+    let early = marks.remove::<Unconfirmed>();
+    if marks.remove::<Refused>().is_some() && early.is_none() {
         ORDER_REFUSED.store(true, Ordering::Relaxed);
     }
 }
@@ -358,18 +347,13 @@ pub(super) async fn unconfirmed(sess: &Session) -> Option<Arc<Unconfirmed>> {
 /// Whether the provider refused a request because of an early checkpoint. The
 /// next compaction then replaces it, made from the history before it.
 pub(crate) async fn refused(sess: &Session, turn_context: &TurnContext, error: &CodexErr) -> bool {
-    let error = match error {
-        CodexErr::TerminalResponse { source, .. } => source.as_ref(),
-        error => error,
-    };
-    let (CodexErr::InvalidRequest(reason) | CodexErr::ProviderFailure { message: reason, .. }) = error
-    else {
+    // Another failure is not confirmation of a previous recovery.
+    let marks = &sess.services.session_extension_data;
+    marks.remove::<Refused>();
+    let Some(reason) = order::refusal_reason(error) else {
         return false;
     };
-    let marks = &sess.services.session_extension_data;
     if unconfirmed(sess).await.is_none() {
-        // Refused again in the usual order, so the reason lies elsewhere.
-        marks.remove::<Refused>();
         return false;
     }
     marks.insert(Refused);

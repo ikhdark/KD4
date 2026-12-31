@@ -110,11 +110,14 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     };
     if needs_follow_up
         && !next_request_is_tool_free
+        // A prepared summary gets the first opportunity below. Don't
+        // proactively rewrite its snapshot while waiting for it.
+        && !ahead.is_running()
         && token_status.as_ref().is_some_and(|status| !status.token_limit_reached)
         && retire_consumed_tool_outputs_before_limit(
             sess.as_ref(),
             turn_context.as_ref(),
-            client_session.effective_history().map(Arc::as_ref),
+            client_session,
             cache_warm == Some(false),
             request_signals.cell_output_starved(),
             cancellation_token,

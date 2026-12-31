@@ -75,13 +75,7 @@ impl ResponseEvent {
     }
 }
 
-/// Serialized logical charge plus otherwise-hidden retained reasoning content.
+/// Charge the retained item once. Only the provider projection omits text-only reasoning.
 pub fn response_item_payload_bytes(item: &codex_protocol::models::ResponseItem) -> usize {
-    let retained_content = match item {
-        codex_protocol::models::ResponseItem::Reasoning { content: Some(parts), .. }
-            if !parts.iter().any(|part| matches!(part,
-                codex_protocol::models::ReasoningItemContent::ReasoningText { .. })) => encoded_bytes(parts),
-        _ => 0,
-    };
-    encoded_bytes(item).saturating_add(retained_content)
+    encoded_bytes(item)
 }

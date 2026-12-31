@@ -281,6 +281,19 @@ impl SessionState {
             .server_observed_prefill_input_tokens()
     }
 
+    pub(crate) fn ahead_attempted(&self) -> bool {
+        self.auto_compact_window.ahead_attempted
+    }
+
+    /// Claim the window and its history under the same session lock.
+    pub(crate) fn claim_ahead_snapshot(&mut self) -> Option<ContextManager> {
+        if self.ahead_attempted() {
+            return None;
+        }
+        self.auto_compact_window.ahead_attempted = true;
+        Some(self.clone_history())
+    }
+
     pub(crate) fn auto_compact_window_number(&self) -> u64 {
         self.auto_compact_window.window_number()
     }

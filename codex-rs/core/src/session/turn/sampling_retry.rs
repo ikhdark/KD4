@@ -277,6 +277,14 @@ pub(super) fn run_sampling_request<'a>(
                 }));
             if !proven_not_sent && dispatch_after.is_some() && dispatch_after != dispatch_before {
                 prompt.soft_limit_waiver = false;
+                // A cancelled or interrupted dispatch can have uploaded the
+                // prompt even when no response event made it back. A refusal
+                // known to have done no work leaves the prediction pending.
+                if !attempt_progress.response_started
+                    && !matches!(&attempt_result, Err(err) if err.is_overload_refusal())
+                {
+                    drop(super::ReliefLedger::of(&sess).claim_prediction());
+                }
             }
             // Rejections can carry quota headers before a stream is returned.
             // Bind those updates to the account used by this physical dispatch too.

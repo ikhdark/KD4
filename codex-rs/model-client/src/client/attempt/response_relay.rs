@@ -142,8 +142,7 @@ where
                 let mut event: codex_api::response_event_channel::ChargedResponseEvent<ApiError> = event.into();
                 if let Ok(event) = event.event() {
                     output_started |= event.advances_model_response();
-                    response_accepted |=
-                        output_started || matches!(event, ResponseEvent::Created { .. });
+                    response_accepted = response_accepted || event.confirms_request_acceptance();
                 }
                 if let Ok(ResponseEvent::OutputItemAdded(item)) = event.event()
                     && let ResponseItem::FunctionCall { call_id, .. }

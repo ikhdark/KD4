@@ -101,14 +101,14 @@ pub(super) async fn prepared_prompt_admission(
     }
 }
 
-/// Admit an immutable prepared input.
+/// Admit the immutable input and return its full pre-dispatch forecast.
 pub(super) async fn admit_prepared_prompt(
     sess: &Session,
     turn: &TurnContext,
     prompt: &Prompt,
     computed_admission: Option<PreparedPromptAdmission>,
     terminal_read_projection: bool,
-) -> CodexResult<()> {
+) -> CodexResult<i64> {
     if !turn.model_info
         .input_modalities
         .contains(&codex_protocol::openai_models::InputModality::Image)
@@ -155,7 +155,7 @@ pub(super) async fn admit_prepared_prompt(
         });
         return Err(CodexErr::ContextWindowExceeded);
     }
-    Ok(())
+    Ok(admission.calibrated.total_tokens)
 }
 
 /// A prompt that sampling admission refused before dispatch, so the provider

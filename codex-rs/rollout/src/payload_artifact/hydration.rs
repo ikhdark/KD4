@@ -1,3 +1,4 @@
+//! Hydrate authenticated rollout payloads for diagnostic reads and append preflight.
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -5,10 +6,11 @@ use std::time::Instant;
 
 use super::KIND;
 use super::MAX_PAYLOAD_BYTES;
+use super::PayloadLayout;
 use super::digest;
 use super::enroll_payload_path_for_sync;
 use super::may_be_reference;
-use super::objects;
+use super::payload_layout;
 use super::plain_replay;
 use super::read_object;
 use super::replay_chunks;
@@ -83,7 +85,9 @@ fn read_payload(
 
 fn read_payload_bytes(directory: &Path, sha256: &str, bytes: u64) -> io::Result<Vec<u8>> {
     let path = directory.join(format!("{sha256}.json"));
-    read_object(&path, bytes)
+    let mut payload = Vec::new();
+    read_object(&path, bytes, &mut payload)?;
+    Ok(payload)
 }
 
 pub(crate) fn hydrate_line(path: &Path, line: String) -> io::Result<String> {
@@ -121,13 +125,13 @@ pub(super) fn read_authenticated_payload(
         )));
     }
     let directory = root(path);
-    let objects = objects(&directory, &reference["payload"])?;
+    let PayloadLayout { objects, blocks } = payload_layout(&directory, &reference["payload"])?;
     if max_bytes < u64::MAX && objects.iter().map(|(_, size)| size).sum::<u64>() > max_bytes {
         return Err(io::Error::other(
             "stored rollout payload exceeds byte limit",
         ));
     }
-    let payload = if let Some(blocks) = replay_chunks::manifest(&reference["payload"])? {
+    let payload = if let Some(blocks) = blocks {
         let data = time_append_stage(timing.as_deref_mut().map(|t| &mut t.read), || {
             replay_chunks::read(&directory, &blocks, bytes)
         })?;
@@ -172,37 +176,62 @@ pub(crate) fn hydrate_record(
     }
     let AuthenticatedPayload { payload, objects } =
         read_authenticated_payload(path, &reference, u64::MAX, timing.as_deref_mut())?;
-    // Keep large nested bodies as borrowed JSON. Materializing a diagnostic
-    // snapshot here only to serialize it for the canonical decoder duplicates
-    // its entire object tree on every history read and cold resume.
-    if !enroll && reference["payload"]["item_type"] == "context_replay"
-        && payload.windows(replay_wire_splice::KEY.len()).any(|window| window == replay_wire_splice::KEY.as_bytes())
-    {
-        let mut item: serde_json::Value = serde_json::from_slice(&payload)?;
-        if item.pointer("/payload/capture/transport_request_splice_v1").is_some() {
-            check_payload_type(&item["type"], &reference["payload"]["item_type"])?;
-            replay_wire_splice::expand(&mut item, u64::MAX)?;
-            item["timestamp"] = reference["timestamp"].take();
-            item["format_version"] = reference["format_version"].take();
-            if decode_value {
-                return Ok(HydratedRecord::Parsed(item));
-            }
-            return Ok(HydratedRecord::Text(serde_json::to_string(&item)?));
-        }
-    }
+    // Typed readers need the tree anyway. Check the parsed capture first, not
+    // every byte of a request that might quote the storage key. Keep the old
+    // literal marker rule for escaped keys, parse errors and text-only reads.
+    let replay = !enroll && reference["payload"]["item_type"] == "context_replay";
+    let canonical_replay = decode_value
+        && replay
+        && reference["timestamp"].is_string()
+        && reference["format_version"].is_u64()
+        && payload.starts_with(br#"{"type":"context_replay","#);
+    let mentions_splice = || {
+        let key = replay_wire_splice::KEY.as_bytes();
+        payload.windows(key.len()).any(|window| window == key)
+    };
     let mut projected_plain_replay = false;
-    let append_value = decode_value.then(|| {
-        time_append_stage(timing.as_mut().map(|t| &mut t.parse), || {
-            if enroll
-                && reference["payload"]["item_type"].as_str() == Some("context_replay")
+    let append_value = if replay && (canonical_replay || mentions_splice()) {
+        match serde_json::from_slice::<serde_json::Value>(&payload) {
+            Ok(mut item)
+                if item["payload"]["capture"].get(replay_wire_splice::KEY).is_some()
+                    && (!canonical_replay || mentions_splice()) =>
+            {
+                check_payload_type(&item["type"], &reference["payload"]["item_type"])?;
+                replay_wire_splice::expand(&mut item, u64::MAX)?;
+                item["timestamp"] = reference["timestamp"].take();
+                item["format_version"] = reference["format_version"].take();
+                if canonical_replay
+                    && item.as_object().is_some_and(|fields| fields.len() == 4)
+                    && item["payload"]["capture"].as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .next()
+                            .is_none_or(|key| !key.starts_with("$serde_json::private::"))
+                    })
+                {
+                    return Ok(HydratedRecord::Parsed(item));
+                }
+                return Ok(HydratedRecord::Text(serde_json::to_string(&item)?));
+            }
+            Err(error) if !canonical_replay || mentions_splice() => return Err(error.into()),
+            // A reserved first key can deserialize to a different object.
+            // Only reuse a regular writer envelope on the diagnostic path.
+            parsed if canonical_replay => Some(parsed),
+            _ => None,
+        }
+    } else if decode_value && enroll {
+        Some(time_append_stage(timing.as_mut().map(|t| &mut t.parse), || {
+            if reference["payload"]["item_type"].as_str() == Some("context_replay")
                 && let Some(projected) = plain_replay::try_project(&line, &payload)
             {
                 projected_plain_replay = true;
                 return Ok(projected);
             }
             serde_json::from_slice(&payload)
-        })
-    });
+        }))
+    } else {
+        None
+    };
     if let Some(timing) = timing.as_mut() {
         timing.plain_replay_projected += usize::from(projected_plain_replay);
     }

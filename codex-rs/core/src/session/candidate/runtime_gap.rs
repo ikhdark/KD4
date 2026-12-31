@@ -146,6 +146,7 @@ fn miss(command: &str, reason: Miss) -> String {
         Miss::NotBuilt => format!("`{command}` ran nothing, because its build failed."),
         Miss::Unused => format!("`{command}` was started, but nothing used it and it gave no result."),
         Miss::NoBrowser => format!("`{command}` only handed them out. The code of a page has to run in a browser."),
+        Miss::Unreferenced => format!("`{command}` was built with them, but nothing in it refers to their library, so it ran none of their code."),
         Miss::Unseen => format!("It is not visible that `{command}` used them. {DIRECT_ROUTE}"),
     }
 }

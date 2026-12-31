@@ -118,13 +118,15 @@ pub const TYPED_READ_ONLY: &str =
 
 pub const TYPED_RECEIPT_LIFECYCLE: &str = r#"`read_scope` names your primary inputs, not a limit on reading. `write_scope` and `prohibited_changes` limit changes; an empty `write_scope` is read-only.
 On initial launch, work from the supplied task capsule. Do not call agent_task/get just to reconfirm it.
-Before you act on a follow-up, read your current attempt and contract with agent_task/get using empty arguments; the first message may describe an earlier one.
+An ordinary message during the current attempt does not by itself require a lookup.
+Before acting on a follow-up or correction, or if the attempt or contract is uncertain, read both with agent_task/get using empty arguments; the first message may describe an earlier attempt.
 Submit agent_task/submit_receipt before your final answer; prose cannot seal the assignment.
 Root may see only its fields, so include the outcome, material gaps, failed runs, what has not run and any failed or unperformed checks.
 List every concrete follow-up in `next_action`, separating ready work from steps that wait.
 For each report_only pass give the outcome, inputs and raw result or locator in criterion_results.evidence.
 On read-only reports, use native file reads for individual read_scope files and every cited path:line or path:line-range. Directory scopes do not require reading every file.
 Cite from the repository root or working directory; use absolute paths across repositories and backticks around paths with spaces.
+A byte_ranges read is not a snapshot. If a required source only supports ranges, report needs_main with the evidence and coverage gap rather than repeating the read.
 Directory-only reports need a successful read, inspection or command result. Read coverage is not acceptance.
 If the host forces a tool-free final answer, report exact coverage, unfinished work, unread ranges and blockers there instead."#;
 

@@ -345,6 +345,14 @@ impl WebsocketTelemetry for ApiTelemetry {
                 "websocket response observation"
             );
         }
+        self.on_ws_connection_event(result, duration);
+    }
+
+    fn on_ws_connection_event(
+        &self,
+        result: &Result<Option<Result<Message, Error>>, ApiError>,
+        duration: Duration,
+    ) {
         self.session_telemetry
             .record_websocket_event_with_transport(
                 result,

@@ -107,7 +107,7 @@ impl ThreadHistoryBuilder {
         }
         turn.completed_at = payload.completed_at;
         turn.duration_ms = payload.duration_ms;
-        turn.timing = (!self.omit_page_payloads)
+        turn.timing = (!self.omit_page_payloads && !self.omit_view_timing)
             .then(|| payload.timing.as_deref().cloned())
             .flatten();
         turn.surfaced_result = None;
@@ -168,7 +168,7 @@ impl ThreadHistoryBuilder {
         turn.error = error.flatten();
         turn.completed_at = payload.completed_at;
         turn.duration_ms = payload.duration_ms;
-        turn.timing = (!self.omit_page_payloads)
+        turn.timing = (!self.omit_page_payloads && !self.omit_view_timing)
             .then(|| payload.timing.as_deref().cloned())
             .flatten();
         turn.surfaced_result = (!self.omit_page_payloads)

@@ -26,29 +26,6 @@ pub(super) fn project_retirement_checkpoint(
     projected
 }
 
-/// Where a rewrite first differs from the history sent before it.
-pub(super) struct RetirementRewriteCost {
-    total_tokens: u64,
-    suffix_tokens: u64,
-}
-
-impl RetirementRewriteCost {
-    pub(super) fn measure(history: &ContextManager, projected: &ContextManager, turn: &TurnContext) -> Self {
-        let (total_tokens, suffix_tokens) =
-            history.retirement_sampling_rewrite(projected, &turn.model_info.input_modalities);
-        Self { total_tokens, suffix_tokens }
-    }
-
-    /// Share of the rewritten history that still equals the previous one.
-    /// Whether the provider still has it cached is for the relief ledger.
-    pub(super) fn shared_fraction(&self) -> f64 {
-        if self.total_tokens == 0 {
-            return 0.0;
-        }
-        1.0 - self.suffix_tokens as f64 / self.total_tokens as f64
-    }
-}
-
 /// Discounting a retirement marks context usage as estimated. The next active
 /// check then prices the whole rewritten history, not the provider's previous
 /// total minus local savings. Keep that check in addition to the trigger.

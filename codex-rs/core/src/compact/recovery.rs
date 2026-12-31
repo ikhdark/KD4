@@ -101,8 +101,11 @@ const ARCHIVE_SCOPE: &str = concat!(
     "Omission from the summary does not resolve a requirement. ",
     "Recover only missing details needed for current work; do not rerun producers or redo settled work.",
 );
-const ARCHIVED_SOURCE: &str =
-    "Exact messages are under /items; assistant and tool observations and interruption notices are under /summarized_items.";
+const ARCHIVED_SOURCE: &str = concat!(
+    "Exact messages: /items. For archived assistant messages, tool results and interruptions, ",
+    "look up /summary_index/<source index> first, then /summarized_items/<returned number>. ",
+    "Unarchived positions have no entry.",
+);
 const OMITTED_MATERIAL: &str = concat!(
     "Use read_tool_output with this artifact_id and a json_pointer under /items for needed omitted material. ",
     "Do not rerun producers or ask the user to repeat input available here.",
@@ -282,7 +285,7 @@ async fn persist_compaction_recovery(
 
 fn compaction_text_recovery_with_source(
     items: Vec<ResponseItem>,
-    summarized_items: &[ResponseItem],
+    summarized_items: &[(usize, ResponseItem)],
     overflow_omissions: Vec<serde_json::Value>,
     unsettled_tools: Option<serde_json::Value>,
 ) -> CanonicalToolResult {
@@ -300,12 +303,16 @@ fn compaction_text_recovery_with_source(
         // Exclude private reasoning. Public assistant conclusions and tool
         // observations remain exact, including qualifications omitted by the
         // generated handoff.
-        value["summarized_items"] = serde_json::json!(
-            summarized_items
-                .iter()
-                .filter(|item| !matches!(item, ResponseItem::Reasoning { .. }))
-                .collect::<Vec<_>>()
-        );
+        let mut archive = Vec::with_capacity(summarized_items.len());
+        let mut index = serde_json::Map::new();
+        for (position, item) in summarized_items {
+            if !matches!(item, ResponseItem::Reasoning { .. }) {
+                index.insert(position.to_string(), archive.len().into());
+                archive.push(item);
+            }
+        }
+        value["summarized_items"] = serde_json::json!(archive);
+        value["summary_index"] = index.into();
         value["summary_is_lossless"] = false.into();
         value["instruction"] = format!("{ARCHIVE_SCOPE} {ARCHIVED_SOURCE}").into();
     }

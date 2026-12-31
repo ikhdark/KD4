@@ -299,7 +299,10 @@ impl RolloutRecorder {
         let invalid_pair = || IoError::new(ErrorKind::InvalidData,
             "incomplete or inconsistent compaction checkpoint/context pair; cannot resume");
         while let Some(record) = reader
-            .next_record(enroll_dependencies, timing.as_mut().map(|t| &mut t.payload))
+            .next_record(
+                enroll_dependencies || !exclude_context_replay,
+                timing.as_mut().map(|t| &mut t.payload),
+            )
             .await?
         {
             if matches!(&record, HydratedRecord::Text(line) if line.trim().is_empty()) {

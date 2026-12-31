@@ -1,3 +1,5 @@
+//! Projects persisted rollout items into turns and initial history pages.
+
 use super::ItemLocation;
 use super::ThreadHistoryBuilder;
 use codex_app_server_protocol_types::ThreadItem;
@@ -12,14 +14,14 @@ pub fn build_turns_from_rollout_items(items: &[RolloutItem]) -> Vec<Turn> {
     build_turns_from_rollout_items_with_items_view(items, TurnItemsView::Full)
 }
 
-/// Replay the same structural history while omitting tool payloads that this view cannot return.
+/// Replay structural history without cloning item payloads or timing excluded by this view.
 /// Item slots remain present until replay finishes: rollback and late scoped
 /// updates depend on their identities and positions.
 pub fn build_turns_from_rollout_items_with_items_view<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     items_view: TurnItemsView,
 ) -> Vec<Turn> {
-    build_turns_from_rollout_items_with_observer(items, items_view, |_, _, _| {})
+    build_rollout_turn_window(items, items_view, None, |length| 0..length).0
 }
 
 /// Observe the structural replay before and after each item, while its exact
@@ -27,9 +29,9 @@ pub fn build_turns_from_rollout_items_with_items_view<'a>(
 pub fn build_turns_from_rollout_items_with_observer<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     items_view: TurnItemsView,
-    observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
+    mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
 ) -> Vec<Turn> {
-    build_rollout_turn_window(items, items_view, observe, |length| 0..length).0
+    build_rollout_turn_window(items, items_view, Some(&mut observe), |length| 0..length).0
 }
 
 /// Select the initial page before hydrating retained item payloads.
@@ -49,7 +51,7 @@ pub fn build_first_turns_page_from_rollout_items<'a>(
     let (mut turns, total) = if items_view == TurnItemsView::Full {
         build_full_rollout_page(items, window)?
     } else {
-        let (turns, total, identity) = build_rollout_turn_window(items, items_view, |_, _, _| {}, window);
+        let (turns, total, identity) = build_rollout_turn_window(items, items_view, None, window);
         identity?;
         (turns, total)
     };
@@ -107,17 +109,23 @@ fn build_full_rollout_page<'a>(
 fn build_rollout_turn_window<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     items_view: TurnItemsView,
-    mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
+    mut observe: Option<&mut dyn FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool)>,
     window: impl FnOnce(usize) -> std::ops::Range<usize>,
 ) -> (Vec<Turn>, usize, std::io::Result<()>) {
     let mut builder = ThreadHistoryBuilder::new();
     builder.omit_tool_payloads = items_view != TurnItemsView::Full;
+    // An observer can read active_turn_snapshot before we strip view-only fields.
+    builder.omit_view_timing = observe.is_none() && items_view != TurnItemsView::Full;
     builder.capture_summary_sources = items_view == TurnItemsView::Summary;
     let mut message_sources = HashMap::new();
     for item in items {
-        observe(&builder, item, /*applied*/ false);
+        if let Some(observe) = &mut observe {
+            observe(&builder, item, /*applied*/ false);
+        }
         builder.handle_rollout_item(item);
-        observe(&builder, item, /*applied*/ true);
+        if let Some(observe) = &mut observe {
+            observe(&builder, item, /*applied*/ true);
+        }
         if let RolloutItem::EventMsg(event) = item {
             if let EventMsg::ItemCompleted(completion) = event
                 && let Some(location) = builder.summary_source_location.take()

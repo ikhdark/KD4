@@ -6,6 +6,7 @@ mod response_stream;
 
 pub use calibration::{PromptCalibrationBasis, RequestOutputSchema};
 pub use codex_api::ResponseEvent;
+pub(crate) use repeated_bodies::standalone_projection_matches;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -211,7 +212,7 @@ impl Prompt {
         }
         // Work on this complete request, never borrowing a reference owner
         // from a different prompt that may not reach the model.
-        let mut overrides = repeated_bodies::deduplicate(source);
+        let mut overrides = repeated_bodies::deduplicate(source.iter());
         for (index, item) in source.iter().enumerate() {
             // Keep the original retirement record (including every proof)
             // in rollout and replay history. Admission, billing estimates and

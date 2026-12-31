@@ -214,6 +214,9 @@ impl Session {
             let request = operation.request.as_object_mut().ok_or_else(|| {
                 CodexErr::Fatal("compaction operation must be an object".into())
             })?;
+            if basis == ReplacementBasis::SettledPrefix {
+                request.insert(compact::provenance::PREPARED_AHEAD.into(), true.into());
+            }
             request.insert("checkpoint_pair".into(), codex_rollout::RolloutRecorder::checkpoint_pair(
                 &window_ids.window_id.to_string(), source_history.history_version(), &context_record,
             ).map_err(|error| CodexErr::Fatal(format!("cannot bind checkpoint context: {error}")))?);

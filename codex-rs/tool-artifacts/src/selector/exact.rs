@@ -87,7 +87,7 @@ pub(crate) fn exact_selector_result(
         Err(status) => {
             let hint = match (&selector, status) {
                 (ToolOutputSelector::JsonPointer { pointer }, ToolOutputSelectorStatus::NotFound) => {
-                    json_pointer_miss_hint(metadata, snapshot, pointer)
+                    json_pointer_miss_hint(source, pointer)
                 }
                 _ => None,
             };

@@ -139,7 +139,7 @@ pub(super) fn try_run_sampling_request<'a>(
     attempt_progress: &'a mut SamplingAttemptProgress,
 ) -> impl std::future::Future<Output = CodexResult<SamplingRequestResult>> + 'a {
     Box::pin(async move {
-        let sampled_history = SampledHistory::capture(&sess, prepared_history).await;
+        let mut sampled_history = SampledHistory::capture(&sess, prepared_history).await;
         let mut active_without_pending_passes = 0_u8;
         let next_sample_reason =
             hold_sampling_readiness_for_ordered_prefix(reconcile_turn_progress(
@@ -162,7 +162,7 @@ pub(super) fn try_run_sampling_request<'a>(
             &mut active_without_pending_passes,
         )
         .await?;
-        let read_prompt =
+        let (read_prompt, admitted_tokens) =
             select_admitted_prompt(&sess, &turn_context, prompt, &cancellation_token).await?;
         let prompt = read_prompt.as_ref().unwrap_or(prompt);
         if omitted_restored_user_images {
@@ -243,7 +243,6 @@ pub(super) fn try_run_sampling_request<'a>(
         let mut last_agent_message: Option<String> = None;
         let mut assistant_output = None;
         let mut final_message_candidate = None;
-        let mut context_baseline_committed = false;
         let mut should_emit_turn_diff = false;
         let mut should_emit_token_count = false;
         let mut completed_sampling_usage = None;
@@ -312,8 +311,9 @@ pub(super) fn try_run_sampling_request<'a>(
                 Some(Ok(event)) => event,
                 Some(Err(err)) => {
                     drop(model_stream_wait_timing_guard);
-                    if let Err(accounting_error) =
-                        account_failed_response(&sess, &turn_context, &err, attempt_identity.as_ref()).await
+                    if let Err(accounting_error) = account_failed_response(
+                        &sess, &turn_context, &err, attempt_identity.as_ref(), &mut sampled_history, admitted_tokens,
+                    ).await
                     {
                         break Err(accounting_error);
                     }
@@ -348,11 +348,6 @@ pub(super) fn try_run_sampling_request<'a>(
                 }
             };
 
-            // Match the relay's acceptance evidence, including creation without
-            // an ID and progress before the first finalized item.
-            attempt_progress.response_started |= event.advances_model_response()
-                || matches!(&event, ResponseEvent::Created { .. });
-
             // Open processing before closing the wait, for the same reason.
             model_stream_processing_handoff = turn_context
                 .turn_timing_state
@@ -363,18 +358,21 @@ pub(super) fn try_run_sampling_request<'a>(
                 .record_responses(&handle_responses, &event);
             record_turn_ttft_metric(&turn_context, &event);
 
-            if let Err(err) = commit_accepted_context_baseline(
-                &mut context_baseline_committed,
-                attempt_identity.as_ref(),
-                &bound_context_attempts,
-                &sess,
-                client_session,
-            )
-            .await
-            {
-                break Err(err);
+            // Leave the candidate staged for a retry until the provider accepts it.
+            if !attempt_progress.response_started && event.confirms_request_acceptance() {
+                attempt_progress.response_started = true;
+                sampled_history.accept(&sess);
+                if let Err(err) = commit_accepted_context_baseline(
+                    attempt_identity.as_ref(),
+                    &bound_context_attempts,
+                    &sess,
+                    client_session,
+                )
+                .await
+                {
+                    break Err(err);
+                }
             }
-
             // A done item need not be preceded by an added item. Neither a
             // local checkpoint nor missing final usage settles a remote effect.
             if let ResponseEvent::OutputItemAdded(item) | ResponseEvent::OutputItemDone(item) = &event
@@ -515,6 +513,7 @@ pub(super) fn try_run_sampling_request<'a>(
                         prompt,
                         generation_id,
                         sampled_history,
+                        admitted_tokens,
                         token_usage.as_ref(),
                         attempt_identity.as_ref(),
                         &response_item_recorder,

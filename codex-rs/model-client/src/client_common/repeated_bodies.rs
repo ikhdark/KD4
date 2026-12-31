@@ -74,10 +74,25 @@ struct FrameSource {
     range: Value,
 }
 
-pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<ResponseItem>> {
+/// Replay only the selected pair with no other bodies to reference. This
+/// uses the same round-trip checks as dispatch, never decoding arbitrary
+/// history as a layout or trusting a display prefix as proof.
+pub(crate) fn standalone_projection_matches(
+    call: &ResponseItem,
+    source: &ResponseItem,
+    delivered: &ResponseItem,
+) -> bool {
+    deduplicate([call, source]).get(&1).is_some_and(|display| {
+        crate::client::websocket_history_items_match(display, delivered)
+    })
+}
+
+pub(super) fn deduplicate<'a>(
+    source: impl IntoIterator<Item = &'a ResponseItem>,
+) -> BTreeMap<usize, Arc<ResponseItem>> {
     let mut included = IncludedContent::default();
     let mut result = BTreeMap::new();
-    for (item_index, item) in source.iter().enumerate() {
+    for (item_index, item) in source.into_iter().enumerate() {
         if matches!(item, ResponseItem::Message { role, .. } if role == "user") {
             included.layouts.new_turn();
         }
@@ -395,7 +410,7 @@ impl<'a> IncludedContent<'a> {
             return Some(excerpt);
         }
         if let Some(id) = layout_call
-            && let Some(display) = self.layouts.project(id, text)
+            && let Some(packet) = self.layouts.project(id, text)
         {
             for hash in self.new_field_owners.drain(..).rev() {
                 if let Some(owners) = self.exact.get_mut(&hash) {
@@ -407,16 +422,16 @@ impl<'a> IncludedContent<'a> {
             }
             // Reuse the visible, self-contained representation on exact
             // repeats, never the hidden original or an indirect reference.
-            if !exec_layout::has_layout(&display, &["8", "9", "10"])
-                && let Some(repeated) = self.repeated_display_reference(&display, location)
-                && saves_tokens(&display, &repeated)
+            if packet.self_contained()
+                && let Some(repeated) = self.repeated_display_reference(&packet.display, location)
+                && saves_tokens(&packet.display, &repeated)
             {
                 return Some(repeated);
             }
             // Only the actual literal rows in the delivered packet can be
             // reused. An exact repeat returned above is not a new owner.
-            self.layouts.remember_visible(id, &display);
-            return Some(display);
+            self.layouts.remember_visible(id, &packet);
+            return Some(packet.display);
         }
         if is_code_mode_result
             && (MIN_EXEC_EXCERPT_BYTES..=MAX_EXEC_EXCERPT_OWNER_BYTES).contains(&text.len())

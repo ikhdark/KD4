@@ -33,6 +33,18 @@ pub struct SourceManifest {
 }
 
 impl SourceManifest {
+    /// A live evidence check only uses a complete manifest of the admitted scope.
+    /// Unlike dispatch and handoff it has no recipient for a list of oversized files.
+    pub fn recapture_matching(
+        root: &Path,
+        repository: &str,
+        workspace: &str,
+        scopes: &[RepoScope],
+    ) -> Option<Self> {
+        let manifest = capture(root, scopes, OversizedFiles::StopAtFirst).ok()?;
+        manifest.matches_source_scope(repository, workspace, scopes).then_some(manifest)
+    }
+
     /// Net operations on the same scopes, independent of writer attribution.
     pub fn changes_to<'a>(&'a self, after: &'a Self) -> Vec<(&'a str, crate::SourceWriteOperation)> {
         let old = self.entries.iter().map(|entry|
@@ -120,6 +132,16 @@ fn manifest_too_deep() -> StoreError {
 /// File count, file size, cumulative bytes and cumulative discovered nodes
 /// bound both capture and memory.
 pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult<SourceManifest> {
+    capture(root, scopes, OversizedFiles::List)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OversizedFiles {
+    List,
+    StopAtFirst,
+}
+
+fn capture(root: &Path, scopes: &[RepoScope], oversized: OversizedFiles) -> StoreResult<SourceManifest> {
     let root = std::fs::canonicalize(root)?;
     let identity = crate::scope::repository_identity(&root)?;
     if scopes.len() > FILE_LIMIT {
@@ -127,7 +149,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
     }
     let scopes = crate::normalize_repo_scopes(&root, scopes)?;
     let mut diagnostic_entries = BTreeMap::new();
-    let entries = capture_entries(&root, &scopes, &mut diagnostic_entries);
+    let entries = capture_entries(&root, &scopes, oversized, &mut diagnostic_entries);
     if !diagnostic_entries.is_empty() {
         return Err(manifest_oversized_files(&diagnostic_entries, entries.is_err()));
     }
@@ -187,6 +209,7 @@ fn manifest_oversized_files(entries: &BTreeMap<String, DiagnosticEntry>, scan_st
 fn capture_entries(
     root: &Path,
     scopes: &[RepoScope],
+    oversized: OversizedFiles,
     diagnostic_entries: &mut BTreeMap<String, DiagnosticEntry>,
 ) -> StoreResult<BTreeMap<String, WorkspaceManifestEntry>> {
     const NODE_LIMIT: usize = 8192;
@@ -263,6 +286,9 @@ fn capture_entries(
         }
         if before.len() > FILE_BYTES {
             diagnostic_entries.insert(path, DiagnosticEntry::Oversized);
+            if oversized == OversizedFiles::StopAtFirst {
+                break;
+            }
             continue;
         }
         if !diagnostic_entries.is_empty() {

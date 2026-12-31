@@ -239,7 +239,7 @@ impl ModelClient {
                 // Validate Persistent under its catalog name and keep it in
                 // client settings. Only the Responses payload uses "disabled".
                 effort: request_effort.map(|effort| match effort {
-                    ReasoningEffortConfig::Custom(value) if value == "persistent" => {
+                    value if value.is_persistent() => {
                         ReasoningEffortConfig::Custom("disabled".into())
                     }
                     other => other,

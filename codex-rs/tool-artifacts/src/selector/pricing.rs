@@ -205,10 +205,25 @@ pub(crate) fn largest_fitting_byte_prefix_with_text(
     token_ceiling: usize,
     text: Option<&str>,
 ) -> u64 {
-    let align = |length: u64| match text {
-        Some(text) => align_to_char_boundary(text, length),
-        None => length,
+    let mut result = ReadToolOutputResult {
+        artifact_id: artifact_id.to_string(),
+        canonical_sha256: "0".repeat(64),
+        canonical_bytes,
+        retained_bytes: canonical_bytes,
+        capture_complete: true,
+        complete: true,
+        unavailable_ranges: Vec::new(),
+        results: vec![successful_byte_selector_result(range, &[])],
     };
+    if let Some(text) = text {
+        let budget = codex_utils_string::approx_bytes_for_tokens(token_ceiling);
+        return largest_fitting_text_prefix(text, range.start, budget, |frame| {
+            result.results[0] = frame;
+            serialized_len(&result)
+        }).unwrap_or_default() as u64;
+    }
+    // A binary range may have both readable and base64 prefixes. Keep the
+    // original probe order and choose the encoding independently per probe.
     let prefix_bytes = |candidate_bytes: u64| -> &[u8] {
         let start = range.start as usize;
         let end = start
@@ -216,30 +231,12 @@ pub(crate) fn largest_fitting_byte_prefix_with_text(
             .min(snapshot.len());
         snapshot.get(start..end).unwrap_or_default()
     };
-    let fits = |candidate_bytes: u64| {
-        // Measure the same readable bytes we will deliver. A probe ending
-        // inside a code point is serialized as base64, whose token cost can
-        // differ from the text produced after boundary alignment.
-        let candidate_bytes = align(candidate_bytes);
+    let mut fits = |candidate_bytes: u64| {
         let candidate_range = CanonicalByteRange::new(range.start, range.start + candidate_bytes);
-        let result = ReadToolOutputResult {
-            artifact_id: artifact_id.to_string(),
-            canonical_sha256: "0".repeat(64),
-            canonical_bytes,
-            retained_bytes: canonical_bytes,
-            capture_complete: true,
-            complete: true,
-            unavailable_ranges: Vec::new(),
-            results: vec![successful_byte_selector_result(
-                candidate_range,
-                prefix_bytes(candidate_bytes),
-            )],
-        };
+        result.results[0] = successful_byte_selector_result(candidate_range, prefix_bytes(candidate_bytes));
         response_fits_recovery_token_ceiling(&result, token_ceiling)
     };
-    let mut best = text
-        .and_then(|value| value.chars().next())
-        .map_or(1, |ch| ch.len_utf8() as u64);
+    let mut best = 1;
     if best > range.len() || !fits(best) {
         return 0;
     }
@@ -249,7 +246,7 @@ pub(crate) fn largest_fitting_byte_prefix_with_text(
         if fits(candidate) {
             best = candidate;
             if candidate == range.len() {
-                return align(candidate);
+                return candidate;
             }
         } else {
             first_failure = candidate;
@@ -267,14 +264,35 @@ pub(crate) fn largest_fitting_byte_prefix_with_text(
             high = middle.saturating_sub(1);
         }
     }
-    align(best)
+    best
 }
 
-/// Shrinks a validated text prefix until it ends on a UTF-8 char boundary.
-fn align_to_char_boundary(text: &str, length: u64) -> u64 {
-    let mut length = (length as usize).min(text.len());
-    while length > 0 && !text.is_char_boundary(length) {
-        length -= 1;
+/// A byte selector's empty text field already includes its quotes. Price
+/// the real frame (including changing decimal widths) and add only escapes
+/// and bytes since the last accepted prefix. UTF-8 continuation bytes never
+/// escape, so we can round down once after finding the last affordable byte.
+pub(crate) fn largest_fitting_text_prefix(
+    text: &str,
+    start: u64,
+    budget: usize,
+    mut frame_bytes: impl FnMut(ToolOutputSelectorResult) -> serde_json::Result<usize>,
+) -> serde_json::Result<usize> {
+    let mut low = 0;
+    let mut high = text.len().min(budget);
+    let mut extra = 0;
+    while low < high {
+        let end = low + (high - low).div_ceil(2);
+        let range = CanonicalByteRange::new(start, start + end as u64);
+        let frame = frame_bytes(successful_byte_selector_result(range, &[]))?;
+        let escapes = text.as_bytes()[low..end].iter()
+            .map(|&byte| codex_utils_string::json_escape_extra_bytes(byte))
+            .sum::<usize>();
+        if frame.saturating_add(end).saturating_add(extra).saturating_add(escapes) <= budget {
+            low = end;
+            extra += escapes;
+        } else {
+            high = end - 1;
+        }
     }
-    length as u64
+    Ok(text.floor_char_boundary(low))
 }

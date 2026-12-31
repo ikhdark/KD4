@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use codex_protocol::models::ResponseItem;
+use codex_utils_output_truncation::approx_token_count;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -44,10 +46,35 @@ impl PressureRetirementReason {
     }
 }
 
+/// Bound to one immutable history and ledger. Only multi-pass diagnostics
+/// retain pricing and evidence, keyed by output position (not call ID).
+struct RetirementFacts<'a> {
+    items: &'a [ResponseItem],
+    reused: HashSet<&'a str>,
+    retired: BTreeSet<String>,
+    pairs: Vec<Option<usize>>,
+    resolutions: FailureResolutionIndex<'a>,
+    shared: Option<RetirementCapture<'a>>,
+}
+
+impl<'a> RetirementFacts<'a> {
+    fn new(items: &'a [ResponseItem]) -> Self {
+        Self {
+            items,
+            reused: crate::tool_occurrence::reused_call_ids(items),
+            retired: items.iter().filter_map(phase_checkpoint_ids).flatten().collect(),
+            pairs: crate::tool_occurrence::pairs(items),
+            resolutions: FailureResolutionIndex::default(),
+            shared: None,
+        }
+    }
+}
+
 #[derive(Default)]
-struct RetirementCaptureHashes {
-    output_text: BTreeMap<usize, String>,
+struct RetirementCapture<'a> {
+    prices: BTreeMap<usize, Result<CheckpointRewrite<'a>, PressureRetirementReason>>,
     output_item: BTreeMap<usize, Option<String>>,
+    preserved: BTreeMap<usize, serde_json::Value>,
 }
 
 fn retirement_item_sha256(item: &ResponseItem) -> Option<String> {
@@ -83,8 +110,8 @@ impl ToolHistoryState {
         target_tokens: u64,
         capture: bool,
     ) -> (Vec<String>, u64, serde_json::Value) {
-        self.pressure_retirement_decision_with_hashes(
-            items, keep_generations, target_tokens, capture, false, None,
+        self.pressure_retirement_decision_with_facts(
+            &mut RetirementFacts::new(items), keep_generations, target_tokens, capture, false,
         )
     }
 
@@ -96,23 +123,23 @@ impl ToolHistoryState {
         keep_generations: usize,
         target_tokens: u64,
     ) -> (Vec<String>, u64, serde_json::Value) {
-        self.pressure_retirement_decision_with_hashes(
-            items, keep_generations, target_tokens, true, true, None,
+        self.pressure_retirement_decision_with_facts(
+            &mut RetirementFacts::new(items), keep_generations, target_tokens, true, true,
         )
     }
 
     /// Compute diagnostic alternatives against an immutable item sequence.
-    /// Hash each inspected body at most once across the alternatives; the
-    /// selector, choice and per-alternative wire evidence remain unchanged.
+    /// Share exact pair prices and evidence, never a generation cut or selection.
     pub fn capture_pressure_retirement_alternatives(
         &self,
         items: &[ResponseItem],
         kept_generations: impl IntoIterator<Item = usize>,
     ) -> serde_json::Map<String, serde_json::Value> {
-        let mut hashes = RetirementCaptureHashes::default();
+        let mut facts = RetirementFacts::new(items);
+        facts.shared = Some(RetirementCapture::default());
         kept_generations.into_iter().map(|keep| {
-            let (_, _, decision) = self.pressure_retirement_decision_with_hashes(
-                items, keep, u64::MAX, true, false, Some(&mut hashes),
+            let (_, _, decision) = self.pressure_retirement_decision_with_facts(
+                &mut facts, keep, u64::MAX, true, false,
             );
             (keep.to_string(), decision)
         }).collect()
@@ -126,6 +153,20 @@ impl ToolHistoryState {
         original: &[ResponseItem],
         delivered: &'a [ResponseItem],
     ) -> BTreeMap<&'a str, u64> {
+        self.pressure_retirement_rent_with_projection(
+            selected_calls, original, delivered, |_, _, _| false,
+        )
+    }
+
+    /// The request formatter can also attest that a different display is the
+    /// exact standalone projection of this call and output, not a reference.
+    pub fn pressure_retirement_rent_with_projection<'a>(
+        &self,
+        selected_calls: &[String],
+        original: &[ResponseItem],
+        delivered: &'a [ResponseItem],
+        standalone: impl Fn(usize, &ResponseItem, &ResponseItem) -> bool,
+    ) -> BTreeMap<&'a str, u64> {
         let selected: BTreeSet<&str> = selected_calls.iter().map(String::as_str).collect();
         let original_pairs = crate::tool_occurrence::pairs(original);
         let delivered_pairs = crate::tool_occurrence::pairs(delivered);
@@ -138,12 +179,22 @@ impl ToolHistoryState {
             let (id, output) = canonical_textual_output_identity(item)?;
             let &original_index = original_positions.get(id)?;
             let candidate = self.candidates.get(id)?;
-            if has_non_text_output(item) || reused.contains(id)
-                || sha256(output.as_bytes()) != candidate.derived.bounded_model_output_sha256
-            {
+            if has_non_text_output(item) || reused.contains(id) {
                 return None;
             }
-            let rewrite = self.checkpoint_rewrite(candidate, original_pairs[original_index].map(|call| (call, &original[call])))?;
+            let call = original_pairs[original_index].map(|call| (call, &original[call]));
+            let expected = &candidate.derived.bounded_model_output_sha256;
+            if sha256(output.as_bytes()) != *expected {
+                let source = &original[original_index];
+                let (_, raw) = canonical_textual_output_identity(source)?;
+                if has_non_text_output(source) || sha256(raw.as_bytes()) != *expected
+                    || call.is_none()
+                    || !standalone(index, &delivered[delivered_pairs[index]?], source)
+                {
+                    return None;
+                }
+            }
+            let rewrite = self.checkpoint_rewrite(candidate, call)?;
             if let Some(argument) = rewrite.argument {
                 let actual = &delivered[delivered_pairs[index]?];
                 let matches = match (&original[argument.index], actual) {
@@ -155,27 +206,26 @@ impl ToolHistoryState {
                     return None;
                 }
             }
-            Some((id, rewrite.saved_tokens_estimate))
+            // Keep the exact pin and any matched argument-stub saving. Swap
+            // only the raw output estimate for the text the provider saw.
+            let rent = rewrite.saved_tokens_estimate
+                .saturating_add(approx_token_count(&output) as u64)
+                .saturating_sub(candidate.derived.bounded_model_output_tokens);
+            (rent > 0).then_some((id, rent))
         }).collect()
     }
 
-    fn pressure_retirement_decision_with_hashes(
-        &self,
-        items: &[ResponseItem],
+    fn pressure_retirement_decision_with_facts<'a>(
+        &'a self,
+        facts: &mut RetirementFacts<'a>,
         keep_generations: usize,
         target_tokens: u64,
         capture: bool,
         latest_suffix: bool,
-        mut hashes: Option<&mut RetirementCaptureHashes>,
     ) -> (Vec<String>, u64, serde_json::Value) {
         use PressureRetirementReason as Reason;
 
-        let reused = crate::tool_occurrence::reused_call_ids(items);
-        let retired = items
-            .iter()
-            .filter_map(phase_checkpoint_ids)
-            .flatten()
-            .collect::<BTreeSet<_>>();
+        let items = facts.items;
         let mut kept = Vec::<&ModelGenerationId>::with_capacity(keep_generations);
         for (call_id, _) in items
             .iter()
@@ -194,8 +244,6 @@ impl ToolHistoryState {
                 kept.push(generation);
             }
         }
-        let resolutions = FailureResolutionIndex::default();
-        let pairs = crate::tool_occurrence::pairs(items);
         let mut selected = Vec::new();
         let mut saved = 0u64;
         let mut observed = 0usize;
@@ -212,36 +260,43 @@ impl ToolHistoryState {
             let mut resolution_call_id = None;
             let reason = if saved >= target_tokens { Reason::TargetSatisfied }
                 else if let Some(candidate) = candidate {
-                    let mut representation_changed = || {
-                        let expected = &candidate.derived.bounded_model_output_sha256;
-                        match &mut hashes {
-                            Some(hashes) => hashes.output_text.entry(index)
-                                .or_insert_with(|| sha256(output.as_bytes())).as_str() != expected,
-                            None => sha256(output.as_bytes()) != *expected,
-                        }
-                    };
-                    if reused.contains(call_id) { Reason::ReusedCallId }
-                    else if retired.contains(call_id) { Reason::AlreadyRetired }
+                    if facts.reused.contains(call_id) { Reason::ReusedCallId }
+                    else if facts.retired.contains(call_id) { Reason::AlreadyRetired }
                     else if has_non_text_output(item) { Reason::NonTextOutput }
                     else if candidate.consumed_by_generation.is_none() { Reason::NotConsumed }
                     else if candidate.consumed_by_generation.as_ref().is_some_and(|generation| kept.contains(&generation)) { Reason::ActiveGeneration }
                     else if !candidate.successful && {
-                        resolution_call_id = self.failure_resolution(candidate, &resolutions).map(|resolved| resolved.call_id.as_str());
+                        resolution_call_id = self.failure_resolution(candidate, &facts.resolutions).map(|resolved| resolved.call_id.as_str());
                         resolution_call_id.is_none()
                     } { Reason::UnresolvedFailure }
-                    else if representation_changed() { Reason::RepresentationChanged }
-                    else if let Some(replacement) = self.checkpoint_rewrite(candidate, pairs[index].map(|call| (call, &items[call]))) {
-                        let reclaim = replacement.saved_tokens_estimate;
-                        rewrite = Some(replacement);
-                        // Collect every eligible pair before choosing a suffix.
-                        if latest_suffix {
-                            Reason::BeforeCandidateCut
-                        } else {
-                            saved = saved.saturating_add(reclaim);
-                            selected.push(call_id.to_owned());
-                            Reason::Selected
+                    else {
+                        let price = || {
+                            if sha256(output.as_bytes()) != candidate.derived.bounded_model_output_sha256 {
+                                return Err(Reason::RepresentationChanged);
+                            }
+                            let call = facts.pairs[index].map(|call| (call, &items[call]));
+                            self.checkpoint_rewrite(candidate, call).ok_or(Reason::NoSmallerRecoveryPin)
+                        };
+                        let priced = match &mut facts.shared {
+                            Some(shared) => shared.prices.entry(index).or_insert_with(price).clone(),
+                            None => price(),
+                        };
+                        match priced {
+                            Err(reason) => reason,
+                            Ok(replacement) => {
+                                let reclaim = replacement.saved_tokens_estimate;
+                                rewrite = Some(replacement);
+                                // Collect every eligible pair before choosing a suffix.
+                                if latest_suffix {
+                                    Reason::BeforeCandidateCut
+                                } else {
+                                    saved = saved.saturating_add(reclaim);
+                                    selected.push(call_id.to_owned());
+                                    Reason::Selected
+                                }
+                            }
                         }
-                    } else { Reason::NoSmallerRecoveryPin }
+                    }
                 } else { Reason::UntrackedOutput };
             if (capture && (observed < 1024 || reason == Reason::Selected))
                 || (latest_suffix && rewrite.is_some())
@@ -275,8 +330,8 @@ impl ToolHistoryState {
                 if decisions.len() >= 1024 && reason != Reason::Selected {
                     continue;
                 }
-                let output_item_sha256 = match &mut hashes {
-                    Some(hashes) => hashes.output_item.entry(index)
+                let output_item_sha256 = match &mut facts.shared {
+                    Some(shared) => shared.output_item.entry(index)
                         .or_insert_with(|| retirement_item_sha256(item)).clone(),
                     None => retirement_item_sha256(item),
                 };
@@ -312,7 +367,11 @@ impl ToolHistoryState {
                         "minimum_relative_savings_percent":MINIMUM_RELATIVE_SAVINGS_PERCENT,
                         "artifact_sha256":candidate.artifact_sha256,
                         "artifact_bytes":candidate.artifact_bytes,
-                        "preserved":candidate.checkpoint_preservation(rewrite.pin),
+                        "preserved":match &mut facts.shared {
+                            Some(shared) => shared.preserved.entry(index)
+                                .or_insert_with(|| candidate.checkpoint_preservation(rewrite.pin)).clone(),
+                            None => candidate.checkpoint_preservation(rewrite.pin),
+                        },
                         "semantic_necessity":"unknown; not an eligibility input",
                     })),
                 }));

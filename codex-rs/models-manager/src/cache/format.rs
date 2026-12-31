@@ -23,7 +23,8 @@ const MAX_CACHED_SCOPES: usize = 8;
 pub(super) const MAX_CACHE_BYTES: usize = MAX_CACHED_SCOPES * 32 * 1024 * 1024;
 // Fences rows by what a catalog contains: the validator of a catalog saved with
 // other contents must not renew it on a 304.
-const CACHE_SCHEMA_VERSION: u32 = 5;
+// Version 5 discarded Persistent instructions and budgets.
+const CACHE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Clone)]
 pub(crate) struct CacheWriteBasis {

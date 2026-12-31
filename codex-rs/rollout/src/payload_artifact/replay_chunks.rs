@@ -1,12 +1,12 @@
 //! Ordered, one-level manifest of immutable zstd blocks. The enclosing reference
 //! continues to authenticate the complete original JSON byte stream.
 use super::*;
-use std::io::Cursor;
 
 pub(super) const KEY: &str = "replay_chunks_v1";
 pub(super) const SUFFIX: &str = "replay-zst";
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
+const SMALL_BLOCK_REGION: usize = 4 * MIB;
 const MAX_BLOCK: usize = 16 * MIB;
 const MAX_STORED: usize = MAX_BLOCK + MIB;
 const MAX_BLOCKS: usize = 90;
@@ -69,6 +69,8 @@ pub(super) fn store(
     let mut sink = Sink {
         path,
         raw: Vec::new(),
+        compressor: None,
+        pending: Vec::new(),
         blocks: Vec::new(),
         emitted: 0,
         rolling: 0,
@@ -85,7 +87,7 @@ pub(super) fn store(
         let sha = hex::encode(guard.hasher.finalize());
         (bytes, sha)
     };
-    if sink.blocks.is_empty() && sink.raw.len() < 128 * KIB {
+    if sink.emitted == 0 && sink.raw.len() < 128 * KIB {
         publish_payload(path, &sha, bytes, || stage_bytes(path, &sink.raw))?;
         return payload_reference(
             sha,
@@ -98,6 +100,7 @@ pub(super) fn store(
         .map(Some);
     }
     sink.emit()?;
+    sink.publish()?;
     let mut line = serde_json::to_vec(&serde_json::json!({
         "timestamp": timestamp, "format_version": format, "type": KIND,
         "payload": {"item_type":kind, "bytes":bytes, "sha256":sha,
@@ -121,6 +124,8 @@ fn stage_bytes(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile>
 struct Sink<'a> {
     path: &'a Path,
     raw: Vec<u8>,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    pending: Vec<(Block, Vec<u8>)>,
     blocks: Vec<Block>,
     emitted: usize,
     rolling: u64,
@@ -131,15 +136,41 @@ impl Sink<'_> {
         if self.raw.is_empty() {
             return Ok(());
         }
-        let encoded = zstd::bulk::compress(&self.raw, 1)?;
+        // Reuse the context, not the frame: each block must decode independently.
+        let compressor = match &mut self.compressor {
+            Some(compressor) => compressor,
+            None => self.compressor.insert(zstd::bulk::Compressor::new(1)?),
+        };
+        let encoded = compressor.compress(&self.raw)?;
         let hash = digest(&encoded);
-        publish_object(self.path, &hash, encoded.len() as u64, SUFFIX, || {
-            stage_bytes(self.path, &encoded)
-        })?;
-        self.blocks.push((hash, encoded.len(), self.raw.len()));
+        // Only batch the initial small blocks. Larger blocks stay streaming;
+        // identical content addresses must not race within a batch.
+        if self.pending.iter().any(|((key, ..), _)| *key == hash) {
+            self.publish()?;
+        }
+        self.pending.push(((hash, encoded.len(), self.raw.len()), encoded));
         self.emitted += self.raw.len();
         self.raw.clear();
         self.rolling = 0;
+        if self.pending.len() == durability::MAX_CONCURRENT_PAYLOAD_SYNCS
+            || self.emitted >= SMALL_BLOCK_REGION
+        {
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self) -> io::Result<()> {
+        let path = self.path;
+        durability::sync_payload_files(
+            durability::SyncPhase::Publication,
+            &self.pending,
+            |((hash, stored, _), data)| {
+                publish_object(path, hash, *stored as u64, SUFFIX, || stage_bytes(path, data))
+            },
+        )?;
+        // Only expose the ordered manifest once every publication has succeeded.
+        self.blocks.extend(self.pending.drain(..).map(|(block, _)| block));
         Ok(())
     }
 }
@@ -151,7 +182,7 @@ impl Write for Sink<'_> {
             // Increasing minima keep even a 256 MiB body's complete manifest
             // within the existing index-line bound, without a second pass.
             let min = match self.emitted {
-                n if n < 4 * MIB => 128 * KIB,
+                n if n < SMALL_BLOCK_REGION => 128 * KIB,
                 n if n < 32 * MIB => MIB,
                 _ => 8 * MIB,
             };
@@ -182,13 +213,23 @@ impl Write for Sink<'_> {
 
 pub(super) fn read(directory: &Path, blocks: &[Block], bytes: u64) -> io::Result<Vec<u8>> {
     let mut body = Vec::with_capacity(bytes as usize);
+    let mut encoded = Vec::new();
+    let mut context = zstd::zstd_safe::DCtx::try_create()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
     for (hash, stored, raw) in blocks {
-        let encoded = read_object(&directory.join(format!("{hash}.{SUFFIX}")), *stored as u64)?;
+        read_object(
+            &directory.join(format!("{hash}.{SUFFIX}")),
+            *stored as u64,
+            &mut encoded,
+        )?;
         if digest(&encoded) != *hash {
             return Err(io::Error::other("rollout replay block checksum mismatch"));
         }
         let start = body.len();
-        let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(encoded))?;
+        // Match Decoder::new's input boundaries: a whole contiguous frame
+        // can select zstd's single-pass path instead of its window check.
+        let reader = io::BufReader::with_capacity(zstd::zstd_safe::DCtx::in_size(), encoded.as_slice());
+        let mut decoder = zstd::stream::read::Decoder::with_context(reader, &mut context);
         decoder.window_log_max(24)?;
         decoder.take(*raw as u64 + 1).read_to_end(&mut body)?;
         if body.len() - start != *raw {

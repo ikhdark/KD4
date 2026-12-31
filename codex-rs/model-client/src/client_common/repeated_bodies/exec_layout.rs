@@ -16,8 +16,29 @@ type Owner<'a> = (&'a str, &'a str);
 const MAX_OWNERS: usize = 12;
 const MIN_SAVING: usize = 96;
 const MAX_BYTES: usize = 64 * 1024;
+// A linear gutter fold may bring an oversized listing back under MAX_BYTES.
+// Never feed the extra bytes to owner searches or the other layouts.
+const MAX_GUTTER_INPUT_BYTES: usize = 2 * MAX_BYTES;
 /// Starts the first line of every packet; the layout number ends that line.
 const LAYOUT_START: &str = "Layout ";
+
+pub(super) struct Packet {
+    pub(super) display: String,
+    reuse: Reuse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    LiteralRows,
+    WholeOnly,
+    References,
+}
+
+impl Packet {
+    pub(super) fn self_contained(&self) -> bool {
+        self.reuse != Reuse::References
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Layouts<'a> {
@@ -31,8 +52,8 @@ impl<'a> Layouts<'a> {
 
     /// Called only after existing frame, exact-body, and excerpt sharing have
     /// declined. Never index hidden original rows or references to other owners.
-    pub(super) fn project(&mut self, id: &'a str, text: &'a str) -> Option<String> {
-        if !(super::MIN_BODY_BYTES..=MAX_BYTES).contains(&text.len())
+    pub(super) fn project(&mut self, id: &'a str, text: &'a str) -> Option<Packet> {
+        if !(super::MIN_BODY_BYTES..=MAX_GUTTER_INPUT_BYTES).contains(&text.len())
             || !(1..=128).contains(&id.len())
             || !id
                 .bytes()
@@ -41,9 +62,9 @@ impl<'a> Layouts<'a> {
         {
             return None;
         }
-        if protected(text) {
-            // Source code can name receipt fields. Only fold its line numbers;
-            // never register the original or offer other substitutions here.
+        if text.len() > MAX_BYTES || protected(text) {
+            // Only fold source line numbers. Never register the original or
+            // offer other substitutions for protected or oversized results.
             return source_gutters_only(text)
                 .then(|| select(text, Candidates::SourceGutters))
                 .flatten();
@@ -60,12 +81,13 @@ impl<'a> Layouts<'a> {
         None
     }
 
-    pub(super) fn remember_visible(&mut self, id: &'a str, packet: &str) {
-        // Layout 1 only strips consecutive gutters. Row coordinates refer to
-        // the displayed packet, counting its header, not to the source file.
-        if has_layout(packet, &["1"]) && !packet.contains(['⟦', '⟧']) && !protected(packet)
+    pub(super) fn remember_visible(&mut self, id: &'a str, packet: &Packet) {
+        // Coordinates include headings and refer only to the visible packet.
+        if packet.reuse == Reuse::LiteralRows
+            && !packet.display.contains(['⟦', '⟧'])
+            && !protected(&packet.display)
         {
-            self.remember(id, packet.to_owned().into());
+            self.remember(id, packet.display.clone().into());
         }
     }
 
@@ -75,13 +97,6 @@ impl<'a> Layouts<'a> {
         }
         self.literals.push((id, text));
     }
-}
-
-/// Whether the packet starts with the header line of one of these layouts.
-pub(super) fn has_layout(packet: &str, kinds: &[&str]) -> bool {
-    packet.strip_prefix(LAYOUT_START)
-        .and_then(|rest| rest.split_once('\n'))
-        .is_some_and(|(kind, _)| kinds.contains(&kind))
 }
 
 // Preserve existing field/range ownership, recovery instructions, command
@@ -123,6 +138,18 @@ pub(super) fn protected(text: &str) -> bool {
     incomplete_output(text) || PROTECTED.iter().any(|marker| text.contains(marker))
 }
 
+// A complete command receipt can share a cell with show_source. It occupies
+// one unnumbered JSON line, which the gutter layout copies verbatim.
+fn complete_command_line(line: &str) -> bool {
+    line.starts_with("{\"terminal\":")
+        && super::parse_lossless_json(line).is_some_and(|receipt| {
+            receipt["success"] == true
+                && receipt["streams_complete"] == true
+                && receipt["terminal"]["success"] == true
+                && receipt["terminal"]["exit_code"] == 0
+        })
+}
+
 // Match show_source, not the similarly numbered, annotated Cargo report.
 fn source_header(line: &str) -> bool {
     let Some((path, suffix)) = line.rsplit_once(" @") else {
@@ -155,12 +182,13 @@ fn source_query(line: &str) -> bool {
                 .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok()))
 }
 
-// Only fold numbered source. Short unrelated runs stay literal; actual
-// frames, receipts and recovery footers must never enter this exception.
+// Only fold numbered source. Leave complete command lines literal and
+// reject mixed frames, loss notices and recovery footers.
 fn source_gutters_only(text: &str) -> bool {
     if !text.contains(" @") {
         return false;
     }
+    let complete = !incomplete_output(text);
     let mut listing = None;
     let mut other_rows = 0;
     for line in text.lines() {
@@ -192,7 +220,10 @@ fn source_gutters_only(text: &str) -> bool {
         if source_header(line) {
             listing = Some(0);
         } else if protected(line) {
-            return false;
+            if !complete || !complete_command_line(line) {
+                return false;
+            }
+            listing = None;
         } else if listing != Some(0) || !source_query(line) {
             listing = None;
         }
@@ -242,7 +273,10 @@ enum Candidates<'a> {
 const FOLDED_SPANS: &str =
     "Expand exact output references first, then restore consecutive line prefixes.\n";
 
-fn select(text: &str, candidates: Candidates<'_>) -> Option<String> {
+const FOLDED_HITS: &str =
+    "Restore consecutive line prefixes first, then prepend the grouped search paths.\n";
+
+fn select(text: &str, candidates: Candidates<'_>) -> Option<Packet> {
     let owners = match candidates {
         Candidates::SourceGutters => &[][..],
         Candidates::All(owners) => owners,
@@ -250,14 +284,14 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<String> {
     // Compare complete packets including all framing. Charge the baseline
     // tokenizer only once, and only when a layout actually shrinks the bytes.
     let mut original = None;
-    let mut best: Option<((usize, usize, usize), String)> = None;
+    let mut best: Option<((usize, usize, usize), Packet)> = None;
     let mut offer = |kind: u8, body: Option<String>| {
         let Some(body) = body else { return };
         if body.len() >= text.len() {
             return;
         }
         let packet = format!("{LAYOUT_START}{kind}\n{body}");
-        if packet.len() >= text.len() {
+        if packet.len() > MAX_BYTES || packet.len() >= text.len() {
             return;
         }
         let Some((base, limit, wire)) = *original.get_or_insert_with(|| {
@@ -296,10 +330,24 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<String> {
                 .strip_prefix(FOLDED_SPANS)
                 .and_then(|rows| visible_spans::restore(rows, owners))
                 .and_then(|expanded| line_ranges::restore(&expanded)),
+            11 => body
+                .strip_prefix(FOLDED_HITS)
+                .and_then(line_ranges::restore)
+                .and_then(|expanded| hit_sections::restore(&expanded)),
             _ => None,
         };
         if decoded.as_deref() == Some(text) {
-            best = Some((score, packet))
+            let reuse = match kind {
+                1 => Reuse::LiteralRows,
+                8..=10 => Reuse::References,
+                // Combining path and gutter folds must not displace an earlier
+                // row owner if the standalone winner was a search listing.
+                11 if best.as_ref().is_some_and(|(_, p)| p.reuse == Reuse::LiteralRows) => {
+                    Reuse::LiteralRows
+                }
+                _ => Reuse::WholeOnly,
+            };
+            best = Some((score, Packet { display: packet, reuse }))
         }
     };
     if text.contains('\n') {
@@ -317,9 +365,10 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<String> {
         return best.map(|(_, packet)| packet);
     }
     let paths = text.contains(['/', '\\']);
-    if paths && text.contains('\n') && text.contains(':') {
-        offer(2, hit_sections::project(text))
-    }
+    let hits = (paths && text.contains('\n') && text.contains(':'))
+        .then(|| hit_sections::project(text))
+        .flatten();
+    offer(2, hits.clone());
     let escaped = text.contains("\\n");
     if escaped {
         offer(3, literal_windows::project(text))
@@ -342,6 +391,12 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<String> {
         if escaped || text.contains('\n') {
             offer(9, window_bridge::project(text, owners))
         }
+    }
+    // Compare the combined display with the best standalone layout.
+    if let Some(hits) = hits {
+        line_ranges::project(&hits, |rows| {
+            offer(11, rows.map(|rows| format!("{FOLDED_HITS}{rows}")));
+        });
     }
     best.map(|(_, packet)| packet)
 }

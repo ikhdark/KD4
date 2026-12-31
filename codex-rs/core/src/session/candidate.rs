@@ -5,6 +5,7 @@ mod beside;
 mod deletions;
 mod project;
 mod route;
+mod run_record;
 mod runnable;
 mod runtime_gap;
 mod unfinished_work;
@@ -13,6 +14,7 @@ pub(crate) use beside::is_beside;
 pub(crate) use beside::may_continue_work;
 pub(crate) use beside::remember_start;
 pub(super) use route::first_run_route;
+pub(super) use run_record::record_runs;
 pub(crate) use runtime_gap::RuntimeGap;
 pub(crate) use runtime_gap::Uncovered;
 pub(crate) use runtime_gap::ask_again;
@@ -25,10 +27,12 @@ use super::Session;
 use super::TurnContext;
 use crate::plan_store::{PlanExecutionSnapshot, PlanLineage};
 use crate::tools::context::SharedTurnDiffTracker;
-use codex_agent_task_store::{AssignmentId, AttemptId, RepoScope, SourceManifest, capture_source_manifest};
+use crate::tools::handlers::workspace::changed_by_others;
+use codex_agent_task_store::{AssignmentId, AttemptId, RepoScope, SourceManifest};
 use codex_verification::adapter::FileChanges;
+use codex_verification::runs::Ran;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 fn project(turn: &TurnContext) -> Arc<project::Project> {
@@ -114,7 +118,9 @@ pub(crate) enum Delivery {
 }
 
 /// Files that a worker may have changed, where they count. No scopes: none of them.
+#[derive(PartialEq, Eq)]
 struct WorkerPaths {
+    attempt: AttemptId,
     root: PathBuf,
     repository_id: String,
     workspace_id: String,
@@ -168,7 +174,12 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
         Delivery::Spawn(id) | Delivery::Exact(id, _) => id,
     };
     let owner = coordinator.get_agent_task_authorization(assignment).await.ok()?;
+    let attempt = match delivery {
+        Delivery::Spawn(_) => owner.current_attempt.attempt_id,
+        Delivery::Exact(_, attempt) => attempt,
+    };
     let mut paths = WorkerPaths {
+        attempt,
         root: owner.repo_root.into(),
         repository_id: owner.assignment.repository_id.clone(),
         workspace_id: owner.assignment.workspace_id.clone(),
@@ -180,10 +191,6 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
     if owner.assignment.write_scope.is_empty() {
         return Some(paths);
     }
-    let attempt = match delivery {
-        Delivery::Spawn(_) => owner.current_attempt.attempt_id,
-        Delivery::Exact(_, attempt) => attempt,
-    };
     let (record, receipt) = coordinator.store()?.get_agent_attempt(assignment, attempt).await.ok()?;
     paths.unsealed = receipt.is_none();
     if receipt.as_ref().is_some_and(|r| r.assignment_id != assignment || r.attempt_id != attempt) {
@@ -193,12 +200,18 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
     let merged_into = project.merges(&paths.root, &owner.assignment).ok()?;
     let mut before = codex_agent_task_store::dispatch_manifest(&owner.assignment, None).ok()?;
     // A receipt attributes changes to its writer, but execution and delivery cover the
-    // candidate, including scoped changes attributed to another writer.
-    let changed = receipt.as_ref().and_then(|r| r.handoff_source_manifest.as_ref()).filter(|after|
+    // candidate, including scoped changes attributed to another writer of this session.
+    let after = receipt.as_ref().and_then(|r| r.handoff_source_manifest.as_ref()).filter(|after|
         after.matches_source_scope(&before.repository_id, &before.workspace_id, &before.scopes)
             && after.verify().is_ok()
-    ).map(|after| before.content_changes_to(after).into_iter()
-        .map(|(path, _)| path.to_owned()).collect::<BTreeSet<_>>());
+    );
+    let changed = match after {
+        Some(after) => {
+            let sealed_at = Some(after.captured_at.timestamp());
+            Some(own_changes(session, turn, &paths.root, &before, after, sealed_at).await)
+        }
+        None => None,
+    };
     let first_handoff = record.ordinal == 0 && receipt.as_ref().is_some_and(|r| {
         r.status.is_success() && r.dispatch_manifest_sha256.as_deref() == Some(before.sha256.as_str())
     });
@@ -235,6 +248,29 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
         paths.workspace_id = codex_agent_task_store::repository_workspace_id(root).ok()?;
     }
     Some(paths)
+}
+
+/// The thread by which the shared record of edits knows this session and its agents.
+async fn root_thread(session: &Session) -> String {
+    let root = session.services.agent_control.root_session_for_permissions(session.thread_id).await;
+    root.as_deref().unwrap_or(session).thread_id.to_string()
+}
+
+/// The files below `root` whose content differs between two states of a worker's scope, without those
+/// that only other sessions changed. They answer for their own edits. The later state is the one on
+/// disk, or was sealed in that second.
+async fn own_changes(
+    session: &Session, turn: &TurnContext, root: &Path, before: &SourceManifest, after: &SourceManifest,
+    sealed_at: Option<i64>,
+) -> BTreeSet<String> {
+    let content = |manifest: &SourceManifest, name: &str| manifest.entries.iter()
+        .find(|entry| entry.path == name).and_then(|entry| entry.content_hash.clone());
+    let mut changed = before.content_changes_to(after).into_iter()
+        .map(|(name, _)| name.to_owned()).collect::<BTreeSet<_>>();
+    let files = changed.iter().map(|name| (root.join(name), content(before, name), content(after, name))).collect();
+    let others = changed_by_others(turn.config.codex_home.as_path(), &root_thread(session).await, files, sealed_at).await;
+    changed.retain(|name| !others.contains(&root.join(name)));
+    changed
 }
 
 fn files(paths: BTreeSet<String>) -> Vec<RepoScope> {
@@ -289,6 +325,9 @@ async fn delivered_paths(
             }
         }
     }
+    // An open spawn can resolve to an exact attempt already in this pass.
+    // Share only identical sealed evidence, never a live scan across assessments.
+    let mut checked = std::collections::HashMap::new();
     for (&binding, cache) in &bindings {
         let worker = if let Some(cached) = cache.get() {
             cached
@@ -300,12 +339,14 @@ async fn delivered_paths(
             // Interrupted workers may have written before sealing. Compare the live scope
             // with dispatch, but never cache it in place of a future receipt.
             if worker.unsealed {
-                paths.runtime.include_worker(&worker).await;
+                paths.runtime.include_worker(session, turn, &worker).await;
                 continue;
             }
             cache.get_or_init(|| worker)
         };
-        paths.runtime.include_worker(worker).await;
+        if checked.insert(worker.attempt, worker) != Some(worker) {
+            paths.runtime.include_worker(session, turn, worker).await;
+        }
     }
     (paths, published)
 }
@@ -397,6 +438,8 @@ pub(crate) struct Candidate {
     /// What to tell the user about the newest run of the changed code, when it failed: after an
     /// earlier one had passed, or although the model was asked and stands by its answer.
     pub(crate) failed_last: Option<String>,
+    /// The runs that cover the changed files.
+    pub(crate) ran: Vec<Ran>,
 }
 
 async fn observe(
@@ -415,7 +458,7 @@ async fn observe(
         required.include_workers(&mut paths);
         published = Some(bindings);
     }
-    let behavior::Assessed { gap, failed_last } = required.assess(session, turn, is_beside).await;
+    let behavior::Assessed { gap, failed_last, ran } = required.assess(session, turn, is_beside).await;
     // All of this took time. Compare with the state that it started from.
     let bindings_changed = published.is_some_and(|published| {
         let inputs = turn.extension_data.get_or_init(DeliveryInputs::default);
@@ -430,7 +473,7 @@ async fn observe(
         .or(moved.then_some(RuntimeGap::CandidateChanged))
         .or(missing_baseline.then_some(RuntimeGap::MissingBaseline));
     let failed_last = failed_last.map(|(command, miss)| runtime_gap::failure_note(&command, miss));
-    Candidate { scope, gap, failed_last }
+    Candidate { scope, gap, failed_last, ran }
 }
 
 pub(crate) async fn current(
@@ -482,7 +525,7 @@ pub(crate) async fn gap_of_attempt(
         return Some(RuntimeGap::UnknownEndpoints);
     };
     let mut required = behavior::Required::default();
-    required.include_worker(&worker).await;
+    required.include_worker(session, turn, &worker).await;
     required.assess(session, turn, false).await.gap
 }
 

@@ -810,7 +810,7 @@ pub(crate) fn run_turn<'a>(
                         && !final_answer_next
                         && let Some(status) = token_status.as_ref()
                         && let Some(tool_router) = state.first_router.as_ref()
-                        && ahead.can_start(&sess).await
+                        && ahead.can_start(&sess)
                         && summary_is_coming(&sess, &turn_context, status).await
                     {
                         ahead.start(&sess, &step_context, &client_session, tool_router).await;

@@ -21,7 +21,10 @@ const NO_OBSERVATION: &str =
 const RECOVER_DIRECTORY: &str =
     "Investigate the assigned inputs first. If access is blocked, report needs_main with the missing evidence.";
 const RECOVER_READS: &str = concat!(
-    "Use read_files or read_file for the missing inputs or cited lines. ",
+    "Use read_files or read_file for missing text snapshots or cited lines. ",
+    "For read_mode:byte_ranges, request a text snapshot if supported. ",
+    "If the file exceeds the snapshot limit, more ranges cannot establish receipt coverage. ",
+    "Keep the evidence and report needs_main with affected criteria not_run instead of rereading it. ",
     "Use full paths for ambiguous references. A command, search hit or hash alone is not a source read. ",
     "If the files cannot be read, report the gap with needs_main and the affected criteria not_run.",
 );
@@ -30,7 +33,7 @@ type Lines = Vec<(usize, usize)>;
 
 // Only explicit file locations are citations. Do not infer scope from prose, counts,
 // bare symbols, URLs, or the contents of a directory. Backticks allow spaces.
-fn citations(text: &str) -> impl Iterator<Item = (&str, Lines)> {
+pub(super) fn citations(text: &str) -> impl Iterator<Item = (regex::Match<'_>, Lines)> {
     static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:^|[\s(\[{'\x22])(?:\x60((?:[a-zA-Z]:)?[^\x60\r\n:]*[.][\w-]+)\x60?|",
@@ -39,7 +42,7 @@ fn citations(text: &str) -> impl Iterator<Item = (&str, Lines)> {
         )).unwrap_or_else(|error| panic!("fixed source location pattern: {error}"))
     });
     LOCATION.captures_iter(text).map(|hit| {
-        let path = hit.get(1).or_else(|| hit.get(2)).expect("one path alternative").as_str();
+        let path = hit.get(1).or_else(|| hit.get(2)).expect("one path alternative");
         let number = |s: &str| s.trim_start_matches('L').parse::<usize>().unwrap_or(0);
         let lines = hit[3].split(',').map(|range| {
             range.split_once(['-', '–']).map_or_else(
@@ -57,6 +60,7 @@ pub(super) async fn reconcile(
     task: &AgentTask,
     repo_root: &str,
     draft: &ReceiptDraft,
+    arguments: &str,
 ) -> Result<ReportReads, FunctionCallError> {
     let history = session.clone_history().await;
     let observation = history.tool_history_state_ref().worker_source_ranges(
@@ -83,8 +87,10 @@ pub(super) async fn reconcile(
         }
         needed.entry(uri.to_string()).or_default();
     }
+    let mut unresolved = std::collections::BTreeSet::new();
     let evidence = draft.criterion_results.iter().filter_map(|result| result.evidence.as_deref());
-    for (name, lines) in std::iter::once(draft.summary.as_str()).chain(evidence).flat_map(citations) {
+    for (path, lines) in std::iter::once(draft.summary.as_str()).chain(evidence).flat_map(citations) {
+        let name = path.as_str();
         // Resolve only against the two advertised bases. A matching suffix, even
         // if unique among the reads, says nothing about the file at this location.
         let repo = PathUri::from_host_native_path(root.join(name)).ok();
@@ -95,12 +101,14 @@ pub(super) async fn reconcile(
             (Some(uri), other) if other.as_ref().is_none_or(|other| other == &uri) => {
                 needed.entry(uri).or_default().extend(lines);
             }
-            _ => gaps.push(name.to_owned()),
+            _ => { unresolved.insert(name.to_owned()); }
         }
     }
+    gaps.extend(unresolved.iter().cloned());
     if !observed && needed.is_empty() && gaps.is_empty() {
         return Err(super::receipt_validation_refusal(
-            "receipt_directory_observation", NO_OBSERVATION.into(), RECOVER_DIRECTORY,
+            "receipt_directory_observation", NO_OBSERVATION.into(),
+            &super::correction::offer(&step.turn, task, arguments, unresolved, RECOVER_DIRECTORY),
         ));
     }
     let mut report = ReportReads::default();
@@ -129,7 +137,8 @@ pub(super) async fn reconcile(
     gaps.sort();
     gaps.dedup();
     Err(super::receipt_validation_refusal(
-        "receipt_source_reads", format!("{READ_GAP}{}", gaps.join(", ")), RECOVER_READS,
+        "receipt_source_reads", format!("{READ_GAP}{}", gaps.join(", ")),
+        &super::correction::offer(&step.turn, task, arguments, unresolved, RECOVER_READS),
     ))
 }
 

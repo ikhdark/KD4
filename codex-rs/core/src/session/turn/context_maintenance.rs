@@ -24,6 +24,7 @@ use crate::session::turn_context::TurnContext;
 
 mod cached_input_price;
 mod cold_start_retirement;
+mod formatted_estimate;
 mod model_transition;
 pub(super) mod overflow_relief;
 mod pending_input_relief;
@@ -46,6 +47,7 @@ pub(super) use pending_input_relief::run_pending_input_pre_sampling_compact;
 pub(super) use soft_limit_deferral::SoftLimitWaiver;
 pub(super) use soft_limit_deferral::can_defer_compaction_once;
 pub(crate) use relief_ledger::ReliefLedger;
+pub(super) use relief_ledger::ReliefPrediction;
 use relief_economics::SummaryProspect;
 use retirement_observation::RetirementAttemptObservation;
 use retirement_observation::RetirementOutcome;
@@ -224,6 +226,11 @@ pub(super) fn run_auto_compact<'a>(
             .await
             {
                 PressureTrim::Relieved => {
+                    // A checkpoint of the pre-trim history must not supersede
+                    // this successful rewrite at the next boundary.
+                    if let CheckpointSource::Ahead(ahead) = source {
+                        ahead.abandon();
+                    }
                     return if cancellation_token.is_cancelled() {
                         Err(CodexErr::TurnAborted)
                     } else {

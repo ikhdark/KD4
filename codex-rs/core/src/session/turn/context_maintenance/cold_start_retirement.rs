@@ -1,7 +1,9 @@
-//! Owns shortening history before a turn whose first request cannot use the cache.
+//! Owns shortening history before a turn whose first request is likely cold.
 
 use tokio_util::sync::CancellationToken;
 
+use super::formatted_estimate::FormattedEstimate;
+use super::formatted_estimate::calibrated_savings;
 use crate::session::session::Session;
 use crate::session::turn::context_maintenance::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use crate::session::turn::context_maintenance::RetirementAttemptObservation;
@@ -13,8 +15,8 @@ use crate::session::turn_context::TurnContext;
 use crate::tool_history::PressureRetirementTrigger;
 
 // Demand substantial absolute and relative savings before rewriting an old prefix.
-// Switching back may still find the old model's prefix warm, and an expired one
-// is an observation, not a promise.
+// Switching back may still find the old model's prefix warm, and idle time
+// alone cannot establish eviction.
 const COLD_START_MIN_CONTEXT_TOKENS: i64 = 65_536;
 
 const COLD_START_MIN_SAVED_TOKENS: i64 = 16_384;
@@ -23,10 +25,9 @@ const COLD_START_MIN_SAVED_DIVISOR: i64 = 5;
 
 /// After required model-transition compaction has had its chance, shorten a
 /// large first request without a summary or borrowed provider response state.
-/// It is billed in full either way: after a model switch, and once the thread
-/// has been idle for longer than the provider keeps a prompt. Trimming only
-/// after it would bill the history twice. Keep the same working set,
-/// eligibility, and exact pins as routine retirement.
+/// Estimate a cold request after a model switch or prolonged idle time.
+/// Waiting for a miss before trimming could bill the history twice.
+/// Keep the same working set, eligibility, and exact pins as routine retirement.
 pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_outputs_before_cold_start(
     sess: &Session,
     turn_context: &TurnContext,
@@ -47,11 +48,7 @@ pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_
         return;
     };
     let history = sess.clone_history().await;
-    let modalities = &turn_context.model_info.input_modalities;
-    let instructions = turn_context.base_instructions.as_ref();
-    let Some(before) = history.estimate_token_count(modalities, instructions) else {
-        return;
-    };
+    let before = FormattedEstimate::new(&history, turn_context).tokens;
     if before < COLD_START_MIN_CONTEXT_TOKENS {
         return;
     }
@@ -79,10 +76,12 @@ pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_
         if model_switched { evidence } else { history.reasoning_retirement_evidence(evidence) },
     );
     let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
-    let Some(after) = projected.estimate_token_count(modalities, instructions) else {
+    let after = FormattedEstimate::new(&projected, turn_context);
+    if after.limit_tokens.is_none() {
         observation.outcome = RetirementOutcome::EstimateUnavailable;
         return;
-    };
+    }
+    let after = after.tokens;
     let saved = before.saturating_sub(after);
     observation.estimate_available = true;
     observation.estimated_saved_tokens = saved;
@@ -92,18 +91,13 @@ pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_
         observation.outcome = RetirementOutcome::InsufficientReclaim;
         return;
     }
-    let calibrated_saved = sess
-        .calibrated_prompt_tokens(turn_context, before)
-        .await
-        .saturating_sub(sess.calibrated_prompt_tokens(turn_context, after).await);
+    let calibrated_saved = calibrated_savings(sess, turn_context, before, after).await;
     drop(projected);
-    let prompt_tokens = sess.calibrated_prompt_tokens(turn_context, after).await;
     observation.prediction = Some(ReliefPrediction {
         event_id: None,
         relief: trigger.as_str(),
-        prompt_tokens,
-        uncached_tokens: prompt_tokens,
         shared_tokens: 0,
+        fixed_prefix_tokens: 0,
         prefix_credit: 0.0,
     });
     let publication = sess

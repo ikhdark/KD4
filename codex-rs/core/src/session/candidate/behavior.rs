@@ -10,6 +10,8 @@ use super::deletions::without_unused_deletions;
 use super::project::Project;
 use super::project::without_ignored;
 use super::unfinished_work::Contents;
+use crate::tools::handlers::workspace::Left;
+use crate::tools::handlers::workspace::changed_later_by_others;
 use crate::turn_diff_tracker::LastEdit;
 use codex_utils_absolute_path::normalize_for_native_workdir;
 use codex_verification::adapter::FileChanges;
@@ -17,6 +19,8 @@ use codex_verification::changes::can_run;
 use codex_verification::runs::Edit;
 use codex_verification::runs::Layout;
 use codex_verification::runs::Miss;
+use codex_verification::runs::Ran;
+use codex_verification::runs::Recorded;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -29,15 +33,20 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn observe(self, path: PathBuf, source: Option<&[u8]>, digest: Option<&str>) -> Option<Edit> {
+    /// `digest` is that of the content that this session answers for. If only others changed the file
+    /// since, `left` is what it had left.
+    fn observe(self, path: PathBuf, source: Option<&[u8]>, digest: Option<&str>, left: Option<&Left>) -> Option<Edit> {
+        // Others can have made a file anew that this session had deleted.
+        let source = source.filter(|_| left.is_none_or(|left| left.content.is_some()));
+        let done = left.map(|left| left.done);
         let mut segments = self.workers;
         let edit = match self.local {
             Some(mut last) => {
                 segments.push(last.take_layout());
-                last.as_observed(path, source)?
+                last.as_observed(path, source, done)?
             }
-            None if source.is_some() => Edit::of_file(path, None),
-            None => return Some(Edit::of_deletion(path, None)),
+            None if source.is_some() => Edit::of_file(path, done.map(|at| Recorded { at, is_current: true })),
+            None => return Some(Edit::of_deletion(path, done)),
         };
         // A run remains necessary for the last code change, even when a different
         // writer added the comment. A missing link falls back to the physical edit.
@@ -46,6 +55,47 @@ impl Evidence {
         }
         Some(edit)
     }
+}
+
+/// A changed file as it lies on disk. Everything that is said about it refers to this one state.
+struct Observed {
+    path: PathBuf,
+    evidence: Evidence,
+    source: Option<Vec<u8>>,
+    digest: Option<String>,
+    /// It still is what this session left.
+    is_own: bool,
+}
+
+/// What this session left of the files that other sessions changed after it. They answer for what they
+/// did, and a run of this session's own edit still counts.
+async fn left_to_others(files: &[Observed], session: &Session, turn: &TurnContext) -> BTreeMap<PathBuf, Left> {
+    let others = files.iter().filter(|file| !file.is_own).map(|file| {
+        let last = file.evidence.local.as_ref().and_then(LastEdit::own);
+        (file.path.clone(), file.digest.clone(), last)
+    });
+    let others = others.collect::<Vec<_>>();
+    let root = super::root_thread(session).await;
+    changed_later_by_others(turn.config.codex_home.as_path(), &root, others).await
+}
+
+/// The edits that a run has to cover, and the contents that this session answers for.
+async fn edits(files: Vec<Observed>, others: Arc<BTreeMap<PathBuf, Left>>) -> (Vec<Edit>, Contents) {
+    let edits = tokio::task::spawn_blocking(move || {
+        let mut edits = Vec::new();
+        let mut contents = Contents::new();
+        for Observed { path, evidence, source, digest, .. } in files {
+            let left = others.get(&path);
+            // Runs and layout edits of this session are known by the content that it left.
+            let digest = left.map_or(digest, |left| left.content.clone());
+            if let Some(edit) = evidence.observe(path, source.as_deref(), digest.as_deref(), left) {
+                contents.insert(edit.path.clone(), digest.clone());
+                edits.push(if left.is_some() { edit.left_as(digest) } else { edit });
+            }
+        }
+        (edits, contents)
+    });
+    edits.await.unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -61,6 +111,7 @@ pub(super) struct Required {
 pub(super) struct Assessed {
     pub(super) gap: Option<RuntimeGap>,
     pub(super) failed_last: Option<(String, Miss)>,
+    pub(super) ran: Vec<Ran>,
 }
 
 impl Required {
@@ -81,19 +132,17 @@ impl Required {
         self.files.entry(root.join(name)).or_default().workers.push(layouts.get(name).cloned());
     }
 
-    /// The files that have to run, as they are now, and whether all of them are known.
-    async fn edits(self, project: &Arc<Project>) -> (Vec<Edit>, Contents, bool) {
+    /// The files that have to run, and whether all of them are known and could be read.
+    async fn read(self, project: &Arc<Project>) -> (Vec<Observed>, bool) {
         let Self { files, unknown } = self;
         let project = Arc::clone(project);
-        let edits = tokio::task::spawn_blocking(move || {
+        let observed = tokio::task::spawn_blocking(move || {
             let mut complete = !unknown;
-            let mut edits = Vec::new();
-            let mut contents = Contents::new();
-            for (path, last) in files {
+            let mut observed = Vec::new();
+            for (path, evidence) in files {
                 if !project.has_to_run(&path) {
                     continue;
                 }
-                // The edit timestamp and the saved run must refer to the same bytes.
                 // A failed read is not a deletion.
                 let source = match std::fs::read(&path) {
                     Ok(source) => Some(source),
@@ -107,25 +156,24 @@ impl Required {
                     continue;
                 }
                 let digest = source.as_deref().map(crate::tool_history::sha256);
-                let edit = last.observe(path, source.as_deref(), digest.as_deref());
-                if let Some(edit) = edit {
-                    contents.insert(edit.path.clone(), digest);
-                    edits.push(edit);
-                }
+                let is_own = evidence.local.as_ref().is_some_and(|last| last.is_own_state(source.as_deref()));
+                observed.push(Observed { path, evidence, source, digest, is_own });
             }
-            (edits, contents, complete)
+            (observed, complete)
         });
-        edits.await.unwrap_or_default()
+        observed.await.unwrap_or_default()
     }
 
     /// The files that a run can cover.
     pub(super) async fn into_files(self, project: &Arc<Project>) -> FileChanges {
-        let (edits, _, _) = self.edits(project).await;
+        let (files, _) = self.read(project).await;
+        let (edits, _) = edits(files, Arc::default()).await;
         let (removed, changed): (Vec<_>, Vec<_>) = edits.into_iter().partition(|edit| edit.deleted);
         let paths = |edits: Vec<Edit>| edits.into_iter().map(|edit| edit.path).collect();
         FileChanges { changed: paths(changed), removed: paths(removed) }
     }
-    pub(super) async fn include_worker(&mut self, worker: &WorkerPaths) {
+
+    pub(super) async fn include_worker(&mut self, session: &Session, turn: &TurnContext, worker: &WorkerPaths) {
         self.unknown |= worker.unsealed;
         if worker.scopes.is_empty() {
             return;
@@ -134,34 +182,23 @@ impl Required {
         let repository_id = worker.repository_id.clone();
         let workspace_id = worker.workspace_id.clone();
         let scopes = worker.scopes.clone();
-        let baseline = worker.baseline.clone();
         // Recheck the original scope for a correction or failed writer.
         // A sealed first handoff supplies the complete observed scoped delta.
-        let Ok(Ok(changed)) = tokio::task::spawn_blocking(move || {
-            let now = super::capture_source_manifest(&root, &scopes)?;
-            if !now.matches_source_scope(&repository_id, &workspace_id, &scopes) {
-                return Err(codex_agent_task_store::StoreError::InvalidScope(
-                    "worker runtime evidence no longer matches its repository, workspace or scopes".into(),
-                ));
-            }
-            let paths = match baseline {
-                Some(before) => before
-                    .content_changes_to(&now)
-                    .into_iter()
-                    .map(|(path, _)| path.to_owned())
-                    .collect::<Vec<_>>(),
-                None => scopes.into_iter().map(|s| s.path).collect(),
-            };
+        let Ok(Some((root, now))) = tokio::task::spawn_blocking(move || {
+            let now = super::SourceManifest::recapture_matching(&root, &repository_id, &workspace_id, &scopes)?;
             // The assignment stores a canonical root. Name its files the way the edit
             // tracker does, or a file that both changed would be listed twice.
-            Ok::<_, codex_agent_task_store::StoreError>((normalize_for_native_workdir(&root), paths))
+            Some((normalize_for_native_workdir(&root), now))
         })
         .await
         else {
             self.unknown = true;
             return;
         };
-        let (root, names) = changed;
+        let names = match &worker.baseline {
+            Some(before) => super::own_changes(session, turn, &root, before, &now, /*sealed_at*/ None).await,
+            None => worker.scopes.iter().map(|scope| scope.path.clone()).collect(),
+        };
         for name in names {
             self.add_worker_file(&root, &name, &worker.layouts);
         }
@@ -178,7 +215,9 @@ impl Required {
     pub(super) async fn assess(self, session: &Session, turn: &TurnContext, is_beside: bool) -> Assessed {
         let project = super::project(turn);
         let work = super::work(turn);
-        let (edits, mut contents, is_complete) = self.edits(&project).await;
+        let (files, is_complete) = self.read(&project).await;
+        let others = Arc::new(left_to_others(&files, session, turn).await);
+        let (edits, mut contents) = edits(files, Arc::clone(&others)).await;
         let mut assessed = Assessed::default();
         if !edits.is_empty() {
             // A saved success survives a restart, but must not hide a more recent failure.
@@ -188,6 +227,7 @@ impl Required {
             let ran = work.ran(&contents, &origins);
             let mut judgement = crate::tools::runs::judge(session, edits).await;
             assessed.failed_last = judgement.failed_last;
+            assessed.ran = judgement.ran;
             judgement.not_run.retain(|open| {
                 contents.remove(&open.edit.path);
                 if !ran.contains(&open.edit.path) {
@@ -198,6 +238,10 @@ impl Required {
                 }
                 false
             });
+            // What ran after others had changed a file was not only what this session left.
+            contents.retain(|path, _| others.get(path).is_none_or(|left| {
+                assessed.ran.iter().all(|ran| ran.path != *path || ran.started < left.until)
+            }));
             work.record_runs(contents, origins);
             let open = without_unused_deletions(without_ignored(&project, judgement.not_run).await).await;
             if !open.is_empty() {

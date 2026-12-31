@@ -33,6 +33,7 @@ pub(super) struct ModelFacts {
     pub(super) slug: String,
     pub(super) context_window: i64,
     pub(super) reasoning_effort: Option<String>,
+    pub(super) model_messages: Option<codex_protocol::openai_models::ModelMessages>,
 }
 
 pub(super) struct ModelStep {
@@ -104,6 +105,7 @@ struct Script {
     context_window: Option<i64>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    model_messages: Option<codex_protocol::openai_models::ModelMessages>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +140,7 @@ fn parse_script(text: &str) -> anyhow::Result<TurnSource> {
             slug: script.model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             context_window: script.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
             reasoning_effort: script.reasoning_effort,
+            model_messages: script.model_messages,
         },
         steps,
         recording: None,

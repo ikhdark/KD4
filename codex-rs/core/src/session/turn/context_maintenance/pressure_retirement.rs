@@ -17,12 +17,13 @@ use super::ProjectedPromptPressure;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
 use super::cached_input_price::cached_input_price;
+use super::formatted_estimate::FormattedEstimate;
+use super::formatted_estimate::calibrated_savings;
 use super::relief_economics::FullWindow;
 use super::relief_economics::SummaryProspect;
 use super::relief_economics::TrimForecast;
 use super::relief_ledger::ReliefLedger;
 use super::relief_ledger::ReliefPrediction;
-use super::retirement_pricing::RetirementRewriteCost;
 use super::retirement_pricing::project_retirement_checkpoint;
 use super::retirement_pricing::retirement_target;
 use super::retirement_pricing::rewritten_history_reclaim;
@@ -44,7 +45,13 @@ pub(in crate::session) async fn summary_is_coming(
     if room > START_HEADROOM_TOKENS {
         return false;
     }
-    let history = sess.clone_history().await;
+    let history = {
+        let state = sess.state.lock().await;
+        if state.ahead_attempted() {
+            return false;
+        }
+        state.clone_history()
+    };
     let (call_ids, _) = history.pressure_retirement_selection(CONTEXT_PRESSURE_KEPT_GENERATIONS, u64::MAX);
     if call_ids.is_empty() {
         return true;
@@ -54,6 +61,7 @@ pub(in crate::session) async fn summary_is_coming(
     let planner = TrimPlanner {
         sess,
         turn_context,
+        before: FormattedEstimate::new(&history, turn_context),
         returned_share: history.returned_output_share(),
         history: &history,
         prefix_credit: ledger.prefix_credit(),
@@ -67,7 +75,7 @@ pub(in crate::session) async fn summary_is_coming(
     !window.compare(&plan.forecast, prospect).trim_is_worth_it
 }
 
-pub(super) async fn full_window(
+async fn full_window(
     sess: &Session,
     turn_context: &TurnContext,
     status: &context_window::ContextWindowTokenStatus,
@@ -91,6 +99,7 @@ struct TrimPlanner<'a> {
     sess: &'a Session,
     turn_context: &'a TurnContext,
     history: &'a ContextManager,
+    before: FormattedEstimate,
     window: FullWindow,
     prefix_credit: f64,
     returned_share: Option<f64>,
@@ -99,7 +108,7 @@ struct TrimPlanner<'a> {
 struct TrimPlan {
     call_ids: Vec<String>,
     checkpoint: ResponseItem,
-    /// Local estimate of the whole prompt after the trim.
+    /// Local ceiling covering both the active-history and formatted estimates.
     rewritten_tokens: i64,
     forecast: TrimForecast,
     shared_tokens: i64,
@@ -116,26 +125,24 @@ impl TrimPlanner<'_> {
 
     /// `None` if the prompt cannot be estimated.
     async fn plan(&self, call_ids: Vec<String>, checkpoint: ResponseItem) -> Option<TrimPlan> {
-        let modalities = &self.turn_context.model_info.input_modalities;
-        let instructions = self.turn_context.base_instructions.as_ref();
-        let before = self.history.estimate_token_count(modalities, instructions)?;
         let rewritten = project_retirement_checkpoint(self.history, self.turn_context, &checkpoint);
-        let rewritten_tokens = rewritten.estimate_token_count(modalities, instructions)?;
-        let saved_tokens = self.sess.calibrated_prompt_tokens(self.turn_context, before).await
-            .saturating_sub(self.sess.calibrated_prompt_tokens(self.turn_context, rewritten_tokens).await);
+        let after = FormattedEstimate::new(&rewritten, self.turn_context);
+        let rewritten_tokens = after.limit_tokens?;
+        let saved_tokens = calibrated_savings(
+            self.sess, self.turn_context, self.before.tokens, after.tokens,
+        ).await;
         // A rewritten prompt is billed in full behind the fixed prefix, less
         // the chance that the history before the cut is still cached.
-        let cost = RetirementRewriteCost::measure(self.history, &rewritten, self.turn_context);
         let prompt = self.window.total_tokens.saturating_sub(saved_tokens);
         let body = self.window.rewritten_tokens(prompt) as f64;
-        let shared = body * cost.shared_fraction();
+        let shared = body * after.shared_fraction(&self.before);
         Some(TrimPlan {
             call_ids,
             checkpoint,
             rewritten_tokens,
             forecast: TrimForecast {
                 saved_tokens,
-                uncached_tokens: (body - shared * self.prefix_credit) as i64,
+                uncached_tokens: super::relief_economics::expected_miss(body, shared, self.prefix_credit),
                 returned_share: self.returned_share,
             },
             shared_tokens: shared as i64,
@@ -230,14 +237,6 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     let history = sess.clone_history().await;
     let ledger = ReliefLedger::of(sess);
     let window = full_window(sess, turn_context, &status, limit, pressure_tokens).await;
-    let planner = TrimPlanner {
-        sess,
-        turn_context,
-        returned_share: history.returned_output_share(),
-        history: &history,
-        prefix_credit: ledger.prefix_credit(),
-        window,
-    };
     let (call_ids, _, decisions) =
         history.pressure_retirement_decision(CONTEXT_PRESSURE_KEPT_GENERATIONS, u64::MAX);
     observation.output_decisions = decisions;
@@ -246,6 +245,15 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         observation.outcome = RetirementOutcome::NoEligibleOutputs;
         return PressureTrim::NotEnough;
     }
+    let planner = TrimPlanner {
+        sess,
+        turn_context,
+        before: FormattedEstimate::new(&history, turn_context),
+        returned_share: history.returned_output_share(),
+        history: &history,
+        prefix_credit: ledger.prefix_credit(),
+        window,
+    };
     observation.supporting_state = serde_json::json!({
         "target_tokens": target, "excess_tokens": over_target.max(0),
         "growth_per_request": window.growth_per_request,
@@ -312,15 +320,13 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     observation.prediction = Some(ReliefPrediction {
         event_id: None,
         relief: observation.trigger.as_str(),
-        prompt_tokens: pressure_tokens.saturating_sub(forecast.saved_tokens),
-        uncached_tokens: forecast.uncached_tokens,
+        fixed_prefix_tokens: window.fixed_tokens,
         shared_tokens,
         prefix_credit: planner.prefix_credit,
     });
     let saved = forecast.saved_tokens;
-    let modalities = &turn_context.model_info.input_modalities;
-    let instructions = turn_context.base_instructions.as_ref();
-    let before = history.estimate_token_count(modalities, instructions);
+    let before = planner.before.tokens;
+    drop(planner);
     let publication = sess.record_retirement_checkpoint(
         turn_context, checkpoint, history, saved, cancellation_token,
     ).await;
@@ -332,19 +338,13 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     // Publication can admit new history while persistence is awaited. Do not
     // spend the caller's one relief opportunity on an overflowing committed
     // projection. The existing compactor can use these exact pins as-is.
-    let committed = sess
-        .clone_history()
-        .await
-        .estimate_token_count(modalities, instructions);
-    let Some((before, committed)) = before.zip(committed) else {
+    let committed = FormattedEstimate::new(&sess.clone_history().await, turn_context);
+    let Some(limit_tokens) = committed.limit_tokens else {
         observation.outcome = RetirementOutcome::CommittedEstimateUnavailable;
         return PressureTrim::NotEnough;
     };
-    let committed_saved = sess
-        .calibrated_prompt_tokens(turn_context, before)
-        .await
-        .saturating_sub(sess.calibrated_prompt_tokens(turn_context, committed).await);
-    if !fits(committed_saved.max(1), committed) {
+    let committed_saved = calibrated_savings(sess, turn_context, before, committed.tokens).await;
+    if !fits(committed_saved, limit_tokens) {
         observation.outcome = RetirementOutcome::CommittedPressureExceeded;
         return PressureTrim::NotEnough;
     }

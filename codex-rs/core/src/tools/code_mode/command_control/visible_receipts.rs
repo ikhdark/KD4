@@ -162,6 +162,22 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
             items.push(FunctionCallOutputContentItem::InputText {
                 text: receipt.to_string(),
             });
+        } else if state["success"] == false && state["output_reduced"] == false
+            && state["raw_output_artifact_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+            && state["raw_output_artifact_error"].is_null()
+            && state["raw_output_artifact_retention_limit_hit"] != true
+            && let Some(id) = state["raw_output_artifact_id"].as_str()
+            && !visible.artifacts.contains_key(id)
+        {
+            // The command returned its whole output to the script, but a caught
+            // error may have printed only an exit code. Keep the log reachable.
+            items.push(FunctionCallOutputContentItem::InputText {
+                text: serde_json::json!({
+                    "call_id": state["call_id"],
+                    "raw_output_artifact_id": id,
+                    "recovery_tool": crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME,
+                }).to_string(),
+            });
         }
     }
     items

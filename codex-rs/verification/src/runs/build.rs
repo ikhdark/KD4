@@ -7,16 +7,28 @@ use codex_shell_command::launch::typescript_arguments;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::time::SystemTime;
 
+use super::crates::refer_to;
+use super::edit::COMPILED;
 use super::edit::Edit;
+use super::libraries::Library;
+use super::libraries::libraries;
+use super::modules::C;
+use super::modules::Inputs;
 use super::names::file_key;
+use super::names::has_ending;
 use super::names::keys;
 use super::packages::home;
 
-const C: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp"];
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
-const MAX_FILES: usize = 400;
+const STANDARD_INPUT: &str = "-";
+/// The option in front of what a compiler writes.
+pub(super) const OUTPUT: &str = "-o";
+/// The options in front of the folders where a C compiler looks for headers.
+const HEADERS: &[&str] = &["-I", "/I", "-isystem", "-iquote"];
+/// The options with which C compilers stop before they link, and with which rustc makes a test program.
+const PARTS_ONLY: &[&str] = &["-c", "/c", "--test"];
 
 /// The local packages that a Cargo command builds.
 #[derive(Clone, Debug, Default)]
@@ -43,8 +55,8 @@ impl From<Packages> for Crates {
 #[derive(Clone)]
 enum Compiles {
     Packages(Crates),
-    /// A compiler that is given its files. The text is its command line with its response files.
-    Named { files: BTreeSet<PathBuf>, text: Arc<str> },
+    /// A compiler that is given its files.
+    Named { inputs: Inputs, libraries: Vec<Library> },
     Project { languages: &'static [&'static str], folder: String },
     /// Only packages selected by the build, not every package linked into the workspace.
     Web { packages: BTreeSet<String>, incremental: bool },
@@ -63,16 +75,7 @@ impl Build {
         let project = |languages| Compiles::Project { languages, folder: file_key(folder) };
         let compiles = match (program_name(program).as_str(), packages) {
             (_, Some(packages)) => Compiles::Packages(packages.into()),
-            ("cargo" | "cargo-real", None) => {
-                let local = args.iter().enumerate().find_map(|(index, arg)| match arg.as_str() {
-                    "--path" => args.get(index + 1).map(String::as_str),
-                    _ => arg.strip_prefix("--path="),
-                });
-                match local {
-                    Some(path) => Compiles::Packages(Packages { packages: vec![folder.join(path)], directories: Vec::new() }.into()),
-                    None => project(&["rs"]),
-                }
-            }
+            ("cargo" | "cargo-real", None) => project(&["rs"]),
             ("rustc" | "gcc" | "g++" | "cc" | "c++" | "clang" | "clang++" | "clang-cl" | "cl" | "csc" | "fsc"
                 | "javac" | "kotlinc" | "scalac" | "swiftc", _) => named(args, folder),
             ("go", _) => project(&["go"]),
@@ -88,6 +91,13 @@ impl Build {
         Self { compiles }
     }
 
+    /// What a compiler reads that makes an object file or a test program. Neither is a program to run.
+    pub(super) fn of_part(command: &FoundCommand, folder: &Path) -> Option<Self> {
+        let is_part = command.argv.iter().any(|arg| PARTS_ONLY.contains(&arg.as_str()));
+        let build = is_part.then(|| Self::by(command, folder, None))?;
+        matches!(build.compiles, Compiles::Named { .. }).then_some(build)
+    }
+
     pub(super) fn by_script(folder: &Path) -> Self {
         Self { compiles: Compiles::Something { folder: file_key(folder) } }
     }
@@ -96,16 +106,37 @@ impl Build {
         match &self.compiles {
             Compiles::Packages(crates) => edit.package_key().is_some_and(|package| crates.packages.contains(package))
                 || edit.is_below(&crates.directories),
-            Compiles::Named { files, text } => {
-                files.contains(&edit.path)
-                    || files.iter().any(|file| edit.is_module_of(file))
-                    // A crate that was built before is linked by its name.
-                    || edit.crate_name().is_some_and(|name| text.contains(&format!("lib{name}")))
-            }
+            Compiles::Named { inputs, .. } => inputs.hold(edit),
             Compiles::Project { languages, folder } => edit.is_in(languages) && edit.is_near(folder),
             Compiles::Web { packages, .. } => edit.is_web() && packages.iter().any(|package| edit.belongs_to(package)),
             Compiles::Something { folder } => edit.is_near(folder),
         }
+    }
+
+    /// Whether a compiler was given the file itself.
+    pub(super) fn is_given(&self, edit: &Edit) -> bool {
+        matches!(self.compiles, Compiles::Named { .. }) && self.covers(edit)
+    }
+
+    /// What it links beside the files that it compiles.
+    pub(super) fn libraries(&self) -> &[Library] {
+        match &self.compiles {
+            Compiles::Named { libraries, .. } => libraries,
+            _ => &[],
+        }
+    }
+
+    /// Whether what it wrote at this time uses one of its libraries. None if that cannot be told.
+    pub(super) fn uses(&self, library: &Library, written: SystemTime) -> Option<bool> {
+        let Compiles::Named { inputs, libraries } = &self.compiles else { return None };
+        let refers_to = |library: &Library| refer_to(&inputs.files, library.name.as_ref()?, written);
+        if refers_to(library)? {
+            return Some(true);
+        }
+        // Another library can use this one in turn, which only a list of its sources rules out.
+        let is_hidden = libraries.iter().filter(|other| other.name.is_some() && !other.is_listed())
+            .any(|other| refers_to(other) != Some(false));
+        (!is_hidden).then_some(false)
     }
 
     /// Only a successful incremental build can vouch for an unchanged output.
@@ -135,31 +166,41 @@ fn web(tool: &str, args: &[String], folder: &Path) -> Compiles {
 }
 
 fn named(args: &[String], folder: &Path) -> Compiles {
-    let mut text = args.join(" ");
-    for file in args.iter().filter_map(|arg| arg.strip_prefix('@')).map(|file| folder.join(file)) {
-        if file.metadata().is_ok_and(|metadata| metadata.len() <= MAX_RESPONSE_BYTES) {
-            text.push(' ');
-            text.push_str(&std::fs::read_to_string(file).unwrap_or_default());
-        }
+    let responses = args.iter().filter_map(|arg| arg.strip_prefix('@')).map(|file| folder.join(file));
+    let responses = responses.filter(|file| file.metadata().is_ok_and(|metadata| metadata.len() <= MAX_RESPONSE_BYTES));
+    let responses = responses.filter_map(|file| std::fs::read_to_string(file).ok()).collect::<Vec<_>>();
+    // A response file holds one argument in each line, where a path can contain spaces, or several.
+    let words = args.iter().map(String::as_str).chain(responses.iter().flat_map(|text| text.lines().chain(text.split_whitespace())));
+    let words = words.map(|word| word.trim().trim_matches('"')).flat_map(|word| expanded(word, folder)).collect::<Vec<_>>();
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let sources = words.iter().map(|word| folder.join(word)).filter(|file| has_ending(file, COMPILED) && file.is_file());
+    let mut given = sources.filter_map(|file| std::path::absolute(file).ok()).collect::<Vec<_>>();
+    // The compiler reads its entry from the standard input and finds the modules in its folder.
+    if args.iter().any(|arg| arg == STANDARD_INPUT) {
+        given.push(folder.join(STANDARD_INPUT));
     }
-    let sources = text.split_whitespace().map(|word| folder.join(word.trim_matches('"')));
-    let sources = sources.filter(|file| file.extension().is_some() && file.is_file());
-    let mut open = sources.filter_map(|file| std::path::absolute(file).ok()).collect::<Vec<_>>();
-    let mut files = BTreeSet::new();
-    while let Some(file) = open.pop() {
-        if files.len() < MAX_FILES && files.insert(file.clone()) {
-            open.extend(included(&file));
-        }
-    }
-    Compiles::Named { files, text: text.into() }
+    let headers = values(&words, HEADERS).into_iter().map(|place| folder.join(place)).collect::<Vec<_>>();
+    Compiles::Named { inputs: Inputs::of(given, &headers), libraries: libraries(&words, folder) }
 }
 
-/// The sources that `#include "calc.h"` or `#[path = "../calc.rs"]` add.
-fn included(source: &Path) -> Vec<PathBuf> {
-    let is_readable = source.metadata().is_ok_and(|metadata| metadata.len() <= MAX_RESPONSE_BYTES);
-    let text = is_readable.then(|| std::fs::read_to_string(source).ok()).flatten().unwrap_or_default();
-    let lines = text.lines().map(str::trim_start).filter(|line| line.starts_with("#include") || line.contains("path = \"") || line.contains("include!("));
-    let folder = source.parent().unwrap_or(source);
-    let files = lines.filter_map(|line| line.split('"').nth(1)).map(|name| folder.join(name));
-    files.filter(|file| file.is_file()).filter_map(|file| std::path::absolute(file).ok()).collect()
+/// What stands behind these options, in the same word or in the next one.
+pub(super) fn values<'a>(words: &[&'a str], options: &[&str]) -> Vec<&'a str> {
+    let value = |(at, word): (usize, &&'a str)| {
+        let rest = options.iter().find_map(|option| word.strip_prefix(option))?;
+        if rest.is_empty() { words.get(at + 1).copied() } else { Some(rest) }
+    };
+    words.iter().enumerate().filter_map(value).collect()
+}
+
+/// The files that a name with `*` stands for. On Windows a compiler has to look for them itself.
+fn expanded(word: &str, folder: &Path) -> Vec<String> {
+    let path = folder.join(word);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let Some((start, end)) = name.split_once('*') else { return vec![word.to_owned()] };
+    let entries = path.parent().and_then(|folder| folder.read_dir().ok()).into_iter().flatten().flatten();
+    let is_meant = |file: &PathBuf| {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        name.len() >= start.len() + end.len() && name.starts_with(start) && name.ends_with(end)
+    };
+    entries.map(|entry| entry.path()).filter(is_meant).map(|file| file.to_string_lossy().into_owned()).collect()
 }

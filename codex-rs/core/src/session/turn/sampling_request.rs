@@ -91,9 +91,14 @@ pub(super) async fn dispatch_logical_request(
             .await?;
     }
 
-    *world_state = sess
-        .record_step_world_state_if_changed(step_context.as_ref())
-        .await?;
+    // Keep ordinary context in its original position. Persistent deadlines need the
+    // clock at sampling, after any late effort update and tool-discovery wait.
+    let defer_world_state = turn_context.persistent();
+    if !defer_world_state {
+        *world_state = sess
+            .record_step_world_state_if_changed(step_context.as_ref())
+            .await?;
+    }
 
     // Request preparation includes notices, routing, and the history snapshot. Pending-turn
     // planning, hooks, input recording, and analytics above remain owned
@@ -113,6 +118,12 @@ pub(super) async fn dispatch_logical_request(
     )
     .await?;
     sess.record_reasoning_effort_override(turn_context).await?;
+    sess.record_persistent_reminder(turn_context, &window_id).await?;
+    if defer_world_state || turn_context.persistent() {
+        *world_state = sess
+            .record_step_world_state_if_changed(step_context.as_ref())
+            .await?;
+    }
     // Keep this future lazy: the finalized router must record its source
     // notice before we snapshot and normalize history, so source changes
     // cannot discard a prematurely prepared snapshot.

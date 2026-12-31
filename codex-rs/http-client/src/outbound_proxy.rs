@@ -118,8 +118,7 @@ pub(crate) fn resolve_proxy_route_blocking(
         return Err(proxy_resolution_timeout());
     }
     let url = proxy_resolution_url(request_url);
-    let origin = RequestOrigin::parse(&url)
-        .ok_or_else(|| resolution_error(RouteFailureClass::InvalidDestination))?;
+    let origin = RequestOrigin::parse(&url).ok_or(RouteFailureClass::InvalidDestination)?;
     if origin.is_loopback() {
         return Ok(OutboundProxyRoute::Direct);
     }
@@ -138,7 +137,7 @@ pub(crate) fn resolve_proxy_route_blocking(
     if expired() {
         return Err(proxy_resolution_timeout());
     }
-    route_from_system_decision(resolved).map_err(resolution_error)
+    route_from_system_decision(resolved).map_err(io::Error::from)
 }
 
 /// Resolves one system route within the caller's connection deadline.
@@ -150,8 +149,7 @@ pub async fn resolve_proxy_route_with_deadline(
     crate::offline::check_network_allowed()?;
     check_resolution_deadline(deadline)?;
     let request_url = proxy_resolution_url(&request_url);
-    let origin = RequestOrigin::parse(&request_url)
-        .ok_or_else(|| resolution_error(RouteFailureClass::InvalidDestination))?;
+    let origin = RequestOrigin::parse(&request_url).ok_or(RouteFailureClass::InvalidDestination)?;
     // Local IPC and local model servers must never send traffic through a proxy.
     if origin.is_loopback() {
         return Ok(OutboundProxyRoute::Direct);
@@ -192,7 +190,7 @@ pub async fn resolve_proxy_route_with_deadline(
         }
     };
     check_resolution_deadline(deadline)?;
-    route_from_system_decision(resolved).map_err(resolution_error)
+    route_from_system_decision(resolved).map_err(io::Error::from)
 }
 
 fn route_from_system_decision(
@@ -208,13 +206,26 @@ fn route_from_system_decision(
     }
 }
 
-fn resolution_error(failure: RouteFailureClass) -> io::Error {
-    let kind = match failure {
-        RouteFailureClass::ConnectTimeout => io::ErrorKind::TimedOut,
-        RouteFailureClass::InvalidDestination => io::ErrorKind::InvalidInput,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, format!("system proxy resolution failed: {failure}"))
+impl RouteFailureClass {
+    fn io_kind(self) -> io::ErrorKind {
+        match self {
+            Self::ConnectTimeout => io::ErrorKind::TimedOut,
+            // Reconnecting cannot repair a malformed destination or proxy setting.
+            Self::InvalidDestination | Self::InvalidProxyConfig | Self::UnsupportedProxyScheme => {
+                io::ErrorKind::InvalidInput
+            }
+            Self::ProxyResolutionUnavailable
+            | Self::ProxyAuthenticationRequired
+            | Self::TlsError
+            | Self::ResolverError => io::ErrorKind::Other,
+        }
+    }
+}
+
+impl From<RouteFailureClass> for io::Error {
+    fn from(failure: RouteFailureClass) -> Self {
+        Self::new(failure.io_kind(), format!("system proxy resolution failed: {failure}"))
+    }
 }
 
 fn proxy_resolution_url(request_url: &str) -> Cow<'_, str> {
@@ -244,7 +255,9 @@ impl From<BuildRouteAwareHttpClientError> for io::Error {
     fn from(error: BuildRouteAwareHttpClientError) -> Self {
         match error {
             BuildRouteAwareHttpClientError::CustomCa(error) => error.into(),
-            BuildRouteAwareHttpClientError::InvalidProxyConfig { .. } => io::Error::other(error),
+            BuildRouteAwareHttpClientError::InvalidProxyConfig { .. } => {
+                Self::new(RouteFailureClass::InvalidProxyConfig.io_kind(), error)
+            }
         }
     }
 }

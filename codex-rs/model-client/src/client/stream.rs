@@ -1,7 +1,9 @@
 //! Logical sampling requests and retry accounting.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use codex_conversation::tool_history::ToolHistoryState;
 use codex_otel::ModelAttemptRequestKind;
 use codex_otel::SessionTelemetry;
 use codex_otel::current_span_w3c_trace_context;
@@ -227,6 +229,31 @@ impl ModelClientSession {
     /// items. Calibration already accounts for those through the prompt recipe.
     pub fn effective_history(&self) -> Option<&Arc<[ResponseItem]>> {
         self.effective_input.as_ref().map(codex_api::ResponsesInput::history)
+    }
+
+    /// Bind each price to the full dispatched history and the source of
+    /// that same occurrence, even if configuration updates were stripped.
+    pub fn effective_retirement_rent(
+        &self,
+        history: &ToolHistoryState,
+        selected: &[String],
+        original: &[ResponseItem],
+    ) -> Option<BTreeMap<&str, u64>> {
+        let input = self.effective_input.as_ref()?;
+        let delivered = input.history();
+        Some(history.pressure_retirement_rent_with_projection(
+            selected,
+            original,
+            delivered,
+            |index, call, source| {
+                input.history_sources().nth(index).is_some_and(|actual| {
+                    super::websocket_history_items_match(source, actual)
+                        && crate::client_common::standalone_projection_matches(
+                            call, actual, &delivered[index],
+                        )
+                })
+            },
+        ))
     }
 
     pub fn effective_consumption_input(&self) -> Option<&[ResponseItem]> {

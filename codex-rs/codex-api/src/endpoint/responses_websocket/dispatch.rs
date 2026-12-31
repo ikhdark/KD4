@@ -84,15 +84,24 @@ impl ResponsesWebsocketConnection {
         // The serialized size is not known without traversing the request (an
         // individual item may carry a large tool result or data URL). Admit the
         // job before taking its owned snapshot; request history is shared.
-        // A frame proven small is encoded in the short lane instead of waiting
-        // behind bulk jobs. The proof stops at the small bound, so a large
-        // request costs at most that much extra work before the bulk job.
+        // Count full requests without buffering a large prefix just to discard
+        // it. For continuations, keep the bounded pass's bytes. Both paths
+        // still defer overflow and encoding errors to the bulk lane.
         let small = run_small_blocking_json(|| {
             let request = request.clone();
             move || {
-                websocket_request_fits(&request)
-                    .then(|| serialize_websocket_request(&request, capture_digest))
-                    .transpose()
+                let ResponsesWsRequest::ResponseCreate(create) = &request;
+                if create.previous_response_id.is_none() {
+                    return websocket_request_fits(&request)
+                        .then(|| serialize_websocket_request(&request, capture_digest))
+                        .transpose();
+                }
+                let Ok(body) = EncodedJsonBody::encode_bounded(&request, SMALL_JSON_REQUEST_BYTES)
+                else {
+                    return Ok(None);
+                };
+                let digest = capture_digest.then(|| body.sha256());
+                websocket_text(body, digest).map(Some)
             }
         })
         .await?;
@@ -304,7 +313,7 @@ async fn send_websocket_request(
     Ok(())
 }
 
-/// Whether the request encodes to at most `limit` bytes. Encoding stops at the
+/// Whether the request encodes to at most `SMALL_JSON_REQUEST_BYTES` bytes. Encoding stops at the
 /// first write past the limit, which bounds the bytes produced but not the
 /// bytes scanned: one long escape-free string is scanned whole before that
 /// write. An encoding error also reports `false`, leaving the bulk path to
@@ -329,18 +338,25 @@ fn websocket_request_fits(request: &ResponsesWsRequest) -> bool {
     serde_json::to_writer(Budget(SMALL_JSON_REQUEST_BYTES), request).is_ok()
 }
 
+fn encode_error(err: impl std::fmt::Display) -> ApiError {
+    ApiError::Stream(format!("failed to encode websocket request: {err}"))
+}
+
+fn websocket_text(
+    body: EncodedJsonBody,
+    digest: Option<String>,
+) -> Result<(Utf8Bytes, Option<String>), ApiError> {
+    let text = Utf8Bytes::try_from(body.shared_bytes()).map_err(encode_error)?;
+    Ok((text, digest))
+}
+
 fn serialize_websocket_request(
     request: &ResponsesWsRequest,
     capture_digest: bool,
 ) -> Result<(Utf8Bytes, Option<String>), ApiError> {
-    fn encode_error(err: impl std::fmt::Display) -> ApiError {
-        ApiError::Stream(format!("failed to encode websocket request: {err}"))
-    }
     if capture_digest {
         let (body, digest) = EncodedJsonBody::encode_with_sha256(request).map_err(encode_error)?;
-        let text = Utf8Bytes::try_from(body.shared_bytes())
-            .map_err(encode_error)?;
-        Ok((text, Some(digest)))
+        websocket_text(body, Some(digest))
     } else {
         serde_json::to_string(request)
             .map(|text| (Utf8Bytes::from(text), None))

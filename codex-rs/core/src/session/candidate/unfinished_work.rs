@@ -181,7 +181,8 @@ pub(crate) async fn save_unfinished_work(session: &Session, turn: &TurnContext, 
             let (mut paths, _) = super::delivered_paths(session, turn, plan.repair_lineage(), &[]).await;
             required.include_workers(&mut paths);
         }
-        let _ = required.assess(session, turn, true).await;
+        let super::behavior::Assessed { gap, ran, .. } = required.assess(session, turn, true).await;
+        super::record_runs(session, turn, &ran, gap.as_ref()).await;
     }
     if let Some(record) = work.saved() {
         session.record_diagnostic(RECORD_KIND, record).await;

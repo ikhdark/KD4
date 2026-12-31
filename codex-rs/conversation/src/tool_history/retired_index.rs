@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use codex_protocol::models::ResponseItem;
 
@@ -10,9 +11,16 @@ use super::canonical_textual_output_identity;
 use super::checkpoint_pins::tool_argument_text;
 use super::item_call_id;
 use super::phase_checkpoint_ids;
+use super::source_path_key;
 
-pub(super) const RETIRED_OUTPUT_HELP: &str = "Older tool outputs are now pins. read_tool_output with a pin's artifact_id returns the exact text; read_file path=context:resume-state with resume_filter.call_id returns a retired script.";
-const RETIRED_SOURCE_HEADING: &str = "Files read in retired outputs, newest first (path @hash, lines shown). Check the hash before relying on old source:";
+pub(super) const RETIRED_OUTPUT_HELP: &str = concat!(
+    "Retired arguments are history markers, not scripts. Do not submit them to exec. ",
+    "To inspect a recorded call, use read_file with path=\"context:resume-state\", ",
+    "resume_filter:{call_id:ID} and selectors:[{kind:\"json_pointer\",pointer:\"/call_arguments\"}]. ",
+    "For a pinned output, read_tool_output with its artifact_id returns the exact text.",
+);
+const RETIRED_SOURCE_HEADING: &str = "Retired reads (path @hash, lines shown for that version). Check the hash before relying on old source:";
+const SHARED_DIRECTORY: &str = "Paths below are relative to ";
 const RETIRED_STORED_KEYS_HEADING: &str = "Code Mode keys that retired scripts stored: ";
 const LIST_CUT: &str = "(older ones are not listed)";
 
@@ -29,19 +37,22 @@ const MAX_KEY_BYTES: usize = 48;
 struct ShownFile {
     path: String,
     hash: String,
-    lines: BTreeSet<u32>,
+    lines: Vec<u32>,
 }
 
 impl ShownFile {
-    fn render(&self) -> String {
+    fn render(&mut self, directory: &str) -> String {
+        // Most ranges never reach the bounded index. Merge only the displayed files.
+        self.lines.sort_unstable();
+        self.lines.dedup();
         let mut spans = Vec::<(u32, u32)>::new();
         for &line in &self.lines {
             match spans.last_mut() {
-                Some((_, end)) if *end + 1 == line => *end = line,
+                Some((_, end)) if end.checked_add(1) == Some(line) => *end = line,
                 _ => spans.push((line, line)),
             }
         }
-        let mut text = format!("{} @{}", self.path, self.hash);
+        let mut text = format!("{} @{}", &self.path[directory.len()..], self.hash);
         for (position, (start, end)) in spans.iter().take(MAX_RANGES_PER_FILE).enumerate() {
             text.push_str(if position == 0 { " " } else { "," });
             text.push_str(&start.to_string());
@@ -62,14 +73,22 @@ impl ToolHistoryState {
     pub(crate) fn retired_output_index(&self, items: &[ResponseItem], call_ids: &[String]) -> String {
         let earlier = items.iter().filter_map(phase_checkpoint_ids).flatten().collect::<Vec<_>>();
         let retired = call_ids.iter().chain(&earlier).map(String::as_str).collect::<BTreeSet<_>>();
-        let files = self.retired_files(items, &retired);
+        let mut files = self.retired_files(items, &retired);
         let mut text = RETIRED_OUTPUT_HELP.to_owned();
         if !files.is_empty() {
             text.push('\n');
             text.push_str(RETIRED_SOURCE_HEADING);
-            for file in files.iter().take(MAX_FILES) {
+            let count = files.len().min(MAX_FILES);
+            let shown = &mut files[..count];
+            let directory = shared_directory(shown).to_owned();
+            if !directory.is_empty() {
                 text.push('\n');
-                text.push_str(&file.render());
+                text.push_str(SHARED_DIRECTORY);
+                text.push_str(&directory);
+            }
+            for file in shown {
+                text.push('\n');
+                text.push_str(&file.render(&directory));
             }
             if files.len() > MAX_FILES {
                 text.push('\n');
@@ -90,55 +109,113 @@ impl ToolHistoryState {
     }
 
     fn retired_files(&self, items: &[ResponseItem], retired: &BTreeSet<&str>) -> Vec<ShownFile> {
-        let mut files = Vec::<ShownFile>::new();
-        let mut by_path = BTreeMap::<String, usize>::new();
-        let mut note = |path: &str, hash: &str, lines: BTreeSet<u32>| {
-            if let Some(&position) = by_path.get(path) {
-                // Lines of an older version would misdescribe the newest one.
-                if files[position].hash == hash {
-                    files[position].lines.extend(lines);
-                }
-                return;
-            }
-            by_path.insert(path.to_owned(), files.len());
-            files.push(ShownFile { path: path.to_owned(), hash: hash.to_owned(), lines });
-        };
         let outputs = items.iter().rev().filter_map(canonical_textual_output_identity)
             .filter(|(call_id, _)| retired.contains(call_id)).collect::<Vec<_>>();
-        for (_, output) in &outputs {
-            // Within one output the later text is the newer one.
-            for file in shown_files(output).into_iter().rev() {
-                note(&file.path, &file.hash, file.lines);
-            }
+        // A stored row can be printed long after a newer read. Bind displays
+        // to native revisions, not to the order their headers were printed in.
+        let shown = outputs.iter().flat_map(|(_, output)| shown_files(output).into_iter().rev())
+            .collect::<Vec<_>>();
+        let mut nested = outputs.iter()
+            .filter_map(|(id, _)| self.code_mode_nested_evidence.get(*id))
+            .flat_map(|calls| calls.iter())
+            .collect::<Vec<_>>();
+        let observed = self.observation_order.iter().enumerate()
+            .map(|(index, id)| (id, index)).collect::<std::collections::HashMap<_, _>>();
+        nested.sort_by_cached_key(|(id, _)| std::cmp::Reverse(observed.get(id)));
+
+        #[derive(serde::Deserialize)]
+        struct ReadIdentity<'a> {
+            path: String,
+            source_sha256: &'a str,
         }
-        let shown = files.iter().map(|file| file.hash.clone()).collect::<BTreeSet<_>>();
-        // A cell can read a file and show only what it made of it.
-        for (call_id, _) in &outputs {
-            for nested in self.code_mode_nested_evidence.get(*call_id).into_iter().flat_map(BTreeMap::values) {
-                let Ok(read) = serde_json::from_str::<serde_json::Value>(&nested.output) else { continue };
-                let Some(path) = read["path"].as_str().filter(|path| path.len() <= MAX_PATH_BYTES) else { continue };
-                let Some(hash) = read["source_sha256"].as_str().and_then(|hash| hash.get(..HASH_CHARS)) else { continue };
-                if shown.contains(hash) || files.iter().any(|file| file.path == path) {
-                    continue;
-                }
-                files.push(ShownFile { path: path.to_owned(), hash: hash.to_owned(), lines: BTreeSet::new() });
+        let mut reads = BTreeMap::new();
+        let mut versions = BTreeMap::<&str, BTreeSet<String>>::new();
+        let mut order = Vec::new();
+        for (_, nested) in nested {
+            let Ok(read) = serde_json::from_str::<ReadIdentity>(&nested.output) else { continue };
+            let Some(hash) = read.source_sha256.get(..HASH_CHARS) else { continue };
+            if read.path.is_empty() || read.path.len() > MAX_PATH_BYTES {
+                continue;
             }
-            if files.len() > MAX_FILES {
+            let key = source_path_key(Path::new(&read.path));
+            if !shown.is_empty() {
+                versions.entry(hash).or_default().insert(key.clone());
+            }
+            reads.entry(key.clone()).or_insert_with(|| {
+                order.push(key);
+                ShownFile { path: read.path, hash: hash.to_owned(), lines: Vec::new() }
+            });
+            if shown.is_empty() && order.len() > MAX_FILES {
                 break;
             }
         }
-        files
+        // Keep displayed files first. A relative path needs a unique match
+        // for both the path suffix and revision; equal bytes alone aren't identity.
+        let mut displayed = BTreeSet::new();
+        let mut files = Vec::new();
+        let mut aliases = BTreeMap::<String, Option<(String, String)>>::new();
+        for file in shown {
+            let mut key = source_path_key(Path::new(&file.path));
+            if Path::new(&file.path).is_relative() && let Some(paths) = versions.get(file.hash.as_str()) {
+                let mut matches = paths.iter().filter(|path| Path::new(path).ends_with(&key));
+                if let Some(path) = matches.next() && matches.next().is_none() {
+                    aliases.entry(key.clone()).and_modify(|owner| {
+                        if owner.as_ref().is_some_and(|(known, _)| known != path) {
+                            *owner = None;
+                        }
+                    }).or_insert_with(|| Some((path.clone(), file.path.clone())));
+                    key.clone_from(path);
+                }
+            }
+            if displayed.insert(key.clone()) {
+                files.push(key.clone());
+            }
+            let entry = reads.entry(key).or_insert_with(|| ShownFile {
+                path: file.path.clone(), hash: file.hash.clone(), lines: Vec::new(),
+            });
+            if entry.hash == file.hash {
+                entry.lines.extend(file.lines);
+            }
+        }
+        for (alias, owner) in aliases {
+            if !displayed.contains(&alias)
+                && let Some((key, path)) = owner
+                && let Some(file) = reads.get_mut(&key)
+            {
+                file.path = path;
+            }
+        }
+        files.extend(order.into_iter().filter(|key| !displayed.contains(key)));
+        files.into_iter().filter_map(|key| reads.remove(&key)).take(MAX_FILES + 1).collect()
     }
+}
+
+fn shared_directory(files: &[ShownFile]) -> &str {
+    let Some(first) = files.first() else { return "" };
+    let path = first.path.as_str();
+    for (end, _) in path.rmatch_indices(['/', '\\']) {
+        let directory = &path[..=end];
+        if directory.len() * files.len().saturating_sub(1) <= SHARED_DIRECTORY.len() + 1 {
+            break;
+        }
+        if files.iter().all(|file| file.path.starts_with(directory)) {
+            return directory;
+        }
+    }
+    ""
 }
 
 /// Files a Code Mode source view printed: a `path @hash` heading, then lines
 /// that start with their number.
 fn shown_files(output: &str) -> Vec<ShownFile> {
+    if memchr::memmem::find(output.as_bytes(), b" @").is_none() {
+        return Vec::new();
+    }
     let mut files = Vec::<ShownFile>::new();
     let mut in_file = false;
     for line in output.lines() {
         if let Some((path, hash)) = source_heading(line) {
-            files.push(ShownFile { path: path.to_owned(), hash: hash.to_owned(), lines: BTreeSet::new() });
+            files.push(ShownFile { path: path.to_owned(), hash: hash.to_owned(), lines: Vec::new() });
             in_file = true;
         } else if in_file {
             let digits = line.bytes().take_while(u8::is_ascii_digit).count();
@@ -147,7 +224,7 @@ fn shown_files(output: &str) -> Vec<ShownFile> {
                 && let Ok(number) = line[..digits].parse()
                 && let Some(file) = files.last_mut()
             {
-                file.lines.insert(number);
+                file.lines.push(number);
             } else if !line.is_empty() && !line.starts_with("query ") && !line.starts_with("clipped ") {
                 in_file = false;
             }

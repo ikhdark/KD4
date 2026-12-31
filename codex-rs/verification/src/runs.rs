@@ -3,9 +3,12 @@
 mod build;
 mod command;
 mod copies;
+mod crates;
 mod edit;
 mod judge;
 mod launch;
+mod libraries;
+mod modules;
 mod network;
 mod output;
 mod names;
@@ -36,6 +39,7 @@ use command::Command;
 use command::Outcome;
 use command::Process;
 use judge::Case;
+use judge::Found;
 use judge::newest_runs;
 use launch::Code;
 use launch::Ends;
@@ -82,8 +86,29 @@ pub enum Miss {
     Unused,
     /// It handed the file out, but nothing ran it.
     NoBrowser,
+    /// It was built with the file, but nothing in it uses the library that holds the file.
+    Unreferenced,
     /// It ran, but nothing shows that it used the file.
     Unseen,
+}
+
+/// How a run is linked to a file. Neither shows that it reached the changed lines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    /// The program loaded the file itself.
+    Loads,
+    /// The program was built from it.
+    BuiltFrom,
+}
+
+/// A changed file and the newest run that covers it.
+#[derive(Clone, Debug)]
+pub struct Ran {
+    pub path: PathBuf,
+    pub command: String,
+    pub started: SystemTime,
+    pub evidence: Evidence,
 }
 
 /// A changed file that no run covers.
@@ -96,6 +121,7 @@ pub struct NotRun {
 
 #[derive(Default)]
 pub struct Judgement {
+    pub ran: Vec<Ran>,
     pub not_run: Vec<NotRun>,
     /// The newest run of a covered file and how it failed after an earlier one had passed.
     pub failed_last: Option<(String, Miss)>,
@@ -249,25 +275,30 @@ impl Runs {
 
     pub fn judge(&self, edits: Vec<Edit>) -> Judgement {
         self.collect(None);
+        if edits.is_empty() {
+            return Judgement::default();
+        }
         let commands = &self.commands().clone();
+        let runs = judge::ordered_runs(commands);
         let sources = &mut *self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         let loadable = edits.iter().filter(|edit| !edit.is_compiled() && !edit.deleted);
         let names: BTreeSet<String> =
             loadable.filter_map(|edit| Some(edit.path.file_name()?.to_string_lossy().into_owned())).collect();
-        let mut case = Case { commands, sources, names };
+        let mut case = Case { commands, runs: &runs, sources, names };
         let mut judgement = Judgement::default();
         for mut edit in edits {
             // The layout of a source changes nothing that it does.
             if let Some(before) = edit.before && commands.iter().any(|command| command.formatted_at(edit.at)) {
                 edit.at = before;
             }
-            match newest_runs(&edit, &mut case) {
-                (true, Some((text, miss @ (Miss::Failed(_) | Miss::Crashed | Miss::Refused | Miss::ServerExit(_))))) => {
-                    judgement.failed_last.get_or_insert((text, miss));
-                }
-                (true, _) => {}
-                (false, _) if has_run_as_part(&edit, &mut case) => {}
-                (false, nearest) => judgement.not_run.push(NotRun { edit, nearest }),
+            let Found { run, nearest } = newest_runs(&edit, &mut case);
+            let Some(ran) = run.or_else(|| run_as_part(&edit, &mut case)) else {
+                judgement.not_run.push(NotRun { edit, nearest });
+                continue;
+            };
+            judgement.ran.push(ran);
+            if let Some((text, miss @ (Miss::Failed(_) | Miss::Crashed | Miss::Refused | Miss::ServerExit(_)))) = nearest {
+                judgement.failed_last.get_or_insert((text, miss));
             }
         }
         judgement
@@ -286,7 +317,7 @@ impl Command {
 
 /// A generated file can stand for a source only if it actually contained the code
 /// and a subsequent program ran that file.
-fn has_run_as_part(edit: &Edit, case: &mut Case<'_>) -> bool {
+fn run_as_part(edit: &Edit, case: &mut Case<'_>) -> Option<Ran> {
     let mut generated = Vec::new();
     for command in case.commands.iter().filter(|command| command.at >= edit.at) {
         for (key, path) in &command.wholes {
@@ -298,5 +329,6 @@ fn has_run_as_part(edit: &Edit, case: &mut Case<'_>) -> bool {
             }
         }
     }
-    generated.iter().any(|whole| newest_runs(whole, case).0)
+    let ran = generated.iter().find_map(|whole| newest_runs(whole, case).run)?;
+    Some(Ran { path: edit.path.clone(), ..ran })
 }

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 
-const MAX_CONCURRENT_PAYLOAD_SYNCS: usize = 8;
+pub(super) const MAX_CONCURRENT_PAYLOAD_SYNCS: usize = 8;
 
 // Path ordering deduplicates payloads within one rollout. Each value Arc
 // identifies one enrollment, independently of both the path and the file version.
@@ -180,7 +180,13 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<(usize, us
             })
             .map(|(path, _)| Arc::clone(path))
             .collect::<Vec<_>>();
-        sync_payload_files(&unsynced)?;
+        sync_payload_files(SyncPhase::Barrier, &unsynced, |path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)?
+                .sync_all()
+        })?;
         if let Some(payloads) = generation.upgrade() {
             let mut current = payloads.lock().unwrap_or_else(PoisonError::into_inner);
             for (path, enrolled) in &pending {
@@ -196,34 +202,42 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<(usize, us
     .map_err(io::Error::other)?
 }
 
+pub(super) enum SyncPhase {
+    Publication,
+    Barrier,
+}
+
 /// Independent immutable payloads can sync concurrently, but the rollout must
 /// wait for every worker. No registry lock is held during I/O; cancellation of
 /// the async observer leaves this blocking barrier and its acknowledgements owned.
-fn sync_payload_files(pending: &[Arc<Path>]) -> io::Result<()> {
-    let sync_file = |path: &Path| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?
-            .sync_all()
-    };
+pub(super) fn sync_payload_files<T: Sync>(
+    phase: SyncPhase,
+    pending: &[T],
+    sync_file: impl Fn(&T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
     let workers = MAX_CONCURRENT_PAYLOAD_SYNCS.min(pending.len());
     if workers <= 1 {
-        return pending
-            .iter()
-            .try_for_each(|path| sync_file(path.as_ref()));
+        return pending.iter().try_for_each(sync_file);
     }
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         let mut result = Ok(());
-        for chunk in pending.chunks(pending.len().div_ceil(workers)) {
+        let chunk_size = pending.len().div_ceil(workers);
+        for (index, chunk) in pending.chunks(chunk_size).enumerate() {
             let sync_file = &sync_file;
             match std::thread::Builder::new().spawn_scoped(scope, move || {
-                chunk.iter().try_for_each(|path| sync_file(path.as_ref()))
+                chunk.iter().try_for_each(sync_file)
             }) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
-                    result = Err(error);
+                    result = match phase {
+                        // Publication was serial before batching. Finish only
+                        // the unstarted suffix if no more threads are available.
+                        SyncPhase::Publication => pending[index * chunk_size..]
+                            .iter()
+                            .try_for_each(sync_file),
+                        SyncPhase::Barrier => Err(error),
+                    };
                     break;
                 }
             }

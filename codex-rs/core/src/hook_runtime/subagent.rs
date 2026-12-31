@@ -31,6 +31,7 @@ pub(super) async fn bind_parent(session: &Session, turn: &TurnContext) {
     if task.turn_context.validation_root_turn == turn.validation_root_turn
         && !task.turn_context.session_source.is_non_root_agent()
     {
+        turn.inherit_persistent_budget(&task.turn_context);
         turn.extension_data.insert(Parent {
             session: Arc::downgrade(&parent), turn: Arc::downgrade(&task.turn_context),
             cancel: task.cancellation_token.clone(),

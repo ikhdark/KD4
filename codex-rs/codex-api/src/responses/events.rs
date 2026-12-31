@@ -65,6 +65,12 @@ pub enum ResponseEvent {
 }
 
 impl ResponseEvent {
+    /// Creation (even without an ID) or output confirms the request. A
+    /// connection-level notice can arrive before the request was sent.
+    pub fn confirms_request_acceptance(&self) -> bool {
+        matches!(self, Self::Created { .. }) || self.advances_model_response()
+    }
+
     /// Reports provider output progress, excluding response headers and sideband events.
     pub fn advances_model_response(&self) -> bool {
         match self {

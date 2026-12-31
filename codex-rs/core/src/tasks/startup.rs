@@ -190,6 +190,7 @@ impl Session {
         let task_kind = task.kind();
         let span_name = task.span_name();
         let turn_started_at_unix_ms = turn_context.turn_timing_state.mark_turn_started();
+        turn_context.start_persistent_budget(turn_started_at_unix_ms);
         turn_context.turn_timing_state.bind_runtime_observations(
             &self.thread_id.to_string(), &turn_context.sub_id);
         turn_context

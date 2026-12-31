@@ -66,82 +66,75 @@ pub(super) fn analyze_graph<'a>(
         return Err(json!({"status": MetricStatus::Unavailable, "reason": "dependency_graph_incomplete",
             "graphReasons": graph_reasons}));
     }
-    let index: HashMap<&str, &Node> = graph
+    let index: HashMap<&str, usize> = graph
         .nodes
         .iter()
-        .map(|node| (node.id.as_str(), node))
+        .enumerate()
+        .map(|(i, node)| (node.id.as_str(), i))
         .collect();
     if index.len() != graph.nodes.len() {
         return Err(unavailable("duplicate_graph_node_identity"));
     }
-    let mut indegree: HashMap<&str, usize> = HashMap::with_capacity(index.len());
-    let mut successors: HashMap<&str, Vec<&str>> = HashMap::new();
-    for node in &graph.nodes {
+    let mut indegree = Vec::with_capacity(index.len());
+    // Chain successor edges in one buffer instead of a list per node.
+    let mut first_edge = vec![None; index.len()];
+    let mut edges = Vec::with_capacity(index.len());
+    let mut ready = Vec::new();
+    for (i, node) in graph.nodes.iter().enumerate() {
         if node_duration(node).is_none() {
             return Err(unavailable("graph_node_span_invalid"));
         }
-        indegree.entry(node.id.as_str()).or_insert(0);
+        indegree.push(node.depends_on.len());
+        if node.depends_on.is_empty() {
+            ready.push(i);
+        }
         for dependency in &node.depends_on {
-            if !index.contains_key(dependency.as_str()) {
+            let Some(&prior) = index.get(dependency.as_str()) else {
                 return Err(unavailable("unknown_graph_dependency"));
-            }
-            successors
-                .entry(dependency.as_str())
-                .or_default()
-                .push(node.id.as_str());
-            *indegree.entry(node.id.as_str()).or_insert(0) += 1;
+            };
+            edges.push((i, first_edge[prior].replace(edges.len())));
         }
     }
-    let mut ready = indegree
-        .iter()
-        .filter(|(_, count)| **count == 0)
-        .map(|(id, _)| *id)
-        .collect::<Vec<_>>();
-    let mut order = Vec::with_capacity(index.len());
-    while let Some(id) = ready.pop() {
-        order.push(id);
-        for next in successors.get(id).into_iter().flatten() {
-            if let Some(count) = indegree.get_mut(next) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    ready.push(*next);
-                }
+    // Propagate execution distance only once all incoming edges have contributed.
+    let mut best = vec![0_u64; index.len()];
+    let mut execution_work = 0_u64;
+    let mut visited = 0;
+    while let Some(i) = ready.pop() {
+        visited += 1;
+        let node = &graph.nodes[i];
+        let weight = match node.kind {
+            Kind::Tool if nested_cell(node, parents) => 0,
+            Kind::Model | Kind::Tool => node_duration(node).unwrap_or(0),
+            Kind::Boundary | Kind::Wait => 0,
+        };
+        execution_work = execution_work.saturating_add(weight);
+        best[i] = best[i].saturating_add(weight);
+        let mut edge = first_edge[i];
+        while let Some(link) = edge {
+            let (next, following) = edges[link];
+            best[next] = best[next].max(best[i]);
+            indegree[next] = indegree[next].saturating_sub(1);
+            if indegree[next] == 0 {
+                ready.push(next);
             }
+            edge = following;
         }
     }
-    if order.len() != index.len() {
+    if visited != index.len() {
         return Err(unavailable("cyclic_task_graph"));
     }
-    let execution = |node: &Node| match node.kind {
-        Kind::Tool if nested_cell(node, parents) => 0,
-        Kind::Model | Kind::Tool => node_duration(node).unwrap_or(0),
-        Kind::Boundary | Kind::Wait => 0,
-    };
-    let mut best: HashMap<&str, u64> = HashMap::with_capacity(order.len());
-    let mut execution_work = 0u64;
-    for id in &order {
-        let node = index[id];
-        let weight = execution(node);
-        execution_work = execution_work.saturating_add(weight);
-        let prior = node
-            .depends_on
-            .iter()
-            .map(|dependency| best.get(dependency.as_str()).copied().unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-        best.insert(*id, prior.saturating_add(weight));
-    }
-    let Some(finish) = index.get(graph.finish_node.as_str()).copied() else {
+    let Some(&finish_index) = index.get(graph.finish_node.as_str()) else {
         return Err(unavailable("finish_node_not_recorded"));
     };
     // Walk back through each node's binding (latest-finishing) prerequisite.
+    let finish = &graph.nodes[finish_index];
     let mut path = vec![finish];
     let mut current = finish;
     while !current.depends_on.is_empty() && path.len() <= index.len() {
         let next = current
             .depends_on
             .iter()
-            .filter_map(|id| index.get(id.as_str()).copied())
+            .filter_map(|id| index.get(id.as_str()).map(|&i| &graph.nodes[i]))
             .max_by(|a, b| {
                 a.end_ns
                     .cmp(&b.end_ns)
@@ -159,8 +152,8 @@ pub(super) fn analyze_graph<'a>(
     }
     path.reverse();
     let mut analysis = PathAnalysis {
+        labels: Vec::with_capacity(path.len()),
         path,
-        labels: Vec::new(),
         elapsed: 0,
         model: 0,
         tool: 0,
@@ -168,7 +161,7 @@ pub(super) fn analyze_graph<'a>(
         wait: 0,
         handoff: 0,
         retry_handoff: 0,
-        execution_span: best.get(finish.id.as_str()).copied().unwrap_or(0),
+        execution_span: best[finish_index],
         execution_work,
         contiguous: true,
     };

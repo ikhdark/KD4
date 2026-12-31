@@ -38,6 +38,11 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    // Like other catalog-specific efforts, Persistent cannot use in-history effort updates.
+    pub fn is_persistent(&self) -> bool {
+        matches!(self, Self::Custom(value) if value == "persistent")
+    }
+
     /// Returns the exact value used on the wire.
     pub fn as_str(&self) -> &str {
         match self {

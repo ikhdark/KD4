@@ -118,6 +118,11 @@ impl Words {
         false
     }
 
+    /// Whether it names the last part of the path, or one of the folders in it.
+    pub(super) fn name_part(&self, path: &Path) -> bool {
+        path.iter().any(|part| self.parts.contains(&part.to_string_lossy().to_lowercase()))
+    }
+
     /// Whether it names the folder that this file lies in, and not only another file of it.
     pub(super) fn name_folder(&self, path: &Path) -> bool {
         let Some(folder) = path.parent().and_then(Path::file_name) else { return false };

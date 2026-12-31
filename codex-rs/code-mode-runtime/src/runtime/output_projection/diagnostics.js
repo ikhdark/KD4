@@ -214,7 +214,7 @@
   // One command receipt reaches a helper's evidence as terminal, as the last
   // observation and often as a whole stream. Shared by ordinary printing and by
   // caught errors; undefined means print the value as it is.
-  function commandDisplay(item) {
+  function commandDisplay(item, diagnostic = false) {
     const command = commandEvidenceOf(item);
     if (command?.terminal && descriptor(item, 'terminal')?.value === command.terminal &&
         descriptor(item, 'observations')?.value === command.observations &&
@@ -250,6 +250,27 @@
         delete display.stdout;
         delete display.stderr;
         return display;
+      }
+      // Only the projector renders the private retained_stdout layout. A
+      // diagnostic can also be serialized directly, with a raw terminal.
+      const projected = receipt?.projected;
+      if (!diagnostic && projected && !receipt.root && hasOwn(projected, 'display_only') &&
+          !hasOwn(projected, 'output') && !hasOwn(receipt.original, 'display_only') &&
+          display.ok === true && display.success === true && display.exit_code === 0 &&
+          display.streams_complete === true && display.stream_chunks_complete === true &&
+          display.stderr === '' && receipt.original.stderr === '' &&
+          typeof display.stdout === 'string' && display.stdout === receipt.original.stdout &&
+          display.stdout === receipt.original.output && originalDisplayRealm() &&
+          same(command.terminal, receipt.original) &&
+          same(display.stream_ranges, receipt.original.stream_ranges)) {
+        // These fields encode stdout itself, unlike merged or normalized
+        // output layouts. Name the visible encoding, not a literal alias.
+        const layout = ['stdout_line_runs', 'stdout_path_lines', 'stdout_numbered_hits', 'stdout_git_rows']
+          .find(key => hasOwn(projected, key) && !hasOwn(receipt.original, key));
+        if (layout) {
+          display.stdout = {encoded_by: 'terminal.' + layout};
+          return display;
+        }
       }
       // A polled command can also deliver all exact stdout at settlement.
       // Alias only when the literal terminal display is that entire stream;
@@ -315,7 +336,7 @@
       if (seen.has(value)) return "[circular error evidence]";
       seen.add(value);
       const nativeError = isNativeError(value);
-      if (!nativeError) value = commandDisplay(value) ?? value;
+      if (!nativeError) value = commandDisplay(value, true) ?? value;
       const array = Array.isArray(value);
       const result = Object.create(null);
       const fields = array ? (result.entries = Object.create(null)) : result;

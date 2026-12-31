@@ -2,12 +2,11 @@
 
 use std::collections::HashSet;
 
-use codex_protocol::models::BaseInstructions;
-use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::trace;
 
+use crate::client::ModelClientSession;
 use crate::session::context_window;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -15,7 +14,8 @@ use crate::session::turn_context::TurnContext;
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
-use super::pressure_retirement::full_window;
+use super::formatted_estimate::FormattedEstimate;
+use super::formatted_estimate::calibrated_savings;
 use super::relief_ledger::ReliefPrediction;
 use super::retirement_pricing::project_retirement_checkpoint;
 use super::retirement_pricing::retirement_target;
@@ -49,7 +49,7 @@ use crate::session::turn::context_maintenance::cached_input_price::cached_input_
 pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     sess: &Session,
     turn_context: &TurnContext,
-    delivered: Option<&[ResponseItem]>,
+    client_session: &ModelClientSession,
     cold_boundary: bool,
     cell_output_starved: bool,
     cancellation_token: &CancellationToken,
@@ -97,13 +97,12 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         }
         (call_ids, saved, state.history.clone())
     };
-    let Some(delivered) = delivered else {
+    let Some(charged) = client_session.effective_retirement_rent(
+        history.tool_history_state_ref(), &call_ids, history.raw_items(),
+    ) else {
         observation.outcome = RetirementOutcome::LogicalPromptUnavailable;
         return false;
     };
-    let charged = history
-        .tool_history_state_ref()
-        .pressure_retirement_rent(&call_ids, history.raw_items(), delivered);
     let charged_this_request = charged.values().copied().fold(0_u64, u64::saturating_add);
     let carried = {
         let mut state = sess.state.lock().await;
@@ -118,20 +117,16 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         rent.values().copied().fold(0_u64, u64::saturating_add)
     };
     observation.selected_outputs = call_ids.len();
-    // Instructions and tool schemas stay cached across the rewrite; the clone
-    // shares item storage, so estimating outside the lock copies nothing.
-    let Some(history_tokens) = history.estimate_prepared_token_count_with_base_instructions(
-        &turn_context.model_info.input_modalities,
-        &BaseInstructions {
-            text: String::new(),
-        },
-    ) else {
-        observation.outcome = RetirementOutcome::EstimateUnavailable;
-        return false;
+    // Price only the selected outputs against their rent, without credit
+    // for retiring other outputs or reasoning. Instructions and tool schemas
+    // stay cached. A surviving duplicate may need to carry the literal again.
+    let rewritten = {
+        let checkpoint = history.pressure_retirement_checkpoint(
+            &call_ids, observation.trigger, serde_json::Value::Null,
+        );
+        let selected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
+        u64::try_from(FormattedEstimate::new(&selected, turn_context).history_tokens).unwrap_or(0)
     };
-    let rewritten = u64::try_from(history_tokens)
-        .unwrap_or(0)
-        .saturating_sub(saved);
     let scope_headroom =
         u64::try_from(limit.saturating_sub(status.auto_compact_scope_tokens)).unwrap_or(0);
     let physical_headroom = status.full_context_window_limit
@@ -189,25 +184,14 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     );
     // Selection prices individual outputs. Accounting must price the actual
     // sampling rewrite, including the exact checkpoint we are about to publish.
-    let modalities = &turn_context.model_info.input_modalities;
-    let instructions = turn_context.base_instructions.as_ref();
-    let Some(before) = history.estimate_token_count(modalities, instructions) else {
-        observation.outcome = RetirementOutcome::EstimateUnavailable;
-        return false;
-    };
+    let before = FormattedEstimate::new(&history, turn_context).tokens;
     let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
-    let Some(after) = projected.estimate_token_count(modalities, instructions) else {
+    let after = FormattedEstimate::new(&projected, turn_context);
+    let Some(limit_tokens) = after.limit_tokens else {
         observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
-    let saved_tokens = {
-        let state = sess.state.lock().await;
-        let calibrate = |local| state.prompt_token_calibration.estimate(
-            &turn_context.model_info.slug,
-            local,
-        );
-        calibrate(before).saturating_sub(calibrate(after))
-    };
+    let saved_tokens = calibrated_savings(sess, turn_context, before, after.tokens).await;
     observation.estimate_available = true;
     observation.estimated_saved_tokens = saved_tokens;
     if saved_tokens <= 0 {
@@ -215,18 +199,16 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         return false;
     }
     // A proactive cache rewrite must not itself force immediate compaction.
-    if rewritten_history_reclaim(turn_context, &status, after) > 0 {
+    if rewritten_history_reclaim(turn_context, &status, limit_tokens) > 0 {
         observation.outcome = RetirementOutcome::RewriteExceedsLimit;
         return false;
     }
+    drop(after);
     drop(projected);
-    let window = full_window(sess, turn_context, &status, limit, status.active_context_tokens).await;
-    let prompt_tokens = window.total_tokens.saturating_sub(saved_tokens);
     observation.prediction = Some(ReliefPrediction {
         event_id: None,
         relief: observation.trigger.as_str(),
-        prompt_tokens,
-        uncached_tokens: window.rewritten_tokens(prompt_tokens),
+        fixed_prefix_tokens: sess.auto_compact_window_snapshot().await.fixed_prefix_tokens.unwrap_or(0),
         shared_tokens: 0,
         prefix_credit: 0.0,
     });

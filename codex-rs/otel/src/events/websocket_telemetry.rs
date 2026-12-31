@@ -51,6 +51,7 @@ impl EventKind {
             "error" => Self::Failure("error"),
             "response.failed" => Self::Failure("response.failed"),
             "response.incomplete" => Self::Failure("response.incomplete"),
+            "message" => Self::Known("message"),
             "codex.rate_limits" => Self::Known("codex.rate_limits"),
             "codex.response.metadata" => Self::Known("codex.response.metadata"),
             "response.metadata" => Self::Known("response.metadata"),

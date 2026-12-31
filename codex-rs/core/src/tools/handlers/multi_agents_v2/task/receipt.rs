@@ -1,4 +1,5 @@
 //! Seal the bound attempt's receipt with its owned evidence and any unexercised changes.
+mod correction;
 mod sources;
 
 use std::collections::BTreeSet;
@@ -25,7 +26,6 @@ use super::ToolInvocation;
 use super::ToolOutput;
 use super::boxed_tool_output;
 use super::function_arguments;
-use super::parse_arguments;
 use super::require_typed_store;
 use super::task_store_error;
 use codex_agent_task_store::AgentReceipt;
@@ -66,8 +66,8 @@ pub(super) async fn handle_submit_agent_receipt(
         ..
     } = invocation;
     let turn = Arc::clone(&step_context.turn);
-    let arguments = function_arguments(payload)?;
-    let args: SubmitAgentReceiptArgs = parse_arguments(&arguments)?;
+    let submission = correction::decode(&payload)?;
+    let mut arguments = function_arguments(payload)?;
     let coordinator = session.services.agent_control.task_coordinator();
     let binding = coordinator.binding_for_turn(&turn).ok_or_else(|| {
         FunctionCallError::RespondToModel(super::refusal(
@@ -88,6 +88,7 @@ pub(super) async fn handle_submit_agent_receipt(
         ))));
     }
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
+    let args = correction::resolve(submission, &turn, &task, &mut arguments)?;
     let mut draft = args.into_receipt_draft(&task)?;
     // Plan publication is session-local and can run outside workspace admission.
     // Order completed admission with that owner through the durable seal; a
@@ -172,13 +173,14 @@ pub(super) async fn handle_submit_agent_receipt(
         let owner = coordinator.get_agent_task_authorization(binding.assignment_id).await
             .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
         draft.report_reads = Some(cancellation_token.run_until_cancelled(sources::reconcile(
-            &session, &step_context, &task, &owner.repo_root, &draft,
+            &session, &step_context, &task, &owner.repo_root, &draft, &arguments,
         )).await.ok_or_else(admission_cancelled)??);
     }
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
         .map_err(|error| receipt_store_error(error, binding.assignment_id, binding.attempt_id))?;
+    turn.extension_data.remove::<correction::Pending>();
     coordinator.forget_attempt_writes(binding.attempt_id);
     turn.extension_data
         .insert(crate::agent::task_coordinator::AuthoredReceiptSealed {
@@ -268,7 +270,7 @@ fn receipt_store_error(
     receipt_validation_refusal(reason, error.to_string(), correction)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitAgentReceiptArgs {
     status: AgentStatusClaim,
@@ -344,7 +346,7 @@ fn citable_read<'a>(task: &'a AgentTask, criterion_id: &str) -> Option<&'a Valid
         .filter(|call| call.is_intact_inspection())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ReceiptCriterionArgs {
     criterion_id: String,
@@ -367,7 +369,7 @@ impl ReceiptCriterionArgs {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ReceiptEvidenceRefArgs {
     call_id: String,
@@ -415,7 +417,7 @@ impl ReceiptEvidenceRefArgs {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DeclaredChangeArgs {
     path: String,

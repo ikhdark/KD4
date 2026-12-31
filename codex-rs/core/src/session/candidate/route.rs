@@ -9,14 +9,16 @@ use codex_verification::workload::Installed;
 use std::collections::BTreeSet;
 
 const CODE_CHANGED: &str =
-    "This turn changed KD4 program code. Plan one run of it for after the last relevant edit, and no build after every edit. ";
+    "This turn changed KD4 program code. Plan the necessary runs for after the last relevant edit, not a build after every edit. ";
 
 pub(super) const ROUTES: &str = concat!(
     "Cheapest ways to run KD4 code: ",
     "(1) One small program under .local/scratch that depends on the changed crate by path, started with cargo run. ",
     "Keep this package and its --target-dir for the whole task and put every case in it. Never copy KD4 source into it. ",
-    "(2) For behavior that only a whole turn shows, build codex-cli and codex-code-mode-host once after the last relevant edit and start `codex.exe debug run-turn`. ",
-    "It runs offline with scripted model replies; see /workflows/prototypes/offline_turn.",
+    "(2) For whole turns, build codex-cli and codex-code-mode-host together once after the last relevant edit. ",
+    "Use `codex.exe debug run-turn` for offline behavior with scripted replies; see /workflows/prototypes/offline_turn. ",
+    "(3) For live model behavior, run that CLI and host directly with `codex.exe exec --json` in an isolated workspace and authorized home. ",
+    "Give it a bounded task that reaches the changed path and inspect the provider response and downstream outcome.",
 );
 
 const INSTALLED_IS_CURRENT: &str =

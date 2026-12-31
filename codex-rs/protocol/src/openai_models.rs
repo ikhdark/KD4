@@ -29,6 +29,8 @@ pub use presets::{
 pub use instruction_template::ApprovalMessages;
 pub use instruction_template::ModelInstructionsVariables;
 pub use instruction_template::ModelMessages;
+pub use instruction_template::PersistentCostBudget;
+pub use instruction_template::PersistentTurnBudget;
 pub use reasoning_effort::ReasoningEffort;
 
 // Child modules log under this module's path, so existing log filters keep matching.

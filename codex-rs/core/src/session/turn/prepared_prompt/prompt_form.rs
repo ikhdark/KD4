@@ -16,13 +16,13 @@ use crate::session::session::Session;
 use crate::session::turn::terminal_read_delivery;
 use crate::session::turn_context::TurnContext;
 
-/// Returns the admitted projection, or `None` when `prompt` was admitted as prepared.
+/// Return the chosen projection (None for the original) and its admitted token estimate.
 pub(in crate::session::turn) async fn select_admitted_prompt(
     sess: &Session,
     turn_context: &TurnContext,
     prompt: &Prompt,
     cancellation_token: &CancellationToken,
-) -> CodexResult<Option<Prompt>> {
+) -> CodexResult<(Option<Prompt>, i64)> {
     let (read_prompt, computed_admission, terminal_read_projection) = if prompt.tool_calls_disabled {
         let projection = tokio::select! {
             biased;
@@ -58,8 +58,8 @@ pub(in crate::session::turn) async fn select_admitted_prompt(
         let (projected, admission) = choose_provider_read_prompt(sess, turn_context, prompt).await;
         (projected, admission, false)
     };
-    admit_prepared_prompt(
+    let tokens = admit_prepared_prompt(
         sess, turn_context, read_prompt.as_ref().unwrap_or(prompt), computed_admission, terminal_read_projection,
     ).await?;
-    Ok(read_prompt)
+    Ok((read_prompt, tokens))
 }

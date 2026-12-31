@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::time::SystemTime;
 
+use super::Evidence;
 use super::Miss;
+use super::Ran;
 use super::build::Build;
 use super::command::Command;
 use super::command::Outcome;
@@ -17,6 +19,8 @@ use super::launch::BuiltPart;
 use super::launch::Code;
 use super::launch::Ends;
 use super::launch::Run;
+use super::libraries::Library;
+use super::modules::C;
 use super::names::file_key;
 use super::program::Holds;
 use super::program::Program;
@@ -25,6 +29,7 @@ use super::program::Sources;
 /// What a decision about several files works with.
 pub(super) struct Case<'a> {
     pub(super) commands: &'a VecDeque<Command>,
+    pub(super) runs: &'a [Started<'a>],
     pub(super) sources: &'a mut Sources,
     /// The names of the edited files that a program can load when it runs.
     pub(super) names: BTreeSet<String>,
@@ -63,10 +68,17 @@ impl Command {
     }
 }
 
+/// The newest run that covers a file, and the newest command that came close.
+#[derive(Default)]
+pub(super) struct Found {
+    pub(super) run: Option<Ran>,
+    pub(super) nearest: Option<(String, Miss)>,
+}
+
 /// Command lifetimes can overlap. Use the starts of the actual programs, not their wrappers.
-pub(super) fn newest_runs(edit: &Edit, case: &mut Case<'_>) -> (bool, Option<(String, Miss)>) {
+pub(super) fn ordered_runs(commands: &VecDeque<Command>) -> Vec<Started<'_>> {
     let mut runs = Vec::new();
-    for command in case.commands {
+    for command in commands {
         for (index, process) in command.processes.iter().enumerate() {
             if !process.launch.runs.is_empty() && !command.forwards_entry(index) {
                 runs.push(Started { command, process, index });
@@ -77,8 +89,12 @@ pub(super) fn newest_runs(edit: &Edit, case: &mut Case<'_>) -> (bool, Option<(St
         let process = started.process;
         process.asked.as_ref().map_or(process.details.started, |asked| asked.at)
     });
+    runs
+}
+
+pub(super) fn newest_runs(edit: &Edit, case: &mut Case<'_>) -> Found {
     let mut nearest = None;
-    for started in runs.into_iter().rev() {
+    for started in case.runs.iter().rev() {
         let launch = &started.process.launch;
         let copies = launch.copies.get(&edit.key).into_iter().flatten().map(|path| edit.copied_to(path)).collect::<Vec<_>>();
         for run in launch.runs.iter().rev() {
@@ -89,7 +105,14 @@ pub(super) fn newest_runs(edit: &Edit, case: &mut Case<'_>) -> (bool, Option<(St
                         if let Outcome::Failed(code) = started.command.outcome(started.process) {
                             nearest.get_or_insert_with(|| (run.text.clone(), Miss::ServerExit(code)));
                         }
-                        return (true, nearest);
+                        let is_built = edit.is_compiled() && matches!(run.code, Code::Program(_) | Code::Built { .. });
+                        let run = Ran {
+                            path: edit.path.clone(),
+                            command: run.text.clone(),
+                            started: started.process.details.started,
+                            evidence: if is_built { Evidence::BuiltFrom } else { Evidence::Loads },
+                        };
+                        return Found { run: Some(run), nearest };
                     }
                     Some(Err(miss)) if nearest.as_ref().is_none_or(|(_, seen)| hint(*seen) < hint(miss)) => {
                         nearest = Some((run.text.clone(), miss));
@@ -99,7 +122,7 @@ pub(super) fn newest_runs(edit: &Edit, case: &mut Case<'_>) -> (bool, Option<(St
             }
         }
     }
-    (false, nearest)
+    Found { run: None, nearest }
 }
 
 /// How much a miss says about the file: a command that can have had nothing to do with it is the
@@ -112,7 +135,7 @@ fn hint(miss: Miss) -> u8 {
     }
 }
 
-struct Started<'a> {
+pub(super) struct Started<'a> {
     command: &'a Command,
     process: &'a Process,
     index: usize,
@@ -189,7 +212,7 @@ impl Started<'_> {
             return Some(result(current));
         }
         match &run.code {
-            Code::Program(program) => self.is_current(program, run, edit, case).map(result),
+            Code::Program(program) => self.holds(program, run, edit, case).map(|state| state.and_then(|()| self.result(run))),
             Code::Built { build, is_built_now } => build.covers(edit).then(|| {
                 let compiled = *is_built_now || case.builds().any(|(process, build)| {
                     build.covers(edit) && process.is_after(edit.at) && self.after_success(process)
@@ -263,46 +286,122 @@ impl Started<'_> {
         }))
     }
 
-    fn is_current(&self, program: &Program, run: &Run, edit: &Edit, case: &mut Case<'_>) -> Option<bool> {
-        let contained = match program.holds(edit) {
-            Holds::Current => Some(true),
-            Holds::Older => Some(false),
+    /// Whether the program holds the edited file as it is now. None if it has nothing to do with it.
+    fn holds(&self, program: &Program, run: &Run, edit: &Edit, case: &mut Case<'_>) -> Option<Result<(), Miss>> {
+        let contained = match case.sources.held(program, edit) {
+            Holds::Current => Some(Ok(())),
+            Holds::Older => Some(Err(Miss::Outdated)),
             Holds::Nothing => None,
-            Holds::AsWritten(written) => Some(written.is_some_and(|at| self.process.is_after(at) && case.fresh(edit, at))),
+            Holds::AsWritten(written) => {
+                let fresh = written.is_some_and(|at| self.process.is_after(at) && case.fresh(edit, at));
+                Some(up_to_date(fresh).and_then(|()| {
+                    if case.sources.leave_out(program, edit) { Err(Miss::Unreferenced) } else { Ok(()) }
+                }))
+            }
             Holds::Unknown => {
                 let folder = program.path.parent().map(file_key).unwrap_or_default();
                 let parts = program.parts.iter().filter(|at| self.process.is_after(**at));
-                parts.filter_map(|&at| {
-                    let writer = case.writer(at);
-                    let compiled = match writer {
-                        Some((_, build)) => build.covers(edit),
-                        None => edit.is_compiled() && edit.is_near(&folder),
-                    };
-                    compiled.then(|| edit.at <= at && writer.is_none_or(|(build, _)| build.is_after(edit.at)))
-                }).max()
+                best(parts.filter_map(|&at| case.made(edit, at, &folder)))
             }
         };
         contained.or_else(|| {
             let name = edit.path.file_name()?.to_string_lossy();
             let can_load = !edit.is_compiled() && !edit.deleted && edit.is_near(&run.place);
-            (can_load && case.sources.names(program, &name, &case.names)).then(|| self.current(edit))
+            (can_load && case.sources.names(program, &name, &case.names)).then(|| up_to_date(self.current(edit)))
         })
     }
 }
 
-impl Case<'_> {
-    fn builds(&self) -> impl Iterator<Item = (&Process, &Build)> {
+fn up_to_date(is_fresh: bool) -> Result<(), Miss> {
+    if is_fresh { Ok(()) } else { Err(Miss::Outdated) }
+}
+
+/// One part that holds the file as it is now is enough.
+fn best(states: impl Iterator<Item = Result<(), Miss>>) -> Option<Result<(), Miss>> {
+    states.reduce(|first, next| if first.is_err() && next.is_ok() { next } else { first })
+}
+
+impl<'a> Case<'a> {
+    fn builds(&self) -> impl Iterator<Item = (&'a Process, &'a Build)> {
         self.commands.iter().flat_map(|command| &command.processes).filter_map(|process| {
             Some((process, process.launch.build.as_ref()?))
         })
     }
 
+    fn lived_at(&self, time: SystemTime) -> impl Iterator<Item = &'a Process> {
+        self.commands.iter().flat_map(|command| &command.processes).filter(move |process| process.lived_at(time))
+    }
+
     /// Inputs can have been read by the outermost build before a nested compiler starts.
-    fn writer(&self, written: SystemTime) -> Option<(&Process, &Build)> {
+    fn writer(&self, written: SystemTime) -> Option<(&'a Process, &'a Build)> {
         self.builds().filter(|(process, _)| process.lived_at(written)).min_by_key(|(process, _)| process.details.started)
     }
 
+    /// For a known input, an independent build cannot age the output just because it
+    /// overlapped the write. Keep the earliest start within each possible producer's
+    /// command, including outer builds. Without a match retain the conservative bound.
     fn fresh(&self, edit: &Edit, written: SystemTime) -> bool {
-        edit.at <= written && self.writer(written).is_none_or(|(process, _)| process.is_after(edit.at))
+        if edit.at > written {
+            return false;
+        }
+        let mut matched = false;
+        let mut earlier = false;
+        for command in self.commands {
+            let mut covers = false;
+            let mut began_before_edit = false;
+            for process in &command.processes {
+                let Some(build) = &process.launch.build else { continue };
+                if process.lived_at(written) {
+                    covers |= build.covers(edit);
+                    began_before_edit |= !process.is_after(edit.at);
+                }
+            }
+            if covers && began_before_edit {
+                return false;
+            }
+            matched |= covers;
+            earlier |= began_before_edit;
+        }
+        matched || !earlier
+    }
+
+    /// Whether what was written at this time in the folder holds the edited file as it is now, by the
+    /// build that wrote it. None if it has nothing to do with the file.
+    fn made(&mut self, edit: &Edit, written: SystemTime, folder: &String) -> Option<Result<(), Miss>> {
+        let contained = match self.writer(written) {
+            Some((_, build)) if build.covers(edit) => Ok(()),
+            Some((_, build)) => self.linked(edit, build, written)?,
+            None if self.lived_at(written).any(|process| process.launch.part.as_ref().is_some_and(|part| part.covers(edit))) => {
+                return None;
+            }
+            None if edit.is_compiled() && edit.is_near(folder) => Ok(()),
+            None => return None,
+        };
+        Some(contained.and_then(|()| up_to_date(self.fresh(edit, written))))
+    }
+
+    /// The same for the libraries that a compiler linked. Each is as old as its own build.
+    fn linked(&mut self, edit: &Edit, build: &Build, written: SystemTime) -> Option<Result<(), Miss>> {
+        best(build.libraries().iter().filter_map(|library| {
+            if !library.holds(edit, self.sources).unwrap_or_else(|| self.is_made_from(library, edit)) {
+                return None;
+            }
+            let fresh = library.written.is_some_and(|at| self.fresh(edit, at));
+            Some(up_to_date(fresh).and_then(|()| {
+                if build.uses(library, written) == Some(false) { Err(Miss::Unreferenced) } else { Ok(()) }
+            }))
+        }))
+    }
+
+    /// Whether the build that wrote a library compiled the file. Several can have run at that time. An
+    /// object file that no known build wrote is enough where it is newer than a source of its project.
+    fn is_made_from(&self, library: &Library, edit: &Edit) -> bool {
+        let Some(written) = library.written else { return false };
+        let mut builds = self.lived_at(written)
+            .filter_map(|process| process.launch.part.as_ref().or(process.launch.build.as_ref())).peekable();
+        if builds.peek().is_some() {
+            return builds.any(|build| build.is_given(edit));
+        }
+        library.name.is_none() && edit.is_in(C) && edit.at <= written && library.path.parent().is_some_and(|folder| edit.is_near(&file_key(folder)))
     }
 }

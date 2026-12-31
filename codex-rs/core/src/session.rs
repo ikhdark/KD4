@@ -144,6 +144,8 @@ pub(crate) use mailbox_storage::TOOL_MESSAGE_ID_PREFIX;
 mod mcp;
 mod mcp_runtime;
 mod model_usage;
+mod persistent_budget;
+mod persistent_guidance;
 pub(crate) mod multi_agents;
 pub(crate) mod paired_lifecycle;
 pub(crate) mod resume_inventory;
