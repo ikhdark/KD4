@@ -13,17 +13,16 @@ use super::canonical_textual_output_identity;
 use super::receipts::json_object_matches_artifact_reference;
 use super::sha256;
 
-/// The recipe of each check depends on what the check found, so this defers to it.
 const ARTIFACT_PINS_HELP: &str = concat!(
-    "Each reference_check is an audit already made; use the recovery it gives. ",
-    "Arguments with selectors: read directly, replacing those selectors with the original ones you still miss. ",
-    "Arguments with audit_only: run them unchanged, then read with that artifact_id, any source_thread_id and the missing selectors. ",
-    "No arguments: follow the instruction. ",
-    "Only identity_match matched confirms the recorded artifact. Follow continuations. Audit and recovered_selectors are not examination. Reject mismatches; never replay producers.",
+    "Results from before the compaction that are still stored. ",
+    "Only when you need one again: read_tool_output({artifact_id, selectors:[{kind:\"bytes\", start:0, end:bytes}]}). ",
+    "unverified: nothing confirms that it is the recorded one. directory lists the others; its selector reads it.",
 );
 const ARTIFACT_DIRECTORY_ORIGIN: &str = "context:artifact_directory";
 
-pub const COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET: usize = 2_000;
+/// Recorded checkpoints used 1 pin in 7. This holds more of them than the double budget did when
+/// every pin carried its whole audit.
+pub const COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET: usize = 1_000;
 const COMPACTION_ARTIFACT_PIN_MAX_ITEMS: usize = 32;
 
 #[derive(Default)]
@@ -40,13 +39,28 @@ struct AdditionalArtifactReference {
 
 impl AdditionalArtifactReference {
     fn pin_value(&self) -> serde_json::Value {
-        serde_json::json!({
-            "artifact_id": self.id,
-            "reference_status": "no_matching_ledger_pin",
-            "bytes": self.bytes,
-            "sha256": self.sha256,
-        })
+        // Nothing else holds this identity, so it stays with the handle.
+        let mut pin = serde_json::json!({"artifact_id": self.id});
+        for (key, value) in [("bytes", &self.bytes), ("sha256", &self.sha256)] {
+            if let Some(value) = value {
+                pin[key] = value.clone();
+            }
+        }
+        pin
     }
+}
+
+/// The prompt names what a result is and how to get it. The ledger keeps the identity and the call,
+/// and the directory the full pin.
+fn for_prompt(pin: &mut serde_json::Value) {
+    let Some(fields) = pin.as_object_mut() else { return };
+    for key in ["version", "call_id", "semantic_class", "sha256", "retrieval"] {
+        fields.remove(key);
+    }
+    if fields.get("successful") == Some(&true.into()) {
+        fields.remove("successful");
+    }
+    fields.retain(|_, value| !value.is_null());
 }
 
 pub struct PreparedArtifactPins {
@@ -400,12 +414,9 @@ impl ToolHistoryState {
             let mut pin = match reference {
                 PinReference::Candidate(candidate) => {
                     let mut identity = serde_json::json!({
-                        "version": 1,
                         "kind": "tool_history_artifact_pin",
                         "artifact_id": candidate.artifact_id,
                         "bytes": candidate.artifact_bytes,
-                        "sha256": candidate.artifact_sha256,
-                        "successful": candidate.successful,
                     });
                     if self.artifact_pin_source_invalidated(candidate) {
                         identity["source_dependencies_current"] = false.into();
@@ -414,20 +425,21 @@ impl ToolHistoryState {
                     // completeness. The overflow directory retains the full pin.
                     identity["inline_evidence_omitted"] = true.into();
                     let bytes = serde_json::to_string(&identity).ok()?.len();
-                    // The fuller forms have the same identity and invalidation
-                    // fields plus call_id, tool_identity, semantic_class and
-                    // evidence; even empty, these exceed the omission marker.
+                    // The fuller forms have the same fields plus tool_identity
+                    // and a digest, which exceed the omission marker.
                     if !fits(bytes, 0) {
                         continue;
                     }
                     minimum = Some((identity, bytes));
                     let raw = candidate.artifact_pin_value()?;
                     rendered_candidates.insert(candidate.call_id.clone(), raw.clone());
-                    self.decorate_artifact_pin_value(candidate, raw, &reverse_sources)
+                    let mut pin = self.decorate_artifact_pin_value(candidate, raw, &reverse_sources);
+                    for_prompt(&mut pin);
+                    pin
                 }
-                PinReference::Internal(id, ArtifactOrigin(call_id, bytes, sha, _)) => {
+                PinReference::Internal(id, ArtifactOrigin(call_id, bytes, _, _)) => {
                     let mut pin = serde_json::json!({
-                        "artifact_id": id, "call_id": call_id, "bytes": bytes, "sha256": sha,
+                        "artifact_id": id, "call_id": call_id, "bytes": bytes,
                     });
                     if !fits(serde_json::to_string(&pin).ok()?.len(), 0) {
                         continue;
@@ -439,22 +451,14 @@ impl ToolHistoryState {
                 }
                 PinReference::Additional(reference) => reference.pin_value(),
             };
-            if let Some(ranges) = pin["artifact_id"]
-                .as_str()
-                .and_then(|id| self.recovered_artifact_selectors(id))
-            {
-                pin["recovered_selectors"] = serde_json::json!(ranges);
-            }
-            // The sidecar explains retrieval once for all pins. Standalone pins
-            // still carry their own instructions when projected without it.
-            pin.as_object_mut()?.remove("retrieval");
+
             let mut bytes = serde_json::to_string(&pin).ok()?.len();
             let mut counter_growth = 0;
             if !fits(bytes, 0) {
                 let next = omitted_details + 1;
                 counter_growth = next.to_string().len() - omitted_details.to_string().len();
                 let reduced = pin.as_object_mut()?;
-                reduced.remove("recovered_selectors");
+
                 reduced.remove("digest");
                 reduced.remove("sources");
                 bytes = serde_json::to_string(&pin).ok()?.len();
