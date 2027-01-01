@@ -9,7 +9,16 @@ use sha2::Sha256;
 
 use codex_command_analysis::command_shape::CommandInvocation;
 
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActionKind {
+    Function,
+    ToolSearch,
+    Custom,
+}
+
 pub(super) struct CanonicalToolAction {
+    kind: ActionKind,
     pub(super) value: Value,
     pub(super) identity_payload: Option<String>,
 }
@@ -24,21 +33,25 @@ pub(super) fn canonical_tool_action(payload: &ToolPayload) -> CanonicalToolActio
                     let value = canonicalize_json(&arguments);
                     let identity_payload = serde_json::to_string(&value).ok();
                     CanonicalToolAction {
+                        kind: ActionKind::Function,
                         value,
                         identity_payload,
                     }
                 }
                 Err(_) => CanonicalToolAction {
+                    kind: ActionKind::Function,
                     value: Value::String(arguments.clone()),
                     identity_payload: None,
                 },
             }
         }
         ToolPayload::ToolSearch { arguments } => CanonicalToolAction {
+            kind: ActionKind::ToolSearch,
             value: Value::String(arguments.query.clone()),
             identity_payload: Some(arguments.query.clone()),
         },
         ToolPayload::Custom { input } => CanonicalToolAction {
+            kind: ActionKind::Custom,
             value: Value::String(input.clone()),
             identity_payload: Some(input.clone()),
         },
