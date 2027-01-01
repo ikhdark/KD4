@@ -70,7 +70,7 @@ pub(super) fn compaction_reply(ordinal: usize, body: &Value) -> ScriptedReply {
 
 /// The reply of one script step, and how long the model takes before it sends it.
 pub(super) fn scripted_reply(step: ModelStep, body: &Value) -> (Duration, ScriptedReply) {
-    let ModelStep { mut items, end, delay } = step;
+    let ModelStep { mut items, end, delay, select_effort: _ } = step;
     items.iter_mut().for_each(|item| fill_references(item, body));
     let answer = match end {
         ReplyEnd::Completed(usage) => {
@@ -147,7 +147,7 @@ pub(super) fn catalog_entry(facts: &ModelFacts) -> anyhow::Result<ModelInfo> {
         "base_instructions": "",
         "model_messages": facts.model_messages,
         "supports_reasoning_summaries": true,
-        "supports_reasoning_effort_updates": true,
+        "supports_reasoning_effort_updates": facts.takes_effort_updates,
         "support_verbosity": true,
         "default_verbosity": "low",
         "truncation_policy": {"mode": "tokens", "limit": 10_000},

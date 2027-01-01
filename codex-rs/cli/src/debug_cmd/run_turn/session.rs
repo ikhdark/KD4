@@ -26,6 +26,7 @@ use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReplayDisposition;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::timing::observations;
 use codex_protocol::user_input::UserInput;
@@ -276,6 +277,9 @@ async fn thread_manager(config: &Config, driver: OfflineDriver) -> anyhow::Resul
     .await?
 }
 
+/// A reply waits at least this long behind a settings change, so that the next request follows it.
+const SETTINGS_ARRIVE: Duration = Duration::from_millis(500);
+
 struct TurnRun {
     thread: Arc<CodexThread>,
     thread_id: ThreadId,
@@ -413,7 +417,11 @@ impl TurnRun {
         };
         // A closed receiver means that the turn gave the request up. Its next event says why.
         match step {
-            Ok(step) => {
+            Ok(mut step) => {
+                if let Some(effort) = step.select_effort.take() {
+                    step.delay = step.delay.max(SETTINGS_ARRIVE);
+                    self.select_effort(effort).await;
+                }
                 let (delay, answer) = scripted_reply(step, &body);
                 if delay.is_zero() {
                     let _ = reply.send(answer);
@@ -427,6 +435,20 @@ impl TurnRun {
             Err(ended) => {
                 let _ = reply.send(ended);
             }
+        }
+    }
+
+    /// The same operation that a client sends when the user changes the effort.
+    async fn select_effort(&mut self, effort: String) {
+        let selected = match serde_json::from_value(Value::String(effort)) {
+            Ok(effort) => {
+                let thread_settings = ThreadSettingsOverrides { effort: Some(Some(effort)), ..Default::default() };
+                self.thread.submit(Op::ThreadSettings { thread_settings }).await.map(|_| ()).map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = selected {
+            self.observed.warning(&format!("the script's select_effort was not applied: {error}"));
         }
     }
 

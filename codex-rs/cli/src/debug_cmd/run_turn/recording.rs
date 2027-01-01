@@ -62,6 +62,7 @@ pub(super) fn parse(text: &str, turn: Option<&str>) -> anyhow::Result<TurnSource
             .as_i64()
             .context("the recorded turn has no context window")?,
         reasoning_effort: context["effort"].as_str().map(str::to_owned),
+        takes_effort_updates: true,
         model_messages: None,
     };
 
@@ -133,6 +134,7 @@ pub(super) fn parse(text: &str, turn: Option<&str>) -> anyhow::Result<TurnSource
             items: request.produced,
             end: ReplyEnd::Completed(request.usage),
             delay: std::time::Duration::ZERO,
+            select_effort: None,
         });
         appended.push_back(request.appended);
     }

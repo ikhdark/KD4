@@ -57,6 +57,9 @@ pub(crate) struct DebugRunTurnCommand {
     /// still running, {"answer": "<final text>"}, {"say": "<progress text>"} or a raw
     /// Responses output item. An entry can also be
     /// {"items": [...], "usage": {"input_tokens": 1, "output_tokens": 1}, "delay_ms": 500}.
+    /// "select_effort": "low" beside "items" is the user who changes the effort while the model
+    /// works on that reply. changed_bytes in /requests/items names what the next request did not
+    /// send again byte for byte. "takes_effort_updates": false stands for a model without them.
     /// "workers": {"<task_name>": [[item, ...], ...]} answers the workers that the turn starts.
     /// {{<call ID>#<JSON pointer>}} inserts a value from an earlier JSON result of the same
     /// thread. Calls are call_<entry>_<item>, and call_<task_name>_<entry>_<item> in a worker.

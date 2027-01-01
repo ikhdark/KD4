@@ -39,6 +39,8 @@ pub(super) struct ModelFacts {
     pub(super) context_window: i64,
     pub(super) reasoning_effort: Option<String>,
     pub(super) model_messages: Option<codex_protocol::openai_models::ModelMessages>,
+    /// Whether a later request can change the effort behind what was sent before.
+    pub(super) takes_effort_updates: bool,
 }
 
 pub(super) struct ModelStep {
@@ -46,6 +48,8 @@ pub(super) struct ModelStep {
     pub(super) end: ReplyEnd,
     /// How long the model takes before it sends this reply.
     pub(super) delay: Duration,
+    /// What the user selects while the model works on this reply.
+    pub(super) select_effort: Option<String>,
 }
 
 pub(super) enum ReplyEnd {
@@ -121,6 +125,8 @@ struct Script {
     #[serde(default)]
     reasoning_effort: Option<String>,
     model_messages: Option<codex_protocol::openai_models::ModelMessages>,
+    #[serde(default)]
+    takes_effort_updates: Option<bool>,
 }
 
 /// A reply that says how it ends, with at most one of the three ends. It completes without one.
@@ -133,6 +139,7 @@ struct ScriptedStep {
     error: Option<WireError>,
     #[serde(default)]
     delay_ms: u64,
+    select_effort: Option<String>,
 }
 
 /// The wire `error` event without its type.
@@ -150,9 +157,9 @@ const LOST_CONNECTION: &str = "drop";
 /// Refuses what it does not know: a reply whose end was ignored would complete instead.
 fn parse_step(response: Value) -> anyhow::Result<ModelStep> {
     if let Value::Array(items) = response {
-        return Ok(ModelStep { items, end: ReplyEnd::Completed(None), delay: Duration::ZERO });
+        return Ok(ModelStep { items, end: ReplyEnd::Completed(None), delay: Duration::ZERO, select_effort: None });
     }
-    let ScriptedStep { items, usage, close, error, delay_ms } = serde_json::from_value(response)?;
+    let ScriptedStep { items, usage, close, error, delay_ms, select_effort } = serde_json::from_value(response)?;
     let end = match (usage, close, error) {
         (usage, None, None) => ReplyEnd::Completed(usage),
         (None, Some(close), None) => ReplyEnd::Interrupted(parse_close(&close)?),
@@ -169,7 +176,7 @@ fn parse_step(response: Value) -> anyhow::Result<ModelStep> {
         }
         _ => anyhow::bail!("give at most one of \"usage\", \"close\" and \"error\" next to \"items\""),
     };
-    Ok(ModelStep { items, end, delay: Duration::from_millis(delay_ms) })
+    Ok(ModelStep { items, end, delay: Duration::from_millis(delay_ms), select_effort })
 }
 
 fn parse_close(close: &Value) -> anyhow::Result<ScriptedInterruption> {
@@ -203,6 +210,7 @@ fn parse_script(text: &str) -> anyhow::Result<TurnSource> {
             context_window: script.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
             reasoning_effort: script.reasoning_effort,
             model_messages: script.model_messages,
+            takes_effort_updates: script.takes_effort_updates.unwrap_or(true),
         },
         steps,
         workers,
@@ -219,14 +227,14 @@ fn expand_steps(
         .into_iter()
         .enumerate()
         .map(|(step, response)| {
-            let ModelStep { items, end, delay } =
+            let ModelStep { items, end, delay, select_effort } =
                 parse_step(response).with_context(|| format!("{thread}responses/{step}"))?;
             let items = items
                 .into_iter()
                 .enumerate()
                 .map(|(index, item)| expand_item(item, thread, step, index))
                 .collect::<anyhow::Result<_>>()?;
-            Ok(ModelStep { items, end, delay })
+            Ok(ModelStep { items, end, delay, select_effort })
         })
         .collect()
 }
