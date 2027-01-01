@@ -20,6 +20,7 @@ use crate::git_path::repository_root;
 use crate::operations::GitCommandControl;
 use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git_command_with;
+use crate::operations::read::read_git_command_with_input;
 use crate::operations::read::spawn_git_read;
 use crate::private_index::private_index_copy;
 
@@ -46,13 +47,19 @@ pub const DEFAULT_DIFF_FILES: usize = 50;
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffComparison {
+    /// Everything in the working tree that differs from HEAD, new files included.
+    All,
     Staged,
     Unstaged,
     Revisions,
 }
 
 impl DiffComparison {
-    pub const ALL: [Self; 3] = [Self::Staged, Self::Unstaged, Self::Revisions];
+    pub const ALL: [Self; 4] = [Self::All, Self::Staged, Self::Unstaged, Self::Revisions];
+
+    fn reads_working_tree(self) -> bool {
+        matches!(self, Self::All | Self::Unstaged)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -165,7 +172,8 @@ pub struct MergeBaseSelection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffRequest {
-    comparison: DiffComparison,
+    /// Left out, two revisions if one is named and otherwise all changes since HEAD.
+    comparison: Option<DiffComparison>,
     #[serde(default)]
     use_merge_base: bool,
     #[serde(default)]
@@ -183,7 +191,7 @@ impl DiffRequest {
     /// Only the changed paths, as many as one capture holds. `base` is compared with `HEAD`.
     pub(crate) fn listing(comparison: DiffComparison, base: Option<String>) -> Self {
         Self {
-            comparison,
+            comparison: Some(comparison),
             use_merge_base: false,
             select_after_renames: false,
             head: base.is_some().then(|| "HEAD".to_owned()),
@@ -229,6 +237,11 @@ fn capture_diff(
         source_ranges,
         ..
     } = request;
+    let comparison = comparison.unwrap_or(if base.is_some() || head.is_some() {
+        DiffComparison::Revisions
+    } else {
+        DiffComparison::All
+    });
     let metadata_only = max_patch_bytes == 0 && source_ranges.is_none();
     if let Some(source) = &source_ranges {
         source.validate()?;
@@ -252,7 +265,7 @@ fn capture_diff(
     // --no-textconv does not disable clean/process filters. Override every
     // configured driver through Git's own config interface, without running it.
     // Built-in EOL/encoding normalization remains Git's, not a raw-byte claim.
-    let filters = if comparison == DiffComparison::Unstaged {
+    let filters = if comparison.reads_working_tree() {
         // The private index copy below is rewritten whole, never as a split
         // index whose shared files would be written into the repository.
         // safecrlf only adds per-file EOL warnings; the diff is unchanged.
@@ -301,9 +314,9 @@ fn capture_diff(
         ));
     }
     // Dirty-submodule checks run status inside each submodule, where its own
-    // clean filters would execute; unstaged reads compare submodule commits only.
+    // clean filters would execute; working-tree reads compare submodule commits only.
     args.push(
-        if comparison == DiffComparison::Unstaged {
+        if comparison.reads_working_tree() {
             "--ignore-submodules=dirty"
         } else {
             "--ignore-submodules=none"
@@ -320,6 +333,9 @@ fn capture_diff(
             }
         }
         DiffComparison::Unstaged => {}
+        DiffComparison::All => args.push(
+            from.commit_oid.clone().or_else(|| from.tree_oid.clone()).ok_or("missing HEAD identity")?,
+        ),
         DiffComparison::Revisions => {
             args.push(from.commit_oid.clone().ok_or("missing base identity")?);
             args.push(to.commit_oid.clone().ok_or("missing head identity")?);
@@ -332,9 +348,13 @@ fn capture_diff(
     let git_args = args.iter().map(String::as_str).collect::<Vec<_>>();
     check_inspection_argv(&git_args)?;
     // Porcelain diff writes refreshed stat data back to the index it read,
-    // even with GIT_OPTIONAL_LOCKS=0, so unstaged reads use a private copy.
-    let private_index = if comparison == DiffComparison::Unstaged {
-        Some(private_index_copy(root, control)?)
+    // even with GIT_OPTIONAL_LOCKS=0, so working-tree reads use a private copy.
+    let private_index = if comparison.reads_working_tree() {
+        let copy = private_index_copy(root, control)?;
+        if comparison == DiffComparison::All {
+            list_new_files(root, &copy.1, &filters, control)?;
+        }
+        Some(copy)
     } else {
         None
     };
@@ -414,7 +434,7 @@ fn capture_diff(
         unmatched_paths,
         git_args: args,
         filter_policy: FILTER_POLICY,
-        untracked_included: false,
+        untracked_included: comparison == DiffComparison::All,
         coherent_snapshot_verified: comparison == DiffComparison::Revisions,
         total_files,
         files,
@@ -434,6 +454,36 @@ fn capture_diff(
         merge_base_selection,
         path_selection: select_after_renames.then_some("post_rename"),
     })
+}
+
+/// Enters the untracked files in the private index as intended additions, so that the diff shows
+/// them as new files. Neither the live index nor the object store changes.
+fn list_new_files(
+    root: &Path,
+    index: &Path,
+    filters: &[(String, &str)],
+    control: &GitCommandControl,
+) -> Result<(), String> {
+    let others = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let new_files = read_git_command_with(root, &others, Some(index), filters, CAPTURE_LIMIT, control)?;
+    if !new_files.status.success() {
+        return Err(format!("Git could not list new files: {}", git_diagnostic(&new_files.stderr)));
+    }
+    if new_files.stdout.is_empty() {
+        return Ok(());
+    }
+    let add = [
+        "--literal-pathspecs", "-c", "core.splitIndex=false", "-c", "core.safecrlf=false",
+        "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul",
+    ];
+    let added = read_git_command_with_input(
+        root, &add, Some(index), filters, CAPTURE_LIMIT, control, Some(&new_files.stdout),
+    )?;
+    if added.status.success() {
+        Ok(())
+    } else {
+        Err(format!("Git could not include new files: {}", git_diagnostic(&added.stderr)))
+    }
 }
 
 /// Git's stderr, bounded so default limits still fit direct delivery. Both

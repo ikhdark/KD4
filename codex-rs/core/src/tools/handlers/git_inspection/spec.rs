@@ -20,9 +20,9 @@ const GIT_DIFF_BASE_DESCRIPTION: &str =
 const GIT_DIFF_HEAD_DESCRIPTION: &str =
     "Head commit revision, resolved once; by default the diff is base tree to head tree.";
 const GIT_DIFF_PATHS_DESCRIPTION: &str =
-    "Literal, case-sensitive repository-root-relative file/directory paths; omitted means all tracked changes. Paths matching nothing at either endpoint are listed in unmatched_paths.";
+    "Literal, case-sensitive repository-root-relative file/directory paths; omitted means all changes. Paths matching nothing at either endpoint are listed in unmatched_paths.";
 const GIT_DIFF_COMPARISON_DESCRIPTION: &str =
-    "Required. staged: captured HEAD (or unborn empty tree) to live index; unstaged: live index to working tree; revisions: explicit base/head commit trees. Never combines staged and unstaged.";
+    "Default all: HEAD (or unborn empty tree) to working tree, staged, unstaged and untracked together; revisions if base and head are given. staged: HEAD to live index; unstaged: live index to working tree.";
 const GIT_DIFF_USE_MERGE_BASE_DESCRIPTION: &str =
     "Default false. For revisions, compare the sole common ancestor tree to the captured head tree. Returns the original requested base as merge_base_selection.requested_base; from identifies the ancestor. Shallow, unrelated, ambiguous or unavailable ancestry is refused; no fetches.";
 const GIT_DIFF_SELECT_AFTER_RENAMES_DESCRIPTION: &str =
@@ -34,7 +34,7 @@ const GIT_DIFF_SOURCE_RANGE_MAX_BYTES_DESCRIPTION: &str =
 const GIT_DIFF_IF_DIFF_SHA256_DESCRIPTION: &str =
     "Optional diff_sha256 from a previous patch-bearing inspect_git/diff with identical paths/context. Metadata-only identities cannot guard source ranges. Refuse stale coordinates if any captured content, endpoint commit or metadata differs. Omit only when requesting newly resolved hunks rather than reusing prior coordinates.";
 const GIT_DIFF_DESCRIPTION: &str = concat!(
-    "Inspect one explicit Git comparison: staged, unstaged, or two immutable revisions. ",
+    "Inspect one Git comparison: by default everything that differs from HEAD, otherwise staged, unstaged, or two immutable revisions. ",
     "files contains raw status, old_path, new_path, modes, OIDs, similarity, binary flags and line counts. ",
     "patch and patch_truncated are top-level fields, not per-file fields. ",
     "Optional source_ranges resolves hunks into exact old/new source text and line ranges with configurable context from the SAME Git capture, binding each side to its path/mode/blob OID, including deletions and renames. ",
@@ -45,9 +45,9 @@ const GIT_DIFF_DESCRIPTION: &str = concat!(
     "Use source_ranges.if_diff_sha256 with matching paths/context and a patch-bearing capture to reject stale coordinates. ",
     "Binary/non-UTF-8/non-regular source ranges remain explicitly unavailable; pure renames/mode changes have no source hunks. ",
     "Coverage is only changed lines with context, never complete behavioral review or read_file history/retention credit. ",
-    "Ordinary diffs exclude untracked files. ",
+    "Only the default includes untracked files. ",
     "Mutable index/working-tree endpoints are observations, not coherent snapshots or content identities; raw all-zero OIDs mean unavailable. ",
-    "Unstaged comparisons cover checked-out submodule commits, not dirty submodule work trees. ",
+    "Working-tree comparisons cover checked-out submodule commits, not dirty submodule work trees. ",
     "Patch data is an exact prefix, UTF-8 where possible or hex to preserve non-UTF-8 bytes. ",
     "Full selected totals remain separate from explicit file/patch truncation; bounded stderr warnings keep their start and end, including Git's rename-limit diagnostics, and mark omitted bytes. ",
     "Rename detection uses 50% similarity and a 1000-candidate limit. ",
@@ -97,7 +97,7 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
         description: GIT_DIFF_DESCRIPTION.into(),
         strict: false,
         defer_loading: None,
-        parameters: JsonSchema::object(properties, Some(vec!["comparison".into()]), Some(false.into())),
+        parameters: JsonSchema::object(properties, None, Some(false.into())),
         output_schema: Some(crate::tools::context::exact_or_retained_output_schema(
             output_schema(),
         ).into()),

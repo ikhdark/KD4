@@ -109,12 +109,17 @@ pub(super) fn resolve_endpoints(
                 control,
             )?,
         ),
-        DiffComparison::Staged | DiffComparison::Unstaged => {
+        DiffComparison::All | DiffComparison::Staged | DiffComparison::Unstaged => {
+            let live = live_endpoint(if comparison == DiffComparison::Staged {
+                DiffEndpointKind::Index
+            } else {
+                DiffEndpointKind::WorkingTree
+            });
             if base.is_some() || head.is_some() {
                 return Err("base/head are only valid for revisions comparisons".into());
             }
             if comparison == DiffComparison::Unstaged {
-                (live_endpoint(DiffEndpointKind::Index), live_endpoint(DiffEndpointKind::WorkingTree))
+                (live_endpoint(DiffEndpointKind::Index), live)
             } else {
                 // Do not confuse a broken/missing HEAD object with an unborn branch.
                 let head_ref = read_git_command(
@@ -127,7 +132,7 @@ pub(super) fn resolve_endpoints(
                     let oid = String::from_utf8(head_ref.stdout).map_err(|_| "invalid HEAD")?;
                     (
                         endpoint(root, oid.trim().to_string(), control)?,
-                        live_endpoint(DiffEndpointKind::Index),
+                        live,
                     )
                 } else {
                     let branch = read_git(
@@ -160,7 +165,7 @@ pub(super) fn resolve_endpoints(
                             commit_oid: None,
                             tree_oid: Some(tree),
                         },
-                        live_endpoint(DiffEndpointKind::Index),
+                        live,
                     )
                 }
             }
