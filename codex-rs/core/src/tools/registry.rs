@@ -10,7 +10,7 @@ use catalog::unsupported_tool_call_message;
 mod feedback;
 mod output_projection;
 mod preflight;
-pub(crate) use preflight::{rejection_message, schema_compile_error};
+pub(crate) use preflight::rejection_message;
 mod result;
 pub(super) mod runtime;
 mod schema_diagnostics;

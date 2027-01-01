@@ -83,6 +83,12 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
+    /// The runtime's own argument decoder, where it alone decides what a call may hold. It has
+    /// no effects. The advertised schema then only explains what it refuses.
+    fn check_arguments(&self, _arguments: &str) -> Option<Result<(), ToolFailure>> {
+        None
+    }
+
     /// Pure preparation may overlap baseline capture only when the runtime
     /// awaits `wait_for_workspace_baseline` before reading or changing files.
     fn prepares_during_workspace_baseline(&self) -> bool {

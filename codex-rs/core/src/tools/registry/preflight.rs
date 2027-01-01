@@ -11,7 +11,6 @@ use std::sync::OnceLock;
 
 use super::schema_diagnostics::argument_schema_diagnostic_with_focus;
 use super::schema_diagnostics::bounded_preflight_diagnostic;
-use super::schema_diagnostics::is_validator_indeterminate;
 use selector_rejection::SELECTOR_DIAGNOSTIC;
 
 const PARSED_ARGUMENTS_UNAVAILABLE: &str =
@@ -40,7 +39,7 @@ pub(crate) fn rejection_message(tool_name: &ToolName, reason: impl std::fmt::Dis
     format!("tool `{tool_name}` rejected before execution: {reason}")
 }
 
-pub(crate) fn schema_compile_error(tool_name: &ToolName, error: impl std::fmt::Display) -> String {
+fn schema_compile_error(tool_name: &ToolName, error: impl std::fmt::Display) -> String {
     rejection_message(tool_name, format_args!("argument schema could not be compiled: {error}"))
 }
 
@@ -79,6 +78,8 @@ impl CodeModeArgumentPreflight {
         payload: &ToolPayload,
         parsed_function_arguments: Option<&ParsedFunctionArguments>,
         native: bool,
+        // Outcome of `CoreToolRuntime::check_arguments`.
+        decoded: Option<Result<(), codex_protocol::tool_failure::ToolFailure>>,
     ) -> Result<(), codex_protocol::tool_failure::ToolFailure> {
         use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
         let reject = |message| ToolFailure::no_effects(ToolFailureCode::InvalidInput, message);
@@ -90,19 +91,7 @@ impl CodeModeArgumentPreflight {
         let ToolPayload::Function { arguments } = payload else {
             return Ok(());
         };
-        // These native decoders decide what they accept. Consult the
-        // advertised validator only to explain an already rejected payload.
-        let native_rejection = if native && tool_name.namespace.is_none() {
-            match tool_name.name.as_str() {
-                "exec_command" => Some(crate::tools::handlers::validate_exec_command_arguments(arguments)),
-                "read_file" => Some(crate::tools::handlers::validate_read_file_arguments(arguments)),
-                "read_tool_output" => Some(crate::tools::handlers::validate_read_tool_output_arguments(arguments)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let native_rejection = match native_rejection {
+        let native_rejection = match decoded {
             Some(Ok(())) => return Ok(()),
             Some(Err(mut failure)) if failure.is_handler_refusal() => {
                 failure.message = rejection_message(called_name, &failure.message);
@@ -159,9 +148,16 @@ impl CodeModeArgumentPreflight {
         let validator = self
             .validator
             .get_or_init(|| compile_code_mode_argument_validator(tool_name, schema));
-        let validator = validator.as_ref().map_err(|message| {
-            ToolFailure::no_effects(ToolFailureCode::Failed, message.clone())
-        })?;
+        let validator = match validator {
+            Ok(validator) => validator,
+            // Nothing is wrong with the call. Its decoder or its server decides.
+            Err(message) => {
+                tracing::warn!(target: "codex_core::tools::registry", "{message}");
+                return native_rejection.map_or(Ok(()), |reason| {
+                    Err(reject(rejection_message(called_name, reason)))
+                });
+            }
+        };
         let native_read = native && tool_name.namespace.is_none();
         let focus_read_file_selectors = native_read && tool_name.name == "read_file";
         let focus_selectors = focus_read_file_selectors || (native_read && tool_name.name == "read_tool_output");
@@ -178,17 +174,6 @@ impl CodeModeArgumentPreflight {
                 )
             })
             .map_or((None, None), |(failure, focused)| (Some(failure), focused));
-        // An unresolved pattern evaluation proves nothing about the payload.
-        // A native decoder's rejection of the same payload does, so it keeps
-        // the explanation; selector rewrites apply only to proved violations.
-        let diagnostic = match diagnostic {
-            Some(failure) if is_validator_indeterminate(&failure) => {
-                let mut failure = native_rejection.map(reject).unwrap_or(failure);
-                failure.message = rejection_message(called_name, &failure.message);
-                return Err(failure);
-            }
-            diagnostic => diagnostic,
-        };
         match diagnostic.or_else(|| native_rejection.map(reject)) {
             Some(mut failure) => {
                 let selector_branches = |failure: &ToolFailure| serde_json::json!({

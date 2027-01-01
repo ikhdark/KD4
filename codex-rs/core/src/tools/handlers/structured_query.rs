@@ -155,6 +155,10 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
     }
 }
 impl CoreToolRuntime for StructuredQueryHandler {
+    fn check_arguments(&self, arguments: &str) -> Option<Result<(), codex_protocol::tool_failure::ToolFailure>> {
+        Some(crate::tools::handlers::decoded_by::<Arguments>(arguments))
+    }
+
     fn cancellation_cleanup_policy(&self) -> crate::tools::registry::ToolCleanupPolicy {
         crate::tools::registry::ToolCleanupPolicy::InterruptibleRead
     }

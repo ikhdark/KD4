@@ -65,10 +65,8 @@ pub(crate) use project_history::ProjectHistoryHandler;
 pub(crate) use read_file::ReadFileHandler;
 pub(crate) use read_file::canonical_read_file_arguments;
 
-pub(crate) use read_file::validate_read_file_arguments;
 pub use read_tool_output::ReadToolOutputHandler;
 pub(crate) use read_tool_output::argument_hint as read_tool_output_argument_hint;
-pub(crate) use read_tool_output::validate_read_tool_output_arguments;
 pub(crate) use read_tool_output::route_audit_to_readable_owner;
 pub use request_user_input::RequestUserInputHandler;
 
@@ -78,13 +76,13 @@ pub(crate) use tool_search::ToolSearchHandlerCache;
 pub use unified_exec::ExecCommandHandler;
 pub(crate) use unified_exec::ExecCommandHandlerOptions;
 pub use unified_exec::WriteStdinHandler;
-pub(crate) use unified_exec::validate_exec_command_arguments;
 pub use view_image::ViewImageHandler;
 pub(crate) use wait_for_environment::WaitForEnvironmentHandler;
 pub(crate) use wait_for_file::WaitForFileHandler;
 pub(crate) use file_search::FILE_SEARCH_TIMEOUT;
 pub(crate) use wait_processes::WaitProcessesHandler;
 pub(crate) use function_arguments::ParsedFunctionArguments;
+pub(crate) use function_arguments::decoded_by;
 pub(crate) use function_arguments::function_arguments_required;
 pub(crate) use function_arguments::parse_arguments;
 pub(crate) use function_arguments::parse_function_argument_value;

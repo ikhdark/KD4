@@ -18,7 +18,6 @@ pub(crate) use write_stdin::is_build_wait_acknowledgement;
 
 use failure_output::nested_failure_return_bound;
 pub(crate) use arguments::ExecCommandArgs;
-pub(crate) use arguments::validate_exec_command_arguments;
 pub(super) use observation_window::DEFAULT_WRITE_STDIN_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_EXEC_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS;

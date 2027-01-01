@@ -88,6 +88,21 @@ struct ListFilesArgs {
     include: Vec<String>,
     #[serde(default)]
     exclude_directories: Vec<String>,
+    /// Gone. `false`, what older calls say with it, is what happens.
+    #[serde(default, rename = "prune_hidden_directories")]
+    _prune_hidden_directories: Option<OnlyFalse>,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "bool")]
+struct OnlyFalse;
+
+impl TryFrom<bool> for OnlyFalse {
+    type Error = &'static str;
+
+    fn try_from(value: bool) -> Result<Self, Self::Error> {
+        if value { Err("prune_hidden_directories is not supported; use include_hidden or exclude_directories") } else { Ok(Self) }
+    }
 }
 
 impl ToolExecutor<ToolInvocation> for ListFilesHandler {
@@ -380,6 +395,10 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
 }
 
 impl CoreToolRuntime for ListFilesHandler {
+    fn check_arguments(&self, arguments: &str) -> Option<Result<(), codex_protocol::tool_failure::ToolFailure>> {
+        Some(crate::tools::handlers::decoded_by::<ListFilesArgs>(arguments))
+    }
+
     fn cancellation_cleanup_policy(&self) -> crate::tools::registry::ToolCleanupPolicy {
         crate::tools::registry::ToolCleanupPolicy::InterruptibleRead
     }
