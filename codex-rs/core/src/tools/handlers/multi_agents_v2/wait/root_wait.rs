@@ -5,6 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use codex_agent_task_store::AttemptId;
 use codex_protocol::AgentPath;
@@ -40,6 +41,8 @@ use super::result_mail::results_in_messages;
 use super::stall::StallCheck;
 
 const TARGET_RESOLUTIONS: usize = 8;
+/// A worker that begins to wait writes no event, so the wait looks for one itself.
+const NEWS_INTERVAL: Duration = Duration::from_secs(2);
 
 fn news_from_workers(paths: &[String]) -> String {
     format!(
@@ -230,6 +233,7 @@ async fn follow(
             stalled = stall.stalled(session, holding) => {
                 return Ok(Ended(CompletionReason::Cancelled, Some(stalled)));
             }
+            _ = tokio::time::sleep(NEWS_INTERVAL) => {}
         }
     }
 }

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::time::Duration;
+use std::time::Instant;
 
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::AgentTaskBinding;
@@ -32,6 +34,9 @@ const PUBLICATIONS_NOTE: &str = concat!(
 const NOTHING_PUBLISHED: &str = "It has published nothing that says what it waits for.";
 /// Recorded summaries have 115 bytes at the median and 312 at most.
 const SUMMARY_BYTES: usize = 240;
+/// A worker that waits without having published anything may wait for another worker. After
+/// this long the root hears of it all the same: nobody else may know that it waits.
+const UNEXPLAINED_WAIT: Duration = Duration::from_secs(10);
 /// A publication up to this size is shown whole although its worker goes on.
 const WHOLE_PUBLICATION_BYTES: usize = 2 * 1024;
 
@@ -71,9 +76,16 @@ struct ParkedWorker {
     thread_id: ThreadId,
     /// One turn can have several waits open.
     waits: usize,
+    since: Instant,
     /// The root has read that it waits.
     told: bool,
     ended_wait: bool,
+}
+
+impl ParkedWorker {
+    fn concerns_root(&self, has_published: bool) -> bool {
+        !self.told && (has_published || self.since.elapsed() >= UNEXPLAINED_WAIT)
+    }
 }
 
 /// Kept in memory: a parked wait and the publications before it belong to live turns. A later
@@ -104,13 +116,13 @@ impl ParkedWorkers {
                 let newest = index + 1 == published.unreceived.len();
                 entries.push(publication_entry(&published.agent_path, &publication.result, waits && newest));
             }
-            if published.unreceived.is_empty() && parked.is_some_and(|parked| !parked.told) {
-                let brief = json!({
-                    "agent_path": published.agent_path, "summary": published.summary, "waits_for_you": true,
-                });
-                entries.push(Entry { attempt_id: *attempt_id, version: None, waits, whole: brief.clone(), brief });
+            if published.unreceived.is_empty() && parked.is_some_and(|parked| parked.concerns_root(true)) {
+                entries.push(waiting_entry(*attempt_id, &published.agent_path, &published.summary));
             }
         }
+        entries.extend(self.parked.iter()
+            .filter(|(attempt_id, parked)| !self.published.contains_key(attempt_id) && parked.concerns_root(false))
+            .map(|(attempt_id, parked)| waiting_entry(*attempt_id, &parked.binding.agent_path, NOTHING_PUBLISHED)));
         entries.sort_by(|left, right| {
             right.waits.cmp(&left.waits)
                 .then_with(|| left.brief["agent_path"].as_str().cmp(&right.brief["agent_path"].as_str()))
@@ -129,6 +141,11 @@ impl ParkedWorkers {
             parked.told = true;
         }
     }
+}
+
+fn waiting_entry(attempt_id: AttemptId, agent_path: &str, summary: &str) -> Entry {
+    let brief = json!({"agent_path": agent_path, "summary": summary, "waits_for_you": true});
+    Entry { attempt_id, version: None, waits: true, whole: brief.clone(), brief }
 }
 
 fn publication_entry(agent_path: &str, published: &AgentPartialResult, waits: bool) -> Entry {
@@ -189,7 +206,9 @@ impl AgentTaskCoordinator {
         self.parked_workers()
             .parked
             .entry(attempt_id)
-            .or_insert_with(|| ParkedWorker { binding, thread_id, waits: 0, told: false, ended_wait: false })
+            .or_insert_with(|| ParkedWorker {
+                binding, thread_id, waits: 0, since: Instant::now(), told: false, ended_wait: false,
+            })
             .waits += 1;
         ParkedWait { workers: Arc::clone(&self.parked_workers), attempt_id }
     }
@@ -258,11 +277,18 @@ impl AgentTaskCoordinator {
             for publication in &mut published.unreceived {
                 news |= !std::mem::replace(&mut publication.ended_wait, true);
             }
-            if let Some(parked) = parked.get_mut(attempt_id).filter(|parked| !parked.told) {
+            if let Some(parked) = parked.get_mut(attempt_id).filter(|parked| parked.concerns_root(true)) {
                 news |= !std::mem::replace(&mut parked.ended_wait, true);
             }
             if news {
                 paths.push(published.agent_path.clone());
+            }
+        }
+        for (attempt_id, parked) in parked.iter_mut() {
+            if !published.contains_key(attempt_id) && threads.contains(&parked.thread_id) && parked.concerns_root(false)
+                && !std::mem::replace(&mut parked.ended_wait, true)
+            {
+                paths.push(parked.binding.agent_path.clone());
             }
         }
         paths.sort();
