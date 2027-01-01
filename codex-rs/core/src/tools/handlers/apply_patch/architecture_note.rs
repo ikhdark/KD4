@@ -16,6 +16,7 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(crate) use codex_code_mode::ARCHITECTURE_CHANGE;
+
 const MAX_DEPENDENCIES: usize = 3;
 const MAX_LOCKED: usize = 8;
 /// The patch is already applied, so a slow repository only costs the note.
@@ -56,13 +57,16 @@ pub(super) async fn architecture_note(edits: ManifestEdits) -> Option<Value> {
 fn dependency(architecture: &Architecture, name: &str) -> Vec<Value> {
     architecture.technology(name, Instant::now()).into_iter().map(|technology| {
         let declared_by = technology.declared_by.iter().map(|declaration| &declaration.package).collect::<Vec<_>>();
-        json!({
-            "name": name, "declared_by": declared_by,
-            "locked_only_for_it": technology.leaves_with_it.len() + technology.leaves_with_it_omitted,
-            "such_as": technology.leaves_with_it.iter().take(MAX_LOCKED).collect::<Vec<_>>(),
-        })
+        let mut row = json!({"name": name, "declared_by": declared_by});
+        // An added package is often not locked yet, which says nothing about what comes with it.
+        if !technology.locked.is_empty() {
+            row["locked_only_for_it"] = json!(technology.leaves_with_it.len() + technology.leaves_with_it_omitted);
+            row["such_as"] = technology.leaves_with_it.iter().take(MAX_LOCKED).map(String::as_str).collect();
+        }
+        row
     }).collect()
 }
+
 async fn note(edits: ManifestEdits) -> Result<Option<Value>, String> {
     // A removed manifest can have taken its folder with it.
     let Some(folder) = edits.keys().flat_map(|path| path.ancestors().skip(1)).find(|folder| folder.is_dir()) else {
