@@ -113,9 +113,8 @@ impl ConfigManager {
             .await
             .map_err(|err| ConfigManagerError::io(CONFIG_LAYERS_UNREADABLE, err))?;
 
-        let (effective_config_toml, mut features) =
+        let (effective_config_toml, features) =
             resolve_read_config(&layers).inspect_err(|_| candidate.reject_loaded_candidate())?;
-        self.apply_runtime_feature_enablement_to_features(&mut features, &layers);
 
         let json_value = serde_json::to_value(&effective_config_toml)
             .map_err(|err| ConfigManagerError::json("failed to serialize configuration", err))?;
