@@ -1,0 +1,582 @@
+KD4 HARNESS CAPABILITY REPORT
+31 December 2026 | Windows | Read-only assessment
+==========================================================================
+
+Decision
+
+Fix the places where KD4 already has the facts to make a better decision
+but loses them before the decision is made. Start with authority to run a
+program, authority to prompt or dispatch an MCP call, and evidence that an
+edited program actually ran. Then make recovery possible without repeating
+work. Keep the existing process owners, task store, rollout reader, V8 host
+and artifact store. None of the cases below requires a new service.
+
+First implementation sequence, if separately authorized:
+  1. Bind automatic runs to current authority; make MCP consent and catalog
+     freshness consistent. These prevent actions, not just bad reporting.
+  2. Correct run attribution and delivery. Preserve the identity and result
+     of each operation before relying on it for reminders or recovery.
+  3. Add bounded, revision-aware access to existing evidence. Use it in
+     search, patch review, delegated reports, command output and resume.
+  4. Protect accepted queue entries and interrupted handoffs. Roll out
+     changes to stored formats with old-record readers and recovery first.
+  5. Measure conditional options at the end. Do not build them on faith.
+
+This is a report, not an implementation. All acceptance cases below are
+proposed checks for future work. No executable changes, live provider or
+UI trials, fault injection, builds, tests or benchmarks were performed
+for this review. Only this new report was authorized for writing.
+
+Evidence and limits
+
+Seven parallel reviews covered execution, verification/delivery, Code Mode
+and source tools, agents, context, persistence/app-server and extensions.
+The primary review joined rollout events, checked transport and error
+handling, reconciled the findings and checked relevant concurrent edits.
+Scope: KD4 working tree over a651b2be2d4aa31968032c627c110e4a2906368a.
+It was not frozen. Local changes included stream timing, runtime search
+diagnostics, run inference and history cache handling. Source paths below
+are relative to codex-rs/ unless noted. Filenames and symbols take precedence
+if line numbers shift. No changes to KDR, KDB or the desktop frontend.
+
+Labels: RECORDED = an actual historical sequence. OBSERVED = a read-only
+helper operation during this review. SOURCE = reachable from current code,
+not a claim about field incidence. CONDITIONAL = investigate only if its
+specified prerequisite is met. Ranking is by consequence and confidence,
+not projected savings. This is a subsystem review, not proof of every path.
+
+Offline sample: LOCAL-KD/sessions, 15 rollouts, 5 root threads plus 10
+workers, 32 terminal turns. These are not 32 independent completed tasks.
+Root IDs and file selection (line numbers refer to uncompressed JSONL):
+  A 01a2ce8b-82c8-76ee-89a5-520382b05c7b through line 918; all nine workers
+    linked by the launch at 47/76 and exact assignment/attempt handbacks.
+  B 01a2caa0-eabd-7669-a9a7-93579de635b1
+  C 01a2cac3-0af3-71f0-8979-3874d293083b
+  D 01a2ce27-dfc8-770b-a927-6c501cfd2c21 and its cancellation worker
+    01a2ce80-5eba-7675-ba17-dd66596ce833
+  E 01a2ce23-accf-752b-8f3a-c7c523e2d78b
+Only sampled turns, not entire teams for every root or a population study.
+Matched turn, sampling request and physical attempt in sampling boundaries
+to terminal modelRequests and streamDeliveryByAttempt. Read referenced
+event/boundary bodies and checked lengths and SHA-256, including chunked
+records. A pre-send marker alone was not counted as delivery.
+
+638 distinct matched attempts, 637 complete stream receipts, one incomplete.
+All requested gpt-6.3-astra, high, priority; 24 turn-settings fingerprints.
+Both builds report 23d5edfb3e83: 402 attempts on executable 039f0de01dfe
+(dirty), 236 on 4d4614b96fce (clean), SHA-256 prefixes. Neither establishes
+binary parity with today's tree. No service-tier conclusion follows from a
+response label. No gain, task success rate or provider time inferred.
+
+1. AUTHORITY BEFORE EXECUTION
+
+1.1 SOURCE | Rebuilt programs must not inherit yesterday's permission.
+A short direct run of a repository executable can be remembered with argv,
+cwd and environment for the session. After the first generation, a changed
+size or timestamp can trigger a direct native launch, even in a later task.
+Never approval, absence of two hook types and a prior print-only observation
+do not authorize this invocation. Windows write counters explicitly omit
+deletions and network activity. A changed program result can trigger another run.
+This is a source risk, not an observed unauthorized launch.
+
+Bind eligibility to the current authorized workload, task/intent generation,
+target, inputs and effective environment. Reuse the command owner's current
+admission and policy checks immediately before each launch. If authority,
+rebuild lineage or isolation cannot be established, report stale evidence;
+do not execute. Never infer consent by parsing prose or treating a prior
+successful exit as harmless. Preserve ordinary authorized rebuilds, budgets,
+cancellation and hooks. Exercise later read-only work, an external rebuild,
+revocation between repeats and an unchanged authorized task.
+  core/src/session/turn/sampling_request.rs:153-158
+  core/src/tools/handlers/unified_exec/exec_command.rs:221-238
+  core/src/tools/reruns.rs:49-79,110-155,186-198,224-239
+  verification/src/rerun.rs:208-278; utils/pty/src/process/resources.rs:17-28
+
+1.2 SOURCE | One consent policy for both MCP form producers.
+Granular mcp_elicitations=false rejects provider prompts, but the host
+tool-consent path can still request a form when a tool needs prompting,
+no decisive hook applies and auto-deny is off. This is an unwanted prompt
+path, not evidence of a grant. Check the same granular permission before
+either user-facing form. False must refuse without UI or dependent dispatch;
+true permits asking, not approval. Preserve existing Never behavior, explicit
+decisions and scoped consent. Separately, auth_elicitation=false affects URL
+advertising; do not rely on advertising as an inbound authorization check.
+Define that policy before changing handling of unsolicited URL requests.
+  protocol/src/protocol/submission/approval_policy.rs:39-45,60-62
+  codex-mcp/src/elicitation/response_policy.rs:8-14
+  core/src/mcp_tool_call/approval.rs:71-125; core/src/session/mcp/elicitation.rs:44-57
+  runtime-config/src/config/mcp.rs:106-114; rmcp-client/src/elicitation_client_service.rs:151-174
+
+1.3 SOURCE | A connected MCP server need not have a current contract.
+A list-changed notification queues a refresh. Failure retries with backoff,
+but the old catalog remains current and pointer equality can pass the last
+dispatch check. Record invalidation at notification and the generation
+successfully refreshed, separately from content equality. Propagate pending
+or stale status through shared catalogs, deferred donors, search cache and
+dispatch. Recheck after approval; refresh the affected contract or withhold
+that call. Equivalent refreshes can keep compiled validators. Do not block
+healthy siblings or replay a call of uncertain outcome. Exercise notification
+during refresh, failed refresh, equivalent refresh and removal during consent.
+  codex-mcp/src/rmcp_client/startup.rs:301-313, tool_catalog.rs:493-520,560-574
+  codex-mcp/src/rmcp_client.rs:73-76; connection_manager/tool_calls.rs:185-202
+  core/src/tools/handlers/tool_search/result_cache.rs:45-53
+
+2. MAKE RUN EVIDENCE RELIABLE BEFORE USING IT TO FINISH WORK
+
+2.1 SOURCE | Preserve the case contract from launch through repeats.
+The original run can expect exit 2. Its repeat is judged against zero even
+when the comparison says "same". Original strings require valid UTF-8;
+repeat strings use lossy decoding and bounded buffers. A literal replacement
+character and invalid bytes can compare equal. Use complete native per-stream
+digests, lengths, EOF and actual exit with the original case expectation.
+Keep excerpts for people; missing proof means unknown. Check identical and
+different binary output, a difference past the cap, broken pipes, expected 2
+versus unexpected 0, and both runs of a variable case. A collector option
+alone does not define a verification case.
+  core/src/unified_exec/command_end.rs:148-200; core/src/tools/runs.rs:125-157
+  core/src/tools/reruns.rs:85-107,240-281; verification/src/rerun.rs:84-90,293-352
+
+2.2 SOURCE | Compare typed launches, not transport options or feature labels.
+The workload helper supplies yield_time_ms; the pending-recovery exception
+compares the whole JSON object with only program, args and workdir. A declared
+repeatable case can miss the exception. Ordinary settled rounds do not need it.
+Compare the effective post-hook launch at admission, treating wait settings
+separately from executable, args, cwd, environment and policy. Keep live and
+unknown-effect fences. Retain an identity for interrupted build prerequisites
+so only a settled matching build reconciles them. Never rerun a build by
+label. Check changed args/env, a still-live child, interrupted build followed
+by a different build under the same label, then the exact successful build.
+  verification/src/runtime/workload.js:63-68; verification/src/ledger.rs:28-34,290-301,451-459
+  core/src/tools/code_mode/dispatch_input.rs:42-59; core/src/tools/registry/retry_gate.rs:19-31
+
+2.3 SOURCE | Link the changed behavior, not a similar file or nearby process.
+  - A newer same-name copy can match 9 of 10 lines and omit the only fix.
+    Generated pages can match a majority of nonblank lines out of order.
+    Keep similarity for discovery only. Require exact content or a known
+    transformation mapping the changed spans into the consumed artifact.
+  - A refused browser request can leave browser_at while a later non-browser
+    success replaces the response. Multiple requests share one refusal
+    inference. An outside relay can lack a project root. Keep visitor,
+    endpoint, listener incarnation, request outcome and served revision
+    together. Require a successful relevant browser visit for static pages;
+    a port or an unidentified deployment is not proof of the local source.
+  - HTML with only executable event attributes can be missed; a deleted
+    noncompiled script can receive credit from an unrelated sibling program
+    in the same repo. Use executable attribute syntax and the former
+    consumer/import relationship, not repository proximity.
+Contrast stale and exact copies, browser refusal then curl success, parallel
+ports, unrelated relay, onclick-only edits, data-only markup and the real
+consumer after deletion. A source link still does not prove the result.
+  verification/src/runs/{copies.rs:66-131,command.rs:193-208,requests.rs:81-146,
+    outside.rs:20-24,56-59,judge.rs:159-179,214-257,edit.rs:186-191,213-234}
+  core/src/session/candidate/{runnable.rs:16-36,behavior.rs:222-249}
+
+2.4 SOURCE | Do not spend the one reminder on an answer that never existed.
+A root cell merely containing the string final_answer can reserve delivery.
+Scope evaluation can mark the runtime gap Asked before checking for actual
+checked-answer output. A literal search, dead branch or failed check can
+then return no answer and show no refusal. Keep early reservation, check
+attribution before the effectful step and commit the reminder only on visible
+delivery of that reason. Exercise a literal search followed by a real final,
+failed checks, explicit delivery, empty retries and a successful final.
+  core/src/tools/code_mode/{execute_handler.rs:61-64,168-175,runtime_response.rs:116-127,
+    delivery.rs:149-169,222-235}
+  core/src/session/candidate.rs:491-499; candidate/runtime_gap.rs:81-98
+
+2.5 RECORDED + SOURCE | Keep run identity and later failures through restart.
+D:808,1848 and E:890 contain runs_of_changes. Rows have a short command,
+millisecond start, evidence kind and files, not a unique launch key. Two
+different E rows share a start time; this is not proof of a collision.
+The producer groups by time, command and evidence. Assessment keeps one
+latest-failure example; interrupted work persists successful hashes without
+the corresponding later failures. Old success can mask the missing warning.
+Carry thread/call or native occurrence ID, revision, link reason and ordered
+outcomes into the existing record. Preserve distinct outstanding failures
+until superseded by relevant evidence. Expose bounded joins in normalized
+execution_evidence, retaining raw locators. Count interrupted builds, recipes
+and feature labels separately. Check simultaneous names across workers,
+pass/fail/restart, later success and subsequent edits. No automatic replay.
+  core/src/session/candidate/{run_record.rs:24-38,unfinished_work.rs:45-54,176-188,
+    behavior.rs:222-245}; core/src/session/terminal_dispatch.rs:124-139
+  verification/src/{runs.rs:288-305,recording/native.rs:77-94,138-171,
+    ledger.rs:517-540,ledger/native.rs:72-84}
+
+3. FINISH AN INSPECTION WITHOUT REPEATING ITS PRODUCER
+
+3.1 RECORDED | Separate committed bytes, preview limits and review coverage.
+A:874-888, 00:05:59 UTC on 1 January. Request 01a2ce8f-9078-742b-b73b-f9d79327bdef,
+attempt 01a2ce8f-9078-742b-b73b-f9d807f0597e, call_a68e6c80d26f4cb29b765fc299d15a96.
+The report add succeeded and exact_postimages was true. Both review flags
+were false. Page zero plus the continuation reconstruct all 529 added lines;
+their SHA-256 matches the readback (e28d7458b3b7...). The cell failed its
+own checks, then reread the file at 897-905. No duplicate write observed.
+
+Those flags describe bounded views, not publication failure. Report whether
+all changed spans are recoverable and which pages/ranges remain separately
+from preview completeness, unchanged context and relocation analysis.
+Let a consumer check contiguous page coverage against the verified snapshots.
+Do not mark omitted context complete or equate rendering with human review.
+In the one-argument helper, expose the automatic comparison when performed
+instead of discarding it; distinguish skipped comparison. Preserve raw
+receipt compatibility and historical status. Exercise a >32,768-unit add,
+a mixed patch with missing headers, a stale readback and a hook-altered edit.
+  code-mode-runtime/src/runtime/globals/orchestration/files/
+    patch_review.js:135-219, review_pagination.js:96-137,
+    patch_preview.js:225-249,307-324, patch_drafts.js:65-74
+  code-mode-protocol/src/description/exec_prompt/edits.rs:14-15,69-72
+
+3.2 OBSERVED | Search paging must also page the requested source.
+Read-only search for "let " in core/src/tools/handlers/read_file/environment.rs
+with context_lines 0, result context and page size 32 returned 47 hits.
+On page two, 15 hit lines (252-376) had zero intersecting source windows;
+the windows were from lines 75-235. Search complete, hydration incomplete,
+no next cursor. That distinction is honest but offers no next source page.
+Hydrate after selecting the page, or return bounded missing-range cursors
+against the same source identities. Verify each hit, including enclosing
+items. Keep whole-search totals separate. Exercise 33 hits, nine files,
+unchanged repeated cursor, source drift and unavailable ranges.
+
+SOURCE: Earlier still, paged rg JSON must fit an 8 MiB per-stream capture
+before a cursor exists. Splitting by paths cannot split one dense file.
+When that case is required, project matches incrementally at the producer,
+retaining ordered positions and completion/error state under the existing
+budget. Keep regex and duplicate-pattern semantics. Counts, a captured
+prefix and live literal selectors cannot replace requested regex matches.
+  code-mode-runtime/src/runtime/globals/orchestration/search/
+    search_files.js:76-93,296-302,402-423; search_pagination.js:408-465
+  core/src/tools/handlers/file_search.rs:35-42,59,242-248,313-342
+  tool-artifacts/src/source/ranges/scan.rs:125-143
+
+3.3 OBSERVED + SOURCE | Separate population totals from row delivery.
+A /title query over 21 hooks/schema/generated command schemas matched 21,
+returned the default 20 and reported one omitted without a cursor. Raising the limit
+works here, not beyond 1,000 rows or the 1 MiB result budget. Add an ordered
+row continuation bound to query, source prefix pins and record positions.
+Compute aggregate/group/top results once per pinned population, not by
+summing overlapping pages. Exercise 1,001 identical keys in one JSONL,
+oversized rows, a partial tail, append versus rewrite and interrupted reads.
+  tool-artifacts/src/structured_query.rs:39-49,90-103,161-205
+  code-mode-runtime/src/runtime/globals/orchestration/sources/structured_query.js:6-18
+
+3.4 RECORDED | Keep a usable remainder when a batch exceeds its budget.
+C:492-512, turn 01a2cad1-9a84-72b1-8c09-2629fc829765,
+call_59cba7ed2d1e4df6b68a590be7fea725. A 1,825,377-byte file could not fit
+the remaining 1,048,792 bytes of an 8 MiB full-read batch. Native reads had
+completed; the outer cell failed. Current read_files already gives per-row
+evidence and a smaller-batch remedy. Expose a compact rejected-path and
+revision continuation that retains completed rows and reuses available
+snapshot references. Keep full-read limits and reject stale or individually
+oversized inputs. Do not silently fan out or re-read successful siblings.
+C:885-894 was different: a 512-byte selector failed with an ambiguous
+size/change error. Current environment.rs has live range fallback; this
+record does not establish that today's range reader cannot handle large files.
+  code-mode-runtime/src/runtime/globals/orchestration/sources/file_reads.js:337-361
+  core/src/tools/handlers/read_file/environment.rs:336-368
+
+4. DELEGATION THAT SURVIVES EDITS AND INTERRUPTION
+
+4.1 SOURCE | Return known worker effects even when the worker never reports.
+A normal non-completion can include host-recorded patches. A synthesized
+needs_main receipt after a stop and an abandonment can instead have empty
+declared changes. Sealing retires the in-memory ledger. Root scope comparison
+still exists; it cannot prove which overlapping writer made a change.
+Feed the exact-attempt patch endpoints through the common terminal path.
+Preserve moves and scratch exclusions, distinguish unknown from none, and
+bind durable patch reconciliation to attempt identity for restart. Never
+upgrade a failed attempt to completed. Check patch then provider stop, move,
+abandonment, competing writer, restart and a correction attempt.
+  core/src/agent/task_coordinator/{terminal.rs:76-81,630-665,attempt_writes.rs:8-39}
+  agent-task-store/src/local/{receipts.rs:176-193,receipts/host_recorded.rs:16-29,
+    receipts/declared_changes.rs:87-97}
+
+4.2 RECORDED + SOURCE | Make the reviewed revision identifiable.
+All nine A handbacks (365-756) reported completed with read counts. Counts
+do not identify what changed after sealing. The host checks current cited
+lines but the default report receipt saves only file and whole-file counts.
+Explicit source_inspection has stronger rules; do not weaken them.
+Retain bounded host-derived URI, revision and cited-range references for the
+parent. At retrieval or dependency use, mark changed, current or unavailable.
+Attach stable attempt/criterion/finding references to existing plan items
+chosen by the root; do not promote worker suggestions automatically. This
+allows targeted rechecks and individual dispositions after a correction.
+A passed worker criterion measures delivery, not integrated acceptance.
+Check two findings per criterion, same IDs across workers, changed citations,
+restored bytes, unrelated edits, old receipts and blocked dispositions.
+  core/src/tools/handlers/multi_agents_v2/task/receipt/sources.rs:90-141
+  agent-task-store/src/model/receipt.rs:51-73,97-115; local/source_inspection.rs:89-136
+  conversation/src/plan_store/inventory.rs:72-126; core/src/agent/task_metrics.rs:505-524
+
+4.3 SOURCE | Let a valid evidence obligation remain satisfiable.
+Live ranges bypass snapshot evidence. Above 8 MiB, reading a precise range
+can still leave a report-only citation unsealable. Record host-observed
+line/byte coverage and revision, rechecking that revision without loading
+the whole file into the model. A digest alone is not inspection. Preserve
+the full-read requirement for explicit whole-source obligations.
+Separately, admission permits 100 required inspection paths but 100 records
+can be consumed before the first changed file needs refreshing. Reserve a
+current proof per obligation separately from bounded history. Preserve
+immutable cited IDs and order. Check gaps, replacement, UTF-16 conversion,
+99/100/101 obligations, same revision and A-to-B-to-A transitions.
+  core/src/tools/handlers/read_file.rs:110-115; read_file/source_fingerprint.rs:23-28
+  core/src/tools/handlers/multi_agents_v2/task/receipt/sources.rs:23-29,115-141
+  agent-task-store/src/{model.rs:66,model/assignment.rs:262-270,
+    local/inspection_records.rs:48-67,187-209}
+
+4.4 SOURCE | Admit only dependencies the worker can retrieve.
+Dependency validation checks repository and seal; exact retrieval also
+requires the root session. In a shared home/repo, test fetchability under
+the consuming root before launch, including transitive pins. Refuse a
+foreign-team reference unless an authorized handoff already supplies it.
+Do not widen read scope. Check same-team worktrees and superseded attempts.
+  agent-task-store/src/local/{admission.rs:74-83,dependencies.rs:236-305,
+    task_reads.rs:337-349}; core/src/tools/handlers/multi_agents_v2/task/lookup.rs:63-71
+
+5. CONTINUE SAFELY AFTER DISCONNECTION OR CONTEXT PRESSURE
+
+5.1 RECORDED | Keep the no-replay decision visible to clients.
+B:1498-1514, 05:57:27-05:58:08 UTC on 31 December. Turn 01a2caa0-f02c-7777-9a2b-29154e71cf9e,
+request 01a2caac-babb-7622-8561-3e6fb1634c67, attempt 01a2caac-babb-7622-8561-3e705395135a.
+Created and in-progress phases, commentary, zero admitted tool calls, then
+WebSocket 1012 before completion. The error stopped replay. Usage was
+unreported, unfinished work was recorded, and the user sent Continue on
+a new turn. The terminal typed error was response_stream_connection_failed.
+Its prose included the stronger fact that dispatch outcome was unknown.
+
+Project replay disposition separately from transport cause through protocol,
+turn history, app-server notifications, schemas and client recovery. Existing
+will_retry describes server intent, not whether a new send is safe. Preserve
+the existing one-time settled-tool checkpoint. No such checkpoint was
+established here. Continue from known local work, not a speculative resend.
+Automatic recovery of the original generation requires a provider-supported
+resume/status contract with identity, ordering and deduplication. KD4 sends
+store:false. Do not enable storage, infer completion from commentary, or
+treat previous_response_id as an idempotency key. Check before-send failure,
+accepted disconnect, settled tools, cancellation and older clients.
+  protocol/src/error.rs:61-62,267,322-343; core/src/responses_retry/failure_class.rs:36-57
+  core/src/session/turn/sampling_attempt.rs:657-670; sampling_attempt/interruption_recovery.rs:14-65
+  model-client/src/client/request.rs:413-421
+  app-server-protocol-types/src/protocol/v2/{notification.rs:23-29,error_info.rs:161-162}
+
+5.2 SOURCE | Enumerate recovery work even if its details do not fit.
+context:resume-state builds the inventory before selecting /outstanding.
+Over 8 MiB, even the summary can be unavailable. Known-ID filters help
+only when the caller knows the IDs. Return a bounded root with page links
+for one observation, coverage and gaps; do not mix live states across pages.
+Use full occurrence identity, not the 240-character displayed call ID:
+unfinished lookup compares a clipped ID, argument lookup compares a full
+one and filters accept up to 512 bytes. Check unknown IDs at overflow,
+live changes, shared prefixes, multibyte IDs, 240/241 characters and reuse.
+  core/src/tools/handlers/read_file/locators.rs:29-39
+  core/src/session/{resume_inventory.rs:89-164,193-216,270-371,
+    rollout_reconstruction/tool_recovery.rs:152-166,223-235,
+    resume_inventory/call_arguments.rs:21-29}
+
+5.3 SOURCE | Estimate the context that will actually be appended.
+Pending planning filters plugin injections but counts the full prepared
+context update. Commit filters unchanged stable sections. A small change
+can select a full block and trigger relief before exact admission. Use the
+same stable-section projection against the same history generation at both
+points; recheck under the commit lock. Preserve volatile content, removals,
+ambiguous/untrusted content, baseline provenance and measured usage floors.
+Check an unchanged second turn, a personality change with a large stable
+block and concurrent append. C:1553 was mid-turn retirement, not evidence
+of this pre-turn failure. Do not claim token savings from estimates.
+  core/src/session/turn/{pending_plan.rs:181-215,pending_plan/prompt_pressure.rs:105-128,157-190}
+  core/src/session/context_update.rs:298-301,369-376,507-538
+  conversation/src/stable_context/filtering.rs:14-24,81-126
+
+5.4 SOURCE | Fit required transitions and locate omitted inputs.
+A model downshift or changed compaction hash can require a checkpoint the
+destination cannot fit. Proof-based reasoning retirement is restricted to
+ContextLimit. Extend the existing private fit planner only where prior
+evidence is compatible; preserve the recent working set. Refuse impossible
+fits without altering old history or switching account/model. Check changed
+hashes, absent proof and cancellation. Prefix-only checkpointing needs
+provider compatibility evidence first.
+For local compaction, omitted images have a count and recovery uses numeric
+source positions. Index archived material by turn, item, occurrence and
+image ordinal into existing selectors. Do not duplicate bytes or substitute
+a changed disk path. Check nine images, reused call IDs, forks and exact
+retrieval even after the original path changes.
+  core/src/session/turn/context_maintenance/model_transition.rs:102-174
+  core/src/compact/{remote/attempt.rs:157-304,history/image_omissions.rs:8-15,
+    history/allocation.rs:253-272,recovery.rs:46-75,286-318}
+
+6. PROCESS OWNERSHIP AND RECOVERY
+
+6.1 SOURCE | Reserve a kept server before launch.
+keep_server serializes callers inside a cell, but across cells it launches
+before exchanging the session fact and stops the loser afterwards. Facts
+can be evicted at 4,096 entries; unavailable status is not proof of exit.
+Let the existing process manager hold the name, launch identity, startup
+input revisions and process incarnation through readiness and cleanup.
+Reconcile uncertain ownership before another start. Check overlapping cells,
+fact churn, changed inputs and cancellation during readiness. Do not merge
+independent commands just because their argv matches.
+  code-mode-runtime/src/runtime/{globals/orchestration/commands/kept_server.js:97-142,
+    storage_callbacks/session_fact.rs:5-35}; core/src/unified_exec/process_inventory.rs:196-213
+
+6.2 SOURCE | Separate input handoff, observation and lifetime.
+A nested writable pipe without explicit yield takes the noninteractive
+window, up to 285 s; a silence notice can return control earlier. Recognize
+pipe_stdin at the existing window selector and hand back the writable handle
+promptly. Keep explicit yields and closed-stdin behavior. A wait timeout or
+stall notice is not a runtime limit. Where the workload has an authorized
+hard deadline, have the process owner enforce it through existing bounded
+cancellation, tree cleanup, final drain and confirmation. Surface uncertain
+shutdown separately from natural exit 124. No blanket timeout for servers.
+Check silent EOF readers, prompt-first tools, noisy hangs and exit races.
+  core/src/tools/handlers/unified_exec/{observation_window.rs:21-45,arguments.rs:44-79}
+  core/src/unified_exec/{process/termination.rs:45-66,process_manager/cleanup.rs:266-300}
+  app-server-exec/src/process_exec_processor/run.rs:146-168 (existing precedent)
+
+6.3 SOURCE | Preserve Windows native exit status on equivalent launches.
+A proven no-profile direct command can return the original PowerShell
+launch vector before native-exit wrapping. The encoded script path also
+needs checking; pwsh can collapse native failures to 1. Share the status
+preservation decision after approval for eligible literal single commands.
+Do not reinterpret complex scripts, change the requested shell or move a
+preamble. Compare direct, proven, fallback and encoded cases returning 75
+or 2; retain cmdlet failure, profile and multi-command semantics.
+  core/src/tools/runtimes/powershell_launch.rs:37-64
+  shell-command/src/powershell/script_wrapping.rs:54-86
+  command-analysis/src/command_shape.rs:249-263
+
+6.4 SOURCE | Recover live display and exact streams as different products.
+A fresh subscriber can receive message/reasoning prefixes but miss earlier
+output of a running command. The listener keeps incomplete UTF-8 suffixes;
+terminal artifact lookup and same-client transport replay are not a new
+subscriber's prefix. Add a bounded per-incarnation stream tail at the join
+boundary, with sequence, gap and truncation markers. Never call it exact.
+For completed commands, live chunks already have stream tags; the artifact
+queue drops the tag. Index stream spans in the existing bounded log so a
+resumed reader can select stdout independently of stderr when full inline
+snapshots no longer fit. Preserve capture gaps, access, retention and legacy
+mixed-log behavior. Check a late join during a pause, no duplicates to the
+original listener, >1 MiB JSONL plus warnings, binary output, PTY, eviction
+and cancellation. All 542 inline completed CommandExecution items examined
+had exact-stream metadata; the sample does not demonstrate stream loss.
+  core/src/unified_exec/process/output.rs:206-231,270-279
+  core/src/tools/handlers/unified_exec/write_stdin/retained_receipt.rs:44-49
+  app-server-handlers/src/{thread_state/active_stream_replay.rs:99-157,
+    bespoke_event_handling/command_output.rs:9-24,
+    request_processors/thread_processor/terminals.rs:221-265}
+
+7. DURABLE WORK AND REPAIR
+
+7.1 SOURCE | Make database quarantine restartable before rebuilding state.
+The backup-pending marker prevents opening a new DB with an old WAL but
+cannot say which renames finished. Record the intended destination and
+identities of the database and sidecars durably before the first move.
+Under the existing initializer lock reconcile only provable progress.
+Retain the current refusal on ambiguity or legacy markers. Exercise crashes
+before, between and after moves and concurrent restarts in disposable homes.
+  state/src/runtime/{recovery.rs:101-182,connections.rs:99-107}
+  app-server/src/startup.rs:101-141
+
+7.2 SOURCE | An acknowledged queued prompt is not a rebuildable index.
+Queue acceptance follows a database save. After replacement of that database,
+backfilling thread history cannot restore a never-started prompt; a missing
+row reads as an ordinary empty queue. A start receipt only helps after start.
+Give the versioned queue one recoverable authority independent of disposable
+catalog state. Reuse existing per-thread locking, sealed inputs and receipt
+IDs; include edits, tombstones, pause and claims. Avoid two competing writable
+copies. Migrate intact rows before switching authority. Keep ambiguous claims
+paused, never automatically replay them. Preserve deletion and privacy.
+Check enqueue while busy, rebuild, list/retry the same ID, archive, rollback
+and restart during claim transfer. Never imply lost bytes can be recreated.
+  app-server-handlers/src/request_processors/thread_queue/
+    editing.rs:124-158, storage.rs:190-204,254-260,389-410, recovery.rs:107-140
+  state/src/runtime/thread_queues.rs:53-68; core/src/session/input_receipts/recovery.rs:139-154
+
+7.3 SOURCE | Name the broken history record without disclosing content.
+Hydration knows the expected digest and length. Downstream readers get an
+invalid record, aggregate counts and a generic integrity refusal. Carry a
+bounded ordinal, source revision, reference, expected length and typed cause
+to resume/read errors. Keep full and paged refusal on incomplete operational
+history, and distinguish intentionally excluded diagnostic records. Exercise
+missing, malformed, transient and wrong bytes, then exact restoration and
+cache revalidation. No new repair daemon or automatic history rewriting.
+  rollout/src/{payload_artifact/hydration.rs:110-151,compression/reader.rs:285-290,340-348,
+    recorder/source_integrity.rs:22-40}; thread-store/src/local/projection/read_cache.rs:62-141
+
+8. SHOW ONLY CAPABILITIES THAT EXIST
+
+8.1 SOURCE | Keep provenance searchable without activating unrelated tools.
+A generated plugin credit is appended to descriptions and can count as
+callable text. Index original operation text separately from plugin labels
+and schema advice. A label-only query should find the source, not activate
+every unrelated operation. Preserve genuine operation matches, explicit
+names, negation and cache agreement. Activation is not permission.
+  codex-mcp/src/rmcp_client/tool_catalog.rs:403-439; tools/src/tool_search.rs:241-253
+  core/src/tools/handlers/{tool_search/index.rs:173-195,244-270,tool_search.rs:275-280}
+
+8.2 SOURCE | Derive hints from the final admitted surface.
+The concurrent plugin change now describes connector declarations as
+metadata only. Do not redo that fix. Mentions still start from visible MCP
+tools before router registration, missing resource-only servers and risking
+hints for rejected tools. Keep per-server resource ownership and derive
+hints from winning attribution plus actual registered handlers. Apply the
+same capability check to explicit/cursor and exhaustive resource/template
+listing. Check resource-only, invalid schema, mixed, hidden and disabled
+sources. Preserve legitimate legacy URI reads.
+  core/src/{mcp.rs:14-31,plugins/injection.rs:20-60,plugins/render.rs:5-44,
+    session/turn/pending_plan.rs:146-200,tools/spec_plan/sources.rs:112-124,259-280}
+  codex-mcp/src/connection_manager/resources.rs:383-398,447-483
+
+9. CONDITIONAL WORK: WHAT WOULD JUSTIFY IT
+
+  - Modern discovery-only MCP peer required: use the vendored SDK's
+    lifecycle negotiation, bounded legacy fallback and optional peer identity
+    through status and metadata. Current startup uses legacy serve_client
+    and requires identity. Check modern anonymous and legacy peers, protocol
+    mismatch and cancellation under one deadline, without a second process.
+    rmcp-client/src/rmcp_client.rs:219-232,297-308; repository root
+    third_party/rmcp/src/{service/client.rs:795-868,model.rs:1417-1437}
+
+  - A real prompt-only server or resource watcher consumer: expose bounded
+    prompt selection and retrieval as untrusted data, not instructions.
+    Process resource changes only for an owned subscription, with revocation,
+    refresh and shutdown. Today those notifications log. Do not silently
+    add server-initiated sampling, roots disclosure, Tasks or background work.
+    rmcp-client/src/{logging_client_handler.rs:171-189,rmcp_client/operations/requests.rs:109-166}
+
+  - Installed apps require a trusted per-account/workspace producer, policy,
+    revocation and call routing. Directory metadata cannot supply them.
+    Do not restore removed HTTP/OAuth or plugin skills without product scope
+    (history b431a061d and cac4929ad). Keep stdio and conservative tool policy.
+    app-server-handlers/src/request_processors/apps_processor.rs:57-74,124-138
+
+  - If capacity losses occur after durable worker preparation, evaluate a
+    cancellable startup claim at the execution limiter. A nonzero capacity
+    check is not a reservation. Compare one free slot plus two launches with
+    an under-capacity control. Preserve FIFO, hooks, rollback and cancellation;
+    don't hold execution permits over setup I/O. No oversubscription observed.
+    core/src/agent/control/{execution.rs:87-106,spawn/reservation.rs:116-137,
+      spawn.rs:145-179,224-249}
+
+  - If optional processes actually start for workers with no consumer, defer
+    independently of an identical donor. Preserve required servers and host
+    resource calls. The sample had 63 ready server/startup identities across
+    21 startup-complete events and no inline completed McpToolCall items.
+    Ready can mean deferred; this is not a count of process launches or waste.
+    Compare cold, warm, different-cwd and retired-donor cases first.
+    core/src/agent/task_capabilities.rs:44-54; codex-mcp/src/connection_manager/startup.rs:257-334
+
+  - Early compaction uses a process-wide negative flag after confirmed order
+    refusal. Scope that evidence by compatible provider/model/account only
+    if one rejects and another accepts in the same process. Keep conservative
+    fallback for unknown capability. core/src/compact/ahead.rs:65,125-137,329-364.
+
+Acceptance standard
+
+Observe each result at its consumer on Windows, including cancellation,
+restart and older stored records where applicable. Use only disposable
+targets for interruptions or corruption. Do not add a run_turn gate, grow
+prompt prefixes or raise global limits to hide missing evidence. For speed
+or cost proposals, measure unchanged and candidate builds on matched real
+workloads with enough repetitions to separate noise. Include failed attempts,
+retries and workers in calibrated subscription use per successful task.
+Separate model time from tools, I/O and elapsed time. Keep analysis in KDR
+and pinned binary workloads in KDB; neither is a prerequisite for these
+source findings. No optimization is adopted by this report.

@@ -1,0 +1,529 @@
+KD4 | TECHNOLOGY SUITABILITY AND MODERNIZATION ASSESSMENT
+31 December 2026 | Windows x64 and ARM64 | Decision report
+==========================================================================
+
+DECISION
+
+Keep the Rust/Tokio harness, isolated V8 host, Windows-native execution,
+SQLite and file-backed history. Keep the language-specific SDKs. The strongest
+case for change is at boundaries where two pieces of code disagree about
+what happened, what is supported, or who owns a resource. No evidence here
+supports a language rewrite, a service split, a new database or a new JS VM.
+
+First decisions, in order:
+  1. Correct repeated JS evaluation, cross-process lock identity and release
+     selection before relying on those paths for irreversible work.
+  2. Make build inputs reproducible, bound connector listings, and correct
+     misleading capability, verification and telemetry signals.
+  3. Move off unsupported developer tools. Use Rust standard file locks.
+     Treat public runtime support floors as compatibility decisions.
+  4. Consolidate duplicate logic at its owner when touching those boundaries.
+     Do not fund performance migrations from counts or version numbers.
+
+Evidence labels: OBSERVED = exercised directly; SOURCE = a traced code path,
+not an incident; UPSTREAM = a documented support or platform fact; MEASURE =
+a hypothesis, not a recommendation to adopt. Priorities reflect consequence
+and reversibility, not an estimated defect frequency. Paths below are relative
+to the KD4 root; Rust paths without a leading codex-rs/ are inside codex-rs/.
+
+1. WHAT WAS ASSESSED AND WHAT ACTUALLY RAN
+--------------------------------------------------------------------------
+
+Working tree over a651b2be2d4aa31968032c627c110e4a2906368a, including
+existing local API ingress and model-delivery timing changes. Inventory:
+5,886 tracked files, 88 Rust workspace members, all inheriting edition 2024.
+The 4,239 .rs and 658 .ts files are not a measure of handwritten effort:
+640 .ts files are app-server schema fixtures. Nine parallel reviews covered
+orchestration, storage, Code Mode, Windows, transport/auth, extensions,
+RPC/CLI, SDKs and delivery. Cross-checks included manifests, locked graphs,
+local patches, generated contracts, active callers and primary documentation.
+
+Scope: KD4, including its third_party integration and Windows packaging.
+Not a review of the separate Desktop frontend, KDR, KDB, upstream internals
+in their entirety or every transitive advisory. No production data changed.
+No builds, package installs, releases, live provider calls or A/B benchmarks
+were performed for this assessment.
+
+OBSERVED | Recorded execution, not a benchmark of this checkout
+LOCAL-KD/sessions/2026/12/31; two root sessions and their two linked workers:
+  roots    01a2ce23-accf-752b-8f3a-c7c523e2d78b
+           01a2ce27-dfc8-770b-a927-6c501cfd2c21
+  workers  01a2ce28-07c5-737c-93b6-636500cc300c
+           01a2ce80-5eba-7675-ba17-dd66596ce833
+They cover repository and benchmark operations, investigation, follow-ups and
+implementation. Eight completed turns (six root, two worker), not eight
+independent projects or proof of successful outcomes. All identify dirty
+rebuild 23d5edfb3e83, executable SHA-256 prefix 039f0de01dfe90fa, not the
+assessed revision. Other, still-changing records were excluded.
+
+The offline query checked referenced sampling and terminal payload lengths
+and hashes, including zstd blocks, and joined turn, sampling request, physical
+attempt, response, call and parent IDs. The 192 distinct attempts each had a
+matching sampling boundary and provider completion observation, not just a
+WebSocket pre-send marker. Requested gpt-6.3-astra / high / priority; a
+response label alone cannot establish actual service tier. No request-history
+truncation or retries in these eight turn summaries.
+
+  186 outer calls matched outputs, including 180 Code Mode exec calls.
+  174 exec calls had 787 joined nested results: 461 file reads, 154 command
+  calls, 74 searches, 60 verification observations, 18 stdin interactions,
+  10 output reads, 6 patches, 4 listings. Seven command calls reported failure.
+  One cell (call_345a4f5e78b246f5b692ee4b5e726886) grouped 130 reads and
+  one command. Fan-out is real; this does not measure simultaneous execution.
+
+Turn 01a2ce24-a496: 1,922.46 s elapsed, 95.94 s recorded model-only.
+A benchmark subprocess ran 1,878.33 s and exited 1 (cell 9, call ending
+e6038d:tool-1). Durations overlap; do not add them or attribute that wait
+to Rust, V8 or the model. In contrast, worker turn 01a2ce80-5f0a had 112.01 s
+model-only in 113.97 s elapsed, with 61 searches and 65 file reads. These
+are distinct workloads, not comparison arms. Preserve batching, async process
+ownership and attribution. Neither a throughput nor a subscription gain can
+be estimated from this sample.
+
+2. PRIORITY RELIABILITY AND RELEASE DECISIONS
+--------------------------------------------------------------------------
+
+A. OBSERVED | Replace retry-based JSON conversion, not V8.
+
+In the active Code Mode cell and independently in Node 26.13.1 loading the
+working-tree globals/json_stringify.js, this object read its getter twice:
+  { get value() { return ++reads }, n: 9007199254740993n }
+With reads initially 0 the serialized result was
+  {"value":2,"n":9007199254740993}
+A getter throwing "Do not know how to serialize a BigInt" only on first access
+was also invoked twice; the caller received {"value":7} instead of the error.
+The wrapper retries the entire traversal on English error text. A getter or
+toJSON can have effects. No actual duplicate tool dispatch was attempted.
+
+Use one native traversal with exact raw integer conversion for the default
+case. Keep the function replacer first, preserve property-list semantics,
+spacing, exceptions and unsafe-integer precision. Do not substitute the
+bounded output projector. Verify one visit, propagated errors, ordinary
+objects, large numbers and both replacer forms. A function replacer may
+forfeit a V8 fast path; the benefit is correct evaluation, not speed.
+Evidence: code-mode-runtime/src/runtime/globals/json_stringify.js:10-25,
+runtime/globals.rs:105-114 in the same crate, runtime/callbacks/tool_call.rs:118.
+
+B. SOURCE | Use the protected resource, not process TEMP, for lock identity.
+
+Two processes may open the same home with different temporary directories.
+The retention lock and generation use a hash of the same output root under
+different directories, so both can believe they own the sweep. Creation
+publishes a marker, installs segments, then writes metadata. A concurrent
+scan under the other lock can interpret a live marker with no metadata as
+abandoned and remove those segments. This is a possible loss of recoverable
+output, not observed data loss. Moving to a different lock API alone cannot
+fix it.
+
+Anchor the retention sidecar and generation to one stable, canonical store
+location shared by creators, readers, recovery and eviction. Preserve
+retention-before-family ordering, nonblocking reads, deadlines and generation
+checks on reacquisition. Coordinate cutover with old binaries; a second
+independent namespace during rollout recreates the defect.
+Evidence: tool-artifacts/src/retention/locks.rs:96-100,136-174,287-305;
+canonical/create.rs:213,378-395; retention/listing.rs:184-189,
+rescan.rs:91-109 and refresh.rs:271-285; logical_transaction.rs:97-107,177-179;
+artifact_family.rs:262-288; snapshot/authentication.rs:35-55 (same crate).
+
+Related, different scope: apply-patch/src/transaction.rs:162-190,216-220
+and file-system/src/patch_capture.rs:12-56 also use temporary directories.
+Independent TEMP roots split cooperative endpoint exclusion and admission
+during the brief capture gap. Keep a stable account-wide namespace outside
+workspaces and independent of CODEX_HOME, accessible to read-only participants.
+Do not conflate this with removing the mandatory handle checks in
+file-system/src/conditional_mutation.rs:228-237. Exercise different TEMP
+values, aliases, live commit versus rescan, crash recovery, read contention,
+competing creation and mixed versions in disposable homes before deployment.
+
+C. SOURCE | Sign and publish the intended release, not the directory.
+
+justfile:100-117 reuses a version directory, selects all non-dot files except
+signature bundles twice, then compares remote names against that selection.
+An unrelated notes file present before signing could be signed and uploaded.
+The packager merges checksums and preserves other names. Successful signature
+verification proves neither selection intent nor that remote bytes match.
+
+Use the packager's declared output names and provenance for the two targets:
+two archives, two target provenance files, one shared checksum file, then
+one signature bundle per asset. Reject incomplete, unexpected or inconsistent
+release contents before signing. Verify version, target, source provenance,
+checksum membership and uploaded digests. Preserve per-target merging, locks,
+rollback, tag, issuer and identity checks. Exercise a clean pair, stale file,
+missing target and mismatched digest without publishing.
+Evidence: scripts/codex_package/cli.py:185-199,1124-1182; justfile:113,117.
+
+Separate trust decision: scripts/install/install.ps1:1937-1951,1976-2004
+checks hosting-service metadata, hashes, inventory and binary version, not
+independent signer identity. If that assurance is required, trust the initial
+verifier separately and bind both installer and artifacts to approved signers.
+Do not silently require global cosign or invalidate repository overrides.
+
+D. SOURCE + UPSTREAM | Make Cargo selection consistent at the child process.
+
+* Both reusable and fresh KD4 package builds can run without --locked.
+  The bundled ripgrep and local publish paths already specify it. Later
+  fingerprint checks cannot prevent a stale lockfile from being rewritten.
+  Apply --locked to both distributable source paths and derive the recorded
+  command from the same arguments. Keep explicit update workflows, prebuilt
+  inputs and normal dependency fetches; --frozen would also force offline.
+  scripts/build/package_cargo.py:298-307,402-412,452-464,507-542,1302-1313;
+  scripts/install/publish-local-codex.ps1:4128,4152. See [1].
+
+* The publisher scans both .cargo/config and config.toml and uses line regexes
+  for TOML. Cargo prefers the extensionless file when both exist. With no
+  target override, a shadowed ARM64 declaration can contradict an active x64
+  one, or a valid multiline single-target array can be refused. Share active
+  path and parsed-layer facts with the existing tomllib reader; keep target,
+  budget and reuse policies distinct. Preserve optional includes, cycle and
+  byte checks, explicit overrides, genuine ambiguity refusal and standalone
+  Windows installation without an added interpreter requirement.
+  publish-local-codex.ps1:212-337,801-815; scripts/build/cargo_resources.py:
+  1281-1288 and package_cargo.py:1395-1451. See [2].
+
+* Ordinary builds should not provision toolchains. The dispatcher and some
+  probes suppress Rustup auto-install, but a stock proxy on a fallback path
+  can inherit the default when the pinned toolchain is missing. Recipe-name
+  detection is not reliable for indirect Python/PowerShell entrypoints.
+  Set RUSTUP_AUTO_INSTALL=0 on actual build and probe children, retaining
+  explicit setup and caller-selected tools. No install was observed.
+  scripts/build/{rust_tool_env.py:65-95,just-shell.py:47-49,92-106,129-136,
+  package_cargo.py:873-924,1708,1794,cargo_dispatch.rs:251};
+  publish-local-codex.ps1:376-397. See [3].
+
+3. CORRECT WHAT THE SYSTEM TELLS ITS CONSUMERS
+--------------------------------------------------------------------------
+
+SOURCE | Bound connector discovery; distinguish metadata from capability.
+The pager rejects repeated tokens, but distinct continuation tokens renew a
+60-second page allowance and grow the collection. Successful bodies are
+collected before decoding; later cache limits do not bound that allocation.
+Shared readers can wait on the same refresh. Follow the remote-plugin pager:
+one listing deadline, cumulative decoded-byte and page limits, bounded body
+reads and explicit incomplete results, never a truncated authoritative list.
+Size limits from supported catalog sizes. Preserve concurrent public/workspace
+fetches, precedence, auth recovery, cancellation and scoped cached fallback.
+connectors/src/directory.rs:49-81,92-124; chatgpt/src/connectors.rs:18,45-65;
+backend-client/src/client/signed_in_read.rs:48-83; core-plugins/src/remote/
+transport.rs:83-126; connectors/src/directory/refresh.rs:134-172.
+
+An app-only plugin mention asks the model to check an app catalog for
+authorization. app/read is display metadata; app/installed returns empty in
+disabled contexts or reports no trusted producer when enabled. Project only
+actually available, attributed tools. Explain metadata-only mentions without
+removing mixed-plugin MCP tools or inferring permission. A new hosted
+connector runtime would be a new trust model, not a transport upgrade.
+core/src/plugins/{injection.rs:38-70,render.rs:3-6,38-48};
+app-server-handlers/src/request_processors/apps_processor.rs:56-73,123-145.
+
+SOURCE | Separate lexical hints from evidence of execution.
+PowerShell Module::defines scans raw text. A commented example in module A
+and a real function in imported B can both receive credit for invoking B.
+Rust package search skips lines beginning with //, but a trailing or block
+comment naming an unused dependency can make it look reachable. Both affect
+which edits are considered covered, not whether code actually executed.
+Use bounded declaration or comment-span parsing on candidate hits. Reuse
+existing Tree-sitter or PowerShell AST facts where applicable, preserving
+dynamic uncertainty, aliases, macros, include paths, generated inputs, exact
+process identity and freshness. Avoid a new interpreter per file. Compare
+false credits and missed genuine runs before broadening the change.
+verification/src/runs/{powershell_module.rs:55-60,shell.rs:126-137,
+crates.rs:216-244,284-306,judge.rs:181-190,290-301};
+tool-artifacts/src/source/code_sections/powershell.rs:51-98.
+
+SOURCE | Four narrower contract corrections.
+* log_user_prompt is described as putting prompts in traces. The event code
+  places enabled prompt text on the log event; its trace event carries length
+  and counts. Correct the configuration description and regenerate the editor
+  schema. Do not expand what is logged. config/src/types/otel.rs:44-45;
+  core/config.schema.json:612-614; otel/src/events/session_telemetry/
+  user_prompt.rs:55-81. This is about that event, not a system-wide audit.
+* Generated turn/start types permit clientUserMessageId with input:[].
+  Fresh keyed starts require a user item after receipt reconciliation.
+  Document that precondition at app-server-protocol-types/src/protocol/v2/
+  turn.rs:67-75 and project it to clients. A blanket minItems would lose
+  unkeyed/context-only starts and cannot model replay. Compare app-server-
+  protocol/schema/json/v2/TurnStartParams.json:351-358,420-448 with
+  app-server-handlers/src/request_processors/turn_processor/start.rs:218-247.
+* Exec can print "turn/start: turn/start failed: ..." because the typed
+  error already includes the method. Format once; keep local startup context,
+  error class, code and data. app-server/src/in_process/typed_request.rs:33-53;
+  exec/src/server.rs:36-75 and recovery.rs:207-215.
+* JS search failure evidence reconstructs rg arguments in a different order
+  from the native launcher. Report the structured request as intent or use
+  the actual launcher's argv. Not evidence of wrong matches. Compare
+  code-mode-runtime/src/runtime/globals/orchestration/search/search_files.js:
+  75-119 and core/src/tools/handlers/file_search/arguments.rs:59-107.
+
+4. SUPPORTED REPLACEMENTS AND MAINTENANCE CHOICES
+--------------------------------------------------------------------------
+
+SOURCE + UPSTREAM | Replace fs2 0.4.3 with std::fs::File locks.
+Only codex-file-system and codex-code-mode-runtime depend on fs2 in this
+lockfile, exclusively for locking in three source files. Rust 1.89 stabilized
+the needed operations and TryLockError. KD4 pins 1.99.1 and already uses them
+in patch transactions, rollout and thread deletion. This removes one package
+and raw OS contention comparisons, not lock contention itself. Distinguish
+WouldBlock from actual I/O errors (the snapshot path currently labels every
+lock failure as another owner). Preserve read-only existing handles, shared
+versus exclusive semantics, lock lifetimes, alias rechecks and old-binary
+interoperation on Windows. Exercise both directions of contention and release.
+file-system/src/{atomic_write/write_lock.rs:19-41,79-87,patch_capture.rs:79-127};
+code-mode-runtime/src/session_runtime/snapshot/recovery.rs:172-181;
+thread-store/src/local/delete_thread/auxiliary_storage.rs:21-46. See [4].
+
+UPSTREAM | Modernize developer tooling separately from consumer contracts.
+* ESLint 9.39.5 is EOL. Move to supported ESLint 10 with an explicit matching
+  @eslint/js dev dependency. The flat config imports it but currently relies
+  on hoisting via ESLint. Root Node constraints fit v10; locked typescript-
+  eslint accepts v10 and node-import declares >=7. Peer ranges do not prove
+  plugin correctness. Run the real editor/CLI workflow and compare diagnostics.
+  sdk/typescript/{package.json:50-62,eslint.config.js:1-21}; .npmrc:1-2;
+  pnpm-lock.yaml:821-825,1618-1623,2328-2337. See [5].
+* tsup 8.5.1 is no longer actively maintained. Prefer a staged evaluation of
+  maintainer-suggested tsdown over adding more tsup-specific glue. Maintenance
+  continuity is the benefit; a plain tsc build does not provide equivalent
+  bundling. Switch only after checking ESM imports, public .d.ts, maps, watch,
+  native bundler availability on both Windows architectures, frozen installs
+  and isolated CODEX_SDK_STAGE_OUT_DIR. Update compiler/watch recognition
+  without dropping tsup recognition for user projects. No build speed claim.
+  sdk/typescript/{tsup.config.ts:3-14,tsconfig.json:23}; codex-cli/scripts/
+  build_npm_package.py:374-409; shell-command/src/launch/tools/{compilers.rs:8,
+  watching.rs:15}. See [6].
+* Node 16 (launcher minimum), Node 20 (TS SDK minimum) and Python 3.10
+  (both Python packages) are EOL. These are compatibility floors, not proof
+  that deployed runtimes are obsolete. Use maintained Node 24/26 LTS and
+  Python 3.14 for development; retain coverage for supported Node 22. Deprecate
+  EOL floors before raising public minimums in a compatible release plan.
+  Then align @types/node, bundler target (currently node18), Python metadata,
+  py310 lint target, lockfiles and the conditional tomli path. A syntax target
+  alone does not execute Node 18. Keep the scripts' separate Python >=3.14.
+  package.json:17-21; codex-cli/package.json:14-16; sdk/typescript/package.json:
+  22-24,51; sdk/{python,python-runtime}/pyproject.toml. See [7,8].
+
+SOURCE | Simplify dependency and release plumbing selectively.
+* The TS SDK uses @modelcontextprotocol/sdk only as an imported public
+  ContentBlock type. Its production lock entry lists 17 dependencies including
+  Express and Hono. These are not 17 measured extra downloads. Evaluate
+  packaging compatible declarations from the existing wire schema instead.
+  Check resource links, annotations, extensions and external consumer type
+  assignability first. Simply moving it to devDependencies can break .d.ts.
+  sdk/typescript/src/items.ts:3,132-146; pnpm-lock.yaml:1859-1878;
+  app-server-protocol/schema/typescript/v2/McpToolContentBlock.ts:4-12.
+* Python checkout examples without --codex-bin can require release access
+  even with 0.149.0 installed: no checkout _runtime-digests.json was present.
+  Reuse the existing version-bound inventory for both Windows wheels only
+  when authenticated release inputs are available. Verify installed bytes;
+  retain verified fallback. Metadata alone is insufficient. Staged SDKs
+  generate a pin; ordinary client construction is not this bootstrap.
+  sdk/python/{examples/_bootstrap.py:78-89,_runtime_setup.py:77-121,173-176,
+  scripts/update_sdk_artifacts.py:322-353,pyproject.toml:19-24}.
+* Direct npm pack and node --check lack a local deadline. Reuse the existing
+  bounded Job owner for direct packaging and smoke subprocesses, preserving
+  output and diagnostics. The outer staged wrapper already has a deadline.
+  codex-cli/scripts/build_npm_package.py:587-599,706-766;
+  scripts/codex_package/stage_npm_packages.py:873-885,1558-1560.
+* 185 of 204 nonblank lines in scripts/install/install.ps1:484-706 also
+  occur in publish-local-codex.ps1:933-1173. Share common C#/Win32 ABI,
+  quoting and Job mechanics through the existing helper import at line 102.
+  Keep different stream modes, environment, file dispositions and failure
+  handling, and preserve single-file installation. Do not port all scripts.
+* scripts/common/process_owner.py:256-266,345-375 assigns the Job after
+  suspended creation. Hard owner death before assignment without an enclosing
+  Job can leave a suspended child. Creation-time Job membership and retained
+  primary thread, as used by ConPTY, close that window. Not a Popen switch:
+  require handle, inheritance, timeout, callback and cleanup parity before
+  adopting a native launcher. No interruption was induced here.
+
+5. WORKLOAD FIT: KEEP, AND WHY THE ALTERNATIVES DO NOT YET WIN
+--------------------------------------------------------------------------
+
+Rust 2024, Tokio 1.54.2, local modules rather than services
+  Streaming, cancellation, queue fairness, durable commits and Windows handles
+  belong together. Later tools can progress while output commits in order.
+  A broker, actor framework, Go or .NET rewrite adds migration and deployment
+  costs without removing restart, exact-attempt and authorization semantics.
+  Keep separate child permits and durable task receipts. Arc/OnceLock history
+  shares prefixes but materializes a contiguous view on demand. A rope or
+  vector store cannot substitute for exact ordered transport history. Preserve
+  cache-stable prompts. BM25 tool discovery ranks eligible tools; embeddings
+  need evidence of missed intent and wrong activations before consideration.
+  core/src/session/turn/{ordered_tool_delivery.rs:152-184,sampling_retry.rs:
+  396-455}; core/src/agent/control/execution.rs:87-148; conversation/src/
+  context_manager/history/prepared_cache.rs:57-76; core/src/tools/handlers/
+  tool_search/index.rs:326-371. Native decoders retain admission authority
+  beside cached JSON Schema: core/src/tools/registry/preflight.rs:100-119.
+
+V8 158.0.0 Rust binding, JS cells and bounded JSON IPC
+  Keep process separation, fresh isolates, cached bootstrap code, promise
+  provenance and admission before execution. Node/Deno defaults or a smaller
+  engine would need equivalent globals, cancellation and completion semantics.
+  A binary codec would not remove JS projection, 64 MiB frame limits, control
+  capacity or recovery. Do not re-enable disabled JIT paths from a version
+  number; verify the linked archive contains the cited sort fix first.
+  code-mode-runtime/src/{runtime/startup.rs:39-73,runtime/causal.rs:1-17,
+  v8_init.rs:14-20}; code-mode-protocol/src/host/codec.rs:12-23,116-146.
+  At the next paired protocol revision replace control-string equality with
+  typed refusal/pending states, retaining unknown diagnostics and refusing
+  replay after ambiguous admission. Internally pass the normalized cell request
+  to startup rather than reconstructing a partly empty wire request. Preserve
+  timeout clamping and state ownership. See code-mode/src/remote_session/
+  connection/driver/responses.rs:296-344 and code-mode-runtime/src/
+  {service/protocol_conversion.rs:14-27,cell_actor/conversions.rs:9-20}.
+
+Windows execution, policy, search and source changes
+  Keep pipes for split streams and ConPTY for terminal semantics. Job Objects
+  cover descendants, not just the root. Tokio alone is insufficient. Avoid
+  replacing pipe creation solely to remove the optional NtResumeProcess path.
+  utils/pty/src/{pipe.rs:188-246,win/pseudo_console.rs:180-243,
+  managed_process/resume.rs:9-60,win/job.rs:334-341}.
+  Starlark policy, PowerShell ParseInput and fresh command resolution do
+  different jobs. Tree-sitter is useful for source structure, not dynamic
+  command authority. Full-access execution is NOT a sandbox. Unsupported
+  profiles are rejected. Untrusted execution would need a separately scoped
+  OS isolation design, not another rule DSL. execpolicy/src/parser.rs:94-123;
+  runtime-config/src/config/permission_admission.rs:25-53;
+  shell-command/src/command_safety/powershell_parser.ps1:80-104.
+  Nucleo ranks filenames; bundled ripgrep finds content with explicit coverage.
+  An index or in-process grep must preserve ignore rules, encodings, partial
+  output and cancellation. notify loss triggers rescans; double reads check
+  reopened identity. Neither mmap nor mtime alone replaces that guarantee.
+  Keep guarded patch publication and Git CLI semantics including private index
+  and incomplete line history. git apply or libgit2 alone is not equivalent.
+  file-search/src/lib.rs:146-177; file-watcher/src/lib.rs:487-509;
+  exec-server/src/local_file_system/snapshot.rs:338-371;
+  apply-patch/src/execution.rs:67-79,187-215; git-utils/src/inspection.rs:318.
+
+SQLite/SQLx 0.9.1, JSONL, zstd and filesystem artifacts
+  Transactional state, replayable history and large immutable payloads need
+  different access patterns. Keep separate pool and durability policies,
+  cold compression, integrity-checked chunks, dirty-output sync and visibility
+  indexes. PostgreSQL adds a service; rusqlite moves async scheduling into
+  KD4; FTS alone misses external, compressed or newly appended history.
+  SQLx SQLite migration locking is a no-op: retain independent exclusion and
+  cancellation-safe lifetimes. Check hidden run_direct on upgrades. Centralize
+  the repeated reconstruction-gap predicate, not the cache retry policy.
+  state/src/runtime/{connections.rs:139-180,durability.rs:30-68};
+  third_party/sqlx-sqlite/src/migrate.rs:149-155; agent-task-store/src/
+  migrations.rs:54-92; rollout/src/{payload_artifact/replay_chunks.rs:214-241,
+  search.rs:124-193,recorder/source_integrity.rs:24-40}; thread-store/src/
+  local/projection/read_cache.rs:97-145.
+
+API, auth, telemetry and transport
+  Keep Responses WebSocket continuity, reqwest/rustls and Windows proxy
+  discovery. Incremental sends require matching history. Unknown dispatch
+  blocks automatic replay; non-idempotent HTTP calls require first-hop proof.
+  Generic SDK retries, SSE, WinHTTP-only or default HTTP/3 would each need
+  new evidence for reconnects, proxy routing, partial writes and deadlines.
+  Keep scoped model-catalog validators, browser PKCE and device exchange,
+  cancellation-safe credential rotation and permission-preserving writes.
+  DPAPI could protect copied credential bytes but changes roaming, recovery
+  and old-client behavior; it does not protect against same-user access.
+  No credential exposure was established.
+  model-client/src/client/history/incremental.rs:55-83; core/src/responses_retry.rs:
+  183-199; http-client/src/retry.rs:20-44; models-manager/src/manager.rs:547-575;
+  login/src/{auth/storage.rs:287-310,auth/manager/rotation.rs:503-546}.
+  Keep tracing/OTel, OTLP and bounded analytics queues distinct. Share the 24
+  known frame names across API and telemetry, not their acceptance rules.
+  Telemetry may inspect malformed frames; response ownership and provider
+  versus client timing remain separate. A single parser is not yet justified.
+  codex-api/src/responses_stream/frame_kind.rs:32-57; otel/src/events/
+  websocket_telemetry.rs:44-76; analytics/src/client/queue.rs:81-96.
+
+RPC, CLI, generated clients and extensions
+  Keep Serde, ts-rs, Schemars 0.8.22 and Draft-07 generation. Runtime validation
+  is separate. Schemars 1.x changes object APIs and emitted shape; the three
+  locked versions have different consumers. TS and JSON intentionally filter
+  legacy and experimental methods differently. Require schema, fixture and
+  packed-client parity before migrating. The app protocol omits the jsonrpc
+  field and has JS-safe IDs, control admission and reattachment. Generic
+  JSON-RPC or gRPC is not a drop-in. Keep Clap and the bounded stdio bridge.
+  Cargo.toml:273-274; app-server-protocol-types/src/rpc.rs:1-2,208-261;
+  app-server-protocol-schema/src/export/{schema_bundle.rs:99-100,
+  json_schema/filtering.rs:15-16}; app-server-rpc/src/request_serialization.rs:
+  451-502; stdio-to-uds/src/lib.rs:20-22,121-147.
+  TS runs headless exec with JSON progress and thread resume. Python's
+  Pydantic client owns a reusable stdio server and cancellation. Forcing one
+  lifecycle changes approvals, partial failures and shutdown. Retain the npm
+  launcher, platform wheel, uv, Hatchling and pnpm's frozen staged build.
+  sdk/typescript/src/exec.ts:90-99,546-628; sdk/python/src/openai_codex/
+  client.py:515-594; sdk/python-runtime/hatch_build.py:22-80.
+  Keep TOML/Serde with layered trust and comment-preserving edits. RMCP
+  3.12.1 stdio, typed plugins and command/MCP hooks integrate with process
+  ownership, ordered frames, rollback and live schema/authorization checks.
+  Check hidden SendOrder on upgrade. DLLs or a WASM host add an ABI and do
+  not replace Windows command compatibility. Built-in search/image extensions
+  are centrally registered; retain image decoding and memory limits rather
+  than add a native imaging service without fidelity or workload evidence.
+  config/src/state.rs:311-324; rmcp-client/src/stdio_process_transport.rs:52-72;
+  codex-mcp/src/connection_manager/tool_calls.rs:142-207; hooks/src/engine/
+  plugin_trust.rs:43-95; ext/builtins/src/lib.rs:8-20; utils/image/src/
+  prompt_encoding.rs:36-38,345-391.
+
+6. DEPENDENCY STEWARDSHIP AND PERFORMANCE DECISION RULES
+--------------------------------------------------------------------------
+
+Cargo.lock: 778 package records (659 registry, one Git, 118 local including
+88 members and 30 other local packages). 43 names have multiple versions.
+These are resolution records, not 778 linked packages or 43 redundant costs.
+Do not force-unify Windows bindings, schema libraries or transitive versions.
+Keep resolver 2 explicit until dependency-update policy and minimum supported
+Rust versions justify resolver 3's incompatible-version fallback [9].
+
+Review forks in coupled groups. Axum =0.8.8 avoids a second unpatched
+WebSocket stack. Preserve proxy/deflate and fragmented writes, shared HTTP
+connection budgets and deadlines, notify overflow behavior, RMCP numeric
+bounds, OpenTelemetry TraceState parsing and bundled SQLite fixes. Version
+equality does not establish source equivalence. HTTP/3's h3-quinn adapter
+is not in this lock graph; ripgrep is separately packaged. Prefer upstream
+when the exact delta is present and behavior is demonstrated, not merely
+when a higher version exists. Cargo.toml:197-200,236-239,422-466;
+third_party/transport-forks.txt:12-43.
+
+Rust 1.99.1 and the custom Cargo 1.100.1 bootstrap are distinct. The latter
+has 32 ordered, source-guarded overlays including freshness, invalidation
+and observations. Retire only superseded deltas after comparing the actual
+dispatcher, compiler and observations. Preserve native versus portable CPU
+targets, static CRT, stack and AVX-512 workaround, and separate rebuild,
+release and PGO purposes. No evidence supports switching build systems or
+treating isolated llama presets as the active provider.
+scripts/build/{cargo-fixes/SOURCE.md:3-26,apply-vendored-cargo-fixes.ps1:17-50,
+cargo-config.toml:7-42}; codex-rs/Cargo.toml:398-420; scripts/inference/.
+
+MEASURE | Do not adopt these from static duplication alone.
+* Actor heartbeats can traverse the same dependency graph for OLD and NEW.
+  Compare the union-before-recursion pattern in migration 0035 to 0032:
+  290-314 on real contention. Preserve both roots, transitive dependents and
+  legacy counters; revision increments are not duplicate delivery.
+* Marketplace discovery repeatedly merges enabled layers. Compare one scoped
+  immutable projection, not global caching; retain separate remote filtering
+  and admin restrictions. core-plugins/src/manager/catalog.rs:147-157,300-314.
+* CLI overrides trigger three parses. Evaluate one canonical ordered override
+  representation only with mixed flags, image ordering, -- and child argv
+  preserved. cli/src/parse.rs:98-125,160-215.
+* Profile IPC bytes, capture overflow, search reduction, JS startup and
+  telemetry parsing before changing engine, codec, runtime or transport.
+
+For a future performance decision: replay representative successful and
+failure cases, then run repeated matched baseline/candidate workloads on
+Windows with the same target, profile, storage, provider settings, task mix
+and cache conditions. Include workers, retries and cancellations. Compare
+completion quality first, then model-only time and calibrated subscription
+use per completed task; report tool, I/O and elapsed time separately. For
+local paths measure pertinent latency distributions, memory and failures.
+Require enough repetitions to distinguish noise. Reject regressions in
+recovery, authorization, output fidelity or verification even if faster.
+
+PRIMARY REFERENCES (support and semantics; not proof of local execution)
+[1] https://doc.rust-lang.org/cargo/commands/cargo-build.html#option-cargo-build---locked
+[2] https://doc.rust-lang.org/cargo/reference/config.html
+[3] https://rust-lang.github.io/rustup/environment-variables.html
+[4] https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock
+    https://doc.rust-lang.org/std/fs/enum.TryLockError.html
+[5] https://eslint.org/version-support/
+    https://eslint.org/docs/latest/use/migrate-to-10.0.0
+[6] https://github.com/egoist/tsup#readme
+    https://tsdown.dev/guide/migrate-from-tsup
+[7] https://nodejs.org/en/about/previous-releases
+    https://github.com/nodejs/Release/blob/main/schedule.json
+[8] https://devguide.python.org/versions/
+[9] https://doc.rust-lang.org/edition-guide/rust-2024/cargo-resolver.html
