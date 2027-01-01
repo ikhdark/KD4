@@ -6,7 +6,6 @@ use std::sync::Arc;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
 
 use super::admit_prepared_prompt;
 use super::prepared_prompt_admission;
@@ -30,7 +29,7 @@ pub(in crate::session::turn) async fn select_admitted_prompt(
             result = terminal_read_delivery::project(sess, turn_context, prompt) => result,
         };
         match projection {
-            Ok(Some(mut projected)) => {
+            Some(mut projected) => {
                 let mut admission = prepared_prompt_admission(sess, turn_context, &projected).await;
                 if !admission.fits {
                     // Preserve the normal cached schema prefix when it fits. On
@@ -41,18 +40,8 @@ pub(in crate::session::turn) async fn select_admitted_prompt(
                 }
                 (Some(projected), Some(admission), true)
             }
-            Ok(None) => (None, None, false),
-            Err(error) => {
-                // A snapshot/selector limit is not a verdict on the model's
-                // window. Only a complete projection can reach its admission.
-                info!(target: "codex_core::session::turn",
-                    cause = error.code(),
-                    prompt_budget_verdict = "not_evaluated",
-                    recovery_route = "stop_before_dispatch",
-                    "terminal read recovery refused",
-                );
-                return Err(CodexErr::RequestBuild(error.message));
-            }
+            None => (None, None, false),
+
         }
     } else {
         let (projected, admission) = choose_provider_read_prompt(sess, turn_context, prompt).await;
