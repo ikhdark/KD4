@@ -8,6 +8,9 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::code_mode::execute_spec::create_code_mode_tool;
 use crate::tools::handlers::CodeModeExecuteHandler;
 use crate::tools::handlers::CodeModeWaitHandler;
+use crate::tools::handlers::multi_agents_v2::SEND_MESSAGE_TOOL;
+use crate::tools::handlers::native_tools::AGENT_TASK;
+use crate::tools::handlers::native_tools::AGENT_TEAM;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolExposure;
@@ -57,6 +60,12 @@ const LIST_FILES: &str =
     r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include and exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For other options, resolve_tool("inspect_files") gives the full contract."#;
 const LAZY_TOOLS_HEADING: &str =
     "Other built-in nested tools (lazy contracts; resolve_tool(name) and call in the same cell):";
+const CELL_COORDINATION_HEADING: &str = "Agent coordination that a cell runs as well, with the same arguments as at top level:";
+const CELL_COORDINATION_USE: &str = concat!(
+    "A top-level call uses a whole model request. ",
+    "Put a lookup, publication, verdict or message in the cell that does your next work, and read several tasks in one cell. ",
+    "Call the top-level form only when nothing else is ready.",
+);
 const WORKER_CAPABILITIES: &str =
     "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n";
 
@@ -101,6 +110,7 @@ fn build_code_mode_executors(
     let mut has_code_graph = false;
     let mut has_architecture = false;
     let mut lazy_builtin_tool_names = Vec::new();
+    let mut cell_coordination = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
     let mut phases = crate::StartupPhaseLog::start("router_code_mode");
@@ -180,6 +190,13 @@ fn build_code_mode_executors(
                 } else {
                     eager_nested_tool_definitions.push(definition);
                 }
+            } else if let Some(name @ (AGENT_TASK | AGENT_TEAM | SEND_MESSAGE_TOOL)) = native_name {
+                let operations = executor.runtime().operation_routes().into_keys().collect::<Vec<_>>();
+                cell_coordination.push(if operations.is_empty() {
+                    format!("`tools.{name}`")
+                } else {
+                    format!("`tools.{name}` ({})", operations.join(", "))
+                });
             } else if let Some(name) = native_name {
                 // Callable, but otherwise named nowhere the model can see.
                 lazy_builtin_tool_names.push(name.to_owned());
@@ -250,6 +267,12 @@ fn build_code_mode_executors(
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+    }
+    if !cell_coordination.is_empty() {
+        cell_coordination.sort();
+        eager_nested_tool_descriptions.push(format!(
+            "{CELL_COORDINATION_HEADING} {}. {CELL_COORDINATION_USE}", cell_coordination.join(", "),
         ));
     }
     let mut code_mode_tool = create_code_mode_tool(

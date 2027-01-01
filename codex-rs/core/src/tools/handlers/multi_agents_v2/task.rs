@@ -60,7 +60,7 @@ pub(crate) struct WaiveAgentGateHandler;
 pub(crate) struct AbandonAgentTaskHandler;
 
 macro_rules! define_handler {
-    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $only_reads:expr) => {
+    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $only_reads:expr $(, shares_workspace = $shares:expr)?) => {
         impl ToolExecutor<ToolInvocation> for $handler {
             fn tool_name(&self) -> ToolName {
                 ToolName::plain($tool_name)
@@ -70,8 +70,10 @@ macro_rules! define_handler {
                 $spec($(self.$field)?)
             }
 
+            // A short write to the task store touches no workspace file. Exclusive access would
+            // make it wait, in a cell, for every command that runs beside it.
             fn supports_parallel_tool_calls(&self) -> bool {
-                $only_reads
+                $only_reads $(|| $shares)?
             }
 
             fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -110,7 +112,8 @@ define_handler!(
     SET_AGENT_GATE_TOOL,
     set_agent_gate_spec,
     handle_set_agent_gate,
-    false
+    false,
+    shares_workspace = true
 );
 define_handler!(
     AmendAgentTaskHandler,

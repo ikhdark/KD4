@@ -122,8 +122,15 @@ impl EnabledToolCatalog {
             if definition.kind != CodeModeToolKind::Function {
                 return Err("native operation groups must be function tools".into());
             }
+            // The host marks a group of its own, which can share its operations with a namespaced one.
+            let hosted = definition.tool_name.namespace.is_none()
+                && definition.input_schema.as_ref().is_some_and(|schema| {
+                    schema[codex_code_mode_protocol::ToolDefinition::NATIVE_OWNER_KEY]
+                        == definition.tool_name.name.as_str()
+                });
             for (operation, name) in &policy.operations {
-                if name == &definition.tool_name || name.namespace != definition.tool_name.namespace
+                if name == &definition.tool_name
+                    || (name.namespace != definition.tool_name.namespace && !hosted)
                 {
                     return Err("native operation has an incompatible semantic identity".into());
                 }

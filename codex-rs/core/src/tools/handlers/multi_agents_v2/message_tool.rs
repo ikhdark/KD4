@@ -29,6 +29,7 @@ use ancestor_policy::ancestor_message_refusal;
 use batch_outcome::batch_message_output;
 use recipient_state::EndedRecipient;
 
+pub(crate) const SEND_MESSAGE_TOOL: &str = "send_message";
 const ONE_RECIPIENT_FORM: &str =
     "Provide exactly one of `target` or a non-empty `targets` list.";
 const IDLE_RECIPIENT: &str =
@@ -128,11 +129,17 @@ pub(crate) struct SendMessageHandler;
 
 impl ToolExecutor<ToolInvocation> for SendMessageHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("send_message")
+        ToolName::plain(SEND_MESSAGE_TOOL)
     }
 
     fn spec(&self) -> ToolSpec {
         create_send_message_tool()
+    }
+
+    fn supports_parallel_tool_calls(&self) -> bool {
+        // A message touches no workspace file. Exclusive access would make it wait, in a cell,
+        // for every command that runs beside it.
+        true
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {

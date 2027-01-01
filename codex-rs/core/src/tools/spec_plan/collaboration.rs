@@ -42,7 +42,8 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
     let agent_surface_stage = context.exposure_identity.agent_surface_stage;
     if agent_surface_stage != AgentSurfaceStage::Prohibited {
         // Agent coordination is a core-owned top-level control: the model
-        // spawns, messages and waits for agents directly, never from a cell.
+        // spawns, wakes and waits for agents directly, never from a cell.
+        // Messages, and the grouped operations in `CELL_OPERATIONS`, run in cells as well.
         let exposure = ToolExposure::DirectModelOnly;
         if can_spawn {
             planned_tools.add_arc_with_exposure_and_authorization_class(
@@ -58,6 +59,10 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(SendMessageHandlerV2),
             exposure,
+            TypedToolClass::AgentCommunication,
+        );
+        planned_tools.add_with_authorization_class(
+            SendMessageHandlerV2,
             TypedToolClass::AgentCommunication,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(

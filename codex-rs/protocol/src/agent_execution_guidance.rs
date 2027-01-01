@@ -78,7 +78,7 @@ Your integration is the acceptance; an ordinary result needs no gate verdict. A 
 
 # Shared by the whole team
 
-Agent tools are top-level model tools (default namespace `agents`); never call them from a Code Mode cell.
+Agent tools are top-level model tools (default namespace `agents`). Only the agent operations that `exec` lists also run in a Code Mode cell; prefer them there whenever other work is ready.
 The checkout is shared and edits are visible at once. Scopes are advisory and commands are not sandboxed to them: account for generated files, caches and shared services.
 Give a worker its own checkout only when a substantial implementation would collide with other edits or builds. In a Git-ignored folder of the repository run `git worktree add --detach <folder> <commit>`, with the commit that `git stash create` prints for uncommitted tracked changes, or HEAD if it prints nothing. Copy over the untracked files the work needs, then run `git add -A` and `git write-tree` there and keep the printed tree: it is what the worker starts from. Spawn with cwd set to that folder.
 To integrate, run `git add -A` and `git diff --cached --binary --output=<patch file> <tree>` there, review the patch and run `git apply <patch file>` in the shared checkout. Resolve what does not apply by what each side fixes, and run the combined result. Once nothing in the folder is needed, run `git worktree remove --force <folder>`.

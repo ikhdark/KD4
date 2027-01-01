@@ -34,6 +34,8 @@ type Group = (
     &'static [Operation],
 );
 
+pub(crate) const AGENT_TEAM: &str = "agent_team";
+pub(crate) const AGENT_TASK: &str = "agent_task";
 const SPAWN: &str = "spawn";
 const SET_GATE: &str = "set_gate";
 const ROOT_TASK_DESCRIPTION: &str = "Read tasks and evidence and set gates.";
@@ -111,7 +113,7 @@ const GROUPS: &[Group] = &[
         &[("interact", "write_stdin"), ("wait", "wait_processes")],
     ),
     (
-        "agent_team",
+        AGENT_TEAM,
         "List or wait for agents.",
         TypedToolClass::AgentCommunication,
         &[
@@ -120,7 +122,7 @@ const GROUPS: &[Group] = &[
         ],
     ),
     (
-        "agent_task",
+        AGENT_TASK,
         ROOT_TASK_DESCRIPTION,
         TypedToolClass::OwnTask,
         &[
@@ -143,6 +145,15 @@ const GROUPS: &[Group] = &[
             ("abandon", "abandon_agent_task"),
         ],
     ),
+];
+
+/// Top-level agent operations that a cell runs as well, under the same name without the
+/// namespace. Each one reads or records shared state and returns at once. A top-level call is the
+/// only call of its response, so without this every lookup, publication or verdict costs a whole
+/// model request. Operations that wait, start a turn or end the worker's turn stay top-level.
+const CELL_OPERATIONS: &[(&str, &str, &[&str])] = &[
+    (AGENT_TEAM, "List agents and their tasks.", &["list"]),
+    (AGENT_TASK, "Read tasks and evidence, and record results.", &["get", "partial_result", SET_GATE, "publish"]),
 ];
 
 /// The name a model calls a grouped runtime by. Refusals name this, never the runtime.
@@ -206,6 +217,19 @@ pub(crate) fn consolidate_native_tools(
             };
             let group = NativeToolGroup::new(identity.clone(), description, &selected)
                 .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))?;
+            let in_cells = direct_only
+                .then(|| CELL_OPERATIONS.iter().find(|(group, ..)| *group == name))
+                .flatten()
+                .map(|(_, description, offered)| (description, selected.iter().copied()
+                    .filter(|(operation, _)| offered.contains(operation))
+                    .collect::<Vec<_>>()))
+                .filter(|(_, members)| !members.is_empty())
+                .map(|(description, members)| {
+                    let identity = ToolName::plain(name);
+                    NativeToolGroup::new(identity.clone(), description, &members)
+                        .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))
+                })
+                .transpose()?;
             let exposure = if direct_only {
                 ToolExposure::DirectModelOnly
             } else if deferred && class != TypedToolClass::Shell {
@@ -221,6 +245,13 @@ pub(crate) fn consolidate_native_tools(
                 exposure,
                 class,
             ));
+            if let Some(group) = in_cells {
+                runtimes.push(RegisteredTool::with_exposure(
+                    Arc::new(group),
+                    ToolExposure::Direct,
+                    class,
+                ));
+            }
         }
     }
     Ok(())

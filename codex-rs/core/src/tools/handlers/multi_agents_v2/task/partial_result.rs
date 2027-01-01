@@ -52,7 +52,8 @@ define_handler!(
     PUBLISH_TOOL,
     publish_spec,
     publish,
-    false
+    false,
+    shares_workspace = true
 );
 define_handler!(GetAgentPartialResultHandler, GET_TOOL, get_spec, get, true);
 

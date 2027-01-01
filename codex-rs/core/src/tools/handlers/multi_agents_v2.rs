@@ -39,6 +39,7 @@ use serde_json::Value as JsonValue;
 pub(crate) use interrupt_agent::Handler as InterruptAgentHandler;
 pub(crate) use list_agents::Handler as ListAgentsHandler;
 pub(crate) use message_tool::FollowupTaskHandler;
+pub(crate) use message_tool::SEND_MESSAGE_TOOL;
 pub(crate) use message_tool::SendMessageHandler;
 pub(crate) use message_tool::ancestor_refusal;
 pub(crate) use spawn::Handler as SpawnAgentHandler;
