@@ -1,7 +1,6 @@
 //! The accepted arguments of each inspect_code operation.
 
 use codex_code_graph::flow::Direction as FlowDirection;
-use codex_code_graph::queries::dependencies::Direction as DependencyDirection;
 use codex_code_graph::queries::usages::Role;
 use serde::Deserialize;
 
@@ -71,7 +70,6 @@ pub(super) struct Flow {
 #[serde(deny_unknown_fields)]
 pub(super) struct Dependencies {
     pub(super) of: String,
-    pub(super) direction: DependencyDirection,
     pub(super) depth: Option<u32>,
     pub(super) root: Option<String>,
 }
@@ -89,8 +87,6 @@ pub(super) struct Unused {
 pub(super) struct Runs {
     #[serde(default)]
     pub(super) coverage: Vec<String>,
-    #[serde(default)]
-    pub(super) changed_only: bool,
     pub(super) base: Option<String>,
     #[serde(default)]
     pub(super) paths: Vec<String>,

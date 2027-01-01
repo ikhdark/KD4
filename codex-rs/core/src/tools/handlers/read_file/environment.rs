@@ -1,6 +1,5 @@
 //! Reads one path of the workspace's filesystem.
 
-use codex_file_system::WalkStopReason;
 use codex_tool_artifacts::SelectionStatus;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
 use codex_tool_artifacts::source::ReadMode;
@@ -47,17 +46,20 @@ fn path_not_found(native_path: impl std::fmt::Display) -> String {
     )
 }
 
-fn path_is_directory(entries: impl std::fmt::Display) -> String {
-    format!(
-        concat!(
-            "read_file requires a regular file; this path is a directory. ",
-            "Immediate entries (not file contents): {}. ",
-            "Pass the intended file path to read_file. ",
-            "For a larger immediate listing, pass the shown directory path to inspect_files with ",
-            "operation:\"list\", max_depth:0 and include_ignored:true, if available."
-        ),
-        entries
-    )
+const PATH_IS_DIRECTORY: &str = "this path is a directory, so no file was read; text lists its entries";
+const MAX_DIRECTORY_ENTRIES: usize = 256;
+
+fn directory_note(path: &str, names: &str, complete: bool) -> String {
+    let more = if complete { "" } else { ", and more" };
+    format!("{path} is a directory, so no file was read. It contains: {names}{more}.")
+}
+
+/// The name of a listed entry, with a final `/` for a directory.
+fn entry_name(entry: &codex_file_system::WalkEntry) -> String {
+    let path = entry.path.inferred_native_path_string();
+    let name = path.rsplit(['/', '\\']).find(|name| !name.is_empty()).unwrap_or(&path);
+    let directory = entry.kind == codex_file_system::WalkEntryKind::Directory;
+    format!("{name}{}", if directory { "/" } else { "" })
 }
 
 fn file_over_snapshot_limit() -> String {
@@ -121,47 +123,6 @@ pub(super) async fn read_environment_file(
     }
     // Only a confirmed miss at admission reserves a workspace-wide dependency.
     // Never extend a single-path lease or transfer inspection credit to an alias.
-    if args.browses_rust_module()
-        && coordinator.binding_for_turn(turn).is_none()
-        && source_inspection.is_none()
-        && let Ok(request) = path.to_abs_path()
-        && crate::tools::registry::precomputed_projection_source_dependencies().is_some_and(|scope|
-            scope.contains(&crate::tool_history::SourceDependencyV1::new(environment.native_cwd().as_path(), true)))
-    {
-        let resolve = || {
-            let cwd = environment.native_cwd().to_path_buf();
-            let missing = request.to_path_buf();
-            crate::tools::run_blocking_command_analysis(move || {
-                codex_command_analysis::command_search::resolve_rust_module(&missing, &cwd)
-            })
-        };
-        if let Ok(Some(route)) = resolve().await
-            && !invocation.cancellation_token.is_cancelled()
-            && let Ok(target) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(&route.resolved_path)
-        {
-            let uri = codex_utils_path_uri::PathUri::from_abs_path(&target);
-            if let Ok(Some((bytes, Some(opened)))) =
-                fs.read_file_bounded_with_source(&uri, MAX_FILE_BYTES).await
-                && opened == route.canonical_path
-                && !invocation.cancellation_token.is_cancelled()
-                && resolve().await.ok().flatten().as_ref() == Some(&route)
-            {
-                if let Ok(encoding::DecodedFile::Text(contents, encoding)) = decode(bytes).await {
-                    *decoded_source = encoding;
-                    *module_resolution = Some(Substitution::RustModule(route));
-                    return Ok(EnvironmentFileRead::Snapshot(SourceSnapshot {
-                        contents,
-                        resolved_path: uri.inferred_native_path_string(),
-                        owner: SourceOwner::Workspace,
-                        canonical_uri: uri.to_string(),
-                    }));
-                }
-            }
-        }
-        if invocation.cancellation_token.is_cancelled() {
-            return Err(super::read_cancelled());
-        }
-    }
     if args.follows_moved_file()
         && !uses_project_doc_discovery_receipt(&args.path)
         && coordinator.binding_for_turn(turn).is_none()
@@ -351,10 +312,9 @@ pub(super) async fn read_environment_file(
                         &path,
                         codex_exec_server::WalkOptions {
                             max_depth: 0,
+                            depth_is_scope: true,
                             max_directories: 1,
-                            max_entries: 32,
-                            summary_only: false,
-                            include_metadata: false,
+                            max_entries: MAX_DIRECTORY_ENTRIES,
                             prune_hidden_directories: true,
                             apply_gitignore: false,
                             filters: Default::default(),
@@ -362,15 +322,26 @@ pub(super) async fn read_environment_file(
                     )
                     .await
                     .map_err(|err| diagnostic_error(format!("unable to list directory: {err}")))?;
-                // This diagnostic promises only immediate entries. Deliberately
-                // not descending into child directories does not truncate them.
-                let truncated = listing.truncated
-                    && (listing.unexplored.is_empty()
-                        || listing
-                            .unexplored
-                            .iter()
-                            .any(|stop| stop.reason != WalkStopReason::DepthLimit));
-                return Err(diagnostic_error(path_is_directory(json!({"path":path.inferred_native_path_string(), "entries":listing.entries,"complete": !truncated && listing.errors.is_empty(),"truncated":truncated, "errors":listing.errors}))));
+                let complete = listing.errors.is_empty() && !listing.truncated;
+                let names = listing.entries.iter().map(entry_name).collect::<Vec<_>>();
+                let entries = listing.entries.iter().map(|entry| json!({
+                    "path": entry.path.inferred_native_path_string(), "kind": entry.kind, "size": entry.metadata.size,
+                })).collect::<Vec<_>>();
+                let native_path = path.inferred_native_path_string();
+                let note = directory_note(&native_path, &names.join(", "), complete);
+                *source_inspection = None;
+                let output = JsonToolOutput::with_success(json!({
+                    "path": native_path, "canonical_uri": path.to_string(),
+                    "environment_id": SourceOwner::Workspace.id(), "read_mode": ReadMode::Directory,
+                    "source_bytes_acquired": 0, "entries": entries, "entries_complete": complete,
+                    "complete": false, "delivered_selection_complete": false,
+                    "selection_status": SelectionStatus::Failed, "file_complete": false,
+                    "retained_bytes": 0, "retained_artifact_complete": false,
+                    "results": [{"status": ToolOutputSelectorStatus::Invalid, "complete": false,
+                        "message": PATH_IS_DIRECTORY, "text": note}],
+                }), Some(true));
+                crate::tools::context::ensure_exact_model_delivery(&output, invocation)?;
+                return Ok(EnvironmentFileRead::Ranges(output));
             }
             if !metadata.is_file {
                 return Err(diagnostic_error(
@@ -421,6 +392,10 @@ pub(super) async fn read_environment_file(
     let file_bytes = contents.len();
     let (contents, decoded) = match decode(contents).await? {
         encoding::DecodedFile::Text(contents, decoded) => (contents, decoded),
+        // Only the named bytes were asked for, which come encoded when they are not text.
+        encoding::DecodedFile::Unsupported(..) if args.reads_only_bytes() => {
+            return ranges::read_ranges(invocation, args, fs.as_ref(), &path).await.map(EnvironmentFileRead::Ranges);
+        }
         encoding::DecodedFile::Unsupported(classification, snapshot) => {
             let withheld = if args.selectors.is_some() {
                 (None, snapshot.and_then(|bytes| WithheldSearch::prepare(args, bytes)))

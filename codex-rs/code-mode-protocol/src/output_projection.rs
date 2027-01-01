@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 mod agent_tasks;
+mod architecture;
 mod commands;
 mod evidence_sequence;
 mod failure_history;
@@ -22,9 +23,12 @@ pub use commands::SCRIPT_ONLY_COMMAND_FACTS;
 pub use commands::routine_launch_receipt;
 use routine::RoutineSuccess;
 pub use evidence_sequence::pack_evidence_sequence;
+pub use patches::ARCHITECTURE_CHANGE;
 pub use patches::MERGED_WITH_LATER_CHANGE;
 pub use patches::PATCH_VERIFICATION_FAILED;
+pub use patches::STALE_USES;
 pub use tool_names::is_command_launch_name;
+pub use tool_names::PRINTED_OUTPUT_FIELD;
 pub use tool_names::is_command_name;
 pub use tool_names::is_read_name;
 pub use tool_names::is_workspace_read_name;
@@ -158,7 +162,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
 pub fn has_display_projection(tool: &ToolName) -> bool {
     tool.namespace.is_some() || tool.name.starts_with("mcp__")
         || is_read_name(&tool.name) || is_command_name(&tool.name)
-        || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "list_files"
+        || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "list_files" | architecture::SURVEY
             | "get_agent_task" | "submit_agent_receipt"
             | "list_mcp_resources" | "read_mcp_resource")
 }
@@ -178,7 +182,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         (None, None)
     };
     let mut projected = model_visible_tool_result(tool, raw)
-        .or_else(|| (routine.is_some() || complete_read || listing.is_some() || cutoffs.is_some())
+        .or_else(|| (routine.is_some() || complete_read || is_listing(tool, raw) || architecture::is_survey(tool, raw))
             .then(|| raw.clone()))?;
     if tool.namespace.is_none() && tool.name == "read_file" {
         reads::compact_selector_bindings(raw, &mut projected);
@@ -189,6 +193,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     if tool.namespace.is_none() && tool.name == "apply_patch" {
         patches::reference_printed_patch_conflict_duplicates(raw, &mut projected);
         patches::compact_refused_patch(raw, &mut projected);
+        patches::shorten_advisories(&mut projected);
         if committed_patch
             && let Some(printed) = projected.as_object_mut()
         {
@@ -203,6 +208,12 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     }
     if let Some(table) = cutoffs {
         projected["unexplored"] = table;
+    }
+    if architecture::is_survey(tool, raw) {
+        architecture::survey_table(&mut projected);
+    }
+    if is_listing(tool, raw) {
+        listings::without_script_data(&mut projected);
     }
     if let Some(table) = listing
         && let Some(object) = projected.as_object_mut()

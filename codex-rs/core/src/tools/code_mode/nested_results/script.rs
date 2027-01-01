@@ -218,6 +218,27 @@ pub(in crate::tools::code_mode) fn settled_script_value(
     script_result
 }
 
+/// A limit on a command's output shortens what a print shows, never what the script works on.
+pub(in crate::tools::code_mode) fn give_whole_output(
+    script_result: &mut JsonValue,
+    whole: impl FnOnce() -> Option<codex_tools::CanonicalToolResult>,
+) {
+    if script_result["output_reduced"] != true || !script_result["output"].is_string() {
+        return;
+    }
+    let Some(whole) = whole()
+        .filter(|whole| whole.complete)
+        .and_then(|whole| String::from_utf8(whole.bytes).ok())
+    else {
+        return;
+    };
+    let shown = std::mem::replace(&mut script_result["output"], whole.into());
+    script_result["output_reduced"] = false.into();
+    script_result["current_chunk_display_complete"] = true.into();
+    script_result["output_complete"] = (script_result["streams_complete"] == true).into();
+    script_result[codex_code_mode::PRINTED_OUTPUT_FIELD] = shown;
+}
+
 /// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
 /// The unprojected result has already been retained for session diagnostics.
 pub(in crate::tools::code_mode) fn script_visible_nested_result(

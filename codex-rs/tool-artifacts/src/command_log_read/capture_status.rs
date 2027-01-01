@@ -28,11 +28,13 @@ pub(super) struct CaptureStatus {
     pub(super) complete: bool,
     pub(super) ceiling: Option<CaptureCeiling>,
     shared_read_modified: Option<SystemTime>,
+    /// The command still writes. What this read covers is the log up to `retained_bytes`.
+    pub(super) live: bool,
 }
 
 impl CaptureStatus {
     pub(super) fn write_excluded(&self) -> bool {
-        self.shared_read_modified.is_none()
+        self.shared_read_modified.is_none() && !self.live
     }
 
     pub(super) fn recheck_shared_read(&self, file: &File) -> Result<(), ReadToolOutputError> {
@@ -104,7 +106,21 @@ pub(super) fn read_capture_status(
     let metadata = file.metadata().map_err(Error::inspect_failed)?;
     require_regular(&metadata)?;
     let status_path = path.with_extension("status");
-    let (status_file, _) = crate::open_regular_artifact(&status_path).map_err(|error| match error {
+    let status_file = crate::open_regular_artifact(&status_path);
+    if matches!(status_file, Err(Error::Expired)) && !write_excluded && stream.is_none() {
+        return Ok(Some((file, CaptureStatus {
+            retained_bytes: metadata.len(),
+            pipe: None,
+            mixed_bytes: metadata.len(),
+            claimed_sha256: None,
+            origin: None,
+            complete: false,
+            ceiling: None,
+            shared_read_modified: None,
+            live: true,
+        })));
+    }
+    let (status_file, _) = status_file.map_err(|error| match error {
         Error::Expired if !write_excluded => Error::StillWriting,
         Error::Expired => Error::Io("command log is present but terminal capture status is unavailable".into()),
         error => error,
@@ -176,5 +192,6 @@ pub(super) fn read_capture_status(
         complete: capture_complete,
         ceiling,
         shared_read_modified,
+        live: false,
     })))
 }

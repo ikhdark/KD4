@@ -131,29 +131,7 @@ const LIVE_SELECTION_OVER_BUDGET: &str =
 const LIVE_METADATA_OVER_BUDGET: &str = "live selector metadata exceeds delivery capacity; split the batch";
 
 const SELECTOR_NEEDS_SNAPSHOT: &str =
-    "This selector needs a snapshot (at most 8 MiB). A larger file takes bytes, lines, tail, structured and literal search without enclosing items.";
-
-const STRUCTURED_OVER_SCAN: &str = "structured rows are read from files of at most 512 MiB; use query_structured with a filter";
-
-/// The same rows that a snapshot would give, read in one pass.
-async fn structured_rows(reader: &mut Reader<'_>, selector: &Selector, size: u64, budget: usize) -> Result<Value, String> {
-    if size > super::scan::SCAN_BYTES {
-        return Ok(json!(Row { message: Some(STRUCTURED_OVER_SCAN.into()), ..Row::state(selector.clone(), Status::Invalid) }));
-    }
-    let path = reader.path.to_abs_path().map_err(|error| error.to_string())?;
-    let (wanted, token) = (selector.clone(), reader.cancellation_token.clone());
-    let (row, prefix) = tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(path.as_path()).map_err(|error| format!("unable to read rows: {error}"))?;
-        let mut source = super::scan::Hashed::new(std::io::Read::take(file, size));
-        let row = crate::structured::select_cancellable(
-            std::io::BufReader::new(&mut source), wanted, true, Some(&token),
-            |widest| budget.saturating_sub(json!(widest).to_string().len()),
-        );
-        Ok::<_, String>((row, source.finish()))
-    }).await.map_err(|error| error.to_string())??;
-    reader.settle_prefix(size, prefix).await?;
-    Ok(json!(row))
-}
+    "This selector needs a snapshot (at most 8 MiB). Live bytes, lines, tail, search without enclosing items and structured rows work at any size. These reads do not prove unsupported structure.";
 
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &mut RangeReadOptions<'_>,
@@ -219,9 +197,7 @@ pub(super) async fn select(
                 }
             }
             FileSelector::Exact(s @ Selector::Structured { .. }) => {
-                let row = structured_rows(reader, s, size, remaining).await?;
-                remaining = remaining.saturating_sub(row.to_string().len());
-                row
+                json!(super::live_rows::select(reader, s, size, &mut remaining).await?)
             }
             _ if !super::supports_live_text(request) => refused(request,
                 SELECTOR_NEEDS_SNAPSHOT),
@@ -242,6 +218,7 @@ pub(super) async fn select(
             }
             FileSelector::Exact(s @ Selector::Search { .. }) => match index.searches.get(&i) {
                 Some(Err(message)) => refused(request, message),
+                Some(Ok(hits)) if hits.zero_width => refused(request, crate::selector::search::ZERO_WIDTH_MATCH),
                 Some(Ok(hits)) => json!(search(reader, size, &index, s, hits, &mut remaining).await?),
                 None => {
                     // The index retains invalid diagnostics, so only a valid

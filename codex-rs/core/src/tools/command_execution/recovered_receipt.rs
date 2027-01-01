@@ -14,14 +14,6 @@ const RETAINED_RECEIPT_NOTICE: &str =
     "Retained receipt, not a live handle; do not restart the command. Without process_exited its end is not established. output is not filled in here: read output_reference.";
 
 impl CommandExecutionLedger {
-    pub(crate) async fn completed_process_result(
-        &self,
-        process_id: u32,
-        incarnation: uuid::Uuid,
-    ) -> Option<serde_json::Value> {
-        self.retained_result(process_id, incarnation, /*with_streams*/ false).await
-    }
-
     pub(crate) async fn completed_process_result_with_streams(
         &self,
         process_id: u32,

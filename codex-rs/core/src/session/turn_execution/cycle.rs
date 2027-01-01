@@ -111,8 +111,7 @@ impl SamplingRequestSignalCollector {
             && outcomes
                 .iter()
                 .all(|outcome| {
-                    (state.process_monitor_ordinals.contains(&outcome.ordinal)
-                        && outcome.settled_process_wait.is_empty())
+                    state.process_monitor_ordinals.contains(&outcome.ordinal)
                         || state.dependency_wait_ordinals.contains(&outcome.ordinal)
                 })
         {

@@ -246,7 +246,6 @@ pub(crate) async fn checked_continuity_identity(
     Ok(identity)
 }
 
-const EXACT_ANCHOR_NEEDS_IN_PLACE_UPDATE: &str = "codex-anchor-exact requires an in-place update";
 const INVERSION_NEEDS_ENDPOINT_GUARDS: &str =
     "workspace inversion requires an endpoint guard for each in-place edit";
 const SAME_MOVE_ENDPOINT: &str = "move source and destination identify the same path; ";
@@ -287,11 +286,6 @@ pub(crate) async fn resolve_mutation_endpoints(
     let mut mutation_endpoints = HashMap::new();
     let mut previous_updates = vec![None; hunks.len()];
     for (hunk_index, hunk) in hunks.iter().enumerate() {
-        if hunk.has_exact_anchor() && matches!(hunk, Hunk::UpdateFile { move_path: Some(_), .. }) {
-            return Err(ParseError::InvalidPatchError(
-                EXACT_ANCHOR_NEEDS_IN_PLACE_UPDATE.into(),
-            ).into());
-        }
         let source_path = hunk.resolve_path(cwd)?;
         let move_path = hunk.resolve_move_path(cwd)?;
         if !bound.is_empty() && (!bound.contains_key(&source_path) || move_path.is_some()) {
@@ -308,8 +302,7 @@ pub(crate) async fn resolve_mutation_endpoints(
         );
 
         let snapshot_guarded = matches!(hunk, Hunk::UpdateFile { chunks, .. }
-            if chunks.iter().any(|chunk| crate::unique_anchor::is_anchor_chunk(chunk)
-                || chunk.change_context.as_deref()
+            if chunks.iter().any(|chunk| chunk.change_context.as_deref()
                 .is_some_and(|context| crate::parser::form_arguments(context, crate::parser::COUNTED_REPLACE_FORM).is_some())));
         for (position, path) in std::iter::once(source_path).chain(move_path).enumerate() {
             let destination = position != 0;

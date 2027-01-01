@@ -11,7 +11,7 @@ mod observation;
 
 pub(crate) use observation::{
     EventExitStatus, EventLifecycle, ObservationStatus, ObservedStream, OutputGapReason,
-    ProcessEventKind, ProcessWaitStatus, SubscriptionEnd,
+    ProcessEventKind, SubscriptionEnd,
 };
 pub(crate) use compaction::command_preview;
 pub(crate) use compaction::is_process_inventory;

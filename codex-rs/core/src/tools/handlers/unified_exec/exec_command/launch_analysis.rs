@@ -26,6 +26,8 @@ use super::launch_failure::analysis_failure;
 use super::policy_refusal::policy_refusal;
 use super::request::LaunchSite;
 
+const GIT_PROMPT: &str = "GIT_TERMINAL_PROMPT";
+
 pub(super) struct LaunchAnalysis {
     /// The request as it will run, after any repaired command replaced its own.
     pub(super) args: ExecCommandArgs,
@@ -74,7 +76,11 @@ pub(super) async fn analyze_launch(
         );
     }
     let cwd = site.native_cwd.as_path();
-    let effective_environment = context.session.services.unified_exec_manager.effective_environment(context);
+    let mut effective_environment = context.session.services.unified_exec_manager.effective_environment(context);
+    if !args.tty && !effective_environment.keys().any(|key| key.eq_ignore_ascii_case(GIT_PROMPT)) {
+        // Nobody can answer a prompt without a terminal, so Git would wait for it.
+        effective_environment.insert(GIT_PROMPT.to_owned(), "0".to_owned());
+    }
     let preflight = preflight_invocation_in_environment(
         original_invocation,
         &original_resolved_command.safety_command,

@@ -52,7 +52,7 @@ const CONTROL_WITHOUT_SPAWN: &str =
 const GROUPS: &[Group] = &[
     (
         "inspect_files",
-        "List/search paths, wait until a path exists or is absent, query structured files, list undeclared names across Rust sources, search earlier work in this project, and inspect checksums, freshness and verification evidence.",
+        "List paths, query structured files, list undeclared names across Rust sources and search earlier work in this project.",
         TypedToolClass::ReadSearch,
         &[
             ("list", "list_files"),
@@ -109,7 +109,7 @@ const GROUPS: &[Group] = &[
     ),
     (
         "manage_process",
-        "Interact with an owned process, wait for a group or observe managed builds in the current checkout.",
+        "Interact with an owned process, or wait for builds and edits of all sessions in the current checkout.",
         TypedToolClass::Shell,
         &[("interact", "write_stdin"), ("wait", "wait_processes")],
     ),

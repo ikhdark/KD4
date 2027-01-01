@@ -13,6 +13,7 @@ use super::DiffComparison;
 use super::MergeBaseSelection;
 
 const INVALID_MERGE_BASE: &str = "invalid merge-base identity";
+const CHECKED_OUT: &str = "HEAD";
 
 fn endpoint(
     root: &Path,
@@ -88,89 +89,115 @@ fn live_endpoint(kind: DiffEndpointKind) -> DiffEndpoint {
     }
 }
 
+/// The commit that is checked out, or the empty tree before the first commit.
+fn checked_out(root: &Path, control: &GitCommandControl) -> Result<DiffEndpoint, String> {
+    // Do not confuse a broken/missing HEAD object with an unborn branch.
+    let head = read_git_command(root, &["rev-parse", "--verify", "--quiet", CHECKED_OUT], 1024, control)?;
+    if head.status.success() {
+        let oid = String::from_utf8(head.stdout).map_err(|_| "invalid HEAD")?;
+        return endpoint(root, oid.trim().to_string(), control);
+    }
+    let branch = read_git(root, &["symbolic-ref", "--quiet", CHECKED_OUT], 32 * 1024, control)?;
+    let exists = read_git_command(root, &["show-ref", "--verify", "--quiet", branch.trim()], 1024, control)?;
+    if exists.status.code() != Some(1) {
+        return Err("HEAD is unavailable, not an unborn branch".into());
+    }
+    let tree = read_git(root, &["hash-object", "-t", "tree", "--stdin"], 1024, control)?;
+    Ok(DiffEndpoint {
+        kind: DiffEndpointKind::EmptyTree,
+        revision: None,
+        commit_oid: None,
+        tree_oid: Some(tree.trim().to_string()),
+    })
+}
+
+/// The revision names a branch, whose own changes start where it left the other side.
+fn names_branch(root: &Path, revision: &str, control: &GitCommandControl) -> Result<bool, String> {
+    if revision.starts_with('-') || matches!(revision, CHECKED_OUT | "@") {
+        return Ok(false);
+    }
+    let output =
+        read_git_command(root, &["rev-parse", "--verify", "--quiet", "--symbolic-full-name", revision], 32 * 1024, control)?;
+    let name = String::from_utf8_lossy(&output.stdout);
+    let branch = name.trim();
+    let short = ["refs/heads/", "refs/remotes/"].into_iter().find_map(|kind| branch.strip_prefix(kind));
+    // `main@{1}` is a commit that the branch had before.
+    Ok(output.status.success()
+        && short.is_some_and(|short| {
+            revision == short || revision == branch || short.strip_suffix("/HEAD") == Some(revision)
+                || revision.ends_with("@{u}") || revision.ends_with("@{upstream}")
+        }))
+}
+
+pub(super) struct Endpoints {
+    pub(super) comparison: DiffComparison,
+    pub(super) from: DiffEndpoint,
+    pub(super) to: DiffEndpoint,
+    pub(super) merge_base: Option<MergeBaseSelection>,
+}
+
+/// Without a comparison, a `head` means two revisions and no `head` the working tree.
 pub(super) fn resolve_endpoints(
     root: &Path,
     control: &GitCommandControl,
-    comparison: DiffComparison,
-    use_merge_base: bool,
-    base: Option<String>,
-    head: Option<String>,
-) -> Result<(DiffEndpoint, DiffEndpoint, Option<MergeBaseSelection>), String> {
-    let (from, to) = match comparison {
+    comparison: Option<DiffComparison>,
+    mut use_merge_base: Option<bool>,
+    mut base: Option<String>,
+    mut head: Option<String>,
+) -> Result<Endpoints, String> {
+    // Git's own forms: `main...topic` starts at the merge base, `main..topic` at `main`.
+    if let (Some(range), None) = (&base, &head)
+        && let Some((left, right)) = range.split_once("..")
+    {
+        let from_merge_base = right.starts_with('.');
+        let right = right.strip_prefix('.').unwrap_or(right);
+        let side = |name: &str| Some(if name.is_empty() { CHECKED_OUT.to_owned() } else { name.to_owned() });
+        use_merge_base = use_merge_base.or(Some(from_merge_base));
+        (base, head) = (side(left), side(right));
+    }
+    let comparison =
+        comparison.unwrap_or(if head.is_some() { DiffComparison::Revisions } else { DiffComparison::All });
+    let branch = match &base {
+        Some(base) if use_merge_base.is_none() => names_branch(root, base, control)?,
+        _ => false,
+    };
+    let revision = |revision: String| endpoint(root, revision, control);
+    // What the base is compared with is a commit, or the working tree on top of one.
+    let (from, tip, to) = match comparison {
         DiffComparison::Revisions => (
-            endpoint(
-                root,
-                base.ok_or("revisions comparison requires base")?,
-                control,
-            )?,
-            endpoint(
-                root,
-                head.ok_or("revisions comparison requires head")?,
-                control,
-            )?,
+            revision(base.ok_or("revisions comparison requires base")?)?,
+            Some(revision(head.unwrap_or_else(|| CHECKED_OUT.to_owned()))?),
+            None,
         ),
-        DiffComparison::Staged | DiffComparison::Unstaged => {
-            if base.is_some() || head.is_some() {
-                return Err("base/head are only valid for revisions comparisons".into());
+        DiffComparison::All if head.is_some() => return Err("a comparison with the working tree takes no head".into()),
+        DiffComparison::All => match base {
+            Some(base) => {
+                (revision(base)?, Some(checked_out(root, control)?), Some(live_endpoint(DiffEndpointKind::WorkingTree)))
             }
-            if comparison == DiffComparison::Unstaged {
-                (live_endpoint(DiffEndpointKind::Index), live_endpoint(DiffEndpointKind::WorkingTree))
-            } else {
-                // Do not confuse a broken/missing HEAD object with an unborn branch.
-                let head_ref = read_git_command(
-                    root,
-                    &["rev-parse", "--verify", "--quiet", "HEAD"],
-                    1024,
-                    control,
-                )?;
-                if head_ref.status.success() {
-                    let oid = String::from_utf8(head_ref.stdout).map_err(|_| "invalid HEAD")?;
-                    (
-                        endpoint(root, oid.trim().to_string(), control)?,
-                        live_endpoint(DiffEndpointKind::Index),
-                    )
-                } else {
-                    let branch = read_git(
-                        root,
-                        &["symbolic-ref", "--quiet", "HEAD"],
-                        32 * 1024,
-                        control,
-                    )?;
-                    let exists = read_git_command(
-                        root,
-                        &["show-ref", "--verify", "--quiet", branch.trim()],
-                        1024,
-                        control,
-                    )?;
-                    if exists.status.code() != Some(1) {
-                        return Err("HEAD is unavailable, not an unborn branch".into());
-                    }
-                    let tree = read_git(
-                        root,
-                        &["hash-object", "-t", "tree", "--stdin"],
-                        1024,
-                        control,
-                    )?
-                    .trim()
-                    .to_string();
-                    (
-                        DiffEndpoint {
-                            kind: DiffEndpointKind::EmptyTree,
-                            revision: None,
-                            commit_oid: None,
-                            tree_oid: Some(tree),
-                        },
-                        live_endpoint(DiffEndpointKind::Index),
-                    )
-                }
-            }
+            None => (checked_out(root, control)?, None, Some(live_endpoint(DiffEndpointKind::WorkingTree))),
+        },
+        DiffComparison::Staged | DiffComparison::Unstaged if base.is_some() || head.is_some() => {
+            return Err("staged and unstaged comparisons take neither base nor head".into());
+        }
+        DiffComparison::Staged => (checked_out(root, control)?, None, Some(live_endpoint(DiffEndpointKind::Index))),
+        DiffComparison::Unstaged => {
+            (live_endpoint(DiffEndpointKind::Index), None, Some(live_endpoint(DiffEndpointKind::WorkingTree)))
         }
     };
-    let (from, merge_base_selection) = if use_merge_base {
-        let actual_base = sole_merge_base(root, &from, &to, control)?;
-        (actual_base, Some(MergeBaseSelection { requested_base: from }))
-    } else {
-        (from, None)
+    let start = match &tip {
+        Some(tip) if use_merge_base == Some(true) => Some(sole_merge_base(root, &from, tip, control)?),
+        // The commits themselves are compared if there is no single merge base, or if the branch
+        // already holds all of the other side, where the merge base would hide every difference.
+        Some(tip) if branch => {
+            sole_merge_base(root, &from, tip, control).ok().filter(|start| start.commit_oid != tip.commit_oid)
+        }
+        None if use_merge_base == Some(true) => return Err("merge-base comparison requires base".into()),
+        _ => None,
     };
-    Ok((from, to, merge_base_selection))
+    let to = to.or(tip).ok_or("missing head identity")?;
+    let (from, merge_base) = match start {
+        Some(start) => (start, Some(MergeBaseSelection { requested_base: from })),
+        None => (from, None),
+    };
+    Ok(Endpoints { comparison, from, to, merge_base })
 }

@@ -43,18 +43,17 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                 return Err(FunctionCallError::RespondToModel(function_arguments_required(GIT_DIFF)));
             };
             let request: DiffRequest = parse_arguments(arguments)?;
-            let patch_limit = request.patch_limit();
             let cwd = prepare_git_read(&invocation, GIT_DIFF).await?;
             let diff = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(CANCELLED.into())),
                 result = codex_git_utils::inspect_diff(cwd, request) => result.map_err(FunctionCallError::RespondToModel)?,
             };
-            let guidance = capture_limits::guidance(&diff, patch_limit);
+            let guidance = capture_limits::guidance(&diff);
             let mut output = serde_json::to_value(diff)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
             output["environment_id"] = json!(codex_protocol::items::LOCAL_ENVIRONMENT_ID);
-            if !guidance.is_empty() {
-                output["capture_limit_guidance"] = json!(guidance);
+            if let Some(guidance) = guidance {
+                output["capture_limit_guidance"] = json!([guidance]);
             }
             crate::tools::context::deliver_exact_or_retain(JsonToolOutput::new(output), &invocation).await
         };

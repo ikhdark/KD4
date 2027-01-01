@@ -113,7 +113,7 @@ use selector::pricing::{
     largest_fitting_byte_prefix,
     response_fits_recovery_token_ceiling, successful_byte_selector_result,
 };
-use selector::ranges::{invalid_selector_result, normalize_tool_output_selectors_with_fit};
+use selector::ranges::invalid_selector_result;
 use selector::search::{
     CommandSearchSnapshot, SearchBudget, mark_missing_search_context, search_argument_error,
     search_logical_artifact,

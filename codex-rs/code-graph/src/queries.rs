@@ -3,6 +3,7 @@
 use crate::index::Coverage;
 use crate::index::Snapshot;
 
+pub mod after_patch;
 pub mod dependencies;
 pub mod flow_across;
 pub mod impact;

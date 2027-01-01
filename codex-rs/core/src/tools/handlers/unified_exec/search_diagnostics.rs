@@ -36,6 +36,12 @@ pub(super) async fn attach_search_advisories(
     }
     if let Some(workspace) = workspace {
         attach_hidden_rg_directory_advisory(response, cwd, workspace).await;
+        let failed = response.process_id.is_none() && response.exit_code.is_some_and(|code| code != 0);
+        if failed && let Some(frames) =
+            crate::tools::handlers::code_graph::stack_frames(&response.raw_output, cwd.to_path_buf()).await
+        {
+            super::append_notice(&mut response.repair_notice, "\n\n", &frames);
+        }
     }
 }
 

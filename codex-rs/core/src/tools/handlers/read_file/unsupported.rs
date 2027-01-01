@@ -58,7 +58,7 @@ impl WithheldSearch {
         for (index, selector) in selectors.iter().enumerate() {
             let FileSelector::Exact(ToolOutputSelector::Search {
                 query, regex: false, case_insensitive: false, enclosing: false,
-                exact_match_count: true, start_byte, max_results, ..
+                start_byte, max_results, ..
             }) = selector else {
                 continue;
             };

@@ -200,12 +200,12 @@ async fn deliver_from_owner(
         return audit_evidence_handle(invocation, &args.artifact_id, source_thread_id).await;
     }
     attempt.phase = RecoveryPhase::Selectors;
-    let selectors = resolved_selectors(&args)?;
+    let code_mode_recovery = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
+    let selectors = resolved_selectors(&args, code_mode_recovery)?;
     attempt.requested_selectors = serde_json::to_value(&selectors).unwrap_or_default();
     if !foreign_source {
         attempt.prior_evidence = invocation.session.tool_history_recovery_context(&args.artifact_id).await;
     }
-    let code_mode_recovery = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
     let delivery_policy = if code_mode_recovery {
         None
     } else {

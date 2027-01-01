@@ -9,7 +9,6 @@ pub(super) const CARGO_LAUNCH: &str = "Launch Cargo directly with `program:\"car
 pub(super) const FILESYSTEM_SAFETY: &str = "Filesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.";
 
 // One wording per Windows rule, for the registered and the eager description.
-const WINDOWS_RG_WILDCARDS: &str = "PowerShell does not expand wildcard paths for native `rg`: search a literal parent directory with `--glob`.";
 const WINDOWS_FAILED_STEPS: &str = "In a multi-step PowerShell script, a failed native command or non-terminating cmdlet error does not stop later steps, and a final zero exit does not prove earlier ones succeeded: use `-ErrorAction Stop` on required cmdlets and check `$LASTEXITCODE` before dependent steps.";
 const WINDOWS_INTERPRETER_CODE: &str = "Pass multiline Python or other interpreter code as one literal argument: `program` with `args:[\"-c\", code]`.";
 const WINDOWS_DELETE_AND_MOVE: &str = "For deletes and moves use `Remove-Item` / `Move-Item` with `-LiteralPath`; do not hand PowerShell-enumerated paths to `cmd /c` or another shell.";
@@ -24,7 +23,6 @@ pub(super) fn windows_shell_guidance() -> &'static str {
             r#"
 
 Windows safety rules:
-- {WINDOWS_RG_WILDCARDS} For example `rg -n "version" src --glob "*.rs"`.
 - PowerShell `foreach` statements cannot feed a pipeline directly. Collect first: `$rows = foreach ($item in $items) {{ $item }}; $rows | Out-String`.
 - {WINDOWS_FAILED_STEPS} Guard genuinely optional paths explicitly rather than ignoring required failures. {WINDOWS_EXIT_STATUS}
 - {WINDOWS_INTERPRETER_CODE} It needs no shell quoting. In shell source, prefer a literal PowerShell here-string piped to the selected interpreter's stdin over nested `-c` quoting. Keep diagnostic projections in named steps rather than deeply nested expressions.
@@ -49,7 +47,7 @@ pub(crate) fn eager_exec_command_description() -> String {
          Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`. \
          rg skips hidden and ignored files unless told otherwise; it exits 1 for no matches and 2 for errors.\n\
          {FILESYSTEM_SAFETY}\n\
-         Windows: {CARGO_LAUNCH} {WINDOWS_RG_WILDCARDS} {WINDOWS_DELETE_AND_MOVE} {WINDOWS_BACKGROUND_HELPER} \
+         Windows: {CARGO_LAUNCH} {WINDOWS_DELETE_AND_MOVE} {WINDOWS_BACKGROUND_HELPER} \
          {WINDOWS_INTERPRETER_CODE} {WINDOWS_FAILED_STEPS} {WINDOWS_EXIT_STATUS}\n\
          {DEPENDENT_LAUNCH_GUIDANCE}\n\
          More, by section: `resolve_tool(\"exec_command\")` has piped_input, separate_streams, output_custody and arguments (tty, login, stall_timeout_ms); \
@@ -60,7 +58,7 @@ pub(crate) fn eager_exec_command_description() -> String {
 
 pub(super) fn rg_search_admission_guidance() -> &'static str {
     r#"Search guidance:
-- Read a supplied or already-known exact path directly; do not enumerate filenames merely to rediscover it. When the filename is unknown, first use `rg --files <literal-root> --glob '<pattern>'`, for example `rg --files src --glob '*remote*'`, then use the returned paths. Never pass guessed filenames or wildcard paths directly to `rg`.
+- Read a supplied or already-known exact path directly; do not enumerate filenames merely to rediscover it. When the filename is unknown, first use `rg --files <literal-root> --glob '<pattern>'`, for example `rg --files src --glob '*remote*'`, then use the returned paths. Never pass guessed filenames to `rg`.
 - Use `rg -l` when only matching filenames are needed; use scoped `rg -n` when matching content is needed. `rg` skips hidden directories and ignored files by default, with or without matches; add `--hidden` when the scope can include dot-directories such as `.config` or `.github`.
 - Keep separate searches and reads in separate tool calls, optionally batched; do not semicolon-chain `rg` searches and file reads into one shell call. Inspect each result: `rg` exit 0 means matches, 1 means no matches, and 2 means the search failed. Correct only the failed search; retain successful sibling results and do not rerun the batch.
 - Prefer native `read_file` with batched selectors over `Get-Content | Select-Object` paging when available. Keep shell reads for required encoding, streaming, or transformations.

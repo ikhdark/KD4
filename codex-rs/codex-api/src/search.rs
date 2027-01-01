@@ -27,7 +27,7 @@ pub enum SearchInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, JsonSchema)]
 pub struct SearchCommands {
-    /// Search the internet.
+    /// Search the internet with these queries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_query: Option<Vec<SearchQuery>>,
     /// Query the image search engine for a given list of queries.
@@ -57,7 +57,7 @@ pub struct SearchCommands {
     /// Get time for the given UTC offsets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<Vec<TimeOperation>>,
-    /// Set response length. Include at least one operation; length alone is not an operation.
+    /// Set response length; default medium. Include at least one operation; length alone is not an operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_length: Option<SearchResponseLength>,
 }

@@ -17,7 +17,9 @@ use coverage::update_range_coverage;
 mod citations;
 pub use citations::{LineScan, LiveLineRead, ReadGap, SnapshotRead};
 mod coverage;
+mod earlier_pages;
 mod live;
+mod live_rows;
 mod scan;
 
 pub const READ_FILE_CANCELLED: &str = "read_file cancelled";
@@ -25,7 +27,7 @@ pub const READ_FILE_CANCELLED: &str = "read_file cancelled";
 pub fn supports_live_text(selector: &FileSelector) -> bool {
     matches!(selector, FileSelector::Exact(
         ToolOutputSelector::Lines { .. } | ToolOutputSelector::Tail { .. }
-        | ToolOutputSelector::Search { regex: false, enclosing: false, .. }
+        | ToolOutputSelector::Search { enclosing: false, .. } | ToolOutputSelector::Structured { .. }
     ))
 }
 
@@ -98,12 +100,21 @@ fn live_output(path: &PathUri, revision: &str, size: u64) -> Value {
 const GREW_WHILE_READ_NOTE: &str =
     "The file grew while it was read: another process is appending to it. Results, line numbers and EOF describe its first file_bytes bytes, which read the same again at the end. Its last line may be unfinished. Later bytes, up to grown_to_bytes, were not read.";
 
+const GREW_BETWEEN_PAGES_NOTE: &str =
+    "The file has grown since this file_revision, and the earlier pages read the same again. Results, line numbers and EOF describe its first file_bytes bytes. Read without if_file_revision for the later ones.";
+
 /// Bind a settled page to the revision its bytes were last seen in, and say what it leaves out.
 fn bind_settled(output: &mut Value, reader: &scan::Reader<'_>) {
-    let Some(grown_to) = reader.grown_to() else { return };
+    let note = if let Some(grown_to) = reader.grown_to() {
+        output["grown_to_bytes"] = json!(grown_to);
+        GREW_WHILE_READ_NOTE
+    } else if reader.continued {
+        GREW_BETWEEN_PAGES_NOTE
+    } else {
+        return;
+    };
     output["file_revision"] = json!(reader.revision);
-    output["grown_to_bytes"] = json!(grown_to);
-    output["delivery_note"] = json!(format!("{GREW_WHILE_READ_NOTE} {LIVE_RANGES_NOTE}"));
+    output["delivery_note"] = json!(format!("{note} {LIVE_RANGES_NOTE}"));
     let rows = output["results"].as_array_mut().into_iter().flatten();
     for recipe in rows.filter_map(|row| row.get_mut("binary_recovery")?.as_array_mut()).flatten() {
         recipe["arguments"]["if_file_revision"] = json!(reader.revision);

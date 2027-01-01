@@ -392,9 +392,8 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         max_entries: usize,
-        include_metadata: bool,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        read_directory_for_walk(path, max_entries, include_metadata)
+        read_directory_for_walk(path, max_entries)
     }
 
     fn remove<'a>(

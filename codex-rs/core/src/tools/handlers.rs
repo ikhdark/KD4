@@ -62,6 +62,7 @@ pub use mcp_resource::ListMcpResourcesHandler;
 pub use mcp_resource::ReadMcpResourceHandler;
 pub use plan::PlanHandler;
 pub(crate) use project_history::ProjectHistoryHandler;
+pub(crate) use project_history::index_in_background as index_project_history;
 pub(crate) use read_file::ReadFileHandler;
 pub(crate) use read_file::canonical_read_file_arguments;
 

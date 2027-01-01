@@ -34,18 +34,16 @@ impl WalkDirectoryEntry {
     }
 }
 
-/// Classification is always retained; optional details are boxed so ordinary
-/// walks do not allocate or retain full metadata for every entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalkEntryMetadata {
     pub is_directory: bool,
     pub is_file: bool,
     pub is_symlink: bool,
-    pub details: Option<Box<WalkFileMetadata>>,
+    pub details: WalkFileMetadata,
 }
 
 /// Cheap enumeration metadata, never content/MIME detection or target probing.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct WalkFileMetadata {
     pub size: u64,
     pub created_at_ms: i64,

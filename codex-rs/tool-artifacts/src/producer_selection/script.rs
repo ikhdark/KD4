@@ -21,7 +21,6 @@ use super::super::ToolOutputSelectorStatus;
 use super::super::ValidatedJsonPointers;
 use super::super::exact_script_fragment_price;
 use super::super::exact_selector_result;
-use super::super::normalize_tool_output_selectors_with_fit;
 use super::super::oversized_json_selection;
 use super::super::search_logical_artifact;
 use super::super::structured;
@@ -44,7 +43,7 @@ pub(super) fn select_with_size(
     selectors: Option<Vec<ToolOutputSelector>>,
 ) -> Result<(super::PreparedFileSelection, usize), ReadToolOutputError> {
     let default_read = selectors.is_none();
-    // Preview/full_snapshot callers reserve one page and consume a byte
+    // A read without selectors reserves one page and consumes a byte
     // continuation. Explicit requests instead span script pages of this same
     // immutable selection. Leave a page for the outer native receipt and keep
     // the existing aggregate transport bound, including JSON escaping.
@@ -96,12 +95,7 @@ pub(super) fn select_with_size(
     let envelope_bytes = script_pages::serialized_len(&response).unwrap_or(selection_limit);
     let checkpoints = OnceLock::new();
     let source = SelectorSource::new(&metadata, &canonical.bytes, &selectors, &checkpoints, None)?;
-    let selectors = normalize_tool_output_selectors_with_fit(selectors, &source, |selector| {
-        exact_script_fragment_price(
-            &source, selector,
-            script_pages::CONTENT_BYTES.saturating_sub(envelope_bytes),
-        ).is_some_and(|(_, fits)| fits)
-    });
+    // One result per selector, in the order of the request: scripts index results by it.
     let mut result_bytes = 0usize;
     for selector in selectors {
         let remaining = content_limit

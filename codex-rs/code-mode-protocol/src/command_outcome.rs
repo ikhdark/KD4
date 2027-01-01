@@ -22,17 +22,6 @@ wire_status!(ExecObservationReason {
     NoOutputObserved => "no_output_observed",
 });
 
-wire_status!(GroupWaitMode {
-    Any => "any",
-    All => "all",
-});
-
-impl Default for GroupWaitMode {
-    fn default() -> Self {
-        Self::All
-    }
-}
-
 // Group observations are not per-process outcomes or collection receipts.
 wire_status!(GroupWaitStatus {
     Completed => "completed",

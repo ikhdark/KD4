@@ -12,14 +12,57 @@ pub(super) fn parse_commands(call: &ToolCall) -> Result<SearchCommands, Function
         return Ok(SearchCommands::default());
     }
 
-    serde_json::from_str(arguments)
-        .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
+    let mut commands: SearchCommands = serde_json::from_str(arguments)
+        .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
+    drop_empty(&mut commands);
+    let many_queries = commands.search_query.as_ref().is_some_and(|queries| queries.len() >= QUERIES_PER_REQUEST);
+    if commands.response_length.is_none()
+        || (many_queries && commands.response_length == Some(SearchResponseLength::Short))
+    {
+        commands.response_length = Some(SearchResponseLength::Medium);
+    }
+    Ok(commands)
+}
+
+/// The provider takes at most this many, and only with a longer response.
+const QUERIES_PER_REQUEST: usize = 4;
+
+fn drop_empty(commands: &mut SearchCommands) {
+    fn empty<T>(operations: &mut Option<Vec<T>>) {
+        if operations.as_ref().is_some_and(Vec::is_empty) {
+            *operations = None;
+        }
+    }
+    let SearchCommands {
+        search_query, image_query, open, click, find, screenshot, finance, weather, sports, time, response_length: _,
+    } = commands;
+    empty(search_query);
+    empty(image_query);
+    empty(open);
+    empty(click);
+    empty(find);
+    empty(screenshot);
+    empty(finance);
+    empty(weather);
+    empty(sports);
+    empty(time);
+}
+
+/// One request holds everything but the queries beyond the first four, which follow in further ones.
+pub(super) fn requests(mut commands: SearchCommands) -> Vec<SearchCommands> {
+    let mut queries = commands.search_query.take().unwrap_or_default();
+    let later = queries.split_off(queries.len().min(QUERIES_PER_REQUEST));
+    let further = later.chunks(QUERIES_PER_REQUEST).map(|queries| SearchCommands {
+        search_query: Some(queries.to_vec()),
+        response_length: commands.response_length.clone(),
+        ..SearchCommands::default()
+    }).collect::<Vec<_>>();
+    commands.search_query = (!queries.is_empty()).then_some(queries);
+    std::iter::once(commands).chain(further).collect()
 }
 
 const OPERATION_REQUIRED: &str =
     "web.run requires at least one operation; response_length alone is not an operation";
-/// The service takes this many queries in one request, and that many only with a longer response.
-const MAX_QUERIES_PER_REQUEST: usize = 4;
 const PAGE_REFERENCE_REQUIRED: &str =
     "page operations require a nonblank ref_id (a returned reference or URL)";
 
@@ -42,7 +85,6 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
             OPERATION_REQUIRED,
         ));
     }
-
     // Empty query text is accepted. Page references may be opaque but not blank.
     let references = commands
         .open
@@ -67,39 +109,6 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
         ));
     }
     Ok(())
-}
-
-/// The requests that run `commands` within the limits of the service, in order. The first one
-/// carries every operation that is not a search query.
-pub(super) fn split_requests(mut commands: SearchCommands) -> Vec<SearchCommands> {
-    let length = commands.response_length.clone();
-    let queries = commands.search_query.take().unwrap_or_default();
-    let mut groups = queries
-        .chunks(MAX_QUERIES_PER_REQUEST)
-        .map(|queries| SearchCommands {
-            search_query: Some(queries.to_vec()),
-            response_length: match &length {
-                None | Some(SearchResponseLength::Short)
-                    if queries.len() == MAX_QUERIES_PER_REQUEST =>
-                {
-                    Some(SearchResponseLength::Medium)
-                }
-                length => length.clone(),
-            },
-            ..Default::default()
-        })
-        .collect::<Vec<_>>();
-    match groups.first_mut() {
-        Some(first) => {
-            *first = SearchCommands {
-                search_query: first.search_query.take(),
-                response_length: first.response_length.take(),
-                ..commands
-            };
-        }
-        None => groups.push(commands),
-    }
-    groups
 }
 
 /// Names the queries of the requests that did not run.

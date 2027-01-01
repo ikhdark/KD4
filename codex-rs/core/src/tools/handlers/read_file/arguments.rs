@@ -18,13 +18,13 @@ const READ_FILE_TAKES_ONE_PATH: &str =
 #[serde(try_from = "RawReadFileArgs")]
 pub(super) struct ReadFileArgs {
     pub(super) path: String,
-    intent: Option<ReadIntent>,
     pub(super) revision: Option<String>,
     pub(super) if_source_hash: Option<String>,
     pub(super) if_file_revision: Option<String>,
     pub(super) encoding: Option<ranges::ByteEncoding>,
     pub(super) selectors: Option<Vec<FileSelector>>,
-    pub(super) full_snapshot: bool,
+    full_snapshot: Option<bool>,
+    intent: Option<ReadIntent>,
     pub(super) resume_filter: Option<crate::session::resume_inventory::ResumeInventoryFilter>,
 }
 
@@ -38,8 +38,7 @@ struct RawReadFileArgs {
     if_file_revision: Option<String>,
     encoding: Option<ranges::ByteEncoding>,
     selectors: Option<Vec<FileSelector>>,
-    #[serde(default)]
-    full_snapshot: bool,
+    full_snapshot: Option<bool>,
     resume_filter: Option<crate::session::resume_inventory::ResumeInventoryFilter>,
 }
 
@@ -79,9 +78,6 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
                 .map_err(|_| "if_source_hash must be 12 to 64 hexadecimal characters of a SHA-256".to_string())
         }).transpose()?;
         let selectors = raw.selectors;
-        if raw.full_snapshot && selectors.is_some() {
-            return Err("full_snapshot cannot be combined with selectors".into());
-        }
         let filesystem_selection = |bytes_only: bool| {
             raw.revision.is_none()
                 && if_source_hash.is_none()
@@ -96,12 +92,11 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
                 return Err("if_file_revision must be an opaque ASCII revision of 1-512 bytes".into());
             }
             if !filesystem_selection(false) {
-                return Err("if_file_revision requires filesystem bytes, lines, tail or non-enclosing literal search and cannot be combined with revision or if_source_hash".into());
+                return Err("if_file_revision requires filesystem bytes, lines, tail, structured rows or search without enclosing items and cannot be combined with revision or if_source_hash".into());
             }
         }
         Ok(Self {
             path: raw.path,
-            intent: raw.intent,
             revision: raw.revision,
             if_source_hash,
             if_file_revision: raw.if_file_revision,
@@ -109,6 +104,7 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
             resume_filter: raw.resume_filter,
             selectors,
             full_snapshot: raw.full_snapshot,
+            intent: raw.intent,
         })
     }
 }
@@ -246,20 +242,18 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
         || args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR || args.revision.is_some() || args.if_file_revision.is_some() || args.encoding.is_some() {
         return None;
     }
+    let preview = args.asks_for_preview();
     let mut identity = json!({
         "path": args.path,
         "selectors": args.selectors,
     });
-    if let Some(intent) = args.intent {
-        identity["intent"] = json!(intent);
-    }
     if let Some(hash) = args.if_source_hash {
         identity["if_source_hash"] = json!(hash);
     }
     // These options change the delivered response, even for the same path and
     // selectors. Keep the existing identity for default, unfiltered reads.
-    if args.full_snapshot {
-        identity["full_snapshot"] = json!(true);
+    if preview {
+        identity["full_snapshot"] = json!(false);
     }
     if let Some(filter) = args.resume_filter {
         identity["resume_filter"] = json!(filter);
@@ -277,18 +271,10 @@ impl ReadFileArgs {
     /// Whether the only file with the name of a missing one can answer: nothing in the read
     /// counts positions in the missing file or proves an edit of it.
     pub(super) fn follows_moved_file(&self) -> bool {
-        self.browses_source(/*whole*/ true)
-    }
-
-    pub(super) fn browses_rust_module(&self) -> bool {
-        self.path.ends_with(".rs") && self.browses_source(/*whole*/ false)
-    }
-
-    fn browses_source(&self, whole: bool) -> bool {
         self.intent.is_none()
             && self.revision.is_none() && self.if_source_hash.is_none()
             && self.encoding.is_none() && self.if_file_revision.is_none()
-            && self.selectors.as_ref().map_or(whole, |selectors| {
+            && self.selectors.as_ref().is_none_or(|selectors| {
                 !selectors.is_empty() && selectors.iter().all(|selector| match selector {
                     FileSelector::Structure(structure::StructureSelector::Symbol { .. })
                     | FileSelector::Exact(ToolOutputSelector::Search { start_byte: 0, .. }) => true,
@@ -296,5 +282,16 @@ impl ReadFileArgs {
                     _ => false,
                 })
             })
+    }
+
+    /// Whether a read without selectors wants a page of display size. Helpers ask for it when the
+    /// whole files of a batch would take too much memory.
+    pub(super) fn asks_for_preview(&self) -> bool {
+        self.full_snapshot == Some(false) && self.selectors.is_none()
+    }
+
+    pub(super) fn reads_only_bytes(&self) -> bool {
+        self.if_source_hash.is_none()
+            && self.selectors.as_deref().is_some_and(|selectors| selects_live_ranges(selectors, true))
     }
 }

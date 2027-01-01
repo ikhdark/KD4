@@ -39,8 +39,6 @@ const RETRY_AMENDMENTS_OVERLAP: &str =
     "retry amendments overlap; replace each hunk or chunk only once";
 const RETRY_CHANGES_REVISION_GUARDS: &str =
     "retry amendments cannot change revision guards; submit a fresh reconciled patch";
-const RETRY_WITH_EXACT_ANCHOR: &str =
-    "codex-anchor-exact cannot be used in a retained retry; submit a fresh reconciled patch";
 const PATCH_ID_NOT_LIVE: &str =
     "patch_id is not a live receipt in this session: it was never issued here, was issued before a restart (receipts are session-local), or was retired too long ago for its cause to be retained. Inspect the current file and submit a new patch.";
 const RETRY_AMENDMENT_EXAMPLE: &str =
@@ -273,20 +271,6 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
     Ok((id, amendments))
 }
 
-/// Exact-site edits require fresh reconciliation, including after an amendment or hook.
-pub(super) fn validate_retry_hunks(hunks: &[Hunk]) -> Result<(), &'static str> {
-    if hunks.iter().any(Hunk::has_exact_anchor) {
-        return Err(RETRY_WITH_EXACT_ANCHOR);
-    }
-    Ok(())
-}
-
-// A receipt replays the original revision guards. Stale guards and exact-site
-// edits both require a fresh reconciled patch, even when no writes occurred.
-pub(super) fn can_offer_retry(hunks: &[Hunk], revision_guard_mismatch: bool) -> bool {
-    !revision_guard_mismatch && validate_retry_hunks(hunks).is_ok()
-}
-
 /// Both hook replays and user-facing amendments use the parser's retry header.
 pub(super) fn retry_input(id: &str, amendments: &str) -> String {
     format!("{BEGIN_PATCH_MARKER}\n{RETRY_HEADER}{id}\n{amendments}{END_PATCH_MARKER}")
@@ -389,7 +373,6 @@ impl RetainedPatches {
                 }
             }
         }
-        validate_retry_hunks(&args.hunks)?;
         args.patch = render_patch(&args.hunks, &args.revision_guards);
         Ok(PreparedRetry {
             id,

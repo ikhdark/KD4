@@ -1,5 +1,5 @@
 //! The one owner of patch-supplied whole-file source hashes: `Guard File`
-//! `Expect:`, `codex-range`, `codex-replace`, `codex-anchor` and `codex-json`.
+//! `Expect:`, `codex-range`, `codex-replace` and `codex-json`.
 use std::fmt;
 
 use sha2::Digest;

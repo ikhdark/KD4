@@ -60,6 +60,35 @@ pub(super) fn compact_refused_patch(raw: &Value, printed: &mut Value) {
     }
 }
 
+/// Diagnostic kind of a changed declaration whose other uses were left behind.
+pub const STALE_USES: &str = "stale_uses";
+/// Diagnostic kind of what a manifest edit does to the package architecture.
+pub const ARCHITECTURE_CHANGE: &str = "architecture_change";
+const PRINTED_STALE_USES: usize = 6;
+const PRINTED_FINDINGS: usize = 5;
+
+/// A script gets every advisory. A print shows the first ones and how many more there are.
+pub(super) fn shorten_advisories(printed: &mut Value) {
+    let Some(diagnostics) = printed.get_mut("diagnostics").and_then(Value::as_array_mut) else { return };
+    let mut stale = 0;
+    diagnostics.retain(|row| {
+        stale += usize::from(row["kind"] == STALE_USES);
+        row["kind"] != STALE_USES || stale <= PRINTED_STALE_USES
+    });
+    for row in diagnostics.iter_mut().filter(|row| row["kind"] == ARCHITECTURE_CHANGE) {
+        if let Some(findings) = row["findings"].as_array_mut()
+            && findings.len() > PRINTED_FINDINGS
+        {
+            let more = findings.len() - PRINTED_FINDINGS;
+            findings.truncate(PRINTED_FINDINGS);
+            row["findings_not_printed"] = more.into();
+        }
+    }
+    if stale > PRINTED_STALE_USES {
+        printed["stale_uses_not_printed"] = (stale - PRINTED_STALE_USES).into();
+    }
+}
+
 /// Keep the committed delta, retry receipt and diagnostics. Omit only an
 /// exact generic summary or an exact mirror of the typed owner's diagnosis.
 pub(super) fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {

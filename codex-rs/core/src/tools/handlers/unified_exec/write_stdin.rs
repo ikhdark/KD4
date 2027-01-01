@@ -51,7 +51,7 @@ use crate::tools::handlers::unsupported_payload;
 const ACKNOWLEDGE_ONLY_CONFLICT: &str =
     "acknowledge_only requires nonempty data and cannot be combined with a close, termination, status, or output wait";
 const CLOSE_STDIN_CONFLICT: &str =
-    "close_stdin requires empty chars and cannot be combined with terminate or wait_for_output=true; send input separately";
+    "close_stdin cannot be combined with terminate or wait_for_output=true";
 const TERMINATE_WITH_INPUT: &str = "terminate requires empty chars; send input separately";
 const WAIT_FOR_OUTPUT_WITH_INPUT: &str =
     "wait_for_output requires empty chars; send input separately";
@@ -222,7 +222,7 @@ impl WriteStdinHandler {
         {
             return Err(argument_refusal(ACKNOWLEDGE_ONLY_CONFLICT));
         }
-        if args.close_stdin && (!args.chars.is_empty() || args.terminate || args.wait_for_output == Some(true)) {
+        if args.close_stdin && (args.terminate || args.wait_for_output == Some(true)) {
             return Err(argument_refusal(CLOSE_STDIN_CONFLICT));
         }
         if args.status_only {

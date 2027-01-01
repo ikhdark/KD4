@@ -372,9 +372,7 @@ impl ApplyPatchHandler {
                 Ok(permit) => permit,
                 // Keep the text: sending it again costs the model as much as writing it did. A retry is
                 // kept as it was submitted, with its amendments, so it gets an id of its own.
-                Err(PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message) | AdmissionRefusal::Unanswered(message)))
-                    if retry_id.is_some() || retries::can_offer_retry(&requested_hunks, false) =>
-                {
+                Err(PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message) | AdmissionRefusal::Unanswered(message))) => {
                     let kept = match &retry_id {
                         Some(id) => session.services.retained_patches.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -525,7 +523,8 @@ impl ApplyPatchHandler {
                             "edits_result_of_hunk": mismatch.edits_result_of_hunk,
                         })).collect::<Vec<_>>(),
                     }));
-                    let retry = retries::can_offer_retry(&requested_hunks, parse_error.is_revision_guard_mismatch()).then(|| {
+                    // A receipt replays the original guards, so a stale guard needs a fresh patch.
+                    let retry = (!parse_error.is_revision_guard_mismatch()).then(|| {
                         session.services.retained_patches.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .retain(&retained_input, turn_environment.cwd(), &Default::default(), observed_source)
@@ -669,8 +668,6 @@ impl CoreToolRuntime for ApplyPatchHandler {
             let updated_guards = {
                 let args = codex_apply_patch::parse_patch(&patch)
                     .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-                retries::validate_retry_hunks(&args.hunks)
-                    .map_err(|reason| FunctionCallError::RespondToModel(reason.into()))?;
                 args.revision_guards
             };
             let mut retained = invocation

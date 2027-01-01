@@ -5,17 +5,20 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_apply_patch::AppliedPatchDelta;
 use codex_architecture::Architecture;
+use codex_architecture::FindingKind;
 use codex_architecture::Tree;
 use codex_architecture::is_manifest;
 use serde_json::Value;
 use serde_json::json;
 
-pub(crate) const ARCHITECTURE_CHANGE: &str = "architecture_change";
-const MORE: &str = "inspect_architecture operation compare returns every finding";
-const MAX_FINDINGS: usize = 5;
+pub(crate) use codex_code_mode::ARCHITECTURE_CHANGE;
+
+const MAX_DEPENDENCIES: usize = 3;
+const MAX_LOCKED: usize = 8;
 /// The patch is already applied, so a slow repository only costs the note.
 const TIME: Duration = Duration::from_secs(5);
 
@@ -49,6 +52,21 @@ pub(super) async fn architecture_note(edits: ManifestEdits) -> Option<Value> {
     }
 }
 
+/// Who declares a published package, and what the lock holds only because of it. Uses in the code
+/// are not looked for: that would read every source.
+fn dependency(architecture: &Architecture, name: &str) -> Vec<Value> {
+    architecture.technology(name, Instant::now()).into_iter().map(|technology| {
+        let declared_by = technology.declared_by.iter().map(|declaration| &declaration.package).collect::<Vec<_>>();
+        let mut row = json!({"name": name, "declared_by": declared_by});
+        // An added package is often not locked yet, which says nothing about what comes with it.
+        if !technology.locked.is_empty() {
+            row["locked_only_for_it"] = json!(technology.leaves_with_it.len() + technology.leaves_with_it_omitted);
+            row["such_as"] = technology.leaves_with_it.iter().take(MAX_LOCKED).map(String::as_str).collect();
+        }
+        row
+    }).collect()
+}
+
 async fn note(edits: ManifestEdits) -> Result<Option<Value>, String> {
     // A removed manifest can have taken its folder with it.
     let Some(folder) = edits.keys().flat_map(|path| path.ancestors().skip(1)).find(|folder| folder.is_dir()) else {
@@ -72,23 +90,30 @@ async fn note(edits: ManifestEdits) -> Result<Option<Value>, String> {
     let manifests = inside.keys().cloned().collect::<Vec<_>>();
     let (before, after): (BTreeMap<_, _>, BTreeMap<_, _>) =
         inside.into_iter().map(|(path, (before, after))| ((path.clone(), before), (path, after))).unzip();
-    let findings = tokio::task::spawn_blocking(move || {
-        let (before, after) = (tree.with(before), tree.with(after));
-        Architecture::read(after).compare(&Architecture::read(before)).findings
+    let (findings, dependencies) = tokio::task::spawn_blocking(move || {
+        let (before, after) = (Architecture::read(tree.with(before)), Architecture::read(tree.with(after)));
+        let mut findings = after.compare(&before).findings;
+        findings.retain(|finding| finding.kind.needs_attention() || finding.kind == FindingKind::TechnologyRemoved);
+        let dependencies = findings.iter().filter_map(|finding| {
+            let known_by = match finding.kind {
+                FindingKind::TechnologyAdded => &after,
+                FindingKind::TechnologyRemoved => &before,
+                _ => return None,
+            };
+            Some(dependency(known_by, &finding.subject))
+        }).flatten().take(MAX_DEPENDENCIES).collect::<Vec<_>>();
+        (findings, dependencies)
     })
     .await
     .map_err(|error| error.to_string())?;
-    let findings = findings.into_iter().filter(|finding| finding.kind.needs_attention()).collect::<Vec<_>>();
     if findings.is_empty() {
         return Ok(None);
     }
     let mut note = json!({
-        "kind": ARCHITECTURE_CHANGE, "advisory": true, "manifests": manifests,
-        "findings": findings.iter().take(MAX_FINDINGS).collect::<Vec<_>>(),
+        "kind": ARCHITECTURE_CHANGE, "advisory": true, "manifests": manifests, "findings": findings,
     });
-    if findings.len() > MAX_FINDINGS {
-        note["findings_omitted"] = json!(findings.len() - MAX_FINDINGS);
-        note["more"] = json!(MORE);
+    if !dependencies.is_empty() {
+        note["dependencies"] = json!(dependencies);
     }
     Ok(Some(note))
 }

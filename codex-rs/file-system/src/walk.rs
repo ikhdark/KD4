@@ -15,7 +15,6 @@ use crate::MAX_WALK_RESPONSE_BYTES;
 use crate::WalkEntryKind;
 use crate::walk::options::WalkOptions;
 use crate::WalkOutcome;
-use crate::WalkSummary;
 use entry_delivery::EntryDelivery;
 use entry_match::EntryMatcher;
 use entry_match::EntryVerdict;
@@ -62,10 +61,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         ));
     }
 
-    let mut outcome = WalkOutcome {
-        summary: options.summary_only.then(WalkSummary::default),
-        ..WalkOutcome::default()
-    };
+    let mut outcome = WalkOutcome::default();
     let mut gitignore = None;
     let mut queue = VecDeque::from([(root.clone(), 0usize)]);
     // The first guarded enumeration validates the root without a
@@ -84,9 +80,8 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     } else {
         (options.max_entries, WalkStopReason::EntryLimit)
     };
-    let mut matcher = EntryMatcher::new(&options);
+    let mut matcher = EntryMatcher::new(&options, root);
     let mut delivery = EntryDelivery::new(&options, matching_files_only);
-    let read_metadata = options.include_metadata || options.summary_only;
 
     while let Some((directory, depth)) = queue.pop_front() {
         if entry_count == examination_limit {
@@ -105,7 +100,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         // bounded directory batch has no resume cursor: speculative reads
         // would either overrun this budget or need duplicate enumeration.
         let read = file_system
-            .read_directory_bounded_no_follow_for_walk(&directory, remaining, read_metadata)
+            .read_directory_bounded_no_follow_for_walk(&directory, remaining)
             .await;
         let batch = match read {
             Ok(batch) => batch,
@@ -135,10 +130,8 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
             gitignore = Some(gitignore::WalkGitignore::new(file_system, root).await?);
         }
         entry_count += batch.entries_examined;
-        if let Some(summary) = &mut outcome.summary {
-            summary.entries_examined = entry_count;
-            summary.directories_read += 1;
-        }
+        outcome.summary.entries_examined = entry_count;
+        outcome.summary.directories_read += 1;
         let ignore_rules = match &mut gitignore {
             Some(gitignore) => {
                 let rules = match gitignore
@@ -278,6 +271,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     continue;
                 }
             }
+            let had_room = !delivery.full;
             if let ControlFlow::Break(limit) =
                 delivery.deliver(&mut outcome, &mut response_budget, &path, kind, metadata)?
             {
@@ -291,11 +285,13 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     limit,
                 ));
             }
+            if had_room && delivery.full {
+                let (reason, limit) = RESPONSE_BYTES_STOP;
+                record_walk_stop(&mut outcome, &mut response_budget, root, directory.clone(), true, reason, limit);
+            }
 
             if kind == WalkEntryKind::Directory {
-                if let Some(summary) = &mut outcome.summary {
-                    summary.directories += 1;
-                }
+                outcome.summary.directories += 1;
                 if options.prune_hidden_directories && file_name.starts_with('.') {
                     record_walk_skip(&mut outcome, WalkSkip::HiddenDirectorySubtree);
                     continue;
@@ -304,7 +300,9 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     record_walk_skip(&mut outcome, WalkSkip::DuplicateDirectorySubtree);
                     continue;
                 }
-                if depth == options.max_depth || directory_count == options.max_directories {
+                if depth == options.max_depth && options.depth_is_scope {
+                    record_walk_skip(&mut outcome, WalkSkip::BelowChosenDepth);
+                } else if depth == options.max_depth || directory_count == options.max_directories {
                     let (reason, limit) = if depth == options.max_depth {
                         (WalkStopReason::DepthLimit, options.max_depth)
                     } else {

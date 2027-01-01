@@ -66,22 +66,8 @@ All chunks use the original file snapshot; matches from different chunks may not
 Each snapshot permits at most 1,024 counted chunks and bounded aggregate search work (256 MiB, or two complete scans for larger sources).
 Literal replacement preserves all bytes outside matches, including mixed line endings, BOM and final-newline state; replacement bytes may intentionally change them.
 All file counts, revisions and candidate prerequisites are validated before any write; a merge must leave the counts as the patch intends.
-Use revision guards below for read-only dependencies and move destinations too.
-
-Unique-anchor section replacement:
-
-Use one `*** Update File: <path>` hunk with exactly one `@@ codex-anchor sha256:HASH` chunk and one `+` line containing `{"before":"unique surrounding text","after":"unique following text","replacement":"new interior"}`.
-Generate the object with `JSON.stringify` in Code Mode; strings may encode multiline text.
-Both anchors must be nonempty exact, case-sensitive literals, each occurring exactly once in the entire source (overlapping occurrences count).
-Only the bytes between them are replaced; both anchors and all outside bytes are preserved without line-ending normalization.
-Missing, ambiguous, reversed or overlapping anchors and stale revisions are rejected before publication.
-Adjacent anchors allow insertion; an empty replacement deletes the interior.
-Do not mix this chunk with other chunks or repeat the file through another hunk or path alias.
-Existing revision guards, candidate preflight and conditional publication still apply.
 
 Rules:
-
-For an in-place replacement that depends only on an exact bounded site, use one `@@ codex-anchor-exact` chunk and one `+` line containing `{"before":"unique preceding bytes","expected":"exact old interior","after":"unique following bytes","replacement":"new interior"}`. Use this opt-in form only after reading the target and when the edit remains correct if other bytes change. Supply two nonempty, individually unique anchors that identify the intended site, and the complete nonempty old interior; include any same-file context the edit depends on. The native patch checks both anchors and the interior exactly (including whitespace) and keeps all other bytes. It refuses changed, missing, ambiguous, reversed or overlapping sites, duplicate endpoint hunks, or moves. Declare all separate dependencies with the unchanged whole-file `Guard File` preconditions below. Local patch leases protect participating endpoints; publication remains conditional on the prepared file bytes. Do not use this form for edits that depend on the target's whole-file revision or to amend or retry a refusal.
 
 - For strict JSON structured editing, use one `@@ codex-json sha256:<HASH>` chunk in an Update File hunk, with only `+` lines containing a nonempty JSON operation array, e.g. `[{"op":"replace","path":"/enabled","value":true}]`.
   Build the array with `JSON.stringify` in Code Mode.
@@ -94,12 +80,11 @@ For an in-place replacement that depends only on an exact bounded site, use one 
   Do not mix JSON and textual chunks.
   This supports strict JSON only, not JSONC or YAML.
 - Prefer paths relative to the selected working directory. Absolute paths are supported.
-- For revision-bound multi-file edits, put `*** Guard File: <path>` followed by `*** Expect: sha256:<HASH>` or `*** Expect: absent` before all file hunks, after any optional Operation ID.
-  Guard each source, read-only dependency and move destination whose revision matters.
+- An Update File hunk checks its own file through its hash or its old lines. For another file whose revision matters (a dependency that was only read, a file to delete, a move destination), put `*** Guard File: <path>` followed by `*** Expect: sha256:<HASH>` or `*** Expect: absent` before all file hunks, after any optional Operation ID.
   All guards are checked before any write; a mismatch refuses the entire patch.
   Retained retries preserve guards; a stale guard or partially committed guarded patch requires a fresh reconciled patch, not just a hunk amendment.
 - Read the relevant current function or configuration unit before patching. Construct removed text from that receipt, not memory or an inferred implementation; prefer its hash-bound structured/range form when no old text needs authoring. Submit all intended hunks for one coherent change together, with no empty edit chunks or unrelated hunks. Inspect the patch receipt before continuing. If rejected, correct the request, not the safety check.
-- Prefer one hunk per endpoint, including path aliases. Only successive in-place updates without literal or exact-anchor chunks may chain against earlier results; put edits to a renamed file in its source Update File hunk. Order chunks from top to bottom.
+- Prefer one hunk per endpoint, including path aliases. Only successive in-place updates without literal chunks may chain against earlier results; put edits to a renamed file in its source Update File hunk. Order chunks from top to bottom.
 - Use exact current bytes on removed lines, including indentation, trailing whitespace, and Unicode punctuation. Normalization is allowed only for unchanged context, whose original bytes are preserved.
 - Add File is create-only and refuses an occupied path. Use Update File with a current codex-range source hash for a whole-file replacement. Move to replaces its destination.
 - Moves write text then remove the source; they are not atomic renames and are not a guarantee of identical owner or permissions. Check the destination's effective Windows access.

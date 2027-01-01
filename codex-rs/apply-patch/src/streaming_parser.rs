@@ -2,10 +2,8 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::parser::ADD_FILE_MARKER;
-use crate::parser::ANCHOR_FORM;
 use crate::parser::BEGIN_PATCH_MARKER;
 use crate::parser::COUNTED_REPLACE_FORM;
-use crate::parser::EXACT_ANCHOR_FORM;
 use crate::parser::EXACT_TEXT_MARKER;
 use crate::parser::GUARD_ENDPOINT_FIELD;
 use crate::parser::GUARD_OBJECT_FIELD;
@@ -412,8 +410,7 @@ impl StreamingPatchParser {
                         // Descriptor padding is insignificant, but an ordinary
                         // anchor's trailing whitespace can select its exact site.
                         let change_context = match change_context.trim_end().split(' ').next() {
-                            Some(RANGE_FORM | COUNTED_REPLACE_FORM | ANCHOR_FORM
-                                | EXACT_ANCHOR_FORM | JSON_FORM) => change_context.trim_end(),
+                            Some(RANGE_FORM | COUNTED_REPLACE_FORM | JSON_FORM) => change_context.trim_end(),
                             _ => change_context,
                         };
                         chunks.push(UpdateFileChunk::empty(Some(change_context.to_owned())));

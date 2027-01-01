@@ -2,8 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::git_path::relative_git_path;
-use crate::git_path::repository_root;
+use crate::git_path::RepositoryPlace;
 use crate::operations::read::read_git;
 use crate::operations::read::spawn_git_read;
 use crate::revision::resolve_read_revision;
@@ -29,11 +28,12 @@ pub async fn read_historical_file(
     max_bytes: usize,
 ) -> Result<HistoricalFile, String> {
     spawn_git_read(move |control| {
-        let path = relative_git_path(&path)?;
         let run = |dir: &std::path::Path, args: &[&str], limit: usize| -> Result<String, String> {
             read_git(dir, args, limit, control)
         };
-        let repository_root = repository_root(&cwd, control)?;
+        let place = RepositoryPlace::of(&cwd, control)?;
+        let path = place.file(&path)?;
+        let repository_root = place.root;
         let commit_oid = resolve_read_revision(&repository_root, &revision, control)?;
         let entry = run(&repository_root, &[
             "--literal-pathspecs", "ls-tree", "-l", "-z", &commit_oid, "--", &path,

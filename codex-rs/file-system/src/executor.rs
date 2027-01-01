@@ -213,13 +213,12 @@ pub trait ExecutorFileSystem: Send + Sync {
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage>;
 
     /// Bounded enumeration that pins the directory and its ancestors without
-    /// following redirects. Each entry carries the link-aware kind, and on
-    /// request the metadata, that the enumeration already obtained.
+    /// following redirects. Each entry carries the link-aware kind and
+    /// the metadata that the enumeration already obtained.
     fn read_directory_bounded_no_follow_for_walk<'a>(
         &'a self,
         path: &'a PathUri,
         max_entries: usize,
-        include_metadata: bool,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>>;
 
     /// Recursively lists descendants without following directory symlinks.

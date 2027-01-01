@@ -129,7 +129,7 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
         {
             &[
                 "path", "source_sha256", "canonical_bytes", "total_lines",
-                "complete", "file_complete", "source_encoding", "module_resolution", "git_source",
+                "complete", "file_complete", "source_encoding", "git_source",
             ]
         }
         (Some(false), Some("read_file"))

@@ -18,6 +18,7 @@ pub use crate::managed_cargo_lane::is_cargo_program;
 
 mod cargo_registry;
 pub(crate) mod formatter;
+mod git_log_lines;
 mod git_status;
 mod issue;
 mod lints;
@@ -37,6 +38,7 @@ use issue::CommandPreflightIssue;
 use issue::truncate;
 use local_read::repair_local_read;
 use rg_leaf_glob::LeafResolution;
+use rg_leaf_glob::expand_in_script;
 use rg_leaf_glob::local_search_path;
 use rg_leaf_glob::powershell_invocation;
 use rg_leaf_glob::repair_powershell_rg_leaf_glob;
@@ -161,11 +163,18 @@ pub async fn preflight_invocation_in_environment(
         let cwd = cwd.to_path_buf();
         if let Ok(Some(repaired)) = crate::run_blocking_command_analysis(move || {
             repair_powershell_rg_leaf_glob(&invocation, &command, &cwd)
+                .or_else(|| expand_in_script(&invocation, &command, &cwd))
         })
         .await
         {
             outcome = repaired;
         }
+    }
+    if outcome.model_notice().is_none()
+        && outcome.invocation == *invocation
+        && let Some(mapped) = git_log_lines::map_working_lines(invocation, command, cwd).await
+    {
+        return Ok(mapped);
     }
     Ok(outcome)
 }

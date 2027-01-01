@@ -1,6 +1,7 @@
 //! Compares two versions of a file symbol by symbol.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::extract::extract;
@@ -58,6 +59,8 @@ pub(super) struct Compared {
     pub(super) old: Option<FileFacts>,
     new_fingerprint: Option<u64>,
     pub(super) changes: Vec<Change>,
+    /// Names that the old version used and the new one does not.
+    pub(super) dropped_names: HashSet<String>,
 }
 
 impl Compared {
@@ -192,6 +195,10 @@ pub(super) fn compare(file: &FileVersions, deadline: Instant) -> Option<Compared
         }
     }
     changes.sort_by_key(|change| (change.kind, change.local));
+    let used = |facts: &FileFacts| {
+        facts.references.iter().map(|reference| facts.name(reference.name).to_owned()).collect::<HashSet<_>>()
+    };
+    let dropped_names = &used(old_facts) - &used(new_facts);
     let new_fingerprint = new.as_ref().map(|new| new.fingerprint);
-    Some(Compared { old, new_fingerprint, changes })
+    Some(Compared { old, new_fingerprint, changes, dropped_names })
 }

@@ -103,6 +103,10 @@ fn find_literal_search_match(
     None
 }
 
+pub(crate) const ZERO_WIDTH_MATCH: &str = concat!(
+    "zero-width regex matches are unsupported; a consuming pattern does not recover zero-width matches. Evaluate the original query using ",
+    exact_selection_hint!(),
+);
 const MATCH_RECORD_OVER_BUDGET: &str =
     "Match record exceeds this budget; no matches delivered and the search cursor has not advanced.";
 
@@ -119,6 +123,17 @@ fn regex_over_limit() -> String {
     format!("a regex searches at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; a literal query has no such limit")
 }
 
+pub(crate) fn compile_regex(query: &str, case_insensitive: bool) -> Result<regex::bytes::Regex, String> {
+    regex::bytes::RegexBuilder::new(query)
+        .unicode(false)
+        .case_insensitive(case_insensitive)
+        .size_limit(ARTIFACT_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(ARTIFACT_REGEX_SIZE_LIMIT)
+        .nest_limit(64)
+        .build()
+        .map_err(|error| invalid_regex_message(&error.to_string()))
+}
+
 pub(crate) fn search_logical_artifact(
     source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
@@ -131,7 +146,7 @@ pub(crate) fn search_logical_artifact(
         return invalid_selector_result(selector, RECOVERY_SELECTION_CANCELLED);
     }
     let (metadata, snapshot) = (source.metadata, source.snapshot);
-    let (query, regex, start_byte, max_results, context_lines, case_insensitive, enclosing, exact_match_count) =
+    let (query, regex, start_byte, max_results, context_lines, case_insensitive, enclosing) =
         match &selector {
             ToolOutputSelector::Search {
                 query,
@@ -141,7 +156,6 @@ pub(crate) fn search_logical_artifact(
                 context_lines,
                 case_insensitive,
                 enclosing,
-                exact_match_count,
             } => (
                 query.clone(),
                 *regex,
@@ -150,7 +164,6 @@ pub(crate) fn search_logical_artifact(
                 *context_lines,
                 *case_insensitive,
                 *enclosing,
-                *exact_match_count,
             ),
             _ => unreachable!("{SEARCH_SELECTOR_REQUIRED}"),
         };
@@ -179,16 +192,9 @@ pub(crate) fn search_logical_artifact(
                 Err(error) => return invalid_selector_result(selector, invalid_regex(error.to_string())),
             };
         }
-        match regex::bytes::RegexBuilder::new(&query)
-            .unicode(false)
-            .case_insensitive(case_insensitive)
-            .size_limit(ARTIFACT_REGEX_SIZE_LIMIT)
-            .dfa_size_limit(ARTIFACT_REGEX_SIZE_LIMIT)
-            .nest_limit(64)
-            .build()
-        {
+        match compile_regex(&query, case_insensitive) {
             Ok(compiled) => Some(compiled),
-            Err(error) => return invalid_selector_result(selector, invalid_regex(error.to_string())),
+            Err(message) => return invalid_selector_result(selector, message),
         }
     } else { None };
     // Earlier results in this transaction counted the same immutable bytes.
@@ -283,7 +289,7 @@ pub(crate) fn search_logical_artifact(
         }
         if indexed_matches.len() < max_results {
             indexed_matches.push((match_start, match_end));
-        } else if regex || !exact_match_count {
+        } else if regex {
             match_count_complete = false;
             break;
         }

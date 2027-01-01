@@ -163,7 +163,8 @@ pub(super) async fn settle_returned_call(
         preceding,
     );
     operation_evidence::wait_for_previous(previous_publication, cancellation).await;
-    let script_result = nested_results::script::settled_script_value(
+    let inline = large_result_receipt.is_none();
+    let mut script_result = nested_results::script::settled_script_value(
         large_result_receipt,
         &result_value,
         nested_call_id,
@@ -171,6 +172,9 @@ pub(super) async fn settle_returned_call(
         native_name,
         patch_input_unchanged,
     );
+    if native_command && inline {
+        nested_results::script::give_whole_output(&mut script_result, || result.result.canonical_result(&payload));
+    }
     let (retained_output, output_truncated, overflow_controls) = retained_nested_output(
         native_command, &result_value, (retained_output, output_truncated), inline_recovery,
     );

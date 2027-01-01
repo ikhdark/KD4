@@ -1,7 +1,7 @@
 //! Git reads with hooks, prompts and inherited repository routing disabled.
 
 mod change_coupling;
-mod diff_source;
+mod committed_lines;
 mod executable;
 mod file_sets;
 mod filter_config;
@@ -40,6 +40,8 @@ pub use snapshots::Tree;
 pub use snapshots::folder as snapshots_folder;
 pub use snapshots::remove_unused as remove_unused_snapshots;
 pub use change_coupling::Coupling;
+pub use committed_lines::CommittedLines;
+pub use committed_lines::committed_lines;
 pub use change_coupling::MAX_COMMIT_FILES;
 pub use change_coupling::MAX_COUPLING_PATHS;
 pub use change_coupling::MIN_SHARE_PERCENT;
@@ -61,7 +63,7 @@ pub use fsmonitor::FsmonitorOverride;
 pub use fsmonitor::FsmonitorProbeRunner;
 pub use fsmonitor::detect_fsmonitor_override;
 pub use historical::HistoricalFile;
-pub use git_path::relative_git_path;
+pub use git_path::repository_file_paths;
 pub use git_path::repository_ignore_case;
 pub use historical::read_historical_file;
 pub use revision::validate_read_revision;
@@ -83,8 +85,6 @@ pub use info::get_head_commit_hash_result;
 pub use info::git_diff_to_remote_result;
 pub use info::resolve_root_git_project_for_trust;
 pub use info::resolve_root_git_project_for_trust_from_checkout;
-pub use inspection::DEFAULT_DIFF_FILES;
-pub use inspection::DEFAULT_DIFF_PATCH_BYTES;
 pub use inspection::DiffComparison;
 pub use inspection::DiffInspection;
 pub use inspection::DiffRequest;

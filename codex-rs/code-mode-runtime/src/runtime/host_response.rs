@@ -18,8 +18,8 @@ pub(in crate::runtime) enum ToolResponseSettlement {
 pub(in crate::runtime) fn resolve_tool_response(
     scope: &mut v8::PinScope<'_, '_>,
     id: String,
-    response: Result<JsonValue, String>,
-    completed_result: Option<JsonValue>,
+    mut response: Result<JsonValue, String>,
+    mut completed_result: Option<JsonValue>,
 ) -> Result<Option<(String, ToolResponseSettlement)>, String> {
     let (resolver, tool_name) = {
         let state = scope
@@ -30,6 +30,16 @@ pub(in crate::runtime) fn resolve_tool_response(
     .ok_or_else(|| format!("unknown tool call `{id}`"))?;
     if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
         state.causal.result_received();
+    }
+    if let Some(result) = response.as_mut().ok().or(completed_result.as_mut())
+        && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+    {
+        state.printed_outputs.receive(&tool_name, result);
+    }
+    if let Ok(result) = &response
+        && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+    {
+        crate::runtime::opened_images::show(state, &tool_name, result);
     }
     if let Some(result) = response.as_ref().ok().or(completed_result.as_ref())
         && let Some(state) = scope.get_slot::<RuntimeState>()

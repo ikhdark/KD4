@@ -11,7 +11,6 @@ use crate::FunctionCallError;
 /// the size. Bound the actual canonical tool JSON.
 pub(super) fn bounded_listing_json(
     value: &mut serde_json::Value,
-    options: &WalkOptions,
     compact_paths: Option<serde_json::Value>,
 ) -> Result<String, FunctionCallError> {
     let limit = codex_exec_server::MAX_WALK_RESPONSE_BYTES;
@@ -39,15 +38,12 @@ pub(super) fn bounded_listing_json(
     value["errors"] = json!([]);
     value["complete"] = json!(false);
     value["truncated"] = json!(true);
-    if let Some(summary) = value.get_mut("summary") {
-        summary["totals_complete"] = json!(false);
-    }
     let mut rendered_stop = json!({
         "path": value["path"],
         "reason": WalkStopReason::ResponseBytes.as_str(),
         "effectiveLimit": limit,
         "partiallyExamined": true,
-        "recovery": response_bytes_recovery(!options.summary_only || compact_paths.is_some()),
+        "recovery": WalkRecovery::ReduceOutputOrUseAlternateEnumerator,
     });
     // Shortening displayed paths can help here, but cannot shrink the RPC
     // walk outcome. Never suggest this option for the underlying walk cap.
@@ -122,7 +118,6 @@ pub(super) enum WalkRecovery {
     StartAtSubtree,
     RetryWithHigherMaxEntries,
     ReduceOutputOrUseAlternateEnumerator,
-    PartitionScopeOrUseAlternateEnumerator,
     UseAlternateEnumerator,
 }
 
@@ -139,18 +134,10 @@ pub(super) fn walk_recovery(
         WalkStopReason::EntryLimit if limit == options.max_entries && limit < MAX_ENTRIES => {
             WalkRecovery::RetryWithHigherMaxEntries
         }
-        WalkStopReason::ResponseBytes => response_bytes_recovery(!options.summary_only),
+        WalkStopReason::ResponseBytes => WalkRecovery::ReduceOutputOrUseAlternateEnumerator,
         WalkStopReason::ExaminationLimit
         | WalkStopReason::EntryLimit
         | WalkStopReason::DepthLimit
         | WalkStopReason::DirectoryLimit => WalkRecovery::UseAlternateEnumerator,
-    }
-}
-
-fn response_bytes_recovery(can_reduce_output: bool) -> WalkRecovery {
-    if can_reduce_output {
-        WalkRecovery::ReduceOutputOrUseAlternateEnumerator
-    } else {
-        WalkRecovery::PartitionScopeOrUseAlternateEnumerator
     }
 }

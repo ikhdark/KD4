@@ -1,4 +1,4 @@
-//! Owns the repair of ripgrep paths that end in a glob.
+//! Owns the repair of ripgrep paths that end in a glob, alone or in a script of several commands.
 
 use std::path::Path;
 
@@ -14,6 +14,7 @@ use super::rg_glob_repair_is_safe;
 
 const NO_MATCHING_PATH: &str = "\nNothing matches the wildcard.";
 const LEFT_OUT: &str = "\nNothing matches these paths, so they were left out:";
+const OPERANDS_EXPANDED: &str = "PowerShell does not expand wildcards for rg, so the paths that were there before the script started took their place:";
 
 pub(super) fn repair_powershell_rg_leaf_glob(
     invocation: &CommandInvocation,
@@ -130,7 +131,7 @@ pub(super) fn resolve_rg_leaf_glob(
     }
     let mut expanded = Vec::with_capacity(globs.len());
     for &index in &globs {
-        expanded.push((index, leaf_matches(&argv[index], cwd, &root)?));
+        expanded.push((index, matching_leaves(&root, cwd, &argv[index])?));
     }
     let empty = expanded.iter().filter(|(_, paths)| paths.is_empty()).map(|(index, _)| argv[*index].as_str())
         .collect::<Vec<_>>();
@@ -184,9 +185,9 @@ pub(super) fn resolve_rg_leaf_glob(
     }))
 }
 
-/// The entries of one directory that a wildcard in the last component of `operand` names.
-/// `None` if they cannot be listed with certainty.
-fn leaf_matches(operand: &str, cwd: &Path, root: &Path) -> Option<Vec<String>> {
+/// The files and folders below `root` that an operand with a wildcard in its last part names.
+/// None when that cannot be told completely.
+fn matching_leaves(root: &Path, cwd: &Path, operand: &str) -> Option<Vec<String>> {
     let path = Path::new(operand);
     let parent = path
         .parent()
@@ -199,7 +200,7 @@ fn leaf_matches(operand: &str, cwd: &Path, root: &Path) -> Option<Vec<String>> {
     if operand.rsplit(['/', '\\']).next() != Some(leaf)
         || codex_utils_absolute_path::has_path_wildcards(parent_text)
         || parent_text.contains(['[', ']'])
-        || leaf.contains(['[', ']', '{', '}'])
+        || leaf.contains(['?', '[', ']', '{', '}'])
         || leaf.contains("**")
     {
         return None;
@@ -232,4 +233,72 @@ fn leaf_matches(operand: &str, cwd: &Path, root: &Path) -> Option<Vec<String>> {
     }
     matches.sort();
     Some(matches)
+}
+
+/// A literal that PowerShell passes on as it is, without quotes or variables around or in it.
+fn is_bare_word(script: &str, start: usize, operand: &str) -> bool {
+    let ends_word = |ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | ')' | '}');
+    !operand.contains(['$', '`', '\'', '"', '(', ')', '{', '}', ';', '|', ',', '&', '@'])
+        && script[..start].chars().next_back().is_some_and(char::is_whitespace)
+        && script[start + operand.len()..].chars().next().is_none_or(ends_word)
+}
+
+/// Replaces each wildcard operand of `rg` in a script by the paths it names and leaves every other
+/// byte. The parser found the operand in an `rg` command; the text must hold it only once, so that
+/// no other command is touched. A script that changes its directory is left alone.
+pub(super) fn expand_in_script(
+    invocation: &CommandInvocation,
+    command: &[String],
+    cwd: &Path,
+) -> Option<CommandPreflightOutcome> {
+    let (CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script)) = invocation else {
+        return None;
+    };
+    let mut issues = Vec::new();
+    let commands = lints::preflight_command_issues(command, Some(&mut issues)).ok()?;
+    let changes_directory = commands.iter().filter_map(|argv| argv.first()).any(|name| {
+        ["cd", "chdir", "sl", "pushd", "popd", "set-location", "push-location", "pop-location"]
+            .iter().any(|change| name.eq_ignore_ascii_case(change))
+    });
+    if changes_directory {
+        return None;
+    }
+    let root = local_search_path(cwd)?;
+    let mut rewritten = script.clone();
+    let mut expanded = Vec::new();
+    for issue in issues.iter().filter(|issue| issue.code == CommandPreflightIssueCode::RgLiteralGlobPath) {
+        // The value of an option behind `--` was never meant as a path.
+        if lints::rg_glob_option_after_separator(&issue.rejected).is_some() {
+            return None;
+        }
+        for index in rg_search_path_indices(&issue.rejected)? {
+            let operand = &issue.rejected[index];
+            if !operand.contains('*') {
+                continue;
+            }
+            let matches = matching_leaves(&root, cwd, operand)?;
+            let mut places = script.match_indices(operand.as_str()).map(|(start, _)| start);
+            let start = places.next()?;
+            if matches.is_empty() || places.next().is_some() || !is_bare_word(script, start, operand) {
+                return None;
+            }
+            let paths = matches.iter()
+                .map(|path| format!("'{}'", codex_shell_command::escape_powershell_single_quoted(path)))
+                .collect::<Vec<_>>().join(" ");
+            rewritten = rewritten.replacen(operand.as_str(), &paths, 1);
+            expanded.push(format!("{operand} -> {paths}"));
+        }
+    }
+    if expanded.is_empty() {
+        return None;
+    }
+    let invocation = match invocation {
+        CommandInvocation::PowerShellScript(_) => CommandInvocation::PowerShellScript(rewritten),
+        _ => CommandInvocation::Script(rewritten),
+    };
+    Some(CommandPreflightOutcome {
+        invocation,
+        repair_notice: Some(format!("{OPERANDS_EXPANDED} {}", super::truncate(&expanded.join("; ")))),
+        advisory: None,
+    })
 }

@@ -26,18 +26,18 @@ use eager_contract::shorten_eager_contract;
 
 const NATIVE_LINE_HISTORY: &str = concat!(
     "- For line history, use one `inspect_git` operation `blame` with `ranges: [{path,start,end}, ...]` per batch. ",
-    "Use repository-relative paths and one-based inclusive working-tree lines. ",
+    "Lines are one-based, inclusive and those of the working tree. ",
     "Check history_complete and individual rows for gaps. ",
     "A row's commits hold commit_oid, date, subject and hunks: one diff string, absent when over budget; `commits: [commit_oid]` gets it if hunk_bytes is at most 131072.",
 );
 const NATIVE_GIT_DIFF: &str = concat!(
-    "- For tracked changes use `inspect_git` operation `diff` with `comparison`: `unstaged`, `staged` or `revisions` (base and head). ",
-    "Optional paths are repository-relative. Check files_truncated and patch_truncated on the result, not on file records.",
+    "- For changes use `inspect_git` operation `diff`: {} for everything since HEAD with untracked files, {base} for a branch or commit, {base, head} for two; `comparison`: `unstaged` or `staged` for one part. ",
+    "Optional paths. Check files_truncated and patch_truncated on the result, not on file records.",
 );
 /// Most recorded searches look for one identifier, so this stands where the model picks a search.
 const NATIVE_CODE_GRAPH: &str = concat!(
-    "- For an identifier, ask the code graph before searching text: ",
-    r#"`await tools.inspect_code({operation:"usages", arguments:{symbols:["Store::open","retry_limit"], callers_depth:3}})`. "#,
+    "- For the uses of an identifier, ask the code graph rather than searching text: ",
+    r#"`await tools.inspect_code({operation:"usages", arguments:{symbols:["Store::open","retry_limit"]}})`. "#,
     "One call returns each declaration with its members, every use by file, role and enclosing symbol, implementations, and the callers above them, from the live working tree (Rust, TypeScript, JavaScript, Python, PowerShell). ",
     "Check not_found, the omitted counts and scope.complete. Other operations: ",
     "`outline` {paths} lists what files or folders declare, {query} finds code by what it does; ",
@@ -53,12 +53,12 @@ const NATIVE_ARCHITECTURE: &str = concat!(
 );
 const COMMAND_LINE_HISTORY: &str = concat!(
     "- For line history, use `git log -L <start>,<end>:<path>`. ",
-    "Use line numbers at the starting commit, not local edits; repeat -L for additional ranges.",
+    "Without a revision the lines may be those of the working tree; with one they are those of that commit. Repeat -L for additional ranges.",
 );
 const PATCH_TOOL_UNAVAILABLE: &str = "Native apply_patch is unavailable in this session.";
 const LIST_FILES_BRIEF: &str = r#"- List a folder: `await tools.inspect_files({operation:"list", arguments:{path:"src", max_entries:20}})`."#;
 const LIST_FILES: &str =
-    r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include and exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For other options, resolve_tool("inspect_files") gives the full contract."#;
+    r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude_directories?, include_hidden?, include_ignored?, max_depth?, max_entries?}})`: include and exclude_directories are arrays of case-sensitive patterns such as `*.rs` or `src/**/*.rs`, never booleans. Lists the whole tree; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind,metadata:{size,modified_at_ms,...}}], summary:{files,directories,file_bytes,skipped}, truncated, complete}`; check completeness and per-path errors, and print only what you need. For other options, resolve_tool("inspect_files") gives the full contract."#;
 const LAZY_TOOLS_HEADING: &str =
     "Other built-in nested tools (lazy contracts; resolve_tool(name) and call in the same cell):";
 const CELL_COORDINATION_HEADING: &str = "Agent coordination in cells:";
@@ -69,7 +69,7 @@ const WORKER_CAPABILITIES: &str =
     "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n";
 
 const LAZY_MANAGE_PROCESS: &str =
-    "manage_process (interact with one owned process, wait for a group or observe checkout builds)";
+    "manage_process (interact with one owned process, or wait for checkout builds and edits)";
 const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
 const LAZY_UPDATE_PLAN: &str = concat!(
     "update_plan (checklist: create it with {plan:[{step,status,under?},...]}, where under is the index of the phase that a part belongs to; change it with set_plan_status or advance_plan_step; ",

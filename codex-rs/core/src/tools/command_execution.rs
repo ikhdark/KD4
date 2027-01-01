@@ -401,12 +401,6 @@ impl CommandExecutionLedger {
             .and_then(|receipt| receipt.local_cwd.clone())
     }
 
-    pub(crate) async fn observed_verdict(&self, id: u32, incarnation: uuid::Uuid) -> Option<bool> {
-        let mut state = self.state.lock().await;
-        let observation = state.process.observation_mut(id, incarnation, None)?;
-        observation.terminal_facts.as_ref()?.current().0.success()
-    }
-
     pub(crate) async fn retain_terminal_validation_signal(
         &self, process_id: u32, parent: &str, incarnation: uuid::Uuid,
         signal: serde_json::Value,

@@ -36,7 +36,7 @@ use http::HeaderMap;
 use self::commands::command_action;
 use self::commands::parse_commands;
 use self::commands::query_list;
-use self::commands::split_requests;
+use self::commands::requests;
 use self::commands::validate_commands;
 use self::errors::cancelled_error;
 use self::errors::http_setup_error;
@@ -62,8 +62,6 @@ Batch independent queries/commands in one call. Examples:
 - Images: `{"image_query":[{"q":"waterfalls"}]}`.
 - PDF screenshot: `{"screenshot":[{"ref_id":"turn1view0","pageno":0}]}`.
 - Data: `finance` accepts ticker/type/market; `weather` location; `sports` league/fn/team; `time` utc_offset. Use their schemas.
-
-Omit the default `response_length: "short"`, other equivalent defaults, empty lists, and nulls.
 
 ## When to browse
 
@@ -197,7 +195,7 @@ impl WebSearchTool {
             return Err(cancelled_error());
         };
         let client = client.map_err(|_| search_deadline_error())??;
-        let requests = split_requests(commands);
+        let requests = requests(commands);
         let max_output_tokens = u64::try_from(call.truncation_policy.token_budget() / requests.len())
             .unwrap_or(u64::MAX);
         let input = recent_input(call.conversation_history.items());

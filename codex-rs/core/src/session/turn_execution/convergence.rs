@@ -67,13 +67,6 @@ impl TurnExecutionControl {
             {
                 continue;
             }
-            // Reordering a group or changing its pending siblings isn't progress.
-            for identity in &outcome.settled_process_wait {
-                if self.budget_progress_evidence.insert(format!("process_wait:{identity}")) {
-                    process_progress = true;
-                    self.evidence_fingerprint.take();
-                }
-            }
             if let Some(view) = nested_views.get(&outcome.ordinal) {
                 // A display proves only the visible observation, not that the
                 // acquired file ranges were delivered through this wrapper.

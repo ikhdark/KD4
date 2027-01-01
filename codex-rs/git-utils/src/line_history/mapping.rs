@@ -52,7 +52,7 @@ pub struct LineSegment {
 }
 
 /// The numbered text of one path and how it differs from the commit.
-pub(super) struct FileLines {
+pub(crate) struct FileLines {
     /// The working text, or the committed text of a file deleted in the working tree.
     text: Vec<u8>,
     ops: Vec<DiffOp>,
@@ -83,7 +83,7 @@ impl FileLines {
         Self { text, ops, deleted: true }
     }
 
-    pub(super) fn working(committed: Option<Vec<u8>>, text: Vec<u8>) -> Self {
+    pub(crate) fn working(committed: Option<Vec<u8>>, text: Vec<u8>) -> Self {
         let committed = committed.unwrap_or_default();
         let ops = capture_diff_slices_deadline(
             Algorithm::Myers,
@@ -94,7 +94,7 @@ impl FileLines {
         Self { text, ops, deleted: false }
     }
 
-    pub(super) fn line_count(&self) -> usize {
+    pub(crate) fn line_count(&self) -> usize {
         self.lines().len()
     }
 
@@ -107,7 +107,7 @@ impl FileLines {
     }
 
     /// What each part of the one-based inclusive range was at the commit.
-    pub(super) fn segments(&self, path: &str, start: usize, end: usize) -> Vec<LineSegment> {
+    pub(crate) fn segments(&self, path: &str, start: usize, end: usize) -> Vec<LineSegment> {
         let (first, past) = (start - 1, end);
         let mut segments = Vec::new();
         for op in &self.ops {

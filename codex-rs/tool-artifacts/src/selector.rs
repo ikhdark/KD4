@@ -68,8 +68,6 @@ pub enum ToolOutputSelector {
         query: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         regex: bool,
-        #[serde(default = "artifact_search_default_exact_count", skip_serializing_if = "artifact_search_has_default_count")]
-        exact_match_count: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         enclosing: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -91,14 +89,6 @@ impl ToolOutputSelector {
     pub fn is_paged(&self) -> bool {
         matches!(self, Self::Search { .. } | Self::Structured { .. })
     }
-}
-
-const fn artifact_search_default_exact_count() -> bool {
-    true
-}
-
-fn artifact_search_has_default_count(exact: &impl PartialEq<bool>) -> bool {
-    *exact == artifact_search_default_exact_count()
 }
 
 const fn artifact_search_default_max_results() -> usize {

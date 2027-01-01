@@ -87,6 +87,7 @@ crate::wire_status!(ReadMode {
     ByteRanges => "byte_ranges",
     UnsupportedText => "unsupported_text",
     NotFound => "not_found",
+    Directory => "directory",
 });
 
 crate::wire_status!(ClassificationKind {

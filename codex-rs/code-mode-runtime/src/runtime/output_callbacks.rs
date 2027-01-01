@@ -35,6 +35,12 @@ pub(super) fn text_callback(
         }
     };
     if let Some(state) = scope.get_slot::<RuntimeState>() {
+        // Attribution holds offsets into the text, and source text is never command output.
+        let text = if attribution.source_frames.is_empty() && attribution.search_records.is_empty() {
+            state.printed_outputs.shorten_text(text)
+        } else {
+            text
+        };
         state.emit_output(text_content_item(text, attribution));
     }
     for image in super::value::resource_images(scope, value) {

@@ -14,7 +14,6 @@ use crate::edit::PreparedSource;
 use crate::parser;
 use crate::json_edit;
 use crate::seek_sequence;
-use crate::unique_anchor;
 
 /// Compute each update-chain root once in hunk order.
 pub(crate) fn update_roots(previous_updates: &[Option<usize>]) -> Vec<usize> {
@@ -100,7 +99,6 @@ fn chunk_without_unique_site(source: &str, chunks: &[UpdateFileChunk]) -> Option
         .position(|chunk| {
             let context = chunk.change_context.as_ref();
             if json_edit::is_json_chunk(chunk)
-                || unique_anchor::is_anchor_chunk(chunk)
                 || context.is_some_and(|context| parser::form_arguments(context, parser::RANGE_FORM).is_some()
                 || parser::form_arguments(context, parser::COUNTED_REPLACE_FORM).is_some()) {
                 return false;

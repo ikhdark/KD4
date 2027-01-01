@@ -105,7 +105,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             };
             let mut args = parse_read_file_arguments(arguments)?;
             let script_consumer = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
-            admit_request(&invocation, &args, script_consumer)?;
+            admit_request(&invocation, &args)?;
             let turn = &invocation.step_context.turn;
             let AcquiredSource { contents, origin, source_inspection, inspection_proof_error } =
                 match acquire_source(&invocation, &mut args).await? {
@@ -176,7 +176,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             packet.publish_retained_identity();
             // Ordinary snapshot follow-ups can resolve aliases or reopen by
             // path.
-            let ordinary_snapshot = origin.module_resolution.is_none() && source_inspection.is_none()
+            let ordinary_snapshot = source_inspection.is_none()
                 && packet.projected.get("inspection_proof_error").is_none()
                 && origin.git_source.is_none()
                 && origin.decoded_source.is_none()

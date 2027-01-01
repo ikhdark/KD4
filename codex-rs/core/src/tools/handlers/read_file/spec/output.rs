@@ -17,13 +17,13 @@ use crate::tools::handlers::read_tool_output_spec::SYNTAX_ERROR_HELP;
 use crate::tools::handlers::read_tool_output_spec::read_tool_output_output_schema;
 
 const READ_FILE_OUTPUT_RESULTS_DESCRIPTION: &str =
-    "Snapshot results are normalized: sorting, merging and deduplication can change order and count. Match echoed selectors and covered ranges, or use selector_bindings.selector_index and resolved_selectors for symbol/enclosing requests. Keep each result bound to its path and source hash; check status and completeness before using content. Sort resolved ranges before multi-range patches and recover only missing selections. Live pages carry each original selector_index and bind to file_revision rather than a snapshot hash.";
+    "One result per selector, in the order of the request. For symbol/enclosing requests use selector_bindings.selector_index and resolved_selectors. Keep each result bound to its path and source hash; check status and completeness before using content. Sort resolved ranges before multi-range patches and recover only missing selections. Live pages carry each original selector_index and bind to file_revision rather than a snapshot hash.";
 const READ_FILE_OUTPUT_ENVIRONMENT_ID_DESCRIPTION: &str =
     "local for files, host-context for host-owned sources.";
 const READ_FILE_OUTPUT_CANONICAL_URI_DESCRIPTION: &str =
     "Canonical path URI, or the host-owned locator.";
 const READ_FILE_OUTPUT_MODULE_RESOLUTION_DESCRIPTION: &str =
-    "Why path is not requested_path, which does not exist: the verified Rust module declaration, or the only file found with the same name. Navigation only.";
+    "Why path is not requested_path, which does not exist: it is the only file found with the same name. Navigation only.";
 const READ_FILE_OUTPUT_SOURCE_ENCODING_DESCRIPTION: &str =
     "Original encoding of a decoded snapshot; omitted for UTF-8. UTF-16 requires a BOM, which is omitted from the decoded snapshot; decoding is strict, not lossy.";
 const READ_FILE_OUTPUT_SOURCE_BYTES_DESCRIPTION: &str =
@@ -31,9 +31,9 @@ const READ_FILE_OUTPUT_SOURCE_BYTES_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_SELECTOR_COORDINATE_SPACE_DESCRIPTION: &str =
     "Omitted for UTF-8 snapshots, whose selectors address canonical bytes. Decoded snapshot selectors, byte/search offsets, canonical_range and recovery address retained UTF-8 bytes, never original UTF-16 bytes or code units. Lines/structure refer to this decoded text. Live byte_ranges use source_bytes: original bytes, including with encoding:hex|base64.";
 const READ_FILE_OUTPUT_READ_MODE_DESCRIPTION: &str =
-    "not_found records a settled observation of absence, not successful source acquisition.";
+    "not_found records a settled observation of absence, not successful source acquisition. directory: the path is a folder, and entries lists it.";
 const READ_FILE_OUTPUT_SOURCE_BYTES_ACQUIRED_DESCRIPTION: &str =
-    "No bytes were acquired from the requested path. Returned only for read_mode:not_found.";
+    "No bytes were acquired from the requested path. Returned only for read_mode:not_found and directory.";
 const READ_FILE_OUTPUT_EXISTING_PATHS_DESCRIPTION: &str =
     "With read_mode:not_found: possible existing paths, not verified replacements.";
 const READ_FILE_OUTPUT_CLASSIFICATION_DESCRIPTION: &str =
@@ -47,7 +47,7 @@ const READ_FILE_OUTPUT_DATA_HEX_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_SELECTOR_INDEX_DESCRIPTION: &str =
     "Original selector index for live byte pages. I/O unions share one guarded revision; each result retains its own encoding boundaries.";
 const READ_FILE_OUTPUT_SNAPSHOT_ORIGINAL_UTF8_DESCRIPTION: &str =
-    "The Code Mode preview or full_snapshot represents original filesystem UTF-8 bytes, not decoded or rendered text. Does not certify whole-file delivery; check file_complete or finish immutable recovery.";
+    "A Code Mode read of a path alone represents original filesystem UTF-8 bytes, not decoded or rendered text. Does not certify whole-file delivery; check file_complete or finish immutable recovery.";
 const READ_FILE_OUTPUT_CWD_RELATIVE_PATH_DESCRIPTION: &str =
     "Exact path below cwd for an absolute Code Mode snapshot. Navigation only, not authority for another read or write.";
 const READ_FILE_OUTPUT_READBACK_SHA256_DESCRIPTION: &str =
@@ -120,9 +120,6 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
         "repository_root":{"type":"string"}, "path":{"type":"string"},
         "commit_oid":{"type":"string"}, "blob_oid":{"type":"string"}},
         "required":["repository_root","path","commit_oid","blob_oid"], "additionalProperties":false});
-    output["properties"]["requested_path"] = json!({"type":"string"});
-    output["properties"]["resolved_path"] = json!({"type":"string"});
-    output["properties"]["module_resolution"] = json!({"type":"object","description":READ_FILE_OUTPUT_MODULE_RESOLUTION_DESCRIPTION});
     output["properties"]["total_lines"] = json!({"type": "integer", "minimum": 0});
     output["properties"]["source_encoding"] = json!({"type":"string", "enum":["utf-16le","utf-16be"], "description":READ_FILE_OUTPUT_SOURCE_ENCODING_DESCRIPTION});
     output["properties"]["source_bytes"] = json!({"type":"integer", "minimum":0, "description":READ_FILE_OUTPUT_SOURCE_BYTES_DESCRIPTION});
@@ -131,6 +128,8 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
     output["properties"]["read_mode"] = json!({"enum":ReadMode::ALL, "description":READ_FILE_OUTPUT_READ_MODE_DESCRIPTION});
     output["properties"]["source_bytes_acquired"] = json!({"const":0, "description":READ_FILE_OUTPUT_SOURCE_BYTES_ACQUIRED_DESCRIPTION});
     output["properties"]["existing_paths"] = json!({"type":"array", "items":{"type":"string"}, "description":READ_FILE_OUTPUT_EXISTING_PATHS_DESCRIPTION});
+    output["properties"]["entries"] = json!({"type":"array", "items":{"type":"object"}});
+    output["properties"]["entries_complete"] = json!({"type":"boolean"});
     output["properties"]["classification"] = json!({"type":"object", "properties":{
         "kind":{"enum":ClassificationKind::ALL},
         "confidence":{"enum":ClassificationConfidence::ALL},
@@ -323,7 +322,9 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
                         "properties":{"artifact_id":{"type":"string"},"retained_artifact_complete":{"const":true}}}]},
             "else":{"if":{"required":["read_mode"], "properties":{"read_mode":{"const":ReadMode::NotFound}}},
                 "then":{"required":["delivery_note","existing_paths","source_bytes_acquired"]},
-                "else":{"required":["source_sha256","canonical_bytes","total_lines"]}}}
+                "else":{"if":{"required":["read_mode"], "properties":{"read_mode":{"const":ReadMode::Directory}}},
+                    "then":{"required":["entries","entries_complete","source_bytes_acquired"]},
+                    "else":{"required":["source_sha256","canonical_bytes","total_lines"]}}}}
     }]);
     #[expect(
         clippy::expect_used,

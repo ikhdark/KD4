@@ -87,7 +87,7 @@ fn kind(graph: &Graph, sym: Sym) -> String {
 }
 
 /// Serialization and pattern matching use fields and variants in ways no edge shows.
-fn reportable(graph: &Graph, sym: Sym) -> bool {
+pub(super) fn reportable(graph: &Graph, sym: Sym) -> bool {
     let symbol = graph.symbol(sym);
     !matches!(symbol.kind, SymbolKind::Field | SymbolKind::Variant | SymbolKind::Module)
         && symbol.implements.is_none()
