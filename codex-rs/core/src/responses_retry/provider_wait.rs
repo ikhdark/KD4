@@ -40,14 +40,14 @@ pub(super) async fn announce_long_wait(
 ) {
     let message = format!(
         "This turn has been waiting for {subject} for {}. KD4 tries for up to {} more and then goes on with the turn by itself. {STOP_TO_END}",
-        length(waited), length(left),
+        length(Duration::from_secs(waited.as_secs() / 60 * 60)), length(left),
     );
     sess.send_event(turn, EventMsg::Warning(WarningEvent { message })).await;
 }
 
 pub(super) fn length(time: Duration) -> String {
     let seconds = time.as_millis().div_ceil(1000);
-    if seconds <= 120 {
+    if seconds < 120 {
         return format!("{seconds} seconds");
     }
     let minutes = seconds.div_ceil(60);
