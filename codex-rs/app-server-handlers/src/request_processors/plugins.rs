@@ -398,6 +398,7 @@ impl PluginRequestProcessor {
     fn marketplace_error(err: MarketplaceError, action: &str) -> JSONRPCErrorError {
         match err {
             MarketplaceError::MarketplaceNotFound { .. }
+            | MarketplaceError::SourceChanged { .. }
             | MarketplaceError::InvalidMarketplaceFile { .. }
             | MarketplaceError::PluginNotFound { .. }
             | MarketplaceError::PluginNotAvailable { .. }
@@ -422,9 +423,7 @@ async fn load_plugin_app_summaries(
         Ok(connectors) => connectors,
         Err(err) => {
             warn!("failed to load app metadata for plugin/read: {err:#}");
-            connectors::list_cached_connector_directory(config)
-                .await
-                .unwrap_or_default()
+            Vec::new()
         }
     };
 

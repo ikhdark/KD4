@@ -18,8 +18,37 @@ pub(super) mod refresh;
 
 #[derive(Debug, Deserialize)]
 pub struct DirectoryListResponse {
+    #[serde(deserialize_with = "readable_apps")]
     apps: Vec<DirectoryApp>,
     next_token: Option<String>,
+}
+
+/// Decodes each row on its own, so that one unreadable app does not hide the others.
+fn readable_apps<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<DirectoryApp>, D::Error> {
+    let rows = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            serde_json::from_value(row)
+                .inspect_err(|err| tracing::warn!(error = %err, "skipping an unreadable connector directory row"))
+                .ok()
+        })
+        .collect())
+}
+
+/// The rows read so far. They outlive a listing that a limit or an error ends early.
+#[derive(Default)]
+pub(super) struct DirectoryRows {
+    public: Vec<DirectoryApp>,
+    workspace: Vec<DirectoryApp>,
+}
+
+impl DirectoryRows {
+    // Keep public-before-workspace precedence regardless of completion order.
+    pub(super) fn into_connectors(mut self) -> Vec<AppInfo> {
+        self.public.extend(self.workspace);
+        apps::directory_connectors(self.public)
+    }
 }
 
 /// Connector-directory response row; the directory spells its own keys in snake_case.
@@ -42,12 +71,14 @@ pub struct DirectoryApp {
 pub(super) async fn fetch_directory<F, Fut>(
     is_workspace_account: bool,
     fetch_page: &mut F,
-) -> anyhow::Result<Vec<AppInfo>>
+    rows: &StdMutex<DirectoryRows>,
+) -> anyhow::Result<()>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
 {
-    let apps = if is_workspace_account {
+    let add_public = |apps| lock_rows(rows).public.extend(apps);
+    if is_workspace_account {
         let workspace_page =
             fetch_page("/connectors/directory/list_workspace?external_logos=true".to_string());
         // Share only synchronous future construction, never a lock across await.
@@ -64,49 +95,55 @@ where
                 &mut &fetch_page,
                 "/connectors/directory/list_workspace",
                 workspace_page.await?,
+                |apps| lock_rows(rows).workspace.extend(apps),
             )
             .await
         };
         let mut public_fetch = &fetch_page;
-        let (mut apps, workspace_apps) = tokio::try_join!(
-            list_directory_connectors(&mut public_fetch),
+        tokio::try_join!(
+            list_directory_connectors(&mut public_fetch, add_public),
             workspace_listing
         )?;
-        // Keep public-before-workspace precedence regardless of completion order.
-        apps.extend(workspace_apps);
-        apps
+        Ok(())
     } else {
-        list_directory_connectors(fetch_page).await?
-    };
-    Ok(apps::directory_connectors(apps))
+        list_directory_connectors(fetch_page, add_public).await
+    }
 }
 
-async fn list_directory_connectors<F, Fut>(fetch_page: &mut F) -> anyhow::Result<Vec<DirectoryApp>>
+fn lock_rows(rows: &StdMutex<DirectoryRows>) -> std::sync::MutexGuard<'_, DirectoryRows> {
+    rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn list_directory_connectors<F, Fut>(
+    fetch_page: &mut F,
+    add_rows: impl Fn(Vec<DirectoryApp>),
+) -> anyhow::Result<()>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
 {
     let response = fetch_page("/connectors/directory/list?external_logos=true".to_string()).await?;
-    list_directory_pages(fetch_page, "/connectors/directory/list", response).await
+    list_directory_pages(fetch_page, "/connectors/directory/list", response, add_rows).await
 }
 
 async fn list_directory_pages<F, Fut>(
     fetch_page: &mut F,
     directory_path: &str,
     mut response: DirectoryListResponse,
-) -> anyhow::Result<Vec<DirectoryApp>>
+    add_rows: impl Fn(Vec<DirectoryApp>),
+) -> anyhow::Result<()>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
 {
-    let mut apps = Vec::new();
     let mut seen_tokens = HashSet::new();
     loop {
-        apps.extend(
+        add_rows(
             response
                 .apps
                 .into_iter()
-                .filter(|app| !is_hidden_directory_app(app)),
+                .filter(|app| !is_hidden_directory_app(app))
+                .collect(),
         );
         // Continuation tokens are opaque; only the absent or empty value ends listing.
         let Some(token) = response.next_token.filter(|token| !token.is_empty()) else {
@@ -122,7 +159,7 @@ where
         ))
         .await?;
     }
-    Ok(apps)
+    Ok(())
 }
 
 fn is_hidden_directory_app(app: &DirectoryApp) -> bool {

@@ -11,7 +11,10 @@ use super::SharedConnectorDirectory;
 use crate::AppInfo;
 use crate::account_snapshot::ChatgptAccountScope;
 
-pub const CONNECTORS_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// For a complete listing.
+pub(crate) const CONNECTORS_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// For an older or incomplete listing that stands in for one that failed.
+pub(crate) const FALLBACK_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
 struct CachedConnectorDirectory {
@@ -88,12 +91,13 @@ pub(crate) fn unexpired_directory_connectors_in_memory(
     None
 }
 
-pub(super) fn write_cached_directory_connectors_in_memory(
+pub(crate) fn write_cached_directory_connectors_in_memory(
     cache_key: ChatgptAccountScope,
     connectors: SharedConnectorDirectory,
+    ttl: Duration,
 ) {
     let entry = CachedConnectorDirectory {
-        expires_at: Instant::now() + CONNECTORS_CACHE_TTL,
+        expires_at: Instant::now() + ttl,
         connectors,
     };
     let evicted = {

@@ -19,18 +19,22 @@ use super::budget::DirectoryPageBudget;
 use super::budget::LISTING_TIMEOUT;
 use super::budget::LISTING_TIMED_OUT;
 use super::budget::page_budgets;
+use super::DirectoryRows;
 use super::fetch_directory;
 use super::cache::SharedConnectorDirectory;
+use super::cache::FALLBACK_CACHE_TTL;
 use super::cache::cache_directory_connectors;
+use super::cache::cached_directory_connectors_async;
 use super::cache::unexpired_directory_connectors_in_memory;
+use super::cache::write_cached_directory_connectors_in_memory;
 
 /// A callback failure shared by the callers of one directory refresh.
 #[derive(Clone)]
-pub struct DirectoryRefreshError(Arc<anyhow::Error>);
+struct DirectoryRefreshError(Arc<anyhow::Error>);
 
 impl DirectoryRefreshError {
     /// Access the original error, including its typed downcasts and contexts.
-    pub fn original(&self) -> &anyhow::Error {
+    fn original(&self) -> &anyhow::Error {
         &self.0
     }
 }
@@ -127,7 +131,9 @@ async fn wait_for_directory_refresh(
 }
 
 
-/// Lists and caches directory metadata for the scope in `cache_context`.
+/// Lists and caches directory metadata for the scope in `cache_context`. If a fresh
+/// listing fails, the last stored one for the same account stands in for a short
+/// time, and without one the rows that arrived before the failure.
 /// `fetch_page` must use the backend and authenticated identity represented by its key
 /// and charge each decoded body chunk before buffering it.
 pub async fn list_connector_directory<F, Fut>(
@@ -171,23 +177,42 @@ where
         let request = next_page().map(|page| fetch_page(path, page));
         async move { request?.await }
     };
+    let rows = StdMutex::new(DirectoryRows::default());
     let listing = fetch_directory(
         cache_context.cache_key.is_workspace_account,
         &mut bounded_fetch,
+        &rows,
     );
     let result = match timeout_at(deadline, listing).await {
         // Inline decoding and merging can finish in the poll that crossed the deadline.
         Ok(result) if Instant::now() < deadline => result,
         _ => Err(anyhow::anyhow!(LISTING_TIMED_OUT)),
     };
-    let connectors = match result {
-        Ok(connectors) => Arc::new(connectors),
-        Err(error) => {
+    let connectors = rows
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .into_connectors();
+    if let Err(error) = result {
+        let fallback = match cached_directory_connectors_async(cache_context.clone()).await {
+            Some(stored) => stored,
+            None => connectors,
+        };
+        if fallback.is_empty() {
             let error = DirectoryRefreshError(Arc::new(error));
             refresh.complete(Err(error.clone()));
             return Err(anyhow::Error::new(error));
         }
-    };
+        tracing::warn!(error = %format_args!("{error:#}"), "using an older or incomplete connector directory");
+        let fallback = Arc::new(fallback);
+        write_cached_directory_connectors_in_memory(
+            cache_context.cache_key,
+            Arc::clone(&fallback),
+            FALLBACK_CACHE_TTL,
+        );
+        refresh.complete(Ok(Arc::clone(&fallback)));
+        return Ok(fallback.as_ref().clone());
+    }
+    let connectors = Arc::new(connectors);
 
     // Enqueue before releasing refresh admission. The writer owns persistence
     // after this point, independently of the callers receiving this result.

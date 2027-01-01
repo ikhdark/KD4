@@ -29,7 +29,8 @@ use memory::cached_directory_connectors_in_memory;
 use memory::promote_disk_directory_connectors;
 pub(crate) use memory::unexpired_directory_connectors_in_memory;
 
-pub use memory::CONNECTORS_CACHE_TTL;
+pub(crate) use memory::FALLBACK_CACHE_TTL;
+pub(crate) use memory::write_cached_directory_connectors_in_memory;
 
 pub(crate) type SharedConnectorDirectory = Arc<Vec<AppInfo>>;
 
@@ -195,9 +196,10 @@ pub(crate) fn cache_directory_connectors(
     cache_context: ConnectorDirectoryCacheContext,
     connectors: SharedConnectorDirectory,
 ) {
-    memory::write_cached_directory_connectors_in_memory(
+    write_cached_directory_connectors_in_memory(
         cache_context.cache_key.clone(),
         Arc::clone(&connectors),
+        memory::CONNECTORS_CACHE_TTL,
     );
     schedule_directory_write(cache_context, connectors);
 }
