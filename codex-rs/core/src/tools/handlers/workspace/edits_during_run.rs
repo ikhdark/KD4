@@ -224,13 +224,13 @@ fn read_by_cargo(package: &Path, path: &Path) -> bool {
 }
 
 #[derive(PartialEq)]
-enum Current {
+pub(super) enum Current {
     Digest(String),
     Missing,
     Unknown,
 }
 
-fn current(path: &Path) -> Current {
+pub(super) fn current(path: &Path) -> Current {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.len() <= MAX_FILE_BYTES => std::fs::read(path)
             .map_or(Current::Unknown, |bytes| Current::Digest(crate::tool_history::sha256(&bytes))),

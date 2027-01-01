@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use codex_shell_command::launch::CommandClass;
 use codex_shell_command::launch::LaunchContents;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -34,8 +36,58 @@ pub(crate) struct Scope {
 static CHECKOUTS: LazyLock<Mutex<HashMap<Scope, Weak<Activity>>>> =
     LazyLock::new(Mutex::default);
 
+/// One build that a session of this runtime started.
+#[derive(Clone)]
+pub(crate) struct Build {
+    id: u64,
+    pub(crate) command: String,
+    /// The thread that the user works with, also for a build by one of its agents.
+    pub(crate) session: String,
+    pub(crate) started: Instant,
+}
+
+/// A build that is about to start, and the checkout that it reads.
+pub(crate) struct Launch {
+    scope: Scope,
+    command: String,
+    session: String,
+}
+
+impl Launch {
+    pub(crate) async fn of(
+        context: &UnifiedExecContext,
+        environment: &TurnEnvironment,
+        cwd: &Path,
+        contents: &LaunchContents,
+        command: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            scope: Scope::for_launch(context, environment, cwd, contents).await?,
+            command: crate::unified_exec::process_inventory::command_preview(command),
+            session: crate::session::candidate::root_thread(&context.session).await,
+        })
+    }
+
+    pub(super) fn started(self, process: &Arc<UnifiedExecProcess>) -> Registration {
+        static NEXT_BUILD: AtomicU64 = AtomicU64::new(0);
+        let Self { scope, command, session } = self;
+        let id = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
+        let build = Build { id, command, session, started: Instant::now() };
+        let mut index = CHECKOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        index.retain(|_, activity| activity.strong_count() != 0);
+        let entry = index.entry(scope).or_default();
+        let activity = entry.upgrade().unwrap_or_else(|| {
+            let activity = Arc::new(Activity(watch::Sender::new(Builds::default())));
+            *entry = Arc::downgrade(&activity);
+            activity
+        });
+        activity.0.send_modify(|builds| builds.active.push(build));
+        Registration { activity, process: Arc::downgrade(process), id }
+    }
+}
+
 impl Scope {
-    pub(crate) async fn for_launch(
+    async fn for_launch(
         context: &UnifiedExecContext,
         environment: &TurnEnvironment,
         cwd: &Path,
@@ -80,23 +132,22 @@ impl Scope {
         })
     }
 
-    pub(super) fn started(self, process: &Arc<UnifiedExecProcess>) -> Registration {
-        let mut index = CHECKOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        index.retain(|_, activity| activity.strong_count() != 0);
-        let entry = index.entry(self).or_default();
-        let activity = entry.upgrade().unwrap_or_else(|| {
-            let activity = Arc::new(Activity(watch::Sender::new(Builds::default())));
-            *entry = Arc::downgrade(&activity);
-            activity
-        });
-        activity.0.send_modify(|builds| builds.active += 1);
-        Registration { activity, process: Arc::downgrade(process) }
+    fn activity(&self) -> Option<Arc<Activity>> {
+        CHECKOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(self).and_then(Weak::upgrade)
     }
 
-    pub(crate) async fn observe(&self, wait: bool) -> BuildStatus {
-        let activity = CHECKOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(self).and_then(Weak::upgrade);
-        let Some(activity) = activity else {
+    /// The state of the tracked builds and those that run, in the order of their start.
+    pub(crate) fn now(&self) -> (BuildStatus, Vec<Build>) {
+        self.activity().map_or_else(
+            || (BuildStatus::Unknown, Vec::new()),
+            |activity| { let builds = activity.0.borrow(); (builds.status(), builds.active.clone()) },
+        )
+    }
+
+    /// Returns when no tracked build runs.
+    pub(crate) async fn released(&self) -> BuildStatus {
+        let Some(activity) = self.activity() else {
             return BuildStatus::Unknown;
         };
         // Subscribe before inspecting the current value. An overlapping build
@@ -104,7 +155,7 @@ impl Scope {
         let mut changes = activity.0.subscribe();
         loop {
             let status = changes.borrow_and_update().status();
-            if !wait || status != BuildStatus::Busy {
+            if status != BuildStatus::Busy {
                 return status;
             }
             if changes.changed().await.is_err() {
@@ -116,13 +167,13 @@ impl Scope {
 
 #[derive(Default)]
 struct Builds {
-    active: usize,
+    active: Vec<Build>,
     uncertain: bool,
 }
 
 impl Builds {
     fn status(&self) -> BuildStatus {
-        if self.active != 0 {
+        if !self.active.is_empty() {
             BuildStatus::Busy
         } else if self.uncertain {
             BuildStatus::Unknown
@@ -139,6 +190,7 @@ pub(crate) struct Activity(watch::Sender<Builds>);
 pub(crate) struct Registration {
     pub(crate) activity: Arc<Activity>,
     process: Weak<UnifiedExecProcess>,
+    id: u64,
 }
 
 impl Drop for Registration {
@@ -147,7 +199,7 @@ impl Drop for Registration {
             process.observed_state().observation_status() == ObservationStatus::Exited
         });
         self.activity.0.send_modify(|builds| {
-            builds.active -= 1;
+            builds.active.retain(|build| build.id != self.id);
             builds.uncertain |= !released;
         });
     }

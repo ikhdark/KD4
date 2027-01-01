@@ -88,7 +88,7 @@ impl UnifiedExecProcessManager {
         &self,
         mut request: ExecCommandRequest,
         mut process_id_reservation: ProcessIdReservation,
-        build_scope: Option<checkout_build::Scope>,
+        build: Option<checkout_build::Launch>,
         context: &UnifiedExecContext,
         cancellation_token: &CancellationToken,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
@@ -123,7 +123,7 @@ impl UnifiedExecProcessManager {
             result = self.exec_command_inner(
                 &mut request,
                 &mut process_id_reservation,
-                build_scope,
+                build,
                 context,
                 &mut registration,
             ) => result,
@@ -227,7 +227,7 @@ impl UnifiedExecProcessManager {
         &self,
         request: &mut ExecCommandRequest,
         process_id_reservation: &mut ProcessIdReservation,
-        build_scope: Option<checkout_build::Scope>,
+        build: Option<checkout_build::Launch>,
         context: &UnifiedExecContext,
         registration: &mut PendingProcessRegistration,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
@@ -243,7 +243,7 @@ impl UnifiedExecProcessManager {
             .await;
 
         let (process, search_scope) = launch?;
-        let build = build_scope.map(|scope| scope.started(&process));
+        let build = build.map(|build| build.started(&process));
         process.set_stdin_enabled(request.tty || request.pipe_stdin);
         process.set_checks(request.checks.clone());
         let _ = process.environment.set(request.turn_environment.clone());

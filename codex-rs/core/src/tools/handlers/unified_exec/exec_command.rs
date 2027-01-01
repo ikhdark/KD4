@@ -31,8 +31,10 @@ use super::ExecCommandArgs;
 use super::ExecCommandEnvironmentArgs;
 use super::post_unified_exec_tool_use_payload;
 use crate::tools::handlers::workspace::edits_during_run;
+use crate::tools::handlers::workspace::failed_on_others;
 
 mod attempt_identity;
+mod build_listing;
 mod diagnostics;
 mod hook_input;
 mod launch_analysis;
@@ -268,9 +270,13 @@ impl ExecCommandHandler {
                 &session, &call_id, &contents, &command, site.native_cwd.as_path(), &effective_environment,
             );
         }
-        let build_scope = crate::unified_exec::process_manager::checkout_build::Scope::for_launch(
-            &context, &site.turn_environment, site.native_cwd.as_path(), &contents,
+        let build = crate::unified_exec::process_manager::checkout_build::Launch::of(
+            &context, &site.turn_environment, site.native_cwd.as_path(), &contents, &hook_command,
         ).await;
+        if let Some(notice) = build_listing::notice(&session, &turn, &site.turn_environment, &hook_command).await {
+            super::append_notice(&mut repair_notice, "\n", notice);
+        }
+        failed_on_others::launching(&session, &call_id, &hook_command, site.native_cwd.as_path(), &contents);
         if let Some(checks) = checks.as_ref().filter(|checks| checks.has_checks()) {
             crate::tools::check_history::launching(&session, turn.config.codex_home.as_path(), crate::tools::check_history::Launching {
                 call_id: &call_id,
@@ -315,7 +321,7 @@ impl ExecCommandHandler {
                     prefix_rule,
                 },
                 process_id_reservation,
-                build_scope,
+                build,
                 &context,
                 &cancellation_token,
             )

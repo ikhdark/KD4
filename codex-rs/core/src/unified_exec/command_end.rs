@@ -173,6 +173,10 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     crate::tools::source_graph::command_ended(
         &session_ref, &command, &cwd, exit_code.filter(|_| process_exited && shutdown.is_none()), &snapshot.aggregated_output,
     );
+    let failed = eligible && expected_case.is_none() && exit_code.is_some_and(|code| code != 0);
+    crate::tools::handlers::workspace::failed_on_others::ended(
+        &session_ref, &call_id, failed.then_some(snapshot.aggregated_output.as_slice()),
+    ).await;
     let observed = match &source {
         ToolCallSource::CodeMode { cell_id, .. } => ledger
             .is_some_and(|ledger| ledger.capture(cell_id, &call_id, process.launch_observed_at, || {

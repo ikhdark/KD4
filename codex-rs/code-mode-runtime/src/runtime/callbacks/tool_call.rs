@@ -199,7 +199,11 @@ fn tool_timeout_default(
             return 0;
         }
         if semantic_name.name == "wait_processes"
-            && let Some(timeout_ms) = input.and_then(|input| input["timeout_ms"].as_u64())
+            && let Some(timeout_ms) = input.and_then(|input| {
+                let waits_for_edits = input.get("checkout_edits").is_some();
+                input["timeout_ms"].as_u64()
+                    .or(waits_for_edits.then_some(codex_code_mode_protocol::CHECKOUT_EDITS_TIMEOUT_MS))
+            })
         {
             return codex_code_mode_protocol::tool_owned_timeout_with_grace(timeout_ms);
         }

@@ -69,13 +69,16 @@ async fn open(home: &Path) -> sqlx::Result<SqlitePool> {
     Ok(db)
 }
 
+/// How long after an edit the work that it belongs to can still be going on.
+pub(super) const IN_PROGRESS: Duration = Duration::from_secs(15 * 60);
+
 // Older builds stored the whole texts of a file before its stamp and endpoint, up to tens of
 // megabytes a row, and SQLite reads through them to reach either. No row below the newest edit that
 // is an hour too old is asked for its stamp. The hour keeps edits from before a clock was set back.
 async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
     let mut events = Vec::new();
-    for r in sqlx::query("SELECT owner,parent,turn,pre,post FROM mutations WHERE path=? AND owner<>? AND stamp>=unixepoch()-900 AND seq>max(coalesce((SELECT max(seq) FROM mutations WHERE path=? AND owner=?),0),coalesce((SELECT seq FROM mutations WHERE stamp<unixepoch()-4500 ORDER BY seq DESC LIMIT 1),0)) ORDER BY seq DESC LIMIT 8")
-        .bind(path).bind(owner).bind(path).bind(owner).fetch_all(db).await?{
+    for r in sqlx::query("SELECT owner,parent,turn,pre,post FROM mutations WHERE path=? AND owner<>? AND stamp>=unixepoch()-? AND seq>max(coalesce((SELECT max(seq) FROM mutations WHERE path=? AND owner=?),0),coalesce((SELECT seq FROM mutations WHERE stamp<unixepoch()-4500 ORDER BY seq DESC LIMIT 1),0)) ORDER BY seq DESC LIMIT 8")
+        .bind(path).bind(owner).bind(IN_PROGRESS.as_secs().cast_signed()).bind(path).bind(owner).fetch_all(db).await?{
         let parent:Option<String>=r.get(1);
         events.push(json!({"session":r.get::<String,_>(0),"parent":parent,"relation":if parent.as_deref()==Some(owner){"child"}else{"sibling"},"turn":r.get::<String,_>(2),"pre":r.get::<Option<String>,_>(3),"post":r.get::<Option<String>,_>(4)}));
     }
@@ -165,6 +168,46 @@ pub(super) async fn before_own_edits(home: &Path, thread: &str) -> Option<i64> {
     .ok()?
 }
 
+/// One recorded edit, with everything that tells whose it is.
+#[derive(Debug)]
+pub(super) struct Recent {
+    pub(super) key: String,
+    pub(super) path: PathBuf,
+    /// The thread that made it.
+    pub(super) owner: String,
+    /// The thread that the user works with, also for an edit by one of its agents.
+    pub(super) session: String,
+    pub(super) content: Content,
+    /// It can be up to `STAMP_STEP` younger.
+    pub(super) at: SystemTime,
+}
+
+/// The edits since then, newest first. `None` if the record cannot be read.
+pub(super) async fn recent(home: &Path, since: SystemTime) -> Option<Vec<Recent>> {
+    if !tokio::fs::try_exists(location(home)).await.ok()? {
+        return Some(Vec::new());
+    }
+    let since = since.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs().cast_signed();
+    let db = reader(home).await?;
+    // Times have no index. Edits are recorded in their order, so stop at the first older one.
+    let mut rows = sqlx::query_as::<_, (String, Option<String>, String, Option<String>, Content, i64)>(
+        "SELECT path,endpoint,owner,parent,post,stamp FROM mutations ORDER BY seq DESC",
+    )
+    .fetch(&db);
+    let mut edits = Vec::new();
+    while let Some((key, endpoint, owner, parent, content, stamp)) = rows.try_next().await.ok()? {
+        if stamp < since {
+            break;
+        }
+        let path = endpoint.and_then(|uri| PathUri::parse(&uri).ok()?.to_abs_path().ok());
+        edits.extend(path.map(|path| Recent {
+            key, path: path.to_path_buf(), session: parent.unwrap_or_else(|| owner.clone()), owner,
+            content, at: time(stamp),
+        }));
+    }
+    Some(edits)
+}
+
 /// The hash of a file's content. None where there is no file.
 pub(crate) type Content = Option<String>;
 
@@ -172,7 +215,7 @@ pub(crate) type Content = Option<String>;
 const MAX_CHAIN: i64 = 64;
 const CHAIN_LIMIT: Duration = Duration::from_secs(1);
 /// The record counts whole seconds, so an edit can be this much younger than its time says.
-const STAMP_STEP: Duration = Duration::from_secs(1);
+pub(super) const STAMP_STEP: Duration = Duration::from_secs(1);
 
 /// The last edit of a file, as the session that made it knows it itself.
 #[derive(Debug)]

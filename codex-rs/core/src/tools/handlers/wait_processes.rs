@@ -1,11 +1,14 @@
-//! Observes owned process groups or this checkout's managed build lifetimes.
+//! Observes owned process groups, or the builds and edits of all sessions in this checkout.
 
 mod checkout_build;
+mod checkout_edits;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use codex_code_mode::CHECKOUT_EDITS_TIMEOUT_MS;
 use codex_code_mode::command_outcome::{GroupWaitMode as Mode, GroupWaitStatus as WaitStatus};
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
@@ -48,7 +51,7 @@ const WAIT_PROCESSES_SUCCEEDED_DESCRIPTION: &str =
     "Null for a stopped process, and for exit 1 of a search or comparison until its output is collected.";
 
 fn wait_processes_timeout_description() -> String {
-    format!("Total group wait budget; default {DEFAULT_TIMEOUT_MS}, maximum {MAX_BACKGROUND_TERMINAL_TIMEOUT_MS} milliseconds.")
+    format!("Total wait budget; default {DEFAULT_TIMEOUT_MS}, for checkout_edits {CHECKOUT_EDITS_TIMEOUT_MS}, maximum {MAX_BACKGROUND_TERMINAL_TIMEOUT_MS} milliseconds.")
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -72,8 +75,13 @@ struct Arguments {
     processes: Option<Vec<ProcessHandle>>,
     mode: Option<Mode>,
     checkout_build: Option<checkout_build::Request>,
+    checkout_edits: Option<checkout_edits::Request>,
+    paths: Option<Vec<PathBuf>>,
     timeout_ms: Option<u64>,
 }
+
+const CHECKOUT_EXCLUSIVE: &str =
+    "checkout_build and checkout_edits cannot be combined with each other, processes or mode, and paths belongs to checkout_edits.";
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -141,7 +149,9 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
         };
         ToolSpec::Function(ResponsesApiTool {
             name: "wait_processes".into(),
-            description: format!("{} {WAIT_PROCESSES_DESCRIPTION}", checkout_build::DESCRIPTION),
+            description: format!(
+                "{} {} {WAIT_PROCESSES_DESCRIPTION}", checkout_build::DESCRIPTION, checkout_edits::DESCRIPTION,
+            ),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::one_of(vec![JsonSchema::object(BTreeMap::from([
@@ -156,18 +166,23 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 }),
                 ("timeout_ms".into(), timeout.clone()),
             ]), Some(vec!["processes".into()]), Some(false.into())),
-                checkout_build::parameters(timeout),
+                checkout_build::parameters(timeout.clone()),
+                checkout_edits::parameters(timeout),
             ], None),
             output_schema: Some(json!({
                 "type": "object",
                 "required": ["status", "elapsed_ms"],
                 "oneOf": [
                     {"required": ["mode", "outcomes"]},
-                    {"required": ["checkout_build"]}
+                    {"required": ["checkout_build", "builds"]},
+                    {"required": ["checkout_edits", "others"]}
                 ],
                 "properties": {
                     "mode": {"enum": Mode::ALL},
                     "checkout_build": {"enum": checkout_build::BuildStatus::ALL},
+                    "builds": {"type": "array", "items": {"type": "object"}},
+                    "checkout_edits": {"enum": checkout_edits::EditStatus::ALL},
+                    "others": {"type": "array", "items": {"type": "object"}},
                     "status": {"enum": WaitStatus::ALL},
                     "elapsed_ms": {"type": "integer", "minimum": 0},
                     "outcomes": {"type": "array", "items": {
@@ -199,7 +214,8 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 return Err(refuse(function_arguments_required("manage_process/wait")));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+            let default = if args.checkout_edits.is_some() { CHECKOUT_EDITS_TIMEOUT_MS } else { DEFAULT_TIMEOUT_MS };
+            let timeout_ms = args.timeout_ms.unwrap_or(default);
             if !(1..=MAX_BACKGROUND_TERMINAL_TIMEOUT_MS).contains(&timeout_ms) {
                 return Err(refuse(wait_processes_timeout_description()));
             }
@@ -212,19 +228,29 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             } else {
                 WaitStatus::TimedOut
             };
+            let observes_processes = args.processes.is_some() || args.mode.is_some();
+            let observes_builds = args.checkout_build.is_some();
+            if (observes_builds && (observes_processes || args.checkout_edits.is_some()))
+                || (args.checkout_edits.is_some() && observes_processes)
+                || (args.paths.is_some() && args.checkout_edits.is_none())
+            {
+                return Err(refuse(CHECKOUT_EXCLUSIVE.into()));
+            }
             if let Some(request) = args.checkout_build {
-                if args.processes.is_some() || args.mode.is_some() {
-                    return Err(refuse(checkout_build::EXCLUSIVE.into()));
-                }
                 return Ok(checkout_build::observe(
                     &invocation, request, started, deadline, timeout_status,
                 ).await);
+            }
+            if let Some(request) = args.checkout_edits {
+                return checkout_edits::observe(
+                    &invocation, request, args.paths.unwrap_or_default(), started, deadline, timeout_status,
+                ).await.map_err(refuse);
             }
             let processes = args.processes.unwrap_or_default();
             let mode = args.mode.unwrap_or_default();
             if processes.is_empty() || processes.len() > MAX_UNIFIED_EXEC_PROCESSES {
                 return Err(refuse(format!(
-                    "manage_process/wait requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles or checkout_build"
+                    "manage_process/wait requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles, checkout_build or checkout_edits"
                 )));
             }
             let mut ids = HashSet::new();

@@ -14,4 +14,6 @@ pub(super) use ledger::record;
 
 pub(crate) mod changed_while_away;
 pub(crate) mod edits_during_run;
+pub(crate) mod failed_on_others;
 mod ledger;
+pub(crate) mod other_sessions;

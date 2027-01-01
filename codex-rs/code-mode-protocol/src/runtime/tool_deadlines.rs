@@ -12,6 +12,10 @@ pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
 /// `{timeout_ms}` override.
 pub const MAX_TOOL_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 
+/// How long a wait for others to stop editing the checkout lasts if the caller names no limit. They
+/// must be quiet for longer than the default deadline of a nested call.
+pub const CHECKOUT_EDITS_TIMEOUT_MS: u64 = 300_000;
+
 /// Leave dispatch/transport time around a deadline owned by the invoked tool.
 pub const NESTED_TOOL_TIMEOUT_GRACE_MS: u64 = 15_000;
 

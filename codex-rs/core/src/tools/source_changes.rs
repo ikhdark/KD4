@@ -109,15 +109,22 @@ pub(crate) async fn reconcile(
     step: &StepContext,
 ) -> Vec<ResponseItem> {
     use crate::tools::handlers::workspace::edits_during_run::settle_ended;
+    use crate::tools::handlers::workspace::failed_on_others::take_notice;
     // Any optional excerpt work shares the original sweep deadline.
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut samples = Vec::new();
-    let (runs, mut shell, unresolved) = tokio::join!(
+    let (mut runs, mut shell, unresolved, failed) = tokio::join!(
         settle_ended(session, &step.turn, step.environments.primary()),
         shell_changes(&step.turn, deadline, &mut samples),
         crate::tools::source_graph::take_notice(session),
+        take_notice(session, &step.turn),
     );
     let mut notices = Vec::from_iter(unresolved);
+    if let Some(notice) = failed {
+        runs.missed.retain(|row| !row["call_id"].as_str().zip(row["path"].as_str())
+            .is_some_and(|(call_id, path)| notice.covers(call_id, path)));
+        notices.push(AdditionalContextUserFragment::runtime_notice("failed_on_others", &notice.value.to_string()));
+    }
     if !runs.missed.is_empty() {
         let (notice, delivered) = pack(runs.missed, Origin::DuringRun(step), deadline, &mut samples).await;
         // Don't discard shell observations for omitted entries, or confuse

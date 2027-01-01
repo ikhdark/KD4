@@ -255,7 +255,7 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
 }
 
 /// The thread by which the shared record of edits knows this session and its agents.
-async fn root_thread(session: &Session) -> String {
+pub(crate) async fn root_thread(session: &Session) -> String {
     let root = session.services.agent_control.root_session_for_permissions(session.thread_id).await;
     root.as_deref().unwrap_or(session).thread_id.to_string()
 }

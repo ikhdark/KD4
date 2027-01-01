@@ -8,6 +8,7 @@ pub mod command_preflight;
 pub mod command_search;
 pub mod command_shape;
 mod command_syntax;
+pub mod error_locations;
 pub mod failure;
 pub mod git_dirs;
 pub mod launch;

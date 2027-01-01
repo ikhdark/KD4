@@ -69,6 +69,7 @@ pub use response::SourceFrame;
 pub use runtime::CodeModeNestedToolCall;
 pub use runtime::DEFAULT_EXEC_YIELD_TIME_MS;
 pub use runtime::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+pub use runtime::CHECKOUT_EDITS_TIMEOUT_MS;
 pub use runtime::DEFAULT_TOOL_TIMEOUT_MS;
 pub use runtime::ExecuteRequest;
 pub use runtime::MAX_NESTED_COMMAND_OUTPUT_TOKENS;
