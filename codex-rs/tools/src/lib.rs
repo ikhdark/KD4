@@ -30,6 +30,7 @@ pub use code_mode::code_mode_tool_definition_for_spec;
 pub use code_mode::code_mode_tool_search_output_schema;
 pub use code_mode::code_mode_tool_search_result;
 pub use code_mode::collect_code_mode_tool_definitions_with_input_schemas;
+pub use codex_code_mode_protocol::function_parameters;
 pub use codex_extension_items::ExtensionItem;
 pub use codex_protocol::ToolName;
 pub use dynamic_tool::DynamicToolRegistrationValidator;

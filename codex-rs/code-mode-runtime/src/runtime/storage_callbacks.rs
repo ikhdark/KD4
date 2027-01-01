@@ -10,6 +10,7 @@ use super::MAX_SESSION_STORED_VALUE_BYTES;
 use super::MAX_SESSION_STORED_VALUES;
 use super::RuntimeState;
 use super::StoredValue;
+use super::stored_functions;
 use super::stored_value_entry_bytes;
 use super::stored_value_limit_message;
 use super::stored_values::STORAGE_LIMIT_ADVICE;
@@ -72,7 +73,26 @@ pub(super) fn store_callback(
         return;
     };
     let value = args.get(1);
-    let serialized = match super::value::v8_value_to_json_with_limit(scope, value, max_bytes) {
+    let function = match stored_functions::capture(scope, &key, value, max_bytes) {
+        stored_functions::Captured::Data => None,
+        stored_functions::Captured::Source(source) => Some(serde_json::Value::String(source)),
+        stored_functions::Captured::Refused(reason) => {
+            throw_type_error(scope, &format!("Unable to store {key:?}: {reason}"));
+            return;
+        }
+        stored_functions::Captured::TooLarge => {
+            reject_value_limit(scope, &format!(
+                "The function source did not fit the {max_bytes}-byte serialization allowance (replacement credit included)."
+            ));
+            return;
+        }
+    };
+    let is_function = function.is_some();
+    let converted = match function {
+        Some(source) => Ok(Some(source)),
+        None => super::value::v8_value_to_json_with_limit(scope, value, max_bytes),
+    };
+    let serialized = match converted {
         Ok(Some(value)) => value,
         Ok(None) => {
             let kind = value.type_of(scope).to_rust_string_lossy(scope);
@@ -93,8 +113,11 @@ pub(super) fn store_callback(
             return;
         }
     };
-    let (presentation, required) =
-        super::output_projection::capture_stored_presentation(scope, value).unwrap_or_default();
+    let (presentation, required) = if is_function {
+        (Some(stored_functions::record()), true)
+    } else {
+        super::output_projection::capture_stored_presentation(scope, value).unwrap_or_default()
+    };
     if required && presentation.is_none() {
         reject_value_limit(scope, REQUIRED_EVIDENCE_TOO_LARGE);
         return;
@@ -241,6 +264,14 @@ pub(super) fn load_callback(
         retval.set(v8::undefined(scope).into());
         return;
     };
+    if let Some(source) = value.function_source() {
+        match stored_functions::compile(scope, &key, &source) {
+            Some(function) => retval.set(function),
+            None if scope.is_execution_terminating() => {}
+            None => throw_type_error(scope, "failed to load stored function"),
+        }
+        return;
+    }
     let presentation = value.presentation.clone();
     let Some(value) = value
         .serialized

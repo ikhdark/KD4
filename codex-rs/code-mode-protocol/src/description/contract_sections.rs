@@ -32,6 +32,11 @@ pub(super) fn exceeds_whole_contract(bytes: usize) -> bool {
     bytes > WHOLE_CONTRACT_BYTES
 }
 
+/// A longer section is delivered in numbered parts.
+pub(super) fn exceeds_section(bytes: usize) -> bool {
+    bytes > SECTION_BYTES
+}
+
 /// Authored or provider text must not be able to forge a section boundary.
 pub(super) fn sanitize_contract_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains(SECTION_SEPARATOR) {

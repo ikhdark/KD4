@@ -118,6 +118,11 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         BTreeMap::new()
     }
 
+    /// The declared result schema of each routed operation, for its contract section.
+    fn operation_results(&self) -> BTreeMap<String, Value> {
+        BTreeMap::new()
+    }
+
     /// Resolve a structured request to its executable operation before hooks
     /// and command authorization inspect it. The target must be registered.
     fn prepare_invocation<'a>(

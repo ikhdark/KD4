@@ -216,6 +216,15 @@ pub(super) fn send_result(
             ));
         }
     }
+    // Name the field that was missing, unless a missing stored key already explains it.
+    if let Some(error) = error_text.as_mut()
+        && !error.contains(value::HELPER_MARKER)
+        && !error.contains(CHECK_STORED_KEYS)
+        && let Some(state) = scope.get_slot::<RuntimeState>()
+        && let Some(hint) = super::result_shapes::explain(state, error.strip_prefix(UNHANDLED_REJECTION).unwrap_or(error))
+    {
+        error.push_str(&hint);
+    }
     if let Some(error) = error_text.as_mut()
         && !error.contains(value::HELPER_MARKER)
         && let Some(state) = scope.get_slot::<RuntimeState>()

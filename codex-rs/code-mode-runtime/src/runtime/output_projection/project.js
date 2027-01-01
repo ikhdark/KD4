@@ -34,6 +34,7 @@ return function project(value, original, projected, sourceFragments) {
         registerSourceRows(value, root, value.results);
       return;
     }
+    if (arguments.length === 2 && original === 'function_source') return functionSource(value);
     // Only the native store/load callbacks can export/import this metadata.
     // Keep a small edit recipe, not a second copy of source text. Arbitrary
     // lookalike JSON never gains tool provenance.

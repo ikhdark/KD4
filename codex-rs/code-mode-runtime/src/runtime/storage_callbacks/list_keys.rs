@@ -113,12 +113,17 @@ pub(in crate::runtime) fn list_keys_callback(
         } else {
             EntryState::Committed
         };
-        let entry = serde_json::json!({
+        let mut entry = serde_json::json!({
             "type": value.value_type,
             "state": status,
             "producer_cell": value.producer_cell,
             "sources": value.sources,
         });
+        if let Some(parameters) = value.function_source()
+            .and_then(|source| codex_code_mode_protocol::function_parameters(&source))
+        {
+            entry["parameters"] = parameters.into();
+        }
         (value.bytes, entry)
     }).unzip();
     let result = serde_json::json!({

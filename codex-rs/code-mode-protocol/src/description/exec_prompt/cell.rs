@@ -22,6 +22,8 @@ pub(super) const FAILURES: &str = r#"- A native failure carries `tool_failure` (
 pub(super) const STATE: &str = concat!(
     "- JS bindings reset per exec. ",
     "store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 16 MiB. ",
+    "They keep functions too: store(\"grep\", async (path, re) => {...}) once, then await load(\"grep\")(path, /x/) in later cells. ",
+    "A stored function keeps its own source, not outer variables; pass those or load() them inside. ",
     "Reuse a key when its value is superseded; deleteStored(key) frees a key. ",
     "listKeys() returns {keys,entries,entry_bytes,usage,next_after}; page with listKeys({after: page.next_after}) until null. ",
     "Aligned entries distinguish committed values from this cell's staged writes. ",
@@ -79,6 +81,13 @@ const PERSIST: &str = concat!(
     "Live JS closures and processes are not stored. Check notices and listKeys() before relying on restored state. ",
     "No option is needed for this. A first line // @exec: {\"persist\": false} starts no saved snapshot in that cell; one already active is still written.",
 );
+const STORED_FUNCTIONS: &str = concat!(
+    "store(key, fn) keeps the source of an arrow function or function expression and load(key) returns it as a strict function; no string escaping and no eval. ",
+    "It can use the cell globals (tools, text, load, read_files, ...) and other stored functions through load(). ",
+    "Variables of the cell that stored it are gone: pass them as arguments or store them as values. Methods, classes and bound functions are refused. ",
+    "Errors name the function and the position inside it as store:key:line:column. listKeys() entries of type function give its parameters. ",
+    "It persists like other values and is called under the permissions of the cell that loads it.",
+);
 const STATE_BOUNDARY: &str = concat!(
     "Store compact exact identities, not replay instructions. ",
     "See persist for durability and restart.",
@@ -99,6 +108,7 @@ pub(super) fn cell_state() -> serde_json::Value {
             "An uncaught quota error rolls back staged keys, not completed tools. ",
             "On bulk failure, read_rows describes compact array entries in nested_result_recovery_directory; object entries keep their original shape."
         ),
+        "functions": STORED_FUNCTIONS,
         "integers": "Native JSON results hold integers outside JavaScript's safe range as BigInt, which does not mix with Number in arithmetic. JSON.stringify writes their exact digits (not with a property-list replacer); JSON.parse of that text rounds them. text(result) shows them as {\"$bigint\":\"...\"}.",
         "persist": PERSIST,
         "settlement": concat!(

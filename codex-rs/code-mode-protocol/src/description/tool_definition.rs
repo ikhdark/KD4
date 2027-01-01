@@ -43,6 +43,10 @@ impl ToolDefinition {
     /// Private post-render annotation carried inside the schema
     /// slot. Its value is the exact plain name attested by the registry.
     pub const NATIVE_OWNER_KEY: &'static str = "x-codex-native-owner-v1";
+
+    /// Pre-render annotation of a native group's input schema: the result schema of
+    /// each operation, every one its own reference root. Rendering removes it.
+    pub const OPERATION_RESULTS_KEY: &'static str = "x-codex-operation-results-v1";
 }
 
 pub fn is_code_mode_nested_tool(tool_name: &str) -> bool {

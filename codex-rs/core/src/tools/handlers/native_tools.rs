@@ -230,6 +230,8 @@ struct NativeToolGroup {
     name: ToolName,
     spec: ToolSpec,
     code_mode_schema: Value,
+    /// Each operation's own declared result, which the merged output schema cannot attribute.
+    results: BTreeMap<String, Value>,
     operations: BTreeMap<String, (ToolName, Arc<dyn CoreToolRuntime>)>,
     parallel: bool,
 }
@@ -246,6 +248,7 @@ impl NativeToolGroup {
         let mut direct = Vec::new();
         let mut nested = Vec::new();
         let mut outputs = Vec::new();
+        let mut results = BTreeMap::new();
         let mut operations = BTreeMap::new();
         let mut parallel = true;
         let mut namespace_description: &str = "";
@@ -288,7 +291,9 @@ impl NativeToolGroup {
                 tool.effective_input_schema()?.clone(),
             ));
             if let Some(schema) = &function.output_schema {
-                outputs.push(schema.to_value());
+                let schema = schema.to_value();
+                results.insert(operation.to_string(), schema.clone());
+                outputs.push(schema);
             }
         }
         let function = ResponsesApiTool {
@@ -319,6 +324,7 @@ impl NativeToolGroup {
             name,
             spec,
             code_mode_schema: group_schema(nested)?,
+            results,
             operations,
             parallel,
         })
@@ -354,6 +360,10 @@ impl CoreToolRuntime for NativeToolGroup {
 
     fn code_mode_input_schema(&self) -> Option<Value> {
         Some(self.code_mode_schema.clone())
+    }
+
+    fn operation_results(&self) -> BTreeMap<String, Value> {
+        self.results.clone()
     }
 
     fn resolve_call(

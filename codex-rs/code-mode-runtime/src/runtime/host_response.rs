@@ -36,6 +36,11 @@ pub(in crate::runtime) fn resolve_tool_response(
     {
         crate::runtime::own_edits::note_own_patch(state, &tool_name, result);
     }
+    if let Some(result) = response.as_ref().ok().or(completed_result.as_ref())
+        && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+    {
+        state.result_shapes.observe(&tool_name, result);
+    }
     let transport_success = response.is_ok();
     let completed_after_deadline = completed_result.is_some();
     tracing::info!(

@@ -115,7 +115,14 @@ fn build_code_mode_executors(
 
         let spec = executor.spec().clone();
         if let Some(schema) = executor.effective_input_schema() {
-            canonical_input_schemas.insert(executor.tool_name().clone(), schema.clone());
+            let mut schema = schema.clone();
+            // Only the lazy contract renderer reads this. Validators and direct
+            // specs keep the schema without it.
+            let results = executor.runtime().operation_results();
+            if !results.is_empty() && schema.is_object() {
+                schema[codex_code_mode::ToolDefinition::OPERATION_RESULTS_KEY] = serde_json::json!(results);
+            }
+            canonical_input_schemas.insert(executor.tool_name().clone(), schema);
         }
         effective_contract_revisions.insert(
             executor.tool_name().clone(),

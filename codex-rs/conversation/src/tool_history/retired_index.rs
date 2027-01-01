@@ -246,19 +246,20 @@ fn source_heading(line: &str) -> Option<(&str, &str)> {
 
 /// Literal keys of retired `store` calls, newest first, without those a later
 /// script names while deleting. One more than is shown says that there are more.
+/// A stored function shows its parameters, because its definition is retired too.
 fn stored_keys(items: &[ResponseItem], retired: &BTreeSet<&str>) -> Vec<String> {
-    let mut keys = Vec::<String>::new();
+    let mut keys = Vec::<(&str, Option<String>)>::new();
     let mut deleting = Vec::<&str>::new();
     for item in items.iter().rev() {
         let Some(script) = tool_argument_text(item) else { continue };
         if item_call_id(item).is_some_and(|call_id| retired.contains(call_id)) {
-            for key in literal_store_keys(script) {
+            for (key, value) in literal_store_keys(script) {
                 let quoted = [format!("\"{key}\""), format!("'{key}'")];
                 if keys.len() <= MAX_STORED_KEYS
-                    && !keys.iter().any(|known| known == key)
+                    && !keys.iter().any(|(known, _)| *known == key)
                     && !deleting.iter().any(|script| quoted.iter().any(|name| script.contains(name.as_str())))
                 {
-                    keys.push(key.to_owned());
+                    keys.push((key, codex_tools::function_parameters(value)));
                 }
             }
         }
@@ -266,10 +267,13 @@ fn stored_keys(items: &[ResponseItem], retired: &BTreeSet<&str>) -> Vec<String> 
             deleting.push(script);
         }
     }
-    keys
+    keys.into_iter()
+        .map(|(key, parameters)| format!("{key}{}", parameters.unwrap_or_default()))
+        .collect()
 }
 
-fn literal_store_keys(script: &str) -> impl Iterator<Item = &str> {
+/// Each literal key with the script text of its value and everything after it.
+fn literal_store_keys(script: &str) -> impl Iterator<Item = (&str, &str)> {
     script.match_indices("store(").filter_map(|(start, call)| {
         let before = script[..start].bytes().next_back();
         if before.is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.')) {
@@ -279,7 +283,7 @@ fn literal_store_keys(script: &str) -> impl Iterator<Item = &str> {
         let quote = rest.chars().next().filter(|quote| matches!(quote, '"' | '\''))?;
         let (key, after) = rest[1..].split_once(quote)?;
         let plain = key.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ');
-        (!key.is_empty() && key.len() <= MAX_KEY_BYTES && plain && after.trim_start().starts_with(','))
-            .then_some(key)
+        let value = after.trim_start().strip_prefix(',')?;
+        (!key.is_empty() && key.len() <= MAX_KEY_BYTES && plain).then_some((key, value))
     })
 }

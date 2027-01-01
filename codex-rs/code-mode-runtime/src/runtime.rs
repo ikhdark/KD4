@@ -19,8 +19,10 @@ mod output_projection;
 mod own_edits;
 mod receipt_status;
 mod regex_escapes;
+mod result_shapes;
 mod startup;
 mod storage_callbacks;
+mod stored_functions;
 mod stored_values;
 mod text_encoding;
 mod tool_catalog;
@@ -166,6 +168,7 @@ pub(super) struct RuntimeState {
     stored_value_writes: HashMap<String, StoredValue>,
     storage_limit_rejected: bool,
     edit_source: Option<String>,
+    result_shapes: result_shapes::ResultShapes,
     stored_value_reads: Option<HashSet<String>>,
     enabled_tools: Arc<EnabledToolCatalog>,
     next_tool_call_id: u64,
@@ -240,6 +243,7 @@ fn run_runtime<'s>(
         stored_value_writes: HashMap::new(),
         storage_limit_rejected: false,
         edit_source: None,
+        result_shapes: result_shapes::ResultShapes::default(),
         stored_value_reads: Some(HashSet::new()),
         enabled_tools: config.enabled_tools,
         next_tool_call_id: 1,

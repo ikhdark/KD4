@@ -32,6 +32,8 @@ pub(super) enum ValueType {
     String,
     Array,
     Object,
+    /// Serialized as the source text of the function.
+    Function,
 }
 
 /// A session value and the serialized size of its entry, measured once when
@@ -106,6 +108,10 @@ impl StoredValue {
         presentation: Option<JsonValue>,
     ) -> Self {
         if let Some(presentation) = presentation {
+            // Snapshot recovery rebuilds entries here too.
+            if value.is_string() && super::stored_functions::is_record(&presentation) {
+                self.value_type = ValueType::Function;
+            }
             self.sources = super::storage_callbacks::source_refs(value, &presentation);
             let mut counter = JsonByteCounter::default();
             let bytes = serde_json::to_writer(&mut counter, &presentation)
@@ -114,6 +120,13 @@ impl StoredValue {
             self.presentation = Some(Arc::new(presentation));
         }
         self
+    }
+
+    /// The source text of a stored function. None for data, including a stored string.
+    pub(super) fn function_source(&self) -> Option<String> {
+        matches!(self.value_type, ValueType::Function)
+            .then(|| serde_json::from_str(self.serialized.as_deref()?.get()).ok())
+            .flatten()
     }
 }
 

@@ -145,6 +145,15 @@ impl EnabledToolCatalog {
             .is_some_and(|operations| operations.contains_key(operation))
     }
 
+    /// The name a script calls a tool by: `group/operation` for a grouped runtime.
+    pub(super) fn called_name(&self, tool: &ToolName) -> String {
+        self.operation_semantics.iter()
+            .find_map(|(index, operations)| operations.iter()
+                .find(|(_, name)| *name == tool)
+                .map(|(operation, _)| format!("{}/{operation}", self.presentation_name(*index))))
+            .unwrap_or_else(|| tool.to_string())
+    }
+
     pub(super) fn max_requested_name_bytes(&self) -> usize {
         self.by_requested_name.keys().map(String::len).max().unwrap_or(0)
     }

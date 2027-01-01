@@ -85,6 +85,9 @@ pub(in crate::runtime) fn value_to_error_text(
     }) {
         text.push_str(PYTHON_INDEX_HINT);
     }
+    if let Some(hint) = super::super::stored_functions::missing_variable_hint(&text) {
+        text.push_str(hint);
+    }
     // A guessed tool name is the most common invalid nested call. Name the
     // catalog's candidates instead of returning a bare TypeError.
     let missing_tool = text

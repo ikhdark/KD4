@@ -44,8 +44,12 @@ pub(super) const TOOL_SEARCH_RESULT: &str = "CodeModeToolSearchResult";
 const CALL_OPTIONS: &str = "{ timeout_ms?: number }";
 
 pub fn augment_tool_definition(mut definition: ToolDefinition) -> ToolDefinition {
+    // Taken out first: the results are no part of the argument contract.
+    let results = definition.input_schema.as_mut()
+        .and_then(JsonValue::as_object_mut)
+        .and_then(|schema| schema.shift_remove(ToolDefinition::OPERATION_RESULTS_KEY));
     if is_code_mode_nested_tool(&definition.name) {
-        definition.description = render_code_mode_sample_for_definition(&definition).into();
+        definition.description = render_code_mode_sample_for_definition(&definition, results.as_ref()).into();
     }
     definition
 }
@@ -102,7 +106,10 @@ fn append_type_preamble(target: &mut String, envelope: Option<&str>, aliases: &[
     }
 }
 
-fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String {
+fn render_code_mode_sample_for_definition(
+    definition: &ToolDefinition,
+    operation_results: Option<&JsonValue>,
+) -> String {
     let mut prose = sanitize_contract_text(definition.description.trim());
     let guidance = namespace_guidance(definition.namespace_description.as_deref());
     let guidance = guidance.as_deref();
@@ -209,7 +216,9 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     }
     let (mut needs_input_root, mut needs_output_root) = (false, false);
     if definition.tool_name.namespace.is_none() {
-        add_focused_contracts(definition, &mut schemas, &mut needs_input_root, &mut needs_output_root);
+        add_focused_contracts(
+            definition, operation_results, &mut schemas, &mut needs_input_root, &mut needs_output_root,
+        );
     }
     // Process workflows often need one lifecycle control, not both complete
     // command signatures. Quote the registered field, including its restrictions;

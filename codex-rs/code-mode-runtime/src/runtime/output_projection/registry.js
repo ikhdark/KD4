@@ -7,6 +7,7 @@
   const booleanValue = Function.prototype.call.bind(Boolean.prototype.valueOf);
   const isArray = Array.isArray;
   const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+  const functionSource = Function.prototype.call.bind(Function.prototype.toString);
   const NativeError = Error;
   const isNativeError = Error.isError;
   const displayReplacer = (_key, item) =>

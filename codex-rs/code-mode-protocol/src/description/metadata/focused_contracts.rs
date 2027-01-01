@@ -2,8 +2,15 @@
 
 use serde_json::Value as JsonValue;
 
+use crate::description::contract_sections::exceeds_section;
 use crate::description::exec_prompt::RECOVER_OUTPUT;
+use crate::description::schema_ts::hoist_shared_fragments;
+use crate::description::schema_ts::render_json_schema_to_typescript_recording;
 use crate::description::tool_definition::ToolDefinition;
+
+const OPERATION_RETURNS: &str = "\nReturns (fields marked ? can be absent):\n";
+const OPERATION_RETURNS_LATER: &str = "\nThe result type is in the next numbered section of this operation.";
+const OPERATION_RESULT_SCHEMA: &str = "\nReturns a value of this JSON schema:\n";
 
 const SELECTION_RECEIPT_GUIDANCE: &str =
     "Content selection, not audit_only. Check continuation_stop.resumable and remaining_selectors on incomplete delivery. Each results[] row echoes selector; canonical_range uses half-open source bytes. For search-specific value fields see result.";
@@ -61,8 +68,31 @@ pub(super) fn unique_output_variant(
     selected
 }
 
+/// What one operation returns, as a declaration that needs no other section. A script that
+/// reads only its operation's section otherwise has to guess the fields of the result.
+fn operation_result(results: Option<&JsonValue>, operation: &str) -> String {
+    let Some(schema) = results.and_then(|results| results.get(operation)) else {
+        return String::new();
+    };
+    let (mut result, fragments) = render_json_schema_to_typescript_recording(schema);
+    // The projection marks in place what it leaves out, such as a bound. Only a
+    // projection without any shape needs the schema itself.
+    if fragments.incomplete && result.starts_with("unknown") {
+        return format!("{OPERATION_RESULT_SCHEMA}{schema}");
+    }
+    let aliases = hoist_shared_fragments(&[&fragments], &mut [&mut result]);
+    let mut text = OPERATION_RETURNS.to_owned();
+    for alias in aliases {
+        text.push_str(&alias);
+        text.push('\n');
+    }
+    text.push_str(&result);
+    text
+}
+
 pub(super) fn add_focused_contracts<'a>(
     definition: &'a ToolDefinition,
+    operation_results: Option<&JsonValue>,
     sections: &mut Vec<(&'a str, String)>,
     needs_input_root: &mut bool,
     needs_output_root: &mut bool,
@@ -87,7 +117,16 @@ pub(super) fn add_focused_contracts<'a>(
                 && let Some(branch) = group_operation(schema, operation)
             {
                 let suffix = focused_root_notice(branch, "input_schema", needs_input_root);
-                sections.push((operation, format!("{branch}{suffix}")));
+                let returns = operation_result(operation_results, operation);
+                let arguments = format!("{branch}{suffix}");
+                // Both share one section when it stays printable. Otherwise the
+                // result becomes the next numbered part instead of a cut in the middle.
+                if !returns.is_empty() && exceeds_section(arguments.len() + returns.len()) {
+                    sections.push((operation, format!("{arguments}{OPERATION_RETURNS_LATER}")));
+                    sections.push((operation, returns));
+                } else {
+                    sections.push((operation, format!("{arguments}{returns}")));
+                }
             }
         }
     }

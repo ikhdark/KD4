@@ -18,7 +18,7 @@ const ONE_BACKSLASH: &str = "A regex literal takes one backslash.";
 // Child modules log under this module's path, so existing log filters keep matching.
 pub(super) const LOG_TARGET: &str = module_path!();
 
-const MAIN_MODULE: &str = "exec_main.mjs";
+pub(super) const MAIN_MODULE: &str = "exec_main.mjs";
 const INVALID_REGEX: &str = "SyntaxError: Invalid regular expression: ";
 const INVALID_REGEX_FLAGS: &str = "SyntaxError: Invalid regular expression flags";
 const ILLEGAL_RETURN: &str = "SyntaxError: Illegal return statement";

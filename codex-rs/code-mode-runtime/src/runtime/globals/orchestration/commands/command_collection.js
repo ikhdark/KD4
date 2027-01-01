@@ -34,7 +34,8 @@ function installCommandCollection({
     return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
   };
   const decisionRequired = "command collection stopped; inspect error.evidence.terminal for the native error, shutdown status or pending_deferred_completions. Use the original owner's evidence; do not relaunch";
-  const misplacedCollectionOptions = "Pass expected_exit_code in the second argument to run_command, not in exec_command arguments";
+  const collectionFields = ["expected_exit_code"];
+  const conflictingCollectionOptions = "expected_exit_code differs between the two arguments of run_command; pass it once, in the second";
   const noStdinReplay = "Do not repeat finish_stdin, resend input or relaunch the command.";
   const resumeExisting = "Pass the matching live_operations entry's arguments unchanged to its tool; do not relaunch the command.";
   const retainWithoutReplay = "Retain the last observation and the failure; do not relaunch the command.";
@@ -460,10 +461,18 @@ function installCommandCollection({
       const launch = { ...args };
       if (launch.pipe_stdin === true || launch.tty === true)
         throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
-      if (Object.hasOwn(launch, "expected_exit_code"))
-        throw new TypeError(misplacedCollectionOptions);
+      // Both arguments describe this one command, so these fields mean the same in either.
+      let chosen = options;
+      for (const field of collectionFields) {
+        const beside = launch[field];
+        delete launch[field];
+        if (beside === undefined) continue;
+        if (options?.[field] !== undefined && nativeStringify(options[field]) !== nativeStringify(beside))
+          throw new TypeError(conflictingCollectionOptions);
+        chosen = { ...chosen, [field]: beside };
+      }
       // Validate and snapshot once, before the command can have effects.
-      const collection = collectionOptions(options);
+      const collection = collectionOptions(chosen);
       return collectCommand(await capability("exec_command")(launch), collection, [], launch);
     },
   });
