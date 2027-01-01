@@ -127,6 +127,7 @@ pub(super) async fn settle_launch(
             if tracked_execution.identity.is_none() {
                 crate::tools::runs::not_started(session, call_id).await;
                 crate::tools::reruns::not_started(session, call_id);
+                crate::tools::check_history::not_started(session, call_id);
             }
             let repair = launched.repair_notice
                 .as_deref()

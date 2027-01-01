@@ -157,6 +157,12 @@ impl CommandChecks {
         (!open.is_empty()).then(|| Self { checks: open.to_vec(), repairs: Vec::new() })
     }
 
+    /// Whether a pass of a launch with these shows that every check of `other` passes. Unlike an answer
+    /// for the last one, this needs each of them.
+    pub fn covers(&self, other: &Self) -> bool {
+        other.checks.iter().all(|check| self.answering(LaunchEnd::Passed).any(|answer| answer.settles(check)))
+    }
+
     /// Whether a launch with these ran something of `open` again, but nobody knows how that ended.
     pub fn hide_a_result_of(&self, open: &Self, end: LaunchEnd) -> bool {
         end != LaunchEnd::NoResult

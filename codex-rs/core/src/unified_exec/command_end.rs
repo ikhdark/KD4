@@ -166,6 +166,10 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         &snapshot.aggregated_output,
         changed,
     ).await;
+    let has_result = eligible && expected_case.is_none();
+    crate::tools::check_history::ended(
+        &session_ref, &call_id, facts.validation_passed().filter(|_| has_result), exit_code, &snapshot.aggregated_output,
+    ).await;
     let observed = match &source {
         ToolCallSource::CodeMode { cell_id, .. } => ledger
             .is_some_and(|ledger| ledger.capture(cell_id, &call_id, process.launch_observed_at, || {

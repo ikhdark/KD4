@@ -28,8 +28,12 @@ pub(crate) struct GitCommandControl {
 
 impl GitCommandControl {
     pub(crate) fn new() -> Self {
+        Self::ending_after(GIT_COMMAND_TIMEOUT)
+    }
+
+    pub(crate) fn ending_after(limit: Duration) -> Self {
         Self {
-            deadline: Instant::now() + GIT_COMMAND_TIMEOUT,
+            deadline: Instant::now() + limit,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }

@@ -1,6 +1,6 @@
 //! Shell command analysis for codex-core's command tools: invocation shapes,
 //! rg exit classification, preflight checks, what a launch starts, checks and
-//! changes, and model-facing output summaries.
+//! changes, what a failed run says, and model-facing output summaries.
 
 pub mod checks;
 pub mod command_mutation;
@@ -8,6 +8,7 @@ pub mod command_preflight;
 pub mod command_search;
 pub mod command_shape;
 mod command_syntax;
+pub mod failure;
 pub mod git_dirs;
 pub mod launch;
 mod managed_cargo_lane;

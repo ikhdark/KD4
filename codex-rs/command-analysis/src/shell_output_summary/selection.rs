@@ -80,7 +80,7 @@ fn critical_line(line: &str, trimmed: &str) -> bool {
 
 // git diff --check prints the offending addition after the diagnostic.
 // Anchor the reason to its path and line, not to text inside that addition.
-fn git_whitespace_error(line: &str) -> bool {
+pub(crate) fn git_whitespace_error(line: &str) -> bool {
     let Some((location, reasons)) = line.trim_end().rsplit_once(": ") else { return false };
     let Some((path, number)) = location.rsplit_once(':') else { return false };
     !path.is_empty() && !path.starts_with(['+', '-'])

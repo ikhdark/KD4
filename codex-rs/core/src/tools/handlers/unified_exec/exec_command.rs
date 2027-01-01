@@ -20,7 +20,6 @@ use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::ExecCommandRequest;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecProcessManager;
-use codex_command_analysis::checks::CommandChecks;
 use codex_otel::SessionTelemetry;
 use codex_otel::TOOL_CALL_UNIFIED_EXEC_METRIC;
 use codex_tools::ToolName;
@@ -272,7 +271,16 @@ impl ExecCommandHandler {
         let build_scope = crate::unified_exec::process_manager::checkout_build::Scope::for_launch(
             &context, &site.turn_environment, site.native_cwd.as_path(), &contents,
         ).await;
-        if checks.as_ref().is_some_and(CommandChecks::has_checks) {
+        if let Some(checks) = checks.as_ref().filter(|checks| checks.has_checks()) {
+            crate::tools::check_history::launching(&session, turn.config.codex_home.as_path(), crate::tools::check_history::Launching {
+                call_id: &call_id,
+                command: crate::unified_exec::process_inventory::command_preview(&hook_command),
+                checks,
+                contents: &contents,
+                cwd: site.native_cwd.as_path(),
+                env: &context.env_overrides,
+                nested,
+            }).await;
             edits_during_run::launched(&turn, &call_id, edits_during_run::Run {
                 preview: crate::unified_exec::process_inventory::command_preview(&hook_command),
                 contents,

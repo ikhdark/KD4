@@ -64,6 +64,25 @@ const RUN_COMMANDS: &str = concat!(
     "A rejected row retains the original reason, including any evidence and live handles. Never retry the batch. ",
     "Keep dependent steps separate and check the prerequisite before launching the next.",
 );
+const ISOLATE_FAILURE: &str = concat!(
+    "await isolate_failure(call_id?, {max_runs?}) finds whose change breaks a build, check or test that failed in this session and passed before, in any session of this checkout. ",
+    "The check_history notice after such a failure names the call. Without call_id it takes the newest failure. ",
+    "It runs the same command in a private copy of the checkout, never in the checkout itself: first on the files that passed, then with your changes alone, then with fewer of them, for up to max_runs runs (default 6, at most 12). ",
+    "Returns {verdict,files,runs,copy}. verdict yours: files are the fewest of your changed files found to cause the same failure. ",
+    "others: your changes pass without the rest, so files are those that another session, a command or an editor changed last; copy then holds your changes on the files that passed: until the next call you can run other checks there, but do not edit there. ",
+    "together: your changes fail only in combination with the others. ",
+    "not_in_files: the check also fails on the files that passed, so the cause is the environment, a tool or an ignored file. ",
+    "unclear: the copy cannot show it; reason says why. ",
+    "runs holds the result of each run with its call_id. Builds there use their own folder: the first one starts from scratch, later ones continue from it. ",
+    "Installed Node packages are links to those of the checkout; other ignored files are missing there. ",
+    "One call at a time can use the copy, and each replaces its files.",
+);
+const RESTORE_LAST_PASS: &str = concat!(
+    "await restore_last_pass(call_id?) undoes your own edits since the check last passed, as one guarded patch: changed files get their exact earlier bytes, files you added are removed, files you removed come back. ",
+    "A file that anyone else also changed, or whose exact earlier bytes are unknown, stays as it is and is listed in kept with the reason. ",
+    "Returns {patch,restored,kept,reason?}; patch is null if there was nothing to restore. Check patch.success. ",
+    "Use it to give up an approach, not to find a cause: isolate_failure does that without touching your files.",
+);
 const COMMAND_BOUNDARY: &str = concat!(
     "For long noninteractive work await_command retains the same live handle and accumulated observations across wait windows; no custom poll loop. ",
     "Silence is live progress metadata in session_capabilities.observation, not output or a request to restart. ",
@@ -82,10 +101,12 @@ const COMMAND_BOUNDARY: &str = concat!(
 
 pub(super) fn processes() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["run_command", "run_commands", "await_command", "finish_stdin", "keep_server"],
+        "helpers": ["run_command", "run_commands", "await_command", "finish_stdin", "keep_server", "isolate_failure", "restore_last_pass"],
         "run_commands": RUN_COMMANDS,
         "finish_stdin": FINISH_STDIN,
         "keep_server": KEEP_SERVER,
+        "isolate_failure": ISOLATE_FAILURE,
+        "restore_last_pass": RESTORE_LAST_PASS,
         "launch": "exec_command returns nonzero exits as receipts, which the host reports even when unprinted; dispatch or deadline errors can reject. success is optional: do not require success === true, but an explicit false is not success. To accept parsed output as a successful result require exit_code === 0 and complete expected records; streams_complete authenticates neither. retained_output, when present, is the whole transcript, not another delta. session_id can remain after process exit while output is unread; readiness, status and grouped waits do not collect output. For one manual observation use tools.manage_process({operation:'interact', arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:''}}).",
         "run_command": concat!(
             "await run_command(execArgs, options?) launches one noninteractive command (no pipe_stdin or tty) and collects it; options are those of await_command. await await_command(r, {expected_exit_code?, recover_streams?}) collects a receipt from exec_command or manage_process. Pass r unchanged, not a reconstruction. A finished command returns at once. ",

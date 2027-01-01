@@ -1,5 +1,6 @@
 //! The tools module tree with the flattened tool-name boundary.
 
+pub(crate) mod check_history;
 pub(crate) mod code_mode;
 pub(crate) mod command_edits;
 pub(crate) mod command_execution;

@@ -12,6 +12,7 @@ pub use first_diagnosis::first_diagnosis;
 use selection::classify_line;
 use selection::diagnostic_text;
 pub use crate::shell_output_summary::ascii_case::find_ascii_case_bytes;
+pub(crate) use selection::git_whitespace_error;
 pub use selection::is_critical_output_line;
 use selection::select_lines;
 use crate::shell_output_summary::ascii_case::starts_with_ascii_case;

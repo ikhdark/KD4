@@ -146,7 +146,13 @@ pub(super) async fn dispatch_logical_request(
         }
         // Sweep only after ordered receipt custody and late collection.
         // This also covers a yielded cell without a subsequent tool relay.
-        let notices = crate::tools::source_changes::reconcile(sess, step_context).await;
+        let (mut notices, failed_checks, changed_while_away) = tokio::join!(
+            crate::tools::source_changes::reconcile(sess, step_context),
+            crate::tools::check_history::take_notices(sess),
+            crate::tools::handlers::workspace::changed_while_away::notice(sess, turn_context),
+        );
+        notices.extend(changed_while_away);
+        notices.extend(failed_checks);
         if !notices.is_empty() {
             sess.record_conversation_items(turn_context, &notices).await?;
         }

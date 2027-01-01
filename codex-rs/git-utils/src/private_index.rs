@@ -26,7 +26,13 @@ pub(crate) fn private_index_copy(
 /// The temporary directory owns the copy. Git creates it if the live index does not exist.
 pub(crate) fn copy_index(live: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
     let directory = tempfile::tempdir()?;
-    let copy = directory.path().join("index");
+    let copy = copy_index_into(live, directory.path())?;
+    Ok((directory, copy))
+}
+
+/// The copy in `directory`, which has the time of the original.
+pub(crate) fn copy_index_into(live: &Path, directory: &Path) -> std::io::Result<PathBuf> {
+    let copy = directory.join("index");
     // std opens files share-delete, so Git's lock-and-rename updates proceed.
     match std::fs::File::open(live) {
         Ok(mut source) => {
@@ -41,5 +47,5 @@ pub(crate) fn copy_index(live: &Path) -> std::io::Result<(tempfile::TempDir, Pat
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    Ok((directory, copy))
+    Ok(copy)
 }

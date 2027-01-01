@@ -81,4 +81,5 @@
   installPatchReview(common, hunks.reviewBudget, reviewSections);
   installReviewPagination(hunks.reviewBudget);
   installVerifiedFiles(common, raw);
+  installRestoredFiles(common);
 })();

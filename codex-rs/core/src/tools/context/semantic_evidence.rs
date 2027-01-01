@@ -5,7 +5,7 @@ use codex_command_analysis::checks::CommandChecks;
 use serde_json::Value as JsonValue;
 pub(crate) use diagnostic_text::normalize_observation_text;
 pub(crate) use diagnostic_text::normalize_tool_failure_text;
-pub(super) use diagnostic_text::strip_ansi_sequences;
+pub(crate) use diagnostic_text::strip_ansi_sequences;
 use diagnostic_text::test_failure_evidence;
 
 pub(super) fn semantic_sampling_signal(

@@ -25,7 +25,7 @@ fn hash(text: &str) -> String {
 
 // A conservative locator for contention, uncaptured endpoints and the inputs of a run.
 // It can alias distinct Windows paths. Never use it as a replay path or proof.
-pub(super) fn key(path: &Path) -> String {
+pub(crate) fn key(path: &Path) -> String {
     // A deleted file can have lost its folder as well.
     let canonical = path.ancestors().find_map(|folder| {
         let real = std::fs::canonicalize(folder).ok()?;
@@ -96,7 +96,7 @@ async fn reader(home: &Path) -> Option<SqlitePool> {
 
 /// The newest recorded edit, so that later ones can be told apart. `None` if the
 /// record cannot be read.
-pub(super) async fn position(home: &Path) -> Option<i64> {
+pub(crate) async fn position(home: &Path) -> Option<i64> {
     if !tokio::fs::try_exists(location(home)).await.ok()? {
         return Some(0);
     }
@@ -104,33 +104,59 @@ pub(super) async fn position(home: &Path) -> Option<i64> {
 }
 
 /// One published change of one file, by any session of this KD4 home.
-pub(super) struct Edit {
+pub(crate) struct Edit {
     pub(super) seq: i64,
-    pub(super) key: String,
+    pub(crate) key: String,
     pub(super) path: PathBuf,
     pub(super) owner: String,
+    /// The thread that the user works with, for an edit by one of its agents.
+    parent: Option<String>,
     /// The hash of the text it replaced, if there was a file.
-    pub(super) before: Option<String>,
+    pub(crate) before: Option<String>,
+    /// The hash of the text it left, if it left a file.
+    pub(crate) after: Option<String>,
+}
+
+impl Edit {
+    /// Whether this thread or one of its agents made it.
+    pub(crate) fn is_by(&self, thread: &str) -> bool {
+        self.owner == thread || self.parent.as_deref() == Some(thread)
+    }
 }
 
 /// The edits recorded after `position`, oldest first. `None` if the record cannot be read.
-pub(super) async fn edits_after(home: &Path, position: i64) -> Option<Vec<Edit>> {
+pub(crate) async fn edits_after(home: &Path, position: i64) -> Option<Vec<Edit>> {
     if !tokio::fs::try_exists(location(home)).await.ok()? {
         // Nothing was ever recorded, unless a position says that the record has been lost.
         return (position == 0).then(Vec::new);
     }
     let db = reader(home).await?;
-    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
-        "SELECT seq,path,endpoint,owner,pre FROM mutations WHERE seq>? AND endpoint IS NOT NULL ORDER BY seq",
+    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT seq,path,endpoint,owner,parent,pre,post FROM mutations WHERE seq>? AND endpoint IS NOT NULL ORDER BY seq",
     )
     .bind(position)
     .fetch_all(&db)
     .await
     .ok()?;
-    Some(rows.into_iter().filter_map(|(seq, key, endpoint, owner, before)| {
+    Some(rows.into_iter().filter_map(|(seq, key, endpoint, owner, parent, before, after)| {
         let path = PathUri::parse(&endpoint).ok()?.to_abs_path().ok()?.to_path_buf();
-        Some(Edit { seq, key, path, owner, before })
+        Some(Edit { seq, key, path, owner, parent, before, after })
     }).collect())
+}
+
+/// The position just before the first of this thread's own recent edits. Only the leading columns are
+/// read: an old record can hold whole files in front of the others.
+pub(super) async fn before_own_edits(home: &Path, thread: &str) -> Option<i64> {
+    const RECENT: i64 = 3_000;
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT min(seq)-1 FROM (SELECT seq,owner,parent FROM mutations ORDER BY seq DESC LIMIT ?) WHERE owner=? OR parent=?",
+    )
+    .bind(RECENT)
+    .bind(thread)
+    .bind(thread)
+    .fetch_one(&reader(home).await?)
+    .await
+    .ok()?
 }
 
 /// The hash of a file's content. None where there is no file.

@@ -106,6 +106,11 @@ fn add_unified_exec_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         crate::tools::handlers::WaitProcessesHandler,
         TypedToolClass::Shell,
     );
+    planned_tools.add_with_exposure_and_authorization_class(
+        crate::tools::handlers::FailedCheckHandler,
+        searchable_exposure(turn_context),
+        TypedToolClass::Shell,
+    );
 }
 
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]

@@ -4,14 +4,14 @@ use crate::operations::GitCommandControl;
 use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git_command;
 
-/// Selects the keys that can make Git run a clean or process filter.
-pub(crate) const FILTER_KEY_PATTERN: &str = r"^filter\..*\.(clean|process|required)$";
+/// Selects the keys that can make Git run a filter.
+pub(crate) const FILTER_KEY_PATTERN: &str = r"^filter\..*\.(clean|smudge|process|required)$";
 
 /// The value that disables a key selected by [`FILTER_KEY_PATTERN`].
 pub(crate) fn disabling_filter_value(key: &[u8]) -> Option<&'static str> {
     if key.ends_with(b".required") {
         Some("false")
-    } else if key.ends_with(b".clean") || key.ends_with(b".process") {
+    } else if [b".clean".as_slice(), b".smudge", b".process"].iter().any(|end| key.ends_with(end)) {
         Some("")
     } else {
         None

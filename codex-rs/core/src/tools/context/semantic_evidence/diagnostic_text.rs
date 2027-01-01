@@ -243,7 +243,7 @@ pub(crate) fn normalize_tool_failure_text(text: &str) -> String {
     normalized
 }
 
-pub(in crate::tools::context) fn strip_ansi_sequences(line: &str) -> String {
+pub(crate) fn strip_ansi_sequences(line: &str) -> String {
     let mut stripped = String::with_capacity(line.len());
     let mut characters = line.chars().peekable();
     while let Some(character) = characters.next() {
