@@ -62,60 +62,20 @@ function snapshotRelativePath(row) {
       alias.split("/").every(part => part && part !== "." && part !== "..")) return alias;
 }
 
-const ImpactRole = Object.freeze({
-  Definition: "definition", Import: "import", Consumer: "consumer", Reference: "reference",
-});
-const IMPACT_IDENTIFIER = "expected a single identifier of up to 256 UTF-16 units";
-const IMPACT_SOURCE_LIMIT = "impact exceeds 32 MiB of snapshots; split the original batch";
-const IMPACT_ORIGINAL = "snapshot text does not match original source bytes";
-
-// Bounded line-local hints only. In particular, don't join equal spellings
-// across files, resolve aliases, or attribute a call to a particular definition.
-function impactRole(line, start, end, importEnd) {
-  if (start < importEnd) return ImpactRole.Import;
-  const before = line.slice(Math.max(0, start - 96), start);
-  if (/\b(?:fn|struct|enum|trait|type|mod|const|static|let|var|function|class|interface|def)\s+(?:mut\s+)?(?:r#)?$/.test(before))
-    return ImpactRole.Definition;
-  if (/^\s*(?:\??\.\s*)?(?:!\s*)?\(/.test(line.slice(end, end + 96)) ||
-      /\bnew\s+$/.test(before))
-    return ImpactRole.Consumer;
-  return ImpactRole.Reference;
-}
-
-function impactSites(text, offsets, identifier, perRole) {
-  const roles = {};
-  for (let line = 1; line < offsets.length; ++line) {
-    const body = text.slice(offsets[line - 1], offsets[line]);
-    if (!body.includes(identifier)) continue;
-    const importing = /^\s*(?:(?:pub(?:\([^)]*\))?\s+)?use\b|import\b|from\b|export\s*\{)/.test(body);
-    const semicolon = importing ? body.indexOf(";") : 0;
-    const importEnd = semicolon < 0 ? body.length : semicolon;
-    for (const match of body.matchAll(/[$\u200c\u200d\p{ID_Continue}]+/gu)) {
-      if (match[0] !== identifier) continue;
-      const role = impactRole(body, match.index, match.index + identifier.length, importEnd);
-      const group = roles[role] ??= {sites: [], omitted: 0};
-      if (group.sites.length < perRole) group.sites.push({line, column: match.index + 1});
-      else ++group.omitted;
-    }
-  }
-  return roles;
-}
-
 const sourceLineLimit = 250000;
 const SOURCE_LINE_INDEX_OVER_BUDGET =
   "source exceeds the 250000-line index limit; changing a window cannot shrink this index. Use exact line reads for windows or full_read_text for the original snapshot: ";
-const SOURCE_FIND_OVER_BUDGET =
-  "more than 50000 matching lines; partition the original paths or line ranges and keep the same literals";
+// Private to the helpers that show or check source.
+let sourceBatch;
 function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan) {
   const SourceState = Object.freeze({
     Rejected: BatchStatus.Rejected, Clipped: "clipped", Full: "full", Partial: "partial",
   });
   // An index over existing receipts, never a replacement for their authority.
   // No cell-global cache: a new batch cannot inherit another read's coverage.
-  Object.defineProperty(globalThis, "source_batch", {
-    value: function source_batch(rows) {
+  sourceBatch = function sourceBatch(rows) {
       const check = (ok, message, evidence = rows) => {
-        if (!ok) fail("source_batch: " + message, evidence);
+        if (!ok) fail("source rows: " + message, evidence);
       };
       check(Array.isArray(rows) && rows.length <= readFilePathLimit,
         "expected up to " + readFilePathLimit + " read_files rows");
@@ -154,7 +114,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
       const available = path => {
         const entry = entries.get(path);
         if (entry?.info.state === SourceState.Rejected)
-          fail("source_batch: unavailable path: " + path + ": " + entry.info.reason.slice(0, 400), rows);
+          fail("source rows: unavailable path: " + path + ": " + entry.info.reason.slice(0, 400), rows);
         check(entry, "unavailable path: " + path);
         return entry;
       };
@@ -205,33 +165,18 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
       };
       return {
         rows,
-        numbered(requests) {
+        // The lines that a read with line_ranges selected.
+        numbered() {
           let remaining = 50000;
-          // No request means the original line_ranges selection.
           const selected = new Map();
-          if (requests === undefined) {
-            for (const path of entries.keys()) {
-              const { row, info } = available(path);
-              const initial = row.value?.initial;
-              check(initial?.path === info.resolved &&
-                liveFileRevision(initial) === info.file_revision && initial.source_sha256 === info.source_sha256,
-                "receipt changed: " + path);
-              check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
-              selected.set(path, row.value.line_windows);
-            }
-          } else {
-            let bytesLeft = 8 * 1024 * 1024;
-            for (const { path, ...range } of displayGroup(requests, 3, (path, start, end) => {
-              // Display windows may clip like read_files.
-              check(isLineWindow("lines", start, end), "invalid line window: " + path);
-              const { source_sha256, ...shown } = window(path, start, Math.min(end, lines(path).offsets.length - 1));
-              bytesLeft -= bytes(shown.text);
-              check(bytesLeft >= 0, "requested windows exceed 8 MiB");
-              return shown.end === end ? shown : { ...shown, requested_end: end, clamped: true, selection_complete: false };
-            })) {
-              if (!selected.has(path)) selected.set(path, []);
-              selected.get(path).push(range);
-            }
+          for (const path of entries.keys()) {
+            const { row, info } = available(path);
+            const initial = row.value?.initial;
+            check(initial?.path === info.resolved &&
+              liveFileRevision(initial) === info.file_revision && initial.source_sha256 === info.source_sha256,
+              "receipt changed: " + path);
+            check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
+            selected.set(path, row.value.line_windows);
           }
           return Array.from(selected, ([path, windows]) => {
             return { ...entries.get(path).info, windows: windows.map(({ text, ...range }) => {
@@ -242,59 +187,6 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
               return { ...range, lines: numberedSourceLines(span) };
             }) };
           });
-        },
-        find(literal, context = 0) {
-          const needles = Array.isArray(literal) ? [...new Set(literal)] : [literal];
-          check(needles.length > 0 && needles.length <= 32 &&
-            needles.every(s => typeof s === "string" && s && !/[\r\n]/.test(s)) &&
-            Number.isInteger(context) && context >= 0 && context <= 20,
-            "expected 1–32 line literals and 0–20 context lines");
-          let remaining = 50000;
-          return Array.from(entries.keys(), path => {
-            const { text, offsets, info } = lines(path);
-            const ranges = [];
-            for (let n = 1; n < offsets.length; ++n) {
-              const line = text.slice(offsets[n - 1], offsets[n]);
-              if (needles.length === 1 ? !line.includes(needles[0]) : !needles.some(s => line.includes(s))) continue;
-              check(--remaining >= 0, SOURCE_FIND_OVER_BUDGET);
-              const start = Math.max(1, n - context);
-              const end = Math.min(offsets.length - 1, n + context);
-              const last = ranges.at(-1);
-              if (last && start <= last.end + 1) {
-                last.end = end;
-                last.hits.push(n);
-              } else ranges.push({ start, end, hits: [n] });
-            }
-            return { ...info, matches: ranges.map(range => ({ ...range,
-              text: text.slice(offsets[range.start - 1], offsets[range.end]) })) };
-          });
-        },
-        impact(identifier, perRole = 8) {
-          check(typeof identifier === "string" && identifier.length <= 256 &&
-            /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(identifier), IMPACT_IDENTIFIER);
-          integer(perRole, 1, 32, "impact sites per role per file");
-          const files = [], unexamined = [];
-          let remaining = maxSourceBatchBytes;
-          for (const {row, info} of entries.values()) {
-            if (info.state !== SourceState.Full) {
-              unexamined.push({...info});
-              continue;
-            }
-            const {total_lines, canonical_bytes} = row.value.initial;
-            if (total_lines > sourceLineLimit || canonical_bytes > remaining) {
-              unexamined.push({...info, reason: total_lines > sourceLineLimit
-                ? SOURCE_LINE_INDEX_OVER_BUDGET + info.path : IMPACT_SOURCE_LIMIT});
-              continue;
-            }
-            remaining -= canonical_bytes;
-            const {text, offsets} = lines(info.path);
-            if (snapshotBytes(text) !== info.source_sha256) {
-              unexamined.push({...info, reason: IMPACT_ORIGINAL});
-              continue;
-            }
-            files.push({...info, lines_scanned: total_lines, roles: impactSites(text, offsets, identifier, perRole)});
-          }
-          return {identifier, lexical_only: true, files, unexamined};
         },
         focus(requests, context = 0) {
           return focusSource({integer, group:displayGroup, lines, check, isLineWindow, window, bytes}, requests, context);
@@ -314,6 +206,5 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           });
         },
       };
-    },
-  });
+    };
 }

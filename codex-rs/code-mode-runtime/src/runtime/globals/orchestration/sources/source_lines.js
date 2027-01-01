@@ -165,46 +165,6 @@ function installSourceLines({fail, isLineWindow, arrayMap}) {
     return exactSourceLineSpan(text, start, end);
   }
 
-  Object.defineProperty(globalThis, "bindSourceLines", {
-    value: function bindSourceLines(read, index = 0) {
-      const row = read?.results?.[index];
-      const revision = liveFileRevision(read);
-      // The selected row owns its coverage. An oversized sibling does not
-      // invalidate the exact lines and source identity already delivered.
-      if (!row || !selectorComplete(row) ||
-          typeof read.path !== "string" || !read.path ||
-          (!revision && (typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))))
-        return null;
-      const span = exactLineSpan(row);
-      if (!span) return null;
-      const source = { path: read.path,
-        ...(revision ? { file_revision: revision } : { sha256: read.source_sha256 }) };
-      if (read.retained_artifact_complete === true && typeof read.artifact_id === "string" &&
-          read.artifact_id && typeof read.canonical_sha256 === "string" &&
-          /^[a-f0-9]{64}$/.test(read.canonical_sha256) &&
-          Number.isSafeInteger(read.canonical_bytes) && read.canonical_bytes >= 0) {
-        Object.assign(source, { artifact_id: read.artifact_id,
-          canonical_sha256: read.canonical_sha256, canonical_bytes: read.canonical_bytes });
-      }
-      return { source, rows: numberedSourceLines(span) };
-    },
-  });
-
-  // The compact text-only action is for an explicit local range. Callers can
-  // prebind an alias; it never replaces read_file or returns incomplete text.
-  Object.defineProperty(globalThis, "read_source_lines", {
-    value: async function read_source_lines(path, start, end) {
-      if (typeof path !== "string" || !path || !isLineWindow("lines", start, end))
-        throw new TypeError("expected a file path and positive inclusive line bounds");
-      const [row] = await globalThis.read_files([path], {line_ranges:{[path]:[[start, end]]}});
-      if (row.status === BatchStatus.Rejected)
-        fail("exact line selection unavailable: " + readRowIssue(row), row.reason?.evidence ?? row);
-      if (row.value.selection_complete !== true)
-        fail("exact line selection unavailable: clipped at EOF", row.value);
-      return row.value.line_windows[0].text;
-    },
-  });
-
   function restoreLineWindows(requested, results, reject, totalLines) {
     const spans = arrayMap(results, (row) => {
       const span = exactLineSpan(row, totalLines);
