@@ -552,6 +552,18 @@ impl AgentsMdManager {
         }
     }
 
+    /// Note the directory that a command works in, as a read of a file in it would.
+    pub(crate) fn note_workdir(
+        &self,
+        config: &Config,
+        environments: &TurnEnvironmentSnapshot,
+        directory: &AbsolutePathBuf,
+    ) {
+        if environments.primary().is_none_or(|primary| primary.native_cwd() != directory) {
+            self.note_read(config, environments, &directory.join(crate::agents_md::PROJECT_DOC_FILENAMES[0]).to_string_lossy());
+        }
+    }
+
     /// Note the files that a patch changed, relative to the patch's directory.
     pub(crate) fn note_edits<'a>(
         &self,

@@ -156,6 +156,7 @@ impl ExecCommandHandler {
             LaunchDecision::Refused(refusal) => return Ok(refusal),
         };
         let hook_command = analysis.command_invocation.display_command();
+        session.services.agents_md_manager.note_workdir(&turn.config, &step_context.environments, &site.native_cwd);
 
         let (yield_time_ms, nested_search_window) =
             analysis.args.observation_window(nested, analysis.search_no_match_eligible);
