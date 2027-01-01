@@ -298,8 +298,6 @@ impl Config {
 
             mcp_servers,
             project_doc_max_bytes: cfg.project_doc_max_bytes.unwrap_or(AGENTS_MD_MAX_BYTES),
-            completed_tool_history_projection: true,
-            pressure_reasoning_retirement: true,
             codex_home,
             sqlite_home,
             config_layer_stack: Arc::new(config_layer_stack),

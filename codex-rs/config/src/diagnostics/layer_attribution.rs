@@ -13,7 +13,9 @@ use toml_edit::Document;
 use crate::ConfigLayerEntry;
 use crate::ConfigLayerSource;
 use crate::ConfigLayerStack;
+use crate::config_toml::ConfigToml;
 use crate::format_config_layer_source;
+use crate::unknown_settings::remove_ignored_top_level;
 use super::ConfigError;
 use super::io_error_from_config_error;
 use super::source_location::TomlNode;
@@ -23,10 +25,13 @@ use super::source_location::text_range_from_span;
 
 impl ConfigLayerStack {
     /// Deserialize the merged view, attributing a failure only to a layer that
-    /// supplies the value at the failing Serde path.
-    pub fn deserialize_effective_config<T: DeserializeOwned>(&self) -> io::Result<T> {
+    /// supplies the value at the failing Serde path. Unknown settings that are
+    /// safe to ignore are left out; loading the layers already named them.
+    pub fn deserialize_effective_config(&self) -> io::Result<ConfigToml> {
+        let mut effective = self.effective_config();
+        remove_ignored_top_level(&mut effective);
         deserialize_layered_config(
-            self.effective_config(),
+            effective,
             || self.layers_high_to_low(),
             None,
         )

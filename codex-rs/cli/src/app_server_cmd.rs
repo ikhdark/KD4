@@ -82,8 +82,7 @@ pub(super) async fn run(
                 } else {
                     codex_app_server::RemoteControlStartupMode::ResolvePersisted
                 },
-                #[cfg(debug_assertions)]
-                dev_stall_capture: false,
+
             };
             codex_app_server::run_main(
                 root_config_overrides,

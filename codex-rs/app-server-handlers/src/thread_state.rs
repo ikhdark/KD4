@@ -43,6 +43,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
@@ -673,6 +674,9 @@ struct ThreadStateManagerInner {
     /// Threads whose running turn's end a connection inherited, so that the
     /// stream that replaces it in turn inherits the same.
     inherited_turn_ends: HashMap<ConnectionId, HashSet<ThreadId>>,
+    /// What recently closed connections were subscribed to, for a stream that replaces one of them
+    /// but is initialized after it has closed.
+    closed_subscriptions: VecDeque<(ConnectionId, HashSet<ThreadId>)>,
     in_flight_tasks: HashMap<String, InFlightTaskReference>,
     in_flight_turn_starts: HashMap<ThreadId, String>,
     in_flight_client_submissions: HashMap<ThreadId, (String, String, String)>,

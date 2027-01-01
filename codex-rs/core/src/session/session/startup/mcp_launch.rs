@@ -1,9 +1,14 @@
 //! Owns launching the MCP runtime of a starting session.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use codex_config::McpServerConfig;
+use codex_config::McpToolSurface;
 use codex_exec_server::EnvironmentManager;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -56,7 +61,29 @@ pub(super) async fn load_auth_and_mcp(
     (auth, McpLaunch { mcp_projection, mcp_servers })
 }
 
+const HIDDEN_TOOLS: &str =
+    "These MCP servers keep their tools from Code Mode, the only place where KD4 offers external tools, so the model sees none of them";
+
+/// What the process has already said. Every thread starts the same servers.
+static HIDDEN_TOOLS_TOLD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
 impl McpLaunch {
+    /// Names the enabled servers that the model cannot use, the first time that one starts.
+    pub(super) fn hidden_tools_warning(&self) -> Option<String> {
+        let mut told = HIDDEN_TOOLS_TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut names = self
+            .mcp_servers
+            .iter()
+            .filter(|(_, server)| {
+                server.enabled && server.omit_tools_from.contains(&McpToolSurface::CodeMode)
+            })
+            .map(|(name, _)| name.clone())
+            .filter(|name| told.insert(name.clone()))
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        (!names.is_empty()).then(|| format!("{HIDDEN_TOOLS}: {}.", names.join(", ")))
+    }
+
     /// Connects the servers and installs their manager. The caller keeps the returned
     /// route for the rest of the startup: it owns the elicitations of that phase.
     pub(super) async fn install(

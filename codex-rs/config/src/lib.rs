@@ -23,6 +23,7 @@ pub mod schema;
 mod state;
 mod strict_config;
 pub mod types;
+mod unknown_settings;
 
 pub const CONFIG_TOML_FILE: &str = "config.toml";
 
@@ -138,3 +139,6 @@ pub use loader::options::LoaderOverrides;
 pub use state::ProjectDiscoveryContext;
 pub use strict_config::validate_user_config_fragment;
 pub use toml::Value as TomlValue;
+pub use unknown_settings::describe_unknown_setting;
+pub use unknown_settings::ignored_settings;
+pub use unknown_settings::remove_ignored_top_level;

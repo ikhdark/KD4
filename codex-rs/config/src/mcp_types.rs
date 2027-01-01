@@ -13,6 +13,8 @@ use serde::de::Error as SerdeError;
 
 use crate::RequirementSource;
 
+/// When a tool call needs the user's approval. `writes` asks like `prompt`, for every call: what a
+/// tool says about its own effects is no reason to leave the question out.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AppToolApproval {

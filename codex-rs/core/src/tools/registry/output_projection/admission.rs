@@ -35,10 +35,6 @@ pub(in crate::tools::registry) fn projection_is_provider_visible(source: &ToolCa
     matches!(source, ToolCallSource::Direct)
 }
 
-pub(in crate::tools::registry) fn admission_tracking_enabled(source: &ToolCallSource, configured: bool) -> bool {
-    configured && projection_is_provider_visible(source)
-}
-
 pub(in crate::tools::registry) fn projection_admission_required(
     source: &ToolCallSource,
     tool_name: &ToolName,
@@ -178,13 +174,7 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
             .essential_inline
             .get(crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY)
             == Some(&Value::Bool(true));
-    let retain_for_history = track_for_admission
-        && invocation
-            .step_context
-            .turn
-            .config
-            .completed_tool_history_projection;
-    if !needs_canonical_artifact && !force_inline_carrier && !retain_for_history {
+    if !needs_canonical_artifact && !force_inline_carrier && !track_for_admission {
         return None;
     }
     let materialization = if force_inline_carrier {

@@ -15,6 +15,26 @@ use super::ConfigManager;
 #[error("configuration changed before managed policy admission; retry the request")]
 pub struct ConfigGenerationChanged;
 
+/// How often a load or a write that another change overtook is done again before the client hears of it.
+pub(crate) const MAX_REPEATS: usize = 2;
+
+/// Runs `step` again when the policy generation moved before it published anything.
+pub(super) async fn repeat_if_overtaken<T, F: Future<Output = std::io::Result<T>>>(
+    mut step: impl FnMut() -> F,
+) -> std::io::Result<T> {
+    for _ in 0..MAX_REPEATS {
+        match step().await {
+            Err(err) if is_generation_change(&err) => {}
+            result => return result,
+        }
+    }
+    step().await
+}
+
+pub(crate) fn is_generation_change(err: &std::io::Error) -> bool {
+    err.get_ref().is_some_and(|source| source.is::<ConfigGenerationChanged>())
+}
+
 #[derive(Clone)]
 pub(super) struct CloudConfigLoader {
     pub(super) bundle: CloudConfigBundleLoader,

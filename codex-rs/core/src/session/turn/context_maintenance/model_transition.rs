@@ -45,7 +45,7 @@ pub(in crate::session::turn) async fn run_history_pre_sampling_compact(
     {
         return Ok(true);
     }
-    if check_previous_model && turn_context.config.completed_tool_history_projection {
+    if check_previous_model {
         retire_consumed_tool_outputs_before_cold_start(sess, turn_context, cancellation_token).await;
     }
     Ok(false)

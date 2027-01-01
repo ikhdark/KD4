@@ -24,7 +24,6 @@ pub(super) async fn acknowledge_consumed_history(
             )
         });
         sess.mark_tool_history_consumed(
-            turn_context,
             &consumed,
             client_session.effective_history().map_or(input, Arc::as_ref),
             generation_id.clone(),

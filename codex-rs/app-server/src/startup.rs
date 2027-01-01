@@ -1,5 +1,4 @@
 pub(crate) mod admission_window;
-pub(crate) mod config_warnings;
 pub(crate) mod effective_config;
 pub(crate) mod local_listener;
 pub(crate) mod remote_admission;

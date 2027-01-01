@@ -11,6 +11,9 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
 
+/// A replacement stream opens at most moments after the stream it replaces has closed.
+const KEPT_CLOSED_SUBSCRIPTIONS: usize = 16;
+
 /// Why a connection receives a thread's events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SubscriptionKind {
@@ -108,7 +111,7 @@ impl ThreadStateManager {
         });
     }
 
-    /// A remote client that opens a new stream does not subscribe again to the
+    /// A client that opens a new stream does not subscribe again to the
     /// turns its old stream was following, so it would never learn that they
     /// ended. Carry over that one notice, not the subscription.
     pub(crate) async fn inherit_running_turn_ends(
@@ -118,7 +121,16 @@ impl ThreadStateManager {
     ) {
         let candidates = {
             let state = self.state.lock().await;
-            let subscribed = state.thread_ids_by_connection.get(&predecessor).into_iter().flatten();
+            let subscribed = state
+                .thread_ids_by_connection
+                .get(&predecessor)
+                .or_else(|| {
+                    state.closed_subscriptions.iter().find_map(|(closed, thread_ids)| {
+                        (*closed == predecessor).then_some(thread_ids)
+                    })
+                })
+                .into_iter()
+                .flatten();
             let inherited = state.inherited_turn_ends.get(&predecessor).into_iter().flatten();
             subscribed
                 .map(|thread_id| (*thread_id, None))
@@ -227,6 +239,20 @@ impl ThreadStateManager {
             .thread_ids_by_connection
             .values()
             .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The threads that the client itself opened, without the agents it was attached to.
+    pub(crate) async fn opened_thread_ids(&self, connection_id: ConnectionId) -> HashSet<ThreadId> {
+        let state = self.state.lock().await;
+        let subscribed = state.thread_ids_by_connection.get(&connection_id).into_iter().flatten();
+        subscribed
+            .filter(|thread_id| {
+                state.threads.get(thread_id).is_some_and(|thread| {
+                    !thread.automatic_connection_ids.contains(&connection_id)
+                })
+            })
             .copied()
             .collect()
     }
@@ -417,6 +443,12 @@ impl ThreadStateManager {
             for thread_id in &thread_ids {
                 if let Some(thread_entry) = state.threads.get_mut(thread_id) {
                     thread_entry.unsubscribe(connection_id);
+                }
+            }
+            if !thread_ids.is_empty() {
+                state.closed_subscriptions.push_back((connection_id, thread_ids.clone()));
+                if state.closed_subscriptions.len() > KEPT_CLOSED_SUBSCRIPTIONS {
+                    state.closed_subscriptions.pop_front();
                 }
             }
             thread_ids

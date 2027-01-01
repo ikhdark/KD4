@@ -35,6 +35,8 @@ use http::HeaderMap;
 
 use self::commands::command_action;
 use self::commands::parse_commands;
+use self::commands::query_list;
+use self::commands::split_requests;
 use self::commands::validate_commands;
 use self::errors::cancelled_error;
 use self::errors::http_setup_error;
@@ -61,7 +63,7 @@ Batch independent queries/commands in one call. Examples:
 - PDF screenshot: `{"screenshot":[{"ref_id":"turn1view0","pageno":0}]}`.
 - Data: `finance` accepts ticker/type/market; `weather` location; `sports` league/fn/team; `time` utc_offset. Use their schemas.
 
-Omit the default `response_length: "short"`, other equivalent defaults, empty lists, and nulls. Send at most four `search_query` entries per call. With four entries set `response_length: "medium"` by default; `"long"` is also accepted.
+Omit the default `response_length: "short"`, other equivalent defaults, empty lists, and nulls.
 
 ## When to browse
 
@@ -195,16 +197,10 @@ impl WebSearchTool {
             return Err(cancelled_error());
         };
         let client = client.map_err(|_| search_deadline_error())??;
-        let request = SearchRequest {
-            id: self.session_id.clone(),
-            model: call.model.clone(),
-            input: recent_input(call.conversation_history.items()),
-            commands: Some(commands),
-            settings: self.settings.clone(),
-            max_output_tokens: Some(
-                u64::try_from(call.truncation_policy.token_budget()).unwrap_or(u64::MAX),
-            ),
-        };
+        let requests = split_requests(commands);
+        let max_output_tokens = u64::try_from(call.truncation_policy.token_budget() / requests.len())
+            .unwrap_or(u64::MAX);
+        let input = recent_input(call.conversation_history.items());
         let mut start = call.turn_item_emitter.emit_started(ExtensionItem::WebSearch(
             WebSearchItem {
                 id: call.call_id.clone(),
@@ -252,10 +248,52 @@ impl WebSearchTool {
         }
         drop(start);
 
-        let search_result = call
-            .cancellation_token
-            .run_until_cancelled(client.search_with_deadline(&request, HeaderMap::new(), deadline))
-            .await;
+        let mut output = String::new();
+        let mut search_result = Some(Ok(()));
+        for (index, commands) in requests.iter().enumerate() {
+            let request = SearchRequest {
+                id: self.session_id.clone(),
+                model: call.model.clone(),
+                input: input.clone(),
+                commands: Some(commands.clone()),
+                settings: self.settings.clone(),
+                max_output_tokens: Some(max_output_tokens),
+            };
+            let deadline = if index == 0 {
+                deadline
+            } else {
+                Instant::now() + SearchClient::<ReqwestTransport>::DEFAULT_OPERATION_TIMEOUT
+            };
+            match call
+                .cancellation_token
+                .run_until_cancelled(client.search_with_deadline(&request, HeaderMap::new(), deadline))
+                .await
+            {
+                Some(Ok(response)) => {
+                    if index > 0 {
+                        output.push_str("\n\n");
+                    }
+                    output.push_str(&response.output);
+                }
+                Some(Err(err)) if index > 0 => {
+                    // What the earlier requests found is delivered, with the rest named.
+                    output.push_str(&format!(
+                        "\n\n{SEARCH_STOPPED} {}. {}",
+                        query_list(&requests[index..]),
+                        search_error(&err)
+                    ));
+                    break;
+                }
+                Some(Err(err)) => {
+                    search_result = Some(Err(err));
+                    break;
+                }
+                None => {
+                    search_result = None;
+                    break;
+                }
+            }
+        }
         // Settlement is separate from the absolute search deadline and must
         // still run on cancellation. A slow emitter cannot change the result
         // or cause a request to be replayed.
@@ -274,9 +312,8 @@ impl WebSearchTool {
                     .map_or(error, |advice| temporary_search_error(Some(advice)));
                 Err(with_settlement_status(error, settled))
             }
-            Some(Ok(response)) => {
+            Some(Ok(())) => {
                 let settled = publish_terminal(&call, command_action, SearchTerminal::Completed, None, settle_by).await;
-                let mut output = response.output;
                 if !settled {
                     output.push_str(WEB_SETTLEMENT_UNCONFIRMED);
                 }
@@ -311,6 +348,7 @@ async fn publish_terminal(
     settled
 }
 
+const SEARCH_STOPPED: &str = "The search stopped here. No result for";
 const WEB_SETTLEMENT_UNCONFIRMED: &str =
     "\nThe separate web search status update was not confirmed. Do not repeat the search solely for that status.";
 

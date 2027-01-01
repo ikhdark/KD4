@@ -86,7 +86,8 @@ pub async fn start_stdio_connection(
     }
     let stdout = NativeStdout::new()?;
     let (connection, stdin_lines) =
-        open_stdio_connection(&transport_event_tx, &shutdown_token, spawn_stdin_line_reader).await?;
+        open_stdio_connection(&transport_event_tx, &shutdown_token, None, spawn_stdin_line_reader)
+            .await?;
     let (drain_tx, drain_rx) = oneshot::channel();
     let owner = tokio::spawn(serve_stdio_connections(
         transport_event_tx,
@@ -111,6 +112,7 @@ struct OpenStdioConnection {
 async fn open_stdio_connection<T>(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     shutdown_token: &CancellationToken,
+    replaces: Option<ConnectionId>,
     prepare_native_input: impl FnOnce() -> IoResult<T>,
 ) -> IoResult<(OpenStdioConnection, T)> {
     let reservation = timeout(
@@ -147,7 +149,7 @@ async fn open_stdio_connection<T>(
         origin: ConnectionOrigin::Stdio,
         writer: writer_tx,
         disconnect_sender: Some(cancellation.clone()),
-        replaces: None,
+        replaces,
     });
     Ok((
         OpenStdioConnection {
@@ -368,7 +370,8 @@ where
         // Register the replacement before the retired connection closes, so a
         // server whose only client is this one never counts zero connections.
         let replacement =
-            open_stdio_connection(&transport_event_tx, &shutdown_token, || Ok(())).await;
+            open_stdio_connection(&transport_event_tx, &shutdown_token, Some(connection_id), || Ok(()))
+                .await;
         let replacement = match replacement {
             Ok((replacement, ())) => replacement,
             Err(error) => {

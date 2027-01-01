@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use codex_builtin_extensions::install_builtin_extensions;
+use codex_code_mode::CodeModeSessionProvider;
+use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::SCRIPT_RUNNING;
 use codex_core::CodexThread;
 use codex_core::ScriptedInterruption;
@@ -80,11 +82,15 @@ pub(super) async fn run(
     config_overrides: CliConfigOverrides,
 ) -> anyhow::Result<EndState> {
     let deadline = Instant::now() + Duration::from_secs(command.time_limit);
-    let workspace = dunce::canonicalize(&command.workspace)
-        .with_context(|| format!("--workspace {} is not a folder", command.workspace.display()))?;
+    let workspace = command.workspace.context("the offline turn needs a workspace")?;
+    let workspace = dunce::canonicalize(&workspace)
+        .with_context(|| format!("--workspace {} is not a folder", workspace.display()))?;
     anyhow::ensure!(workspace.is_dir(), "--workspace {} is not a folder", workspace.display());
     let mut source = TurnSource::load(&command.source, command.turn.as_deref())?;
     let tools = resolve_tools(command.tools, &mut source, &workspace)?;
+    if tools == ToolSource::Real && source.starts_cells() {
+        require_code_mode_host()?;
+    }
     let refusal = command
         .refuse_call
         .map(|id| Refusal::select(&source, tools, id))
@@ -164,6 +170,29 @@ pub(super) async fn run(
     let (end, document) = turn.finish(tools, &tool_side, diagnostics);
     super::print_document(&document)?;
     Ok(end)
+}
+
+/// A build of codex-cli alone leaves the host out, and every cell of the turn would fail.
+fn require_code_mode_host() -> anyhow::Result<()> {
+    let Err(error) = ProcessOwnedCodeModeSessionProvider::default().availability() else {
+        return Ok(());
+    };
+    let program = std::env::current_exe()?;
+    // Only a program in a target folder says where its host belongs.
+    let build = program.parent().filter(|folder| folder.join(".cargo-lock").exists()).and_then(|folder| {
+        let profile = match folder.file_name()?.to_str()? {
+            "debug" => "dev",
+            profile => profile,
+        };
+        Some(format!(
+            "cargo build -p codex-cli -p codex-code-mode-host --profile {profile} --target-dir \"{}\"",
+            folder.parent()?.display()
+        ))
+    });
+    anyhow::bail!(
+        "the script runs cells, which need codex-code-mode-host.exe beside codex.exe ({error}). In codex-rs: {}",
+        build.as_deref().unwrap_or("cargo build -p codex-cli -p codex-code-mode-host")
+    )
 }
 
 fn resolve_tools(

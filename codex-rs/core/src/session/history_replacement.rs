@@ -160,11 +160,7 @@ impl Session {
                 .map_err(|_| {
                     CodexErr::Fatal(DURABLE_HISTORY_GATE_CLOSED.to_string())
                 })?;
-            let tool_history_io_permit = if turn_context.config.completed_tool_history_projection {
-                Some(session.acquire_tool_history_io_permit().await?)
-            } else {
-                None
-            };
+            let tool_history_io_permit = session.acquire_tool_history_io_permit().await?;
             // Reserve the next window under the ordered commit gate, but leave
             // live metadata unchanged until its rollout record is durable.
             let (window_number, window_ids, source_history) = {
@@ -239,47 +235,27 @@ impl Session {
                 previous_window_id: window_ids.previous_window_id.map(|id| id.to_string()),
                 window_id: window_ids.window_id.to_string(),
             };
-            let snapshot = if turn_context.config.completed_tool_history_projection {
-                let mut snapshot = session.state.lock().await.tool_history_state();
-                snapshot.retain_for_history(&items);
-                Some(snapshot)
-            } else {
-                None
-            };
+            let mut snapshot = session.state.lock().await.tool_history_state();
+            snapshot.retain_for_history(&items);
             // acquire_tool_history_io_permit drained the queue while excluding
             // producers, so writer admission cannot block behind this I/O lease.
-            let snapshot = if let Some(snapshot) = snapshot {
-                let rollout_barrier = session.live_thread().clone();
-                Some(tokio::task::spawn_blocking(move || {
-                    let command = session::ToolHistoryPersistenceCommand::ReplaceSnapshot {
-                        snapshot: Box::new(snapshot), rollout_barrier,
-                    };
-                    let retained_bytes = command.retained_bytes();
-                    (command, retained_bytes)
-                }).await.map_err(|error| CodexErr::Fatal(error.to_string()))?)
-            } else {
-                None
-            };
-            let mut persistence_writer = if snapshot.is_some() {
-                Some(session.tool_history_persistence.writer().await)
-            } else {
-                None
-            };
+            let rollout_barrier = session.live_thread().clone();
+            let (command, retained_bytes) = tokio::task::spawn_blocking(move || {
+                let command = session::ToolHistoryPersistenceCommand::ReplaceSnapshot {
+                    snapshot: Box::new(snapshot), rollout_barrier,
+                };
+                let retained_bytes = command.retained_bytes();
+                (command, retained_bytes)
+            }).await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
+            let mut persistence_writer = session.tool_history_persistence.writer().await;
             // The old durable ledger remains a safe superset until the rollout
             // commits. Keep the worker behind this writer; rollback the reserved
             // prune if append fails, including unwinding before publication.
-            let snapshot_reservation = match (persistence_writer.as_mut(), snapshot) {
-                (Some(writer), Some((command, retained_bytes))) => Some(
-                    writer
-                        .reserve_snapshot(command, retained_bytes)
-                        .map_err(|error| {
-                            CodexErr::Fatal(format!(
-                                "failed to reserve compacted tool history: {error}"
-                            ))
-                        })?,
-                ),
-                _ => None,
-            };
+            let snapshot_reservation = persistence_writer
+                .reserve_snapshot(command, retained_bytes)
+                .map_err(|error| {
+                    CodexErr::Fatal(format!("failed to reserve compacted tool history: {error}"))
+                })?;
             // Cancellation can stop preparation, but cannot race a durable commit.
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
@@ -323,9 +299,7 @@ impl Session {
                 session.services.advance_planning_generation(&mut state);
                 state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
             }
-            snapshot_reservation
-                .into_iter()
-                .for_each(session::ToolHistorySnapshotReservation::commit);
+            snapshot_reservation.commit();
             // A failed later prune remains a dirty queue obligation. The old
             // persisted superset and protection markers still cover this commit.
             drop(persistence_writer);

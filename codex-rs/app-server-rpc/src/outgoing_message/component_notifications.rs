@@ -1,6 +1,5 @@
 use super::OutgoingEnvelope;
 use super::OutgoingMessageSender;
-use super::RESOURCE_DELIVERY_TIMEOUT;
 use super::ThreadScopedOutgoingMessageSender;
 use super::remove_index_value;
 use std::collections::HashMap;
@@ -237,7 +236,7 @@ impl OutgoingMessageSender {
                 Some((id, connection.delivery_route(), owner))
             }).collect::<Vec<_>>()
         };
-        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let deadline = self.delivery_deadline();
         let mut published = false;
         for (connection_id, route, owner) in targets {
             let permit = tokio::select! {

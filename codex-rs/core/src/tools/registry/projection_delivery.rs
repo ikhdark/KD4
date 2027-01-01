@@ -7,7 +7,6 @@ use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::ParsedFunctionArguments;
-use crate::tools::registry::output_projection::admission_tracking_enabled;
 use crate::tools::registry::output_projection::prepare_model_projection;
 use crate::tools::registry::output_projection::project_model_output;
 use crate::tools::registry::output_projection::projection_admission_required;
@@ -41,14 +40,6 @@ pub(super) async fn deliver_model_projection(
         &invocation.source,
         &invocation.tool_name,
         force_inline_carrier,
-    );
-    let admission_tracking_enabled = admission_tracking_enabled(
-        &invocation.source,
-        invocation
-            .step_context
-            .turn
-            .config
-            .completed_tool_history_projection,
     );
     let phase_started = Instant::now();
     let projection_input = prepare_model_projection(
@@ -97,7 +88,7 @@ pub(super) async fn deliver_model_projection(
     }
     if let Some(projection) = &model_projection {
         projection.record_facts(invocation, provider_visible).await;
-        if admission_tracking_enabled && let Some(candidate) = &projection.candidate {
+        if provider_visible && let Some(candidate) = &projection.candidate {
             let phase_started = Instant::now();
             invocation
                 .session

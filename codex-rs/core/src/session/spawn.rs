@@ -28,7 +28,14 @@ use tracing::error;
 use tracing::info_span;
 use tracing::warn;
 
-fn event_channel() -> (async_channel::Sender<Event>, async_channel::Receiver<Event>) {
+fn event_channel(
+    session_source: &SessionSource,
+) -> (async_channel::Sender<Event>, async_channel::Receiver<Event>) {
+    // The reader of `codex exec` may pause for as long as its user holds the
+    // console. One run is short, so its events wait instead of ending it.
+    if matches!(session_source, SessionSource::Exec) {
+        return async_channel::unbounded();
+    }
     // The queue bounds the event count. Only live-only offers are also capped
     // at `MAX_EVENT_BYTES`; required events are never refused for size, so the
     // queue has no fixed byte envelope.
@@ -97,7 +104,7 @@ impl Codex {
             offline_driver,
         } = args;
         let (tx_sub, rx_sub) = async_channel::bounded(SUBMISSION_CHANNEL_CAPACITY);
-        let (tx_event, rx_event) = event_channel();
+        let (tx_event, rx_event) = event_channel(&session_source);
 
         let LoadedUserInstructions {
             instructions: user_instructions,

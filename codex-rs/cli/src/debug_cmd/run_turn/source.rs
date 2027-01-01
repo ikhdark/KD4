@@ -19,6 +19,7 @@ use super::recording;
 
 /// Observes a running cell. Its scripted form names no cell, see `expand_item`.
 pub(super) const WAIT_TOOL: &str = "wait";
+const EXEC_TOOL: &str = "exec";
 
 /// Selects KD4's own prompt policy, like the models in daily use.
 const DEFAULT_MODEL: &str = "gpt-6.3-astra";
@@ -99,12 +100,21 @@ impl TurnSource {
     pub(super) fn load(path: &Path, turn: Option<&str>) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        if path.extension().is_some_and(|extension| extension == "jsonl") {
+        if is_recording(path) {
             return recording::parse(&text, turn);
         }
         anyhow::ensure!(turn.is_none(), "--turn applies to a recorded rollout (.jsonl)");
         parse_script(&text).with_context(|| format!("invalid script {}", path.display()))
     }
+
+    /// Whether a reply runs Code Mode. Workers only answer what a cell of the main thread started.
+    pub(super) fn starts_cells(&self) -> bool {
+        self.steps.iter().flat_map(|step| &step.items).any(|item| item["name"] == EXEC_TOOL)
+    }
+}
+
+pub(super) fn is_recording(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "jsonl")
 }
 
 #[derive(Deserialize)]
@@ -246,11 +256,11 @@ fn expand_item(item: Value, thread: &str, step: usize, index: usize) -> anyhow::
     }
     let shorthand = (item.len() == 1).then(|| item.into_iter().next()).flatten();
     match shorthand {
-        Some((key, Value::String(text))) if key == "exec" => Ok(json!({
+        Some((key, Value::String(text))) if key == EXEC_TOOL => Ok(json!({
             "type": "custom_tool_call",
             "id": format!("item_{thread}{step}_{index}"),
             "call_id": format!("call_{thread}{step}_{index}"),
-            "name": "exec",
+            "name": EXEC_TOOL,
             "input": text,
         })),
         Some((key, Value::String(text))) if key == "answer" || key == "say" => Ok(json!({

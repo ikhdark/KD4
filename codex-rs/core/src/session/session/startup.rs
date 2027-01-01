@@ -232,6 +232,7 @@ impl Session {
                 auth.as_ref(),
                 &mcp_launch.mcp_servers,
             );
+            let hidden_tools_warning = mcp_launch.hidden_tools_warning();
 
             phases.mark("warnings_telemetry");
             // Start (or inherit) the local workspace resolution without joining it.
@@ -297,7 +298,7 @@ impl Session {
             );
             state
                 .history
-                .set_pressure_reasoning_retirement(config.pressure_reasoning_retirement);
+                .set_pressure_reasoning_retirement(true);
             let tool_history_read_only = install_initial_tool_history(
                 &mut state,
                 initial_tool_history,
@@ -317,6 +318,9 @@ impl Session {
             phases.mark("plugins");
             for warning in plugin_outcome.load_warnings() {
                 startup_warnings.push(warning.clone());
+            }
+            if let Some(warning) = hidden_tools_warning {
+                startup_warnings.push(warning);
             }
             let hooks = hooks_result
                 .map_err(|err| anyhow::Error::new(err).context("hook discovery worker failed"))?;
@@ -548,10 +552,7 @@ impl Session {
                 sess.record_initial_history_with_facts(initial_history, startup_rollout_facts, fork_origins),
             )
             .await?;
-            if config.completed_tool_history_projection
-                && restores_initial_tool_history
-                && !tool_history_read_only
-            {
+            if restores_initial_tool_history && !tool_history_read_only {
                 sess.finalize_initial_tool_history_state(
                     config.codex_home.as_path(),
                     tool_history_fork_source,

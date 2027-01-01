@@ -1,10 +1,12 @@
 //! Loading effective configuration for a working directory or thread.
 
 mod load_cache;
-mod policy_generation;
+pub(crate) mod policy_generation;
+mod read_versions;
 mod requirements_sync;
 
 use self::load_cache::ConfigLoadCache;
+pub(crate) use self::read_versions::ReadVersions;
 use codex_app_server_transport::RemoteControlHandle;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
@@ -26,6 +28,7 @@ use tokio::sync::Notify;
 use toml::Value as TomlValue;
 pub use policy_generation::ConfigGenerationChanged;
 use policy_generation::CloudConfigLoader;
+use policy_generation::repeat_if_overtaken;
 
 const CONFIG_MANAGER_LOG_TARGET: &str = module_path!();
 
@@ -47,6 +50,7 @@ pub struct ConfigManager {
     runtime_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     remote_control_handle: Arc<RwLock<Option<RemoteControlHandle>>>,
     requirements_sync_retry: Arc<Notify>,
+    pub(crate) read_versions: ReadVersions,
 }
 
 impl ConfigManager {
@@ -71,6 +75,7 @@ impl ConfigManager {
             runtime_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             remote_control_handle: Arc::new(RwLock::new(None)),
             requirements_sync_retry: Arc::new(Notify::new()),
+            read_versions: ReadVersions::default(),
         }
     }
 
@@ -131,6 +136,10 @@ impl ConfigManager {
     }
 
     async fn load_uncached_config(&self, cwd: Option<PathBuf>) -> std::io::Result<Config> {
+        repeat_if_overtaken(|| self.load_uncached_config_once(cwd.clone())).await
+    }
+
+    async fn load_uncached_config_once(&self, cwd: Option<PathBuf>) -> std::io::Result<Config> {
         let generation = self.policy_generation();
         self.validate_policy_generation(generation)?;
         let ignore_project_config = cwd.is_none();
@@ -142,6 +151,13 @@ impl ConfigManager {
     }
 
     pub async fn load_latest_config_for_thread(
+        &self,
+        thread_config: &Config,
+    ) -> std::io::Result<Config> {
+        repeat_if_overtaken(|| self.load_latest_config_for_thread_once(thread_config)).await
+    }
+
+    async fn load_latest_config_for_thread_once(
         &self,
         thread_config: &Config,
     ) -> std::io::Result<Config> {
@@ -283,6 +299,13 @@ impl ConfigManager {
     // A consumer that validates the effective config can reject the exact
     // candidate it used, without clearing a concurrently loaded replacement.
     pub(crate) async fn load_config_layers_with_candidate(
+        &self,
+        cwd: Option<AbsolutePathBuf>,
+    ) -> std::io::Result<(ConfigLayerStack, CloudConfigBundleLoader)> {
+        repeat_if_overtaken(|| self.load_config_layers_once(cwd.clone())).await
+    }
+
+    async fn load_config_layers_once(
         &self,
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<(ConfigLayerStack, CloudConfigBundleLoader)> {

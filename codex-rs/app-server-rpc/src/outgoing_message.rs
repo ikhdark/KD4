@@ -60,6 +60,7 @@ pub const LOCAL_OPERATION_PREFIX: &str = "local:";
 pub type ClientRequestResult = std::result::Result<Result, JSONRPCErrorError>;
 
 pub const RESOURCE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const EMBEDDED_DELIVERY_PATIENCE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Reserve output capacity before locking mutable state. Sending a freshly
 /// captured notification through this permit is synchronous, so publication
@@ -317,6 +318,18 @@ impl OutgoingMessageSender {
 
     fn notification_sender(&self) -> &mpsc::Sender<OutgoingEnvelope> {
         self.notification_sender.as_ref().unwrap_or(&self.sender)
+    }
+
+    /// When a notification that finds no room gives up on its client. The client of the embedded
+    /// server may pause for as long as its user holds the output, so there only the end of the
+    /// client or of the server stops the wait.
+    pub(crate) fn delivery_deadline(&self) -> tokio::time::Instant {
+        let patience = if self.has_separate_notification_lane() {
+            EMBEDDED_DELIVERY_PATIENCE
+        } else {
+            RESOURCE_DELIVERY_TIMEOUT
+        };
+        tokio::time::Instant::now() + patience
     }
 
     pub fn has_separate_notification_lane(&self) -> bool {

@@ -23,6 +23,7 @@ use crate::overrides::cli_overrides_need_merged_validation;
 use crate::overrides::validate_surviving_cli_overrides;
 use crate::state::ConfigLayerEntry;
 use crate::state::ConfigLayerStack;
+use crate::unknown_settings::unknown_settings_warning;
 use crate::loader::options::ConfigLoadOptions;
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -222,7 +223,7 @@ pub async fn load_config_layers_state(
         None
     };
 
-    let (startup_warnings, project_discovery) = discover_project_layers(
+    let (mut startup_warnings, project_discovery) = discover_project_layers(
         fs,
         codex_home,
         cwd,
@@ -233,6 +234,16 @@ pub async fn load_config_layers_state(
         &managed_layer,
     )
     .await?;
+
+    // The layers so far whose unknown settings are not refused already.
+    startup_warnings.extend(
+        layers
+            .iter()
+            .filter(|layer| {
+                matches!(layer.name, ConfigLayerSource::User { .. } | ConfigLayerSource::Project { .. })
+            })
+            .filter_map(unknown_settings_warning),
+    );
 
     // Add a layer for runtime overrides from the CLI or UI, if any exist.
     layers.extend(cli_layer);
