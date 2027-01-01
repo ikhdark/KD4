@@ -5,8 +5,7 @@ use std::borrow::Cow;
 const DESKTOP_CONTEXT_HEADING: &str = "# Codex desktop context";
 const UNDISCOVERABLE_DESKTOP_TOOLS: &str =
     "These names cannot be discovered with tool_search in this inventory; report unavailable capabilities rather than searching for them.";
-const DESKTOP_GUIDANCE_READ_FIRST: &str =
-    "Before using any of these features, read its guidance there. Availability does not authorize actions.";
+const AVAILABILITY_IS_NOT_AUTHORITY: &str = "Availability does not authorize actions.";
 
 pub const LOCATOR: &str = "context:desktop";
 
@@ -16,39 +15,64 @@ const SECTION_SEPARATOR: &str = "\n### ";
 
 /// The callable names in the supported Desktop guidance, by section. Do not
 /// infer tools from arbitrary backticked identifiers such as argument names.
+const SECTIONS_WITH_TOOLS: &[(&str, &[&str])] = &[
+    ("Automations", &["automation_update", "set_thread_archived"]),
+    ("Thread Coordination", &[
+        "create_thread",
+        "fork_thread",
+        "handoff_thread",
+        "list_archived_threads",
+        "list_threads",
+        "read_thread",
+        "send_message_to_thread",
+        "set_thread_archived",
+        "set_thread_pinned",
+        "set_thread_title",
+        "wait_threads",
+    ]),
+    ("Worktrees", &["archive_worktree", "create_worktree", "restore_worktree"]),
+    ("Sidebar Organization", &[
+        "create_sidebar_section",
+        "delete_sidebar_section",
+        "list_projects",
+        "list_threads",
+        "move_project_to_sidebar_section",
+        "move_thread_to_sidebar_section",
+        "rename_sidebar_section",
+        "reorder_sidebar_projects",
+        "reorder_sidebar_sections",
+    ]),
+];
+/// No call shows that these are needed, so they stay behind the locator.
+const SECTIONS_WITHOUT_TOOLS: [&str; 3] =
+    ["Pull request diff links", "Inline Code Comments", "Inline Artifact Follow-Ups"];
+
 fn deferred_section(section: &str) -> Option<(&str, &'static [&'static str])> {
     let heading = section.lines().next().unwrap_or_default().trim();
-    let tools: &[&str] = match heading {
-        "Automations" => &["automation_update", "set_thread_archived"],
-        "Thread Coordination" => &[
-            "create_thread",
-            "fork_thread",
-            "handoff_thread",
-            "list_archived_threads",
-            "list_threads",
-            "read_thread",
-            "send_message_to_thread",
-            "set_thread_archived",
-            "set_thread_pinned",
-            "set_thread_title",
-            "wait_threads",
-        ],
-        "Worktrees" => &["archive_worktree", "create_worktree", "restore_worktree"],
-        "Sidebar Organization" => &[
-            "create_sidebar_section",
-            "delete_sidebar_section",
-            "list_projects",
-            "list_threads",
-            "move_project_to_sidebar_section",
-            "move_thread_to_sidebar_section",
-            "rename_sidebar_section",
-            "reorder_sidebar_projects",
-            "reorder_sidebar_sections",
-        ],
-        "Pull request diff links" | "Inline Code Comments" | "Inline Artifact Follow-Ups" => &[],
-        _ => return None,
+    if SECTIONS_WITHOUT_TOOLS.contains(&heading) {
+        return Some((heading, &[]));
+    }
+    SECTIONS_WITH_TOOLS.iter().find(|(known, _)| *known == heading).copied()
+}
+
+/// Whether a supported section gives guidance for this tool.
+pub fn has_guidance_for(tool: &str) -> bool {
+    SECTIONS_WITH_TOOLS.iter().any(|(_, tools)| tools.contains(&tool))
+}
+
+/// The sections for this tool that the prompt left out, each with its heading.
+pub fn guidance_for(instructions: &str, tool: &str) -> Vec<String> {
+    if matches!(project(instructions), Cow::Borrowed(_)) {
+        return Vec::new();
+    }
+    let Some((_, body)) = supported_body(instructions) else {
+        return Vec::new();
     };
-    Some((heading, tools))
+    body.split(SECTION_SEPARATOR)
+        .skip(1)
+        .filter(|section| deferred_section(section).is_some_and(|(_, tools)| tools.contains(&tool)))
+        .map(|section| format!("### {}", section.trim_end()))
+        .collect()
 }
 
 /// Appended to the deferred guidance when `read_file` serves it, so only a turn
@@ -142,28 +166,33 @@ pub fn project(instructions: &str) -> Cow<'_, str> {
         return Cow::Borrowed(instructions);
     };
     let mut kept = String::new();
-    let mut deferred = Vec::new();
+    let (mut to_read, mut with_tools) = (Vec::new(), Vec::new());
     let mut removed_bytes = 0;
     let mut sections = body.split(SECTION_SEPARATOR);
     kept.push_str(sections.next().unwrap_or_default());
     for section in sections {
-        if let Some((heading, _)) = deferred_section(section) {
+        if let Some((heading, tools)) = deferred_section(section) {
             removed_bytes += SECTION_SEPARATOR.len() + section.len();
-            deferred.push(heading);
+            if tools.is_empty() { to_read.push(heading) } else { with_tools.push(heading) }
         } else {
             kept.push_str(SECTION_SEPARATOR);
             kept.push_str(section);
         }
     }
-    if deferred.is_empty() {
+    if removed_bytes == 0 {
         return Cow::Borrowed(instructions);
     }
     // Keep the choice independent of the request, and keep short guidance
     // eager when loading it by locator would add bytes to the prefix.
-    let locator = format!(
-        "\n\nAdditional Desktop guidance ({}) is retained at `read_file(path=\"{LOCATOR}\")`. {DESKTOP_GUIDANCE_READ_FIRST}\n",
-        deferred.join(", ")
-    );
+    let mut locator = String::from("\n\n");
+    if !to_read.is_empty() {
+        locator.push_str(&format!("Read `read_file(path=\"{LOCATOR}\")` before you use: {}. ", to_read.join(", ")));
+    }
+    if !with_tools.is_empty() {
+        locator.push_str(&format!("Guidance arrives by itself when you find or first call the tools of: {}. ", with_tools.join(", ")));
+    }
+    locator.push_str(AVAILABILITY_IS_NOT_AUTHORITY);
+    locator.push('\n');
     if locator.len() >= removed_bytes {
         return Cow::Borrowed(instructions);
     }

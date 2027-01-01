@@ -75,15 +75,7 @@ pub(super) async fn read_host_locator(
         };
         context_snapshot(&args.path, contents)
     } else if args.path == codex_conversation::context::IMAGE_WORKFLOW_LOCATOR {
-        let home = turn.config.codex_home.to_path_buf();
-        let assets = tokio::task::spawn_blocking(move || super::image_assets::resolve(&home))
-            .await
-            .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?
-            .map_err(|err| FunctionCallError::RespondToModel(format!("image workflow: {err}")))?;
-        context_snapshot(
-            &args.path,
-            codex_conversation::context::image_generation_workflow(&assets),
-        )
+        context_snapshot(&args.path, image_workflow(turn).await.map_err(FunctionCallError::RespondToModel)?)
     } else if args.path == crate::session::multi_agents::USAGE_HINT_LOCATOR {
         let contents =
             crate::session::multi_agents::full_usage_hint_text(turn, &turn.session_source);
@@ -98,6 +90,17 @@ pub(super) async fn read_host_locator(
         return Ok(None);
     };
     Ok(Some(snapshot))
+}
+
+pub(crate) async fn image_workflow(
+    turn: &crate::session::turn_context::TurnContext,
+) -> Result<String, String> {
+    let home = turn.config.codex_home.to_path_buf();
+    let assets = tokio::task::spawn_blocking(move || super::image_assets::resolve(&home))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("image workflow: {error}"))?;
+    Ok(codex_conversation::context::image_generation_workflow(&assets))
 }
 
 const WORKFLOW_EVIDENCE: &str = concat!(

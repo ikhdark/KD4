@@ -147,6 +147,7 @@ mod model_usage;
 mod persistent_budget;
 mod persistent_guidance;
 pub(crate) mod multi_agents;
+pub(crate) mod topic_guides;
 pub(crate) mod paired_lifecycle;
 pub(crate) mod resume_inventory;
 mod rollout_reconstruction;

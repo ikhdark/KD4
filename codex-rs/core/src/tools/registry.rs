@@ -235,6 +235,8 @@ impl ToolRegistry {
         };
         let tool = Arc::clone(registered.runtime());
         let external_tool = registered.authorization_class() == TypedToolClass::DynamicExternal;
+        // Also for a call that is then refused: its guide helps with the next one.
+        crate::session::topic_guides::note_tool(&invocation.step_context.turn, &tool.semantic_tool_name());
 
         let telemetry_tags = tool.telemetry_tags(&invocation).await;
         let mut tool_result_tags =
