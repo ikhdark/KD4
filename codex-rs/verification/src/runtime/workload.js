@@ -6,8 +6,29 @@ const observeEvidence = (action, request) =>
 // other cells can continue; settlement compares every bound input again.
 const releaseWorkspaceMs = 1000;
 
+// A section arrives whole, up to this many rows. Printed, it shows the first ones.
+const evidenceRowLimit = 5000, evidencePageRows = 1000, evidencePrintedRows = 32;
+const evidencePins = paths => JSON.stringify(["evidence_pins", paths]);
+
 Object.defineProperty(globalThis,"execution_evidence",{value:async function execution_evidence(request){
-  return await observeEvidence("recorded",request);
+  const paths=request?.paths, key=evidencePins(paths);
+  const whole=["offset","limit","pins","selection"].every(name=>request?.[name]===undefined);
+  // A later page belongs to the recording as the first one found it, even if it grows meanwhile.
+  const known=!whole && request.pins===undefined && request.selection===undefined && request.offset>0
+    ? sessionFact(key) : undefined;
+  const result=await observeEvidence("recorded",{...request,...(whole && {limit:evidencePageRows}),
+    ...(known && {pins:JSON.parse(known)})});
+  if (result.rows) sessionFact(key,JSON.stringify(result.pins));
+  if (!whole || !result.rows) return result;
+  while (result.next_offset!=null && result.rows.length<evidenceRowLimit) {
+    const page=await observeEvidence("recorded",{...request,limit:evidencePageRows,offset:result.next_offset,pins:result.pins});
+    result.rows.push(...page.rows);
+    result.next_offset=page.next_offset;
+  }
+  result.complete=result.next_offset==null;
+  if (result.rows.length>evidencePrintedRows) printing.display(result,()=>({...result,
+    rows:result.rows.slice(0,evidencePrintedRows),rows_not_printed:result.rows.length-evidencePrintedRows}));
+  return result;
 }});
 
 Object.defineProperty(globalThis,"verify_feature",{value:async function verify_feature(request){
@@ -40,7 +61,7 @@ Object.defineProperty(globalThis,"verify_feature",{value:async function verify_f
     buildPreflight=before.build_binding;
     buildArmed=before.armed;
     try {
-      const result=await run_command({program:build.program,args:build.args,
+      const result=await run_command({...before.build,
         workdir:build.workdir??recipe.workdir,yield_time_ms:releaseWorkspaceMs});
       if (!result.ok || result.exit_code!==0 || result.terminal.process_exited!==true ||
           result.terminal.output_drained!==true || result.terminal.completion_recovered)
