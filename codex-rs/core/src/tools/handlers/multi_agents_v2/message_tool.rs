@@ -16,8 +16,9 @@ use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
 use codex_tools::builtin_specs::create_followup_task_tool;
 use codex_tools::builtin_specs::create_send_message_tool;
-use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptAmendment;
 use codex_agent_task_store::AttemptId;
+use codex_agent_task_store::StoreError;
 use codex_protocol::error::CodexErr;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolFailure;
@@ -35,15 +36,24 @@ const ONE_RECIPIENT_FORM: &str =
 const IDLE_RECIPIENT: &str =
     "The recipient has no running turn. It reads this message only if the root starts another turn for it with followup_task.";
 const FOLLOWUP_ROOT_ONLY: &str = "Only the root may send a typed follow-up";
+const FOLLOWUP_TARGET_MISSING: &str = "followup_task: name the worker in target.";
 const FOLLOWUP_UNBOUND: &str =
-    "no worker was woken; the requested IDs must match an active binding";
+    "no worker was woken; the requested attempt is not the worker's current one";
 const FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT: &str =
-    "no worker was woken; the requested attempt is not active";
-const FOLLOWUP_RECOVERY: &str = concat!(
-    "Use details.current_task_recovery to read the current attempt, receipt and gates, and agent_team/list typed_tasks to check the receiver binding. ",
-    "Do not silently retarget a successor. ",
-    "For an eligible correction, use agent_control/amend and pass its returned attempt.attempt_id to followup_task; new work requires agent_control/spawn.",
-);
+    "no worker was woken; its attempt ended meanwhile";
+const FOLLOWUP_RECOVERY: &str =
+    "details.current_task_recovery reads the current attempt and its receipt. To reach the worker as it is now, name only target.";
+/// The worker reads the request itself in the message, which the host cannot always read.
+const CORRECTION_REASON: &str =
+    "The root asks for a correction. Its message says what to change; the original assignment still applies.";
+
+/// Where a finished worker cannot take a correction, another one continues its work.
+fn no_correction(target: &str, reason: &str) -> FunctionCallError {
+    message_refusal(ToolFailureCode::InvalidInput, format!(
+        "followup_task: {reason}. To continue this work use agent_control/spawn with takes_over:{}; it starts a worker with this one's record.",
+        serde_json::json!(target),
+    ))
+}
 
 fn followup_refusal(attempt: TypedFollowupAttempt, reason: &str) -> FunctionCallError {
     let mut failure = ToolFailure::handler_refusal(
@@ -106,8 +116,9 @@ pub(crate) struct SendMessageArgs {
 pub(crate) struct FollowupTaskArgs {
     #[serde(default, deserialize_with = "schema::present_string")]
     pub(crate) target: Option<String>,
-    pub(crate) assignment_id: AssignmentId,
-    pub(crate) attempt_id: AttemptId,
+    /// Earlier versions also asked for both IDs.
+    pub(crate) assignment_id: Option<String>,
+    pub(crate) attempt_id: Option<AttemptId>,
     pub(crate) message: String,
 }
 
@@ -228,32 +239,63 @@ impl FollowupTaskHandler {
         if invocation.step_context.turn.session_source.is_non_root_agent() {
             return Err(message_refusal(ToolFailureCode::PermissionDenied, FOLLOWUP_ROOT_ONLY));
         }
-        let attempt = TypedFollowupAttempt {
-            assignment_id: args.assignment_id,
-            attempt_id: args.attempt_id,
+        let message = message_content(args.message)?;
+        let session = &invocation.session;
+        let coordinator = session.services.agent_control.task_coordinator();
+        let named = args.target.as_deref().or(args.assignment_id.as_deref())
+            .ok_or_else(|| message_refusal(ToolFailureCode::InvalidInput, FOLLOWUP_TARGET_MISSING))?;
+        let assignment_id = task::named_assignment(session, &invocation.step_context.turn, "followup_task", named)?;
+        let task = coordinator.get_agent_task_authorization(assignment_id).await.map_err(|error| message_refusal(
+            ToolFailureCode::RequiredOperationBlocked, task_store_error_detail("followup_task", error),
+        ))?;
+        let current = TypedFollowupAttempt { assignment_id, attempt_id: task.current_attempt.attempt_id };
+        if let Some(requested) = args.attempt_id.filter(|requested| *requested != current.attempt_id) {
+            return Err(followup_refusal(TypedFollowupAttempt { assignment_id, attempt_id: requested }, FOLLOWUP_UNBOUND));
+        }
+        let (attempt, correction) = if task.current_attempt.state.is_terminal() {
+            (correction_attempt(coordinator, assignment_id, named).await?, true)
+        } else {
+            (current, false)
         };
-        let target = match args.target {
-            Some(target) => target,
-            // Pin a concrete ID, never a path that could resolve to a successor.
-            // Canonical UUIDs cannot be mistaken for compact task-name aliases.
-            None => invocation.session.services.agent_control.task_coordinator()
-                .binding_for_assignment(attempt.assignment_id)
-                .filter(|binding| attempt.matches(binding))
-                .and_then(|binding| binding.thread_id)
-                .and_then(|id| codex_protocol::ThreadId::from_string(&id).ok())
-                .ok_or_else(|| followup_refusal(attempt, FOLLOWUP_UNBOUND))?
-                .to_string(),
-        };
+        // Pin a concrete ID, never a path that could resolve to a successor.
+        let thread = coordinator.get_agent_task_binding(assignment_id).await.ok().flatten()
+            .and_then(|binding| binding.thread_id)
+            .ok_or_else(|| followup_refusal(attempt, FOLLOWUP_UNBOUND))?;
         handle_message_string_tool(
             invocation,
             MessageDeliveryMode::Followup(attempt),
-            target,
-            message_content(args.message)?,
+            thread,
+            message,
             /*fanout_index*/ None,
         )
         .await
-        .map(single_message_output)
+        .map(|acknowledgment| single_message_output(Acknowledgment { correction, ..acknowledgment }))
         .map_err(|failure| failure.error)
+    }
+}
+
+/// A follow-up to a finished worker asks for a correction. Starts the one that a write
+/// assignment may have.
+async fn correction_attempt(
+    coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
+    assignment_id: codex_agent_task_store::AssignmentId,
+    target: &str,
+) -> Result<TypedFollowupAttempt, FunctionCallError> {
+    let amendment = AttemptAmendment {
+        source_manifest: None,
+        reason: CORRECTION_REASON.to_string(),
+        objective: None,
+        acceptance_criteria: None,
+        stop_condition: None,
+    };
+    match coordinator.amend_agent_task(assignment_id, amendment).await {
+        Ok(attempt) => Ok(TypedFollowupAttempt { assignment_id, attempt_id: attempt.attempt_id }),
+        // The store decides these before it writes anything.
+        Err(error @ (StoreError::InvalidAssignment(_) | StoreError::AmendmentLimitReached(_)
+            | StoreError::CorrectionNeedsWriteScope(_))) => Err(no_correction(target, &error.to_string())),
+        Err(error) => Err(message_refusal(
+            ToolFailureCode::RequiredOperationBlocked, task_store_error_detail("followup_task", error),
+        )),
     }
 }
 
@@ -302,6 +344,12 @@ impl From<FunctionCallError> for MessageDeliveryFailure {
     }
 }
 
+const ALREADY_QUEUED: &str = "You already sent this recipient the same text in this turn. It was not queued again.";
+
+/// The messages of one turn by recipient and content, with their message IDs.
+#[derive(Default)]
+struct SentMessages(std::sync::Mutex<std::collections::HashMap<(codex_protocol::ThreadId, String), String>>);
+
 /// What the sender of one queued message gets back.
 #[derive(Serialize)]
 struct Acknowledgment {
@@ -313,6 +361,9 @@ struct Acknowledgment {
     ended: Option<EndedRecipient>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_note: Option<&'static str>,
+    /// The worker had finished, so this started its one correction.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    correction: bool,
 }
 
 fn single_message_output(acknowledgment: Acknowledgment) -> Box<dyn ToolOutput> {
@@ -331,6 +382,7 @@ async fn handle_message_string_tool(
     message: String,
     fanout_index: Option<usize>,
 ) -> Result<Acknowledgment, MessageDeliveryFailure> {
+    use sha2::Digest;
     let ToolInvocation {
         session,
         step_context,
@@ -357,6 +409,7 @@ async fn handle_message_string_tool(
         .session_source
         .get_agent_path()
         .unwrap_or_else(AgentPath::root);
+    let content_hash = hex::encode(sha2::Sha256::digest(message.as_bytes()));
     let communication = match source {
         ToolCallSource::Direct => {
             communication_from_tool_message(author, receiver_agent_path.clone(), message)
@@ -376,7 +429,6 @@ async fn handle_message_string_tool(
         .with_sender_validation_scope(turn.validation_root_turn.clone());
     let mut communication = communication;
     communication.trigger_turn = matches!(mode, MessageDeliveryMode::Followup(_));
-    use sha2::Digest;
     let identity = serde_json::to_vec(&(session.thread_id, receiver_thread_id,
         &turn.sub_id, &call_id)).map_err(|error|
         FunctionCallError::RespondToModel(format!("message identity serialization failed: {error}")))?;
@@ -426,6 +478,16 @@ async fn handle_message_string_tool(
     } else {
         None
     };
+    let sent = turn.extension_data.get_or_init(SentMessages::default);
+    if mode == MessageDeliveryMode::QueueOnly
+        && let Some(message_id) = sent.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(receiver_thread_id, content_hash.clone())).cloned()
+    {
+        return Ok(Acknowledgment {
+            message_id, status: batch_outcome::RecipientStatus::Queued, coverage_id: None, ended: None,
+            delivery_note: Some(ALREADY_QUEUED), correction: false,
+        });
+    }
     if cancellation_token.is_cancelled() {
         return Err(message_refusal(
             ToolFailureCode::Cancelled,
@@ -509,6 +571,13 @@ async fn handle_message_string_tool(
         failure.details = Some(details);
         return Err(FunctionCallError::structured(failure).into());
     }
+    if typed_followup.is_some() {
+        control.start_upkeep(&session, &turn);
+    }
+    if mode == MessageDeliveryMode::QueueOnly {
+        sent.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((receiver_thread_id, content_hash), identity.clone());
+    }
     let coverage_id = coverage.map(|mut coverage| std::mem::take(&mut coverage.id));
     let receiver_is_root = receiver_agent_path.is_root();
     let ended = match mode {
@@ -542,5 +611,6 @@ async fn handle_message_string_tool(
         coverage_id,
         ended,
         delivery_note: is_idle.then_some(IDLE_RECIPIENT),
+        correction: false,
     })
 }

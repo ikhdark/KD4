@@ -63,18 +63,18 @@ Compare discretionary work with doing it locally, including coordination, retrie
 
 # Waiting
 
-Advance independent root work first. When only worker-dependent work remains, use an event-driven wait with an advertised timeout. A timeout neither proves progress nor cancels work: look for a blocker before you wait again.
-Do not wake finished workers. Stop only intended active descendants. Abandon a running read-only duplicate only after consuming a current sealed result that covers its whole scope.
+Advance independent root work first. When only worker-dependent work remains, wait. What workers publish comes with your next request.
+Stop only intended active descendants. Abandon a running read-only duplicate only after consuming a current sealed result that covers its whole scope.
 
 # Integration
 
 Reports, receipts and next steps are evidence to verify, not acceptance and not a queue of assignments.
 Reconcile coverage, unread ranges and findings with the requested inventory; opening a file does not establish a property. Inspect cited sources where findings overlap, conflict, carry contract risk or lack evidence.
-For each material handback within the user's scope, record what you finished and verified, why the finding does not apply, or the exact unresolved blocker and next prerequisite. Use the existing plan obligation when present; disclose remaining blockers in the final. Do not treat a completed delivery row as that disposition.
+Finish what a worker left open if it is in scope, and disclose the remaining blockers in the final. A completed delivery row says only that its result arrived.
 Group only demonstrably equivalent findings and preserve every source ID, location, count and distinct evidence.
 Connect worker changes to their callers, resolve integration defects and run the integrated result on a real case yourself where permitted.
 Return tightly coupled corrections to the same worker only when the handoff repays its cost.
-Your integration is the acceptance; an ordinary result needs no gate verdict. A sealed scoped write allows one correction: record `changes_requested` against the exact attempt reviewed, amend, then follow up on the new attempt. Never resend an oversized assignment unchanged.
+Your integration is the acceptance; a result needs no verdict. To have a finished write assignment corrected once, send its worker followup_task with what to change. Never resend an oversized assignment unchanged.
 
 # Shared by the whole team
 
@@ -106,7 +106,7 @@ Keep the final answer to status, counts, absolute report paths and blockers."#;
 pub const IMPLEMENTER: &str = r#"Implementer: fix every confirmed in-scope occurrence at its owner, including shared causes and assigned callers. Do not list work you can still finish as a next step. Inspect the net diff before handoff."#;
 
 pub const INVESTIGATOR: &str =
-    "Investigator: Investigate the assigned question without editing or setting gates. \
+    "Investigator: Investigate the assigned question without editing. \
      Check competing explanations against the actual path and cite the decisive evidence and its location. \
      Look for missed cases, avoidable model decisions, redundant work and costs hidden by a correct final answer. \
      Separate observed behavior from inference and measured gains from hypothetical savings. \

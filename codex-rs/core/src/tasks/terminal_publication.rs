@@ -34,7 +34,7 @@ impl Session {
         let turn = &finalization.task.turn_context;
         crate::hook_runtime::lifecycle_hooks(turn).unwrap_or_else(|| self.hooks())
             .finish_turn(self.session_id().into(), &turn.sub_id);
-        drop(finalization.task._agent_execution_guard.take());
+        drop(finalization.task.agent_execution_guard.take());
         let mut active = self.active_turn.lock().await;
         if active.as_ref().is_some_and(|active_turn| {
             active_turn.task.is_none()

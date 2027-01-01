@@ -14,19 +14,65 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::AgentPath;
+use super::FunctionCallError;
 use super::JsonValue;
 use super::assignment_local_failure;
-use super::continuation::sha256_text;
+use super::result::WaitAgentResult;
 use super::task_store_error_detail;
 
-#[derive(Clone, Default)]
-pub(super) struct HydratedAssignments {
-    pub(super) revisions: BTreeMap<AssignmentId, String>,
-    pub(super) tasks: BTreeMap<AssignmentId, AgentTask>,
-    pub(super) failures: BTreeMap<AssignmentId, String>,
+#[derive(Default)]
+struct HydratedAssignments {
+    revisions: BTreeMap<AssignmentId, String>,
+    tasks: BTreeMap<AssignmentId, AgentTask>,
+    failures: BTreeMap<AssignmentId, String>,
 }
 
-pub(super) async fn hydrate_assignments(
+const NOTHING_OPEN: &str =
+    "No worker is open or queued, so there is nothing to wait for and another wait returns at once.";
+const BLOCKED_WORKERS: &str =
+    " Those in `blocked` ended without finishing. Resolve or report what each one names.";
+
+/// The result of a wait for all open workers when there is none: what the ended ones still need.
+pub(super) async fn nothing_open(
+    session: &crate::session::session::Session,
+    caller: &AgentPath,
+) -> Result<WaitAgentResult, FunctionCallError> {
+    let coordinator = session.services.agent_control.task_coordinator();
+    let root = coordinator.root_session_id();
+    let owners = hydrate_wait_owner_assignments(
+        coordinator, coordinator.store().as_ref(), root.as_deref(), caller.as_str(),
+    ).await.map_err(FunctionCallError::RespondToModel)?;
+    let blocked = owners.tasks.iter()
+        .filter(|(_, task)| task.current_attempt.state == AttemptState::NeedsMain)
+        .map(|(assignment_id, task)| {
+            let receipt = task.receipt.as_ref();
+            json!({
+                "task_name": coordinator.binding_for_assignment(*assignment_id).map(|binding| binding.agent_path),
+                "state": task.current_attempt.state,
+                "blockers": receipt.map(|receipt| &receipt.blockers),
+                "next_action": receipt.and_then(|receipt| receipt.next_action.as_ref()),
+                "result_recovery": super::super::task::task_recovery(*assignment_id, Some(task.current_attempt.attempt_id)),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut result = WaitAgentResult { message: NOTHING_OPEN.into(), ..Default::default() };
+    if !blocked.is_empty() {
+        result.message.push_str(BLOCKED_WORKERS);
+    }
+    result.blocked = blocked;
+    if coordinator.unavailable_descendants().is_empty()
+        && let Some(states) = authoritative_wait_states(&owners)
+    {
+        result.authoritative_wait_signal =
+            authoritative_wait_signal(root.as_deref(), caller.as_str(), &states, Some(&result.message));
+    }
+    Ok(result)
+}
+
+fn sha256_text(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+async fn hydrate_assignments(
     coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
     assignment_ids: &BTreeSet<AssignmentId>,
 ) -> Result<HydratedAssignments, String> {
@@ -59,7 +105,7 @@ fn agent_task_revision(task: &AgentTask) -> Result<String, serde_json::Error> {
     serde_json::to_vec(task).map(|bytes| hex::encode(Sha256::digest(bytes)))
 }
 
-pub(super) async fn hydrate_wait_owner_assignments(
+async fn hydrate_wait_owner_assignments(
     coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
     store: Option<&std::sync::Arc<codex_agent_task_store::LocalAgentTaskStore>>,
     root_session_id: Option<&str>,
@@ -100,13 +146,8 @@ fn settled_disposition(
     disposition
 }
 
-pub(super) fn wait_owner_is_settled(assignments: &HydratedAssignments) -> bool {
-    assignments.failures.is_empty()
-        && settled_disposition(assignments.tasks.values().map(|task| task.current_attempt.state)).is_some()
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct AuthoritativeWaitState {
+struct AuthoritativeWaitState {
     assignment_id: String,
     attempt_id: String,
     state: AttemptState,
@@ -115,7 +156,7 @@ pub(super) struct AuthoritativeWaitState {
     task_revision: String,
 }
 
-pub(super) fn authoritative_wait_states(
+fn authoritative_wait_states(
     assignments: &HydratedAssignments,
 ) -> Option<Vec<AuthoritativeWaitState>> {
     if !assignments.failures.is_empty() {
@@ -153,7 +194,7 @@ fn authoritative_wait_state(task: &AgentTask, task_revision: String) -> Authorit
     }
 }
 
-pub(super) fn authoritative_wait_signal(
+fn authoritative_wait_signal(
     root_session_id: Option<&str>,
     consuming_agent_path: &str,
     states: &[AuthoritativeWaitState],

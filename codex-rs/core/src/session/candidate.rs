@@ -528,20 +528,6 @@ pub(crate) async fn changed_files(
     required.into_files(&project(turn)).await
 }
 
-/// What is missing for the changes of one worker, wherever they were made or merged.
-pub(crate) async fn gap_of_attempt(
-    session: &Session, turn: &TurnContext, assignment: AssignmentId, attempt: AttemptId,
-) -> Option<RuntimeGap> {
-    let Some(worker) = worker_paths(session, turn, Delivery::Exact(assignment, attempt)).await else {
-        return Some(RuntimeGap::UnknownEndpoints);
-    };
-    let mut required = behavior::Required::default();
-    within_limit(async {
-        required.include_worker(session, turn, &worker).await;
-        required.assess(session, turn, false).await.gap
-    }).await.unwrap_or(Some(RuntimeGap::Unfinished))
-}
-
 /// What the runs so far say about the files of one attempt, as these were then.
 #[derive(Default)]
 pub(crate) struct WorkerCheck {

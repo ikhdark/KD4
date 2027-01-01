@@ -1,5 +1,7 @@
 //! Owns what the parent records about a worker that started.
 
+use std::sync::Arc;
+
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AttemptId;
@@ -23,7 +25,7 @@ pub(super) struct StartedWorker<'a> {
 }
 
 pub(super) async fn record_started_worker(
-    session: &Session,
+    session: &Arc<Session>,
     turn: &TurnContext,
     call_id: &str,
     started: StartedWorker<'_>,
@@ -35,6 +37,7 @@ pub(super) async fn record_started_worker(
             "child_thread_id":new_thread_id, "assignment_id":assignment_id.to_string(),
             "agent_path":agent_path.to_string()}));
     }
+    session.services.agent_control.start_upkeep(session, turn);
     // Publish the parent coverage link before optional metadata can suspend.
     session.record_delegation_dispatch(turn, &dispatch_id, coverage_id, assignment_id);
     if assignment_kind == AssignmentKind::ScopedWrite {

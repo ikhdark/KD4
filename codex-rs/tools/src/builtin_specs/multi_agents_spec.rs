@@ -16,8 +16,6 @@ pub use messaging::create_send_message_tool;
 pub use spawn::SpawnAgentToolOptions;
 pub use spawn::create_spawn_agent_tool_v2;
 pub use wait::CompletionMode;
-pub use wait::WAIT_MAINTENANCE_INTERVAL_MS;
-pub use wait::validate_wait_timeout_ms;
 pub use wait::wait_agent_tool;
 
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]

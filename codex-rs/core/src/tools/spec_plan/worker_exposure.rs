@@ -23,7 +23,7 @@ fn eligibility(tool: &RegisteredTool) -> WorkerEligibility {
     let class = tool.authorization_class();
     let name = tool.tool_name().name.as_str();
     if !class.available_to_subagents()
-        || matches!(name, "spawn_agent" | "followup_task" | "set_agent_gate")
+        || matches!(name, "spawn_agent" | "followup_task")
         || (class == TypedToolClass::StructuredEdit && name != "apply_patch")
     {
         WorkerEligibility::Unavailable

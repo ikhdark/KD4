@@ -45,14 +45,11 @@ pub(crate) use message_tool::ancestor_refusal;
 pub(crate) use spawn::Handler as SpawnAgentHandler;
 pub(crate) use spawn::unstarted::UnstartedSpawns;
 pub(crate) use task::AbandonAgentTaskHandler;
-pub(crate) use task::AmendAgentTaskHandler;
 pub(crate) use task::GetAgentPartialResultHandler;
 pub(crate) use task::GetAgentTaskHandler;
 pub(crate) use task::PublishAgentPartialResultHandler;
-pub(crate) use task::SetAgentGateHandler;
 pub(crate) use task::SubmitAgentReceiptHandler;
 pub(crate) use task::settle_owed_report;
-pub(crate) use task::WaiveAgentGateHandler;
 pub(crate) use wait::Handler as WaitAgentHandler;
 
 #[macro_use]

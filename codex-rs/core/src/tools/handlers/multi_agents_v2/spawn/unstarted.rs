@@ -97,8 +97,8 @@ impl UnstartedSpawns {
             .map(|entry| entry.stage.subscribe())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries().is_empty()
+    pub(crate) fn paths(&self) -> Vec<String> {
+        self.entries().keys().cloned().collect()
     }
 
     pub(crate) fn queued(&self) -> Vec<QueuedWorker> {

@@ -217,14 +217,4 @@ impl LocalAgentTaskStore {
         self.wake_revision
             .send_modify(|revision| *revision = revision.saturating_add(1));
     }
-
-    /// Durable, dependency-aware freshness fence for one wait owner.
-    pub async fn task_state_revision_for_root(&self, root: &str) -> StoreResult<i64> {
-        Ok(sqlx::query_scalar("SELECT revision FROM root_task_state_revision WHERE root_session_id = ?")
-            .bind(root)
-            .fetch_optional(&self.pool)
-            .await?
-            .unwrap_or(0))
-    }
-
 }

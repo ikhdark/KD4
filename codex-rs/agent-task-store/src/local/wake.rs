@@ -23,7 +23,6 @@ macro_rules! wake_query {
     };
 }
 
-pub(super) mod automatic;
 pub(super) mod poller;
 pub(super) mod subscriptions;
 
@@ -223,22 +222,19 @@ impl LocalAgentTaskStore {
         Ok(())
     }
 
-    pub fn read_wake_events(
-        &self,
-        root_session_id: String,
-        after_event_id: Option<WakeEventId>,
-    ) -> TaskStoreFuture<'_, WakeRead> {
-        Box::pin(async move {
-            self.read_wake_events_impl(root_session_id, after_event_id)
-                .await
-        })
-    }
-
     /// Capture the authoritative stream tail without replaying old progress.
     /// Call before inspecting selected state; the existing wait then closes the
     /// read/subscribe race. Do not use the derived stream cache as evidence.
     pub async fn current_wake_cursor(&self, root_session_id: &str) -> StoreResult<Option<WakeEventId>> {
-        let cursor = wake_cursor_before_tail(&self.pool, root_session_id, 0).await?;
+        let cursor = wake_query!(
+            "SELECT wake_event_id FROM wakes WHERE root_session_id = ? AND current_record
+             ORDER BY wake_sequence DESC LIMIT 1",
+        )
+        .bind(root_session_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|row| row.try_get::<String, _>("wake_event_id"))
+        .transpose()?;
         cursor
             .as_deref()
             .map(|value| parse_persisted_id(value, "observations.wake_event_id"))
@@ -255,23 +251,6 @@ impl LocalAgentTaskStore {
                 .await
         })
     }
-}
-
-async fn wake_cursor_before_tail<'e>(
-    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
-    root_session_id: &str,
-    offset: usize,
-) -> StoreResult<Option<String>> {
-    Ok(wake_query!(
-        "SELECT wake_event_id FROM wakes WHERE root_session_id = ? AND current_record
-         ORDER BY wake_sequence DESC LIMIT 1 OFFSET ?",
-    )
-    .bind(root_session_id)
-    .bind(offset as i64)
-    .fetch_optional(executor)
-    .await?
-    .map(|row| row.try_get("wake_event_id"))
-    .transpose()?)
 }
 
 fn wake_event_from_observation_row(row: &sqlx::sqlite::SqliteRow) -> StoreResult<WakeEvent> {

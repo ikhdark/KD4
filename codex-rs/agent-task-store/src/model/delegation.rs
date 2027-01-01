@@ -53,9 +53,8 @@ impl AgentTask {
     /// Task reads already demote unmatched verdicts to pending.
     pub(crate) fn assess_delegation(&self) -> DelegationCoverage {
         let gates = self.gates.iter().map(|gate| match gate.status {
-            GateStatus::Pending => GateFact::Pending,
             GateStatus::ChangesRequested | GateStatus::Failed => GateFact::Rejected,
-            GateStatus::Waived => GateFact::Cleared,
+            GateStatus::Pending | GateStatus::Waived => GateFact::Cleared,
             GateStatus::Passed if gate.assignment_id == self.assignment.assignment_id
                 && gate.sealed_receipt_attempt_id == Some(self.current_attempt.attempt_id)
                 && gate.sealed_at.is_some() => match gate.kind {

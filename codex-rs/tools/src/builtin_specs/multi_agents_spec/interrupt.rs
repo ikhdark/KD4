@@ -8,12 +8,10 @@ use crate::ToolSpec;
 use super::output::agent_previous_status_output_schema;
 
 const INTERRUPT_TARGET: &str =
-    "Agent id or canonical task name to interrupt (from agent_control/spawn).";
+    "Task name or thread ID of the agent.";
 const INTERRUPT_AGENT: &str = concat!(
-    "Interrupt a spawned agent's current turn, if any, and return its previous status. ",
-    "Neither /root nor the caller itself is a valid target. ",
-    "Pass only the intended targets, never every row from agent_team/list. ",
-    "The agent remains available for messages and follow-up tasks.",
+    "Pause an agent: its current turn ends and it keeps its task. followup_task continues it. ",
+    "To stop it for good call agent_control/abandon instead; that alone is enough.",
 );
 
 pub fn create_interrupt_agent_tool_v2() -> ToolSpec {

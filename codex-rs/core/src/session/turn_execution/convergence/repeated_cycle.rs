@@ -11,21 +11,15 @@ use super::super::SamplingRequestAnalysis;
 use super::super::SamplingRequestBaselines;
 use super::super::SamplingRequestSettledState;
 use super::super::TurnExecutionControl;
-use super::super::WaitOwnerAdapter;
 use super::SamplingConvergenceDecision;
 
 const OWNER_IS_BLOCKED: &str =
-    "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker and finish independent work. If no in-scope action can resolve it, report only the affected work as blocked.";
-const BLOCKED_AGENT_RECEIPTS: &str = concat!(
-    "In the preceding wait result, inspect typed_deltas rows with state=needs_main. ",
-    "Use next_required_action and that worker's agent message to resolve the blocker. ",
-    "Only if you have no such message and its receipt has available:true, call agent_task with receipt.result_recovery.arguments unchanged. ",
-    "If neither exists, leave that attempt unresolved; do not create a replacement by repeating the wait.",
-);
+    "What you waited for is blocked until you act; waiting again changes nothing. Resolve the blocker, or report the affected work as blocked and finish the rest.";
 const WAIT_STAYS_SUPPRESSED: &str =
-    "The unchanged authoritative wait remains suppressed. Do not issue the same wait again. If the prior result supplied a blocked-owner receipt and next action, use them; otherwise resolve the recorded blocker. If no authorized action remains, report the affected blocker and finish independent work.";
+    "The same wait was not run again: nothing changed since it returned. Act on the blocker it named, or report it and finish the rest.";
 
 const RECENT_CYCLE_LIMIT: usize = 32;
+const BLOCKED_WORK_CHARS: usize = 2_000;
 
 // The first words name the notice in recorded sessions.
 const LOOP_RECOVERY: &str = "Repeated-loop recovery:";
@@ -36,6 +30,15 @@ const REPEATED_FAILURE: &str = concat!(
     "If neither is supplied, resolve the recorded blocker before retrying. Finish unaffected work; report the affected requirement as blocked only if no permitted route remains.",
 );
 const REPEATED_RESULT: &str = "The same call returned the same result and nothing changed since. Reuse the retained result for what it proves. Use a different authorized action for missing evidence instead of repeating the call.";
+
+fn blocked_work(result: &serde_json::Value) -> Option<String> {
+    let rows = result["blocked"].as_array()?.iter().map(|row| serde_json::json!({
+        "task_name": row["task_name"], "blockers": row["blockers"], "next_action": row["next_action"],
+    })).collect::<Vec<_>>();
+    (!rows.is_empty()).then(|| codex_utils_string::truncate_middle_chars(
+        &serde_json::Value::from(rows).to_string(), BLOCKED_WORK_CHARS,
+    ))
+}
 
 impl TurnExecutionControl {
     pub(super) fn evaluate_repeated_cycle_with_analysis(
@@ -132,14 +135,10 @@ impl TurnExecutionControl {
                             assignment_ids: observation.assignment_ids,
                         },
                     });
-                    let directive = if observation.result.adapter == WaitOwnerAdapter::MultiAgentV2
-                        && observation.result.value["typed_deltas"].as_array().is_some_and(|rows| {
-                            rows.iter().any(|row| row["state"] == codex_agent_task_store::AttemptState::NeedsMain.as_str())
-                        })
-                    {
-                        format!("{OWNER_IS_BLOCKED} {BLOCKED_AGENT_RECEIPTS}")
-                    } else {
-                        OWNER_IS_BLOCKED.to_string()
+                    // The blockers themselves, not where to find them.
+                    let directive = match blocked_work(&observation.result.value) {
+                        Some(blocked) => format!("{OWNER_IS_BLOCKED} {blocked}"),
+                        None => OWNER_IS_BLOCKED.to_string(),
                     };
                     SamplingConvergenceDecision {
                         continuation: ContinuationDisposition::ModelRequired,

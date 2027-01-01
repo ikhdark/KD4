@@ -22,6 +22,13 @@ impl AgentControl {
         .then(|| root_turn.validation_root_turn.clone())
     }
 
+    /// Whether this tree's root runs a turn, which is what can answer a waiting worker.
+    pub(crate) async fn root_turn_runs(&self) -> bool {
+        let Ok(state) = self.upgrade() else { return false };
+        let Ok(root) = state.get_thread(ThreadId::from(self.session_id)).await else { return false };
+        root.codex.session.active_turn.lock().await.as_ref().is_some_and(|turn| turn.task.is_some())
+    }
+
     /// Heartbeats a bound typed agent for as long as this loaded runtime lives. A finished turn
     /// idles instead of exiting, so follow-up and correction turns stay covered; a resumed or
     /// reloaded runtime gets its own watcher.

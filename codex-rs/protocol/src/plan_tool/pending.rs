@@ -38,7 +38,6 @@ pub enum NextOperation {
     #[serde(rename = "inventory.dispositions")]
     InventoryDispositions,
     AwaitOwner,
-    ReviewGates,
     ReportGap,
     RecoverHistory,
 }

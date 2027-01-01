@@ -1,60 +1,51 @@
-//! Owns which wait_agent argument combinations are valid.
+//! Owns what a wait call asks for, including the forms that earlier versions offered.
 
-use super::super::*;
-use crate::agent::control::completion::CompletionMode;
-use crate::agent::control::completion::SelectedContinuation;
-
-const DEPENDENCY_MODE_CONFLICT: &str =
-    "agent_team/wait: dependencies_only cannot combine with targets, continuation or completion_mode; dependency_cursor requires dependencies_only";
-const TARGET_MODE_CONFLICT: &str =
-    "agent_team/wait: use nonempty targets to start a selected wait or continuation to resume one, not both. completion_mode requires targets";
+use codex_tools::builtin_specs::CompletionMode;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WaitArgs {
-    pub(super) targets: Option<Vec<String>>,
-    pub(super) completion_mode: Option<CompletionMode>,
-    pub(super) continuation: Option<SelectedContinuation>,
-    #[serde(default)]
-    pub(super) dependencies_only: bool,
-    pub(super) dependency_cursor: Option<String>,
-    pub(super) timeout_ms: Option<i64>,
+    targets: Option<Vec<String>>,
+    completion_mode: Option<CompletionMode>,
+    /// Threads from before an update still hold this form.
+    continuation: Option<Continuation>,
+    #[serde(rename = "mailbox_only")]
+    _mailbox_only: Option<IgnoredAny>,
+    #[serde(rename = "dependencies_only")]
+    _dependencies_only: Option<IgnoredAny>,
+    #[serde(rename = "dependency_cursor")]
+    _dependency_cursor: Option<IgnoredAny>,
+    /// A wait ends on events. A deadline only ended it with nothing.
+    #[serde(rename = "timeout_ms")]
+    _timeout_ms: Option<IgnoredAny>,
 }
 
-pub(super) enum SelectedWait<'a> {
-    New { targets: &'a [String], mode: CompletionMode },
-    Resume(&'a SelectedContinuation),
+#[derive(Debug, Deserialize)]
+struct Continuation {
+    mode: Option<CompletionMode>,
+    #[serde(default)]
+    pending: Vec<ContinuedAttempt>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContinuedAttempt {
+    thread_id: String,
 }
 
 impl WaitArgs {
-    /// Access only after validation has made the two selection paths exclusive.
-    pub(super) fn selected(&self) -> Option<SelectedWait<'_>> {
-        match (&self.targets, &self.continuation) {
-            (Some(targets), None) => Some(SelectedWait::New {
-                targets,
-                mode: self.completion_mode.unwrap_or_default(),
-            }),
-            (None, Some(continuation)) => Some(SelectedWait::Resume(continuation)),
-            (None, None) => None,
-            (Some(_), Some(_)) => unreachable!("validated selection modes are exclusive"),
-        }
+    /// The named workers. Empty means all that are open.
+    pub(super) fn targets(&self) -> Vec<String> {
+        let mut targets = self.targets.clone().unwrap_or_default();
+        targets.extend(self.continuation.iter().flat_map(|resumed| &resumed.pending)
+            .map(|attempt| attempt.thread_id.clone()));
+        targets
     }
 
-    pub(super) fn validate(&self) -> Result<(), FunctionCallError> {
-        let invalid_arguments = |message: &'static str| argument_refusal(message, "wait_agent_arguments");
-        let has_selection = self.targets.is_some() || self.continuation.is_some();
-        if (self.dependencies_only && (has_selection || self.completion_mode.is_some()))
-            || (self.dependency_cursor.is_some() && !self.dependencies_only)
-        {
-            return Err(invalid_arguments(DEPENDENCY_MODE_CONFLICT));
-        }
-        if (self.targets.is_some() && self.continuation.is_some())
-            || (self.completion_mode.is_some() && self.targets.is_none())
-            || self.targets.as_ref().is_some_and(Vec::is_empty)
-            || self.continuation.as_ref().is_some_and(|resume| resume.pending.is_empty())
-        {
-            return Err(invalid_arguments(TARGET_MODE_CONFLICT));
-        }
-        Ok(())
+    pub(super) fn mode(&self) -> CompletionMode {
+        self.completion_mode
+            .or_else(|| self.continuation.as_ref()?.mode)
+            .unwrap_or_default()
     }
 }

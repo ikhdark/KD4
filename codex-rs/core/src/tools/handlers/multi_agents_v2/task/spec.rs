@@ -2,43 +2,27 @@
 
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::CriterionStatus;
-use codex_agent_task_store::GateKind;
 use codex_tools::JsonSchema;
 use codex_tools::ToolSpec;
 
 use super::super::schema::function_spec;
 use super::super::schema::object_schema;
 use super::ABANDON_AGENT_TASK_TOOL;
-use super::AMEND_AGENT_TASK_TOOL;
 use super::GET_AGENT_TASK_TOOL;
 use super::JsonValue;
-use super::SET_AGENT_GATE_TOOL;
 use super::SUBMIT_AGENT_RECEIPT_TOOL;
-use super::WAIVE_AGENT_GATE_TOOL;
 
 const GET_AGENT_TASK: &str = concat!(
-    "Read a durable task of this team: result.task.current_attempt.state, result.task.receipt, gates, evidence and recent observations. ",
-    "With attempt_id you get that exact result.attempt and its sealed result.receipt; this is history, not acceptance or current gate state. ",
+    "Read a durable task of this team: result.task.current_attempt.state, result.task.receipt, evidence and recent observations. ",
+    "With attempt_id you get that exact result.attempt and its sealed result.receipt; this is history, not acceptance. ",
     "Recover omitted fields with read_tool_output, the top-level artifact_id and the supplied JSON pointers; bootstrap_recovery does the same for a worker's own launch capsule. ",
     "A null receipt means unavailable. ",
     "Report source URIs, raw SHA-256 and inclusive line ranges are in receipt.report_reads.sources. ",
     "source_freshness.by_source rechecks those revisions in order at lookup; unavailable includes omitted and legacy references. ",
-    "task.delegation_coverage separates delivery from root's verdicts on that attempt; ",
-    "neither proves integrated correctness, and worker statements are not proof.",
+    "Nothing here proves integrated correctness, and worker statements are not proof.",
 );
-const AMEND_AGENT_TASK: &str = concat!(
-    "Create the one allowed correction attempt for a sealed scoped write after its review gate recorded changes_requested. ",
-    "It adds to the original contract and cannot revise an original criterion or its evidence policy. ",
-    "It does not notify or start the worker: send followup_task with the new attempt_id to run the correction. ",
-    "The one-correction limit is per assignment; it does not limit authorized repair or requested reviews. ",
-    "Keep unresolved obligations open.",
-);
-const GET_WORKER_ASSIGNMENT_ID: &str = concat!(
-    "Omit for your own current task. ",
-    "Supply the assignment UUID for another task or with attempt_id.",
-);
-const GET_OBSERVATION_LIMIT: &str =
-    "Number of newest observations to return. Defaults to 20; capped at 100.";
+const GET_WORKER_ASSIGNMENT_ID: &str =
+    "Omit for your own current task. For another one, the worker's task name or assignment ID.";
 const GET_ATTEMPT_ID: &str =
     "Optional exact producer attempt from a completion result_recovery reference.";
 const RECEIPT_CRITERION_ID: &str =
@@ -69,41 +53,10 @@ const RECEIPT_BLOCKERS: &str = "Blockers that prevented completion. Omit when em
 const RECEIPT_RISKS: &str = "Known remaining risks or uncertainties. Omit when empty.";
 const RECEIPT_NEXT_ACTION: &str =
     "List all concrete follow-ups for root in this string, distinguishing independent steps from dependencies. Omit when none.";
-const GATE_ATTEMPT_ID: &str = "The attempt_id that you evaluated. Any other current attempt refuses the decision.";
-const SET_GATE: &str = concat!(
-    "Record your verdicts on sealed attempts of workers, only to request a correction, to accept one, or for an attempt that another assignment depends on. ",
-    "Review each receipt yourself first; subagents cannot set gates. ",
-    "Give all verdicts that you have in one call. A stale or unsealed attempt is refused without affecting the others. ",
-    "The result names each attempt's state and what remains; passed gates never complete a needs_main attempt. ",
-    "To waive a pending gate use agent_control/waive_gate.",
-);
-const SET_GATE_ATTEMPTS: &str = "One entry per assignment.";
-const SET_GATE_VERDICTS: &str = "One independently reasoned verdict per gate.";
-const SET_GATE_REASON: &str = concat!(
-    "The evidence for this verdict, concisely. ",
-    "For executable changes, verification requires an observed run of the changed behavior. ",
-    "Builds, checks and tests do not count.",
-);
-const AMENDED_CRITERION_TEXT: &str = "Required outcome for this criterion.";
-const AMEND_REASON: &str = "Why a correction attempt is required.";
-const AMEND_OBJECTIVE: &str =
-    "Additional objective detail; the original objective still applies to a typed correction.";
-const AMEND_CRITERIA: &str =
-    "Additional acceptance criteria for a typed correction; original IDs retain their original text and evidence policy.";
-const AMEND_STOP_CONDITION: &str =
-    "Additional stop-condition detail; the original stop condition still applies to a typed correction.";
-const WAIVE_GATE: &str = concat!(
-    "Waive a pending gate with an explicit reason. ",
-    "A waiver is not evidence and does not resolve requirements or replace required review, repair or verification.",
-);
-const WAIVE_GATE_REASON: &str = "Why the gate is safe to waive.";
-const ABANDON_TASK: &str = "Seal the assignment's current active attempt as abandoned and release its \
-    task lease. When settling redundant work, supply expected_attempt_id to avoid abandoning a replacement attempt. \
-    This releases occupancy only. No evidence is accepted and no original requirement or delegation coverage is resolved.";
-const ABANDON_ATTEMPT_ID: &str =
-    "Optional exact attempt ID the caller intends to abandon; a changed attempt is refused without abandonment.";
-const ABANDON_REASON: &str = "Why the active task is being abandoned.";
-const TASK_ASSIGNMENT_ID: &str = "UUIDv7 assignment identifier returned by agent_control/spawn.";
+const ABANDON_TASK: &str =
+    "Stop a worker for good: its turn ends, its task is closed as abandoned and so is its row in your plan. Nothing it did is accepted, and the requirement behind it stays yours.";
+const ABANDON_REASON: &str = "Why.";
+const TASK_ASSIGNMENT_ID: &str = "The worker's task name, or its assignment ID.";
 
 pub(super) fn get_agent_task_spec(worker: bool) -> ToolSpec {
     let assignment_id = if worker { GET_WORKER_ASSIGNMENT_ID } else { TASK_ASSIGNMENT_ID };
@@ -112,14 +65,6 @@ pub(super) fn get_agent_task_spec(worker: bool) -> ToolSpec {
             (
                 "assignment_id",
                 JsonSchema::string(Some(assignment_id.into())),
-            ),
-            (
-                "observation_limit",
-                JsonSchema {
-                    minimum: Some(0.into()),
-                    maximum: Some(usize::MAX.into()),
-                    ..JsonSchema::integer(Some(GET_OBSERVATION_LIMIT.into()))
-                }.allow_null(),
             ),
             (
                 "attempt_id",
@@ -233,146 +178,19 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
     )
 }
 
-fn gate_attempt_schema() -> JsonSchema {
-    JsonSchema::string(Some(GATE_ATTEMPT_ID.to_string()))
-}
-
-pub(super) fn set_agent_gate_spec() -> ToolSpec {
-    let verdict = object_schema(
-        [
-            ("gate", gate_kind_schema()),
-            (
-                "status",
-                enum_schema(super::gates::VERDICT_STATUSES.iter().map(|status| status.as_str()), None),
-            ),
-            (
-                "reason",
-                JsonSchema::string(Some(SET_GATE_REASON.to_string())),
-            ),
-        ],
-        &["gate", "status", "reason"],
-    );
-    let attempt = object_schema(
-        [
-            ("assignment_id", assignment_id_schema()),
-            ("expected_attempt_id", gate_attempt_schema()),
-            (
-                "verdicts",
-                rows_schema(verdict, super::gates::MAX_ATTEMPT_VERDICTS, SET_GATE_VERDICTS),
-            ),
-        ],
-        &["assignment_id", "expected_attempt_id", "verdicts"],
-    );
-    function_spec(
-        SET_AGENT_GATE_TOOL,
-        SET_GATE,
-        object_schema(
-            [(
-                "attempts",
-                rows_schema(attempt, super::gates::MAX_VERDICT_ATTEMPTS, SET_GATE_ATTEMPTS),
-            )],
-            &["attempts"],
-        ),
-    )
-}
-
-fn rows_schema(row: JsonSchema, max: usize, description: &str) -> JsonSchema {
-    JsonSchema {
-        min_items: Some(1),
-        max_items: Some(max as u64),
-        ..JsonSchema::array(row, Some(description.to_string()))
-    }
-}
-
-fn gate_kind_schema() -> JsonSchema {
-    enum_schema(GateKind::ALL.iter().map(|gate| gate.as_str()), None)
-}
-
-pub(super) fn amend_agent_task_spec() -> ToolSpec {
-    let criterion = object_schema(
-        [
-            (
-                "evidence_policy",
-                codex_tools::builtin_specs::criterion_evidence_policy_schema(),
-            ),
-            (
-                "id",
-                JsonSchema::string(Some("Stable criterion id.".to_string())),
-            ),
-            (
-                "text",
-                JsonSchema::string(Some(AMENDED_CRITERION_TEXT.to_string())),
-            ),
-        ],
-        &["id", "text"],
-    );
-    function_spec(
-        AMEND_AGENT_TASK_TOOL,
-        AMEND_AGENT_TASK,
-        object_schema(
-            [
-                ("assignment_id", assignment_id_schema()),
-                (
-                    "reason",
-                    JsonSchema::string(Some(AMEND_REASON.to_string())),
-                ),
-                (
-                    "objective",
-                    JsonSchema::string(Some(AMEND_OBJECTIVE.to_string())),
-                ),
-                (
-                    "acceptance_criteria",
-                    JsonSchema::array(
-                        criterion,
-                        Some(AMEND_CRITERIA.to_string()),
-                    ),
-                ),
-                (
-                    "stop_condition",
-                    JsonSchema::string(Some(AMEND_STOP_CONDITION.to_string())),
-                ),
-            ],
-            &["assignment_id", "reason"],
-        ),
-    )
-}
-
-pub(super) fn waive_agent_gate_spec() -> ToolSpec {
-    function_spec(
-        WAIVE_AGENT_GATE_TOOL,
-        WAIVE_GATE,
-        object_schema(
-            [
-                ("assignment_id", assignment_id_schema()),
-                ("expected_attempt_id", gate_attempt_schema()),
-                ("gate", gate_kind_schema()),
-                (
-                    "reason",
-                    JsonSchema::string(Some(WAIVE_GATE_REASON.to_string())),
-                ),
-            ],
-            &["assignment_id", "expected_attempt_id", "gate", "reason"],
-        ),
-    )
-}
-
 pub(super) fn abandon_agent_task_spec() -> ToolSpec {
     function_spec(
         ABANDON_AGENT_TASK_TOOL,
         ABANDON_TASK,
         object_schema(
             [
-                ("assignment_id", assignment_id_schema()),
-                (
-                    "expected_attempt_id",
-                    JsonSchema::string(Some(ABANDON_ATTEMPT_ID.to_string())),
-                ),
+                ("target", assignment_id_schema()),
                 (
                     "reason",
                     JsonSchema::string(Some(ABANDON_REASON.to_string())),
                 ),
             ],
-            &["assignment_id", "reason"],
+            &["target", "reason"],
         ),
     )
 }

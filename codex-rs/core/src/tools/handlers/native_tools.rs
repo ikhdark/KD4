@@ -37,14 +37,14 @@ type Group = (
 pub(crate) const AGENT_TEAM: &str = "agent_team";
 pub(crate) const AGENT_TASK: &str = "agent_task";
 const SPAWN: &str = "spawn";
-const SET_GATE: &str = "set_gate";
-const ROOT_TASK_DESCRIPTION: &str = "Read tasks and evidence and set gates.";
+const PUBLISH: &str = "publish";
+const ROOT_TASK_DESCRIPTION: &str = "Read tasks and their evidence.";
 const WORKER_TASK_DESCRIPTION: &str =
     "Read tasks and evidence, publish results and submit receipts.";
 const ROOT_CONTROL_DESCRIPTION: &str =
-    "Spawn or interrupt agents, amend or abandon tasks, or waive pending soft gates.";
+    "Spawn or interrupt agents, or abandon tasks.";
 const CONTROL_WITHOUT_SPAWN: &str =
-    "Interrupt agents, amend or abandon tasks, or waive pending soft gates.";
+    "Interrupt agents or abandon tasks.";
 
 // Group related operations, never different authority classes or namespaces.
 // Interactive answers/grants, encrypted messages, command launch, source acquisition,
@@ -129,8 +129,7 @@ const GROUPS: &[Group] = &[
         &[
             ("get", "get_agent_task"),
             ("partial_result", "get_agent_partial_result"),
-            (SET_GATE, "set_agent_gate"),
-            ("publish", "publish_agent_partial_result"),
+            (PUBLISH, "publish_agent_partial_result"),
             ("submit_receipt", "submit_agent_receipt"),
         ],
     ),
@@ -141,8 +140,6 @@ const GROUPS: &[Group] = &[
         &[
             (SPAWN, "spawn_agent"),
             ("interrupt", "interrupt_agent"),
-            ("amend", "amend_agent_task"),
-            ("waive_gate", "waive_agent_gate"),
             ("abandon", "abandon_agent_task"),
         ],
     ),
@@ -150,11 +147,11 @@ const GROUPS: &[Group] = &[
 
 /// Top-level agent operations that a cell runs as well, under the same name without the
 /// namespace. Each one reads or records shared state and returns at once. A top-level call is the
-/// only call of its response, so without this every lookup, publication or verdict costs a whole
+/// only call of its response, so without this every lookup or publication costs a whole
 /// model request. Operations that wait, start a turn or end the worker's turn stay top-level.
 const CELL_OPERATIONS: &[(&str, &str, &[&str])] = &[
     (AGENT_TEAM, "List agents and their tasks.", &["list"]),
-    (AGENT_TASK, "Read tasks and evidence, and record results.", &["get", "partial_result", SET_GATE, "publish"]),
+    (AGENT_TASK, "Read tasks and evidence, and record results.", &["get", "partial_result", PUBLISH]),
 ];
 
 /// The name a model calls a grouped runtime by. Refusals name this, never the runtime.
@@ -212,7 +209,7 @@ pub(crate) fn consolidate_native_tools(
             // Describe the registered surface after worker and environment filtering.
             let offers = |name: &str| selected.iter().any(|(operation, _)| *operation == name);
             let description = match class {
-                TypedToolClass::OwnTask if !offers(SET_GATE) => WORKER_TASK_DESCRIPTION,
+                TypedToolClass::OwnTask if offers(PUBLISH) => WORKER_TASK_DESCRIPTION,
                 TypedToolClass::RootTaskControl if !offers(SPAWN) => CONTROL_WITHOUT_SPAWN,
                 _ => description,
             };

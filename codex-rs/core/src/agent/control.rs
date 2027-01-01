@@ -70,6 +70,7 @@ mod recovery;
 mod typed_actor;
 mod followup_wake;
 mod path_relations;
+mod upkeep;
 
 #[derive(Clone, Debug)]
 enum V2AgentLoadCompletion {
@@ -115,6 +116,7 @@ pub(crate) struct AgentControl {
     shutdowns: Arc<shutdown::AgentShutdowns>,
     cold_recovery_targets: Arc<std::sync::Mutex<HashMap<ThreadId, (ThreadId, AgentPath)>>>,
     agent_execution_limiter: Arc<AgentExecutionLimiter>,
+    upkeep: Arc<upkeep::Upkeep>,
     /// Durable typed-task state shared by the root thread and all of its sub-agents.
     task_coordinator: AgentTaskCoordinator,
     /// The root turn this agent was started under, before its own first turn.
@@ -135,6 +137,7 @@ impl AgentControl {
             shutdowns: Default::default(),
             cold_recovery_targets: Default::default(),
             agent_execution_limiter: Arc::new(AgentExecutionLimiter::new(child_capacity)),
+            upkeep: Default::default(),
             task_coordinator: Default::default(),
             inherited_root_turn: None,
         }

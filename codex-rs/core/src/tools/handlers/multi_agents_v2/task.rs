@@ -9,8 +9,6 @@ use codex_tools::ToolSpec;
 use std::sync::Arc;
 
 mod abandonment;
-mod amendment;
-mod gates;
 mod lookup;
 mod projection;
 mod receipt;
@@ -21,18 +19,12 @@ pub(crate) use receipt::settle_owed_report;
 use super::schema::function_spec;
 use super::schema::object_schema;
 use spec::abandon_agent_task_spec;
-use spec::amend_agent_task_spec;
 use spec::assignment_id_schema;
 use spec::get_agent_task_spec;
-use spec::set_agent_gate_spec;
 use spec::string_array_schema;
 use spec::submit_agent_receipt_spec;
-use spec::waive_agent_gate_spec;
 use abandonment::handle_abandon_agent_task;
 pub(super) use abandonment::stop_and_abandon;
-use amendment::handle_amend_agent_task;
-use gates::handle_set_agent_gate;
-use gates::handle_waive_agent_gate;
 use lookup::GetAgentTaskResult;
 use lookup::handle_get_agent_task;
 pub(super) use lookup::current_action_recovery;
@@ -44,9 +36,6 @@ const LOG_TARGET: &str = module_path!();
 
 const GET_AGENT_TASK_TOOL: &str = "get_agent_task";
 const SUBMIT_AGENT_RECEIPT_TOOL: &str = "submit_agent_receipt";
-const SET_AGENT_GATE_TOOL: &str = "set_agent_gate";
-const AMEND_AGENT_TASK_TOOL: &str = "amend_agent_task";
-const WAIVE_AGENT_GATE_TOOL: &str = "waive_agent_gate";
 const ABANDON_AGENT_TASK_TOOL: &str = "abandon_agent_task";
 
 pub(crate) struct GetAgentTaskHandler {
@@ -55,9 +44,6 @@ pub(crate) struct GetAgentTaskHandler {
 pub(crate) use partial_result::GetAgentPartialResultHandler;
 pub(crate) use partial_result::PublishAgentPartialResultHandler;
 pub(crate) struct SubmitAgentReceiptHandler;
-pub(crate) struct SetAgentGateHandler;
-pub(crate) struct AmendAgentTaskHandler;
-pub(crate) struct WaiveAgentGateHandler;
 pub(crate) struct AbandonAgentTaskHandler;
 
 macro_rules! define_handler {
@@ -109,28 +95,6 @@ define_handler!(
     false
 );
 define_handler!(
-    SetAgentGateHandler,
-    SET_AGENT_GATE_TOOL,
-    set_agent_gate_spec,
-    handle_set_agent_gate,
-    false,
-    shares_workspace = true
-);
-define_handler!(
-    AmendAgentTaskHandler,
-    AMEND_AGENT_TASK_TOOL,
-    amend_agent_task_spec,
-    handle_amend_agent_task,
-    false
-);
-define_handler!(
-    WaiveAgentGateHandler,
-    WAIVE_AGENT_GATE_TOOL,
-    waive_agent_gate_spec,
-    handle_waive_agent_gate,
-    false
-);
-define_handler!(
     AbandonAgentTaskHandler,
     ABANDON_AGENT_TASK_TOOL,
     abandon_agent_task_spec,
@@ -156,11 +120,30 @@ fn task_store_unavailable(tool_name: &str) -> FunctionCallError {
     FunctionCallError::RespondToModel(refusal(tool_name, "task store is unavailable"))
 }
 
-fn parse_assignment_id(
+/// The assignment that a worker's name, its thread ID or an assignment ID stands for.
+pub(super) fn named_assignment(
+    session: &crate::session::session::Session,
+    turn: &crate::session::turn_context::TurnContext,
     tool_name: &'static str,
     value: &str,
 ) -> Result<AssignmentId, FunctionCallError> {
-    AssignmentId::parse(value).map_err(|error| task_store_error(tool_name, error))
+    let coordinator = session.services.agent_control.task_coordinator();
+    let caller = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root);
+    let named = [Some(caller), Some(AgentPath::root())].into_iter().flatten()
+        .filter_map(|scope| scope.resolve(value).ok())
+        .find_map(|path| coordinator.binding_for_agent_path(&path));
+    if let Some(binding) = named {
+        return Ok(binding.assignment_id);
+    }
+    // All three kinds of ID have the same form. The known ones come first.
+    let id = AssignmentId::parse(value).map_err(|error| task_store_error(tool_name, error))?;
+    if coordinator.binding_for_assignment(id).is_none()
+        && let Some(binding) = coordinator.bindings_for_recovery().into_iter()
+            .find(|binding| binding.thread_id.as_deref() == Some(value))
+    {
+        return Ok(binding.assignment_id);
+    }
+    Ok(id)
 }
 
 // Only these operations know InvalidAssignment is a pre-effect refusal.

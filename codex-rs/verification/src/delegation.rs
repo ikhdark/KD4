@@ -35,7 +35,7 @@ pub enum Settlement {
     AwaitingReceipt,
     /// No later observation can repair this attempt's seal or negative verdict.
     Ineligible,
-    /// A live source, prerequisite or pending gate can change on this attempt.
+    /// A live source or prerequisite can change on this attempt.
     Recheck,
     ReceiptOnly(ReceiptScope),
 }
@@ -43,7 +43,6 @@ pub enum Settlement {
 /// Only post-seal verdicts bound to this receipt are assessment facts.
 /// Dispatch, waivers and pre-seal permissions can never supply them.
 pub enum GateFact {
-    Pending,
     Rejected,
     Cleared,
     ReceiptReviewPassed,
@@ -76,7 +75,6 @@ pub struct DelegationCoverage {
 
 impl DelegationCoverage {
     pub fn assess(receipt: Settlement, gates: impl IntoIterator<Item = GateFact>) -> Self {
-        let mut pending = false;
         let mut reviewed = false;
         let mut verified = false;
         for gate in gates {
@@ -88,16 +86,12 @@ impl DelegationCoverage {
                         acceptance: Acceptance::Rejected,
                     };
                 }
-                GateFact::Pending => pending = true,
                 GateFact::Cleared => {}
                 GateFact::ReceiptReviewPassed => reviewed = true,
                 GateFact::ReceiptVerificationPassed => verified = true,
             }
         }
-        let settlement = match receipt {
-            Settlement::ReceiptOnly(_) if pending => Settlement::Recheck,
-            other => other,
-        };
+        let settlement = receipt;
         // Neither narrative, acquisition nor execution is an assessment.
         let review = reviewed && matches!(settlement, Settlement::ReceiptOnly(_));
         Self {

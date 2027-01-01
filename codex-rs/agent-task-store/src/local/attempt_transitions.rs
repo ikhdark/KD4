@@ -1,8 +1,6 @@
 //! Apply root-authorized corrections and abandonment to the current attempt.
 use super::*;
 
-const CORRECTION_NEEDS_NEW_VERDICT: &str = "correction attempt requires a new current-attempt verdict";
-
 impl LocalAgentTaskStore {
     async fn amend_agent_task_impl(
         &self,
@@ -35,11 +33,7 @@ impl LocalAgentTaskStore {
         actor.require_root_for(&assignment.root_session_id)?;
         amendment.preserve_assignment_contract(&assignment)?;
         let current = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        let review = gates::load_current_gates_tx(&mut transaction, assignment_id, &current).await?
-            .iter()
-            .find(|gate| gate.kind == GateKind::Review)
-            .map(|gate| gate.status);
-        assignment.require_correctable(&current, review)?;
+        assignment.require_correctable(&current)?;
         relations::require_no_successor_tx(&mut transaction, &assignment, &current).await?;
         amendment.source_manifest = if !assignment.write_scope.is_empty() {
             let root: String = sqlx::query_scalar("SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?")
@@ -91,20 +85,12 @@ impl LocalAgentTaskStore {
             }
         }
         move_actor_to_attempt_tx(&mut transaction, current.attempt_id, &next).await?;
-        let gate_now = Utc::now();
-        for &kind in GateKind::ALL {
-            let correction_gate = AgentGate {
-                assignment_id,
-                kind,
-                status: GateStatus::Pending,
-                sealed_receipt_attempt_id: None,
-                reason: CORRECTION_NEEDS_NEW_VERDICT.to_string(),
-                waiver_reason: None,
-                updated_at: gate_now,
-                sealed_at: None,
-            };
-            gates::upsert_gate_tx(&mut transaction, next.attempt_id, &correction_gate).await?;
-        }
+        // Verdicts name the attempt they judged, and the correction has none yet. It settles like
+        // a first attempt. The verdicts on the earlier one stay in its own history.
+        sqlx::query("DELETE FROM gates WHERE assignment_id = ?")
+            .bind(assignment_id.to_string())
+            .execute(&mut *transaction)
+            .await?;
         append_observation_tx(
             &mut transaction,
             &assignment,

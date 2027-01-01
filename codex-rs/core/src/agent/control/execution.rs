@@ -1,4 +1,5 @@
 use super::AgentControl;
+use crate::session::session::Session;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -171,6 +172,30 @@ impl AgentControl {
             return Ok(Some(guard));
         }
         self.reserve_execution_capacity(session_source)
+    }
+}
+
+impl Session {
+    /// A worker that only waits needs no slot. True when this turn held one and gave it back.
+    pub(crate) async fn release_execution_slot(&self, turn_id: &str) -> bool {
+        let mut active = self.active_turn.lock().await;
+        active.as_mut()
+            .and_then(|turn| turn.task.as_mut())
+            .filter(|task| task.turn_context.sub_id == turn_id)
+            .and_then(|task| task.agent_execution_guard.take())
+            .is_some()
+    }
+
+    /// Takes a slot again for the same turn, in the queue that new workers use.
+    pub(crate) async fn reclaim_execution_slot(&self, turn_id: &str) {
+        let guard = self.services.agent_control.agent_execution_limiter.guard().await;
+        let mut active = self.active_turn.lock().await;
+        if let Some(task) = active.as_mut()
+            .and_then(|turn| turn.task.as_mut())
+            .filter(|task| task.turn_context.sub_id == turn_id && task.agent_execution_guard.is_none())
+        {
+            task.agent_execution_guard = Some(guard);
+        }
     }
 }
 

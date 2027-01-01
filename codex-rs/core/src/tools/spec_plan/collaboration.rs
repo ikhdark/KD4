@@ -3,7 +3,6 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::exposure::AgentSurfaceStage;
 use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_v2::AbandonAgentTaskHandler;
-use crate::tools::handlers::multi_agents_v2::AmendAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::GetAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::GetAgentPartialResultHandler;
@@ -11,11 +10,9 @@ use crate::tools::handlers::multi_agents_v2::PublishAgentPartialResultHandler;
 use crate::tools::handlers::multi_agents_v2::InterruptAgentHandler;
 use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
-use crate::tools::handlers::multi_agents_v2::SetAgentGateHandler;
 use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SubmitAgentReceiptHandler;
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
-use crate::tools::handlers::multi_agents_v2::WaiveAgentGateHandler;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExposure;
 use codex_tools::ResponsesApiNamespace;
@@ -100,11 +97,6 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             exposure,
             TypedToolClass::OwnTask,
         );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(SetAgentGateHandler),
-            exposure,
-            TypedToolClass::OwnTask,
-        );
         if worker {
             planned_tools.add_arc_with_exposure_and_authorization_class(
                 multi_agent_v2_handler(PublishAgentPartialResultHandler),
@@ -117,16 +109,6 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
                 TypedToolClass::OwnTask,
             );
         }
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(AmendAgentTaskHandler),
-            exposure,
-            TypedToolClass::RootTaskControl,
-        );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(WaiveAgentGateHandler),
-            exposure,
-            TypedToolClass::RootTaskControl,
-        );
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(AbandonAgentTaskHandler),
             exposure,

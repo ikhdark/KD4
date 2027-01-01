@@ -8,10 +8,12 @@ use codex_agent_task_store::AttemptId;
 use codex_protocol::ThreadId;
 
 use super::ABANDON_AGENT_TASK_TOOL;
-use super::parse_assignment_id;
+use super::named_assignment;
 use super::require_typed_store;
 use super::super::*;
 use super::task_store_error;
+
+const ENDED_BY_ROOT: &str = "Delivered, not completed: the root abandoned it.";
 
 pub(super) async fn handle_abandon_agent_task(
     invocation: ToolInvocation,
@@ -25,10 +27,11 @@ pub(super) async fn handle_abandon_agent_task(
     let turn = Arc::clone(&step_context.turn);
     let arguments = function_arguments(payload)?;
     let args: AbandonAgentTaskArgs = parse_arguments(&arguments)?;
-    let assignment_id = parse_assignment_id(ABANDON_AGENT_TASK_TOOL, &args.assignment_id)?;
+    let assignment_id = named_assignment(&session, &turn, ABANDON_AGENT_TASK_TOOL, &args.target)?;
     let expected_attempt_id = args.expected_attempt_id.as_deref().map(AttemptId::parse)
         .transpose().map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?;
     let receipt = stop_and_abandon(&session, &turn, assignment_id, expected_attempt_id, args.reason).await?;
+    session.settle_replaced_delegation(assignment_id, format!("{ENDED_BY_ROOT} {}", receipt.summary)).await;
     Ok(boxed_tool_output(AbandonAgentTaskResult { receipt }))
 }
 
@@ -110,7 +113,8 @@ pub(in crate::tools::handlers::multi_agents_v2) async fn stop_and_abandon(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AbandonAgentTaskArgs {
-    assignment_id: String,
+    #[serde(alias = "assignment_id")]
+    target: String,
     expected_attempt_id: Option<String>,
     reason: String,
 }

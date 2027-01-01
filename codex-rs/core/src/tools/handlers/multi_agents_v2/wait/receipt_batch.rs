@@ -29,17 +29,14 @@ impl ReceiptBatch {
     }
 
     fn push(&mut self, receipt: AgentReceipt) {
-        // Reserve a separator per entry. Never advertise a partial batch.
-        if self.budget.0 == 0 {
-            return;
+        // Reserve a separator per entry. One that does not fit keeps its own locator.
+        let free = self.budget.0;
+        if self.budget.charge(&receipt) && self.budget.0 > 1 {
+            self.budget.0 -= 1;
+            self.receipts.push(receipt);
+        } else {
+            self.budget.0 = free;
         }
-        if !self.budget.charge(&receipt) || self.budget.0 <= 1 {
-            self.receipts.clear();
-            self.budget.0 = 0;
-            return;
-        }
-        self.budget.0 -= 1;
-        self.receipts.push(receipt);
     }
 
     pub(super) async fn retain(self, session: &Arc<Session>, call_id: &str) -> Option<Value> {

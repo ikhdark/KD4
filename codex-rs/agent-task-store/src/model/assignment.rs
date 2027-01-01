@@ -15,7 +15,6 @@ use crate::AssignmentId;
 use crate::Attempt;
 use crate::AttemptId;
 use crate::DeclaredScope;
-use crate::GateStatus;
 use crate::RepoScope;
 use crate::StoreError;
 use crate::StoreResult;
@@ -416,12 +415,10 @@ impl Assignment {
 }
 
 const AMENDMENT_NEEDS_SEALED_ATTEMPT: &str = "the original attempt must be sealed before amendment";
-const CORRECTION_NEEDS_CHANGES_REQUESTED: &str =
-    "a correction attempt requires a changes_requested review gate";
 
 impl Assignment {
-    /// The one rule for the single correction: a sealed first write attempt whose review asks for changes.
-    pub(crate) fn require_correctable(&self, current: &Attempt, review: Option<GateStatus>) -> StoreResult<()> {
+    /// The one rule for the single correction: a sealed first write attempt.
+    pub(crate) fn require_correctable(&self, current: &Attempt) -> StoreResult<()> {
         if self.assignment_kind != AssignmentKind::ScopedWrite {
             return Err(StoreError::CorrectionNeedsWriteScope(self.assignment_id));
         }
@@ -430,9 +427,6 @@ impl Assignment {
         }
         if !current.state.is_terminal() {
             return Err(StoreError::InvalidAssignment(AMENDMENT_NEEDS_SEALED_ATTEMPT.into()));
-        }
-        if review != Some(GateStatus::ChangesRequested) {
-            return Err(StoreError::InvalidAssignment(CORRECTION_NEEDS_CHANGES_REQUESTED.into()));
         }
         Ok(())
     }

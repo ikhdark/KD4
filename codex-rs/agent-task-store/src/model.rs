@@ -243,12 +243,6 @@ pub struct AgentTask {
 }
 
 impl AgentTask {
-    /// Whether the root may amend the current attempt now.
-    pub fn is_correctable(&self) -> bool {
-        let review = self.gates.iter().find(|gate| gate.kind == GateKind::Review).map(|gate| gate.status);
-        self.assignment.require_correctable(&self.current_attempt, review).is_ok()
-    }
-
     /// Explicit source policies use the host's acquisition applicability at
     /// this read. Other criteria retain their existing reported-result meaning.
     pub fn criterion_is_satisfied(&self, id: &str) -> bool {
