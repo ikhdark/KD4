@@ -28,15 +28,21 @@ pub const WORKSPACE_HANDOFF_MS: u64 =
 /// then, so waiting repeats no effect, while a refusal leaves finished work to be sent again.
 pub const WORKSPACE_WRITE_WAIT_MS: u64 = 300_000;
 
+/// How long a plan change may wait behind the others of its session.
+const PLAN_PUBLICATION_WAIT_MS: u64 = 300_000;
+
 pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
     crate::is_workspace_read_name(native_name).then_some(WORKSPACE_HANDOFF_MS)
 }
 
-/// What a nested call may spend on getting into the workspace, beside the time for its own work.
+/// What a nested call may spend on waiting for its turn, beside the time for its own work.
 pub fn workspace_admission_ms(native_name: &str) -> Option<u64> {
-    // A plan change waits for the same turn as a write.
-    if matches!(native_name, "apply_patch" | "update_plan") {
+    if native_name == "apply_patch" {
         return Some(WORKSPACE_WRITE_WAIT_MS);
+    }
+    // Plan changes of a session are published one after the other. Nothing of a waiting one is done yet.
+    if native_name == "update_plan" {
+        return Some(PLAN_PUBLICATION_WAIT_MS);
     }
     workspace_read_admission_ms(native_name)
 }
