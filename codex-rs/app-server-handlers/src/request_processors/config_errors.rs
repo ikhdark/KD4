@@ -18,11 +18,13 @@ fn cloud_config_bundle_load_error(err: &std::io::Error) -> Option<&CloudConfigBu
     None
 }
 
+pub(super) fn config_was_overtaken(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|source| source.is::<crate::config_manager::ConfigGenerationChanged>())
+}
+
 fn config_load_error(err: &std::io::Error) -> JSONRPCErrorError {
-    if matches!(
-        err.get_ref(),
-        Some(source) if source.is::<crate::config_manager::ConfigGenerationChanged>()
-    ) {
+    if config_was_overtaken(err) {
         let mut error = internal_error(err.to_string());
         error.data = Some(serde_json::json!({ "reason": "configurationChanged" }));
         return error;

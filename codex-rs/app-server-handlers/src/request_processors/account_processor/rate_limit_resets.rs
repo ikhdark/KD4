@@ -2,6 +2,7 @@ use codex_app_server_protocol_types::ConsumeAccountRateLimitResetCreditParams;
 use codex_app_server_protocol_types::ConsumeAccountRateLimitResetCreditResponse;
 use codex_app_server_protocol_types::ConsumeAccountRateLimitResetCreditOutcome;
 use codex_backend_client::ConsumeRateLimitResetCreditCode as BackendConsumeRateLimitResetCreditCode;
+use codex_backend_client::RequestError as BackendRequestError;
 use codex_backend_client::RateLimitResetCreditDetails as BackendRateLimitResetCreditDetails;
 use codex_backend_client::RateLimitResetCreditsDetails as BackendRateLimitResetCreditsDetails;
 use codex_app_server_protocol_types::RateLimitResetCredit;
@@ -20,6 +21,8 @@ use super::invalid_request;
 use super::super::projects::IDEMPOTENCY_KEY_EMPTY;
 
 const RATE_LIMIT_RESET_REQUEST_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
+const RATE_LIMIT_RESET_TIME_LIMIT: Duration = Duration::from_secs(/*secs*/ 30);
+const RATE_LIMIT_RESET_RETRY_PAUSE: Duration = Duration::from_secs(/*secs*/ 1);
 const RATE_LIMIT_RESET_DETAILS_REQUEST_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 5);
 
 impl AccountRequestProcessor {
@@ -70,28 +73,42 @@ impl AccountRequestProcessor {
         }
 
         let client = self.rate_limit_reset_backend_client().await?;
-        let request_timeout = RATE_LIMIT_RESET_REQUEST_TIMEOUT;
-        let response = tokio::time::timeout(request_timeout, async {
-            match params.credit_id.as_deref() {
-                Some(credit_id) => {
-                    client
-                        .consume_rate_limit_reset_credit_by_id(&params.idempotency_key, credit_id)
-                        .await
+        // The service answers a repeated key with the outcome of the first call, so a lost
+        // answer is asked for again. Only a refusal by the service ends the attempts early.
+        let give_up = tokio::time::Instant::now() + RATE_LIMIT_RESET_TIME_LIMIT;
+        let response = loop {
+            let attempt = tokio::time::timeout(RATE_LIMIT_RESET_REQUEST_TIMEOUT, async {
+                match params.credit_id.as_deref() {
+                    Some(credit_id) => {
+                        client
+                            .consume_rate_limit_reset_credit_by_id(&params.idempotency_key, credit_id)
+                            .await
+                    }
+                    None => {
+                        client
+                            .consume_rate_limit_reset_credit(&params.idempotency_key)
+                            .await
+                    }
                 }
-                None => {
-                    client
-                        .consume_rate_limit_reset_credit(&params.idempotency_key)
-                        .await
+            })
+            .await;
+            let lost = match attempt {
+                Ok(Ok(response)) => break response,
+                Ok(Err(err)) if was_refused(&err) => {
+                    return Err(internal_error(format!("failed to consume rate limit reset: {err}")));
                 }
+                Ok(Err(err)) => err.to_string(),
+                Err(_) => "timed out".to_string(),
+            };
+            tracing::warn!("rate limit reset consume got no outcome: {lost}");
+            tokio::time::sleep(RATE_LIMIT_RESET_RETRY_PAUSE).await;
+            if tokio::time::Instant::now() >= give_up {
+                return Err(internal_error(format!(
+                    "rate limit reset consume got no outcome in {} s ({lost}), so it is unknown. Any retry must use the same idempotencyKey and the same credit selection",
+                    RATE_LIMIT_RESET_TIME_LIMIT.as_secs(),
+                )));
             }
-        })
-        .await
-        .map_err(|_| {
-            internal_error(
-                "rate limit reset consume timed out; the outcome is unknown. Any retry must use the same idempotencyKey and the same credit selection",
-            )
-        })?
-        .map_err(|err| internal_error(format!("failed to consume rate limit reset: {err}")))?;
+        };
         let outcome = match response.code {
             BackendConsumeRateLimitResetCreditCode::Reset => {
                 ConsumeAccountRateLimitResetCreditOutcome::Reset
@@ -123,8 +140,17 @@ impl AccountRequestProcessor {
     }
 }
 
-fn rate_limit_reset_credits_from_backend(
-    details: BackendRateLimitResetCreditsDetails,
+/// A server error or a broken connection says nothing about the credit. Nothing was sent if
+/// the sign-in failed here.
+fn was_refused(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<BackendRequestError>() {
+        Some(BackendRequestError::UnexpectedStatus { status, .. }) => status.is_client_error(),
+        Some(BackendRequestError::LocalAuth(_)) => true,
+        _ => false,
+    }
+}
+
+fn rate_limit_reset_credits_from_backend(    details: BackendRateLimitResetCreditsDetails,
 ) -> Result<RateLimitResetCreditsSummary, String> {
     if details.available_count < 0 {
         return Err("negative available reset credit count".to_owned());

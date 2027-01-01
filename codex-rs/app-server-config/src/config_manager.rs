@@ -3,7 +3,6 @@
 mod load_cache;
 mod policy_generation;
 mod requirements_sync;
-mod runtime_features;
 
 use self::load_cache::ConfigLoadCache;
 use codex_app_server_transport::RemoteControlHandle;
@@ -17,7 +16,6 @@ use codex_core::config::ConfigOverrides;
 use codex_core::config::PermissionProfileSnapshot;
 use codex_exec_server::LOCAL_FS;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -39,7 +37,6 @@ pub struct ConfigManager {
     cli_overrides: Arc<Vec<(String, TomlValue)>>,
     // Recoverable locks contain only complete published values. Writers stage
     // updates first and move previous loader destructors outside the lock.
-    runtime_feature_enablement: Arc<RwLock<BTreeMap<String, bool>>>,
     loader_overrides: LoaderOverrides,
     pub(crate) strict_config: bool,
     cloud_config_bundle: Arc<RwLock<CloudConfigLoader>>,
@@ -63,7 +60,6 @@ impl ConfigManager {
         Self {
             codex_home,
             cli_overrides: Arc::new(cli_overrides),
-            runtime_feature_enablement: Arc::new(RwLock::new(BTreeMap::new())),
             loader_overrides,
             strict_config,
             cloud_config_bundle: Arc::new(RwLock::new(CloudConfigLoader {
@@ -138,11 +134,10 @@ impl ConfigManager {
         let generation = self.policy_generation();
         self.validate_policy_generation(generation)?;
         let ignore_project_config = cwd.is_none();
-        let mut config = self
+        let config = self
             .config_builder(self.current_cli_overrides(), cwd, ignore_project_config)
             .build()
             .await?;
-        self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || config)
     }
 
@@ -154,10 +149,9 @@ impl ConfigManager {
         let refreshed_config = self
             .load_latest_config(Some(thread_config.cwd.to_path_buf()))
             .await?;
-        let mut config = thread_config
+        let config = thread_config
             .rebuild_preserving_session_layers(&refreshed_config)
             .await?;
-        self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || config)
     }
 
@@ -177,7 +171,6 @@ impl ConfigManager {
                 )
                 .into();
         }
-        self.apply_runtime_overrides(&mut config);
         Ok(config)
     }
 
@@ -315,9 +308,5 @@ impl ConfigManager {
                 Err(err)
             }
         }
-    }
-
-    fn apply_runtime_overrides(&self, config: &mut Config) {
-        self.apply_runtime_feature_enablement(config);
     }
 }

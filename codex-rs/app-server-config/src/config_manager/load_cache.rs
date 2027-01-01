@@ -305,7 +305,6 @@ impl ConfigManager {
             Arc::make_mut(&mut config.config_layer_stack)
                 .record_request_feature_overrides(request_feature_paths);
         }
-        self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || {
             let config = Arc::new(config);
             *result = Some(Ok(Arc::clone(&config)));

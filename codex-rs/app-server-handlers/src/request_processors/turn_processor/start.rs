@@ -325,6 +325,15 @@ impl TurnRequestProcessor {
             &close_wait,
         )
         .await?;
+        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+        crate::external_config_edits::take_over_external_edits(
+            &self.thread_manager,
+            &self.config_manager,
+            &thread_state,
+            thread_id,
+            &thread,
+        )
+        .await;
         let turn_id = reserved_turn_id.unwrap_or_else(|| thread.reserve_turn_id());
         // Direct intake accepts responsibility before configuration/preparation
         // or execution admission can wait. Rejections remain censored attempts.

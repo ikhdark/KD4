@@ -32,7 +32,6 @@ use super::load_catalog_config;
 use super::workspace_settings;
 use codex_core::config::permission_profile_catalog;
 use codex_models_manager::manager::SharedModelsManager;
-use sha2::Digest;
 use models::CurrentCatalog;
 use models::ModelPaginationState;
 
@@ -194,8 +193,8 @@ impl CatalogRequestProcessor {
         &self,
         params: PermissionProfileListParams,
     ) -> Result<PermissionProfileListResponse, JSONRPCErrorError> {
-        let PermissionProfileListParams { cursor, limit, cwd } = params;
-        let cwd_identity = cwd.clone();
+        // The few built-in profiles fit in one answer, whatever page was asked for.
+        let PermissionProfileListParams { cursor: _, limit: _, cwd } = params;
         let config_layer_stack = match cwd {
             Some(cwd) => self.resolve_cwd_config(&PathBuf::from(cwd)).await?,
             None => self
@@ -204,7 +203,7 @@ impl CatalogRequestProcessor {
                 .await
                 .map_config_load_error()?,
         };
-        let profiles = permission_profile_catalog(&config_layer_stack)
+        let data = permission_profile_catalog(&config_layer_stack)
             .into_iter()
             .map(|profile| PermissionProfileSummary {
                 id: profile.id.to_string(),
@@ -212,29 +211,7 @@ impl CatalogRequestProcessor {
                 allowed: profile.allowed,
             })
             .collect::<Vec<_>>();
-        let total = profiles.len();
-        let identity = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&(&cwd_identity, &profiles))
-            .map_err(|error| internal_error(error.to_string()))?));
-        let effective_limit = catalog_page_size(limit);
-        let start = match cursor {
-            Some(cursor) => {
-                let (snapshot, offset) = cursor.split_once(':').ok_or_else(|| invalid_request("invalid permission profile cursor; restart pagination"))?;
-                if snapshot != identity { return Err(invalid_request("permission profiles changed; restart pagination")); }
-                offset.parse::<usize>().map_err(|_| invalid_request("invalid permission profile cursor"))?
-            }
-            None => 0,
-        };
 
-        if start > total {
-            return Err(invalid_request(format!(
-                "cursor {start} exceeds total permission profiles {total}"
-            )));
-        }
-
-        let end = start.saturating_add(effective_limit).min(total);
-        let data = profiles[start..end].to_vec();
-        let next_cursor = (end < total).then(|| format!("{identity}:{end}"));
-
-        Ok(PermissionProfileListResponse { data, next_cursor })
+        Ok(PermissionProfileListResponse { data, next_cursor: None })
     }
 }

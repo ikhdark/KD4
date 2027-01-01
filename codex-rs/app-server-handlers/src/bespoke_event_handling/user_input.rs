@@ -143,7 +143,6 @@ pub(in crate::bespoke_event_handling) async fn request_user_input(
         item_id: request.call_id,
         questions,
         is_blocking: true,
-        auto_resolution_ms: None,
     };
     let (pending_request_id, rx) = outgoing
         .send_request(ServerRequestPayload::ToolRequestUserInput(params))

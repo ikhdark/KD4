@@ -1,13 +1,9 @@
 use std::sync::Arc;
 
-use super::config_errors::ConfigLoadResultExt;
-use super::load_latest_config;
 use crate::config_manager::ConfigManager;
 use crate::config_manager_service::ConfigManagerError;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
-use crate::outgoing_message::ConnectionRequestId;
-use crate::outgoing_message::OutgoingMessageSender;
 use codex_analytics::AnalyticsEventsClient;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::ConfigBatchWriteParams;
@@ -17,8 +13,6 @@ use codex_app_server_protocol_types::ConfigRequirementsReadResponse;
 use codex_app_server_protocol_types::ConfigValueWriteParams;
 use codex_app_server_protocol_types::ConfigWriteErrorCode;
 use codex_app_server_protocol_types::ConfigWriteResponse;
-use codex_app_server_protocol_types::ExperimentalFeatureEnablementSetParams;
-use codex_app_server_protocol_types::ExperimentalFeatureEnablementSetResponse;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_core::ThreadManager;
 use codex_features::Feature;
@@ -27,15 +21,16 @@ use codex_plugin::PluginId;
 use futures::StreamExt;
 use serde_json::json;
 
-const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &["auth_elicitation"];
+/// Features that a loaded thread takes over when their config value changes.
+const RUNTIME_REFRESHABLE_FEATURES: &[&str] = &["auth_elicitation"];
 
-fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>) -> Vec<Feature> {
+pub(crate) fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>) -> Vec<Feature> {
     let paths = key_paths
         .into_iter()
         .filter_map(|key_path| crate::config_manager_service::parse_key_path(key_path).ok())
         .collect::<Vec<_>>();
     let refresh_all = paths.iter().any(|path| path.as_slice() == ["features"]);
-    SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT
+    RUNTIME_REFRESHABLE_FEATURES
         .iter()
         .filter(|feature_key| {
             refresh_all
@@ -48,7 +43,6 @@ fn runtime_refreshable_features<'a>(key_paths: impl IntoIterator<Item = &'a str>
 }
 
 pub(crate) struct ConfigRequestProcessor {
-    outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
     thread_manager: Arc<ThreadManager>,
     analytics_events_client: AnalyticsEventsClient,
@@ -56,13 +50,11 @@ pub(crate) struct ConfigRequestProcessor {
 
 impl ConfigRequestProcessor {
     pub(crate) fn new(
-        outgoing: Arc<OutgoingMessageSender>,
         config_manager: ConfigManager,
         thread_manager: Arc<ThreadManager>,
         analytics_events_client: AnalyticsEventsClient,
     ) -> Self {
         Self {
-            outgoing,
             config_manager,
             thread_manager,
             analytics_events_client,
@@ -73,26 +65,7 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigReadParams,
     ) -> Result<ConfigReadResponse, JSONRPCErrorError> {
-        let (mut response, features) =
-            self.config_manager.read(params).await.map_err(map_error)?;
-        for feature_key in SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT {
-            let Some(feature) = feature_for_key(feature_key) else {
-                continue;
-            };
-            let features_value = response
-                .config
-                .additional
-                .entry("features".to_string())
-                .or_insert_with(|| json!({}));
-            if !features_value.is_object() {
-                *features_value = json!({});
-            }
-            if let Some(features_object) = features_value.as_object_mut() {
-                features_object
-                    .insert((*feature_key).to_string(), json!(features.enabled(feature)));
-            }
-        }
-        Ok(response)
+        self.config_manager.read(params).await.map_err(map_error)
     }
 
     pub(crate) async fn config_requirements_read(
@@ -126,21 +99,6 @@ impl ConfigRequestProcessor {
             .map(ClientResponsePayload::ConfigBatchWrite)
     }
 
-    pub(crate) async fn experimental_feature_enablement_set(
-        &self,
-        request_id: ConnectionRequestId,
-        params: ExperimentalFeatureEnablementSetParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let response = self.set_experimental_feature_enablement(params).await?;
-        self.outgoing
-            .send_response_as(
-                request_id,
-                ClientResponsePayload::ExperimentalFeatureEnablementSet(response),
-            )
-            .await;
-        Ok(None)
-    }
-
     // ConfigManager publishes the generation under its commit fence.
     fn refresh_policy_consumers(&self) {
         self.config_manager.recheck_remote_policy_after_config_mutation();
@@ -163,7 +121,7 @@ impl ConfigRequestProcessor {
             .map_err(map_error)?;
         self.refresh_policy_consumers();
         self.emit_plugin_toggle_events(pending_changes).await;
-        self.reload_user_config(&refreshed_features).await?;
+        self.reload_user_config(&refreshed_features).await;
         Ok(response)
     }
 
@@ -187,68 +145,15 @@ impl ConfigRequestProcessor {
             .map_err(map_error)?;
         self.refresh_policy_consumers();
         self.emit_plugin_toggle_events(pending_changes).await;
-        self.reload_user_config(&refreshed_features).await?;
+        self.reload_user_config(&refreshed_features).await;
         Ok(response)
-    }
-
-    async fn set_experimental_feature_enablement(
-        &self,
-        params: ExperimentalFeatureEnablementSetParams,
-    ) -> Result<ExperimentalFeatureEnablementSetResponse, JSONRPCErrorError> {
-        let ExperimentalFeatureEnablementSetParams { mut enablement } = params;
-        let mut invalid_keys = Vec::new();
-        enablement.retain(|key, _| {
-            let valid = feature_for_key(key).is_some()
-                && SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT.contains(&key.as_str());
-            if !valid {
-                invalid_keys.push(key.clone());
-            }
-            valid
-        });
-        if !invalid_keys.is_empty() {
-            let invalid_keys = invalid_keys.join(", ");
-            tracing::warn!("ignoring invalid experimental feature enablement keys: {invalid_keys}");
-        }
-
-        if enablement.is_empty() {
-            return Ok(ExperimentalFeatureEnablementSetResponse { enablement });
-        }
-        let refreshed_features = enablement
-            .keys()
-            .filter_map(|name| feature_for_key(name))
-            .collect::<Vec<_>>();
-
-        // Resolve the fallible base configuration before publishing overrides.
-        // The owner rechecks this generation under its publication lock.
-        let generation = self.config_manager.policy_generation();
-        load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
-        let changed = self
-            .config_manager
-            .extend_runtime_feature_enablement_for_generation(
-                generation,
-                enablement
-                    .iter()
-                    .map(|(name, enabled)| (name.clone(), *enabled)),
-            )
-            .map_config_load_error()?;
-        // The publisher already advanced the generation for a change. An
-        // identical replay still refreshes loaded consumers (including retries
-        // after partial refresh), but is not a new policy publication.
-        if !changed {
-            self.config_manager.discard_cached_loads();
-        }
-        self.refresh_policy_consumers();
-
-        self.reload_user_config(&refreshed_features).await?;
-
-        Ok(ExperimentalFeatureEnablementSetResponse { enablement })
     }
 
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "The runtime-refresh owner spans per-thread config capture and publication"
     )]
-    async fn reload_user_config(&self, refreshed_features: &[Feature]) -> Result<(), JSONRPCErrorError> {
+    async fn reload_user_config(&self, refreshed_features: &[Feature]) {
         let _refresh_guard = self.config_manager.lock_runtime_refresh().await;
         let thread_ids = self.thread_manager.list_thread_ids().await;
         // refresh_policy_consumers already invalidated the shared discovery state.
@@ -269,7 +174,7 @@ impl ConfigRequestProcessor {
                         tracing::warn!(
                             "failed to rebuild thread config for runtime refresh: {err}"
                         );
-                        return Some((thread_id.to_string(), err.to_string()));
+                        return Some(thread_id);
                     }
                 };
                 thread
@@ -278,23 +183,20 @@ impl ConfigRequestProcessor {
                         refreshed_features,
                     )
                     .await
+                    .inspect_err(|err| {
+                        tracing::warn!(%thread_id, "failed to refresh a thread after a saved setting: {err}");
+                    })
                     .err()
-                    .map(|err| (thread_id.to_string(), err.to_string()))
+                    .map(|_| thread_id)
             })
             .buffer_unordered(5)
             .filter_map(|failure| async move { failure })
             .collect::<Vec<_>>()
             .await;
+        // The setting is saved. A thread left behind sees the newer file before its next turn.
         if !failures.is_empty() {
-            let mut error = internal_error("configuration committed, but some loaded threads could not be refreshed; retry the refresh");
-            error.data = Some(json!({
-                "reason": "runtimeRefreshIncomplete",
-                "configurationCommitted": true,
-                "failedThreads": failures.into_iter().map(|(thread_id, message)| json!({"threadId": thread_id, "message": message})).collect::<Vec<_>>(),
-            }));
-            return Err(error);
+            tracing::warn!(threads = ?failures, "some loaded threads take over the saved setting at their next turn");
         }
-        Ok(())
     }
 
     async fn emit_plugin_toggle_events(
