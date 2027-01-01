@@ -32,6 +32,18 @@ pub(super) const NEEDS_CHECK_RESULT: &str =
 pub(super) const NEEDS_CURRENT_CHECK: &str =
     "An answer is written, but files changed while a check in it was running. KD4 asked to look at that first.";
 
+/// For the model. Without it, a second answer often drops what the first one said, above all its
+/// open points, as if the user had read them.
+const ANSWER_NOT_SEEN: &str = concat!(
+    "The user has not seen that answer: the next one replaces it. ",
+    "Keep everything in it that is still true, above all what is open or unverified.",
+);
+
+/// The notice that sends a finished answer back.
+pub(super) fn sent_back(notice: String) -> String {
+    format!("{notice}\n{ANSWER_NOT_SEEN}")
+}
+
 /// Marks the answer as held until the next request, and says so if that takes long.
 /// The caller never waits for this: dropping the guard ends it.
 pub(super) fn begin(

@@ -175,7 +175,7 @@ pub(super) async fn reconcile_held_delivery(
             (Some(plan), Some(scope)) if draft_reconciliation_eligible => {
                 // As for an assistant answer, inherited work stays on record but
                 // does not hold an unrelated answer. Never carry it into that work.
-                if crate::session::candidate::is_beside(sess, turn_context).await {
+                if crate::session::candidate::is_beside(sess, turn_context).await || sess.can_only_report(plan).await {
                     Some(NativeDelivery::Current(result))
                 } else {
                     next_delivery_proof = Some(BlockedNativeDelivery {
