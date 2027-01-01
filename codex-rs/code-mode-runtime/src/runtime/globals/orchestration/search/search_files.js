@@ -66,7 +66,7 @@ function searchDelivery(files, hydration, excerptsOmitted, projected) {
     hydration_truncated: hydration?.truncated === true };
 }
 
-// The cursor stores one compact tuple per line: its preview, or for hydration the exact
+// The scan keeps one compact tuple per line: its preview, or for hydration the exact
 // text that the source is checked against. Expand only the rows being delivered.
 async function materializeSearchPage(result, files, options, bytes) {
   const patterns = result.pattern_counts;
@@ -77,7 +77,10 @@ async function materializeSearchPage(result, files, options, bytes) {
     const hits = [];
     hydrationHits.set(entry, hits);
     entry.lines = entry.lines.map(row => {
-      if (typeof row[1] === "object") return searchRow(...row, patterns);
+      if (typeof row[1] === "object") {
+        if (options.hydrate && row[3] && hits.length < maxHydratedMatches) hits.push(row[3]);
+        return searchRow(row[0], row[1], row[2], patterns);
+      }
       const [line, start, text, occurrences, first] = row;
       if (options.hydrate && hits.length < maxHydratedMatches) hits.push({ line, start, text });
       const counts = literal ? classify(text.replace(/\n$/, "")) : [occurrences];
@@ -91,7 +94,7 @@ async function materializeSearchPage(result, files, options, bytes) {
 
 function installSearchFiles({fail, integer, capped, bytes, capability}) {
   Object.defineProperty(globalThis, "search_files", {
-    value: __codex_paginate_search(async function search_files(
+    value: installSearchRequests(async function search_files(
       pattern,
       {
         path = ".",
@@ -101,14 +104,14 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         hidden,
         no_ignore = false,
         lines = false,
-        max_per_file = 10,
+        max_per_file = boundedLinesPerFile,
         hydrate = false,
         enclosing = false,
         context_lines = 3,
         count_only = false,
         match_context = 0,
       } = {},
-      paged = false,
+      everyMatch = false,
     ) {
       // The native search operation uses fixed ripgrep argv, never a shell.
       // Structured results stay in the cell until printed.
@@ -165,16 +168,16 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           paths: [...new Set(paths)], patterns: [...new Set(patterns.map(item => item.pattern))], globs,
           fixed, ignore_case, ascii_case: literal && ignore_case, hidden, no_ignore,
           json: jsonSearch, ...(!jsonSearch ? { count_stats: true } : {}),
-          ...(paged ? { project_matches: true } : {}),
+          ...(everyMatch ? { project_matches: true } : {}),
           // A list of literals is counted in the whole line, and hydration checks it.
-          ...(paged && !hydrate && !literal ? { preview_matches: true } : {}),
+          ...(everyMatch && !hydrate && !literal ? { preview_matches: true } : {}),
           // One lookahead distinguishes an exact limit from omitted matches; it is
           // never included in counts, previews or hydration selections.
-          ...(lines && !paged ? { max_count: max_per_file + 1 } : {}),
+          ...(lines && !everyMatch ? { max_count: max_per_file + 1 } : {}),
         },
       };
-      const scopeOptions = { path: paths, glob: globs, hidden, no_ignore, lines, max_per_file,
-        ...(paged ? { page_size: null } : {}) };
+      const scopeOptions = { path: paths, glob: globs, hidden, no_ignore,
+        ...(lines && !everyMatch && { line_limit: max_per_file }) };
       const evidence = { intent, semantics,
         coverage: { complete: false, scope: __codex_search_scope(scopeOptions) } };
       try {
@@ -198,8 +201,8 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       }
       // Projected records are not raw stdout. Require the producer's
       // completion receipt for the representation that was requested.
-      const commandOutput = paged ? result.match_records : result.stdout;
-      if ((paged ? result.match_records_complete : result.streams_complete) !== true ||
+      const commandOutput = everyMatch ? result.match_records : result.stdout;
+      if ((everyMatch ? result.match_records_complete : result.streams_complete) !== true ||
         typeof commandOutput !== "string" ||
         (result.stderr != null && typeof result.stderr !== "string")) {
         evidence.coverage = { complete: false, lower_bound: true,
@@ -290,7 +293,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           }
           // The producer elides the repeated path only inside a checked
           // begin/end group. Keep unsupported events on the ordinary path.
-          const projected = paged && Array.isArray(event) ? event : null;
+          const projected = everyMatch && Array.isArray(event) ? event : null;
           if (projected) {
             const [line_number, absolute_offset, text, count, first, clip] = projected;
             if ((clip ? projected.length !== 6 || clip.length !== 2 || !clip.every(Number.isSafeInteger) : projected.length !== 5) ||
@@ -379,7 +382,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
               continue;
             }
             seen.set(data.line_number, recordOffset);
-            if (lines && !paged && entry.count >= max_per_file) {
+            if (lines && !everyMatch && entry.count >= max_per_file) {
               entry.capped = true;
               files.set(key, entry);
               continue;
@@ -396,9 +399,12 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
               entry.pattern_counts[index].occurrences += count;
               entry.pattern_counts[index].matching_lines += Number(count > 0);
             });
-            if (paged) {
+            if (everyMatch) {
+              const shown = hydrate ? undefined : searchWindow(text, data.submatches, bytes, projected?.[5]);
+              // An uncut line can be checked against its source without another scan.
               entry.lines.push(!hydrate
-                ? [data.line_number, searchWindow(text, data.submatches, bytes, projected?.[5]), counts]
+                ? [data.line_number, shown, counts, shown.truncated ? undefined
+                  : { line: data.line_number, start: data.absolute_offset, text: data.lines.text }]
                 : projected ?? [data.line_number, data.absolute_offset, data.lines.text,
                   data.submatches?.length, data.submatches?.[0] ?? null]);
               ++entry.count;
@@ -468,9 +474,9 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         occurrences: pattern_counts.reduce((sum, item) => sum + item.occurrences, 0),
         ...totals,
       } : undefined;
-      const hydration = hydrate && !paged
+      const hydration = hydrate && !everyMatch
         ? await hydrateSearch(sorted, hydrationHits, { enclosing, context_lines }, read) : undefined;
-      const delivery = searchDelivery(sorted, hydration, excerpts?.summary.omitted ?? 0, paged);
+      const delivery = searchDelivery(sorted, hydration, excerpts?.summary.omitted ?? 0, everyMatch);
       return {
         pattern,
         ...(result.regex_rejected === true ? {regex_rejected:true, exit_code:code, stderr:result.stderr} : {}),

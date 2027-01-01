@@ -13,7 +13,7 @@ use codex_code_mode_protocol::command_outcome::{
     GroupWaitStatus,
 };
 use codex_protocol::artifact::{
-    ContinuationStopReason, EnclosureStatus, FeatureStatus, FreshnessReason, FreshnessStatus,
+    ContinuationStopReason, EnclosureStatus, FeatureStatus, FreshnessStatus,
     HistoricalAuthenticity, ReadMode, StructuralExtension,
     ToolOutputSelectorStatus,
 };
@@ -62,8 +62,7 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
         ExecShutdownStatus { ShutdownConfirmed, ShutdownUncertain },
         ExecutionState { Running, Exited, Unknown, NotStarted },
         FeatureStatus { Verified, Regressed },
-        FreshnessReason { RepresentationUnavailable },
-        FreshnessStatus { Matches, Changed, Unknown },
+        FreshnessStatus { Changed },
         HistoricalAuthenticity { Authenticated, Unverified },
         PatchChangeKind { Add, Delete, Update },
         PatchOutcome { Committed, Unchanged, Failed },

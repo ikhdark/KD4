@@ -31,8 +31,8 @@ const NATIVE_LINE_HISTORY: &str = concat!(
     "A row's commits hold commit_oid, date, subject and hunks: one diff string, absent when over budget; `commits: [commit_oid]` gets it if hunk_bytes is at most 131072.",
 );
 const NATIVE_GIT_DIFF: &str = concat!(
-    "- For tracked changes use `inspect_git` operation `diff` with `comparison`: `unstaged`, `staged` or `revisions` (base and head). ",
-    "Optional paths are repository-relative. Check files_truncated and patch_truncated on the result, not on file records.",
+    "- For changes use `inspect_git` operation `diff`: without arguments everything that differs from HEAD, new files included; `comparison` `staged` or `unstaged` for a part, {base,head} for two revisions. ",
+    "Optional paths are repository-relative. files_truncated and patch_truncated on the result say what is cut.",
 );
 /// Most recorded searches look for one identifier, so this stands where the model picks a search.
 const NATIVE_CODE_GRAPH: &str = concat!(
@@ -81,16 +81,14 @@ const LAZY_UPDATE_PLAN: &str = concat!(
 
 const SEARCH_FILES: &str = concat!(
     r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, result?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
-    r#"Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`; match_count counts matching lines. "#,
+    r#"Returns `{files:[{path,count,lines?,lines_omitted?,source?}],match_count,complete,incomplete?,errors?,hint?}`; counts are matching lines and exact. "#,
     "A string is a regex unless fixed:true; an array of 1–64 literals shares one scan. ",
-    r#"Set one result for anything but {line,text} previews: "files" (paths only), "count" (totals, no files), "context" (source around hits), "enclosing" (also enclosing items), or "excerpts" for long lines. "#,
-    "Previews use max_per_file (default 10), source uses context_lines (default 3). ",
-    "Excerpts use match_context (1–1000 characters per side, default 80); check match_excerpts.omitted. ",
-    "Never script this with a pattern like `/.{0,N}(?:a|b)/`, which retries every width at every character and can take a minute on a bundle; in a script match the terms alone and slice around `match.index`. ",
-    "Check complete before treating a miss as absence. ",
-    "Paging and every option: `search_files` and `search_files_paging` under /workflows/source_evidence in ",
-);
-const SEARCH_FILES_UNAVAILABLE: &str =
+    "Few hits come with context, long lines as excerpts, many hits as up to 200 {line,text} rows. ",
+    r#"result changes that: "files" (paths only), "count" (totals, no files), "context" (source around hits, context_lines default 3) or "enclosing" (also enclosing items). "#,
+    "A miss proves absence unless the result starts with incomplete. ",
+    "In a script never use a pattern like `/.{0,N}(?:a|b)/` on a bundle: it can take a minute. ",
+    "Every option: `search_files` under /workflows/source_evidence in ",
+);const SEARCH_FILES_UNAVAILABLE: &str =
     "Native file search is unavailable. Use read_file search selectors for known files.";
 
 fn build_code_mode_executors(
