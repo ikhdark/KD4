@@ -101,6 +101,20 @@ pub struct OutputLoss {
     pub discarded_bytes_lower_bound: u64,
 }
 
+/// What the session store held when a cell ended, without the values.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct StoredKeys {
+    pub total: usize,
+    /// A bounded part, newest first.
+    pub newest: Vec<StoredKey>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct StoredKey {
+    pub key: String,
+    pub bytes: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum RuntimeResponse {
     Yielded {
@@ -121,6 +135,9 @@ pub enum RuntimeResponse {
         error_text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_loss: Option<OutputLoss>,
+        /// Absent if the response did not come from the session's own runtime.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored_keys: Option<StoredKeys>,
     },
 }
 

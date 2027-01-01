@@ -158,8 +158,27 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
     }
 
     /// A handle an observation can keep without closing the session when it ends.
-    fn observer(&self) -> Self {
+    pub(crate) fn observer(&self) -> Self {
         Self { inner: Arc::clone(&self.inner), closes_on_drop: false }
+    }
+
+    /// The committed keys, newest first. Keys of unusual length only count.
+    pub(crate) async fn stored_keys(&self) -> codex_code_mode_protocol::StoredKeys {
+        const MAX_NAMED: usize = 40;
+        const MAX_KEY_BYTES: usize = 120;
+        let values = self.inner.stored_values.lock().await;
+        let mut named = values.iter()
+            .filter(|(key, _)| key.len() <= MAX_KEY_BYTES)
+            .map(|(key, value)| (std::cmp::Reverse(producer_order(value)), key, value.bytes))
+            .collect::<Vec<_>>();
+        named.sort_unstable();
+        named.truncate(MAX_NAMED);
+        codex_code_mode_protocol::StoredKeys {
+            total: values.len(),
+            newest: named.into_iter()
+                .map(|(_, key, bytes)| codex_code_mode_protocol::StoredKey { key: key.clone(), bytes })
+                .collect(),
+        }
     }
 
     pub(crate) async fn execute(
@@ -649,4 +668,10 @@ fn actor_error(cell_id: &CellId, error: CellError) -> Error {
             "code-mode cell {cell_id} cleanup failed; external effects must not be replayed"
         )),
     }
+}
+
+/// Cell IDs of one session count up, also after a restart.
+fn producer_order(value: &StoredValue) -> u64 {
+    let cell = value.producer_cell.as_deref().unwrap_or_default();
+    cell.rsplit('/').next().and_then(|number| number.parse().ok()).unwrap_or_default()
 }

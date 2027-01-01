@@ -34,6 +34,7 @@ pub(in crate::tools::code_mode) fn observation_error_response(cell_id: &CellId, 
         content_items: Vec::new(),
         error_text: Some(format!("Host observation failed: {error}. {CELL_STATE_UNCERTAIN}")),
         output_loss: None,
+        stored_keys: None,
     }
 }
 

@@ -20,12 +20,12 @@ const USER_STEERING: &str = concat!(
 );
 const RAPID_REFILL: &str = concat!(
     "<rapid_refill>\n",
-    "Context refilled within three rounds of compaction; read smaller ranges, but still all required evidence.\n",
+    "Context refilled within three rounds of compaction.\n",
     "</rapid_refill>",
 );
 const TIME_REFRESH: &str = concat!(
     "<time_refresh>\n",
-    "A command ran for five minutes or more; recheck anything time-sensitive.\n",
+    "A command ran for five minutes or more.\n",
     "</time_refresh>",
 );
 const POPULATION_GAP: &str = concat!(

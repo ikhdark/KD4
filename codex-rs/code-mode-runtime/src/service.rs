@@ -13,6 +13,7 @@ use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::DEFAULT_EXEC_YIELD_TIME_MS;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::NestedCancellation;
+use codex_code_mode_protocol::RuntimeResponse;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
@@ -59,12 +60,15 @@ impl InProcessCodeModeSession {
             .map_err(|error| error.to_string())?;
         let cell_id = protocol_cell_id(&started.cell_id);
         let response_cell_id = cell_id.clone();
+        let runtime = self.runtime.observer();
         let response = Box::pin(async move {
-            started
+            let mut response = started
                 .initial_event()
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(|event| runtime_response(&response_cell_id, event))
+                .and_then(|event| runtime_response(&response_cell_id, event))?;
+            attach_stored_keys(&runtime, &mut response).await;
+            Ok(response)
         });
         Ok(StartedCell::from_result_future(cell_id, response))
     }
@@ -124,7 +128,13 @@ impl InProcessCodeModeSession {
             };
         }
         match observation {
-            Ok(pending_event) => wait_outcome(cell_id, pending_event.event().await),
+            Ok(pending_event) => {
+                let mut outcome = wait_outcome(cell_id, pending_event.event().await)?;
+                if let WaitOutcome::LiveCell(response) = &mut outcome {
+                    attach_stored_keys(&self.runtime, response).await;
+                }
+                Ok(outcome)
+            }
             Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
                 Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id)))
             }
@@ -147,6 +157,13 @@ impl InProcessCodeModeSession {
             .shutdown()
             .await
             .map_err(|error| error.to_string())
+    }
+}
+
+/// A finished cell tells what the store holds now, so that its owner can name the keys later.
+async fn attach_stored_keys(runtime: &SessionRuntime<ProtocolDelegate>, response: &mut RuntimeResponse) {
+    if let RuntimeResponse::Result { stored_keys, .. } = response {
+        *stored_keys = Some(runtime.stored_keys().await);
     }
 }
 

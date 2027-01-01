@@ -25,7 +25,7 @@ const PROJECT_HISTORY: &str = concat!(
 );
 
 /// How a change to the turn itself is exercised. The routes to run KD4 code name this section.
-const OFFLINE_TURN: &str = concat!(
+pub const OFFLINE_TURN: &str = concat!(
     "`codex debug run-turn` runs one real KD4 turn (turn loop, tools, plan, steering, completion checks) without a provider. ",
     "Run the built codex.exe directly or as a verify_feature case with args ['debug','run-turn',SCRIPT]. ",
     "The turn also needs codex-code-mode-host.exe beside it, so build both packages. ",

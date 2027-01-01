@@ -15,7 +15,7 @@ use crate::run_blocking_artifact_io;
 use super::load_tool_output_snapshot;
 
 const READABLE_NOW: &str =
-    "Readable now in this thread; check delivered no source bytes. Retained bytes and capture completeness are separate from selection delivery or semantic examination. This grants no future retention, cross-thread access or current-source freshness.";
+    "Readable now by this thread; check delivered no source bytes. Retained bytes and capture completeness are separate from selection delivery or semantic examination. This grants no future retention, cross-thread access or current-source freshness.";
 const RECOVER_ARTIFACT_UUID: &str =
     "Recover the exact canonical artifact UUID from the original owner receipt; do not retry the malformed handle or replay its producer.";
 const RESUME_LIVE_OPERATION: &str =
@@ -61,7 +61,7 @@ pub async fn audit_tool_output_reference(
         "content_delivered_by_check": false,
         "content_examined_by_check": false,
         "retention": {"observed": RetentionObservation::Unknown, "guarantee": "point_in_time_only", "indefinite": false},
-        "recovery": {"tool": "read_tool_output", "arguments": {"artifact_id": artifact_id, "audit_only": true}},
+        "recovery": {"tool": "read_tool_output", "arguments": {"artifact_id": artifact_id}},
     });
     match observation {
         Ok(output) => {
@@ -89,7 +89,7 @@ pub async fn audit_tool_output_reference(
             let error = if error == ReadToolOutputError::Expired {
                 match find_other_thread_artifact_owner(home, thread_id, artifact_id).await {
                     Some(owner_thread_id) => ReadToolOutputError::OwnedByOtherThread {
-                        owner_thread_id, known_descendant: false,
+                        owner_thread_id,
                     },
                     None => error,
                 }

@@ -95,6 +95,11 @@ impl JobPrograms {
         if let Some(reports) = REPORTS.as_ref() {
             reports.catch_up();
         }
+        self.listed()
+    }
+
+    /// The programs whose start was already handled. Does not wait, so the newest can be missing.
+    pub fn listed(&self) -> Vec<StartedProgram> {
         let mut entries = self.entries();
         entries.iter_mut().for_each(Entry::look);
         entries.iter().map(|entry| entry.program.clone()).collect()

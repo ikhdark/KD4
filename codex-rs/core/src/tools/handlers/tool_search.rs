@@ -269,6 +269,9 @@ impl ToolSearchHandler {
         // Search runs inside Code Mode, so its activations enable calls in the
         // same executing cell; the result carries all diagnostics, with no side writes.
         turn.activate_deferred_tools(result.activation_tools.iter().cloned());
+        for tool in &result.activation_tools {
+            crate::session::topic_guides::note_tool(&turn, tool);
+        }
         let returned_names = result
             .tools
             .iter()

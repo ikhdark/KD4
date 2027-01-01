@@ -525,8 +525,6 @@ impl UnifiedExecProcessManager {
             hook_command: Some(request.hook_command.clone()),
             tool_cwd: hook_cwd,
             end_publication,
-            repair_notice: (end_publication == Some(EndPublication::Pending))
-                .then(|| COMPLETION_BEING_RECORDED.into()),
             ..process_response(
                 &process,
                 context.call_id.clone(),
@@ -538,6 +536,12 @@ impl UnifiedExecProcessManager {
                 classified_search,
             )
         };
+        if end_publication == Some(EndPublication::Pending) {
+            response.repair_notice = Some(match response.repair_notice.take() {
+                Some(notice) => format!("{notice}\n{COMPLETION_BEING_RECORDED}"),
+                None => COMPLETION_BEING_RECORDED.into(),
+            });
+        }
         response.session_capabilities =
             response_process_id.map(|_| process.session_capabilities(request.tty));
         response.raw_output_artifact = if let Some((_, artifact)) = nested_direct_output {

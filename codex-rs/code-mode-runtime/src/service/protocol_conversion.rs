@@ -56,6 +56,7 @@ pub(super) fn runtime_response(
             content_items: content_items.into_iter().map(output_item).collect(),
             error_text,
             output_loss,
+            stored_keys: None,
         }),
         runtime::CellEvent::Terminated { content_items } => Ok(RuntimeResponse::Terminated {
             cell_id: cell_id.clone(),
@@ -104,6 +105,7 @@ pub(super) fn missing_cell_response(cell_id: CellId) -> RuntimeResponse {
     RuntimeResponse::Result {
         error_text: Some(runtime::unavailable_result(cell_id.as_str(), runtime::TerminalState::Unknown).to_string()),
         output_loss: None,
+        stored_keys: None,
         cell_id,
         content_items: Vec::new(),
     }

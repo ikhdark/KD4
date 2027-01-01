@@ -43,6 +43,38 @@ const NO_REPAIR_INVENTORY: &str = concat!(
     "Keep uninspected obligations open and report any unresolved recovery gap.",
 );
 
+const SHORT_TEXT_BYTES: usize = 200;
+
+/// A row that keeps its IDs, operation and recovery calls and shortens only its texts.
+fn shortened_row(row: &Value) -> Value {
+    let mut row = row.clone();
+    let mut shortened = false;
+    for (field, value) in row.as_object_mut().into_iter().flatten() {
+        // A shortened call would no longer work.
+        if field != "owner_recovery" {
+            shortened |= shorten_texts(value);
+        }
+    }
+    if shortened {
+        row["shortened"] = json!(true);
+    }
+    row
+}
+
+/// Whether a text was too long.
+fn shorten_texts(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) if text.len() > SHORT_TEXT_BYTES => {
+            text.truncate(text.floor_char_boundary(SHORT_TEXT_BYTES));
+            text.push('…');
+            true
+        }
+        Value::Array(items) => items.iter_mut().fold(false, |any, item| shorten_texts(item) | any),
+        Value::Object(fields) => fields.values_mut().fold(false, |any, field| shorten_texts(field) | any),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub(in crate::session::turn) struct OpenWorkRepair {
     previous: Option<BTreeSet<String>>,
@@ -111,25 +143,29 @@ impl Session {
         });
         // Keep entire identities and advice rows. Large individual rows are
         // recovered from the same immutable inventory as the rest.
+        // The first step and the first row always stay: the model can act on them
+        // before it reads the others.
+        for (position, step) in steps.iter().take(INLINE_ROWS).enumerate() {
+            preview["unfinished_steps"].as_array_mut().expect("ordered preview").push(step.clone());
+            if position > 0 && preview.to_string().len() > PREVIEW_BYTES {
+                preview["unfinished_steps"].as_array_mut().expect("ordered preview").pop();
+                break;
+            }
+        }
         for id in &ids {
             preview["open_obligation_ids"].as_array_mut().expect("ordered IDs").push(json!(id));
             if preview.to_string().len() > PREVIEW_BYTES {
                 preview["open_obligation_ids"].as_array_mut().expect("ordered IDs").pop();
             }
         }
-        for step in steps.iter().take(INLINE_ROWS) {
-            preview["unfinished_steps"].as_array_mut().expect("ordered preview").push(step.clone());
+        for (position, id) in ids.into_iter().enumerate() {
+            let Some(row) = indexed.get(id) else { continue };
+            preview["open_obligations"][id] = row.clone();
             if preview.to_string().len() > PREVIEW_BYTES {
-                preview["unfinished_steps"].as_array_mut().expect("ordered preview").pop();
-                break;
+                preview["open_obligations"][id] = shortened_row(row);
             }
-        }
-        for id in ids {
-            if let Some(row) = indexed.get(id) {
-                preview["open_obligations"][id] = row.clone();
-                if preview.to_string().len() > PREVIEW_BYTES {
-                    preview["open_obligations"].as_object_mut().expect("indexed preview").remove(id);
-                }
+            if position > 0 && preview.to_string().len() > PREVIEW_BYTES {
+                preview["open_obligations"].as_object_mut().expect("indexed preview").remove(id);
             }
         }
         preview["omitted_open_obligation_count"] = json!(

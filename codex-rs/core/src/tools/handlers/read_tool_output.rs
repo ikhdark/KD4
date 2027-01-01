@@ -44,7 +44,7 @@ use delivery::snapshot_envelope;
 use ownership::audit_evidence_handle;
 use ownership::missing_artifact_error;
 use ownership::readable_owner;
-pub(crate) use ownership::route_audit_to_readable_owner;
+pub(crate) use ownership::audit_at_readable_owner;
 
 const COMMAND_LOG_DISAPPEARED: &str =
     "Command log disappeared while fitting recovery; no mixed page was delivered.";
