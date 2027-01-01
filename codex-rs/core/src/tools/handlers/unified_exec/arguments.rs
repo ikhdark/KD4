@@ -3,7 +3,6 @@
 use codex_command_analysis::command_shape::CommandInvocation;
 use serde::Deserialize;
 
-use crate::tools::handlers::parse_arguments;
 use super::observation_window::default_exec_yield_time_ms;
 
 const LOGIN_NEEDS_SCRIPT: &str =

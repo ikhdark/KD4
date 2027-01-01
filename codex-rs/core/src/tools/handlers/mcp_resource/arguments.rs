@@ -7,6 +7,9 @@ use serde_json::Value;
 
 use crate::FunctionCallError;
 use crate::tools::context::ToolPayload;
+// Argument, selector and access refusals are decided before any request reaches
+// an MCP server, so they settle with no effects. A failure after a request may
+// have been sent keeps unknown effects: the server's are unknown.
 use crate::tools::handlers::refusals::settled_recovery_failure;
 use crate::tools::handlers::unsupported_payload;
 use crate::tools::handlers::unparsed_function_arguments;

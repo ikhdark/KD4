@@ -165,12 +165,6 @@ impl SessionState {
         self.history.tool_history_state()
     }
 
-    pub(crate) fn current_source_dependencies(
-        &self,
-    ) -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1> {
-        self.history.tool_history_state_ref().current_source_dependencies()
-    }
-
     pub(crate) fn tool_history_state_ref(&self) -> &ToolHistoryState {
         self.history.tool_history_state_ref()
     }

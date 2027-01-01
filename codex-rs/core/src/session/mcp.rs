@@ -213,7 +213,15 @@ impl Session {
             {
                 return Err(codex_protocol::error::CodexErr::TurnAborted);
             }
-            self.services.auth_manager.check_auth_load()?;
+            if let Err(error) = self.services.auth_manager.check_auth_load() {
+                // A lost server is no reason to fail a step that works without it.
+                if expected_runtime.runtime_context().selected_scope_matches(&local_context)
+                    && self.workspace_admits_runtime(&expected_runtime).await
+                {
+                    return Ok(expected_runtime);
+                }
+                return Err(error.into());
+            }
             let runtime = self
                 .refresh_mcp_servers_inner(
                     binding,

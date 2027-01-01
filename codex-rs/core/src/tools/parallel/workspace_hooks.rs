@@ -46,7 +46,7 @@ struct SourcesBefore {
 impl SourcesBefore {
     /// None when they cannot all be compared.
     async fn capture(session: &Session, own: &BTreeSet<SourceDependencyV1>) -> Option<Self> {
-        let mut sources = session.state.lock().await.current_source_dependencies();
+        let mut sources = session.current_source_dependencies().await;
         sources.extend(own.iter().cloned());
         let (mut files, mut directories) = (BTreeSet::new(), Vec::new());
         for source in sources {

@@ -82,7 +82,7 @@ pub(crate) struct NegotiatedCatalog {
 }
 
 impl NegotiatedCatalog {
-    pub(crate) fn replace_tools(&mut self, ListedTools { tools, is_partial }: ListedTools) {
+    pub(super) fn replace_tools(&mut self, ListedTools { tools, is_partial }: ListedTools) {
         self.is_partial = is_partial;
         self.retained_validators = self.compiled_validators();
         self.input_validators = Arc::new(validator_slots(&tools, /*input*/ true));

@@ -7,6 +7,7 @@ use crate::tools::handlers::parsed_function_argument_value;
 use crate::tools::hook_names::HookToolName;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolName;
 use futures::future::BoxFuture;
 use serde_json::Value;
