@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codex_protocol::protocol::ToolLifecycleWakeReason;
@@ -77,6 +78,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest wait for a turn. The guards of the operation are checked after it, so nothing stale is
 /// written, and cancelling the call withdraws the wait.
 const TURN_TIMEOUT: Duration = Duration::from_millis(codex_code_mode::WORKSPACE_WRITE_WAIT_MS);
+/// A patch that hangs on a dead drive must not hold up the others for good.
+const LONGEST_QUEUE: Duration = Duration::from_secs(60 * 60);
 /// What a nested call keeps of its own deadline for the work after the wait.
 const WORK_RESERVE: Duration = Duration::from_secs(45);
 
@@ -156,13 +159,26 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
     let deadline = turn_deadline(nested_deadline);
     record.admission(footprint.is_some(), deadline);
     let gate = patch_gate(identity);
+    let behind_patches = record.behind_patches();
     let admission = crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(call, async {
         match footprint {
             Some(footprint) => footprint.acquire_tracked(gate, Some(&mut record)).await,
             None => gate.write_tracked(&mut record).await,
         }
     });
-    let acquired = tokio::time::timeout_at(deadline, admission).await;
+    let mut admission = std::pin::pin!(admission);
+    let mut deadline = deadline;
+    let acquired = loop {
+        let acquired = tokio::time::timeout_at(deadline, admission.as_mut()).await;
+        // Patches ahead end by themselves, so keep the place instead of asking for the call again.
+        // A nested call has a deadline of its own.
+        if acquired.is_ok() || nested_deadline.is_some() || !behind_patches.load(Ordering::Relaxed)
+            || waiting.elapsed() >= LONGEST_QUEUE
+        {
+            break acquired;
+        }
+        deadline += TURN_TIMEOUT;
+    };
     match acquired {
         Ok(lease) if tokio::time::Instant::now() < deadline => {
             record.finish(ToolLifecycleWakeReason::Completed);

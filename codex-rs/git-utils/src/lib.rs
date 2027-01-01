@@ -51,6 +51,7 @@ pub use file_sets::CommitFiles;
 pub use file_sets::checkout_files;
 pub use file_sets::commit_files;
 pub use ignored::ignored_directories;
+pub use ignored::ignored_entries;
 pub use ignored::ignored_paths;
 pub use mentions::mentions_any;
 pub use codex_protocol::protocol::GitSha;

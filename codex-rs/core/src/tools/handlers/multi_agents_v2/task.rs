@@ -12,6 +12,7 @@ mod abandonment;
 mod lookup;
 mod projection;
 mod receipt;
+mod refused_patches;
 mod spec;
 
 use receipt::handle_submit_agent_receipt;

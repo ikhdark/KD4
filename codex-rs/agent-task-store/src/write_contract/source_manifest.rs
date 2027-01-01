@@ -35,7 +35,8 @@ pub struct SourceManifest {
     pub captured_at: DateTime<Utc>,
 }
 
-/// What an assigned scratch folder holds beside its hashed files. Source scopes have none of it.
+/// What an assigned folder holds beside its hashed files: in scratch, or ignored by Git in a source
+/// folder that would otherwise hold too much.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Unhashed {
@@ -85,13 +86,13 @@ impl SourceManifest {
             && !self.entries.iter().any(|entry| entry.path == file)
     }
 
-    /// Why this manifest has no content hash for a file of an assigned scratch folder.
+    /// Why this manifest has no content hash for a file of an assigned folder.
     pub(crate) fn why_unhashed(&self, file: &str) -> Option<String> {
         if self.unhashed.iter().any(|row| matches!(row, Unhashed::LargeFile { path, .. } if path == file)) {
             return Some(format!("{file} exceeds the {} MiB per-file limit, so only its size and modification time are compared", FILE_BYTES / (1024 * 1024)));
         }
         self.unread_folder(file).filter(|_| self.is_unread(file)).map(|folder|
-            format!("{file} lies in {folder}, which its {CACHE_TAG} marks as build output that is not compared"))
+            format!("{file} lies in {folder}, which is build output or ignored by Git and is not compared"))
     }
 
     /// Leave only these files to compare with.
@@ -192,7 +193,7 @@ const FILE_LIMIT: usize = 4096;
 const FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MANIFEST_CAPTURE_LIMITATION: &str = concat!(
     "No partial manifest is returned. ",
-    "Ignored and untracked files inside declared recursive scopes count toward capture limits.",
+    "Everything in a declared folder counts except what Git ignores, so name the files or the smaller folders that change.",
 );
 
 fn manifest_scope_error(detail: impl std::fmt::Display) -> StoreError {
@@ -225,7 +226,18 @@ fn capture(root: &Path, scopes: &[RepoScope], oversized: OversizedFiles) -> Stor
     let scopes = crate::normalize_repo_scopes(&root, scopes)?;
     let mut diagnostic_entries = BTreeMap::new();
     let mut unhashed = BTreeMap::new();
-    let entries = capture_entries(&root, &scopes, oversized, &mut diagnostic_entries, &mut unhashed);
+    let mut entries = capture_entries(
+        &root, &scopes, oversized, &BTreeSet::new(), &mut diagnostic_entries, &mut unhashed,
+    );
+    // Only a scope that holds too much is worth asking Git. What it ignores then stays unread.
+    if (!diagnostic_entries.is_empty() || matches!(entries, Err(StoreError::InvalidScope(_))))
+        && let Ok(ignored) = codex_git_utils::ignored_entries(dunce::simplified(&root))
+        && !ignored.is_empty()
+    {
+        diagnostic_entries.clear();
+        unhashed.clear();
+        entries = capture_entries(&root, &scopes, oversized, &ignored, &mut diagnostic_entries, &mut unhashed);
+    }
     if !diagnostic_entries.is_empty() {
         return Err(manifest_oversized_files(&diagnostic_entries, entries.is_err()));
     }
@@ -298,6 +310,7 @@ fn capture_entries(
     root: &Path,
     scopes: &[RepoScope],
     oversized: OversizedFiles,
+    ignored: &BTreeSet<String>,
     diagnostic_entries: &mut BTreeMap<String, DiagnosticEntry>,
     unhashed: &mut BTreeMap<String, Unhashed>,
 ) -> StoreResult<BTreeMap<String, WorkspaceManifestEntry>> {
@@ -345,7 +358,9 @@ fn capture_entries(
             if !recursive { return Err(StoreError::InvalidScope(super::folder_without_content(&path))); }
             let scratch = crate::scope::is_scratch(&path);
             // An assigned folder is the deliverable itself, whatever tag it holds or is given.
-            if scratch && !scopes.iter().any(|scope| scope.path == path) && is_build_output(root, &target) {
+            if !scopes.iter().any(|scope| scope.path == path)
+                && (ignored.contains(&path) || scratch && is_build_output(root, &target))
+            {
                 unhashed.insert(path.clone(), Unhashed::BuildFolder { path });
                 continue;
             }
@@ -378,7 +393,7 @@ fn capture_entries(
         if !before.is_file() {
             return Err(manifest_scope_error(format_args!("source manifest requires a regular file: {path}")));
         }
-        if before.len() > FILE_BYTES && crate::scope::is_scratch(&path) {
+        if before.len() > FILE_BYTES && (crate::scope::is_scratch(&path) || ignored.contains(&path)) {
             let (bytes, modified) = (before.len(), before.modified()?.into());
             unhashed.insert(path.clone(), Unhashed::LargeFile { path, bytes, modified });
             continue;

@@ -12,6 +12,8 @@ doctest = false
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
 codex-file-system = { workspace = true }
+codex-git-utils = { workspace = true }
+dunce = { workspace = true }
 codex-verification = { workspace = true }
 codex-state = { workspace = true }
 codex-utils-absolute-path = { workspace = true }

@@ -16,7 +16,7 @@ const GET_TOOL: &str = "get_agent_partial_result";
 const PUBLISH_PARTIAL_RESULT: &str = "Give root a provisional result of your active task without ending it. \
     Root receives it with its next request, also while it waits for you. If you then wait, it is told that you wait for its answer, so put what you need from it in result.summary. \
     Copy the actual evidence into result.evidence, not only a pointer to an artifact of yours. \
-    For a patch that could not land, a locator is enough: your thread ID, the artifact_id and its byte range, which root can open. \
+    A patch that could not land is added by the host. \
     The result is limited to 64 KiB. It is neither accepted nor a receipt, and the task stays open.";
 const PARTIAL_SUMMARY: &str = "What you found or need, in one or two sentences.";
 const PARTIAL_EVIDENCE: &str = "The evidence itself. KD4 adds the files that you read and name here as sources.";
@@ -112,6 +112,7 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
     // with publication. Never retarget a stale binding to a correction attempt.
     let store = coordinator.store().ok_or_else(|| task_store_unavailable(PUBLISH_TOOL))?;
     source_hashes::complete(&session, &step_context, binding.attempt_id, &mut args.result).await;
+    args.result.limitations.extend(super::refused_patches::kept(&session).await);
     let result = store
         .publish_agent_partial_result(
             binding.root_session_id.clone(),

@@ -32,8 +32,39 @@ const ASSIGNMENT_REQUIRED: &str = concat!(
 const SHOWN_OBSERVATIONS: usize = 3;
 /// The field of `GetAgentTaskResult` that says what a copy leaves out.
 const LEFT_OUT: &str = "left_out";
+const CAPSULE_IN_CONTEXT: &str =
+    "Your task capsule is still in your context and still applies as it is. Nothing was added to it.";
 const STALE_SELF_LOOKUP: &str =
     "agent_task/get: this turn's bound attempt is no longer current and active.";
+
+/// The answer to a worker that looks up what it already has.
+#[derive(Serialize)]
+struct OwnActiveTask {
+    assignment_id: String,
+    attempt_id: String,
+    state: codex_agent_task_store::AttemptState,
+    contract: &'static str,
+    full_record: JsonValue,
+}
+
+impl_json_output!(OwnActiveTask, GET_AGENT_TASK_TOOL);
+
+/// The capsule of this very attempt, whole. A first attempt and a correction have one each.
+async fn capsule_in_context(
+    session: &crate::session::session::Session,
+    binding: &codex_agent_task_store::AgentTaskBinding,
+) -> bool {
+    use codex_context_fragments::user_context::TASK_CAPSULE;
+    use codex_protocol::models::ContentItem;
+    use codex_protocol::models::ResponseItem;
+    let attempt = binding.attempt_id.to_string();
+    let state = session.state.lock().await;
+    state.history.raw_items().iter().any(|item| {
+        let ResponseItem::Message { role, content, .. } = item else { return false };
+        role == "user" && content.iter().any(|part| matches!(part, ContentItem::InputText { text }
+            if text.starts_with(TASK_CAPSULE.0) && text.trim_end().ends_with(TASK_CAPSULE.1) && text.contains(&attempt)))
+    })
+}
 
 pub(super) async fn handle_get_agent_task(
     invocation: ToolInvocation,
@@ -43,6 +74,7 @@ pub(super) async fn handle_get_agent_task(
         step_context,
         payload,
         call_id,
+        source,
         ..
     } = &invocation;
     let turn = Arc::clone(&step_context.turn);
@@ -88,6 +120,19 @@ pub(super) async fn handle_get_agent_task(
             "{STALE_SELF_LOOKUP} Read the original attempt and any receipt with agent_task/get, assignment_id={assignment_id}, attempt_id={}.",
             binding.attempt_id,
         )));
+    }
+    if args.assignment_id.is_none()
+        && let Some(binding) = &caller_binding
+        && matches!(source, crate::tools::context::ToolCallSource::Direct)
+        && capsule_in_context(session, binding).await
+    {
+        return Ok(boxed_tool_output(OwnActiveTask {
+            assignment_id: binding.assignment_id.to_string(),
+            attempt_id: binding.attempt_id.to_string(),
+            state: task.current_attempt.state,
+            contract: CAPSULE_IN_CONTEXT,
+            full_record: stored_attempt_locator(binding.assignment_id, Some(binding.attempt_id)),
+        }));
     }
     let reads_own_task = caller_binding
         .as_ref()

@@ -75,8 +75,8 @@ macro_rules! command_exec_params {
             pub stream_stdout_stderr: bool,
             /// Optional per-stream stdout/stderr capture cap in bytes.
             ///
-            /// When omitted, the server default applies. Cannot be combined with
-            /// `disableOutputCap`.
+            /// When omitted, the server default limits what was not yet sent to the client.
+            /// Cannot be combined with `disableOutputCap`.
             $(#[$ts(type = "number | null")])?
             $(#[$ts(optional = nullable)])?
             pub output_bytes_cap: Option<usize>,
@@ -93,8 +93,8 @@ macro_rules! command_exec_params {
             pub disable_timeout: bool,
             /// Optional timeout in milliseconds.
             ///
-            /// When omitted, the server default applies. Cannot be combined with
-            /// `disableTimeout`.
+            /// When omitted, a command with a client-supplied `processId` has no time limit, and
+            /// any other command has the server default. Cannot be combined with `disableTimeout`.
             $(#[$ts(type = "number | null")])?
             $(#[$ts(optional = nullable)])?
             $(#[$schema(range(min = 0))])?

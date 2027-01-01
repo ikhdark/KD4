@@ -93,7 +93,7 @@ pub(crate) struct StartCommandExecParams {
     pub(crate) tty: bool,
     pub(crate) stream_stdin: bool,
     pub(crate) stream_stdout_stderr: bool,
-    pub(crate) output_bytes_cap: Option<usize>,
+    pub(crate) output_bytes_cap: crate::output::OutputLimit,
     pub(crate) size: Option<TerminalSize>,
 }
 
@@ -107,7 +107,7 @@ struct RunCommandParams {
     stream_stdin: bool,
     stream_stdout_stderr: bool,
     expiration: ExecExpiration,
-    output_bytes_cap: Option<usize>,
+    output_bytes_cap: crate::output::OutputLimit,
     connection_cancellation: CancellationToken,
 }
 

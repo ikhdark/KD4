@@ -32,6 +32,7 @@ use super::boxed_tool_output;
 use super::require_typed_store;
 use super::task_store_error;
 use codex_agent_task_store::AgentReceipt;
+use crate::turn_diff_tracker::ChangedLines;
 use super::projection::bounded_receipt_projection;
 use super::projection::bounded_task_projection_metadata;
 use super::projection::canonical_task_json;
@@ -99,7 +100,8 @@ pub(super) async fn handle_submit_agent_receipt(
         shows_lines: matches!(source, crate::tools::context::ToolCallSource::Direct),
     };
     let receipt = submitter.seal(args, SourceCheck::Required).await?;
-    Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
+    let changed_lines = tracker.lock().await.changed_lines();
+    Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt, changed_lines }))
 }
 
 impl Submitter<'_> {
@@ -128,6 +130,7 @@ async fn seal(&self, args: SubmitAgentReceiptArgs, check: SourceCheck<'_>) -> Re
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
     kept::withdraw(&turn);
     let mut draft = args.clone().into_receipt_draft(&task)?;
+    draft.risks.extend(super::refused_patches::kept(session).await);
     if let SourceCheck::Unconfirmed(gaps) = check {
         draft.status = AgentStatusClaim::NeedsMain;
         draft.risks.push(format!("{UNCONFIRMED_SOURCES}{gaps}"));
@@ -479,6 +482,7 @@ impl DeclaredChangeArgs {
 #[derive(Debug)]
 pub(super) struct SubmitAgentReceiptResult {
     receipt: AgentReceipt,
+    changed_lines: Vec<ChangedLines>,
 }
 
 impl Serialize for SubmitAgentReceiptResult {
@@ -499,6 +503,9 @@ impl Serialize for SubmitAgentReceiptResult {
 #[derive(Serialize)]
 struct SealedReceiptReply<'a> {
     receipt: &'static str,
+    /// What this turn changed, for a last look before the answer.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    changed_lines: &'a [ChangedLines],
     completion_evidence: JsonValue,
     /// Differs from the submission when the host added or resolved entries.
     risks: &'a [String],
@@ -517,6 +524,7 @@ impl ToolOutput for SubmitAgentReceiptResult {
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
         let reply = SealedReceiptReply {
             receipt: SEALED_AS_SUBMITTED,
+            changed_lines: &self.changed_lines,
             completion_evidence: bounded_receipt_projection(&self.receipt),
             risks: &self.receipt.risks,
             result_recovery: stored_attempt_locator(self.receipt.assignment_id, Some(self.receipt.attempt_id)),

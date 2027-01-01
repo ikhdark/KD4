@@ -226,6 +226,9 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 {
                     output.diagnostics.push(note);
                 }
+                tool_ctx.session.services.retained_patches.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .overtake(receipt_delta);
                 output.diagnostics.extend(reedit);
                 output.diagnostics.extend(merged_edits);
                 // Every effect is settled, so other patches need not wait for a hint.

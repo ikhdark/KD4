@@ -52,8 +52,10 @@ impl OutputSpool {
         (&self.bytes[self.delivered..end], self.cap_signal && end == self.bytes.len())
     }
 
-    pub(crate) fn admitted(&mut self) {
-        self.delivered += self.next().0.len();
+    /// Returns how many bytes that were.
+    pub(crate) fn admitted(&mut self) -> usize {
+        let sent = self.next().0.len();
+        self.delivered += sent;
         if self.delivered == self.bytes.len() {
             self.bytes.clear();
             self.delivered = 0;
@@ -63,6 +65,7 @@ impl OutputSpool {
             self.bytes.drain(..self.delivered);
             self.delivered = 0;
         }
+        sent
     }
 
     pub(crate) fn into_suffix(mut self) -> Vec<u8> {
@@ -90,14 +93,24 @@ impl Capture {
     }
 }
 
+/// How much output of one stream a process may leave here.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OutputLimit {
+    Unlimited,
+    /// The client asked for no more than this.
+    Total(usize),
+    /// The default. Streamed bytes that the client was sent are not held any more.
+    Undelivered(usize),
+}
+
 pub(crate) struct OutputByteCap {
-    limit: Option<usize>,
+    limit: OutputLimit,
     retained: usize,
     truncated: bool,
 }
 
 impl OutputByteCap {
-    pub(crate) fn new(limit: Option<usize>) -> Self {
+    pub(crate) fn new(limit: OutputLimit) -> Self {
         Self {
             limit,
             retained: 0,
@@ -106,8 +119,7 @@ impl OutputByteCap {
     }
 
     pub(crate) fn accept<'a>(&mut self, chunk: &'a [u8]) -> (&'a [u8], bool) {
-        let Some(limit) = self.limit else {
-            self.retained = self.retained.saturating_add(chunk.len());
+        let (OutputLimit::Total(limit) | OutputLimit::Undelivered(limit)) = self.limit else {
             return (chunk, false);
         };
         let retained_len = limit.saturating_sub(self.retained).min(chunk.len());
@@ -116,6 +128,13 @@ impl OutputByteCap {
         let newly_truncated = observed_excess && !self.truncated;
         self.truncated |= observed_excess;
         (&chunk[..retained_len], newly_truncated)
+    }
+
+    /// The client was sent these bytes.
+    pub(crate) fn delivered(&mut self, bytes: usize) {
+        if matches!(self.limit, OutputLimit::Undelivered(_)) {
+            self.retained = self.retained.saturating_sub(bytes);
+        }
     }
 
     pub(crate) fn truncated(&self) -> bool {

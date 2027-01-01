@@ -22,8 +22,9 @@ use crate::context::InterAgentCompletionMessage;
 use crate::tool_history::CHILD_REPORT_ORIGIN_PREFIX;
 
 /// Holds a full inline attempt with its locators and a separate report. Each finished worker has
-/// its own message, so this is not a bound on several that arrive together.
-const COMPLETION_MESSAGE_MAX_TOKENS: usize = 7_000;
+/// its own message, so this is not a bound on several that arrive together. Root has to read a
+/// report whole before it relies on it, so cutting one only adds a request.
+const COMPLETION_MESSAGE_MAX_TOKENS: usize = 16_000;
 pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
 /// Starts the receipt line of a completion message. Compaction recognizes both labels.
 pub(crate) const TYPED_RECEIPT_LABEL: &str = "Receipt: agent_task(";
@@ -37,7 +38,7 @@ const SUMMARY_ONLY_REPORT: &str =
 const HOST_DIAGNOSTICS_OMITTED: &str =
     "Material host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); recover /host_diagnostics and /status from the Full result recovery artifact above.";
 const CHILD_EVIDENCE_RETRIEVAL: &str =
-    "For evidence IDs produced by this child, call read_tool_output with source_thread_id set to this report's source_thread_id; retain that argument on every continuation. Only an ancestor is authorized.";
+    "read_tool_output opens the evidence IDs of this child by artifact_id alone.";
 const PROJECTED_STATUS_REPORT: &str =
     "Projected status below; original terminal event retained separately.";
 const SURFACE_NOT_INLINE: &str =

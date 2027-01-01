@@ -149,6 +149,8 @@ impl RetirementCause {
 }
 
 struct RetainedPatch {
+    /// Another patch has changed one of its files since, so its work was most likely redone.
+    overtaken: bool,
     patch: String,
     cwd: PathUri,
     hook_recovery: Option<(String, Value)>,
@@ -291,6 +293,20 @@ pub(super) fn retry_input(id: &str, amendments: &str) -> String {
 }
 
 impl RetainedPatches {
+    /// A kept patch that shares a file with one that has just been applied is no longer news.
+    pub(super) fn overtake(&mut self, landed: &AppliedPatchDelta) {
+        for kept in self.patches.values_mut().filter(|kept| !kept.overtaken) {
+            let Ok(args) = codex_apply_patch::parse_patch(&kept.patch) else { continue };
+            kept.overtaken = args.hunks.iter().filter_map(|hunk| hunk.resolve_path(&kept.cwd).ok())
+                .any(|path| landed.changes().iter().any(|change| *change.path_uri() == path));
+        }
+    }
+
+    /// The patches that were refused and that no later edit took care of.
+    pub(in crate::tools::handlers) fn not_landed(&self) -> Vec<String> {
+        self.patches.values().filter(|kept| !kept.overtaken).map(|kept| kept.patch.clone()).collect()
+    }
+
     fn take(&mut self, id: &str) -> Result<RetainedPatch, String> {
         let saved = self
             .patches
@@ -482,6 +498,7 @@ impl RetainedPatches {
         self.patches.insert(
             id.clone(),
             RetainedPatch {
+                overtaken: false,
                 patch,
                 cwd: cwd.clone(),
                 hook_recovery: None,

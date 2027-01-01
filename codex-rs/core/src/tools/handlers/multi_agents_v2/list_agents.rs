@@ -1,6 +1,7 @@
 //! Lists agents with their durable tasks.
 
 mod report_recovery;
+mod shown_list;
 mod status_view;
 
 use super::*;
@@ -48,6 +49,7 @@ impl Handler {
             step_context,
             payload,
             call_id,
+            source,
             ..
         } = invocation;
         let turn = Arc::clone(&step_context.turn);
@@ -155,7 +157,7 @@ impl Handler {
         // Finished reports were delivered as messages, so the list only names them and shortens long failures.
         let reports = result.report_sources();
         if !reports.is_empty() {
-            match retain_agent_reports(&session, call_id, &reports).await {
+            match retain_agent_reports(&session, call_id.clone(), &reports).await {
                 Ok(recovery) => {
                     result.omit_reports();
                     result.completed_report_recovery = Some(recovery);
@@ -168,7 +170,18 @@ impl Handler {
                 }
             }
         }
+        // A script works with the value itself, so it always gets the whole list.
+        let shown = match source {
+            crate::tools::context::ToolCallSource::Direct => shown_list::still_in_context(&session, &turn, &args.path_prefix).await,
+            _ => None,
+        };
+        if args.since_revision.is_none() {
+            args.since_revision = shown;
+        }
         result.apply_view(&args, &session.thread_id.to_string())?;
+        if !result.unchanged {
+            shown_list::remember(&turn, args.path_prefix, call_id, result.revision.clone());
+        }
         Ok(boxed_tool_output(result))
     }
 }
@@ -187,6 +200,7 @@ impl CoreToolRuntime for Handler {
 #[serde(deny_unknown_fields)]
 struct ListAgentsArgs {
     path_prefix: Option<String>,
+    /// KD4 remembers what it showed. Older calls still name it.
     since_revision: Option<String>,
 }
 

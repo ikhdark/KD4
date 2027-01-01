@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::admission::validate_command_argv;
 use crate::environment::EnvironmentOverrides;
 use crate::native_process::terminal_size_from_protocol;
+use crate::output::OutputLimit;
 use crate::sessions::ConnectionSessionMap;
 use crate::sessions::ExecRunTasks;
 use crate::sessions::SessionReservation;
@@ -146,10 +147,14 @@ impl ProcessExecRequestProcessor {
                     )));
                 }
             },
-            Some(None) => ExecExpiration::Cancellation(CancellationToken::new()),
-            None => ExecExpiration::DefaultTimeout,
+            // The client has a handle and can stop the process. Closing the connection stops it too.
+            Some(None) | None => ExecExpiration::Cancellation(CancellationToken::new()),
         };
-        let output_bytes_cap = output_bytes_cap.unwrap_or(Some(DEFAULT_OUTPUT_BYTES_CAP));
+        let output_bytes_cap = match output_bytes_cap {
+            Some(Some(limit)) => OutputLimit::Total(limit),
+            Some(None) => OutputLimit::Unlimited,
+            None => OutputLimit::Undelivered(DEFAULT_OUTPUT_BYTES_CAP),
+        };
         let size = size
             .map(|size| terminal_size_from_protocol(size.into_inner(), "process"))
             .transpose()?;
@@ -223,7 +228,7 @@ struct StartProcessParams {
     tty: bool,
     stream_stdin: bool,
     stream_stdout_stderr: bool,
-    output_bytes_cap: Option<usize>,
+    output_bytes_cap: crate::output::OutputLimit,
     size: Option<TerminalSize>,
 }
 
@@ -237,7 +242,7 @@ struct RunProcessParams {
     stream_stdin: bool,
     stream_stdout_stderr: bool,
     expiration: ExecExpiration,
-    output_bytes_cap: Option<usize>,
+    output_bytes_cap: crate::output::OutputLimit,
     connection_cancellation: CancellationToken,
     terminal_cleanup: SessionReservation<ConnectionProcessHandle, ProcessControls>,
     response_publication: oneshot::Receiver<Option<RoutePublicationFence>>,

@@ -137,7 +137,7 @@ pub const TYPED_READ_ONLY: &str =
 
 pub const TYPED_RECEIPT_LIFECYCLE: &str = r#"`read_scope` names your primary inputs, not a limit on reading. `write_scope` and `prohibited_changes` limit changes; an empty `write_scope` is read-only.
 Work from the supplied task capsule. A correction adds a capsule with its attempt_id, the reason and anything added; the original still applies.
-Other messages do not change the contract. The host supplies the capsule again after compaction.
+Other messages do not change the contract. The capsule stays in your context, also after compaction.
 Submit agent_task/submit_receipt before your final answer; prose cannot seal the assignment.
 Root may see only its fields, so include the outcome, material gaps, failed runs, what has not run and any failed or unperformed checks.
 List every concrete follow-up in `next_action`, separating ready work from steps that wait.

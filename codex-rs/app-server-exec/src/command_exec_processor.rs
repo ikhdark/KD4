@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::output::OutputLimit;
+
 use codex_app_server_config::config_manager::ConfigManager;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::CommandExecParams;
@@ -25,6 +27,9 @@ use tokio_util::sync::CancellationToken;
 use crate::command_exec::CommandExecManager;
 use crate::command_exec::STREAMING_NEEDS_PROCESS_ID;
 use crate::command_exec::StartCommandExecParams;
+
+/// Nobody can stop a command without an ID before its result arrives.
+const UNNAMED_COMMAND_LIMIT_MS: u64 = 120_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandExecLogMetadata {
@@ -238,17 +243,19 @@ impl CommandExecRequestProcessor {
             crate::environment::EnvironmentOverrides::new(overrides, "command/exec")?
                 .apply(&mut env);
         }
-        let output_bytes_cap = if disable_output_cap {
-            None
-        } else {
-            Some(output_bytes_cap.unwrap_or(DEFAULT_OUTPUT_BYTES_CAP))
+        let output_bytes_cap = match output_bytes_cap {
+            Some(limit) => OutputLimit::Total(limit),
+            None if disable_output_cap => OutputLimit::Unlimited,
+            None => OutputLimit::Undelivered(DEFAULT_OUTPUT_BYTES_CAP),
         };
         let expiration = if disable_timeout {
             ExecExpiration::Cancellation(CancellationToken::new())
         } else {
             match timeout_ms {
                 Some(timeout_ms) => timeout_ms.into(),
-                None => ExecExpiration::DefaultTimeout,
+                // With its own ID the client can stop the command. Closing the connection does too.
+                None if process_id.is_some() => ExecExpiration::Cancellation(CancellationToken::new()),
+                None => UNNAMED_COMMAND_LIMIT_MS.into(),
             }
         };
         let outgoing = self.outgoing.clone();
