@@ -46,7 +46,6 @@ const FILES_DESCRIPTION: &str = "Path ends, such as src/session/turn.rs.";
 const THREAD_DESCRIPTION: &str = "Thread ID of a row, or current for this thread.";
 const TURN_DESCRIPTION: &str = "Turn ID of a row; needs its thread.";
 const SINCE_DESCRIPTION: &str = "Only turns that ended after this time: a date such as 2026-12-31, or RFC 3339.";
-const WORKERS_DESCRIPTION: &str = "false leaves out the turns of worker agents.";
 const LIMIT_DESCRIPTION: &str = "Rows, 1-20. Default 6.";
 
 const NO_STATE_DB: &str = "Project history needs the thread database, which is not available in this session.";
@@ -77,7 +76,6 @@ struct Arguments {
     thread: Option<String>,
     turn: Option<String>,
     since: Option<String>,
-    workers: Option<bool>,
     limit: Option<usize>,
 }
 
@@ -165,7 +163,6 @@ impl ToolExecutor<ToolInvocation> for ProjectHistoryHandler {
                 ("thread".into(), text(THREAD_DESCRIPTION)),
                 ("turn".into(), text(TURN_DESCRIPTION)),
                 ("since".into(), text(SINCE_DESCRIPTION)),
-                ("workers".into(), JsonSchema::boolean(Some(WORKERS_DESCRIPTION.into()))),
                 ("limit".into(), JsonSchema::integer(Some(LIMIT_DESCRIPTION.into()))),
             ]), None, Some(false.into())),
             output_schema: None,
@@ -229,7 +226,6 @@ impl ToolExecutor<ToolInvocation> for ProjectHistoryHandler {
                     files: args.files.unwrap_or_default(),
                     thread_id: thread,
                     since_ms,
-                    include_workers: args.workers.unwrap_or(true),
                     exclude_turn: Some(invocation.step_context.turn.sub_id.clone()),
                     limit,
                 };

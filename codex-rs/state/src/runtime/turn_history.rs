@@ -137,7 +137,6 @@ pub struct TurnHistoryQuery {
     pub files: Vec<String>,
     pub thread_id: Option<ThreadId>,
     pub since_ms: Option<i64>,
-    pub include_workers: bool,
     /// The turn that asks. It is not history yet.
     pub exclude_turn: Option<String>,
     pub limit: usize,
@@ -467,9 +466,6 @@ fn push_filters(sql: &mut QueryBuilder<Sqlite>, query: &TurnHistoryQuery) {
     }
     if let Some(since) = query.since_ms {
         sql.push(" AND ended_at_ms >= ").push_bind(since);
-    }
-    if !query.include_workers {
-        sql.push(" AND thread_spawn_edges.parent_thread_id IS NULL");
     }
     if let Some(turn) = &query.exclude_turn {
         sql.push(" AND turn_id <> ").push_bind(turn.clone());

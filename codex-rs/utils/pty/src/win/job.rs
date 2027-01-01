@@ -142,8 +142,7 @@ impl JobObject {
     pub(crate) fn activity(&self) -> Option<crate::process::TreeActivity> {
         let accounting = self.accounting()?;
         let (basic, io) = (&accounting.BasicInfo, &accounting.IoInfo);
-        // SAFETY: Windows fills the 64-bit view of both totals.
-        let ticks = unsafe { [*basic.TotalUserTime.QuadPart(), *basic.TotalKernelTime.QuadPart()] };
+        let ticks = [basic.TotalUserTime, basic.TotalKernelTime];
         Some(crate::process::TreeActivity::new(
             ticks.into_iter().map(i64::unsigned_abs).fold(0, u64::saturating_add),
             [io.ReadTransferCount, io.WriteTransferCount, io.OtherTransferCount]
