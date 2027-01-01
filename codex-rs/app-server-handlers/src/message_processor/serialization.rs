@@ -75,9 +75,6 @@ async fn observe_request_until_disconnect<T>(
     }
 }
 
-fn thread_preparation_failed(error: &impl std::fmt::Display) -> String {
-    format!("thread request preparation failed before dispatch: {error}")
-}
 
 impl MessageProcessor {
     pub(super) async fn handle_client_request(
