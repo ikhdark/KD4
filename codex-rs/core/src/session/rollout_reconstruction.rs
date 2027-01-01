@@ -169,7 +169,7 @@ impl Session {
             &mut plan,
         );
         let unrecorded_notices =
-            append_plan_gap_notice(&mut history, plan_lineage.as_ref())
+            append_plan_gap_notice(&mut history, plan_lineage.as_ref(), rollout_items, &discarded_history_effect_indexes)
                 .into_iter().collect();
         if recovery_marker_retained && let Some((_, marker)) = recovery_marker {
             crate::context::append_replayed_plan(marker, plan.as_ref());

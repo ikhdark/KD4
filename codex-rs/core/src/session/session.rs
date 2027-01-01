@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 mod configuration;
 mod startup;
+pub(super) use startup::ResumedHistoryChanged;
 mod storage_ownership;
 pub(super) mod tool_history_persistence;
 

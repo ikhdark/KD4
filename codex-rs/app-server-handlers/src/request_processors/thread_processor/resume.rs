@@ -336,6 +336,17 @@ impl ThreadRequestProcessor {
         )
         .await;
         finish_phase(activation_phase, PhaseOutcome::Returned.for_result(&activation_result));
+        if let Err(error) = &activation_result
+            && codex_core::is_resumed_history_changed(error)
+            && revalidation_restarts < 2
+            && let Some(retry_params) = running_resume_params.clone()
+        {
+            // Settings and pages came from the older read, so all of it is read again.
+            record_resume_restart(diagnostic_operation, ResumeRestart::HistoryChangedWhileOpening);
+            revalidation_restarts += 1;
+            params = retry_params;
+            continue 'resume;
+        }
         match activation_result {
             Ok(NewThread {
                 thread_id,
@@ -424,6 +435,7 @@ enum ResumeRestart {
     ParentRuntimeNowAvailable,
     StoredThreadRevalidationChanged,
     BorrowedRuntimeNotAvailable,
+    HistoryChangedWhileOpening,
 }
 
 impl ResumeRestart {
@@ -433,6 +445,7 @@ impl ResumeRestart {
             Self::ParentRuntimeNowAvailable => "parent_runtime_now_available",
             Self::StoredThreadRevalidationChanged => "stored_thread_revalidation_changed",
             Self::BorrowedRuntimeNotAvailable => "borrowed_runtime_not_available",
+            Self::HistoryChangedWhileOpening => "history_changed_while_opening",
         }
     }
 }

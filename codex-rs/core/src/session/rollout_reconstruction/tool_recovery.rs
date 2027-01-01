@@ -8,7 +8,7 @@ const UNSETTLED_TOOLS_GUIDANCE: &str =
     concat!(
         "Handler return is not durable result delivery. ",
         "These retained invocations have no available durable result; they may or may not have executed. ",
-        "Inspect affected targets before retrying. Arguments are deliberately redacted. ",
+        "recorded_commands is what the recording shows below a call; patches are not in it. Inspect affected targets before retrying. Arguments are deliberately redacted. ",
         "Use resume_filter.occurrence on context:resume-state for one exact invocation, never a clipped call_id. ",
         "If omitted_count is nonzero, use read_file with the recovery_path; this reads retained history, never repeats an operation.",
     );
@@ -46,7 +46,8 @@ pub(in crate::session) fn unsettled_tool_recovery_page(
 ) -> serde_json::Value {
     let operations = unsettled_tool_recovery_entries(items);
     let count = operations.len();
-    let operations = operations.skip(offset).take(8).collect::<Vec<_>>();
+    let mut operations = operations.skip(offset).take(8).collect::<Vec<_>>();
+    recorded_work(items, &mut operations);
     let next = offset.saturating_add(operations.len());
     serde_json::json!({"operations": operations, "unresolved_count": count,
         "offset": offset, "omitted_count": count.saturating_sub(next),
@@ -245,6 +246,62 @@ fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
         "outcome_unknown": true,
         "retry_safe": false,
     })
+}
+
+/// The newest commands that the recording has below each of these calls, in the order of their
+/// start, and whether all of them only read.
+fn recorded_work(items: &[RolloutItem], entries: &mut [serde_json::Value]) {
+    use codex_protocol::parse_command::ParsedCommand;
+    const MAX_COMMANDS: usize = 8;
+    for entry in entries {
+        if entry["call_id_truncated"] == true {
+            continue;
+        }
+        let Some(call_id) = entry["call_id"].as_str().map(str::to_owned) else { continue };
+        let first = entry["rollout_item_index"].as_u64().and_then(|index| usize::try_from(index).ok()).unwrap_or_default();
+        let mut commands = Vec::<(&str, serde_json::Value)>::new();
+        let mut only_reads = true;
+        for item in items.iter().skip(first) {
+            let (RolloutItem::EventMsg(EventMsg::ItemStarted(ItemStartedEvent { item: work, .. }))
+                | RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent { item: work, .. }))) = item
+            else {
+                continue;
+            };
+            let codex_protocol::items::TurnItem::CommandExecution(command) = work else {
+                // Anything else below the call can have changed something.
+                continue;
+            };
+            if command.parent_call_id.as_deref() != Some(call_id.as_str()) {
+                continue;
+            }
+            only_reads &= !command.parsed_cmd.is_empty()
+                && !command.parsed_cmd.iter().any(|part| matches!(part, ParsedCommand::Unknown { .. }));
+            let text = match codex_shell_command::parse_command::extract_shell_command(&command.command) {
+                Some((_, script)) => script.to_owned(),
+                None => command.command.join(" "),
+            };
+            let mut row = serde_json::json!({
+                "command": crate::unified_exec::process_inventory::command_preview(&text),
+                "end": command.exit_code.map_or_else(|| "not recorded".into(), |code| serde_json::json!({"exit_code": code})),
+            });
+            if let Some(log) = command.output_metadata.as_ref().and_then(|metadata| metadata.raw_output_artifact_id.as_ref()) {
+                row["log"] = log.as_str().into();
+            }
+            match commands.iter_mut().find(|(id, _)| *id == command.id) {
+                Some((_, known)) => *known = row,
+                None => commands.push((&command.id, row)),
+            }
+        }
+        if commands.is_empty() {
+            continue;
+        }
+        let omitted = commands.len().saturating_sub(MAX_COMMANDS);
+        entry["recorded_commands"] = commands.drain(omitted..).map(|(_, row)| row).collect();
+        entry["recorded_commands_only_read"] = only_reads.into();
+        if omitted > 0 {
+            entry["earlier_recorded_commands"] = omitted.into();
+        }
+    }
 }
 
 pub(in crate::session) fn unsettled_tool_recovery_entries(

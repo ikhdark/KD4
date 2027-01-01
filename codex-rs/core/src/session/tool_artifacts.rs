@@ -63,12 +63,13 @@ impl Session {
         Ok((reconciliation_permit, io_permit))
     }
 
-    pub(crate) fn check_tool_history_persistence(&self) -> CodexResult<()> {
-        self.tool_history_persistence
-            .check_failure()
-            .map_err(|error| {
-                CodexErr::Fatal(format!("{HISTORY_NOT_DURABLE}: {error}"))
-            })
+    /// A failed write stays recorded until another one succeeds. A checkpoint writes everything that
+    /// is still missing, so the turn ends only when that fails as well.
+    pub(crate) async fn ensure_tool_history_persistence(&self) -> CodexResult<()> {
+        let Err(error) = self.tool_history_persistence.check_failure() else { return Ok(()) };
+        tracing::warn!(target: "codex_core::session", %error, "a write of the completed-tool history failed; writing all of it once more");
+        self.flush_tool_history_persistence().await
+            .map_err(|error| CodexErr::Fatal(format!("{HISTORY_NOT_DURABLE}: {error}")))
     }
 
     pub(crate) async fn register_tool_artifact_origin(

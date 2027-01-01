@@ -75,25 +75,8 @@ impl CodexThread {
         &self,
         wait_timeout: std::time::Duration,
     ) -> Result<Option<String>, TurnFinalizationTimeout> {
-        let terminal = {
-            let active = self.codex.session.active_turn.lock().await;
-            active
-                .as_ref()
-                .filter(|turn| turn.task.is_none())
-                .and_then(|turn| turn.terminal.clone())
-        };
-        if let Some(terminal) = terminal {
-            if tokio::time::timeout(wait_timeout, terminal.wait_completed())
-                .await
-                .is_err()
-            {
-                return Err(TurnFinalizationTimeout {
-                    turn_id: terminal.turn_id().to_owned(),
-                });
-            }
-            return Ok(Some(terminal.turn_id().to_owned()));
-        }
-        Ok(None)
+        self.codex.session.wait_for_turn_finalization(wait_timeout).await
+            .map_err(|turn_id| TurnFinalizationTimeout { turn_id })
     }
 
     pub async fn submit(&self, op: Op) -> CodexResult<String> {

@@ -427,10 +427,6 @@ pub(super) async fn shutdown_thread_persistence(
     result
 }
 
-pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
-    let runtime = shutdown_session_runtime(sess).await;
-    finish_shutdown(sess, sub_id, runtime).await
-}
 
 pub(super) async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut runtime: RuntimeShutdown) -> bool {
     if let Some(error) = runtime.error.take() {

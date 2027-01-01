@@ -31,7 +31,6 @@ mod submission;
 mod thread_settings;
 mod turn_start;
 
-pub use shutdown::shutdown;
 pub(super) use shutdown::shutdown_unpublished_session;
 pub(super) use submission::*;
 pub use crate::session::handlers::thread_settings::update_thread_settings;

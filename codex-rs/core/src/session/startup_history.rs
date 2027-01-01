@@ -198,38 +198,21 @@ impl Session {
                 self.expect_resumed_prompt();
                 if complete_history {
                     self.reconcile_input_receipts(&rollout_items, &turn_context, pending).await?;
-                } else {
+                } else if let Some(message) = super::input_receipts::unhandled_messages_warning(&pending) {
                     self.send_event_raw(Event {
                         id: turn_context.sub_id.clone(),
-                        msg: EventMsg::Warning(WarningEvent {
-                            message: "Session history has a known gap. Unresolved input receipts were retained without replay or acknowledgement.".to_string(),
-                        }),
+                        msg: EventMsg::Warning(WarningEvent { message }),
                     }).await;
                 }
 
-                // If resuming, warn when the last recorded model differs from the current one.
                 let curr: &str = turn_context.model_info.slug.as_str();
                 if let Some(prev) = previous_turn_settings
                     .as_ref()
                     .map(|settings| settings.model.as_str())
                     .filter(|model| *model != curr)
                 {
-                    warn!(target: "codex_core::session", "resuming session with different model: previous={prev}, current={curr}");
-                    // Retain the warning as a submission observation, not a new turn.
-                    self.send_event_raw(
-                        Event {
-                            id: turn_context.sub_id.clone(),
-                            msg: EventMsg::Warning(WarningEvent {
-                                message: format!(
-                                    "This session was recorded with model `{prev}` but is resuming with `{curr}`. \
-                         Consider switching back to `{prev}` as it may affect Codex performance."
-                                ),
-                            }),
-                        },
-                    )
-                    .await;
+                    tracing::info!(target: "codex_core::session", "resuming session with different model: previous={prev}, current={curr}");
                 }
-
                 // Seed usage info from the recorded rollout so UIs can show token counts
                 // immediately on resume/fork.
                 if let Some(info) = last_token_info {

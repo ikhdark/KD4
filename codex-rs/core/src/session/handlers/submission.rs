@@ -321,10 +321,7 @@ async fn dispatch_submission(
             }
         }
         match sub.op {
-            Op::Interrupt => {
-                interrupt(&sess).await;
-                false
-            }
+            Op::Interrupt | Op::Shutdown => unreachable!("the submission loop handles these itself"),
             Op::CleanBackgroundTerminals => {
                 let result = sess.close_unified_exec_processes().await;
                 if let Err(error) = &result {
@@ -419,7 +416,6 @@ async fn dispatch_submission(
                 .await;
                 false
             }
-            Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
 
             _ => false, // Ignore unknown ops; enum is non_exhaustive to allow extensions.
         }

@@ -5,9 +5,13 @@ use codex_mcp::McpConfig;
 use codex_mcp::McpConnectionManager;
 use codex_mcp::McpRuntimeContext;
 
+use super::step_context::McpToolSnapshot;
+
 pub(crate) struct McpManagerLifecycle {
     manager: Arc<McpConnectionManager>,
     shutdown_runtime: Option<tokio::runtime::Handle>,
+    /// The newest complete catalog of this manager.
+    last_catalog: std::sync::Mutex<Option<McpToolSnapshot>>,
 }
 
 impl McpManagerLifecycle {
@@ -16,7 +20,12 @@ impl McpManagerLifecycle {
             manager,
             // A final snapshot lease may be released outside an entered runtime.
             shutdown_runtime: tokio::runtime::Handle::try_current().ok(),
+            last_catalog: Default::default(),
         }
+    }
+
+    fn last_catalog(&self) -> std::sync::MutexGuard<'_, Option<McpToolSnapshot>> {
+        self.last_catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -111,6 +120,14 @@ impl McpRuntimeSnapshot {
 
     pub fn runtime_context(&self) -> &McpRuntimeContext {
         &self.runtime_context
+    }
+
+    pub(crate) fn remember_catalog(&self, catalog: &McpToolSnapshot) {
+        *self.manager_lifecycle.last_catalog() = Some(catalog.clone());
+    }
+
+    pub(crate) fn last_catalog(&self) -> Option<McpToolSnapshot> {
+        self.manager_lifecycle.last_catalog().clone()
     }
 
 

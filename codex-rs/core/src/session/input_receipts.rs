@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::Serialize;
 pub(super) use codex_protocol::user_input::InputReceiptKind as ReceiptKind;
 pub(super) use recovery::restore_interrupted_steer_artifacts;
+pub(super) use recovery::unhandled_messages_warning;
 
 pub const TURN_START_ID_REUSED: &str =
     "clientUserMessageId was already used with different turn/start contents";

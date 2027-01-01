@@ -27,6 +27,8 @@ pub(crate) enum McpDiscoveryGap {
 #[derive(Clone, Debug)]
 pub(crate) struct McpToolSnapshot {
     pub(crate) temporarily_unavailable: bool,
+    /// A newer catalog was not ready in time, so this is the one before it.
+    pub(crate) is_catching_up: bool,
     pub(crate) revision: u64,
     pub(crate) tools: Arc<Vec<ToolInfo>>,
     pub(crate) resources_available: bool,
@@ -38,17 +40,27 @@ pub(crate) struct McpToolSnapshot {
 const MCP_SNAPSHOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn bounded_mcp_snapshot(
+    mcp: &McpRuntimeSnapshot,
     capture: impl std::future::Future<Output = McpToolSnapshot>,
 ) -> McpToolSnapshot {
     match tokio::time::timeout(MCP_SNAPSHOT_DEADLINE, capture).await {
-        Ok(snapshot) => snapshot,
+        Ok(snapshot) => {
+            mcp.remember_catalog(&snapshot);
+            snapshot
+        }
         Err(_) => {
             tracing::warn!("MCP catalog did not stabilize before the sampling deadline");
+            // The same connections offered these tools a moment ago. A call to one that has changed
+            // meanwhile is refused with the reason, as at any other time.
+            if let Some(last) = mcp.last_catalog() {
+                return McpToolSnapshot { is_catching_up: true, ..last };
+            }
             // Advertise no MCP capabilities when a coherent catalog is unavailable.
             // This distinct identity prevents reuse of a router from a real catalog.
             // The next sampling step gets a new capture attempt.
             McpToolSnapshot {
                 temporarily_unavailable: true,
+                is_catching_up: false,
                 revision: u64::MAX,
                 tools: Arc::new(Vec::new()),
                 resources_available: false,
@@ -156,7 +168,7 @@ impl StepContext {
     pub(crate) async fn mcp_tool_snapshot(&self) -> &McpToolSnapshot {
         self.mcp_tool_snapshot
             .get_or_init(|| async {
-                bounded_mcp_snapshot(async {
+                bounded_mcp_snapshot(&self.mcp, async {
                     // Required startup is validated by construction. Optional
                     // discovery must not hide another server's ready tools.
                     loop {
@@ -164,6 +176,7 @@ impl StepContext {
                         if let Some(revision) = observed.revision {
                             return McpToolSnapshot {
                                 temporarily_unavailable: false,
+                                is_catching_up: false,
                                 revision,
                                 tools: Arc::clone(&observed.tools),
                                 resources_available: observed.resources_available,
@@ -190,7 +203,7 @@ impl StepContext {
         if snapshot.temporarily_unavailable {
             gaps.push(McpDiscoveryGap::InventoryUnavailable);
         }
-        if !snapshot.pending_servers.is_empty() {
+        if snapshot.is_catching_up || !snapshot.pending_servers.is_empty() {
             gaps.push(McpDiscoveryGap::InventoryPending);
         }
         if !snapshot.failed_servers.is_empty() {
