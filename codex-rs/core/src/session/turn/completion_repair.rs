@@ -508,6 +508,7 @@ pub(super) async fn repair_after_stop_hook(
     };
     let open_plan = open_plan.filter(|_| asks_for_plan);
     let missed_edits = std::mem::take(&mut state.missed_edits);
+    let asks_for_run = gap.is_some();
     // One request names everything that is open.
     let (kind, reason, notice, disposition) = match (gap, open_plan) {
         (Some(gap), plan) => {
@@ -540,8 +541,8 @@ pub(super) async fn repair_after_stop_hook(
     if !missed_edits.is_empty() {
         notice = format!("{notice}\n{RESULT_MISSES_EDITS} {}", serde_json::Value::from(missed_edits));
     }
-    // A failure alone costs no request: it can be intended.
-    if let Some(failed_runs) = state.failed_runs.take() {
+    // A failure alone costs no request: it can be intended. The request for a run names it.
+    if let Some(failed_runs) = state.failed_runs.take().filter(|_| !asks_for_run) {
         notice = format!("{notice}\n{failed_runs}");
     }
     record_developer_steering(sess, turn_context, kind, answer_check::sent_back(notice)).await?;
