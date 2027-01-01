@@ -46,7 +46,7 @@ fn project_tool_callback(
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
     let serialized = args.get(0).to_rust_string_lossy(scope);
-    let raw = match serde_json::from_str::<Value>(&serialized) {
+    let mut raw = match serde_json::from_str::<Value>(&serialized) {
         Ok(raw) => raw,
         Err(error) if error.is_syntax() => {
             // This private callback receives JSON already serialized by the
@@ -65,6 +65,9 @@ fn project_tool_callback(
         .then(|| args.get(1).to_rust_string_lossy(scope));
     let name = args.get(2).to_rust_string_lossy(scope);
     let tool = codex_protocol::ToolName::new(namespace, name);
+    if let Some(state) = scope.get_slot::<RuntimeState>() {
+        state.printed_outputs.shorten_result(&tool, &mut raw);
+    }
     if let Some(mut projected) = codex_code_mode_protocol::printed_tool_result(&tool, &raw) {
         if args.get(3).is_true() && tool.namespace.is_none() && tool.name == "exec_command"
             && let Some(printed) = projected.as_object_mut()

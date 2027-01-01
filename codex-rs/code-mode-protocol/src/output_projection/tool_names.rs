@@ -17,6 +17,10 @@ pub fn is_command_launch_name(name: &str) -> bool {
     name == "exec_command"
 }
 
+/// Carries the text that a print of a command result shows when `output` itself is whole.
+/// The runtime takes it out before the script sees the result.
+pub const PRINTED_OUTPUT_FIELD: &str = "printed_output";
+
 /// Include subsequent polls, not just the initial launch.
 pub fn is_command_name(name: &str) -> bool {
     is_command_launch_name(name) || name == "write_stdin"

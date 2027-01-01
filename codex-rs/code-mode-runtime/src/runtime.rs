@@ -14,9 +14,11 @@ mod json_byte_counter;
 mod module_loader;
 mod observation_callbacks;
 mod output_admission;
+mod opened_images;
 mod output_callbacks;
 mod output_projection;
 mod own_edits;
+mod printed_outputs;
 mod receipt_status;
 mod regex_escapes;
 mod result_shapes;
@@ -170,6 +172,8 @@ pub(super) struct RuntimeState {
     edit_source: Option<String>,
     command_exits: callbacks::CommandExits,
     result_shapes: result_shapes::ResultShapes,
+    printed_outputs: printed_outputs::PrintedOutputs,
+    opened_images: opened_images::OpenedImages,
     stored_value_reads: Option<HashSet<String>>,
     enabled_tools: Arc<EnabledToolCatalog>,
     next_tool_call_id: u64,
@@ -246,6 +250,8 @@ fn run_runtime<'s>(
         edit_source: None,
         command_exits: callbacks::CommandExits::new(&config.source),
         result_shapes: result_shapes::ResultShapes::default(),
+        printed_outputs: printed_outputs::PrintedOutputs::default(),
+        opened_images: opened_images::OpenedImages::default(),
         stored_value_reads: Some(HashSet::new()),
         enabled_tools: config.enabled_tools,
         next_tool_call_id: 1,

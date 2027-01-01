@@ -11,7 +11,7 @@ const VIEW_IMAGE_DETAIL_DESCRIPTION: &str =
     "Image detail level. Defaults to `high`; use `low` for lower-cost overview inspection. When available, `original` retains source resolution within safety limits (6000 pixels per side and 10000 32-pixel patches); any resizing is disclosed with the image.";
 const VIEW_IMAGE_DESCRIPTION: &str = concat!(
     "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk. ",
-    "In Code Mode, pass the result to image(result) to show the image.",
+    "Opening it shows it, also from a script.",
 );
 const VIEW_IMAGE_URL_DESCRIPTION: &str = "Data URL for the loaded image.";
 const VIEW_IMAGE_RESULT_DETAIL_DESCRIPTION: &str =

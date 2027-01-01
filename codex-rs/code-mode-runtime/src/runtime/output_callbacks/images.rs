@@ -29,7 +29,9 @@ pub(in crate::runtime) fn image_callback<'s>(
         Ok(image_item) => image_item,
         Err(()) => return,
     };
-    if let Some(state) = scope.get_slot::<RuntimeState>() {
+    if let Some(state) = scope.get_slot::<RuntimeState>()
+        && !state.opened_images.is_shown(&image_item)
+    {
         state.emit_output(image_item);
     }
     retval.set(v8::undefined(scope).into());
@@ -49,6 +51,10 @@ pub(in crate::runtime) fn generated_image_callback(
         Ok(image_item) => image_item,
         Err(()) => return,
     };
+    if scope.get_slot::<RuntimeState>().is_some_and(|state| state.opened_images.is_shown(&image_item)) {
+        retval.set(v8::undefined(scope).into());
+        return;
+    }
     let output_hint = match generated_image_output_hint(scope, value) {
         Ok(output_hint) => output_hint,
         Err(error_text) => {

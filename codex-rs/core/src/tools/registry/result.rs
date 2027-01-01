@@ -240,7 +240,7 @@ impl AnyToolResult {
 
 
     pub(crate) fn code_mode_result_with_budget(
-        self,
+        &self,
         budget: usize,
     ) -> (serde_json::Value, Option<serde_json::Value>) {
         (

@@ -336,7 +336,7 @@ fn imagegen_description() -> String {
         Include recent images only if every selected image is authorized for this request. \
         Use one selector, up to {MAX_EDIT_IMAGES} images, without dropping targets. \
         If no selector fits, explain why and ask to reattach, narrow, or agree to split. \
-        In Code Mode use `generatedImage(result)`. For preview-only requests, let the image \
+        The image is shown by itself, also from a script. For preview-only requests, let the image \
         stand alone; otherwise finish saving, integration, and verification and report \
         final paths. Authorized local post-processing, including chroma-key removal for \
         transparency, is allowed; preserve the generated original."

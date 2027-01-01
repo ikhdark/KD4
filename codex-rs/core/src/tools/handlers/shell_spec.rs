@@ -36,9 +36,8 @@ const SHELL_TTY_DESCRIPTION: &str =
 const SHELL_PIPE_STDIN_DESCRIPTION: &str =
     "Keep piped stdin open for manage_process/interact; requires tty=false. Defaults to false (immediate EOF). Finish input with manage_process/interact close_stdin=true, not a terminal control character.";
 const SHELL_MAX_OUTPUT_TOKENS_DESCRIPTION: &str = concat!(
-    "Display cap for this result; omit it unless deliberately shrinking a display. ",
-    "Each result is bounded by the cell limit with envelope reserve, independently of earlier prints. ",
-    "Zero returns only execution controls.",
+    "Limits what a print of this result shows; a script still gets its whole output. ",
+    "Omit it unless deliberately shrinking a display. Zero shows only execution controls.",
 );
 const SHELL_JUSTIFICATION_DESCRIPTION: &str =
     "Short user-facing approval question, shown only if this command requires approval.";
