@@ -1814,7 +1814,6 @@ dependencies = [
  "codex-utils-home-dir",
  "hex",
  "sha2",
- "shlex 2.0.1",
 ]
 
 [[package]]

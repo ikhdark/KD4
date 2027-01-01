@@ -6,7 +6,6 @@ use serde::Serialize;
 /// Typed observations for the human report; never infer a status from redacted text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CheckHighlight {
-    UpdateAvailable,
     DatabasesHealthy,
 }
 

@@ -46,7 +46,6 @@ mod runtime;
 mod state;
 mod system;
 mod thread_inventory;
-mod updates;
 
 use auth::auth_check;
 use config::config_check;
@@ -68,7 +67,6 @@ use state::fallback_state_check;
 use state::state_check;
 use system::system_check;
 use thread_inventory::thread_inventory_check;
-use updates::updates_check;
 use check_execution::run_async_check;
 use check_execution::run_sync_check;
 use config_load::load_config;
@@ -225,7 +223,6 @@ async fn build_report(
             });
             let (
                 sync_checks,
-                updates_check,
                 reachability_check,
                 websocket_check,
                 mcp_check,
@@ -238,7 +235,6 @@ async fn build_report(
                         .await
                         .expect("doctor blocking checks task panicked")
                 },
-                run_async_check("updates", progress.clone(), updates_check()),
                 run_async_check(
                     "provider reachability",
                     progress.clone(),
@@ -269,7 +265,6 @@ async fn build_report(
             checks.extend([
                 config_check,
                 auth_check,
-                updates_check,
                 network_check,
                 websocket_check,
                 mcp_check,

@@ -16,9 +16,7 @@ use super::CheckStatus;
 use super::DoctorCheck;
 use super::DoctorIssue;
 use super::push_current_executable_detail;
-pub(super) use npm_root::NpmCheckContext;
-pub(super) use npm_root::NpmRootCheck;
-pub(super) use npm_root::npm_global_root_check;
+use npm_root::npm_global_root_check;
 use crate::doctor::probe_command::run_command_with_timeout;
 use crate::doctor::probe_command::successful_command_stdout;
 
@@ -112,7 +110,7 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
         check = check.issue(issue);
     }
     if doctor_managed_by_npm(current_exe.as_deref()) {
-        npm_global_root_check().apply(&mut check, NpmCheckContext::Installation);
+        npm_global_root_check().apply(&mut check);
     }
     check
 }
@@ -128,7 +126,7 @@ pub(super) fn doctor_install_context(current_exe: Option<&Path>) -> InstallConte
     }
 }
 
-pub(super) fn doctor_managed_by_npm(current_exe: Option<&Path>) -> bool {
+fn doctor_managed_by_npm(current_exe: Option<&Path>) -> bool {
     env::var_os("CODEX_MANAGED_BY_NPM").is_some()
         && !inherited_managed_env_for_cargo_binary(current_exe)
 }

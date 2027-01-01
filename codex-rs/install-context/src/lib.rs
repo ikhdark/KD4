@@ -1,5 +1,5 @@
-//! Resolve installation layout from the executable. Bundled tool discovery and
-//! update advice consume that layout; neither selects the active configuration home.
+//! Resolve installation layout from the executable. Bundled tool discovery consumes
+//! that layout; it does not select the active configuration home.
 
 use std::ffi::OsStr;
 use std::io;
@@ -10,13 +10,6 @@ use std::sync::OnceLock;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 mod ripgrep;
-mod updates;
-
-pub use updates::LATEST_RELEASE_API_URL;
-pub use updates::is_newer_version;
-pub use updates::is_source_build_version;
-pub use updates::update_command;
-pub use updates::version_from_release_tag;
 
 const BIN_DIRNAME: &str = "bin";
 const PACKAGE_METADATA_FILENAME: &str = "codex-package.json";

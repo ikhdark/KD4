@@ -18,10 +18,6 @@ use crate::doctor::network;
 use crate::doctor::runtime;
 use crate::doctor::state;
 use crate::doctor::system;
-use crate::doctor::updates;
-
-/// Follows the version in the update note; the renderer splits the note at it.
-pub(super) const UPDATE_AVAILABLE: &str = " available";
 
 pub(super) fn row_description(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     if matches!(check.status, CheckStatus::Warning | CheckStatus::Fail) && !check.issues.is_empty()
@@ -58,11 +54,7 @@ fn issue_summary(check: &DoctorCheck) -> String {
 
 pub(super) fn notes_for_report(report: &DoctorReport, options: HumanOutputOptions) -> Vec<DoctorNote> {
     let mut notes = Vec::new();
-    if let Some(check) = find_check(report, "updates") {
-        update_note(check, report)
-            .into_iter()
-            .for_each(|note| notes.push(note));
-    }
+
     if let Some(check) = find_check(report, "state") {
         rollout_note(check, options)
             .into_iter()
@@ -81,18 +73,6 @@ fn find_check<'a>(report: &'a DoctorReport, category: &str) -> Option<&'a Doctor
         .find(|check| check.category == category)
 }
 
-fn update_note(check: &DoctorCheck, report: &DoctorReport) -> Option<DoctorNote> {
-    if check.highlight != Some(CheckHighlight::UpdateAvailable) {
-        return None;
-    }
-    let latest = detail::detail_value(check, updates::LATEST_VERSION_LABEL)
-        .unwrap_or_else(|| "newer version".to_string());
-    Some(DoctorNote {
-        status: DisplayStatus::Update,
-        name: "updates".to_string(),
-        summary: format!("{latest}{UPDATE_AVAILABLE} (current {})", report.codex_version),
-    })
-}
 
 fn rollout_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<DoctorNote> {
     let sep = inline_separator(options);
