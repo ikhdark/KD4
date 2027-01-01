@@ -1,6 +1,7 @@
 //! Explicit mentions use the same visible MCP attribution as general plugin guidance.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use codex_protocol::models::ResponseItem;
 
@@ -8,19 +9,21 @@ use crate::context::ContextualUserFragment;
 use crate::context::PluginInstructions;
 use crate::mcp::PluginCapability;
 use crate::mcp::visible_plugin_servers;
-use crate::plugins::PluginCapabilitySummary;
-use crate::plugins::render_explicit_plugin_instructions;
+use crate::plugins::MentionedPlugins;
+use crate::plugins::render::AvailablePluginCapabilities;
+use crate::plugins::render::breaks_inline_code;
+use crate::plugins::render::render_explicit_plugin_instructions;
+use crate::plugins::render::render_unusable_plugin_mention;
 use crate::session::step_context::StepContext;
 use crate::tools::ToolRouter;
 
-#[derive(Default)]
-struct AvailablePluginCapabilities<'a> {
-    tool_servers: Vec<&'a str>,
-    resource_servers: Vec<&'a str>,
-}
+/// A mention must not hold up the turn: whoever needs more asks for the listing.
+const RESOURCE_PREVIEW_WAIT: Duration = Duration::from_secs(3);
+const MAX_PREVIEWED_RESOURCES: usize = 20;
+const MAX_PREVIEWED_RESOURCE_CHARS: usize = 200;
 
 pub(crate) async fn build_plugin_injections(
-    mentioned_plugins: &[PluginCapabilitySummary],
+    mentioned_plugins: &MentionedPlugins,
     step: &StepContext,
     router: &ToolRouter,
 ) -> Vec<ResponseItem> {
@@ -29,6 +32,7 @@ pub(crate) async fn build_plugin_injections(
     }
 
     let mut available_by_plugin = mentioned_plugins
+        .usable
         .iter()
         .map(|plugin| {
             (
@@ -49,22 +53,49 @@ pub(crate) async fn build_plugin_injections(
     for capabilities in available_by_plugin.values_mut() {
         capabilities.tool_servers.sort_unstable();
         capabilities.resource_servers.sort_unstable();
+        for server in &capabilities.resource_servers {
+            capabilities.resources.extend(resource_preview(step, server).await);
+        }
+        capabilities.resources.truncate(MAX_PREVIEWED_RESOURCES);
     }
 
     // Turn each explicit plugin mention into a developer hint that points the
-    // model at the plugin's visible MCP servers.
+    // model at the plugin's visible MCP servers, or says why there are none.
     mentioned_plugins
+        .usable
         .iter()
-        .filter_map(|plugin| {
-            let capabilities = &available_by_plugin[plugin.config_name.as_str()];
+        .map(|plugin| {
             render_explicit_plugin_instructions(
                 plugin,
-                &capabilities.tool_servers,
-                &capabilities.resource_servers,
+                &available_by_plugin[plugin.config_name.as_str()],
             )
-            .map(PluginInstructions::new)
-            .map(ContextualUserFragment::into)
         })
+        .chain(mentioned_plugins.unusable.iter().map(render_unusable_plugin_mention))
+        .map(PluginInstructions::new)
+        .map(ContextualUserFragment::into)
         .collect()
 }
 
+/// The addresses on the first page of resources and templates of one server.
+async fn resource_preview(step: &StepContext, server: &str) -> Vec<String> {
+    let manager = step.mcp.manager();
+    let listing = tokio::time::timeout(RESOURCE_PREVIEW_WAIT, async {
+        tokio::join!(
+            manager.list_resources(server, None),
+            manager.list_resource_templates(server, None),
+        )
+    });
+    let Ok((resources, templates)) = listing.await else {
+        return Vec::new();
+    };
+    let resources = resources.map(|page| page.resources).unwrap_or_default();
+    let templates = templates.map(|page| page.resource_templates).unwrap_or_default();
+    resources
+        .iter()
+        .map(|resource| resource.uri.as_str())
+        .chain(templates.iter().map(|template| template.uri_template.as_str()))
+        .filter(|uri| uri.len() <= MAX_PREVIEWED_RESOURCE_CHARS && !breaks_inline_code(uri))
+        .take(MAX_PREVIEWED_RESOURCES)
+        .map(str::to_string)
+        .collect()
+}
