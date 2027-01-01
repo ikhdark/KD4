@@ -2,9 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
-use std::time::Instant;
 
 use codex_tool_artifacts::source::code_sections::SourceKind;
 use codex_tool_artifacts::source::code_sections::source_kind;
@@ -14,7 +11,6 @@ use super::changed_symbols::Change;
 use super::changed_symbols::ChangeKind;
 use super::changed_symbols::Compared;
 use super::changed_symbols::FileVersions;
-use super::changed_symbols::compare;
 use super::is_zero;
 use crate::facts::FileFacts;
 use crate::facts::Reference;
@@ -25,8 +21,6 @@ use crate::graph::Confidence;
 use crate::graph::Edge;
 use crate::graph::Graph;
 use crate::graph::Sym;
-use crate::index::Index;
-use crate::index::IndexError;
 
 /// Short enough for a patch receipt; `omitted` counts the rest.
 const SITES: usize = 10;
@@ -57,7 +51,7 @@ pub enum StaleReason {
 }
 
 /// Whether the change can break a use at all. Most edits stop here, before any index work.
-fn can_break(change: &Change) -> bool {
+pub(super) fn can_break(change: &Change) -> bool {
     match change.kind {
         ChangeKind::Removed => true,
         ChangeKind::Declaration => {
@@ -67,24 +61,6 @@ fn can_break(change: &Change) -> bool {
         ChangeKind::Added => change.symbol_kind == SymbolKind::Field,
         ChangeKind::Body => false,
     }
-}
-
-/// `files` holds the versions around one change; the tree on disk is the state after it.
-pub fn stale_uses(
-    index: &Index,
-    files: &[FileVersions],
-    limit: Duration,
-    cancelled: &AtomicBool,
-) -> Result<Vec<StaleUses>, IndexError> {
-    let deadline = Instant::now() + limit;
-    let compared: Vec<(&FileVersions, Compared)> =
-        files.iter().filter_map(|file| Some((file, compare(file, deadline)?))).collect();
-    if !compared.iter().flat_map(|(_, compared)| &compared.changes).any(can_break) {
-        return Ok(Vec::new());
-    }
-    let after = index.refresh(cancelled)?;
-    let before = index.with_versions(files.iter().map(|file| (file.path.as_str(), file.before.as_deref())), cancelled)?;
-    Ok(find(&before, &after.graph, &compared))
 }
 
 /// A patch receipt also lists the Rust names that nothing declares any more. That check does not know

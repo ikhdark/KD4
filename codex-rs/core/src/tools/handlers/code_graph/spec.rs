@@ -18,8 +18,8 @@ const USAGES_DESCRIPTION: &str = concat!(
     "counts are all uses by role; used_by groups them by file as `lines role in enclosing symbol`, product code before tests, and uses_omitted counts what max_sites left out. ",
     "`through Trait::method` is a use that names the trait and can run this implementation. `(by name only)` is a use whose receiver type is unknown: check it. ",
     "same_name_uses_not_linked counts uses of the name that could not be tied to any declaration. ",
-    "With callers_depth above 1, callers lists who reaches the direct users, from distance 2 on; callers_cut means there are more. ",
-    "A name with many declarations returns also_declared instead: ask again with a qualified name or declared_in. ",
+    "callers lists who reaches the direct users, from distance 2 on; callers_cut means there are more. ",
+    "Of a name with many declarations, the most used ones come first, with fewer uses each and no callers; also_declared counts the uses of the others. ",
     "Code that a macro generates, and calls through reflection or strings, are not seen.",
 );
 const OUTLINE_DESCRIPTION: &str = concat!(
@@ -46,18 +46,19 @@ const FLOW_DESCRIPTION: &str = concat!(
     "not_followed names callers and callees beyond levels or a limit. approximations names what was assumed; unsure statements are kept.",
 );
 const DEPENDENCIES_DESCRIPTION: &str = concat!(
-    "What a file or package depends on, or what depends on it, by distance. of is a file path, or the name of a Cargo or npm package of this checkout. ",
+    "What a file or package depends on (dependencies) and what depends on it (dependents), by distance. of is a file path, or the name of a Cargo or npm package of this checkout. ",
     "File links come from resolved uses and imports, package links from the manifests. cycle_with lists units that depend on each other in both directions.",
 );
 const UNUSED_DESCRIPTION: &str = concat!(
     "Declarations that nothing reaches from entry points, tests or module-level code. ",
     "unreachable: not used at all and not public. public_without_users: code outside this checkout may use them. used_only_by_tests: product code does not. ",
-    "used_only_by_unreachable and uncertain are only counted. Confirm with a text search before deleting: macros, attributes and strings can use a name unseen.",
+    "used_only_by_unreachable and uncertain are only counted. ",
+    "Macros, attributes, strings and other files can use a name unseen: mentioned_in_text lists every declaration whose name stands in other text of the repository, and where. A declaration that is not in it stands nowhere else, unless text_search says that the search did not finish.",
 );
 const RUNS_DESCRIPTION: &str = concat!(
     "Lays what a real run recorded over the code. ",
     "coverage: report files or a folder of them (lcov, llvm-cov JSON, V8 from NODE_V8_COVERAGE, coverage.py JSON, Cobertura); executed tells which functions ran. ",
-    "With changed_only or base, changed sorts the changed functions into run (with their lines that did not), not_run and not_in_report. ",
+    "If files changed since base, changed sorts the changed functions into run (with their lines that did not), not_run and not_in_report. ",
     "output or output_path: text with stack traces or panics; failures gives each frame its symbol and source line. ",
     "A function that ran is not thereby correct. Reports of an older build have shifted lines: use one from the current source.",
 );
@@ -71,7 +72,7 @@ const USED_IN: &str = "Only uses in this file or folder.";
 const ROLES: &str = "Only these kinds of use; default all.";
 const USAGES_TESTS: &str = "Include uses in tests; default true.";
 const TESTS: &str = "Include tests; default false.";
-const CALLERS_DEPTH: &str = "Levels of callers, 1 to 12; default 1, the direct uses.";
+const CALLERS_DEPTH: &str = "Levels of callers, 1 to 12; default 3. 1 lists only the direct uses.";
 const MAX_SITES: &str = "Uses listed per symbol; default 60.";
 const QUERY: &str = "What the wanted code does, in plain words.";
 const EXPORTED_ONLY: &str = "Leave out what only its own module can use.";
@@ -87,10 +88,8 @@ const FLOW_VARIABLE: &str = "The variable, or a field path such as self.state. D
 const FLOW_DIRECTION: &str = "backward: where the value comes from. forward: what it affects.";
 const FLOW_LEVELS: &str = "Steps into callers and callees; default 2, 0 stays in the function.";
 const OF: &str = "A file path or a package name.";
-const DEPENDENCY_DIRECTION: &str = "dependencies: what it needs. dependents: what needs it.";
 const DEPENDENCY_DEPTH: &str = "Levels to return; default all.";
 const COVERAGE: &str = "Coverage report files, or folders of them.";
-const CHANGED_ONLY: &str = "Report only functions changed since base.";
 const OUTPUT: &str = "Command output that holds stack traces.";
 const OUTPUT_PATH: &str = "A file with such output.";
 
@@ -153,15 +152,13 @@ pub(super) fn create(operation: Operation) -> ToolSpec {
             ("direction", one_of(&["backward", "forward"], Some(FLOW_DIRECTION))),
             ("levels", count(0, FLOW_LEVELS)),
         ]),
-        Operation::Dependencies => (DEPENDENCIES_DESCRIPTION, &["of", "direction"], vec![
+        Operation::Dependencies => (DEPENDENCIES_DESCRIPTION, &["of"], vec![
             ("of", text(OF)),
-            ("direction", one_of(&["dependencies", "dependents"], Some(DEPENDENCY_DIRECTION))),
             ("depth", count(1, DEPENDENCY_DEPTH)),
         ]),
         Operation::Unused => (UNUSED_DESCRIPTION, &[], vec![("paths", names(PATHS))]),
         Operation::Runs => (RUNS_DESCRIPTION, &[], vec![
             ("coverage", names(COVERAGE)),
-            ("changed_only", flag(CHANGED_ONLY)),
             ("base", text(BASE)),
             ("paths", names(PATHS)),
             ("output", text(OUTPUT)),
@@ -202,6 +199,8 @@ fn output_schema(operation: Operation) -> serde_json::Value {
         }
         fields
     };
+    let reached = object(json!({"total":integer,
+        "levels":list(object(json!({"distance":integer,"units":strings,"omitted":integer})))}));
     let mut fields = match operation {
         Operation::Usages => json!({"results":list(object(json!({
             "query":string,"not_found":string,
@@ -242,15 +241,16 @@ fn output_schema(operation: Operation) -> serde_json::Value {
             "not_followed":strings,"not_followed_omitted":integer
         }),
         Operation::Dependencies => json!({
-            "of":string,"direction":string,"total":integer,
-            "levels":list(object(json!({"distance":integer,"units":strings,"omitted":integer}))),
+            "of":string,"dependencies":reached,"dependents":reached,
             "cycle_with":strings,"cycle_omitted":integer
         }),
         Operation::Unused => json!({
             "unreachable":strings,"unreachable_omitted":integer,
             "public_without_users":strings,"public_without_users_omitted":integer,
             "used_only_by_tests":strings,"used_only_by_tests_omitted":integer,
-            "used_only_by_unreachable":integer,"uncertain":integer
+            "used_only_by_unreachable":integer,"uncertain":integer,
+            "mentioned_in_text":list(object(json!({"declaration":string,"places":strings,"omitted":integer}))),
+            "text_search":string
         }),
         Operation::Runs => json!({
             "executed":object(json!({"format":string,"files":integer,"functions_run":integer,"functions_not_run":integer,

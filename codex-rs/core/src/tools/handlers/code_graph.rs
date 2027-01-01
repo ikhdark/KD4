@@ -3,8 +3,11 @@
 mod arguments;
 mod changes;
 mod operations;
+mod search_hint;
 mod spec;
+mod stack_frames;
 mod stale_uses;
+mod text_mentions;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -22,7 +25,11 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+pub(crate) use search_hint::declarations;
+pub(crate) use stack_frames::stack_frames;
+pub(crate) use stale_uses::CHANGED_DECLARATIONS;
 pub(crate) use stale_uses::STALE_USES;
+pub(crate) use stale_uses::WITHOUT_USES;
 pub(crate) use stale_uses::stale_use_diagnostics;
 
 /// A checkout that nobody asks about for this long gives its memory back.

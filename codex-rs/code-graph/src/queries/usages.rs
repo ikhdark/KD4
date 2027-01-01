@@ -20,14 +20,19 @@ use super::sites::sites;
 use crate::graph::Graph;
 use crate::graph::Sym;
 
-/// Declarations whose uses are listed one by one; more only get counts.
+/// Declarations whose uses are listed without further limits.
 const DETAILED: usize = 6;
+/// Of more declarations, as many of the most used ones, each with fewer uses and no callers.
+const DETAILED_OF_MANY: usize = 12;
+const SITES_OF_MANY: usize = 15;
 const LISTED: usize = 40;
 const MEMBERS: usize = 60;
 const IMPLEMENTATIONS: usize = 20;
 const CALLERS: usize = 60;
 const DEFAULT_SITES: usize = 60;
+const DEFAULT_CALLERS_DEPTH: u32 = 3;
 
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub symbols: &'a [String],
     /// Only declarations in this file or folder.
@@ -37,7 +42,7 @@ pub struct Request<'a> {
     pub roles: &'a [Role],
     pub tests: bool,
     /// Levels of callers above the direct uses.
-    pub callers_depth: u32,
+    pub callers_depth: Option<u32>,
     pub max_sites: Option<usize>,
 }
 
@@ -117,7 +122,20 @@ fn one(graph: &Graph, text: &str, request: &Request<'_>) -> Usages {
     if !request.tests && found.iter().any(|sym| !graph.is_test(*sym)) {
         found.retain(|sym| !graph.is_test(*sym));
     }
-    let detailed = if found.len() > DETAILED { 0 } else { found.len() };
+    let many = found.len() > DETAILED;
+    if many {
+        found.sort_by_cached_key(|sym| (std::cmp::Reverse(sites(graph, *sym).len()), *sym));
+    }
+    let detailed = found.len().min(if many { DETAILED_OF_MANY } else { DETAILED });
+    let request = &if many {
+        Request {
+            callers_depth: request.callers_depth.or(Some(1)),
+            max_sites: request.max_sites.or(Some(SITES_OF_MANY)),
+            ..*request
+        }
+    } else {
+        *request
+    };
     let listed: Vec<String> = found[detailed..]
         .iter()
         .map(|sym| {
@@ -201,10 +219,11 @@ fn symbol_usages(graph: &Graph, sym: Sym, request: &Request<'_>) -> SymbolUsages
 }
 
 fn callers(graph: &Graph, sym: Sym, request: &Request<'_>) -> (Vec<CallerLevel>, bool) {
-    if request.callers_depth < 2 {
+    let depth = request.callers_depth.unwrap_or(DEFAULT_CALLERS_DEPTH);
+    if depth < 2 {
         return (Vec::new(), false);
     }
-    let limits = ReachLimits { depth: request.callers_depth, symbols: CALLERS };
+    let limits = ReachLimits { depth, symbols: CALLERS };
     let reached = walk(graph, &[sym], limits, true, |graph, sym| {
         let mut steps = users(graph, sym, true);
         steps.retain(|step| request.tests || !graph.is_test(step.to));

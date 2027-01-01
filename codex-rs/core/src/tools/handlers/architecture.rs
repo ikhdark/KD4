@@ -40,7 +40,7 @@ const SURVEY_DESCRIPTION: &str = concat!(
     "depth is the longest chain of packages below; reaches and reached_by count packages at any distance. ",
     "unnamed_dependencies are declared crates that no source of the package names: check for linking, build and feature reasons before removing one. ",
     "own_requirements bypass [workspace.dependencies]; patches are copies that stand in for published packages; unread are manifests and locks that are broken or in an unsupported form, such as yarn.lock. ",
-    "Project the fields you need: 100 packages are about 80 KB.",
+    "A script gets all of it; a print shows name, depth, the number of users, path and the problems.",
 );
 const SURVEY_WITHIN: &str = "Repository-root-relative directory that limits the packages returned.";
 const DEPENDENCY_DESCRIPTION: &str = concat!(
@@ -60,7 +60,7 @@ const IMPACT_DESCRIPTION: &str = concat!(
     "It counts commits of up to 40 files, and names a partner only after 5 shared commits in 70% of them; few commits prove nothing. ",
     "Packages only: for callers of a function search for them.",
 );
-const IMPACT_PATHS: &str = "1-64 repository-root-relative file paths, existing or not.";
+const IMPACT_PATHS: &str = "1-64 file paths, existing or not.";
 const COMPARE_DESCRIPTION: &str = concat!(
     "What a change does to the architecture: {findings:[{kind,subject,effect}],before,after,unread,base_oid,head_oid}, comparing the current files, or head, with base. ",
     "kind is cycle_closed, reaches_more, version_conflict, requirement_diverges, technology_added, versions_split, package_added, package_removed, ",
@@ -168,8 +168,7 @@ impl ArchitectureHandler {
             Self::Impact => {
                 let args: ImpactArguments = parse(arguments)?;
                 count(&args.paths, MAX_PATHS, "paths")?;
-                let paths = args.paths.iter().map(|path| codex_git_utils::relative_git_path(path));
-                let paths = paths.collect::<Result<Vec<_>, _>>().map_err(refusal)?;
+                let paths = codex_git_utils::repository_file_paths(cwd.clone(), args.paths).await.map_err(refusal)?;
                 let (tree, history) = tokio::join!(
                     Tree::checkout(cwd.clone()),
                     codex_git_utils::change_coupling(cwd, paths.clone()),

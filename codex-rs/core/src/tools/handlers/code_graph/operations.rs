@@ -25,6 +25,7 @@ use serde_json::json;
 use super::Operation;
 use super::arguments;
 use super::changes;
+use super::text_mentions;
 use super::on_worker;
 use crate::FunctionCallError;
 use crate::tools::handlers::parse_arguments;
@@ -176,7 +177,7 @@ pub(super) async fn answer(question: Question, cwd: PathBuf) -> Result<Value, St
                     used_in: used_in.as_deref(),
                     roles: &arguments.roles,
                     tests: arguments.tests,
-                    callers_depth: arguments.callers_depth.unwrap_or(1).min(MAX_CALLERS_DEPTH),
+                    callers_depth: arguments.callers_depth.map(|depth| depth.min(MAX_CALLERS_DEPTH)),
                     max_sites: arguments.max_sites,
                 });
                 Ok(json!({ "results": value(&found)? }))
@@ -250,7 +251,7 @@ pub(super) async fn answer(question: Question, cwd: PathBuf) -> Result<Value, St
                 let graph = &snapshot.graph;
                 let package = graph.packages.iter().any(|package| package.name == arguments.of);
                 let unit = if package { arguments.of } else { place.path(&arguments.of) };
-                let found = dependencies::dependencies(graph, &unit, arguments.direction, arguments.depth);
+                let found = dependencies::dependencies(graph, &unit, arguments.depth);
                 value(&found.map_err(|error| error.to_string())?)
             })
             .await
@@ -258,8 +259,10 @@ pub(super) async fn answer(question: Question, cwd: PathBuf) -> Result<Value, St
         Question::Unused(arguments) => {
             let place = Place::new(cwd, arguments.root.as_deref())?;
             ask(place, move |_, snapshot, place, _| {
-                let found = unused::unused(&snapshot.graph, &place.paths(&arguments.paths));
-                value(&found.map_err(|error| error.to_string())?)
+                let found = unused::unused(&snapshot.graph, &place.paths(&arguments.paths)).map_err(|error| error.to_string())?;
+                let mut answer = value(&found)?;
+                text_mentions::add(&place.root, &mut answer);
+                Ok(answer)
             })
             .await
         }
@@ -270,10 +273,11 @@ pub(super) async fn answer(question: Question, cwd: PathBuf) -> Result<Value, St
 async fn runs(arguments: arguments::Runs, cwd: PathBuf) -> Result<Value, String> {
     let place = Place::new(cwd, arguments.root.as_deref())?;
     let paths = place.paths(&arguments.paths);
-    let changes = if arguments.changed_only || arguments.base.is_some() {
-        Some(changes::since(&place.root, arguments.base, &paths).await?)
-    } else {
-        None
+    let changes = match changes::since(&place.root, arguments.base.clone(), &paths).await {
+        Ok(changes) => Some(changes),
+        // Without a repository there is no change, but still a report.
+        Err(_) if arguments.base.is_none() => None,
+        Err(error) => return Err(error),
     };
     ask(place, move |index, snapshot, place, _| {
         let mut answer = json!({});

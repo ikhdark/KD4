@@ -14,9 +14,8 @@ use crate::graph::Graph;
 const PER_LEVEL: usize = 60;
 const CYCLE: usize = 40;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
     /// What the unit needs.
     Dependencies,
     /// What needs the unit.
@@ -26,15 +25,22 @@ pub enum Direction {
 #[derive(serde::Serialize)]
 pub struct Dependencies {
     pub of: String,
-    pub direction: Direction,
-    /// By distance: level 1 holds the direct ones.
-    pub levels: Vec<Level>,
-    pub total: usize,
+    /// What the unit needs.
+    pub dependencies: Reached,
+    /// What needs the unit.
+    pub dependents: Reached,
     /// Units that need this one and are needed by it, so they cannot be built or read apart.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cycle_with: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub cycle_omitted: usize,
+}
+
+#[derive(serde::Serialize)]
+pub struct Reached {
+    pub total: usize,
+    /// By distance: level 1 holds the direct ones.
+    pub levels: Vec<Level>,
 }
 
 #[derive(serde::Serialize)]
@@ -46,7 +52,7 @@ pub struct Level {
 }
 
 /// `unit` is a package name or a file path.
-pub fn dependencies(graph: &Graph, unit: &str, direction: Direction, depth: Option<u32>) -> Result<Dependencies, SelectError> {
+pub fn dependencies(graph: &Graph, unit: &str, depth: Option<u32>) -> Result<Dependencies, SelectError> {
     let depth = depth.unwrap_or(u32::MAX);
     if let Some(index) = graph.packages.iter().position(|package| package.name == unit) {
         let by_name: HashMap<&str, u32> =
@@ -56,7 +62,7 @@ pub fn dependencies(graph: &Graph, unit: &str, direction: Direction, depth: Opti
             package.dependencies.iter().filter_map(move |name| Some((from as u32, *by_name.get(name.as_str())?)))
         });
         let links = Links::new(edges);
-        return Ok(answer(&links, index as u32, direction, depth, |index| graph.packages[index as usize].name.clone()));
+        return Ok(answer(&links, index as u32, depth, |index| graph.packages[index as usize].name.clone()));
     }
     let file = file_index(graph, unit).ok_or_else(|| SelectError::UnknownPath { path: unit.to_owned() })?;
     let from_uses = graph
@@ -69,7 +75,7 @@ pub fn dependencies(graph: &Graph, unit: &str, direction: Direction, depth: Opti
         .iter()
         .flat_map(|(sym, places)| places.iter().map(|(file, _)| (*file, graph.file_of[*sym as usize])));
     let links = Links::new(from_uses.chain(from_imports));
-    Ok(answer(&links, file, direction, depth, |index| graph.files[index as usize].path.to_string()))
+    Ok(answer(&links, file, depth, |index| graph.files[index as usize].path.to_string()))
 }
 
 struct Links {
@@ -110,28 +116,27 @@ impl Links {
     }
 }
 
-fn answer(links: &Links, unit: u32, direction: Direction, depth: u32, name: impl Fn(u32) -> String) -> Dependencies {
-    let found = links.distances(unit, direction);
-    let opposite = match direction {
-        Direction::Dependencies => Direction::Dependents,
-        Direction::Dependents => Direction::Dependencies,
-    };
-    let back = links.distances(unit, opposite);
+fn answer(links: &Links, unit: u32, depth: u32, name: impl Fn(u32) -> String) -> Dependencies {
+    let found = links.distances(unit, Direction::Dependencies);
+    let back = links.distances(unit, Direction::Dependents);
     let mut cycle_with: Vec<String> = found.keys().filter(|unit| back.contains_key(unit)).map(|unit| name(*unit)).collect();
     let cycle_omitted = cap(&mut cycle_with, CYCLE);
-    let mut levels: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for (&unit, &distance) in &found {
-        if distance <= depth {
-            levels.entry(distance).or_default().push(name(unit));
+    let reached = |found: &BTreeMap<u32, u32>| {
+        let mut levels: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        for (&unit, &distance) in found {
+            if distance <= depth {
+                levels.entry(distance).or_default().push(name(unit));
+            }
         }
-    }
-    let levels = levels
-        .into_iter()
-        .map(|(distance, mut units)| {
-            units.sort();
-            let omitted = cap(&mut units, PER_LEVEL);
-            Level { distance, units, omitted }
-        })
-        .collect();
-    Dependencies { of: name(unit), direction, levels, total: found.len(), cycle_with, cycle_omitted }
+        let levels = levels
+            .into_iter()
+            .map(|(distance, mut units)| {
+                units.sort();
+                let omitted = cap(&mut units, PER_LEVEL);
+                Level { distance, units, omitted }
+            })
+            .collect();
+        Reached { total: found.len(), levels }
+    };
+    Dependencies { of: name(unit), dependencies: reached(&found), dependents: reached(&back), cycle_with, cycle_omitted }
 }

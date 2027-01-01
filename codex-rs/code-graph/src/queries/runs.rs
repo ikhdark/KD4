@@ -41,7 +41,7 @@ pub struct Executed {
     /// With a change: what the run says about each changed function.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<ChangedRun>,
-    /// Without a change: functions of the report's files that never ran.
+    /// Functions of the report's files that never ran.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_run: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -63,6 +63,12 @@ pub struct ChangedRun {
     /// Changed files that are not indexed, not readable as text, or changed again meanwhile.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files_not_compared: Vec<String>,
+}
+
+impl ChangedRun {
+    fn is_empty(&self) -> bool {
+        self.run.is_empty() && self.not_run.is_empty() && self.not_in_report.is_empty()
+    }
 }
 
 pub fn executed(
@@ -109,7 +115,8 @@ pub fn executed(
     }
     let functions_not_run = state.values().filter(|ran| !**ran).count();
     let changed = changed.map(|changed| changed_run(graph, changed, &by_file, &state));
-    if changed.is_some() {
+    // The changed functions are what is asked about, unless nothing changed or paths are given.
+    if paths.is_empty() && changed.as_ref().is_some_and(|changed| !changed.is_empty()) {
         not_run.clear();
     }
     let not_run_omitted = cap(&mut not_run, ROWS);

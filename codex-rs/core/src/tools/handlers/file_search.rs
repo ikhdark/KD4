@@ -258,6 +258,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     FunctionCallError::RespondToModel(message)
                 }
             })?;
+            let searched = cwd.as_path().join(args.paths.first().map_or(".", String::as_str));
+            let declarations = crate::tools::handlers::code_graph::declarations(&args.patterns, searched);
             let mut projection = args.project_matches.then(|| projection::Projection::new(args.preview_matches));
             let output_key = if args.project_matches { "match_records" } else { "stdout" };
             let mut stdout = Vec::new();
@@ -296,11 +298,17 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }
                 Ok(code)
             };
-            let result = tokio::select! {
-                biased;
-                _ = invocation.cancellation_token.cancelled() => None,
-                result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => Some(result),
-            };
+            // Beside the search and with its own short limit, so that the hits rarely wait for it.
+            let (result, declarations) = tokio::join!(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = invocation.cancellation_token.cancelled() => None,
+                        result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => Some(result),
+                    }
+                },
+                declarations,
+            );
             // Confirm custody settlement even after a successful root exit; a PATH
             // shim must not leave a descendant behind this read-only operation.
             // Job-tree termination waits for the tree to empty (up to seconds on
@@ -428,6 +436,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             if regex_rejected {
                 result["regex_rejected"] = true.into();
                 result["repair"] = FILE_SEARCH_PATTERN_REPAIR.into();
+            } else if let Some(declarations) = declarations {
+                result["repair"] = declarations.into();
             }
             let output = JsonToolOutput::new(result);
             crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;

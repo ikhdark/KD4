@@ -24,7 +24,7 @@ fn invalid_arguments(broken: &[&str]) -> String {
 pub(super) struct Arguments {
     pub(super) paths: Vec<String>,
     #[serde(default)]
-    patterns: Vec<String>,
+    pub(super) patterns: Vec<String>,
     #[serde(default)]
     globs: Vec<String>,
     #[serde(default)]
