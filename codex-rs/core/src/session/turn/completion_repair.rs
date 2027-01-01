@@ -509,8 +509,17 @@ pub(super) async fn repair_after_stop_hook(
     let open_plan = open_plan.filter(|_| asks_for_plan);
     let missed_edits = std::mem::take(&mut state.missed_edits);
     let asks_for_run = gap.is_some();
+    let left_by_workers = if ordinary_root && allows_ordinary_final_reconciliation()
+        && !state.generation_budget_error_reported
+        && turn_context.post_tool_stop_reason.get().is_none()
+        && !sess.input_queue.has_pending_input(&sess.active_turn).await
+    {
+        sess.unanswered_remainders(&state.output_state.answer_text().unwrap_or_default())
+    } else {
+        None
+    };
     // One request names everything that is open.
-    let (kind, reason, notice, disposition) = match (gap, open_plan) {
+    let (kind, reason, mut notice, disposition) = match (gap, open_plan) {
         (Some(gap), plan) => {
             let mut request = gap.ask(sess, turn_context).await;
             if let Some(plan) = plan {
@@ -535,9 +544,14 @@ pub(super) async fn repair_after_stop_hook(
             DEFERRED_ANSWER_OLD_CHECK.to_owned(),
             None,
         ),
-        (None, None) => return Ok(StopHookRepair::Proceed),
+        (None, None) => match &left_by_workers {
+            Some(_) => ("worker_remainder", answer_check::NEEDS_OPEN_WORK, String::new(), None),
+            None => return Ok(StopHookRepair::Proceed),
+        },
     };
-    let mut notice = notice;
+    if let Some(left) = left_by_workers {
+        notice = if notice.is_empty() { left } else { format!("{notice}\n{left}") };
+    }
     if !missed_edits.is_empty() {
         notice = format!("{notice}\n{RESULT_MISSES_EDITS} {}", serde_json::Value::from(missed_edits));
     }

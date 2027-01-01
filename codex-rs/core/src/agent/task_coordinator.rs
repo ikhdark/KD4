@@ -34,7 +34,6 @@ use tokio::sync::OnceCell;
 pub(crate) use bindings::ActiveTypedFollowup;
 pub(crate) use bindings::TypedFollowupAttempt;
 pub(crate) use launch_lease::TaskLaunchLease;
-pub(crate) use parked::WaitingWorker;
 pub(crate) use parked::partial_result_locator;
 pub(crate) use parked::report_waiting_workers;
 pub(crate) use terminal::TerminalDispatchOwner;

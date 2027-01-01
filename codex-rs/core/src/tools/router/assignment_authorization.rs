@@ -9,13 +9,11 @@ use crate::agent::task_capabilities::CapabilityRefusals;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use crate::tools::context::ToolPayload;
 
 pub(in crate::tools) async fn authorize_bound_typed_tool_call(
     session: &Session,
     step_context: &StepContext,
     tool_name: &ToolName,
-    payload: &ToolPayload,
     class: TypedToolClass,
     semantic_name: &str,
     heartbeat: bool,
@@ -41,7 +39,7 @@ pub(in crate::tools) async fn authorize_bound_typed_tool_call(
             )));
         }
         if step_context.turn.session_source.is_non_root_agent() {
-            crate::agent::task_capabilities::authorize_assignment_tool(None, class, semantic_name, payload)
+            crate::agent::task_capabilities::authorize_assignment_tool(None, class, semantic_name)
                 .inspect_err(record_refusal)?;
         }
         return Ok(());
@@ -66,7 +64,7 @@ pub(in crate::tools) async fn authorize_bound_typed_tool_call(
     }
 
     crate::agent::task_capabilities::authorize_assignment_tool(
-        Some(&authorization), class, semantic_name, payload,
+        Some(&authorization), class, semantic_name,
     )
     .inspect_err(record_refusal)?;
     if !heartbeat {

@@ -10,7 +10,6 @@ use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::approx_tokens_from_byte_count;
 use codex_utils_output_truncation::truncate_text;
-use codex_verification::delegation::Settlement;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -23,21 +22,15 @@ use crate::context::InterAgentCompletionMessage;
 use crate::tool_history::CHILD_REPORT_ORIGIN_PREFIX;
 
 /// Holds a full inline attempt with its locators and a separate report. Each finished worker has
-/// its own message, so this is not a bound on several that arrive together.
-const COMPLETION_MESSAGE_MAX_TOKENS: usize = 7_000;
+/// its own message, so this is not a bound on several that arrive together. Root has to read a
+/// report whole before it relies on it, so cutting one only adds a request.
+const COMPLETION_MESSAGE_MAX_TOKENS: usize = 16_000;
 pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
 /// Starts the receipt line of a completion message. Compaction recognizes both labels.
 pub(crate) const TYPED_RECEIPT_LABEL: &str = "Receipt: agent_task(";
 const PRODUCER_ATTEMPT_LABEL: &str = "Producer attempt: ";
 pub(crate) const RESULT_RECOVERY_LABEL: &str = "\nFull result recovery: ";
 const SEE_RECEIPT: &str = "See sealed receipt.";
-const OPEN_PARENT_ROW: &str = concat!(
-    "Before drafting, reconcile this open parent row. ",
-    "If still current, use tools.update_plan({expected_revision, inventory:{dispositions:[{id,status,evidence}]}}). ",
-    "read_attempt is the pinned Receipt above.",
-);
-const RECHECK_PARENT_ROW: &str =
-    "First check read_assignment for live gates, prerequisites and sources; native settlement can still close this row.";
 const INDEPENDENT_TERMINAL_EVENT: &str =
     "Independent terminal event: recover /observed_status before integration. It does not override the sealed disposition.";
 const SUMMARY_ONLY_REPORT: &str =
@@ -45,7 +38,7 @@ const SUMMARY_ONLY_REPORT: &str =
 const HOST_DIAGNOSTICS_OMITTED: &str =
     "Material host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); recover /host_diagnostics and /status from the Full result recovery artifact above.";
 const CHILD_EVIDENCE_RETRIEVAL: &str =
-    "For evidence IDs produced by this child, call read_tool_output with source_thread_id set to this report's source_thread_id; retain that argument on every continuation. Only an ancestor is authorized.";
+    "read_tool_output opens the evidence IDs of this child by artifact_id alone.";
 const PROJECTED_STATUS_REPORT: &str =
     "Projected status below; original terminal event retained separately.";
 const SURFACE_NOT_INLINE: &str =
@@ -255,7 +248,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         Some(message) => (message, ReportCoverage::FullInline),
         None => render(&format!("{recovery}\n{report}{receipt_note}"), status)?,
     };
-    let (mut message, coverage) = match text_coverage {
+    let (message, coverage) = match text_coverage {
         ReportCoverage::FullInline if displaced.is_some() || surface_omitted => (message, ReportCoverage::SummaryOnly),
         ReportCoverage::FullInline => (message, ReportCoverage::FullInline),
         ReportCoverage::SummaryOnly => (
@@ -273,24 +266,6 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         format!("{CHILD_REPORT_ORIGIN_PREFIX}{sender}:{sender_thread_id}:{}", coverage.as_str()),
         canonical.exact_bytes, canonical.sha256.clone(),
     ).await.map_err(|error| format!("Full child report tracking failed: {error}"))?;
-    // Insert after recovery, so compaction cannot leave advice suggesting a
-    // complete seal over a partial one. Never displace evidence or diagnostics.
-    if let (Some(binding), Some(snapshot)) = (binding, inline_attempt)
-        && let Some(settlement @ (Settlement::Ineligible | Settlement::Recheck)) = snapshot.bound_settlement(binding)
-        && let Some(parent) = control.root_session_for_permissions(sender_thread_id).await
-        && parent.thread_id() == parent_thread_id
-        && let Some(row) = parent.spawn_handback(binding).await
-        && let Some(start) = message.find(&recovery)
-    {
-        let mut route = format!("\n{OPEN_PARENT_ROW} {row}");
-        if settlement == Settlement::Recheck {
-            route.push(' ');
-            route.push_str(RECHECK_PARENT_ROW);
-        }
-        if approx_tokens_from_byte_count(message.len() + route.len()) < COMPLETION_MESSAGE_MAX_TOKENS as u64 {
-            message.insert_str(start + recovery.len(), &route);
-        }
-    }
     // Last, because other agents wrote it: nothing of it may pass for a fact of the host.
     for mail in pending_peer_mail.iter().filter(|mail| !mail.content.is_empty()) {
         let text = format!("\n\n{UNREAD_MESSAGE_FROM} {}:\n{}", mail.author, mail.content);

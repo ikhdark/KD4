@@ -24,8 +24,6 @@ const FOLLOWUP_CANNOT_SETTLE: &str = concat!(
     "Original follow-up cannot settle by waiting. Report the original dispatch as open. ",
     "Reconcile its retained work and finish any remaining authorized, actionable work separately; successor work cannot certify this attempt.",
 );
-const FOLLOWUP_NEEDS_GATE_REVIEW: &str =
-    "Inspect read_attempt first. If authorized and evidence supports a verdict, use agent_task/set_gate with one attempts entry: gate_target plus verdicts with each listed gate, a status and a reason; then recheck native settlement. Do not close the inventory row yourself.";
 const FOLLOWUP_SETTLEMENT: &str =
     "Await the original native follow-up owner. Inspect its recorded call or attempt; do not resend it or write a closing disposition.";
 const FOLLOWUP_STATUS_UNAVAILABLE: &str = concat!(
@@ -36,14 +34,8 @@ const DISPATCH_OWNERSHIP_UNAVAILABLE: &str = concat!(
     "Dispatch ownership is unavailable; leave this row unresolved. ",
     "Use the original read_call if supplied, not the inventory ID. If no original locator was retained, report that gap. Reading a call does not establish ownership or settlement.",
 );
-const DELEGATED_WORK_EVIDENCE: &str = concat!(
-    "Reuse the complete seal of this exact attempt if delivered. Use read_attempt for missing receipt evidence; inspect read_assignment for changed attempts or current gates, sources and prerequisites. ",
-    "Reconcile all assigned and remaining work. Use inventory.dispositions with the qualified ID and the plan revision: ",
-    "verified for a completed outcome (observe changed behavior in a real run after the last edit), ",
-    "no_defect when evidence rules out the required work, ",
-    "or blocked with the unmet prerequisite (leaves the row open). ",
-    "A receipt or gate alone is not evidence that the parent finished the remaining work.",
-);
+const DELEGATED_WORK_EVIDENCE: &str =
+    "The attempt has ended and its result is on the way to you. KD4 closes this row once you have it; read_attempt returns it if it does not arrive.";
 const SPAWN_IN_PROGRESS: &str =
     "The observed attempt is active. Continue independent work; if its result is needed, wait through the existing owner, not a new dispatch.";
 const SPAWN_STATUS_UNAVAILABLE: &str =
@@ -134,10 +126,6 @@ impl PlanLineage {
                             FOLLOWUP_CANNOT_SETTLE,
                             NextOperation::ReportGap,
                         ),
-                        Some(status) if status.needs_gate_review() => (
-                            FOLLOWUP_NEEDS_GATE_REVIEW,
-                            NextOperation::ReviewGates,
-                        ),
                         Some(_) => (FOLLOWUP_SETTLEMENT, NextOperation::AwaitOwner),
                         None => (FOLLOWUP_STATUS_UNAVAILABLE, NextOperation::RecoverHistory),
                     };
@@ -147,17 +135,11 @@ impl PlanLineage {
                             recovery["read_attempt"] = agent_task_get(serde_json::json!({
                                 "assignment_id": assignment_id, "attempt_id": attempt_id,
                             }));
-                            if operation == NextOperation::ReviewGates {
-                                recovery["gate_target"] = serde_json::json!({
-                                    "assignment_id": assignment_id, "expected_attempt_id": attempt_id,
-                                });
-                            }
                             detail["followup"] = serde_json::json!(status);
                         }
                         detail["owner_recovery"] = recovery;
                     }
-                    let owner = if operation == NextOperation::ReviewGates { Owner::Parent } else { Owner::NativeFollowup };
-                    (Kind::Delegation, owner, evidence, operation)
+                    (Kind::Delegation, Owner::NativeFollowup, evidence, operation)
                 } else if let Some(binding) = &item.spawn {
                     let mut recovery = read_original_call(&binding.call_id);
                     recovery["read_assignment"] = agent_task_get(serde_json::json!({
@@ -172,7 +154,7 @@ impl PlanLineage {
                             match state {
                                 AttemptState::Active => (SPAWN_IN_PROGRESS, NextOperation::AwaitOwner),
                                 AttemptState::Completed | AttemptState::NeedsMain | AttemptState::Violated
-                                | AttemptState::Abandoned => (DELEGATED_WORK_EVIDENCE, NextOperation::InventoryDispositions),
+                                | AttemptState::Abandoned => (DELEGATED_WORK_EVIDENCE, NextOperation::AwaitOwner),
                             }
                         }
                         None => (SPAWN_STATUS_UNAVAILABLE, NextOperation::RecoverHistory),

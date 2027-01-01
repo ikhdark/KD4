@@ -9,32 +9,22 @@ use crate::ToolSpec;
 const SEND_MESSAGE: &str = concat!(
     "Queue a message for a child or peer, or one message for several targets, without starting a turn. ",
     "The result confirms queueing, not consumption. ",
-    "A batch returns accepted_targets and failed_targets; never resend to an accepted one. ",
     "Workers cannot message ancestors: with a typed task use agent_task/publish for nonterminal evidence and the receipt for blockers, otherwise the final response. ",
     "No routine progress and no requests for acknowledgment.",
 );
 const FOLLOWUP_TASK: &str = concat!(
-    "Root only: send an authorized correction or urgent instruction within the assignment to a worker's exact active attempt, and start a turn if it is idle. ",
-    "After a review gate recorded changes_requested, use agent_control/amend first and pass the new attempt_id. ",
-    "It cannot open a new assignment; use agent_control/spawn. ",
-    "Use send_message when no new turn is needed. ",
-    "A returned coverage_id is an entry in your plan inventory that delivery does not settle.",
+    "Root only: send a worker an instruction within its assignment and start a turn if it is idle. ",
+    "To a worker that has finished, this asks for a correction; a write assignment may have one. ",
+    "For new work use agent_control/spawn, and send_message when no new turn is needed.",
 );
 const SEND_TARGETS: &str =
     "Explicit recipients for the same message. Supply either target or a non-empty targets list; each recipient returns queued or failed.";
 const SEND_TARGET: &str =
     "Relative or canonical task name to message, as `task_name` from agent_control/spawn.";
 const SEND_TEXT: &str = "Message text to queue on the target agent.";
-const FOLLOWUP_TARGET: &str = concat!(
-    "Optional agent ID or task name. ",
-    "Omit to use the bound thread; an explicit target must match.",
-);
-const FOLLOWUP_ASSIGNMENT_ID: &str =
-    "Exact assignment UUID bound to the target; use the ID from agent_control/spawn or agent_task/get.";
-const FOLLOWUP_ATTEMPT_ID: &str =
-    "Exact active attempt UUID bound to the target; after an amendment, use the new attempt ID.";
+const FOLLOWUP_TARGET: &str = "The worker's task name or thread ID.";
 const FOLLOWUP_TEXT: &str =
-    "Instructions or evidence within the bound assignment. This message cannot replace the contract or authorize new work.";
+    "What to change or do, with its evidence. It cannot replace the assignment or authorize new work.";
 
 pub fn create_send_message_tool() -> ToolSpec {
     let properties = BTreeMap::from([
@@ -82,14 +72,6 @@ pub fn create_followup_task_tool() -> ToolSpec {
             JsonSchema::string(Some(FOLLOWUP_TARGET.to_string())),
         ),
         (
-            "assignment_id".to_string(),
-            JsonSchema::string(Some(FOLLOWUP_ASSIGNMENT_ID.into())),
-        ),
-        (
-            "attempt_id".to_string(),
-            JsonSchema::string(Some(FOLLOWUP_ATTEMPT_ID.into())),
-        ),
-        (
             "message".to_string(),
             JsonSchema::string(Some(FOLLOWUP_TEXT.into()))
             .with_encrypted(),
@@ -103,7 +85,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
         defer_loading: None,
         parameters: JsonSchema::object(
             properties,
-            Some(vec!["assignment_id".into(), "attempt_id".into(), "message".into()]),
+            Some(vec!["target".into(), "message".into()]),
             Some(false.into()),
         ),
         output_schema: None,

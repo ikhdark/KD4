@@ -155,7 +155,7 @@ fn build_model_visible_specs_and_registry(
     // coordination). Every other tool is nested.
     let specs = runtimes
         .iter()
-        .filter(|runtime| runtime.exposure() == ToolExposure::DirectModelOnly)
+        .filter(|runtime| runtime.exposure() == ToolExposure::DirectModelOnly && !runtime.runtime().hidden_from_model())
         .map(|runtime| runtime.spec().clone())
         .collect::<Vec<_>>();
 

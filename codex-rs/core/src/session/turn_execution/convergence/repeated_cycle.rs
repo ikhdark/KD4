@@ -9,6 +9,7 @@ use super::super::TurnExecutionControl;
 use super::SamplingConvergenceDecision;
 
 const RECENT_CYCLE_LIMIT: usize = 32;
+const BLOCKED_WORK_CHARS: usize = 2_000;
 
 // The first words name the notice in recorded sessions.
 const LOOP_RECOVERY: &str = "Repeated-loop recovery:";
@@ -18,6 +19,15 @@ const REPEATED_FAILURE: &str = concat!(
     "Without a live operation, follow the applicable owner_receipt.safe_next_actions after checking current authorization. ",
     "If neither is supplied, resolve the recorded blocker before retrying. Finish unaffected work; report the affected requirement as blocked only if no permitted route remains.",
 );
+
+fn blocked_work(result: &serde_json::Value) -> Option<String> {
+    let rows = result["blocked"].as_array()?.iter().map(|row| serde_json::json!({
+        "task_name": row["task_name"], "blockers": row["blockers"], "next_action": row["next_action"],
+    })).collect::<Vec<_>>();
+    (!rows.is_empty()).then(|| codex_utils_string::truncate_middle_chars(
+        &serde_json::Value::from(rows).to_string(), BLOCKED_WORK_CHARS,
+    ))
+}
 
 impl TurnExecutionControl {
     pub(crate) fn evaluate_convergence_with_analysis(

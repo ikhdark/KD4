@@ -13,10 +13,8 @@ const PLAN_RECEIPT_CHANGED_DESCRIPTION: &str =
     "New or status-changed [step ID,status] pairs for current rows.";
 const PLAN_RECEIPT_UNRESOLVED_DESCRIPTION: &str =
     "IDs of what is still open. Empty when the plan is closed. An inventory:<id> closes through inventory.dispositions, every other ID with its steps.";
-const PLAN_RECEIPT_REMAINING_OPERATIONS_DESCRIPTION: &str = concat!(
-    "What closes an open requirement that no step shows by its own text: plan.continues on a new step, ",
-    "or resolve once unfinished_descendants are completed.",
-);
+const PLAN_RECEIPT_REMAINING_OPERATIONS_DESCRIPTION: &str =
+    "What closes an open requirement that no step carries.";
 const PLAN_RECEIPT_PENDING_DESCRIPTION: &str =
     "Once all steps are completed: what is still open, by ID, with the operation and evidence that close it.";
 const PLAN_RECEIPT_SOURCE_DESCRIPTION: &str =
@@ -27,20 +25,16 @@ const PLAN_RECEIPT_FOLLOWUP_DESCRIPTION: &str =
     "Original sender binding and observed attempt state. report_gap leaves coverage unresolved; it is not a settlement or a request to relaunch.";
 const PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION: &str =
     "Only the original native follow-up can settle this row. Do not submit a closing disposition.";
-const PLAN_RECEIPT_RESOLVE_SKIPPED_DESCRIPTION: &str =
-    "Delegation rows named in resolve; not settled by it. The rest of the update was applied.";
 const PLAN_RECEIPT_STEP_STATES_DESCRIPTION: &str = concat!(
     "Once steps have sub-steps, needs or a block: what each open row can do, by index. ready can go on now, blocked has a reason, ",
     "waiting needs the rows in for, and sub_steps lists the parts of a row.",
 );
-const PLAN_RECEIPT_PREVIOUS_ANSWER_DESCRIPTION: &str =
-    "Items of your previous answer that this plan does not track one by one, with the text that names each group in inventory.proposal.item.";
 const PLAN_RECEIPT_LATER_MESSAGES_DESCRIPTION: &str =
     "Once all steps are completed: what the user sent while the plan was open, shortened.";
 const PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION: &str =
     "Runtime evidence that is still missing.";
 const PLAN_RECEIPT_REMAINING_REQUIREMENTS_DESCRIPTION: &str =
-    "Text of open requirements that no step shows by its own text, by ID.";
+    "Earlier texts of work that steps carry on under another text, by ID. Each closes with its steps, so check that they still cover it.";
 const PLAN_RECEIPT_INVENTORY_DESCRIPTION: &str =
     "All registered rows by inventory ID; text(result) shows the open ones after a change to the plan's structure.";
 const PLAN_RECEIPT_EVIDENCE_SCOPE_DESCRIPTION: &str =
@@ -119,15 +113,8 @@ pub(super) fn update_plan_output_schema() -> Value {
             "index":{"type":"integer","minimum":0},"steps":indexes()
         },"required":["index","steps"],"additionalProperties":false}}
     },"required":["ready"],"additionalProperties":false});
-    let previous_answer = json!({"type":"object","description":PLAN_RECEIPT_PREVIOUS_ANSWER_DESCRIPTION,"properties":{
-        "items":{"type":"integer","minimum":0},
-        "groups":{"type":"array","items":{"type":"object","properties":{
-            "items":{"type":"integer","minimum":0},"item":{"type":"string"}
-        },"required":["items","item"],"additionalProperties":false}},
-        "next":{"type":"string"}
-    },"required":["items","groups","next"],"additionalProperties":false});
     let later_messages = json!({"type":"object","description":PLAN_RECEIPT_LATER_MESSAGES_DESCRIPTION,"properties":{
-        "texts":ids(),"older_omitted":{"type":"integer","minimum":0},"next":{"type":"string"}
+        "texts":ids(),"older_omitted":{"type":"integer","minimum":0},"earlier_unknown":{"type":"string"},"next":{"type":"string"}
     },"required":["texts","older_omitted","next"],"additionalProperties":false});
     json!({
         "type":"object",
@@ -148,11 +135,7 @@ pub(super) fn update_plan_output_schema() -> Value {
             "remaining_requirements":{"type":"object","description":PLAN_RECEIPT_REMAINING_REQUIREMENTS_DESCRIPTION,"additionalProperties":{"type":"string"}},
             "inventory":inventory,
             "pending":pending,
-            "resolve_skipped":{"type":"object","description":PLAN_RECEIPT_RESOLVE_SKIPPED_DESCRIPTION,"properties":{
-                "ids":ids(),"reason":{"type":"string"}
-            },"required":["ids","reason"],"additionalProperties":false},
             "step_states":step_states,
-            "previous_answer":previous_answer,
             "later_messages":later_messages,
             "verification_gap":{"type":"string","description":PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION}
         },

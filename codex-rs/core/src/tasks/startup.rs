@@ -402,7 +402,7 @@ impl Session {
                     worker_abort_handle,
                     task_span,
                     turn_context: Arc::clone(&turn_context),
-                    _agent_execution_guard: agent_execution_guard,
+                    agent_execution_guard,
                 };
                 turn.task = Some(running_task);
                 turn.terminal = Some(terminal);

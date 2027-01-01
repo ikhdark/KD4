@@ -448,6 +448,7 @@ impl Session {
                 if let Some(staged) = staged {
                     staged.commit_published();
                 }
+                session.services.plan_store.observe_inputs(&items, anchor_steering).await;
                 {
                     let mut state = session.state.lock().await;
                     state.record_items(

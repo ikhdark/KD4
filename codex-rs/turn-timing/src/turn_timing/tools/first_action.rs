@@ -107,9 +107,6 @@ pub(in crate::turn_timing) fn tool_action_class(tool_name: &str) -> ToolActionCl
             | "get_agent_partial_result"
             | "publish_agent_partial_result"
             | "submit_agent_receipt"
-            | "set_agent_gate"
-            | "amend_agent_task"
-            | "waive_agent_gate"
             | "abandon_agent_task"
     ) {
         ToolActionClass::Infrastructure

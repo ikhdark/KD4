@@ -1,6 +1,8 @@
 //! Bounded observations of patch and writable handoff claims at the admission decision.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codex_protocol::protocol::ToolLifecycleTimerWait;
@@ -103,6 +105,8 @@ pub(crate) struct OperationWait {
     started: Instant,
     timeout: Duration,
     conflict: Option<Conflict>,
+    /// Shared with the caller, which cannot read this record while the wait borrows it.
+    behind_patches: Arc<AtomicBool>,
     wake_reason: ToolLifecycleWakeReason,
 }
 
@@ -127,6 +131,7 @@ impl OperationWait {
             started: Instant::now(),
             timeout,
             conflict: None,
+            behind_patches: Default::default(),
             wake_reason: ToolLifecycleWakeReason::Cancelled,
         }
     }
@@ -155,8 +160,10 @@ impl OperationWait {
         let now = Instant::now();
         let mut blockers = Vec::new();
         let mut count = 0;
+        let mut patches_only = true;
         for (other_index, other) in conflicts {
             count += 1;
+            patches_only &= other.tracked.is_some();
             if blockers.len() < BLOCKER_LIMIT && let Some(track) = &other.tracked {
                 let since = other.holder.as_ref().map_or(track.queued_at, |h| h.admitted_at);
                 blockers.push(Blocker {
@@ -169,6 +176,7 @@ impl OperationWait {
                 });
             }
         }
+        self.behind_patches.store(patches_only, Ordering::Relaxed);
         self.conflict = Some(Conflict {
             phase: self.phase,
             position: index + 1,
@@ -176,6 +184,11 @@ impl OperationWait {
             count,
             blockers,
         });
+    }
+
+    /// Whether only patches and handoffs are ahead. Each of them ends by itself, unlike a command.
+    pub(crate) fn behind_patches(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.behind_patches)
     }
 
     pub(crate) fn timeout_detail(&self) -> String {

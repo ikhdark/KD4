@@ -38,7 +38,7 @@ struct SpawnProcessOutputParams {
     outgoing: Arc<OutgoingMessageSender>,
     stream: ProcessOutputStream,
     stream_output: bool,
-    output_bytes_cap: Option<usize>,
+    output_bytes_cap: crate::output::OutputLimit,
     connection_cancellation: CancellationToken,
     response_ready: CancellationToken,
 }
@@ -395,7 +395,7 @@ fn collect_spawn_process_output(
                             write_complete_tx: None,
                         });
                         // Admission and suffix retirement have no intervening await.
-                        spool.admitted();
+                        cap.delivered(spool.admitted());
                         capacity.set(outgoing.reserve_server_notification_capacity(&connection_cancellation));
                     } else {
                         // Cancellation/shutdown/queue closure is terminal. Temporary

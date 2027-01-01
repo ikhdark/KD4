@@ -22,6 +22,10 @@ impl WithdrawalOrder {
         self.inputs.entry(id).or_insert(position);
     }
 
+    pub(super) fn has_seen(&self, id: &str) -> bool {
+        self.inputs.contains_key(id)
+    }
+
     pub(super) fn observe_copy(&mut self, id: &str) {
         if !self.inputs.contains_key(id) {
             self.inputs.insert(id.to_owned(), 0);

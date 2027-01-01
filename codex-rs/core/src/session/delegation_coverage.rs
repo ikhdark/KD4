@@ -1,6 +1,7 @@
 //! Durable delegation coverage from dispatch through receipt settlement.
 
 mod plan_status;
+mod remainder;
 
 use super::*;
 use codex_verification::delegation::Settlement;
@@ -267,8 +268,8 @@ impl Session {
         }
     }
 
-    /// Close only the sender's delivery row. Failed or incomplete work stays
-    /// with the parent; user requirements and runtime evidence are separate.
+    /// Close only the sender's delivery rows. Failed or incomplete work stays with the parent
+    /// as a remainder; user requirements and runtime evidence are separate.
     pub(crate) async fn settle_completed_delegations(self: &Arc<Self>) {
         self.settle_delivered_followups().await;
         self.settle_spawn_rows(None, None, None).await;
@@ -349,16 +350,11 @@ impl Session {
             }
             match task.delegation_coverage.map(|coverage| coverage.settlement) {
                 Some(Settlement::ReceiptOnly(_)) => {}
-                // Cache only immutable misses. A pending gate, live source or
-                // prerequisite can still recover on this exact attempt.
-                Some(Settlement::Ineligible) => {
-                    let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(entry) = open.iter_mut().find(|entry| entry.coverage_id == dispatch.coverage_id) {
-                        entry.examined_attempt = Some(task.current_attempt.attempt_id);
-                    }
-                    continue;
-                }
-                Some(Settlement::AwaitingReceipt | Settlement::Recheck) | None => continue,
+                // Nothing that the root does with a row can change this. Close it once the root
+                // has the result; what is unfinished becomes a remainder that its answer owes.
+                Some(Settlement::Ineligible | Settlement::Recheck)
+                    if self.has_result_of(&task).await => {}
+                _ => continue,
             }
             let session = Arc::clone(self);
             let staged_dispatch = dispatch.clone();
@@ -381,9 +377,8 @@ impl Session {
                     let Some((observed, guard)) = tasks.guard_spawn_settlement(
                         &root, staged_dispatch.assignment_id, expected_attempt,
                     ).await.map_err(std::io::Error::other)? else { return Ok(None); };
-                    let Some(evidence) = delegation_settlement(&observed) else {
-                        return Ok(None);
-                    };
+                    let evidence = delegation_settlement(&observed)
+                        .unwrap_or_else(|| session.owe_remainder(&observed));
                     let binding = codex_conversation::plan_store::PlanSpawnBinding {
                         sender_thread_id: session.thread_id.to_string(),
                         turn_id: staged_dispatch.turn_id.clone(),
@@ -434,6 +429,7 @@ impl Session {
         assignment_id: codex_agent_task_store::AssignmentId,
         reason: String,
     ) {
+        self.drop_remainder(assignment_id);
         let session = Arc::clone(self);
         let commit = self.retain_tool_dispatch_commit();
         let writer = self.terminal_tasks.spawn(async move {
@@ -474,19 +470,19 @@ impl Session {
             let ready = store.pending_followup_settlements(&root, &sender)
                 .await.map_err(std::io::Error::other)?;
             for candidate in ready {
+                // A correction can end unfinished like a first attempt. Its row waits for the result.
+                if !candidate.completed && !session.accept_unfinished(candidate.assignment_id, candidate.attempt_id).await {
+                    continue;
+                }
                 let _history = session.history_commit_guard().await?;
                 let settlement_turn = session.settlement_turn().await;
                 let Some((settlement, guard)) = store.guard_followup_settlement(&root, &sender, &candidate)
                     .await.map_err(std::io::Error::other)? else { continue; };
-                if let Some(evidence) = settlement.evidence {
-                    let staged = plan.stage_delivered_followup(
-                        &settlement.turn_id, &settlement.call_id, &evidence,
-                    ).await?;
-                    let delivery = candidate::Delivery::Exact(settlement.assignment_id, settlement.attempt_id);
-                    session.publish_delegation_coverage(staged, settlement_turn.as_deref().map(|turn| (turn, delivery))).await?;
-                }
-                // Nonqualifying immutable receipts leave the row open; a
-                // newer attempt must not get another try at this old row.
+                let staged = plan.stage_delivered_followup(
+                    &settlement.turn_id, &settlement.call_id, &settlement.evidence,
+                ).await?;
+                let delivery = candidate::Delivery::Exact(settlement.assignment_id, settlement.attempt_id);
+                session.publish_delegation_coverage(staged, settlement_turn.as_deref().map(|turn| (turn, delivery))).await?;
                 guard.commit().await.map_err(std::io::Error::other)?;
             }
             Ok::<_, std::io::Error>(())

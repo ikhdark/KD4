@@ -64,9 +64,18 @@ impl TurnItemIndex {
         sort_direction: SortDirection,
         items_view: TurnItemsView,
     ) -> Result<IndexedTurnPage, HistoryPageError> {
+        let position = anchor.and_then(|anchor| self.turn_position(&anchor.turn_id));
+        if anchor.is_some() && position.is_none() {
+            // Only a rollback removes turns, and always the newest ones. So what is left is older
+            // than the anchor: all of it follows in descending order, and nothing in ascending.
+            return match sort_direction {
+                SortDirection::Desc => self.turns_page(None, page_size, sort_direction, items_view),
+                SortDirection::Asc => Ok(IndexedTurnPage { turns: Vec::new(), more_turns_available: false }),
+            };
+        }
         let indexes = history_page_indexes(
             self.order.len(),
-            anchor.and_then(|anchor| self.turn_position(&anchor.turn_id)),
+            position,
             anchor.map(|anchor| anchor.include_anchor),
             sort_direction == SortDirection::Desc,
         )
@@ -108,6 +117,15 @@ impl TurnItemIndex {
                     item_id: anchor.item_id.clone(),
                 })
             });
+        if let Some(anchor) = anchor
+            && turn_id.is_none() && !self.turns.contains_key(&anchor.turn_id)
+        {
+            // As for turns: the whole turn went with a rollback.
+            return match sort_direction {
+                SortDirection::Desc => self.items_page(None, unknown_turn, None, page_size, sort_direction),
+                SortDirection::Asc => Ok(IndexedItemPage { items: Vec::new(), more_items_available: false }),
+            };
+        }
         // A page of one turn counts within the turn, any other within the thread.
         let (len, anchor_index) = if turn_id.is_some() {
             (

@@ -9,6 +9,8 @@ use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git_command_with_input;
 use crate::operations::read::spawn_git_read;
 
+const LIST_IGNORED: &[&str] =
+    &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Directories whose files are all untracked and ignored, relative to `root`.
@@ -17,7 +19,7 @@ pub async fn ignored_directories(root: PathBuf) -> Result<Vec<String>, String> {
     spawn_git_read(move |control| {
         let text = command(
             &root,
-            &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+            LIST_IGNORED,
             None,
             false,
             control,
@@ -29,6 +31,13 @@ pub async fn ignored_directories(root: PathBuf) -> Result<Vec<String>, String> {
             .collect())
     })
     .await
+}
+
+/// Every ignored folder and file of the checkout, relative to `root`, for a caller that is not
+/// asynchronous. What lies in an ignored folder is not listed.
+pub fn ignored_entries(root: &Path) -> Result<BTreeSet<String>, String> {
+    let text = command(root, LIST_IGNORED, None, false, &GitCommandControl::new())?;
+    Ok(nul_fields(&text)?.into_iter().map(|path| path.trim_end_matches('/').to_owned()).collect())
 }
 
 /// Which of `paths` are untracked and ignored. Both sides are relative to `root`, with `/`.

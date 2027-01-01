@@ -31,29 +31,20 @@ fn checked_partial(
 
 /// Host-synthesized periodic rows are numbered `HOST_PARTIAL_VERSION_BASE + n`
 /// (n = 1, 2, ...), apart from a worker's own publications (versions 1 up to
-/// this base, exclusive). They never advance the `expected_version` a worker
-/// holds, so a worker's first publication is version 1 whatever host rows exist.
+/// this base, exclusive), so a worker's first publication is version 1 whatever
+/// host rows exist.
 pub const HOST_PARTIAL_VERSION_BASE: u32 = 1_000_000;
 
-/// Worker-declared identity, not host-verified acquisition or freshness proof.
+/// What the evidence rests on, not proof that it is current.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartialResultSource {
     pub identity: String,
-    pub sha256: String,
-}
-
-impl PartialResultSource {
-    /// Why `sha256` is not a full SHA-256, if it is not.
-    pub fn hash_problem(&self) -> Option<String> {
-        if !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            Some("contains characters that are not hex digits".to_owned())
-        } else if self.sha256.len() != 64 {
-            Some(format!("has {} hex digits; a SHA-256 has 64", self.sha256.len()))
-        } else {
-            None
-        }
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Why no recorded read backs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -62,7 +53,9 @@ pub struct PartialResultDraft {
     pub summary: String,
     /// Copy the evidence here, not just a worker-private artifact locator.
     pub evidence: String,
+    #[serde(default)]
     pub sources: Vec<PartialResultSource>,
+    #[serde(default)]
     pub limitations: Vec<String>,
 }
 
@@ -88,8 +81,8 @@ pub struct AgentPartialResult {
 const SUMMARY_AND_EVIDENCE_REQUIRED: &str = "partial result requires nonempty summary and evidence";
 const LIMITATION_BLANK: &str = "partial result limitations must not be blank; an empty list is allowed";
 
-fn source_count_refusal(count: usize, min_sources: usize) -> String {
-    format!("partial result cites {count} sources; expected {min_sources} to {MAX_PARTIAL_RESULT_SOURCES}")
+fn source_count_refusal(count: usize) -> String {
+    format!("partial result cites {count} sources; at most {MAX_PARTIAL_RESULT_SOURCES} are kept")
 }
 
 fn result_too_large(bytes: usize) -> String {
@@ -101,21 +94,15 @@ fn result_too_large(bytes: usize) -> String {
 
 /// What is wrong with a cited source, if anything.
 fn source_refusal(index: usize, source: &PartialResultSource) -> Option<String> {
-    let problem = if source.identity.trim().is_empty() {
-        "identity is blank".to_owned()
-    } else {
-        format!("sha256 {}", source.hash_problem()?)
-    };
-    Some(format!("partial result sources[{index}] ({:.200}): {problem}", source.identity))
+    source.identity.trim().is_empty().then(|| format!("partial result sources[{index}]: identity is blank"))
 }
 
 impl PartialResultDraft {
-    fn validate(&self, source_required: bool) -> StoreResult<()> {
-        let min_sources = usize::from(source_required);
+    fn validate(&self) -> StoreResult<()> {
         let refusal = if self.summary.trim().is_empty() || self.evidence.trim().is_empty() {
             Some(SUMMARY_AND_EVIDENCE_REQUIRED.to_owned())
-        } else if !(min_sources..=MAX_PARTIAL_RESULT_SOURCES).contains(&self.sources.len()) {
-            Some(source_count_refusal(self.sources.len(), min_sources))
+        } else if self.sources.len() > MAX_PARTIAL_RESULT_SOURCES {
+            Some(source_count_refusal(self.sources.len()))
         } else if self.limitations.iter().any(|value| value.trim().is_empty()) {
             Some(LIMITATION_BLANK.to_owned())
         } else if let Some(refusal) = self.sources.iter().enumerate()
@@ -135,46 +122,8 @@ impl PartialResultDraft {
 
 const PARTIAL_VERSIONS_START_AT_ONE: &str = "partial result versions start at 1";
 
-const PARTIAL_NO_WORKER_PUBLICATION: &str =
-    "No worker publication exists for this attempt; there is no version=0 to read.";
-const PARTIAL_ONLY_WHILE_CURRENT: &str =
-    "Publish reconciled evidence only if this exact bound attempt is still current and active.";
-const PARTIAL_WORKER_RANGE_EXHAUSTED: &str =
-    "This attempt's worker publication range is exhausted; no new version can be appended.";
-
 fn exact_partial_result_lookup(assignment_id: AssignmentId, attempt_id: AttemptId, version: u32) -> String {
     format!("agent_task/partial_result with assignment_id={assignment_id}, attempt_id={attempt_id}, version={version}")
-}
-
-fn partial_version_conflict(
-    assignment_id: AssignmentId,
-    attempt_id: AttemptId,
-    expected_version: u32,
-    current_version: u32,
-) -> String {
-    let mut message = format!(
-        "partial result version conflict on assignment_id={assignment_id}, attempt_id={attempt_id}: expected {expected_version}, current worker version {current_version}."
-    );
-    if current_version == 0 {
-        message.push(' ');
-        message.push_str(PARTIAL_NO_WORKER_PUBLICATION);
-    } else {
-        let lookup = exact_partial_result_lookup(assignment_id, attempt_id, current_version);
-        message.push_str(&format!(" Read {lookup} and reconcile the draft with the retained publication."));
-    }
-    if expected_version >= HOST_PARTIAL_VERSION_BASE {
-        let first_host_version = HOST_PARTIAL_VERSION_BASE + 1;
-        message.push_str(&format!(
-            " Version {HOST_PARTIAL_VERSION_BASE} is reserved; host checkpoints numbered from {first_host_version} are not worker versions."
-        ));
-    }
-    if current_version + 1 < HOST_PARTIAL_VERSION_BASE {
-        message.push_str(&format!(" {PARTIAL_ONLY_WHILE_CURRENT} Use expected_version={current_version}, never a host checkpoint version."));
-    } else {
-        message.push(' ');
-        message.push_str(PARTIAL_WORKER_RANGE_EXHAUSTED);
-    }
-    message
 }
 
 fn provisional_partial_result_notice(
@@ -187,19 +136,16 @@ fn provisional_partial_result_notice(
 }
 
 impl LocalAgentTaskStore {
-    /// Compare-and-append under the existing writer lock. An identical replay
-    /// of the immediately committed version is idempotent, including lost replies.
-    /// `InvalidAssignment` is a draft or version refusal before any write. The
-    /// sequence compared with `expected_version` is the worker's own range
-    /// (versions below `HOST_PARTIAL_VERSION_BASE`); host rows never enter it.
+    /// Appends under the existing writer lock, numbered after the worker's own last version.
+    /// Publishing the newest one again returns it, so a retry after a lost reply adds nothing.
+    /// `InvalidAssignment` is a draft refusal before any write.
     pub async fn publish_agent_partial_result(
         &self,
         root_session_id: String,
         attempt_id: AttemptId,
-        expected_version: u32,
         draft: PartialResultDraft,
     ) -> StoreResult<AgentPartialResult> {
-        draft.validate(/*source_required*/ true)?;
+        draft.validate()?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let attempt = load_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
@@ -209,19 +155,10 @@ impl LocalAgentTaskStore {
         ).bind(attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
             .fetch_optional(&mut *transaction).await?
             .map(|row| checked_partial(&assignment, attempt_id, row)).transpose()?;
-        let current_version = latest.as_ref().map_or(0, |result| result.version);
-        if current_version != expected_version {
-            if let Some(latest) = latest
-                && Some(latest.version) == expected_version.checked_add(1)
-                && latest.result == draft
-            {
-                return Ok(latest);
-            }
-            return Err(StoreError::InvalidAssignment(partial_version_conflict(
-                assignment.assignment_id, attempt_id, expected_version, current_version,
-            )));
+        if let Some(latest) = &latest && latest.result == draft {
+            return Ok(latest.clone());
         }
-        let version = expected_version.checked_add(1).ok_or_else(version_exhausted)?;
+        let version = latest.map_or(0, |result| result.version) + 1;
         if version >= HOST_PARTIAL_VERSION_BASE {
             return Err(version_exhausted());
         }
@@ -235,27 +172,17 @@ impl LocalAgentTaskStore {
             draft,
         )
         .await?;
-        let observation = append_observation_tx(
+        append_observation_tx(
             &mut transaction, &assignment, attempt_id, ObservationKind::PartialResult,
             provisional_partial_result_notice(version, assignment.assignment_id, attempt_id),
         ).await?;
-        sqlx::query(
-            "INSERT INTO partial_result_wake_publications (attempt_id, version, wake_event_id)
-             VALUES (?, ?, ?)",
-        )
-        .bind(attempt_id.to_string())
-        .bind(i64::from(version))
-        .bind(observation.wake_event_id.to_string())
-        .execute(&mut *transaction)
-        .await?;
         transaction.commit().await?;
         self.notify_wake_waiters();
         Ok(result)
     }
 
     /// Host-synthesized periodic checkpoint. It is numbered after
-    /// `HOST_PARTIAL_VERSION_BASE`, so it never advances the `expected_version`
-    /// a worker holds, and it is written only while the attempt has no worker
+    /// `HOST_PARTIAL_VERSION_BASE` and written only while the attempt has no worker
     /// row: `Ok(None)` means the worker publishes for itself and nothing was
     /// written. The check and the append share one writer-locked transaction.
     pub async fn publish_host_partial_result(
@@ -264,8 +191,7 @@ impl LocalAgentTaskStore {
         attempt_id: AttemptId,
         draft: PartialResultDraft,
     ) -> StoreResult<Option<AgentPartialResult>> {
-        // A host checkpoint still records its generation when no tool has run.
-        draft.validate(/*source_required*/ false)?;
+        draft.validate()?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let attempt = require_active_current_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
@@ -329,64 +255,6 @@ impl LocalAgentTaskStore {
         record_actor_progress_tx(transaction, assignment.assignment_id, attempt_id, result.created_at)
             .await?;
         Ok(result)
-    }
-
-    /// Bind successful retrieval to the exact actionable publication, not to
-    /// the stream tail or latest attempt. Journal-only rows have no wake to acknowledge.
-    pub async fn record_partial_result_consumption(
-        &self,
-        root_session_id: &str,
-        consuming_agent_path: &str,
-        results: &[AgentPartialResult],
-    ) -> StoreResult<()> {
-        let publications = results.iter()
-            .filter(|result| result.version < HOST_PARTIAL_VERSION_BASE)
-            .map(|result| (result.assignment_id, result.attempt_id, result.version))
-            .collect::<Vec<_>>();
-        if publications.is_empty() {
-            return Ok(());
-        }
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO partial_result_wake_consumptions (consuming_agent_path, wake_event_id)
-             SELECT ?, p.wake_event_id
-             FROM json_each(?) AS acquired
-             JOIN partial_result_wake_publications p
-               ON p.attempt_id = json_extract(acquired.value, '$[1]')
-               AND p.version = json_extract(acquired.value, '$[2]')
-             JOIN observations o ON o.wake_event_id = p.wake_event_id
-               AND o.attempt_id = p.attempt_id
-             WHERE o.root_session_id = ? AND o.assignment_id = json_extract(acquired.value, '$[0]')
-             ON CONFLICT(consuming_agent_path, wake_event_id) DO NOTHING",
-        )
-        .bind(consuming_agent_path)
-        .bind(encode(&publications)?)
-        .bind(root_session_id)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-
-    /// Check only the wake identities in the bounded page the consumer read.
-    pub async fn consumed_partial_result_wakes(
-        &self,
-        consuming_agent_path: &str,
-        event_ids: &[WakeEventId],
-    ) -> StoreResult<HashSet<WakeEventId>> {
-        let ids = event_ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-        sqlx::query_scalar::<_, String>(
-            "SELECT wake_event_id FROM partial_result_wake_consumptions
-             WHERE consuming_agent_path = ?
-               AND wake_event_id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(consuming_agent_path)
-        .bind(encode(&ids)?)
-        .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|value| parse_persisted_id(value, "partial_result_wake_consumptions.wake_event_id"))
-        .collect()
     }
 
     /// Read the latest or an exact immutable version, including historical

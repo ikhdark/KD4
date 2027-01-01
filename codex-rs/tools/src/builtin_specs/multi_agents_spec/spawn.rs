@@ -1,4 +1,5 @@
-//! Owns the spec of the tool that starts an agent.
+//! Owns the spec of the tool that starts an agent. Audit policy belongs to the base instructions,
+//! and assignment guidance to protocol/src/agent_execution_guidance.rs.
 
 use std::collections::BTreeMap;
 
@@ -13,28 +14,22 @@ use serde_json::Value;
 const SPAWN_AGENT_COMMON: &str = concat!(
     r#"Root only. Starts a worker in the shared checkout; follow the delegation policy. task_name "task_3" creates `/root/task_3`, and either name addresses it. "#,
     "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
-    "Check worker eligibility in the latest <tool_search_sources> before assigning tool-dependent work. ",
+    "Workers cannot use external tools. ",
     "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
     "Model and reasoning effort are inherited, and the root's current service tier always applies; name no role, model, effort or tier.\n",
-    "Edits need a nonempty write_scope; the host records every change in it. ",
+    "Edits need a write_scope; the host records every change in it. Without one the work is read-only and must stay free of writes, including indirect ones. ",
     "Never infer write authority from natural-language instructions. ",
-    "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
     "Write each criterion as an observable result and ask for raw evidence and exact inputs. ",
     "Reported results do not replace verification at the affected consumer.\n",
-    "A worker that has to wait for its dependencies or for a free slot is queued, and the host starts it. ",
+    "A worker that has to wait for its dependencies, for an earlier writer of the same file or for a free slot is queued, and the host starts it. ",
     "So spawn dependent work together with what it depends on, and do not count slots. ",
-    "Do not spawn a queued worker again: wait can target it, interrupt withdraws it, and a message reports it if it cannot start. It is dropped if this turn ends first.\n",
+    "For a queued worker, wait can target it, interrupt withdraws it, and a message reports it if it cannot start. It is dropped if this turn ends first.\n",
     r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"fix","text":"<observable result>"}]}}}"#,
 );
 const SPAWN_AGENT_BATCH: &str = concat!(
     "\nFor several workers pass arguments.assignments, an array of these argument objects without the operation wrapper. ",
     "Results come in input order as spawned or queued with result, or failed with tool_failure. ",
-    "A refusal does not undo its siblings: never replay the batch or relaunch a success, and reconcile an uncertain attempt before a retry.\n",
-);
-const SPAWN_AGENT_SINGLE: &str = concat!(
-    "\nMatching spawn hooks require one direct call per assignment. ",
-    "For several workers, use the single-assignment form above in separate calls with no assignments array. ",
-    "Reconcile each outcome and do not relaunch a success.\n",
+    "A refusal does not undo its siblings. A repeated spawn with the same contract returns the worker that it started.\n",
 );
 const SPAWN_AGENT_HANDOFF: &str = concat!(
     "The host delivers each worker's terminal outcome to you; one that did not complete may carry only the receipt's summary, blockers and next_action. ",
@@ -46,27 +41,22 @@ const SPAWN_TASK_NAME: &str =
 const SPAWN_ASSIGNMENTS: &str =
     "Independent ready spawns, each with its own task_name and assignment. Use distinct task names.";
 const SPAWN_RACE: &str =
-    "True when the assignments are rival answers to one question: the first worker to complete stops the others. Rivals that edit files need a cwd each.";
+    "True when the assignments are rival answers to one question: the first worker to complete stops the others. Without cwd each rival that edits files gets its own checkout, and its changes come back as a patch.";
 const SPAWN_CWD: &str =
     "Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the parent's cwd. This does not add workspace roots or broaden inherited permissions.";
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SpawnAgentToolOptions {
-    pub single_assignment_only: bool,
-}
-
-pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
+pub fn create_spawn_agent_tool_v2() -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "spawn_agent".to_string(),
-        description: spawn_agent_tool_description_v2(options.single_assignment_only),
+        description: format!("{SPAWN_AGENT_COMMON}{SPAWN_AGENT_BATCH}{SPAWN_AGENT_HANDOFF}"),
         strict: false,
         defer_loading: None,
-        parameters: spawn_agent_input_schema_v2(options.single_assignment_only),
+        parameters: spawn_agent_input_schema_v2(),
         output_schema: Some(spawn_agent_output_schema_v2().into()),
     })
 }
 
-fn spawn_agent_input_schema_v2(single_assignment_only: bool) -> JsonSchema {
+fn spawn_agent_input_schema_v2() -> JsonSchema {
     let mut properties = spawn_agent_common_properties_v2();
     properties.insert(
         "task_name".to_string(),
@@ -82,9 +72,6 @@ fn spawn_agent_input_schema_v2(single_assignment_only: bool) -> JsonSchema {
         Some(vec!["task_name".into(), "assignment".into()]),
         Some(false.into()),
     );
-    if single_assignment_only {
-        return single;
-    }
     let batch = JsonSchema::object(
         BTreeMap::from([("race".into(), JsonSchema::switch(crate::SwitchNeed::Action, Some(SPAWN_RACE.into()))), (
             "assignments".into(),
@@ -119,17 +106,6 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
     ])
 }
 
-// Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
-// and assignment guidance belongs to protocol/src/agent_execution_guidance.rs.
-fn spawn_agent_tool_description_v2(single_assignment_only: bool) -> String {
-    let form = if single_assignment_only {
-        SPAWN_AGENT_SINGLE
-    } else {
-        SPAWN_AGENT_BATCH
-    };
-    format!("{SPAWN_AGENT_COMMON}{form}{SPAWN_AGENT_HANDOFF}")
-}
-
 pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2() -> Value {
     let integration_plan = json!({
         "type": "string",
@@ -155,6 +131,8 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
             "attempt_id": {"type": "string"},
             "integration_plan": integration_plan,
             "coverage_id": {"type": "string"},
+            "takes_over": {"type": "string"},
+            "already_started": {"type": "boolean"},
             "overlap_warnings": {
                 "type": "array",
                 "items": {
@@ -199,7 +177,8 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
                 },
                 "required": ["task_name", "waiting_for", "coverage_id"],
                 "additionalProperties": false
-            }
+            },
+            "hook_feedback": {"type": "string"}
         },
         "required": ["status", "result"],
         "additionalProperties": false
@@ -220,7 +199,8 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
                                     "type": "object",
                                     "properties": {
                                         "status": {"const": "spawned"},
-                                        "result": {"$ref": "#/oneOf/0"}
+                                        "result": {"$ref": "#/oneOf/0"},
+                                        "hook_feedback": {"type": "string"}
                                     },
                                     "required": ["status", "result"],
                                     "additionalProperties": false

@@ -5,8 +5,7 @@ use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use serde::Deserialize;
 use serde::Serialize;
-use sha2::Digest;
-use sha2::Sha256;
+use serde::de::IgnoredAny;
 
 use super::PlanSamplingRevision;
 use super::inventory::InventoryUpdate;
@@ -14,23 +13,19 @@ use super::scope::PlanScopeInputs;
 use super::step_graph::AddedStep;
 use super::step_graph::StepRef;
 use super::withdrawal::WithdrawnWork;
+use crate::plan_store::INVENTORY_ID_PREFIX;
+use crate::plan_store::PlanLineage;
 use crate::plan_store::PlanState;
 use crate::plan_store::same_steps;
 
-const PROPOSAL_SEPARATE_FROM_WITHDRAWAL: &str =
-    "register proposal inventory separately from a withdrawal; no changes were made";
-const INVENTORY_SEPARATE_FROM_RESOLVE: &str =
-    "inventory reconciliation is separate from checklist resolve; no changes were made";
-const RESOLVE_ONLY_FIELDS: &str =
-    "resolve-only cannot edit the explanation; no changes were made";
-const ADDED_SEPARATE_FROM_WITHDRAWAL: &str =
-    "send add and withdrawn in separate calls; no changes were made";
+const PLAN_STATES_EVERY_ROW: &str =
+    "plan states every row with its status, so add and set have no place beside it; no changes were made";
 const BLOCK_NEEDS_REASON: &str =
     "status blocked needs a reason that names what is missing (nonblank, up to 2048 bytes); no changes were made";
 const DIFFERENT_STEP_IDS: &str =
     "step_id and id name different steps in one set entry; send one of them; no changes were made";
-const ONE_PLAN_FORM: &str =
-    "provide exactly one of plan, add, set or inventory, or without them withdrawn, or resolve with the current expected_revision; no changes were made";
+const NOTHING_TO_CHANGE: &str =
+    "provide plan, add, set, inventory, withdrawn or explanation; no changes were made";
 
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "SubmittedStatusUpdate")]
@@ -78,27 +73,30 @@ impl TryFrom<SubmittedStatusUpdate> for PlanStatusUpdate {
     }
 }
 
-/// One checklist action, a withdrawal, or explicit resolution against the current stored checklist.
+/// What to change in the stored checklist. Everything given is applied in one update.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanToolArgs {
     pub(super) explanation: Option<String>,
+    /// Shows that indexes were read in the current checklist. Steps named by ID need no proof.
     pub(super) expected_revision: Option<String>,
     #[serde(skip)]
     pub sampling_revision: Option<PlanSamplingRevision>,
-    #[serde(skip)]
-    pub(super) closure_scope: Option<(String, u64, u64)>,
     pub plan: Option<Vec<PlanStepArg>>,
     pub add: Option<Vec<AddedStep>>,
     pub set: Option<Vec<PlanStatusUpdate>>,
     pub inventory: Option<InventoryUpdate>,
     pub withdrawn: Option<WithdrawnWork>,
-    #[serde(default)]
-    pub(super) resolve: Vec<String>,
+    /// Earlier versions closed the first text of a renamed step by hand. It closes with its steps.
+    #[serde(rename = "resolve")]
+    _resolve: Option<IgnoredAny>,
     #[serde(skip)]
     pub scope_inputs: Option<PlanScopeInputs>,
     #[serde(skip)]
     pub anchor_work_input: bool,
+    /// The withdrawal named only workers, which have been ended.
+    #[serde(skip)]
+    only_ended_workers: bool,
 }
 
 /// A submitted checklist step. `continues` names step IDs from the previous
@@ -126,79 +124,50 @@ impl PlanStepArg {
 }
 
 impl PlanToolArgs {
-    pub fn requested_resolve(&self) -> &[String] {
-        &self.resolve
-    }
-
-    pub(in crate::plan_store) fn primary_action_count(&self) -> usize {
-        usize::from(self.plan.is_some())
-            + usize::from(self.add.is_some())
-            + usize::from(self.set.is_some())
-            + usize::from(self.inventory.is_some())
-    }
-
     pub fn validate_operation(&self) -> Result<(), String> {
-        match self.primary_action_count() {
-            1 if self.inventory.is_some() && !self.resolve.is_empty() => {
-                Err(INVENTORY_SEPARATE_FROM_RESOLVE.into())
-            }
-            1 if self.withdrawn.is_some() && self.inventory.as_ref().is_some_and(|i| i.proposal.is_some()) => {
-                Err(PROPOSAL_SEPARATE_FROM_WITHDRAWAL.into())
-            }
-            1 if self.withdrawn.is_some() && self.add.is_some() => Err(ADDED_SEPARATE_FROM_WITHDRAWAL.into()),
-            1 => Ok(()),
-            0 if self.withdrawn.is_some() => Ok(()),
-            0 if !self.resolve.is_empty() => {
-                if self.explanation.is_some() {
-                    return Err(RESOLVE_ONLY_FIELDS.into());
-                }
-                Ok(())
-            }
-            _ => Err(ONE_PLAN_FORM.into()),
+        if self.plan.is_some() && (self.add.is_some() || self.set.is_some()) {
+            return Err(PLAN_STATES_EVERY_ROW.into());
+        }
+        let changes = self.plan.is_some() || self.add.is_some() || self.set.is_some()
+            || self.inventory.is_some() || self.withdrawn.is_some()
+            || self.explanation.is_some() || self._resolve.is_some() || self.only_ended_workers;
+        if changes { Ok(()) } else { Err(NOTHING_TO_CHANGE.into()) }
+    }
+
+    /// Adds rows to a new checklist for work that the caller's own rows do not cover.
+    pub fn append_steps(&mut self, steps: Vec<String>) {
+        if let Some(plan) = &mut self.plan {
+            plan.extend(steps.iter().map(|step| PlanStepArg::kept(step, StepStatus::Pending)));
         }
     }
 
-    pub fn bind_closure_scope(&mut self, turn_id: &str, intent_epoch: u64, mutation_revision: u64) {
-        self.closure_scope = Some((turn_id.to_owned(), intent_epoch, mutation_revision));
+    /// Takes the workers' rows out of a withdrawal and names their assignments. Ending a worker
+    /// closes its row, so the caller does that first.
+    pub fn take_withdrawn_workers(
+        &mut self,
+        lineage: &PlanLineage,
+        sender_thread_id: &str,
+    ) -> Vec<codex_agent_task_store::AssignmentId> {
+        let Some(work) = &mut self.withdrawn else { return Vec::new() };
+        let workers = lineage.open_spawn_bindings(sender_thread_id)
+            .filter(|(id, _)| work.step_ids.iter()
+                .any(|named| named.strip_prefix(INVENTORY_ID_PREFIX).unwrap_or(named) == *id))
+            .map(|(id, binding)| (id.to_owned(), binding.assignment_id))
+            .collect::<Vec<_>>();
+        work.step_ids.retain(|named| {
+            let named = named.strip_prefix(INVENTORY_ID_PREFIX).unwrap_or(named);
+            !workers.iter().any(|(id, _)| id == named)
+        });
+        if !workers.is_empty() && work.step_ids.is_empty() {
+            self.withdrawn = None;
+            self.only_ended_workers = true;
+        }
+        workers.into_iter().map(|(_, assignment)| assignment).collect()
     }
 
-    /// The words that this call attributes to the user.
+    /// The words that this call attributes to the user, if it quotes any.
     pub fn quoted_words(&self) -> Option<&str> {
-        self.withdrawn.as_ref().map(|work| work.user_words.as_str())
-            .or_else(|| Some(self.inventory.as_ref()?.proposal.as_ref()?.user_words.as_str()))
-    }
-
-    /// Only exact, identity-addressed completion is eligible. Explanation is
-    /// bound as payload, never used to identify scope or authorize completion.
-    pub(in crate::plan_store) fn closure_fingerprint(&self, current: &PlanState) -> Option<[u8; 32]> {
-        let expected_revision = self.expected_revision.as_ref()?;
-        let scope = self.closure_scope.as_ref()?;
-        let plan = current.plan.as_ref()?;
-        if self.withdrawn.is_some() {
-            return None;
-        }
-        match (&self.plan, &self.inventory) {
-            (Some(steps), None) if !self.resolve.is_empty()
-                && steps.len() == plan.plan.len()
-                && steps.iter().zip(&plan.plan).all(|(requested, prior)| {
-                    requested.status == StepStatus::Completed
-                        && requested.step == prior.step
-                        && requested.continues.len() == 1
-                        && requested.continues[0] == current.lineage.step_id(&prior.step)
-                }) => {}
-            (None, None) if self.primary_action_count() == 0 && !self.resolve.is_empty() => {}
-            (None, Some(inventory)) if !inventory.adds_requirements()
-                && !inventory.dispositions.is_empty()
-                && inventory.dispositions.iter().all(|row| {
-                    row.status.closes()
-                }) => {}
-            _ => return None,
-        }
-        let binding = serde_json::to_vec(&(
-            expected_revision, scope, &self.plan, &self.resolve, &self.inventory,
-            &self.explanation,
-        )).ok()?;
-        Some(Sha256::digest(binding).into())
+        self.withdrawn.as_ref()?.user_words.as_deref()
     }
 
     pub(in crate::plan_store) fn needs_scope_inputs(&self, current: &PlanState) -> bool {

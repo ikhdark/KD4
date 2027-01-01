@@ -97,7 +97,7 @@ impl RepoScope {
     }
 }
 
-pub(crate) fn normalize_declared_scopes(repo_root: &Path, scopes: &[DeclaredScope]) -> StoreResult<Vec<RepoScope>> {
+pub fn normalize_declared_scopes(repo_root: &Path, scopes: &[DeclaredScope]) -> StoreResult<Vec<RepoScope>> {
     let resolved = scopes.iter().map(|scope| scope.resolve(repo_root)).collect::<Vec<_>>();
     normalize_repo_scopes(repo_root, &resolved)
 }

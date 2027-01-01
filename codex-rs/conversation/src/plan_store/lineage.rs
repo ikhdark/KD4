@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use serde::Serialize;
 use std::sync::Arc;
 use super::inventory::InventoryItem;
+use super::later_messages::LaterMessages;
+use super::later_messages::is_closed;
 use super::step_graph::StepDetails;
 use super::withdrawal::Withdrawal;
 use super::WithdrawalOrder;
@@ -40,7 +42,6 @@ pub struct RemainingRequirements<'a> {
 pub(super) struct RemainingRow<'a> {
     pub(super) id: &'a str,
     pub(super) text: &'a str,
-    pub(super) status: Option<StepStatus>,
     pub(super) operation: RemainingOperation,
 }
 
@@ -112,11 +113,6 @@ impl PlanLineage {
         self.step_identities.get(&id).cloned().unwrap_or(id)
     }
 
-    /// Whether a step's status or requirements changed after the step was added.
-    pub(super) fn step_changed(&self, step_id: &str) -> bool {
-        self.step_revisions.contains_key(step_id)
-    }
-
     /// Nontrivial scope not already carried by display rows or accepted inputs.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
         self.unrepresented_requirements(plan)
@@ -126,10 +122,15 @@ impl PlanLineage {
 
     /// Routes stay beside the text, never in durable scope or completion state.
     pub fn remaining_requirement_view<'a>(&'a self, plan: &UpdatePlanArgs) -> RemainingRequirements<'a> {
-        let (text, operations) = self.unrepresented_requirements(plan)
-            .map(|row| ((row.id, row.text), (row.id, row.operation)))
-            .unzip();
-        RemainingRequirements { text, operations }
+        let mut view = RemainingRequirements { text: BTreeMap::new(), operations: BTreeMap::new() };
+        for row in self.unrepresented_requirements(plan) {
+            view.text.insert(row.id, row.text);
+            // What steps carry closes with them, so it asks for nothing.
+            if row.operation.next_operation != NextOperation::Resolve {
+                view.operations.insert(row.id, row.operation);
+            }
+        }
+        view
     }
 
     /// Open obligations that no checklist row shows. Every consumer projects
@@ -155,7 +156,6 @@ impl PlanLineage {
             Some(RemainingRow {
                 id,
                 text: &requirement.text,
-                status: Some(requirement.status),
                 operation: RemainingOperation {
                     next_operation,
                     unfinished_descendants: descendants.map_or(0, |steps| steps.unfinished),
@@ -164,7 +164,6 @@ impl PlanLineage {
         }).chain(self.lineage_gap.then_some(RemainingRow {
             id: PLAN_LINEAGE_GAP_ID,
             text: PLAN_LINEAGE_GAP_TEXT,
-            status: None,
             operation: RemainingOperation {
                 next_operation: NextOperation::RecoverHistory,
                 unfinished_descendants: 0,
@@ -329,39 +328,32 @@ impl PlanLineage {
     pub(super) fn update_statuses(&mut self, plan: &UpdatePlanArgs) {
         // Aggregate actual edges once, rather than scanning every step for
         // every historical requirement (including no-longer-active history).
-        let mut states = HashMap::<String, (bool, bool, bool, bool)>::new();
+        let mut states = HashMap::<String, (bool, bool)>::new();
         for step in &plan.plan {
             let step_id = self.step_id(&step.step);
             for id in self.step_requirements.get(&step_id).into_iter().flatten() {
-                let Some(requirement) = self.requirements.get(id).filter(|r| r.inventory.is_none() && !r.is_input(id)) else {
+                if self.requirements.get(id).is_none_or(|r| r.inventory.is_some() || r.is_input(id)) {
                     continue;
-                };
+                }
                 let state = states
                     .entry(id.clone())
-                    .or_insert((true, false, true, false));
+                    .or_insert((true, false));
                 state.0 &= step.status == StepStatus::Completed;
-                state.1 |= step.status == StepStatus::InProgress;
-                state.2 &= step.step == requirement.text;
-                state.3 |= step.status == StepStatus::Completed && step.step != requirement.text;
+                state.1 |= step.status != StepStatus::Pending;
             }
         }
-        for (id, (completed, in_progress, same_text, renamed_completion)) in states {
-            if !completed {
-                self.resolved_requirements.remove(&id);
-            }
+        for (id, (completed, begun)) in states {
             #[expect(
                 clippy::expect_used,
                 reason = "states contains only existing requirements; the map is unchanged while aggregating"
             )]
             let requirement = self.requirements.get_mut(&id).expect("known requirement");
             requirement.status =
-                // A completed obligation stays completed across a completed
-                // continuation, even when the checklist text changes. Pending
-                // descendants still reopen it and unresolved renames still need resolve.
-                if completed && (same_text || requirement.status == StepStatus::Completed
-                    || self.resolved_requirements.contains(&id)) {
+                // The caller said which steps carry it on. When all of those are done, so is it,
+                // whatever text they have now. An unfinished one reopens it.
+                if completed {
                     StepStatus::Completed
-                } else if in_progress || renamed_completion {
+                } else if begun {
                     StepStatus::InProgress
                 } else {
                     StepStatus::Pending
@@ -407,6 +399,7 @@ pub struct PlanLineage {
     pub(super) step_requirements: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) step_identities: BTreeMap<String, String>,
+    /// Closed by hand in earlier versions. Kept so that old plans still read and hash the same.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) resolved_requirements: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -461,6 +454,7 @@ pub struct RestoredPlanLineage {
     pub(super) lineage: Arc<PlanLineage>,
     pub(super) history_head: Option<String>,
     pub(super) withdrawal_order: Arc<WithdrawalOrder>,
+    pub(super) later_messages: LaterMessages,
 }
 
 impl RestoredPlanLineage {
@@ -471,7 +465,12 @@ impl RestoredPlanLineage {
     pub fn with_gap(plan: Option<&UpdatePlanArgs>) -> Self {
         let mut lineage = PlanLineage::default().reconcile_restored(plan);
         lineage.lineage_gap = true;
-        Self { lineage: Arc::new(lineage), history_head: None, withdrawal_order: Default::default() }
+        let later_messages = if plan.is_some_and(|plan| !is_closed(plan, Some(&lineage))) {
+            LaterMessages::default().incomplete()
+        } else {
+            LaterMessages::default()
+        };
+        Self { lineage: Arc::new(lineage), history_head: None, withdrawal_order: Default::default(), later_messages }
     }
 }
 

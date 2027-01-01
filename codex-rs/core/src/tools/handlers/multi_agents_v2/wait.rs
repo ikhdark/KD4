@@ -1,9 +1,6 @@
 //! Own the paired wait lifecycle: open the wait, publish its start, run it and close the published item.
 
 use super::*;
-use crate::agent::control::completion::CompletionReason;
-use codex_tools::builtin_specs::WAIT_MAINTENANCE_INTERVAL_MS;
-use codex_tools::builtin_specs::validate_wait_timeout_ms;
 use codex_tools::builtin_specs::wait_agent_tool;
 use codex_tools::ToolSpec;
 use serde_json::json;
@@ -11,47 +8,26 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-mod activity;
 mod arguments;
 mod authority;
-mod backlog;
-mod consumer;
-mod continuation;
-mod cursor;
-mod deltas;
-mod delivery;
-mod dependencies;
-mod folds;
-mod mailbox;
-mod maintenance;
-mod mode;
 mod open_wait;
-mod owner_state;
-mod progress;
-mod progress_metrics;
-mod queued_targets;
 mod receipt_batch;
 mod receivers;
-mod report;
 mod result;
 mod result_mail;
-mod selected_targets;
-mod stalled;
-mod wake_pages;
+mod root_wait;
+mod stall;
+mod worker_wait;
 
-use activity::AgentWaitInput;
-use activity::deadline_elapsed;
-use activity::earliest_deadline;
-use activity::wait_until_deadline;
 use arguments::WaitArgs;
-use mode::run_selected_mode;
-use open_wait::EndedWait;
+use open_wait::AgentWaitInput;
 use open_wait::OpenWait;
+use open_wait::earliest_deadline;
 use receivers::WaitReceivers;
 use receivers::annotate_wait_receivers;
-pub(crate) use result::WaitAgentResult;
-use result::unopened_wait_result;
 
+/// Every known way for a wait of the root to become pointless ends it. This is for an unknown one.
+const ROOT_WAIT_CEILING: Duration = Duration::from_secs(60 * 60);
 const WAIT_TRACE_TARGET: &str = module_path!();
 
 #[derive(Default)]
@@ -103,79 +79,33 @@ impl Handler {
         let turn = Arc::clone(&step_context.turn);
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
-        args.validate()?;
-        let explicit_timeout_ms = validate_wait_timeout_ms(args.timeout_ms)?;
-        let maintenance_interval = Duration::from_millis(WAIT_MAINTENANCE_INTERVAL_MS);
-
-        let wait_started = Instant::now();
+        let worker = turn.session_source.is_non_root_agent();
+        let turn_state = session
+            .input_queue
+            .turn_state_for_sub_id(&session.active_turn, &turn.sub_id)
+            .await;
+        let (receiver, _) = session
+            .input_queue
+            .subscribe_agent_activity(turn_state.as_deref())
+            .await;
         let deadline = earliest_deadline(
-            explicit_timeout_ms
-                .map(|timeout_ms| wait_started + Duration::from_millis(timeout_ms as u64)),
+            (!worker).then(|| Instant::now() + ROOT_WAIT_CEILING),
             crate::unified_exec::nested_poll_bound(source.nested_deadline()),
         );
-        let unopened = |reason| unopened_wait_result(&turn, &args, wait_started, reason);
-        let interrupted = || {
-            if deadline.is_some() && (cancellation_token.is_cancelled() || deadline_elapsed(deadline)) {
-                let reason = if cancellation_token.is_cancelled() {
-                    CompletionReason::Cancelled
-                } else {
-                    CompletionReason::TimedOut
-                };
-                Some(unopened(reason))
-            } else {
-                None
-            }
-        };
-        let setup = async {
-            let turn_state = session
-                .input_queue
-                .turn_state_for_sub_id(&session.active_turn, &turn.sub_id)
-                .await;
-            let (activity_rx, _) = session
-                .input_queue
-                .subscribe_agent_activity(turn_state.as_deref())
-                .await;
-            (turn_state, activity_rx)
-        };
-        let (turn_state, activity_rx) = if deadline.is_some() {
-            tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => return unopened(CompletionReason::Cancelled).map(boxed_tool_output),
-                _ = wait_until_deadline(deadline) => return unopened(CompletionReason::TimedOut).map(boxed_tool_output),
-                input = setup => input,
-            }
-        } else {
-            setup.await
-        };
-
-        // Preserve the maintenance clock for a wait with no absolute bound.
-        let wait_started = if deadline.is_none() {
-            Instant::now()
-        } else {
-            wait_started
-        };
         let mut open = OpenWait {
             session: &session,
             turn: &turn,
             cancellation_token: &cancellation_token,
             deadline,
-            wait_started,
             input: AgentWaitInput {
                 session: &session,
                 turn_state: turn_state.as_deref(),
-                receiver: activity_rx,
+                receiver,
             },
-            previous_delivery: None,
-            nudged_assignment_ids: Vec::new(),
         };
-        if let Some(result) = interrupted() {
-            return result.map(boxed_tool_output);
-        }
         let observation = codex_protocol::timing::observations::Span::start_queued(
             "agent_wait", &session.thread_id.to_string(), &turn.sub_id, &call_id,
-            json!({"explicit_targets":args.targets.is_some(), "selected_continuation":args.continuation.is_some(),
-                "dependencies_only":args.dependencies_only}));
-
+            json!({"explicit_targets": !args.targets().is_empty()}));
         // Once admitted, finish this paired lifecycle publication. It cannot
         // be dropped safely between the rollout append and live delivery.
         session
@@ -194,28 +124,17 @@ impl Handler {
             .await;
 
         // Close the published item on ordinary validation, store and cancellation errors.
-        let mut result: Result<WaitAgentResult, FunctionCallError> = async {
-            if let Some(result) = interrupted() {
-                return result;
-            }
-            run_selected_mode(
-                &mut open,
-                &args,
-                &call_id,
-                maintenance_interval,
-                explicit_timeout_ms.is_some(),
-            )
-            .await
-            .or_else(EndedWait::into_result)
-        }
-        .await;
+        let mut result = if worker {
+            worker_wait::wait_for_root(&mut open).await
+        } else {
+            session.services.agent_control.start_upkeep(&session, &turn);
+            root_wait::wait_for_workers(&mut open, &args, &call_id).await
+        };
 
         let mut receivers = WaitReceivers::default();
         if let Ok(result) = &mut result {
-            open.report_sent_nudges(result);
             receivers = annotate_wait_receivers(&session, result, deadline, &cancellation_token).await;
         }
-
         observation.finish(if result.is_ok() {"returned"} else {"failed"},
             json!({"receiver_thread_ids":receivers.thread_ids,
                 "receiver_enrichment_incomplete":receivers.enrichment_incomplete,

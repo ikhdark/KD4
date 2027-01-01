@@ -3,7 +3,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AgentTaskBinding;
@@ -29,11 +28,7 @@ const PREDECESSOR: &str = "predecessor";
 const REVIEW_OF: &str = "review_of";
 const MAX_LISTED_FILES: usize = 60;
 /// Of one free text, in the complete and in the reduced form.
-const TEXT_LIMITS: [usize; 2] = [4_000, 600];
-/// How long a stopped worker may take to end its turn.
-const STOP_LIMIT: Duration = Duration::from_secs(30);
-const PREDECESSOR_STILL_RUNNING: &str =
-    "The worker was told to stop, but its turn has not ended, so no second worker was started on the same files. Spawn the same assignment again once it has stopped.";
+pub(super) const TEXT_LIMITS: [usize; 2] = [4_000, 600];
 
 pub(super) fn taken_over_by(task_name: &str) -> String {
     format!("taken over by {task_name}")
@@ -58,7 +53,13 @@ impl RelatedWork {
         }
     }
 
+    /// The worker whose work is continued.
+    pub(super) fn predecessor(&self) -> Option<String> {
+        self.agent.clone().filter(|_| !self.relation.is_review())
+    }
+
     /// Ends the attempt that is being taken over. Afterwards only the new worker owns the work.
+    /// A worker that still runs is taken over from the queue, so this wait holds up no call.
     pub(super) async fn stop_predecessor(
         &self,
         session: &Arc<Session>,
@@ -77,9 +78,8 @@ impl RelatedWork {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(spawn_cancelled()),
-            stopped = tokio::time::timeout(STOP_LIMIT, stopped) => if stopped.is_err() {
-                return Err(FunctionCallError::RespondToModel(PREDECESSOR_STILL_RUNNING.to_string()));
-            },
+            // A closed channel means that the worker is gone.
+            _ = stopped => {}
         }
         // A command that it left running could still write to the files that now change hands.
         session.services.agent_control.end_worker_processes(thread).await;
@@ -184,7 +184,7 @@ impl RelatedWork {
     }
 }
 
-fn listed(files: &[String]) -> Value {
+pub(super) fn listed(files: &[String]) -> Value {
     if files.len() <= MAX_LISTED_FILES {
         return json!(files);
     }

@@ -1,9 +1,8 @@
 //! Optional receiver and mailbox attribution. A deadline here must not replace a settled result.
-use super::activity::{deadline_elapsed, wait_until_deadline};
-use super::result::{DeltaReceiver, MAILBOX_WAKE_MESSAGE, WaitAgentResult};
+use super::open_wait::{deadline_elapsed, wait_until_deadline};
+use super::result::{MAILBOX_WAKE_MESSAGE, WaitAgentResult};
 use crate::agent::AgentStatus;
 use codex_protocol::AgentPath;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use tokio::time::Instant;
@@ -89,8 +88,8 @@ pub(super) async fn observe_wait_enrichment<T>(
     }
 }
 
-/// Agents whose durable deltas, selected completion outcomes/pending obligations,
-/// or mailbox messages this wait reports, with their current runtime states.
+/// Agents whose outcomes, pending work or mailbox messages this wait reports, with their
+/// current runtime states.
 async fn wait_receivers(
     session: &crate::session::session::Session,
     result: &WaitAgentResult,
@@ -100,10 +99,8 @@ async fn wait_receivers(
 ) -> WaitReceivers {
     let mut receivers = WaitReceivers::default();
     let agent_control = &session.services.agent_control;
-    let coordinator = agent_control.task_coordinator();
     let mut thread_ids = Vec::new();
     let mut seen_threads = HashSet::new();
-    let mut seen_assignments = BTreeSet::new();
     let mut add_receiver = |thread_id| {
         if let Some(thread_id) = thread_id
             && seen_threads.insert(thread_id)
@@ -111,36 +108,6 @@ async fn wait_receivers(
             thread_ids.push(thread_id);
         }
     };
-    for receiver in result.typed_deltas.iter().filter_map(|delta| delta.receiver) {
-        let assignment_id = match receiver {
-            DeltaReceiver::Thread(id) => {
-                add_receiver(Some(id));
-                continue;
-            }
-            DeltaReceiver::Assignment(id) => id,
-        };
-        let thread_id = {
-            if !seen_assignments.insert(assignment_id) {
-                continue;
-            }
-            match observe_wait_enrichment(
-                deadline,
-                cancellation_token,
-                coordinator.get_agent_task_binding(assignment_id),
-            )
-            .await
-            {
-                Some(Ok(binding)) => binding
-                    .and_then(|binding| binding.thread_id)
-                    .and_then(|value| codex_protocol::ThreadId::from_string(&value).ok()),
-                Some(Err(_)) | None => {
-                    receivers.enrichment_incomplete = true;
-                    None
-                }
-            }
-        };
-        add_receiver(thread_id);
-    }
     if let Some(completion) = &result.completion {
         for id in completion.receiver_threads() {
             add_receiver(Some(id));

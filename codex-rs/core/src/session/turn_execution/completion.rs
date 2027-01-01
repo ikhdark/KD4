@@ -6,7 +6,6 @@ use codex_config::schema::canonicalize as canonicalize_json;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
@@ -331,14 +330,7 @@ pub(super) fn authoritative_wait_observation(
             .map(|id| id.as_str().map(ToOwned::to_owned))
             .collect::<Option<Vec<_>>>()?
     } else {
-        result
-            .get("typed_deltas")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|delta| delta.get("assignment_id").and_then(Value::as_str))
-            .map(ToOwned::to_owned)
-            .collect()
+        Vec::new()
     };
     Some(AuthoritativeWaitObservation {
         disposition,
@@ -357,24 +349,16 @@ pub(super) fn authoritative_wait_observation(
     })
 }
 
-/// Child progress that the agent wait owner delivered in `typed_deltas`. The
-/// task store owns which observation kinds are meaningful progress: admission,
-/// start and host-only diagnostics are lifecycle bookkeeping. Wake event IDs
-/// keep a repeated delivery of the same events non-novel.
+/// The ended workers that a wait returned for the first time. Attempt IDs keep a repeated
+/// delivery from counting as news.
 pub(super) fn delivered_agent_progress(result: &Value) -> Vec<String> {
-    result
-        .get("typed_deltas")
-        .and_then(Value::as_array)
+    result["completion"]["outcomes"]
+        .as_array()
         .into_iter()
         .flatten()
-        .filter(|delta| {
-            delta.get("reason").is_some_and(|reason| {
-                codex_agent_task_store::ObservationKind::deserialize(reason)
-                    .is_ok_and(codex_agent_task_store::ObservationKind::is_meaningful_progress)
-            })
-        })
-        .filter_map(|delta| delta.get("event_id").and_then(Value::as_str))
-        .map(|event_id| format!("agent_event:{event_id}"))
+        .filter(|outcome| outcome["returned_before"] != true)
+        .filter_map(|outcome| outcome["attempt_id"].as_str())
+        .map(|attempt| format!("agent_event:{attempt}"))
         .collect()
 }
 

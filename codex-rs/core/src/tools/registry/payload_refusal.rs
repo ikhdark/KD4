@@ -2,6 +2,7 @@
 
 use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolSpec;
+use serde_json::Value;
 
 use crate::FunctionCallError;
 use crate::agent::task_capabilities::TypedToolClass;
@@ -68,6 +69,7 @@ pub(super) fn check_payload(
             !external_tool,
             decoded_arguments(registered, &invocation.payload),
         )
+        && !fits_without_retired(registered, &invocation.payload)
     {
         // A sub-agent's misaddressed progress report gets the ancestor
         // policy rather than a schema error it would retry around.
@@ -89,6 +91,36 @@ pub(super) fn check_payload(
         return Err(failure);
     }
     Ok(())
+}
+
+/// Whether only retired arguments keep the call from fitting the contract.
+fn fits_without_retired(registered: &RegisteredTool, payload: &ToolPayload) -> bool {
+    fn remove(value: &mut Value, retired: &[&str]) -> bool {
+        match value {
+            Value::Object(fields) => {
+                let before = fields.len();
+                fields.retain(|name, _| !retired.contains(&name.as_str()));
+                let removed = fields.len() < before;
+                fields.values_mut().fold(removed, |removed, field| remove(field, retired) || removed)
+            }
+            Value::Array(rows) => rows.iter_mut().fold(false, |removed, row| remove(row, retired) || removed),
+            _ => false,
+        }
+    }
+    let retired = registered.runtime().retired_arguments();
+    let ToolPayload::Function { arguments } = payload else { return false };
+    if retired.is_empty() {
+        return false;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(arguments) else { return false };
+    if !remove(&mut value, retired) {
+        return false;
+    }
+    let payload = ToolPayload::Function { arguments: value.to_string() };
+    registered.code_mode_argument_preflight.validate(
+        registered.tool_name(), registered.effective_input_schema(), &payload,
+        ParsedFunctionArguments::from_payload(&payload).as_ref(), true, decoded_arguments(registered, &payload),
+    ).is_ok()
 }
 
 /// Replaces a handler's argument rejection with the advertised contract's account of it.

@@ -57,8 +57,8 @@ pub struct ProcessSpawnParams {
     pub stream_stdout_stderr: bool,
     /// Optional per-stream stdout/stderr capture cap in bytes.
     ///
-    /// When omitted, the server default applies. Set to `null` to disable the
-    /// cap.
+    /// When omitted, the server default limits what was not yet sent to the client. Set to `null`
+    /// to disable the cap.
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",
@@ -70,8 +70,8 @@ pub struct ProcessSpawnParams {
     pub output_bytes_cap: Option<Option<usize>>,
     /// Optional timeout in milliseconds.
     ///
-    /// When omitted, the server default applies. Set to `null` to disable the
-    /// timeout.
+    /// When omitted or `null`, the process runs until it ends, is killed through its
+    /// `processHandle`, or the connection closes.
     #[serde(
         default,
         deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option",

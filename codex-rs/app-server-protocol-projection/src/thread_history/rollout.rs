@@ -24,17 +24,6 @@ pub fn build_turns_from_rollout_items_with_items_view<'a>(
     build_rollout_turn_window(items, items_view, RolloutObserver::None, |length| 0..length).0
 }
 
-/// Observe the structural replay before and after each item, while its exact
-/// rollback ownership and turn positions are still available.
-pub fn build_turns_from_rollout_items_with_observer<'a>(
-    items: impl IntoIterator<Item = &'a RolloutItem>,
-    items_view: TurnItemsView,
-    mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
-) -> Vec<Turn> {
-    let observer = RolloutObserver::Builder(&mut observe);
-    build_rollout_turn_window(items, items_view, observer, |length| 0..length).0
-}
-
 /// Observe the active turn's ID and index before and after each item, without
 /// requiring a complete snapshot of fields excluded from the requested view.
 pub fn build_turns_from_rollout_items_with_position_observer<'a>(
@@ -48,7 +37,6 @@ pub fn build_turns_from_rollout_items_with_position_observer<'a>(
 
 enum RolloutObserver<'a, 'b> {
     None,
-    Builder(&'b mut dyn FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool)),
     Position(&'b mut dyn FnMut(Option<(&str, usize)>, &'a RolloutItem, bool)),
 }
 
@@ -56,7 +44,6 @@ impl<'a> RolloutObserver<'a, '_> {
     fn observe(&mut self, builder: &ThreadHistoryBuilder, item: &'a RolloutItem, applied: bool) {
         match self {
             Self::None => {}
-            Self::Builder(observe) => observe(builder, item, applied),
             Self::Position(observe) => {
                 let active = builder.active_turn_id().zip(builder.active_turn_position());
                 observe(active, item, applied);
@@ -146,9 +133,7 @@ fn build_rollout_turn_window<'a>(
 ) -> (Vec<Turn>, usize, std::io::Result<()>) {
     let mut builder = ThreadHistoryBuilder::new();
     builder.omit_tool_payloads = items_view != TurnItemsView::Full;
-    // Only a builder observer can read active_turn_snapshot before view filtering.
-    builder.omit_view_timing = items_view != TurnItemsView::Full
-        && !matches!(observer, RolloutObserver::Builder(_));
+    builder.omit_view_timing = items_view != TurnItemsView::Full;
     builder.capture_summary_sources = items_view == TurnItemsView::Summary;
     let mut message_sources = HashMap::new();
     for item in items {

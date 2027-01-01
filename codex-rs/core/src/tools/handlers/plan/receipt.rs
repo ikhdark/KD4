@@ -14,6 +14,8 @@ use serde_json::Value as JsonValue;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 
+const EARLIER_MESSAGES_UNKNOWN: &str =
+    "This session was restored without part of its history, so the user may have sent more than these.";
 const COVER_LATER_MESSAGES: &str = concat!(
     "The user sent these while the plan was open, oldest first. Completed steps do not show that each was dealt with. ",
     "Before you answer, do what is still missing, or say in the answer what is not done.",
@@ -25,11 +27,7 @@ pub struct PlanToolOutput {
     pub(super) effect: PlanUpdateEffect,
     pub(super) revision: String,
     pub(super) lineage: Arc<crate::plan_store::PlanLineage>,
-    /// Delegation rows the request named in `resolve`; the rest of it was applied.
-    pub(super) resolve_skipped: Vec<String>,
     pub(super) delegations: crate::plan_store::PlanDelegationObservations,
-    /// Items of the previous answer that the new plan does not track.
-    pub(super) previous_answer: Option<JsonValue>,
     pub(super) later_messages: Option<crate::plan_store::LaterMessages>,
     pub(super) verification_gap: Option<String>,
     /// The gap still keeps a tool-owned answer from being delivered.
@@ -57,13 +55,13 @@ impl PlanToolOutput {
         if let Some(states) = self.lineage.step_states(&self.current_plan) {
             result["step_states"] = serde_json::json!(states);
         }
-        if let Some(items) = &self.previous_answer {
-            result["previous_answer"] = items.clone();
-        }
         if let Some(messages) = &self.later_messages {
             result["later_messages"] = serde_json::json!({
                 "texts": messages.texts, "older_omitted": messages.omitted, "next": COVER_LATER_MESSAGES,
             });
+            if messages.earlier_unknown {
+                result["later_messages"]["earlier_unknown"] = EARLIER_MESSAGES_UNKNOWN.into();
+            }
         }
         let inventory = self.lineage.inventory();
         if !inventory.is_empty() {
@@ -80,12 +78,6 @@ impl PlanToolOutput {
             } else if !remaining.operations.is_empty() {
                 result["obligations"]["remaining_operations"] = serde_json::json!(remaining.operations);
             }
-        }
-        if !self.resolve_skipped.is_empty() {
-            result["resolve_skipped"] = serde_json::json!({
-                "ids": self.resolve_skipped,
-                "reason": crate::plan_store::DELEGATION_ROWS_NOT_RESOLVED,
-            });
         }
         if let Some(gap) = &self.verification_gap {
             result["verification_gap"] = gap.as_str().into();

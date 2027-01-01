@@ -13,32 +13,17 @@ use codex_agent_task_store::PartialResultStatus;
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
 const PARTIAL_VALIDATION: &str = "partial_result_validation";
 const GET_TOOL: &str = "get_agent_partial_result";
-const PUBLISH_PARTIAL_RESULT: &str = "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. \
-    Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; \
-    conflicting publications are rejected and an identical immediate retry is idempotent. \
-    Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. \
-    For a patch that could not land, a locator is enough: your thread ID, the artifact_id and its byte range, which root can open. \
-    Source declarations are not host-verified acquisition or freshness proof. \
-    The full result JSON is limited to 64 KiB. \
-    Publishing alone notifies the root only while it waits without targets. If you then wait for a message and the root has not read your latest publication, \
-    its next request names you, the summary and the call that reads it, once per publication. So put what you need from the root in result.summary. \
-    A publication is not an accepted deliverable, a sealed receipt or terminal completion. \
-    The root retrieves it through agent_task/partial_result and independently evaluates it; \
-    final receipt/completion workflows are unchanged.";
-const PUBLISH_EXPECTED_VERSION: &str =
-    "Latest worker version for this attempt, or 0 before the first worker publication even if host checkpoints exist.";
-const PARTIAL_SUMMARY: &str = "Nonempty intermediate-result summary.";
-const PARTIAL_EVIDENCE: &str =
-    "Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient, except the locator of a patch that could not land.";
+const PUBLISH_PARTIAL_RESULT: &str = "Give root a provisional result of your active task without ending it. \
+    Root receives it with its next request, also while it waits for you. If you then wait, it is told that you wait for its answer, so put what you need from it in result.summary. \
+    Copy the actual evidence into result.evidence, not only a pointer to an artifact of yours. \
+    A patch that could not land is added by the host. \
+    The result is limited to 64 KiB. It is neither accepted nor a receipt, and the task stays open.";
+const PARTIAL_SUMMARY: &str = "What you found or need, in one or two sentences.";
+const PARTIAL_EVIDENCE: &str = "The evidence itself. KD4 adds the files that you read and name here as sources.";
 const PARTIAL_SOURCE_IDENTITY: &str = "Exact source path/revision or immutable evidence identity.";
-const PARTIAL_SOURCE_HASH: &str = concat!(
-    "For a workspace file read in Code Mode this turn, use its displayed source_sha256 prefix (12–63 hex digits) with identity set to its path under cwd. ",
-    "Resolves only unambiguous, non-invalidated recorded bytes. ",
-    "Otherwise give all 64 hex digits identifying the reported source bytes.",
-);
-const PARTIAL_SOURCES: &str = "1-128 worker-declared source identities; retain original hashes.";
-const PARTIAL_LIMITATIONS: &str =
-    "Explicit limitations and unverified portions; use [] only when none are known.";
+const PARTIAL_SOURCE_HASH: &str = "Only for a source that KD4 did not read for you: its full SHA-256.";
+const PARTIAL_SOURCES: &str = "Only sources that evidence does not name as files you read.";
+const PARTIAL_LIMITATIONS: &str = "What is unverified or missing. Omit when nothing is.";
 const PARTIAL_ATTEMPT_ID: &str =
     "Optional exact producer attempt; omitted selects the current attempt.";
 const PARTIAL_VERSION: &str =
@@ -53,29 +38,17 @@ define_handler!(
     publish_spec,
     publish,
     false,
-    shares_workspace = true
+    shares_workspace = true,
+    retired = "expected_version"
 );
 define_handler!(GetAgentPartialResultHandler, GET_TOOL, get_spec, get, true);
-
-// A valid canonical artifact is not proof the parent acquired these
-// reports. Check the direct spill threshold as well as the history policy.
-async fn reports_fit(output: &(dyn ToolOutput + Sync), invocation: &ToolInvocation) -> bool {
-    if matches!(invocation.source, crate::tools::context::ToolCallSource::CodeMode { .. }) {
-        return true;
-    }
-    let limit = crate::tools::context::direct_projection_limit(invocation).await;
-    if let Some(metadata) = output.projection_metadata()
-        && codex_utils_string::approx_token_count_exceeds(&metadata.spillable_text.join("\n"), limit)
-    {
-        return false;
-    }
-    crate::tools::context::ensure_exact_model_delivery(output, invocation).is_ok()
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishArgs {
-    expected_version: u32,
+    /// KD4 numbers the publications. Workers from before an update still count them.
+    #[serde(rename = "expected_version")]
+    _expected_version: Option<serde::de::IgnoredAny>,
     result: PartialResultDraft,
 }
 
@@ -139,24 +112,18 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
     // The store checks active/current ownership and team identity atomically
     // with publication. Never retarget a stale binding to a correction attempt.
     let store = coordinator.store().ok_or_else(|| task_store_unavailable(PUBLISH_TOOL))?;
-    source_hashes::expand(
-        &session,
-        &step_context,
-        binding.thread_id.as_deref(),
-        &mut args.result.sources,
-    )
-    .await?;
+    source_hashes::complete(&session, &step_context, binding.attempt_id, &mut args.result).await;
+    args.result.limitations.extend(super::refused_patches::kept(&session).await);
     let result = store
         .publish_agent_partial_result(
-            binding.root_session_id,
+            binding.root_session_id.clone(),
             binding.attempt_id,
-            args.expected_version,
             args.result,
         )
         .await
-        // Draft validation and version refusals occur before any write.
+        // Draft validation refuses before any write.
         .map_err(|error| assignment_refusal(PUBLISH_TOOL, PARTIAL_VALIDATION, error))?;
-    coordinator.record_publication(&result);
+    coordinator.record_publication(&binding, &result);
     Ok(boxed_tool_output(PublishedOutput {
         version: result.version,
         status: result.status,
@@ -168,7 +135,9 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
 
 async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let args: GetArgs = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
-    let assignment_id = parse_assignment_id(GET_TOOL, &args.assignment_id)?;
+    let assignment_id = named_assignment(
+        &invocation.session, &invocation.step_context.turn, GET_TOOL, &args.assignment_id,
+    )?;
     let coordinator = invocation.session.services.agent_control.task_coordinator();
     let attempt_id = args
         .attempt_id
@@ -191,44 +160,14 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         completes_assignment: false,
         retrieval: partial_result_locator(assignment_id, observed_attempt, version),
     };
-    // Even a clipped result with its recovery answers the worker's call for attention. Complete
-    // delivery, recorded below, is a stricter fact.
+    // A clipped result names its own recovery, so it need not arrive a second time.
     if let Some(result) = &response.partial_result
         && !invocation.step_context.turn.session_source.is_non_root_agent()
         && !invocation.cancellation_token.is_cancelled()
     {
         coordinator.record_root_read(result);
     }
-    if let Some(result) = &response.partial_result
-        && reports_fit(&response, &invocation).await
-    {
-        record_result_consumption(&invocation, &store, &root, std::slice::from_ref(result)).await;
-    }
     Ok(boxed_tool_output(response))
-}
-
-// The native tool acquisition itself is the consumer boundary (including
-// nested Code Mode calls). Never acknowledge an absent, unauthorized,
-// truncated direct response, or a call already cancelled before acquisition.
-async fn record_result_consumption(
-    invocation: &ToolInvocation,
-    store: &codex_agent_task_store::LocalAgentTaskStore,
-    root: &str,
-    results: &[AgentPartialResult],
-) {
-    let consuming_agent_path = invocation.step_context.turn.session_source
-        .get_agent_path()
-        .unwrap_or_else(AgentPath::root)
-        .to_string();
-    tokio::select! {
-        biased;
-        _ = invocation.cancellation_token.cancelled() => {}
-        result = store.record_partial_result_consumption(root, &consuming_agent_path, results) => {
-            if let Err(error) = result {
-                tracing::warn!(%error, "could not retain partial-result consumption; wake remains deliverable");
-            }
-        }
-    }
 }
 
 fn publish_spec() -> ToolSpec {
@@ -236,17 +175,16 @@ fn publish_spec() -> ToolSpec {
         PUBLISH_TOOL,
         PUBLISH_PARTIAL_RESULT,
         object_schema([
-            ("expected_version", JsonSchema::integer(Some(PUBLISH_EXPECTED_VERSION.into()))),
             ("result", object_schema([
                 ("summary", JsonSchema::string(Some(PARTIAL_SUMMARY.into()))),
                 ("evidence", JsonSchema::string(Some(PARTIAL_EVIDENCE.into()))),
                 ("sources", JsonSchema::array(object_schema([
                     ("identity", JsonSchema::string(Some(PARTIAL_SOURCE_IDENTITY.into()))),
                     ("sha256", JsonSchema::string(Some(PARTIAL_SOURCE_HASH.into()))),
-                ], &["identity", "sha256"]), Some(PARTIAL_SOURCES.into()))),
+                ], &["identity"]), Some(PARTIAL_SOURCES.into()))),
                 ("limitations", string_array_schema(PARTIAL_LIMITATIONS)),
-            ], &["summary", "evidence", "sources", "limitations"])),
-        ], &["expected_version", "result"]),
+            ], &["summary", "evidence"])),
+        ], &["result"]),
     )
 }
 

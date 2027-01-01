@@ -25,8 +25,7 @@ use std::sync::Arc;
 pub use receipt::PlanToolOutput;
 
 const CANCELLED_BEFORE_UPDATE: &str = "update_plan was cancelled before the plan update began";
-const USE_OBSERVED_PLAN_REVISION: &str =
-    "Use the observed plan revision; do not replay the stale write.";
+const WITHDRAWN_WORKER: &str = "the plan no longer contains this work";
 
 #[derive(Default)]
 pub struct PlanHandler {
@@ -91,16 +90,14 @@ impl PlanHandler {
         if cancellation_token.is_cancelled() {
             return Err(no_effects(CANCELLED_BEFORE_UPDATE.into()));
         }
-        // Resolve immutable historical claims before taking the publication
-        // lock. Staging rejects unbound selections, including worker input.
-        if !turn.session_source.is_non_root_agent()
-            && let Some(update) = requested_args.inventory.as_mut()
-        {
-            let coordinator = session.services.agent_control.task_coordinator();
-            if let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) {
-                cancellation_token.run_until_cancelled(update.bind_findings(&store, &root))
-                    .await.ok_or_else(|| no_effects(CANCELLED_BEFORE_UPDATE.into()))?
-                    .map_err(no_effects)?;
+        // A worker whose work is withdrawn stops and its row closes. That takes the publication
+        // lock itself, so it comes first.
+        if !turn.session_source.is_non_root_agent() && requested_args.withdrawn.is_some() {
+            let lineage = session.services.plan_store.delivery_lineage().await;
+            for assignment in requested_args.take_withdrawn_workers(&lineage, &session.thread_id.to_string()) {
+                crate::tools::handlers::multi_agents_v2::end_withdrawn_worker(
+                    &session, &turn, assignment, WITHDRAWN_WORKER,
+                ).await;
             }
         }
         // Own the accepted publication through cancellation or a dropped caller,
@@ -138,47 +135,33 @@ impl PlanHandler {
             let needs_scope_inputs = cancellation_token.run_until_cancelled(
                 session.services.plan_store.tool_needs_scope_inputs(&requested_args),
             ).await.ok_or_else(cancelled)?;
-            let mut previous_items = None;
             let scope_guard = if needs_scope_inputs {
                 let (guard, inputs) = tokio::select! {
                     result = session.plan_scope_inputs(&turn.sub_id, requested_args.quoted_words()) => result.map_err(|error|
                         no_effects(format!("the user's inputs could not be read: {error}; no changes were made")))?,
                     _ = cancellation_token.cancelled() => return Err(cancelled()),
                 };
-                if !turn.session_source.is_non_root_agent() {
-                    requested_args.bind_proposal(&inputs, proposal::group).map_err(no_effects)?;
-                }
-                if !turn.session_source.is_non_root_agent() && let Some(plan) = &requested_args.plan {
-                    previous_items = inputs.preceding_answer().and_then(|answer| {
-                        Some((answer.to_owned(), proposal::untracked_items(answer, plan.len())?))
-                    });
+                // Once per turn: what a later plan of it leaves out was left out on purpose.
+                if !turn.session_source.is_non_root_agent()
+                    && let Some(plan) = &requested_args.plan
+                    && let Some(answer) = inputs.preceding_answer()
+                    && turn.extension_data.get::<proposal::ItemsAdded>().is_none()
+                {
+                    turn.extension_data.insert(proposal::ItemsAdded);
+                    let request = inputs.turn_texts().collect::<Vec<_>>().join("\n");
+                    let steps = plan.iter().map(|row| row.step.as_str()).collect::<Vec<_>>();
+                    requested_args.append_steps(proposal::missing_items(answer, &request, &steps));
                 }
                 requested_args.scope_inputs = Some(inputs);
                 Some(guard)
             } else {
                 None
             };
-            let mutation_revision = cancellation_token
-                .run_until_cancelled(tracker.lock())
-                .await
-                .ok_or_else(cancelled)?
-                .current_mutation_revision();
-            requested_args.bind_closure_scope(
-                &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
-            );
-            let requested_resolve = requested_args.requested_resolve().to_vec();
             let staged = cancellation_token.run_until_cancelled(
                 session.services.plan_store.stage_tool(requested_args),
             ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
             if cancellation_token.is_cancelled() {
                 return Err(cancelled());
-            }
-            if staged.update.effect == PlanUpdateEffect::AlreadySatisfied
-                && session.input_queue.admit_code_mode_tool(step_context.user_intent_epoch, || ()).is_err()
-            {
-                return Err(no_effects(
-                    "stale plan revision; user intent changed; no changes were made".into(),
-                ));
             }
             // Observe the proposed closures without registering anything until
             // this exact stage commits. The stage already holds the plan lock.
@@ -191,23 +174,7 @@ impl PlanHandler {
                 effect: staged.update.effect,
                 revision: staged.revision().to_owned(),
                 lineage: staged.update.lineage.clone(),
-                resolve_skipped: requested_resolve.into_iter()
-                    .filter(|id| staged.update.lineage.is_delegation_row(id))
-                    .collect(),
                 delegations: Default::default(),
-                previous_answer: previous_items
-                    .filter(|(answer, _)| {
-                        !staged.update.effect.keeps_steps() && !staged.update.lineage.has_proposal_from(answer)
-                    })
-                    .filter(|_| {
-                        let mut first = false;
-                        turn.extension_data.get_or_init(|| {
-                            first = true;
-                            proposal::PreviousAnswerShown
-                        });
-                        first
-                    })
-                    .map(|(_, items)| items),
                 later_messages: staged.later_messages.clone()
                     .filter(|_| !turn.session_source.is_non_root_agent()),
                 verification_gap: None,
@@ -292,15 +259,16 @@ impl CoreToolRuntime for PlanHandler {
         Some(decoded_by::<PlanToolArgs>(arguments))
     }
 
+    fn retired_arguments(&self) -> &'static [&'static str] {
+        &["expected_revision", "resolve"]
+    }
+
     fn delegates_workspace_admission(&self) -> bool {
         // Publication is admitted by PlanStore, not by a workspace lease.
         true
     }
 
     fn reported_effects_action(&self, result: &JsonValue) -> Option<&'static str> {
-        if result["effect"] == serde_json::json!(PlanUpdateEffect::AlreadySatisfied) {
-            return Some(USE_OBSERVED_PLAN_REVISION);
-        }
         result.get("current_plan").map(|_| crate::tools::parallel::REUSE_COMMITTED_RESULT)
     }
 

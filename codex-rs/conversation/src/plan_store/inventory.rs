@@ -18,7 +18,7 @@ use super::coverage::PlanSpawnBinding;
 /// Of one requirement or of the evidence for its disposition.
 const MAX_REQUIREMENT_BYTES: usize = 2048;
 const EMPTY_INVENTORY: &str =
-    "inventory requires at least one required entry, finding or disposition; no changes were made";
+    "inventory requires at least one required entry or disposition; no changes were made";
 
 impl PlanRequirement {
     /// Apply an admitted disposition without changing its evidence or owner.
@@ -81,17 +81,11 @@ impl PlanLineage {
         fn valid_text(value: &str) -> bool {
             !value.trim().is_empty() && value.len() <= MAX_REQUIREMENT_BYTES
         }
-        if update.proposal.is_some() {
-            return Err(proposal::MISSING_SOURCE.into());
-        }
-        if !update.findings.is_empty() && !update.findings_bound {
-            return Err(finding::UNBOUND.into());
-        }
-        if update.required.is_empty() && update.dispositions.is_empty() && update.findings.is_empty() {
+        if update.required.is_empty() && update.dispositions.is_empty() {
             return Err(EMPTY_INVENTORY.into());
         }
         let mut seen = HashSet::new();
-        for InventoryEntry { id, requirement, proposal } in update.required {
+        for InventoryEntry { id, requirement } in update.required {
             if id.starts_with(DELEGATION_ID_PREFIX) {
                 return Err("host delegation inventory IDs are registered by the harness; no changes were made".into());
             }
@@ -103,9 +97,7 @@ impl PlanLineage {
                 return Err(format!("duplicate inventory ID or invalid requirement for {id:?}; no changes were made"));
             }
             if let Some(prior) = self.requirements.get(&key) {
-                if prior.inventory.is_none() || prior.text != requirement
-                    || (proposal.is_some() && prior.inventory.as_ref().and_then(|i| i.proposal.as_ref()) != proposal.as_ref())
-                {
+                if prior.inventory.is_none() || prior.text != requirement {
                     return Err(format!("inventory ID {id:?} already has a different requirement; no changes were made"));
                 }
                 continue;
@@ -114,10 +106,9 @@ impl PlanLineage {
                 text: requirement,
                 status: StepStatus::Pending,
                 source: None,
-                inventory: Some(InventoryItem { proposal, ..Default::default() }),
+                inventory: Some(InventoryItem::default()),
             });
         }
-        self.attach_findings(update.findings)?;
         seen.clear();
         for InventoryDispositionUpdate { id, status, evidence } in update.dispositions {
             let key = Self::existing_inventory_key(&self.requirements, &id)?;
@@ -131,7 +122,11 @@ impl PlanLineage {
             let Some(item) = requirement.inventory.as_ref().filter(|_| !withdrawn) else {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
             };
-            if item.native_followup && (status.closes() || requirement.status == StepStatus::Completed) {
+            // The host already closed it with the worker's result. Nothing is left to record.
+            if self_settled(item, requirement.status) {
+                continue;
+            }
+            if item.native_followup && status.closes() {
                 return Err(Self::native_followup_refusal(&id));
             }
             let parent_delegation_report = !item.native_followup
@@ -140,6 +135,11 @@ impl PlanLineage {
         }
         Ok(())
     }
+}
+
+/// Whether the host closed this row of a dispatch.
+fn self_settled(item: &InventoryItem, status: StepStatus) -> bool {
+    status == StepStatus::Completed && !item.parent_delegation_report && (item.native_followup || item.spawn.is_some())
 }
 
 pub(super) use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
@@ -176,21 +176,15 @@ pub(super) struct InventoryDisposition {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryUpdate {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) proposal: Option<proposal::ProposalSelection>,
     #[serde(default)]
     pub(super) required: Vec<InventoryEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) findings: Vec<finding::FindingSelection>,
-    #[serde(skip)]
-    findings_bound: bool,
     #[serde(default)]
     pub(super) dispositions: Vec<InventoryDispositionUpdate>,
 }
 
 impl InventoryUpdate {
     pub(super) fn adds_requirements(&self) -> bool {
-        self.proposal.is_some() || !self.required.is_empty()
+        !self.required.is_empty()
     }
 }
 
@@ -199,8 +193,6 @@ impl InventoryUpdate {
 pub(super) struct InventoryEntry {
     pub(super) id: String,
     requirement: String,
-    #[serde(skip)]
-    proposal: Option<proposal::ProposalSource>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

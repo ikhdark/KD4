@@ -72,7 +72,8 @@ impl Session {
                         };
                         sources.push(codex_agent_task_store::PartialResultSource {
                             identity: format!("tool_output:{call_id}"),
-                            sha256: hex::encode(sha2::Sha256::digest(text.as_bytes())),
+                            sha256: Some(hex::encode(sha2::Sha256::digest(text.as_bytes()))),
+                            unconfirmed: None,
                         });
                         evidence.push_str(&format!(
                             "tool_output:{call_id}: {}\n",
@@ -96,8 +97,7 @@ impl Session {
                         ],
                     };
                     // Host rows are numbered apart from a worker's own versions and are written
-                    // only while the worker has published none (`Ok(None)` = it has, nothing
-                    // written), so a worker keeps the `expected_version` it holds.
+                    // only while the worker has published none (`Ok(None)` = it has, nothing written).
                     let published = store
                         .publish_host_partial_result(
                             binding.root_session_id.clone(),

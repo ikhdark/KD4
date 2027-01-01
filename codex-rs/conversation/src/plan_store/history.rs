@@ -7,6 +7,8 @@ use super::StagedPlanUpdate;
 use super::StepDetails;
 use super::Withdrawal;
 use super::WithdrawalOrder;
+use super::later_messages::LaterMessages;
+use super::later_messages::is_closed;
 use super::scope::native_input;
 use super::digest_plan_wire;
 use codex_protocol::models::ResponseItem;
@@ -256,6 +258,7 @@ pub struct PlanHistoryReplay {
     plan: Option<UpdatePlanArgs>,
     validated: Option<ValidatedPlanHistory>,
     withdrawal_order: WithdrawalOrder,
+    later_messages: LaterMessages,
 }
 
 struct ValidatedPlanHistory {
@@ -275,6 +278,9 @@ impl PlanHistoryReplay {
     pub fn observe_checkpoint(&mut self, items: &[ResponseItem]) {
         for item in items {
             if let Some((id, _)) = native_input(item) {
+                if !self.withdrawal_order.has_seen(id.as_str()) && self.plan_is_open() {
+                    self.later_messages.earlier_unknown = true;
+                }
                 self.withdrawal_order.observe_copy(id.as_str());
             }
         }
@@ -287,6 +293,9 @@ impl PlanHistoryReplay {
     pub fn observe(&mut self, item: &ResponseItem) {
         if let Some((id, _)) = native_input(item) {
             self.withdrawal_order.observe_input(id.to_string());
+            if self.plan_is_open() {
+                self.later_messages.observe(item, false);
+            }
             return;
         }
         let Some(text) = plan_snapshot_text(item)
@@ -353,6 +362,14 @@ impl PlanHistoryReplay {
         lineage.lineage_gap = !record.lineage_complete;
         self.withdrawal_order.observe_work(&lineage);
         self.validated = Some(ValidatedPlanHistory { head, revision: record.revision, lineage, digest });
+        if !self.plan_is_open() {
+            self.later_messages = Default::default();
+        }
+    }
+
+    fn plan_is_open(&self) -> bool {
+        let lineage = self.validated.as_ref().map(|state| &state.lineage);
+        self.plan.as_ref().is_some_and(|plan| !is_closed(plan, lineage))
     }
 
     /// The ordered event corroborates the checklist but has no lineage of its own.
@@ -365,14 +382,23 @@ impl PlanHistoryReplay {
             return None;
         }
         let plan = self.plan;
-        let lineage = self.validated.map_or_else(
-            || RestoredPlanLineage::with_gap(plan.as_ref()),
-            |state| RestoredPlanLineage {
+        let later_messages = self.later_messages;
+        let lineage = match self.validated {
+            // What the broken link lost may include messages.
+            None => {
+                let mut restored = RestoredPlanLineage::with_gap(plan.as_ref());
+                if restored.later_messages.earlier_unknown {
+                    restored.later_messages = later_messages.incomplete();
+                }
+                restored
+            }
+            Some(state) => RestoredPlanLineage {
                 lineage: Arc::new(state.lineage),
                 history_head: Some(state.head),
                 withdrawal_order: Arc::new(self.withdrawal_order),
+                later_messages,
             },
-        );
+        };
         Some((plan, lineage))
     }
 }

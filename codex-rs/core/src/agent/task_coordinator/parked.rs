@@ -1,17 +1,16 @@
-//! Owns which workers wait on the root: parked until mail arrives, with a newest publication the root has not read.
+//! Owns what workers tell the root while they work: the publications it has not received, and which workers wait for its answer.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
-use std::time::Duration;
 
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
-use codex_agent_task_store::AttemptState;
 use codex_protocol::ThreadId;
 use codex_protocol::error::Result as CodexResult;
 use serde_json::Value;
@@ -23,15 +22,18 @@ use crate::session::turn_context::TurnContext;
 
 use super::AgentTaskCoordinator;
 
+/// Compaction and recorded sessions know the notice by this name.
 const WAITING_WORKERS_SOURCE: &str = "waiting_workers";
-const WAITING_WORKERS_NOTE: &str = concat!(
-    "Each listed worker published a result you have not read and is now waiting for a message. ",
-    "Read it with the given call. send_message reaches the worker.",
+const PUBLICATIONS_NOTE: &str = concat!(
+    "Workers published these provisional results while they work on. ",
+    "One with waits_for_you has stopped until you answer it with send_message. ",
+    "Where evidence is missing, the call in `read` returns it.",
 );
+const NOTHING_PUBLISHED: &str = "It has published nothing that says what it waits for.";
 /// Recorded summaries have 115 bytes at the median and 312 at most.
 const SUMMARY_BYTES: usize = 240;
-/// The notice is advisory. A slow store leaves it to a later request.
-const NOTICE_BUDGET: Duration = Duration::from_millis(250);
+/// A publication up to this size is shown whole although its worker goes on.
+const WHOLE_PUBLICATION_BYTES: usize = 2 * 1024;
 
 /// The one call that reads a publication, or the latest one without `version`.
 pub(crate) fn partial_result_locator(
@@ -50,10 +52,18 @@ pub(crate) fn partial_result_locator(
 }
 
 struct Publication {
+    result: AgentPartialResult,
+    ended_wait: bool,
+}
+
+#[derive(Default)]
+struct Published {
+    agent_path: String,
+    thread_id: Option<String>,
     version: u32,
     summary: String,
-    root_read: bool,
-    announced: bool,
+    /// What the root has not received, oldest first.
+    unreceived: VecDeque<Publication>,
 }
 
 struct ParkedWorker {
@@ -61,68 +71,92 @@ struct ParkedWorker {
     thread_id: ThreadId,
     /// One turn can have several waits open.
     waits: usize,
+    /// The root has read that it waits.
+    told: bool,
+    ended_wait: bool,
 }
 
-/// Kept in memory: a parked wait and the publications before it belong to live turns.
+/// Kept in memory: a parked wait and the publications before it belong to live turns. A later
+/// root still reads every publication from the store.
 #[derive(Default)]
 pub(super) struct ParkedWorkers {
     parked: HashMap<AttemptId, ParkedWorker>,
-    /// Only the newest publication of each attempt.
-    publications: HashMap<AttemptId, Publication>,
+    published: HashMap<AttemptId, Published>,
+}
+
+/// One worker that needs the root's attention.
+struct Entry {
+    attempt_id: AttemptId,
+    version: Option<u32>,
+    waits: bool,
+    whole: Value,
+    brief: Value,
 }
 
 impl ParkedWorkers {
-    fn waiting(&self) -> Vec<WaitingWorker> {
-        let mut workers = self
-            .parked
-            .iter()
-            .filter_map(|(attempt_id, parked)| {
-                let publication = self.publications.get(attempt_id).filter(|publication| !publication.root_read)?;
-                Some(WaitingWorker {
-                    assignment_id: parked.binding.assignment_id,
-                    attempt_id: *attempt_id,
-                    thread_id: parked.thread_id,
-                    agent_path: parked.binding.agent_path.clone(),
-                    version: publication.version,
-                    summary: publication.summary.clone(),
-                    announced: publication.announced,
-                })
-            })
-            .collect::<Vec<_>>();
-        workers.sort_by(|left, right| left.agent_path.cmp(&right.agent_path));
-        workers
+    /// What the root has not been told, workers that wait for it first.
+    fn untold(&self) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        for (attempt_id, published) in &self.published {
+            let parked = self.parked.get(attempt_id);
+            let waits = parked.is_some();
+            for (index, publication) in published.unreceived.iter().enumerate() {
+                let newest = index + 1 == published.unreceived.len();
+                entries.push(publication_entry(&published.agent_path, &publication.result, waits && newest));
+            }
+            if published.unreceived.is_empty() && parked.is_some_and(|parked| !parked.told) {
+                let brief = json!({
+                    "agent_path": published.agent_path, "summary": published.summary, "waits_for_you": true,
+                });
+                entries.push(Entry { attempt_id: *attempt_id, version: None, waits, whole: brief.clone(), brief });
+            }
+        }
+        entries.sort_by(|left, right| {
+            right.waits.cmp(&left.waits)
+                .then_with(|| left.brief["agent_path"].as_str().cmp(&right.brief["agent_path"].as_str()))
+                .then_with(|| left.version.cmp(&right.version))
+        });
+        entries
     }
 
-    /// Whether this exact publication still has to be announced. Claims it if so.
-    fn claim_announcement(&mut self, worker: &WaitingWorker) -> bool {
-        self.parked.contains_key(&worker.attempt_id)
-            && self.publications.get_mut(&worker.attempt_id).is_some_and(|publication| {
-                publication.version == worker.version
-                    && !publication.root_read
-                    && !std::mem::replace(&mut publication.announced, true)
-            })
+    fn mark_told(&mut self, entry: &Entry) {
+        if let Some(version) = entry.version
+            && let Some(published) = self.published.get_mut(&entry.attempt_id)
+        {
+            published.unreceived.retain(|known| known.result.version != version);
+        }
+        if entry.waits && let Some(parked) = self.parked.get_mut(&entry.attempt_id) {
+            parked.told = true;
+        }
     }
 }
 
-/// A parked worker with the publication that the root has not read.
-pub(crate) struct WaitingWorker {
-    assignment_id: AssignmentId,
-    attempt_id: AttemptId,
-    pub(crate) thread_id: ThreadId,
-    agent_path: String,
-    version: u32,
-    summary: String,
-    announced: bool,
-}
-
-impl WaitingWorker {
-    pub(crate) fn describe(&self) -> Value {
-        json!({
-            "agent_path": self.agent_path,
-            "summary": self.summary,
-            "read": partial_result_locator(self.assignment_id, self.attempt_id, Some(self.version)),
-        })
+fn publication_entry(agent_path: &str, published: &AgentPartialResult, waits: bool) -> Entry {
+    let result = &published.result;
+    let mut brief = json!({
+        "agent_path": agent_path,
+        "version": published.version,
+        "summary": codex_utils_string::truncate_middle_chars(&result.summary, SUMMARY_BYTES),
+        "read": partial_result_locator(published.assignment_id, published.attempt_id, Some(published.version)),
+    });
+    if waits {
+        brief["waits_for_you"] = true.into();
     }
+    let whole = if waits || result.summary.len() + result.evidence.len() <= WHOLE_PUBLICATION_BYTES {
+        let mut whole = brief.clone();
+        if let Some(fields) = whole.as_object_mut() {
+            fields.shift_remove("read");
+            fields.insert("summary".into(), json!(result.summary));
+            fields.insert("evidence".into(), json!(result.evidence));
+            if !result.limitations.is_empty() {
+                fields.insert("limitations".into(), json!(result.limitations));
+            }
+        }
+        whole
+    } else {
+        brief.clone()
+    };
+    Entry { attempt_id: published.attempt_id, version: Some(published.version), waits, whole, brief }
 }
 
 /// Marks its worker as parked until it is dropped, however the wait ends.
@@ -155,91 +189,123 @@ impl AgentTaskCoordinator {
         self.parked_workers()
             .parked
             .entry(attempt_id)
-            .or_insert_with(|| ParkedWorker { binding, thread_id, waits: 0 })
+            .or_insert_with(|| ParkedWorker { binding, thread_id, waits: 0, told: false, ended_wait: false })
             .waits += 1;
         ParkedWait { workers: Arc::clone(&self.parked_workers), attempt_id }
     }
 
     /// An identical replay returns the stored version again and changes nothing here.
-    pub(crate) fn record_publication(&self, published: &AgentPartialResult) {
+    pub(crate) fn record_publication(&self, binding: &AgentTaskBinding, result: &AgentPartialResult) {
         let mut workers = self.parked_workers();
-        if workers.publications.get(&published.attempt_id)
-            .is_some_and(|known| known.version >= published.version)
-        {
+        let published = workers.published.entry(result.attempt_id).or_default();
+        if published.version >= result.version {
             return;
         }
-        workers.publications.insert(published.attempt_id, Publication {
-            version: published.version,
-            summary: codex_utils_string::truncate_middle_chars(&published.result.summary, SUMMARY_BYTES),
-            root_read: false,
-            announced: false,
-        });
+        published.agent_path.clone_from(&binding.agent_path);
+        published.thread_id.clone_from(&binding.thread_id);
+        published.version = result.version;
+        published.summary = codex_utils_string::truncate_middle_chars(&result.result.summary, SUMMARY_BYTES);
+        published.unreceived.push_back(Publication { result: result.clone(), ended_wait: false });
     }
 
     pub(crate) fn record_root_read(&self, result: &AgentPartialResult) {
-        if let Some(publication) = self.parked_workers().publications.get_mut(&result.attempt_id)
-            && publication.version == result.version
-        {
-            publication.root_read = true;
+        if let Some(published) = self.parked_workers().published.get_mut(&result.attempt_id) {
+            published.unreceived.retain(|known| known.result.version != result.version);
         }
     }
 
-    /// The `wanted` workers that wait on the root and whose attempt is still open. Asks the
-    /// store only when memory names such a worker. A store error names none.
-    pub(crate) async fn waiting_on_root(
-        &self,
-        wanted: impl Fn(&WaitingWorker) -> bool + Send,
-    ) -> Vec<WaitingWorker> {
-        let mut workers = self.parked_workers().waiting();
-        workers.retain(wanted);
-        if workers.is_empty() {
-            return workers;
-        }
-        let (Some(store), Some(root)) = (self.store(), self.root_session_id()) else {
-            return Vec::new();
-        };
-        let assignments = workers.iter().map(|worker| worker.assignment_id).collect::<Vec<_>>();
-        match store.observe_spawn_attempts(&root, &assignments).await {
-            Ok(current) => {
-                workers.retain(|worker| {
-                    current.get(&worker.assignment_id) == Some(&(worker.attempt_id, AttemptState::Active))
+    /// The parked ones among these. A parked worker never works, whatever the root has read.
+    pub(crate) fn parked_among(&self, threads: &[ThreadId]) -> Vec<ThreadId> {
+        self.parked_workers().parked.values()
+            .map(|parked| parked.thread_id)
+            .filter(|thread| threads.contains(thread))
+            .collect()
+    }
+
+    /// Says for the end of a wait what these parked workers wait for.
+    pub(crate) fn describe_parked(&self, threads: &[ThreadId]) -> Vec<Value> {
+        let workers = self.parked_workers();
+        let mut rows = workers.parked.iter()
+            .filter(|(_, parked)| threads.contains(&parked.thread_id))
+            .map(|(attempt_id, parked)| {
+                let published = workers.published.get(attempt_id);
+                let mut row = json!({
+                    "agent_path": parked.binding.agent_path,
+                    "summary": published.map_or(NOTHING_PUBLISHED, |published| published.summary.as_str()),
                 });
-                workers
+                if published.is_some() {
+                    row["read"] = partial_result_locator(parked.binding.assignment_id, *attempt_id, None);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left["agent_path"].as_str().cmp(&right["agent_path"].as_str()));
+        rows
+    }
+
+    /// The paths of those among these workers that published something the root has not received,
+    /// or that now wait for it. Names each publication and each wait to one caller only.
+    pub(crate) fn claim_news(&self, threads: &[ThreadId]) -> Vec<String> {
+        let names = threads.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut workers = self.parked_workers();
+        let ParkedWorkers { parked, published } = &mut *workers;
+        let mut paths = Vec::new();
+        for (attempt_id, published) in published.iter_mut() {
+            if !published.thread_id.as_ref().is_some_and(|thread| names.contains(thread)) {
+                continue;
             }
-            Err(error) => {
-                tracing::warn!(%error, "could not check the attempts of workers that wait on the root");
-                Vec::new()
+            let mut news = false;
+            for publication in &mut published.unreceived {
+                news |= !std::mem::replace(&mut publication.ended_wait, true);
+            }
+            if let Some(parked) = parked.get_mut(attempt_id).filter(|parked| !parked.told) {
+                news |= !std::mem::replace(&mut parked.ended_wait, true);
+            }
+            if news {
+                paths.push(published.agent_path.clone());
             }
         }
+        paths.sort();
+        paths
     }
 }
 
-fn notice_text(workers: &[WaitingWorker]) -> String {
-    let workers = workers.iter().map(WaitingWorker::describe).collect::<Vec<_>>();
-    json!({"note": WAITING_WORKERS_NOTE, "waiting_workers": workers}).to_string()
+fn notice_text(entries: &[Value]) -> String {
+    json!({"note": PUBLICATIONS_NOTE, "workers": entries}).to_string()
 }
 
-/// Tells the root once per publication, in one item before its next request, which workers wait on
-/// it. Unlike mail it does not interrupt a response in progress.
+/// Hands the root each publication once, in one item before its next request, and says which
+/// workers wait for it. Unlike mail it does not interrupt a response in progress.
 pub(crate) async fn report_waiting_workers(session: &Session, turn: &TurnContext) -> CodexResult<()> {
     if turn.session_source.is_non_root_agent() {
         return Ok(());
     }
     let coordinator = session.services.agent_control.task_coordinator();
-    let waiting = coordinator.waiting_on_root(|worker| !worker.announced);
-    let Ok(mut workers) = tokio::time::timeout(NOTICE_BUDGET, waiting).await else {
-        tracing::warn!("the notice about waiting workers is left to a later request");
-        return Ok(());
-    };
-    // Workers that do not fit stay unannounced for the next request.
-    while workers.len() > 1 && AdditionalContextUserFragment::value_requires_recovery(&notice_text(&workers)) {
-        workers.pop();
+    let entries = coordinator.parked_workers().untold();
+    let mut shown = Vec::new();
+    let mut told = Vec::new();
+    for entry in entries {
+        // What does not fit, even as a summary, stays for the next request.
+        let fits = [&entry.whole, &entry.brief].into_iter().any(|form| {
+            shown.push(form.clone());
+            let fits = !AdditionalContextUserFragment::value_requires_recovery(&notice_text(&shown));
+            if !fits {
+                shown.pop();
+            }
+            fits
+        });
+        if fits {
+            told.push(entry);
+        }
     }
-    workers.retain(|worker| coordinator.parked_workers().claim_announcement(worker));
-    if workers.is_empty() {
+    if shown.is_empty() {
         return Ok(());
     }
-    let notice = AdditionalContextUserFragment::runtime_notice(WAITING_WORKERS_SOURCE, &notice_text(&workers));
+    let notice = AdditionalContextUserFragment::runtime_notice(WAITING_WORKERS_SOURCE, &notice_text(&shown));
     session.record_conversation_items(turn, std::slice::from_ref(&notice)).await?;
+    let mut workers = coordinator.parked_workers();
+    for entry in &told {
+        workers.mark_told(entry);
+    }
     Ok(())
 }

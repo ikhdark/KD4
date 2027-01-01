@@ -1,5 +1,6 @@
 //! Owns refusing a correctable assignment before anything is reserved.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use codex_agent_task_store::AssignmentKind;
@@ -12,9 +13,12 @@ use tokio_util::sync::CancellationToken;
 use crate::FunctionCallError;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::context::ToolInvocation;
+use crate::tools::flat_tool_name;
 use crate::tools::handlers::argument_refusal;
 
 use super::admission_metrics::emit_admission_rejection_metric;
+use super::arguments::AssignmentRequest;
 use super::arguments::TypedAssignmentArgs;
 use super::launch::await_spawn_read_only;
 use super::refusals::spawn_error_text;
@@ -69,6 +73,33 @@ pub(super) async fn refuse_correctable_assignment(
         return Err(argument_refusal(spawn_error_text(error), kind));
     }
     Ok(())
+}
+
+fn root_only_tool(tool: &str) -> String {
+    format!("Workers cannot use external tools, and this assignment names {tool}. Use it yourself and give the worker what it returns, or leave it out. Nothing was started.")
+}
+
+/// An external tool that the assignment names in full. The worker would find out only when it
+/// gets there.
+pub(super) async fn refuse_external_tools(
+    invocation: &ToolInvocation,
+    assignment: &AssignmentRequest,
+) -> Result<(), FunctionCallError> {
+    let text = assignment.objective.iter().map(String::as_str)
+        .chain(assignment.acceptance_criteria.iter().flatten().map(|criterion| criterion.text()))
+        .collect::<Vec<_>>().join("\n");
+    if !text.contains("__") {
+        return Ok(());
+    }
+    let words = text.split(|letter: char| !(letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-')))
+        .collect::<HashSet<_>>();
+    let snapshot = invocation.step_context.mcp_tool_snapshot().await;
+    let named = snapshot.tools.iter().map(|tool| flat_tool_name(&tool.canonical_tool_name()).into_owned())
+        .find(|name| name.contains("__") && words.contains(name.as_str()));
+    match named {
+        Some(tool) => Err(argument_refusal(root_only_tool(&tool), "spawn_agent_assignment")),
+        None => Ok(()),
+    }
 }
 
 /// The store's own rules about the workers that an assignment names, asked before the one that

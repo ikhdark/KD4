@@ -32,13 +32,14 @@ use super::boxed_tool_output;
 use super::require_typed_store;
 use super::task_store_error;
 use codex_agent_task_store::AgentReceipt;
+use crate::turn_diff_tracker::ChangedLines;
 use super::projection::bounded_receipt_projection;
 use super::projection::bounded_task_projection_metadata;
 use super::projection::canonical_task_json;
 use super::projection::receipt_projection_json_pointers;
 use super::super::*;
 
-const SEALED_AS_SUBMITTED: &str = "Sealed as submitted; read it back with result_recovery.";
+const SEALED_AS_SUBMITTED: &str = "Sealed. risks says where it differs from what you submitted; read it back with result_recovery.";
 const RECONCILE_CRITERION: &str = concat!(
     "Use agent_task/get with both IDs omitted to read your active task. ",
     "Submit one criterion_results entry per effective criterion in the assignment and current attempt amendment. ",
@@ -99,7 +100,8 @@ pub(super) async fn handle_submit_agent_receipt(
         shows_lines: matches!(source, crate::tools::context::ToolCallSource::Direct),
     };
     let receipt = submitter.seal(args, SourceCheck::Required).await?;
-    Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
+    let changed_lines = tracker.lock().await.changed_lines();
+    Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt, changed_lines }))
 }
 
 impl Submitter<'_> {
@@ -128,6 +130,7 @@ async fn seal(&self, args: SubmitAgentReceiptArgs, check: SourceCheck<'_>) -> Re
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
     kept::withdraw(&turn);
     let mut draft = args.clone().into_receipt_draft(&task)?;
+    draft.risks.extend(super::refused_patches::kept(session).await);
     if let SourceCheck::Unconfirmed(gaps) = check {
         draft.status = AgentStatusClaim::NeedsMain;
         draft.risks.push(format!("{UNCONFIRMED_SOURCES}{gaps}"));
@@ -277,6 +280,9 @@ fn receipt_store_error(
     receipt_validation_refusal(reason, error.to_string(), correction)
 }
 
+const NOT_REPORTED: &str = "The report has no row for this criterion.";
+const CLAIM_LOWERED: &str = "Submitted as completed, sealed as needs_main because of:";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitAgentReceiptArgs {
@@ -293,7 +299,8 @@ struct SubmitAgentReceiptArgs {
 }
 
 impl SubmitAgentReceiptArgs {
-    fn into_receipt_draft(self, task: &AgentTask) -> Result<ReceiptDraft, FunctionCallError> {
+    fn into_receipt_draft(mut self, task: &AgentTask) -> Result<ReceiptDraft, FunctionCallError> {
+        self.settle_claim(task);
         let mut criterion_results = self
             .criterion_results
             .into_iter()
@@ -332,6 +339,38 @@ impl SubmitAgentReceiptArgs {
             next_action: self.next_action,
             host_layouts: Default::default(),
         })
+    }
+}
+
+impl SubmitAgentReceiptArgs {
+    /// Adds a row for each criterion that the report leaves out, and lowers a claimed completion
+    /// that its own rows or blockers contradict. A claim is never raised.
+    fn settle_claim(&mut self, task: &AgentTask) {
+        let assignment = &task.assignment;
+        for criterion in assignment.effective_criteria(task.current_attempt.amendment.as_ref()).iter() {
+            if self.criterion_results.iter().all(|row| row.criterion_id != criterion.id) {
+                self.criterion_results.push(ReceiptCriterionArgs {
+                    criterion_id: criterion.id.clone(),
+                    status: CriterionStatus::NotRun,
+                    evidence: Some(NOT_REPORTED.into()),
+                    evidence_ref: None,
+                });
+            }
+        }
+        if self.status != AgentStatusClaim::Completed {
+            return;
+        }
+        let mut reasons = self.criterion_results.iter()
+            .filter(|row| !assignment.completes_with(row.status))
+            .map(|row| format!("{} {}", row.criterion_id, row.status.as_str()))
+            .collect::<Vec<_>>();
+        if !self.blockers.is_empty() {
+            reasons.push("blockers".into());
+        }
+        if !reasons.is_empty() {
+            self.status = AgentStatusClaim::NeedsMain;
+            self.risks.push(format!("{CLAIM_LOWERED} {}.", reasons.join(", ")));
+        }
     }
 }
 
@@ -443,6 +482,7 @@ impl DeclaredChangeArgs {
 #[derive(Debug)]
 pub(super) struct SubmitAgentReceiptResult {
     receipt: AgentReceipt,
+    changed_lines: Vec<ChangedLines>,
 }
 
 impl Serialize for SubmitAgentReceiptResult {
@@ -463,6 +503,9 @@ impl Serialize for SubmitAgentReceiptResult {
 #[derive(Serialize)]
 struct SealedReceiptReply<'a> {
     receipt: &'static str,
+    /// What this turn changed, for a last look before the answer.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    changed_lines: &'a [ChangedLines],
     completion_evidence: JsonValue,
     /// Differs from the submission when the host added or resolved entries.
     risks: &'a [String],
@@ -481,6 +524,7 @@ impl ToolOutput for SubmitAgentReceiptResult {
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
         let reply = SealedReceiptReply {
             receipt: SEALED_AS_SUBMITTED,
+            changed_lines: &self.changed_lines,
             completion_evidence: bounded_receipt_projection(&self.receipt),
             risks: &self.receipt.risks,
             result_recovery: stored_attempt_locator(self.receipt.assignment_id, Some(self.receipt.attempt_id)),

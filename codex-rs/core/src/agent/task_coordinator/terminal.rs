@@ -6,7 +6,6 @@ use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::NonproductiveRecovery;
 use codex_agent_task_store::PendingTerminalOutcome;
 use codex_agent_task_store::ReceiptDraft;
-use chrono::DateTime;
 use chrono::Utc;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::AssignmentId;
@@ -496,55 +495,6 @@ impl AgentTaskCoordinator {
         Ok(self.live_terminal_dispatch_pending(attempt_id)
             || store.has_retained_terminal_outcome(attempt_id).await?
             || self.live_terminal_dispatch_pending(attempt_id))
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Fence stalled recovery against local attempt and binding transitions"
-    )]
-    pub(crate) async fn recover_stalled_binding(
-        &self,
-        observed: &AgentTaskBinding,
-        no_progress_before: DateTime<Utc>,
-    ) -> StoreResult<Option<NonproductiveRecovery>> {
-        let update = self.assignment_update(observed.assignment_id);
-        let _guard = update.lock().await;
-        self.require_root_scope(&observed.root_session_id)?;
-        let store = self.required_store()?;
-        if !store.get_agent_task_binding(observed.assignment_id).await?.is_some_and(|current| {
-            current.attempt_id == observed.attempt_id && current.thread_id == observed.thread_id
-        }) {
-            return Ok(None);
-        }
-        if self.terminal_dispatch_pending(store.as_ref(), observed.attempt_id).await? {
-            return Ok(None);
-        }
-        let recovery = store
-            .recover_nonproductive_assignment_for_attempt(
-                observed.assignment_id, observed.attempt_id, no_progress_before,
-            )
-            .await?;
-        if let NonproductiveRecovery::Recovered(receipt) = &recovery {
-            self.mark_attempt_abandoned(receipt.assignment_id, receipt.attempt_id);
-        } else if store.has_retained_terminal_outcome(observed.attempt_id).await?
-            || self.live_terminal_dispatch_pending(observed.attempt_id)
-        {
-            // SQLite may have seen custody acquired after the initial check.
-            // Do not reinterpret that refusal as permission to send a nudge.
-            return Ok(None);
-        }
-        Ok(Some(recovery))
-    }
-
-    pub(crate) async fn stalled_nudge_binding_is_current(
-        &self,
-        observed: &AgentTaskBinding,
-        reserved_at: DateTime<Utc>,
-    ) -> StoreResult<bool> {
-        self.require_root_scope(&observed.root_session_id)?;
-        Ok(!self.live_terminal_dispatch_pending(observed.attempt_id)
-            && self.required_store()?.stalled_nudge_reservation_is_current(observed, reserved_at).await?
-            && !self.live_terminal_dispatch_pending(observed.attempt_id))
     }
 
     #[expect(

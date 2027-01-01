@@ -2,7 +2,6 @@
 //! qualifying worker seal are separate facts; never substitute the latest attempt.
 
 use super::*;
-use crate::local::gates::gate_matches_verdict_sql;
 
 pub struct FollowupCoverage<'a> {
     pub root_session_id: &'a str,
@@ -25,8 +24,6 @@ pub struct FollowupStatus {
     message_id: String,
     consumed_turn_id: Option<String>,
     attempt_state: Option<AttemptState>,
-    sealed_gate_rejected: bool,
-    pending_gates: Vec<GateKind>,
     superseded: bool,
     reviewed: bool,
 }
@@ -44,14 +41,9 @@ impl FollowupStatus {
         self.observed().then_some((self.assignment_id, self.attempt_id))
     }
 
-    pub fn needs_gate_review(&self) -> bool {
-        self.attempt_state == Some(AttemptState::Completed) && !self.pending_gates.is_empty()
-    }
-
-    /// Consumption only commits while active. Pending gates, replaceable
-    /// historical verdicts and restorable evidence do not prove a dead end.
+    /// Consumption only commits while active. Restorable evidence does not prove a dead end.
     pub fn requires_handoff(&self) -> bool {
-        self.superseded || self.reviewed || self.sealed_gate_rejected || match self.attempt_state {
+        self.superseded || self.reviewed || match self.attempt_state {
             Some(AttemptState::Active) | None => false,
             Some(AttemptState::Completed) => self.consumed_turn_id.is_none(),
             Some(AttemptState::NeedsMain | AttemptState::Violated | AttemptState::Abandoned) => true,
@@ -65,7 +57,9 @@ pub struct FollowupSettlement {
     pub turn_id: String,
     pub call_id: String,
     pub message_id: String,
-    pub evidence: Option<String>,
+    /// The attempt read the message and then completed its contract.
+    pub completed: bool,
+    pub evidence: String,
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +105,6 @@ async fn followup_seal_tx(
     if !rechecks.deferred.is_empty() {
         return Ok(FollowupSeal::Deferred);
     }
-    // The sender query already requires cleared gates for this exact seal.
     // Consumption can settle custody only, never an assessment of the work.
     Ok(crate::model::delegation::applicable_scope(&assignment, &attempt, &assessed)
         .map_or(FollowupSeal::Deferred, |scope| FollowupSeal::Eligible(assignment.assignment_kind, scope)))
@@ -126,6 +119,12 @@ fn followup_ownership_conflict(reason: &str, record: &FollowupCoverage<'_>) -> S
         record.turn_id, record.call_id, record.coverage_id, record.message_id,
         record.assignment_id, record.attempt_id,
     ))
+}
+
+/// Closes the delivery only. What the attempt left open is reported with its result.
+fn followup_ended_evidence(attempt_id: AttemptId, message_id: &str, state: AttemptState, superseded: bool) -> String {
+    let end = if superseded { "was replaced by a later attempt".to_string() } else { format!("ended as {}", state.as_str()) };
+    format!("Delivered, not completed: attempt {attempt_id}, which follow-up {message_id} was for, {end}.")
 }
 
 fn followup_consumed_evidence(
@@ -204,28 +203,6 @@ impl LocalAgentTaskStore {
         Ok(())
     }
 
-    /// Whether one of these threads has an active correction attempt that no follow-up was ever
-    /// sent for. An amendment starts no worker, so such an attempt stands still.
-    pub async fn has_correction_without_followup(
-        &self,
-        root_session_id: &str,
-        thread_ids: &[String],
-    ) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM agent_task_bindings b
-                JOIN attempts a ON a.attempt_id = b.attempt_id
-                WHERE b.root_session_id = ? AND b.thread_id IN (SELECT value FROM json_each(?))
-                  AND a.state = ? AND a.ordinal > 0
-                  AND NOT EXISTS (SELECT 1 FROM followup_coverage f WHERE f.attempt_id = a.attempt_id))",
-        )
-        .bind(root_session_id)
-        .bind(encode(&thread_ids)?)
-        .bind(encode(&AttemptState::Active)?)
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
     /// Only the receiver's durable history commit can publish this fact. The
     /// active-state predicate is part of the write: a receipt already sealed
     /// before this commit cannot qualify, even under another runtime process.
@@ -287,7 +264,9 @@ impl LocalAgentTaskStore {
         loop {
             let rows = sqlx::query(concat!(
                 "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
-                        f.assignment_id, f.attempt_id
+                        f.assignment_id, f.attempt_id, a.state,
+                        EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
+                                AND newer.ordinal > a.ordinal) AS superseded
                  FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
                  JOIN assignments s ON s.assignment_id = f.assignment_id
                  WHERE f.root_session_id = ? AND f.sender_thread_id = ?
@@ -297,12 +276,8 @@ impl LocalAgentTaskStore {
                    AND CASE WHEN json_valid(s.body_json)
                             THEN json_extract(s.body_json, '$.assignment_record_version') = ?
                             ELSE 0 END
-                   AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
-                   AND a.state = ?
-                   AND NOT EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
-                                   AND newer.ordinal > a.ordinal)
-                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
-                                   AND (g.status NOT IN (?, ?) OR NOT ", gate_matches_verdict_sql!(), "))
+                   AND f.reviewed = 0
+                   AND a.state <> ?
                  ORDER BY f.message_id LIMIT ?",
             ))
             .bind(root_session_id)
@@ -311,9 +286,7 @@ impl LocalAgentTaskStore {
             .bind(after.as_deref())
             .bind(after.as_deref())
             .bind(ASSIGNMENT_RECORD_VERSION)
-            .bind(encode(&AttemptState::Completed)?)
-            .bind(encode(&GateStatus::Passed)?)
-            .bind(encode(&GateStatus::Waived)?)
+            .bind(encode(&AttemptState::Active)?)
             .bind(PAGE_SIZE as i64)
             .fetch_all(&mut **tx)
             .await?;
@@ -334,6 +307,22 @@ impl LocalAgentTaskStore {
                     }
                     Err(error) => return Err(error),
                 };
+                let message_id: String = row.try_get("message_id")?;
+                let consumed_turn_id: Option<String> = row.try_get("consumed_turn_id")?;
+                let state: AttemptState = decode(row.try_get::<&str, _>("state")?)?;
+                let superseded: bool = row.try_get("superseded")?;
+                let Some(consumed_turn_id) = consumed_turn_id.filter(|_| state == AttemptState::Completed && !superseded) else {
+                    results.push(FollowupSettlement {
+                        assignment_id,
+                        attempt_id,
+                        turn_id: row.try_get("turn_id")?,
+                        call_id: row.try_get("call_id")?,
+                        evidence: followup_ended_evidence(attempt_id, &message_id, state, superseded),
+                        message_id,
+                        completed: false,
+                    });
+                    continue;
+                };
                 let seal = match seals.entry((assignment_id, attempt_id)) {
                     hash_map::Entry::Occupied(entry) => *entry.get(),
                     hash_map::Entry::Vacant(entry) => {
@@ -346,14 +335,12 @@ impl LocalAgentTaskStore {
                         })
                     }
                 };
-                let message_id: String = row.try_get("message_id")?;
-                let consumed_turn_id: String = row.try_get("consumed_turn_id")?;
-                let evidence = match seal {
+                let (completed, evidence) = match seal {
                     // The consumer marks every returned row reviewed. Never
                     // retire a restorable observation as an immutable failure.
                     FollowupSeal::Deferred => continue,
-                    FollowupSeal::Ineligible => None,
-                    FollowupSeal::Eligible(assignment_kind, scope) => Some(followup_consumed_evidence(assignment_kind, assignment_id, attempt_id, &message_id, &consumed_turn_id, scope)),
+                    FollowupSeal::Ineligible => (false, followup_ended_evidence(attempt_id, &message_id, state, superseded)),
+                    FollowupSeal::Eligible(assignment_kind, scope) => (true, followup_consumed_evidence(assignment_kind, assignment_id, attempt_id, &message_id, &consumed_turn_id, scope)),
                 };
                 results.push(FollowupSettlement {
                     assignment_id,
@@ -361,6 +348,7 @@ impl LocalAgentTaskStore {
                     turn_id: row.try_get("turn_id")?,
                     call_id: row.try_get("call_id")?,
                     message_id,
+                    completed,
                     evidence,
                 });
             }
@@ -379,14 +367,9 @@ impl LocalAgentTaskStore {
         sender_thread_id: &str,
         ids: &[&str],
     ) -> StoreResult<BTreeMap<String, FollowupStatus>> {
-        let [failed, changes_requested] = GateStatus::REJECTED;
         let rows = sqlx::query(concat!(
             "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.call_id, f.message_id,
                     f.consumed_turn_id, f.reviewed, a.state,
-                    EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
-                            AND g.status IN (?, ?) AND ", gate_matches_verdict_sql!(), ") AS sealed_gate_rejected,
-                    (SELECT json_group_array(json(g.kind)) FROM gates g
-                     WHERE g.assignment_id = a.assignment_id AND NOT ", gate_matches_verdict_sql!(), ") AS pending_gates,
                     EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
                             AND newer.ordinal > a.ordinal) AS superseded
              FROM followup_coverage f
@@ -398,8 +381,6 @@ impl LocalAgentTaskStore {
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
                AND f.coverage_id IN (SELECT value FROM json_each(?))",
         ))
-        .bind(encode(&failed)?)
-        .bind(encode(&changes_requested)?)
         .bind(ASSIGNMENT_RECORD_VERSION)
         .bind(root_session_id)
         .bind(sender_thread_id)
@@ -415,8 +396,6 @@ impl LocalAgentTaskStore {
                 consumed_turn_id: row.try_get("consumed_turn_id")?,
                 // A dispatch without a readable assignment stays owner-managed.
                 attempt_state: row.try_get::<Option<&str>, _>("state")?.map(decode).transpose()?,
-                pending_gates: decode(row.try_get::<&str, _>("pending_gates")?)?,
-                sealed_gate_rejected: row.try_get("sealed_gate_rejected")?,
                 superseded: row.try_get("superseded")?,
                 reviewed: row.try_get("reviewed")?,
             }))

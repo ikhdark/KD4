@@ -21,13 +21,8 @@ use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
 const OPEN_PLAN_HOLDS_DELIVERY: &str = concat!(
-    "Native final delivery is held by open plan obligations. ",
-    "If the exact result is still final and existing evidence supports closing all remaining obligations in one status-changing update, ",
-    "call only update_plan, directly or as the sole tool in a Code Mode cell with no output; emit no prose. ",
-    "Use plan_revision as expected_revision and set[].step_id from unfinished_steps (or the listed indexes in set_plan_status). ",
-    "Add resolve only for fulfilled IDs whose next_operation is resolve. ",
-    "Resolve-only, inventory changes, structural edits, recovery reads, or missing or stale proof require normal continuation. ",
-    "The runtime checks whether it can publish the original; do not close obligations just to release it.",
+    "Your finished result is kept, but the plan still has the open work below. Finish what is not done. ",
+    "If all of it is done, one update_plan call that completes those steps releases the result as it is.",
 );
 
 /// Tool-owned final text held for one ordinary plan-only reconciliation.

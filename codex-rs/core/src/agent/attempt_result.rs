@@ -8,7 +8,6 @@ use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::SourceManifest;
 use codex_tools::builtin_specs::AgentAcceptance as Acceptance;
-use codex_verification::delegation::Settlement;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -38,9 +37,6 @@ pub(crate) struct AgentAttemptResult {
     pub(crate) projected_from: Option<codex_protocol::protocol::AgentStatus>,
     #[serde(skip)]
     pub(crate) source_lists_omitted: bool,
-    // Advisory at delivery only, never part of the immutable seal.
-    #[serde(skip)]
-    settlement: Option<Settlement>,
 }
 
 /// The content hashes of the whole write scope and of every file that a report cites. They can be
@@ -123,7 +119,6 @@ impl AgentAttemptResult {
         Self {
             attempt, receipt, projected_from: None, source_lists_omitted: false,
             acceptance: Acceptance::NotEvaluated,
-            settlement: None,
         }
     }
 
@@ -138,7 +133,6 @@ impl AgentAttemptResult {
         let lists = receipt.as_mut().map(SourceLists::take);
         Self {
             projected_from,
-            settlement: task.delegation_coverage.map(|coverage| coverage.settlement),
             source_lists_omitted: baseline.is_some() || lists.is_some_and(|lists| !lists.is_empty()),
             ..Self::new(attempt, receipt)
         }
@@ -179,11 +173,6 @@ impl AgentAttemptResult {
     fn bound_receipt(&self, binding: &AgentTaskBinding) -> Option<&AgentReceipt> {
         let receipt = self.sealed_receipt()?;
         receipt_matches_binding(receipt, binding).then_some(receipt)
-    }
-
-    pub(crate) fn bound_settlement(&self, binding: &AgentTaskBinding) -> Option<Settlement> {
-        self.bound_receipt(binding)?;
-        self.settlement
     }
 
     pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {

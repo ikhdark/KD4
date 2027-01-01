@@ -36,12 +36,6 @@ pub enum StoreError {
     CorrectionNeedsWriteScope(AssignmentId),
     #[error("operation requires root authority")]
     RootAuthorityRequired,
-    #[error("gate {gate} may be waived only through the root-authorized waiver operation")]
-    GateWaiverRequired { gate: String },
-    #[error("gate {gate} has no pending gate to waive")]
-    GateNotPending { gate: String },
-    #[error("gate {gate} is already sealed")]
-    GateAlreadySealed { gate: String },
     #[error("receipt criterion results do not match the assignment: {0}")]
     CriterionResultsInvalid(String),
     #[error("receipt references validation calls not owned by the current attempt: {call_ids:?}")]

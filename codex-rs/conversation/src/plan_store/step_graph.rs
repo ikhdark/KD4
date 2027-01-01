@@ -64,6 +64,31 @@ pub struct AddedStep {
     needs: Option<Vec<StepRef>>,
 }
 
+impl AddedStep {
+    /// Whether any of these rows names another one by its position.
+    pub(super) fn any_by_index(rows: &[Self]) -> bool {
+        rows.iter().flat_map(|row| row.under.iter().chain(row.needs.iter().flatten()))
+            .any(|reference| matches!(reference, StepRef::Index(_)))
+    }
+}
+
+/// The rows that stay, with their references moved along. One to a dropped row goes with it.
+pub(super) fn without_rows(rows: Vec<PlanStepArg>, drops: impl Fn(&str) -> bool) -> Vec<PlanStepArg> {
+    let mut left = 0;
+    let places = rows.iter().map(|row| {
+        (!drops(&row.step)).then(|| { left += 1; left - 1 })
+    }).collect::<Vec<_>>();
+    let moved = |reference: StepRef| match reference {
+        StepRef::Index(index) => places.get(index).copied().flatten().map(StepRef::Index),
+        id => Some(id),
+    };
+    rows.into_iter().zip(&places).filter(|(_, place)| place.is_some()).map(|(mut row, _)| {
+        row.under = row.under.and_then(&moved);
+        row.needs = row.needs.map(|needs| needs.into_iter().filter_map(&moved).collect());
+        row
+    }).collect()
+}
+
 impl StepRef {
     /// The position that this names among rows with the given IDs.
     fn position(&self, ids: &[String], rows: usize) -> Result<usize, String> {

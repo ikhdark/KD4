@@ -8,8 +8,6 @@ use freshness::SourceFreshness;
 
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AttemptId;
-use codex_agent_task_store::DEFAULT_OBSERVATION_LIMIT;
-use codex_agent_task_store::MAX_OBSERVATION_LIMIT;
 use serde_json::json;
 
 use crate::agent::attempt_result::AgentAttemptResult;
@@ -17,7 +15,7 @@ use crate::agent::attempt_result::omit_host_evidence;
 use crate::agent::attempt_result::stored_attempt_locator;
 use super::GET_AGENT_TASK_TOOL;
 use super::assignment_refusal;
-use super::parse_assignment_id;
+use super::named_assignment;
 use super::projection::bounded_task_projection_metadata;
 use super::projection::canonical_task_json;
 use super::projection::task_projection;
@@ -27,13 +25,45 @@ use super::task_store_error;
 use super::task_store_unavailable;
 
 const ASSIGNMENT_REQUIRED: &str = concat!(
-    "Pass the assignment_id returned for this task by agent_control/spawn or agent_team/list typed_tasks. ",
+    "Name the worker in assignment_id. ",
     "Only a bound worker reading its own active task may omit both assignment_id and attempt_id.",
 );
+/// Recorded lookups mostly asked for 0 to 5. The newest ones say where the worker stands.
+const SHOWN_OBSERVATIONS: usize = 3;
 /// The field of `GetAgentTaskResult` that says what a copy leaves out.
 const LEFT_OUT: &str = "left_out";
+const CAPSULE_IN_CONTEXT: &str =
+    "Your task capsule is still in your context and still applies as it is. Nothing was added to it.";
 const STALE_SELF_LOOKUP: &str =
     "agent_task/get: this turn's bound attempt is no longer current and active.";
+
+/// The answer to a worker that looks up what it already has.
+#[derive(Serialize)]
+struct OwnActiveTask {
+    assignment_id: String,
+    attempt_id: String,
+    state: codex_agent_task_store::AttemptState,
+    contract: &'static str,
+    full_record: JsonValue,
+}
+
+impl_json_output!(OwnActiveTask, GET_AGENT_TASK_TOOL);
+
+/// The capsule of this very attempt, whole. A first attempt and a correction have one each.
+async fn capsule_in_context(
+    session: &crate::session::session::Session,
+    binding: &codex_agent_task_store::AgentTaskBinding,
+) -> bool {
+    use codex_context_fragments::user_context::TASK_CAPSULE;
+    use codex_protocol::models::ContentItem;
+    use codex_protocol::models::ResponseItem;
+    let attempt = binding.attempt_id.to_string();
+    session.clone_history().await.raw_items().iter().any(|item| {
+        let ResponseItem::Message { role, content, .. } = item else { return false };
+        role == "user" && content.iter().any(|part| matches!(part, ContentItem::InputText { text }
+            if text.starts_with(TASK_CAPSULE.0) && text.trim_end().ends_with(TASK_CAPSULE.1) && text.contains(&attempt)))
+    })
+}
 
 pub(super) async fn handle_get_agent_task(
     invocation: ToolInvocation,
@@ -48,15 +78,10 @@ pub(super) async fn handle_get_agent_task(
     let turn = Arc::clone(&step_context.turn);
     let arguments = function_arguments(payload.clone())?;
     let args: GetAgentTaskArgs = parse_arguments(&arguments)?;
-    let observation_limit = args
-        .observation_limit
-        .unwrap_or(DEFAULT_OBSERVATION_LIMIT)
-        .min(MAX_OBSERVATION_LIMIT);
-
     let coordinator = session.services.agent_control.task_coordinator();
     let caller_binding = coordinator.binding_for_turn(&turn);
     let assignment_id = match &args.assignment_id {
-        Some(id) => parse_assignment_id(GET_AGENT_TASK_TOOL, id)?,
+        Some(id) => named_assignment(session, &turn, GET_AGENT_TASK_TOOL, id)?,
         None => caller_binding
             .as_ref()
             .filter(|binding| {
@@ -81,7 +106,7 @@ pub(super) async fn handle_get_agent_task(
             source_freshness,
         }));
     }
-    let mut task = coordinator.get_agent_task(assignment_id, Some(observation_limit)).await
+    let mut task = coordinator.get_agent_task(assignment_id, Some(SHOWN_OBSERVATIONS)).await
         .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
     // Authorization precedes this snapshot. An intervening amendment must not
     // silently substitute another attempt for a bound self lookup.
@@ -93,6 +118,18 @@ pub(super) async fn handle_get_agent_task(
             "{STALE_SELF_LOOKUP} Read the original attempt and any receipt with agent_task/get, assignment_id={assignment_id}, attempt_id={}.",
             binding.attempt_id,
         )));
+    }
+    if args.assignment_id.is_none()
+        && let Some(binding) = &caller_binding
+        && capsule_in_context(session, binding).await
+    {
+        return Ok(boxed_tool_output(OwnActiveTask {
+            assignment_id: binding.assignment_id.to_string(),
+            attempt_id: binding.attempt_id.to_string(),
+            state: task.current_attempt.state,
+            contract: CAPSULE_IN_CONTEXT,
+            full_record: stored_attempt_locator(binding.assignment_id, Some(binding.attempt_id)),
+        }));
     }
     let reads_own_task = caller_binding
         .as_ref()
@@ -177,7 +214,9 @@ struct GetAgentTaskArgs {
     #[serde(default, deserialize_with = "schema::present_string")]
     assignment_id: Option<String>,
     attempt_id: Option<String>,
-    observation_limit: Option<usize>,
+    /// Earlier versions asked how many to show.
+    #[serde(rename = "observation_limit")]
+    _observation_limit: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Serialize)]

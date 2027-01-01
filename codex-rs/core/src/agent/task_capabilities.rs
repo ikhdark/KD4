@@ -16,8 +16,6 @@ const UNBOUND_WRITE_REFUSAL: &str =
 const READ_ONLY_WRITE_REFUSAL: &str = "read-only assignments cannot write source";
 const DELEGATION_REFUSAL: &str =
     "workers cannot delegate execution authority; only the root can admit a new assignment";
-const GATE_REFUSAL: &str =
-    "workers cannot seal acceptance gates; the root must independently review their receipts";
 const CONTRACT_REFUSAL: &str =
     "subagents cannot create or broaden execution contracts; work outside this contract requires root admission";
 const EXTERNAL_TOOL_REFUSAL: &str =
@@ -269,7 +267,6 @@ pub(crate) fn authorize_assignment_tool(
     authorization: Option<&codex_agent_task_store::AgentTaskAuthorization>,
     class: TypedToolClass,
     semantic_name: &str,
-    payload: &crate::tools::context::ToolPayload,
 ) -> Result<(), CapabilityDenied> {
     let refused = |reason: &str| CapabilityDenied::new(semantic_name, reason);
     if matches!(semantic_name, "spawn_agent" | "followup_task") {
@@ -277,19 +274,7 @@ pub(crate) fn authorize_assignment_tool(
     }
     match class {
         TypedToolClass::ReadSearch | TypedToolClass::Shell | TypedToolClass::AgentCommunication
-        | TypedToolClass::CodeModeControl => Ok(()),
-        TypedToolClass::OwnTask => {
-            let grouped_gate = semantic_name == "agent_task" && match payload {
-                crate::tools::context::ToolPayload::Function { arguments, .. } =>
-                    serde_json::from_str::<serde_json::Value>(arguments).ok()
-                        .and_then(|value| value.get("operation").and_then(|value| value.as_str()).map(str::to_owned))
-                        .is_some_and(|operation| operation == "set_gate"),
-                _ => true,
-            };
-            if semantic_name == "set_agent_gate" || grouped_gate {
-                Err(refused(GATE_REFUSAL))
-            } else { Ok(()) }
-        }
+        | TypedToolClass::CodeModeControl | TypedToolClass::OwnTask => Ok(()),
         TypedToolClass::StructuredEdit if semantic_name == "apply_patch" => {
             require_patch_authority(authorization)
                 .map_err(|reason| CapabilityDenied::new(semantic_name, reason))

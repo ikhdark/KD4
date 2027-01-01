@@ -4,7 +4,7 @@ use codex_agent_task_store::IntegrationPlan;
 
 use super::super::*;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct SpawnAgentResult {
     pub(super) task_name: String,
     pub(super) assignment_id: String,
@@ -12,6 +12,12 @@ pub(crate) struct SpawnAgentResult {
     pub(super) integration_plan: IntegrationPlan,
     pub(super) overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
     pub(super) coverage_id: String,
+    /// The worker whose unfinished work this one continues, also when the host noticed that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) takes_over: Option<String>,
+    /// This call repeats an earlier one and started nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) already_started: bool,
 }
 
 impl SpawnAgentResult {

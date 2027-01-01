@@ -17,9 +17,9 @@ use crate::agent_communication::completion::CarriedAttempt;
 use crate::agent_communication::completion::carried_attempt;
 use crate::session::session::Session;
 
-use super::activity::earliest_deadline;
-use super::activity::wait_until_deadline;
 use super::open_wait::OpenWait;
+use super::open_wait::earliest_deadline;
+use super::open_wait::wait_until_deadline;
 
 /// The message follows the child's receipt within its turn end, normally in a fraction of a
 /// second. This only bounds a delivery that failed.
@@ -85,31 +85,56 @@ pub(super) async fn results_in_messages(
     }
 }
 
+/// The attempts whose complete result this agent has read as a message.
+pub(super) async fn results_in_history<'a>(
+    session: &Session,
+    attempts: impl Iterator<Item = &'a AttemptId> + Clone,
+) -> HashSet<AttemptId> {
+    let mut found = HashMap::new();
+    look_in_history(session, attempts, &mut found).await;
+    found.into_iter()
+        .filter_map(|(attempt, carried)| (carried == CarriedAttempt::Complete).then_some(attempt))
+        .collect()
+}
+
 async fn carried_attempts<'a>(
     session: &Session,
     attempts: impl Iterator<Item = &'a AttemptId> + Clone,
 ) -> HashMap<AttemptId, CarriedAttempt> {
     let mut found = HashMap::new();
-    let mut look = |message: &str| {
-        for attempt in attempts.clone() {
-            if let Some(carried) = carried_attempt(message, *attempt)
-                && found.get(attempt) != Some(&CarriedAttempt::Complete)
-            {
-                found.insert(*attempt, carried);
-            }
-        }
-    };
     for mail in session.input_queue.pending_passive_mail().await {
-        look(&mail.content);
+        look(&mail.content, attempts.clone(), &mut found);
     }
+    look_in_history(session, attempts, &mut found).await;
+    found
+}
+
+fn look<'a>(
+    message: &str,
+    attempts: impl Iterator<Item = &'a AttemptId>,
+    found: &mut HashMap<AttemptId, CarriedAttempt>,
+) {
+    for attempt in attempts {
+        if let Some(carried) = carried_attempt(message, *attempt)
+            && found.get(attempt) != Some(&CarriedAttempt::Complete)
+        {
+            found.insert(*attempt, carried);
+        }
+    }
+}
+
+async fn look_in_history<'a>(
+    session: &Session,
+    attempts: impl Iterator<Item = &'a AttemptId> + Clone,
+    found: &mut HashMap<AttemptId, CarriedAttempt>,
+) {
     for item in session.clone_history().await.raw_items() {
         if let ResponseItem::AgentMessage { content, .. } = item {
             for part in content {
                 if let AgentMessageInputContent::InputText { text } = part {
-                    look(text);
+                    look(text, attempts.clone(), found);
                 }
             }
         }
     }
-    found
 }

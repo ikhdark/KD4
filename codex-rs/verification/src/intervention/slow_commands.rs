@@ -10,9 +10,7 @@ use sha2::Digest;
 
 pub(super) const REMINDER: &str = concat!(
     "<slow_command>\n",
-    "The commands named below took long. Do not stop, restart or repeat them because of this notice.\n",
-    "While a long command runs, go on with work that does not need its result; its completion arrives by itself. Run independent commands together unless that would distort a measurement.\n",
-    "Before the next long command, check whether a smaller one answers the same question. A run that reliable evidence needs may take as long as it takes.\n",
+    "The commands named below took long. Do not stop, restart or repeat them because of this notice. The completion of a long one arrives by itself.\n",
     "</slow_command>",
 );
 const REUSE_THE_PROGRAM: &str = "The program that a build wrote stays usable while its sources are unchanged: run it directly, and put further cases in it instead of building another one.";

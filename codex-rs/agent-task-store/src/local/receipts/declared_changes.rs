@@ -82,7 +82,7 @@ fn large_after_patch(path: &str) -> String {
 }
 
 fn build_folders_not_compared(folders: impl std::fmt::Display) -> String {
-    format!("Nothing in these build output folders was compared, so changes there are not listed, also to files that were patched or present at dispatch: {folders}")
+    format!("Nothing in these folders of build output or Git-ignored files was compared, so changes there are not listed, also to files that were patched or present at dispatch: {folders}")
 }
 
 /// The first paths, and how many more there are.

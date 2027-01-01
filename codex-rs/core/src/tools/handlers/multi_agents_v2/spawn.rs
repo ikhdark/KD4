@@ -3,7 +3,6 @@
 use super::*;
 use crate::agent::control::SpawnAgentOptions;
 use crate::agent::next_thread_spawn_depth;
-use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use codex_tools::builtin_specs::create_spawn_agent_tool_v2;
 use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_agent_task_store::AssignmentId;
@@ -20,23 +19,29 @@ mod admission_metrics;
 mod admission_probe;
 mod arguments;
 mod batch;
+mod batch_hooks;
 mod capsule;
 mod contract;
+mod dependency_results;
 mod handoff;
 mod launch;
 mod prerequisites;
 mod race;
 mod refusals;
+mod repeated;
 mod reservation;
+mod rival_checkouts;
 mod result;
 mod rollback;
 pub(in crate::tools::handlers) mod session_source;
 mod staging;
 mod started;
 pub(in crate::tools::handlers) mod startup_preflight;
+mod unfinished_predecessor;
 pub(crate) mod unstarted;
 pub(super) mod worker_instructions;
 mod working_directory;
+mod write_order;
 
 const SPAWN_TRACE_TARGET: &str = module_path!();
 const MISSING_RETAINED_DISPATCH: &str = "missing retained dispatch";
@@ -46,6 +51,7 @@ use admission::AdmissionTarget;
 use admission::AdmittedSpawn;
 use admission::admit_assignment;
 use admission_probe::refuse_correctable_assignment;
+use admission_probe::refuse_external_tools;
 use admission_probe::refuse_inadmissible_references;
 use launch::await_spawn_or_cancel;
 use launch::spawn_cancelled;
@@ -76,17 +82,9 @@ use rollback::roll_back_launch;
 use started::StartedWorker;
 use started::record_started_worker;
 use working_directory::admit_working_directory;
+use write_order::Footprint;
 
-#[derive(Default)]
-pub(crate) struct Handler {
-    options: SpawnAgentToolOptions,
-}
-
-impl Handler {
-    pub(crate) fn new(options: SpawnAgentToolOptions) -> Self {
-        Self { options }
-    }
-}
+pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {
     fn tool_name(&self) -> ToolName {
@@ -94,7 +92,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_spawn_agent_tool_v2(self.options)
+        create_spawn_agent_tool_v2()
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -218,7 +216,8 @@ async fn spawn_agent_with_coverage(
     };
     if !ticket.begin_launch() {
         return Err(spawn_cancelled());
-    }    let task_name = args.task_name.clone();
+    }
+    let task_name = args.task_name.clone();
     let AdmittedSpawn {
         reservation_metric: mut typed_reservation_metric,
         consumed: consumed_typed_spawn,
@@ -249,6 +248,10 @@ async fn spawn_agent_with_coverage(
         }
         None => launch_payload,
     };
+    let launch_payload = capsule::with_related_work(
+        launch_payload, dependency_results::DEPENDENCY_RESULTS,
+        &dependency_results::for_new_worker(&session, &assignment.dependencies).await,
+    );
     append_worker_instructions(
         config.developer_instructions.get_or_insert_default(),
         &assignment,
@@ -344,6 +347,8 @@ async fn spawn_agent_with_coverage(
         integration_plan,
         overlap_warnings,
         coverage_id,
+        takes_over: related.as_ref().and_then(|related| related.predecessor()),
+        already_started: false,
     }, admitted))
 }
 

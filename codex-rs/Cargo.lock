@@ -691,9 +691,11 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "codex-file-system",
+ "codex-git-utils",
  "codex-state",
  "codex-utils-absolute-path",
  "codex-verification",
+ "dunce",
  "hex",
  "serde",
  "serde_json",

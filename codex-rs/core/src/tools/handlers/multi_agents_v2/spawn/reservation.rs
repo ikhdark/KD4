@@ -16,11 +16,9 @@ use super::admission_metrics::SpawnReservationObservation;
 use super::admission_metrics::TypedSpawnReservationMetric;
 use super::refusals::not_admitted;
 
-const CAPACITY_REFUSAL_NEXT_ACTION: &str = concat!(
-    "No assignment or child was admitted. Continue independent work. ",
-    "Use agent_team/wait for already-outstanding child work if waiting is useful; request fresh admission only after a real capacity change. ",
-    "Existing admission checks still apply.",
-);
+/// A full execution slot queues the worker. This is the number of loaded agents.
+const CAPACITY_REFUSAL_NEXT_ACTION: &str =
+    "No assignment or child was admitted. Spawn it again after a worker has ended.";
 
 /// Both reserving and consuming the reservation precede durable admission.
 /// A path conflict says nothing about the state of the existing worker.

@@ -1,9 +1,7 @@
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::tools::context::ToolInvocation;
 use crate::tools::exposure::AgentSurfaceStage;
-use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_v2::AbandonAgentTaskHandler;
-use crate::tools::handlers::multi_agents_v2::AmendAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::GetAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::GetAgentPartialResultHandler;
@@ -11,11 +9,9 @@ use crate::tools::handlers::multi_agents_v2::PublishAgentPartialResultHandler;
 use crate::tools::handlers::multi_agents_v2::InterruptAgentHandler;
 use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
-use crate::tools::handlers::multi_agents_v2::SetAgentGateHandler;
 use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SubmitAgentReceiptHandler;
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
-use crate::tools::handlers::multi_agents_v2::WaiveAgentGateHandler;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExposure;
 use codex_tools::ResponsesApiNamespace;
@@ -43,21 +39,17 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
     if agent_surface_stage != AgentSurfaceStage::Prohibited {
         // Agent coordination is a core-owned top-level control: the model
         // spawns, wakes and waits for agents directly, never from a cell.
-        // Messages, and the grouped operations in `CELL_OPERATIONS`, run in cells as well.
+        // Messages, and the grouped operations in `CELL_OPERATIONS`, are offered in cells only.
         let exposure = ToolExposure::DirectModelOnly;
         if can_spawn {
             planned_tools.add_arc_with_exposure_and_authorization_class(
-                multi_agent_v2_handler(
-                    SpawnAgentHandlerV2::new(SpawnAgentToolOptions {
-                        single_assignment_only: !context.exposure_identity.spawn_batch_available,
-                    }),
-                ),
+                multi_agent_v2_handler(SpawnAgentHandlerV2),
                 exposure,
                 TypedToolClass::RootTaskControl,
             );
         }
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(SendMessageHandlerV2),
+            Arc::new(AgentsNamespace { handler: Arc::new(SendMessageHandlerV2), in_cells_only: true }),
             exposure,
             TypedToolClass::AgentCommunication,
         );
@@ -100,11 +92,6 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             exposure,
             TypedToolClass::OwnTask,
         );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(SetAgentGateHandler),
-            exposure,
-            TypedToolClass::OwnTask,
-        );
         if worker {
             planned_tools.add_arc_with_exposure_and_authorization_class(
                 multi_agent_v2_handler(PublishAgentPartialResultHandler),
@@ -118,16 +105,6 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             );
         }
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(AmendAgentTaskHandler),
-            exposure,
-            TypedToolClass::RootTaskControl,
-        );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(WaiveAgentGateHandler),
-            exposure,
-            TypedToolClass::RootTaskControl,
-        );
-        planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(AbandonAgentTaskHandler),
             exposure,
             TypedToolClass::RootTaskControl,
@@ -138,11 +115,13 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
 fn multi_agent_v2_handler(
     handler: impl CoreToolRuntime + 'static,
 ) -> Arc<dyn CoreToolRuntime> {
-    Arc::new(AgentsNamespace { handler: Arc::new(handler) })
+    Arc::new(AgentsNamespace { handler: Arc::new(handler), in_cells_only: false })
 }
 
 struct AgentsNamespace {
     handler: Arc<dyn CoreToolRuntime>,
+    /// Offered in cells. The top-level form only serves calls that an earlier session taught.
+    in_cells_only: bool,
 }
 
 impl ToolExecutor<ToolInvocation> for AgentsNamespace {
@@ -215,6 +194,14 @@ impl CoreToolRuntime for AgentsNamespace {
 
     fn only_observes(&self, payload: &crate::tools::context::ToolPayload) -> bool {
         self.handler.only_observes(payload)
+    }
+
+    fn retired_arguments(&self) -> &'static [&'static str] {
+        self.handler.retired_arguments()
+    }
+
+    fn hidden_from_model(&self) -> bool {
+        self.in_cells_only
     }
 
     fn waits_for_runtime_cancellation(&self) -> bool {

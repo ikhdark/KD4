@@ -136,15 +136,15 @@ impl RuntimeGap {
             }
             _ => { turn.extension_data.insert(AskedToRecheck); }
         }
-        format!("{ANSWER_DEFERRED}{}", self.request(session).await)
+        format!("{ANSWER_DEFERRED}{}", self.request(session, turn).await)
     }
 
     /// What is missing, for a receipt that does not hold anything back.
     pub(crate) async fn notice(&self, session: &Session, turn: &TurnContext) -> String {
-        if self.holds_answer(turn) { self.request(session).await } else { self.record() }
+        if self.holds_answer(turn) { self.request(session, turn).await } else { self.record() }
     }
 
-    async fn request(&self, session: &Session) -> String {
+    async fn request(&self, session: &Session, turn: &TurnContext) -> String {
         match self {
             Self::Uncovered(files) => {
                 let state = if files.only_failed() { format!("{ONLY_FAILED}.") } else { NO_RUN.to_owned() };
@@ -155,7 +155,9 @@ impl RuntimeGap {
                     request = format!("{request} {WANTED_FAILURE}");
                 }
                 if files.is_harness {
-                    request = format!("{request} {ROUTES}");
+                    if !route::told(turn) {
+                        request = format!("{request} {ROUTES}");
+                    }
                     if let Some(installed) = route::installed(files.changes()).await {
                         request = format!("{request} {installed}");
                     }

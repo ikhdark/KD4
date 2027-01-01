@@ -85,7 +85,7 @@ pub(crate) struct RunningTask {
     pub(crate) worker_abort_handle: AbortHandle,
     pub(crate) task_span: Span,
     pub(crate) turn_context: Arc<TurnContext>,
-    pub(crate) _agent_execution_guard: Option<AgentExecutionGuard>,
+    pub(crate) agent_execution_guard: Option<AgentExecutionGuard>,
 }
 
 /// Mutable state for a single turn.

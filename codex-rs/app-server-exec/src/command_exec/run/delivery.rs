@@ -33,7 +33,7 @@ pub(super) struct SpawnProcessOutputParams {
     pub(super) delivery_relay: Option<OutputDeliveryRelay>,
     pub(super) stream: CommandExecOutputStream,
     pub(super) stream_output: bool,
-    pub(super) output_bytes_cap: Option<usize>,
+    pub(super) output_bytes_cap: crate::output::OutputLimit,
 }
 
 pub(super) struct CapturedOutput {
@@ -313,7 +313,7 @@ pub(super) fn spawn_process_output(
                         process_id: process_id.clone(), stream, delta_base64,
                         cap_reached,
                     }, accounted).is_ok() {
-                        spool.admitted();
+                        cap.delivered(spool.admitted());
                         continue;
                     }
                 }
@@ -349,6 +349,7 @@ pub(super) fn spawn_process_output(
                 let delta_base64 = STANDARD.encode(capped_chunk);
                 let accounted_payload_bytes =
                     accounted_output_delivery_bytes(&delta_base64, process_id);
+                let sent = capped_chunk.len();
                 if let Some(relay) = delivery_relay.as_ref()
                     && relay
                         .enqueue(
@@ -367,6 +368,8 @@ pub(super) fn spawn_process_output(
                         delivery_relay = None;
                         stream_output = false;
                     }
+                } else if delivery_relay.is_some() {
+                    cap.delivered(sent);
                 }
             } else if !stream_output {
                 spool.append(capped_chunk, false);

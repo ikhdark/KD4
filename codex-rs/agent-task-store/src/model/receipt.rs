@@ -171,17 +171,6 @@ impl ReceiptDraft {
 }
 
 impl AgentReceipt {
-    /// A root-selected quotation identifies an individual finding even in an
-    /// older free-text receipt. It locates a claim, never a verdict on it.
-    pub fn has_finding(&self, criterion_id: &str, finding: &str) -> bool {
-        if finding.trim().is_empty() || finding.len() > 2048 {
-            return false;
-        }
-        self.criterion_results.iter().find(|row| row.criterion_id == criterion_id)
-            .and_then(|row| row.evidence.as_deref())
-            .is_some_and(|text| text.find(finding).is_some_and(|start| text.rfind(finding) == Some(start)))
-    }
-
     /// The caller supplies the current attempt of the assignment.
     pub fn supports_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
         self.assignment_id == assignment.assignment_id

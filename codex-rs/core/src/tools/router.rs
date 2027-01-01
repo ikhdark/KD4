@@ -394,7 +394,6 @@ impl ToolRouter {
             session.as_ref(),
             step_context.as_ref(),
             &call.tool_name,
-            &call.payload,
             class,
             &self.registry.semantic_tool_name(&call.tool_name).name,
             true,

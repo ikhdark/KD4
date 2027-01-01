@@ -197,6 +197,14 @@ impl Default for TurnDiffTracker {
 const UNTRACKED_CHANGES: &str = "Check before saying that other files did not change.";
 const UNKNOWN_PATCH_CHANGES: &str = "a patch left changes that its record does not name exactly";
 
+/// One file of the turn's own diff. A binary file counts no lines.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ChangedLines {
+    path: String,
+    added: usize,
+    removed: usize,
+}
+
 impl TurnDiffTracker {
     pub fn new() -> Self {
         Self::default()
@@ -427,6 +435,20 @@ impl TurnDiffTracker {
         if let Some(destination) = self.destination_by_origin.get(path) {
             changed.insert(destination.clone());
         }
+    }
+
+    /// How many lines this turn added to and removed from each file, as its own patches show it.
+    pub(crate) fn changed_lines(&self) -> Vec<ChangedLines> {
+        self.rendered_diffs.iter().map(|((path, _), diff)| {
+            // The header has lines that start like changed ones.
+            let body = diff.lines().skip_while(|line| !line.starts_with("@@"));
+            let (mut added, mut removed) = (0, 0);
+            for line in body {
+                added += usize::from(line.starts_with('+'));
+                removed += usize::from(line.starts_with('-'));
+            }
+            ChangedLines { path: path.clone(), added, removed }
+        }).collect()
     }
 
     fn flatten_diff(&self) -> Option<String> {

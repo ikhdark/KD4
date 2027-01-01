@@ -103,7 +103,7 @@ impl PlanStore {
             .filter(|item| !item.native_followup && item.spawn.is_none())
             .ok_or_else(unavailable)?;
         item.spawn = Some(binding);
-        StagedPlanUpdate::host(current, next, HostEdit::Delegation { settled: None })
+        StagedPlanUpdate::host(current, next, HostEdit::Delegation)
             .ok_or_else(unavailable)
     }
 
@@ -282,8 +282,7 @@ impl PlanStore {
                 evidence: evidence.to_string(),
             }, false);
         }
-        let settled = verified_evidence.map(|_| format!("{INVENTORY_ID_PREFIX}{id}"));
-        Ok((id, StagedPlanUpdate::host(current, next, HostEdit::Delegation { settled })))
+        Ok((id, StagedPlanUpdate::host(current, next, HostEdit::Delegation)))
     }
 
 }

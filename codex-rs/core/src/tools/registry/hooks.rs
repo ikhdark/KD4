@@ -116,7 +116,6 @@ impl ToolRegistry {
             &invocation.session,
             &invocation.step_context,
             &invocation.tool_name,
-            &invocation.payload,
             registered.authorization_class(),
             &tool.semantic_tool_name().name,
             false,
