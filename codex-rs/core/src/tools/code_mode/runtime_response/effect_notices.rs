@@ -11,7 +11,7 @@ const CELL_ENDED: &str = "Cell ended; child processes may still run.";
 const CELL_RUNNING: &str = "Cell still running; resume it with wait.";
 const UNSETTLED_UNKNOWN: &str = "Unsettled at observation; the cell may still own these calls.";
 const UNSETTLED_EFFECTS: &str = "Not settled when the cell ended; calls not marked effects:none may have taken effect.";
-const UNSETTLED_READS: &str = "Read-only calls that had not returned; reissue only those still needed.";
+const UNSETTLED_READS: &str = "Read-only calls that had not returned when the cell ended.";
 
 pub(super) fn push_call_transitions(
     packet: &CodeModePacketReceipt,

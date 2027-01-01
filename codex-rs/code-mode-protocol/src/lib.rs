@@ -105,6 +105,7 @@ pub use session::SESSION_SHUTTING_DOWN;
 pub use session::HOST_QUEUE_FULL;
 pub use session::RUNTIME_ENDED;
 pub use session::HELPER_EVIDENCE_HEADER;
+pub use session::EDIT_DRAFT_KEPT;
 pub use session::UNHANDLED_REJECTION;
 pub use session::VERIFICATION_CHECKS;
 pub use session::is_failed_check;

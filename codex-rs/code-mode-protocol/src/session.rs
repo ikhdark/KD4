@@ -209,6 +209,9 @@ pub const SOURCE_CHANGES_NOTICE: &str = "Changed since this session last read it
 /// Starts the error text of a cell that ended on a rejection nothing handled.
 pub const UNHANDLED_REJECTION: &str = "Unhandled promise rejection: ";
 
+/// Precedes the call that loads the text of a failed cell that had drafted an edit.
+pub const EDIT_DRAFT_KEPT: &str = "This cell's text is kept for the next cell:";
+
 /// Separates an error's text from the JSON evidence its helper attached.
 pub const HELPER_EVIDENCE_HEADER: &str = "\nHelper evidence:\n";
 

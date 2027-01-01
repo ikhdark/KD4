@@ -22,6 +22,7 @@ mod cancelled_calls;
 mod command_notices;
 mod directory_display;
 mod edit_draft;
+pub(super) mod effects_found;
 mod effect_notices;
 mod lifecycle;
 pub(super) mod operation_status;
@@ -43,6 +44,7 @@ pub(super) use lifecycle::publish_code_mode_cell_item;
 use cancelled_calls::cancelled_call_dispositions;
 use command_notices::push_command_notices;
 use edit_draft::retain_edit_draft;
+pub(crate) use effects_found::written_since;
 use effect_notices::push_call_transitions;
 use effect_notices::push_unobserved_settlements;
 use effect_notices::push_unsettled_calls;
@@ -221,7 +223,10 @@ pub(super) async fn handle_runtime_response(
         && packet.unsettled_nested_calls.is_empty()
         && packet.settled_calls.without_effects == packet.nested_calls_admitted;
     let mut draft_available = false;
-    if settled_without_effects
+    // A cell that printed its own reason, or whose text the next cell can load, needs no offer.
+    let draft_is_offered = !script_was_silent || matches!(&response,
+        RuntimeResponse::Result { error_text: Some(error), .. } if error.contains(codex_code_mode::EDIT_DRAFT_KEPT));
+    if settled_without_effects && !draft_is_offered
         && let Some(source) = packet.edit_draft.take()
         && matches!(&response, RuntimeResponse::Result { output_loss: None, .. })
         && let Some(notice) = retain_edit_draft(exec, cell_id, source).await
@@ -230,6 +235,11 @@ pub(super) async fn handle_runtime_response(
         draft_available = true;
     }
     push_command_notices(&observations, &canonical_states, &mut post_tool_use_feedback);
+    retained.effects_found = if terminal && !completed_cleanly && packet.first_call_at.is_some() && !settled_without_effects {
+        effects_found::EffectsFound::collect(exec, &packet, &canonical_states).await
+    } else {
+        effects_found::EffectsFound::default()
+    };
     // Nothing of a finished cell still runs: after a lost connection the turn can go on from its
     // answer as it would have after the complete response.
     let answer_is_final = completed_cleanly

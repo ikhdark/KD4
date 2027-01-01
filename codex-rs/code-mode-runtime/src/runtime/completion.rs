@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use codex_code_mode_protocol::EDIT_DRAFT_KEPT;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::UNHANDLED_REJECTION;
 use serde_json::Value as JsonValue;
@@ -148,7 +149,6 @@ const EDIT_DRAFT_PREFIX: &str = "edit_source:";
 const SCRIPT_EXCEPTION: &str = "Script exception: ";
 /// A new draft retires the oldest one, so the model never has to clean up.
 const MAX_EDIT_DRAFTS: usize = 4;
-const EDIT_DRAFT_KEPT: &str = "This cell's text is kept for the next cell:";
 
 fn helper_evidence(text: &str) -> (String, String) {
     let prefix = format!("Code mode helper evidence {}\n", uuid::Uuid::new_v4());

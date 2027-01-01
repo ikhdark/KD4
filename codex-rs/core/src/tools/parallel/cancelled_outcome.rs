@@ -24,6 +24,8 @@ use crate::tools::registry::record_synthetic_terminal_attempt;
 use crate::tools::router::ToolCall;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 
+/// The user may be waiting for the end of the turn.
+const WRITTEN_FILES_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 const CLEANUP_IN_BACKGROUND: &str =
     "Its cleanup still runs in the background, so it may still take effect: check the current state before repeating this call.";
 
@@ -103,6 +105,14 @@ impl DispatchSupervisor {
         // Required state/process cleanup has joined. What follows does not
         // extend the turn's durable-commit barrier.
         drop(self.commit_guard.take());
+        if recovery.effects == ToolEffectsState::Unknown
+            && let Some(since) = std::time::SystemTime::now().checked_sub(self.started.elapsed())
+        {
+            let cwd = self.abort_invocation.step_context.turn.cwd().to_path_buf();
+            if let Some(files) = crate::tools::code_mode::written_since(cwd, since, WRITTEN_FILES_LIMIT).await {
+                recovery.details.insert("files_written_since_start".into(), serde_json::json!(files));
+            }
+        }
         // Hook rewrites can happen before admission. The patch
         // owner retains the amended code until its single-use
         // receipt is consumed under the mutation gate.

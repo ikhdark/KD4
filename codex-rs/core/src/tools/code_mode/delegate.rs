@@ -32,7 +32,11 @@ pub(crate) use worker::CodeModeDispatchWorker;
 
 const DISPATCH_TRACE_TARGET: &str = module_path!();
 
-pub(super) const MAX_PENDING_CONTINUATIONS_PER_CELL: usize = 64;
+/// Calls of one cell that may run at the same time; more wait in order.
+pub(super) const MAX_RUNNING_CALLS_PER_CELL: usize = 64;
+/// Receipts of drained reads that a cell holds until its next packet. They are small, and a
+/// cell that reads much cannot deliver them earlier by itself.
+pub(super) const MAX_PENDING_CONTINUATIONS_PER_CELL: usize = 1024;
 const MAX_QUEUED_DISPATCHES: usize = 128;
 
 /// Serialize only the capacity check through the first poll, not execution.

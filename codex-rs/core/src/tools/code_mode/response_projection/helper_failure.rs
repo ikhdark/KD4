@@ -43,17 +43,51 @@ pub(super) fn extract_helper_evidence(
     if let Some(receipt) = &mut helper_failure {
         *script_error = Some(receipt["diagnostic"].as_str().unwrap_or("dependency graph failed").to_owned());
         receipt["evidence_output_available"] = JsonValue::Bool(helper_evidence.is_some());
-        receipt["notice"] = if receipt["attachment"] == "evidence" {
-            HELPER_ATTACHMENT.into()
-        } else {
-            HELPER_NODES.into()
-        };
+        if receipt["attachment"] != "evidence" {
+            receipt["notice"] = HELPER_NODES.into();
+        }
     }
     (helper_failure, helper_evidence)
 }
 
-const HELPER_ATTACHMENT: &str = "The helper's evidence is in the canonical cell-output artifact. Verify committed endpoints.";
-const HELPER_NODES: &str = "All started nodes settled. Read only the node selectors you need from the canonical cell-output artifact.";
+const HELPER_NODES: &str = "All started nodes settled.";
+/// More evidence than this stays in the saved output, with the rows of the failed nodes shown.
+const SHOWN_EVIDENCE_TOKENS: usize = 3_000;
+const SHOWN_FAILED_NODES: usize = 3;
+const SHOWN_NODE_BYTES: usize = 1_500;
+
+/// Evidence that fits beside the cell's own output is ordinary output: it needs neither a
+/// summary nor a selector.
+pub(super) fn show_fitting_evidence(
+    content_items: &mut Vec<FunctionCallOutputContentItem>,
+    attribution: &mut Vec<Option<codex_code_mode::OutputAttribution>>,
+    helper_failure: Option<JsonValue>,
+    helper_evidence: Option<FunctionCallOutputContentItem>,
+    packet_tokens: usize,
+) -> (Option<JsonValue>, Option<FunctionCallOutputContentItem>) {
+    let Some(FunctionCallOutputContentItem::InputText { text }) = &helper_evidence else {
+        return (helper_failure, helper_evidence);
+    };
+    let count = codex_utils_output_truncation::model_token_count_capped;
+    let evidence = count(text, SHOWN_EVIDENCE_TOKENS);
+    // Half of the packet stays for the diagnostic, the nested results and the live handles.
+    let room = (packet_tokens / 2).saturating_sub(evidence);
+    if evidence > SHOWN_EVIDENCE_TOKENS || room == 0 || count(&code_mode_text_content(content_items), room) > room {
+        return (helper_failure, helper_evidence);
+    }
+    if attribution.len() == content_items.len() {
+        attribution.push(None);
+    }
+    content_items.extend(helper_evidence);
+    (None, None)
+}
+
+/// The start of a failed node's row, which carries its error.
+fn failed_node_row(node: &JsonValue, evidence: &str) -> Option<String> {
+    let line = usize::try_from(node["evidence_line"].as_u64()?).ok()?.checked_sub(1)?;
+    let row = evidence.lines().nth(line).filter(|_| node["status"] == "rejected")?;
+    Some(row[..row.floor_char_boundary(SHOWN_NODE_BYTES)].to_owned())
+}
 
 pub(super) fn address_helper_evidence(
     output_loss: &Option<codex_code_mode::OutputLoss>,
@@ -76,7 +110,12 @@ pub(super) fn address_helper_evidence(
                     + usize::from(!prefix.is_empty()) + 3
             });
             if let Some(nodes) = receipt["nodes"].as_array_mut() {
+                let mut shown = 0;
                 for node in nodes {
+                    if shown < SHOWN_FAILED_NODES && let Some(row) = failed_node_row(node, text) {
+                        node["evidence_row"] = row.into();
+                        shown += 1;
+                    }
                     if let (Some(start), Some(relative)) = (start, node["evidence_line"].as_u64()) {
                         let line = start + relative.saturating_sub(1) as usize;
                         node["selector"] = serde_json::json!({"kind":"lines", "start":line, "end":line});

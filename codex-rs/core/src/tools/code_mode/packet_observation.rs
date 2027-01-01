@@ -184,6 +184,7 @@ impl CodeModeService {
                 // Live output and steering can cross outstanding child calls.
                 // Drain response data, but keep registration order for the cell.
                 metrics.next_nested_ordinal = next_nested_ordinal;
+                metrics.first_call_at = packet.first_call_at;
                 metrics.settled_calls = packet.settled_calls.clone();
                 metrics.output_budget = packet.output_budget;
                 metrics.output_budget_explicit = packet.output_budget_explicit;
@@ -240,6 +241,7 @@ impl CodeModeService {
             omitted_unobserved_settlement_count: metrics.omitted_unobserved_settlement_count,
             returned_failures: metrics.returned_failures,
             nested_calls_admitted: metrics.next_nested_ordinal,
+            first_call_at: metrics.first_call_at,
             settled_calls: metrics.settled_calls,
         }
     }

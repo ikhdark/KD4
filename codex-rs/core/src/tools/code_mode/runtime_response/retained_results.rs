@@ -32,6 +32,7 @@ pub(in crate::tools::code_mode) struct RetainedResults {
     pub(in crate::tools::code_mode) covered_commands: Vec<usize>,
     pub(in crate::tools::code_mode) preserve_emitted_prefix_offsets: bool,
     pub(in crate::tools::code_mode) operations: super::operation_status::Recovery,
+    pub(in crate::tools::code_mode) effects_found: super::effects_found::EffectsFound,
     /// When only the script's own check failed: the calls before it that may have changed something.
     pub(in crate::tools::code_mode) finished_before_check: Option<Vec<String>>,
 }

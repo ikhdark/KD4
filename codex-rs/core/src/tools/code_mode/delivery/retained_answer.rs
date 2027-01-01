@@ -11,7 +11,7 @@ use super::DeliveryRefusal;
 const RETAINED_ANSWER_DISCARDED: &str =
     "discarded as stale; recover the evidence and print a new answer.";
 const RETAINED_ANSWER_KEPT: &str =
-    "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.";
+    "kept; a deliver cell that recovers the evidence and prints nothing delivers it unchanged. Print a new answer instead if the evidence changes it.";
 const RETAINED_ANSWER_STALE: &str =
     "input, candidate, plan scope or output schema changed after the refusal; print the answer";
 

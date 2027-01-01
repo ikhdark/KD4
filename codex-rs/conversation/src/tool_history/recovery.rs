@@ -36,6 +36,15 @@ impl ToolHistoryState {
             .collect()
     }
 
+    /// The artifact with the result of a call, if the call left exactly one.
+    pub fn artifact_of_call(&self, call_id: &str) -> Option<String> {
+        let internal = self.internal_artifact_origins.iter().map(|(id, origin)| (id, &origin.0));
+        let mut found = self.artifact_call_ids.iter().chain(internal)
+            .filter(|(_, origin)| *origin == call_id).map(|(id, _)| id);
+        let id = found.next()?;
+        found.all(|other| other == id).then(|| id.clone())
+    }
+
     pub fn reusable_artifact_for_origin(
         &self,
         call_id: &str,

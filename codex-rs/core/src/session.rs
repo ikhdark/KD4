@@ -372,6 +372,10 @@ impl Session {
         self.state.lock().await.clone_history()
     }
 
+    pub(crate) async fn artifact_of_call(&self, call_id: &str) -> Option<String> {
+        self.state.lock().await.history.tool_history_state_ref().artifact_of_call(call_id)
+    }
+
     pub(crate) async fn tool_history_recovery_context(&self, artifact_id: &str) -> serde_json::Value {
         let state = self.state.lock().await;
         state.history.tool_history_state_ref()

@@ -6,6 +6,7 @@ use serde_json::Value as JsonValue;
 
 use crate::session::resume_inventory;
 use crate::tools::code_mode::command_state::command_owns_work;
+use crate::tools::code_mode::runtime_response::effects_found::EffectsFound;
 use crate::tools::code_mode::runtime_response::operation_status::Recovery;
 use super::store_commit;
 
@@ -13,7 +14,7 @@ const OPERATION_EVIDENCE: &str = "nested_result_recovery_directory: matching cal
 
 const NO_CALL_STARTED: &str = "No nested call started.";
 const NO_EFFECTS: &str = "Nested calls had no external effects.";
-const POSSIBLE_EFFECTS: &str = "Some nested calls may have taken effect; inspect them and resume only what is missing.";
+const POSSIBLE_EFFECTS: &str = "Some nested calls may have taken effect; resume only what is missing.";
 const EFFECTS_BEFORE_CHECK: &str = "Already ran before this check, so do not replay: ";
 const REUSE_RESULTS: &str = "Use the recorded results by call_id. Do not replay the cell.";
 
@@ -32,6 +33,7 @@ pub(super) struct FailedCell {
     pub(super) script_failed: bool,
     pub(super) store_commit: Option<store_commit::Status>,
     pub(super) operations: Recovery,
+    pub(super) effects_found: EffectsFound,
     pub(super) no_nested_calls: bool,
     pub(super) all_nested_calls_without_effects: bool,
     /// Set when only the script's own check failed: the names of the finished
@@ -62,7 +64,7 @@ pub(super) fn next_step_after_failure(
     process_handles: &BTreeSet<(u32, uuid::Uuid)>,
 ) -> (JsonValue, String) {
     let FailedCell {
-        execution_unknown, observed_terminal_result, script_failed, store_commit, operations,
+        execution_unknown, observed_terminal_result, script_failed, store_commit, operations, effects_found,
         no_nested_calls, all_nested_calls_without_effects, finished_before_check,
     } = cell;
     // Store rejection or uncertain durability never undoes a nested call.
@@ -95,8 +97,12 @@ pub(super) fn next_step_after_failure(
         let mut recovery = serde_json::json!({
             "nested_effects": NestedEffects::Possible,
             "retry_safe": false,
-            "inspect": resume_inventory::inspection(serde_json::json!({"parent_cell_id": continuation_owner_key})),
         });
+        // Every call that ended already shows its outcome.
+        if execution_unknown || !effects_found.all_calls_ended {
+            recovery["inspect"] = resume_inventory::inspection(serde_json::json!({"parent_cell_id": continuation_owner_key}));
+        }
+        effects_found.attach(&mut recovery);
         resume_inventory::include_session_inspections(&mut recovery, command_states.iter()
             .filter(|state| command_owns_work(state))
             .filter_map(|state| u32::try_from(state["session_id"].as_u64()?).ok())
@@ -129,9 +135,7 @@ pub(super) fn append_failure_guidance(diagnostic: &mut Option<String>, recovery:
         diagnostic.push_str("\n\n");
     }
     diagnostic.push_str(guidance);
-    if recovery.get("inspect").is_some() || recovery.get("operations").is_some()
-        || recovery.get("store_commit").is_some()
-    {
+    if recovery.as_object().is_some_and(|fields| fields.keys().any(|key| !matches!(key.as_str(), "nested_effects" | "retry_safe"))) {
         // Keep the same actionable control in the canonical cell output.
         diagnostic.push_str(&format!("\n{{\"cell_failure_recovery\":{recovery}}}"));
     }
