@@ -10,6 +10,8 @@ use std::time::Duration;
 use super::McpConnectionManager;
 use super::McpServerAccessError;
 use crate::rmcp_client::ManagedClient;
+use crate::tools::MCP_TOOL_NAME_PREFIX;
+use crate::tools::server_namespace;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -30,12 +32,22 @@ const COLLECTION_ERROR_META_KEY: &str = "codex/collectionError";
 const COLLECTION_DEADLINE_EXPIRED: &str = "collection deadline expired";
 const COLLECTION_ITEM_LIMIT_REACHED: &str = "collection item limit reached; retry the unconsumed page";
 
+/// How long finished servers wait for the others when Astra lists all of them.
+pub const ALL_SERVERS_PATIENCE: Duration = Duration::from_secs(10);
+const SERVER_STILL_BUSY: &str = "no answer yet, so the other servers are shown without it. Name this server to wait for its list";
+
 const MAX_MCP_COLLECTION_PAGES: usize = 100;
 const MAX_MCP_COLLECTION_ITEMS: usize = 10_000;
 
 enum ResourceServerSelection<'a> {
-    Matching(Vec<&'a str>),
+    All { servers: Vec<&'a str>, patience: Option<Duration> },
     Named(&'a str),
+}
+
+impl<'a> ResourceServerSelection<'a> {
+    fn of(servers: &'a [String]) -> Self {
+        Self::All { servers: servers.iter().map(String::as_str).collect(), patience: None }
+    }
 }
 
 struct ResourceList {
@@ -60,8 +72,8 @@ const RESOURCE_TEMPLATES: ResourceList = ResourceList {
 // extracting one server) and as a diagnostic for the aggregate.
 async fn collect_resource_pages<T, Page, F, Fut>(
     budget: Duration,
+    start: Option<String>,
     admitted: impl Fn() -> bool,
-    stop_after_page: impl Fn(&[T]) -> bool,
     mut fetch: F,
     build_page: impl FnOnce(Vec<T>, Option<String>, Option<MetaObject>) -> Page,
 ) -> Result<(Page, Option<String>)>
@@ -71,8 +83,8 @@ where
 {
     let deadline = tokio::time::Instant::now() + budget;
     let mut items = Vec::new();
-    let mut cursor = None;
-    let mut seen = HashSet::new();
+    let mut seen = start.iter().cloned().collect::<HashSet<String>>();
+    let mut cursor = start;
     let mut completed_pages = 0;
     let failure = loop {
         if !admitted() {
@@ -97,7 +109,6 @@ where
         if items.len().saturating_add(page_items.len()) > MAX_MCP_COLLECTION_ITEMS {
             break COLLECTION_ITEM_LIMIT_REACHED.to_string();
         }
-        let stop = stop_after_page(&page_items);
         items.extend(page_items);
         completed_pages += 1;
         cursor = next;
@@ -108,9 +119,6 @@ where
             // The returned cursor is known to revisit a consumed page.
             cursor = None;
             break "server returned a repeated continuation cursor".to_string();
-        }
-        if stop {
-            return Ok((build_page(items, cursor, None), None));
         }
     };
     if completed_pages == 0 {
@@ -232,51 +240,40 @@ impl ManagedClient {
 }
 
 impl McpConnectionManager {
+    /// Lists every server. After `patience` the finished ones do not wait for the others.
     pub async fn list_all_resources(
         &self,
-        include_server: impl Fn(&str) -> bool,
+        patience: Duration,
     ) -> McpServerCollection<ListResourcesResult> {
-        let selection = self.matching_resource_servers(include_server);
-        self.list_resources_with_stop(selection, None)
-            .await
+        self.list_resources_selected(self.all_resource_servers(patience), None).await
     }
 
-    /// Exhaustively list one explicitly requested server, reporting why it could not be listed.
+    /// Lists these servers and waits for all of them. One without resources is no error.
+    pub(crate) async fn list_resources_of(&self, servers: &[String]) -> McpServerCollection<ListResourcesResult> {
+        self.list_resources_selected(ResourceServerSelection::of(servers), None).await
+    }
+
+    /// Exhaustively list one explicitly requested server from the cursor on, reporting why it
+    /// could not be listed.
     pub async fn list_resources_for_server(
         &self,
         server: &str,
+        cursor: Option<String>,
     ) -> McpServerCollection<ListResourcesResult> {
-        self.list_resources_with_stop(ResourceServerSelection::Named(server), None)
-            .await
+        self.list_resources_selected(ResourceServerSelection::Named(server), cursor).await
     }
 
-    /// Returns complete ordered pages through the first raw URI prefix match.
-    /// An unvisited suffix has the server's opaque continuation cursor.
-    pub async fn list_resources_through_uri_prefix(
-        &self,
-        server: &str,
-        uri_prefix: &str,
-    ) -> McpServerCollection<ListResourcesResult> {
-        self.list_resources_with_stop(ResourceServerSelection::Named(server), Some(uri_prefix))
-            .await
-    }
-
-    async fn list_resources_with_stop(
+    async fn list_resources_selected(
         &self,
         selection: ResourceServerSelection<'_>,
-        uri_prefix: Option<&str>,
+        cursor: Option<String>,
     ) -> McpServerCollection<ListResourcesResult> {
-        let uri_prefix = uri_prefix.map(std::sync::Arc::<str>::from);
         self.list_on_resource_servers(selection, RESOURCES, move |managed, provenance, name| async move {
             let client = &managed.client;
             collect_resource_pages(
                 managed.tool_timeout,
+                cursor,
                 || provenance.admits(&name),
-                |page: &[rmcp::model::Resource]| {
-                    uri_prefix.as_deref().is_some_and(|prefix| {
-                        page.iter().any(|resource| resource.uri.starts_with(prefix))
-                    })
-                },
                 |params, remaining| async move {
                     let page = client.list_resources(params, Some(remaining)).await?;
                     Ok((page.resources, page.next_cursor))
@@ -295,34 +292,41 @@ impl McpConnectionManager {
         .await
     }
 
-    /// Returns resource templates and sanitized per-server failures from
-    /// servers selected by `include_server`.
+    /// The same for resource templates.
     pub async fn list_all_resource_templates(
         &self,
-        include_server: impl Fn(&str) -> bool,
+        patience: Duration,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        let selection = self.matching_resource_servers(include_server);
-        self.list_resource_templates_selected(selection).await
+        self.list_resource_templates_selected(self.all_resource_servers(patience), None).await
     }
 
-    /// Exhaustively list templates from one explicitly requested server.
+    pub(crate) async fn list_resource_templates_of(
+        &self,
+        servers: &[String],
+    ) -> McpServerCollection<ListResourceTemplatesResult> {
+        self.list_resource_templates_selected(ResourceServerSelection::of(servers), None).await
+    }
+
+    /// Exhaustively list templates from one explicitly requested server from the cursor on.
     pub async fn list_resource_templates_for_server(
         &self,
         server: &str,
+        cursor: Option<String>,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        self.list_resource_templates_selected(ResourceServerSelection::Named(server)).await
+        self.list_resource_templates_selected(ResourceServerSelection::Named(server), cursor).await
     }
 
     async fn list_resource_templates_selected(
         &self,
         selection: ResourceServerSelection<'_>,
+        cursor: Option<String>,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        self.list_on_resource_servers(selection, RESOURCE_TEMPLATES, |managed, provenance, name| async move {
+        self.list_on_resource_servers(selection, RESOURCE_TEMPLATES, move |managed, provenance, name| async move {
             let client = &managed.client;
             collect_resource_pages(
                 managed.tool_timeout,
+                cursor,
                 || provenance.admits(&name),
-                |_| false,
                 |params, remaining| async move {
                     let page = client
                         .list_resource_templates(params, Some(remaining))
@@ -343,19 +347,38 @@ impl McpConnectionManager {
         .await
     }
 
-    fn matching_resource_servers(
-        &self,
-        include: impl Fn(&str) -> bool,
-    ) -> ResourceServerSelection<'_> {
-        ResourceServerSelection::Matching(
-            self.server_definitions
-                .iter()
-                .filter(|(name, config)| {
-                    config.enabled && self.tool_plugin_provenance.admits(name) && include(name)
+    fn all_resource_servers(&self, patience: Duration) -> ResourceServerSelection<'_> {
+        ResourceServerSelection::All { servers: self.enabled_servers().collect(), patience: Some(patience) }
+    }
+
+    fn enabled_servers(&self) -> impl Iterator<Item = &str> {
+        self.server_definitions
+            .iter()
+            .filter(|(name, config)| config.enabled && self.tool_plugin_provenance.admits(name))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The configured name of a server that is named as its tools show it (`mcp__demo`), or with
+    /// another case or separator. Only for reads: an approval is bound to the exact name.
+    pub fn resource_server_name(&self, name: &str) -> Result<String, McpServerAccessError> {
+        if self.server_definitions.contains_key(name) {
+            return Ok(name.to_owned());
+        }
+        let wanted = loose_server_name(name);
+        let mut matches = self.enabled_servers().filter(|server| {
+            server_namespace(server) == name || loose_server_name(server) == wanted
+        });
+        match (matches.next(), matches.next()) {
+            (Some(server), None) => Ok(server.to_owned()),
+            _ => {
+                let mut servers: Vec<_> = self.enabled_servers().collect();
+                servers.sort_unstable();
+                Err(McpServerAccessError::NoSuchServer {
+                    name: name.to_owned(),
+                    servers: servers.join(", "),
                 })
-                .map(|(name, _)| name.as_str())
-                .collect(),
-        )
+            }
+        }
     }
 
     async fn list_on_resource_servers<Page, Fut>(
@@ -369,10 +392,11 @@ impl McpConnectionManager {
         Fut: Future<Output = Result<(Page, Option<String>)>> + Send + 'static,
     {
         let explicit = matches!(selection, ResourceServerSelection::Named(_));
-        let servers = match selection {
-            ResourceServerSelection::Matching(servers) => servers,
-            ResourceServerSelection::Named(server) => vec![server],
+        let (servers, patience) = match selection {
+            ResourceServerSelection::All { servers, patience } => (servers, patience),
+            ResourceServerSelection::Named(server) => (vec![server], None),
         };
+        let patience_ends = patience.map(|patience| tokio::time::Instant::now() + patience);
         let mut collection = McpServerCollection::default();
         let mut tasks = JoinSet::new();
         let mut task_servers = HashMap::new();
@@ -406,7 +430,18 @@ impl McpConnectionManager {
             task_servers.insert(task.id(), server);
         }
 
-        while let Some(joined) = tasks.join_next_with_id().await {
+        loop {
+            // Without any list, waiting is still better than an answer that holds nothing.
+            let joined = match patience_ends.filter(|_| !collection.results.is_empty()) {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, tasks.join_next_with_id()).await {
+                        Ok(joined) => joined,
+                        Err(_) => break,
+                    }
+                }
+                None => tasks.join_next_with_id().await,
+            };
+            let Some(joined) = joined else { break };
             let (id, result) = match joined {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -447,48 +482,10 @@ impl McpConnectionManager {
                 }
             }
         }
+        collection.errors.extend(task_servers.into_values().map(|server| {
+            McpServerCollectionError::new(server.to_owned(), SERVER_STILL_BUSY)
+        }));
         collection
-    }
-
-    /// List resources from the specified server.
-    pub async fn list_resources(
-        &self,
-        server: &str,
-        params: Option<PaginatedRequestParams>,
-    ) -> Result<ListResourcesResult> {
-        let managed = self.client_by_name(server).await?;
-        managed.ensure_resource_listing(server)?;
-        let timeout = Some(managed.tool_timeout);
-
-        let mut result = managed
-            .client
-            .list_resources(params, timeout)
-            .await
-            .with_context(|| format!("resources/list failed for `{server}`"))?;
-        self.ensure_server_admitted(server)?;
-        // A wire page cannot assert the host's exhaustive-collection outcome.
-        remove_collection_error(&mut result.meta);
-        Ok(result)
-    }
-
-    /// List resource templates from the specified server.
-    pub async fn list_resource_templates(
-        &self,
-        server: &str,
-        params: Option<PaginatedRequestParams>,
-    ) -> Result<ListResourceTemplatesResult> {
-        let managed = self.client_by_name(server).await?;
-        managed.ensure_resource_listing(server)?;
-        let client = managed.client.clone();
-        let timeout = Some(managed.tool_timeout);
-
-        let mut result = client
-            .list_resource_templates(params, timeout)
-            .await
-            .with_context(|| format!("resources/templates/list failed for `{server}`"))?;
-        self.ensure_server_admitted(server)?;
-        remove_collection_error(&mut result.meta);
-        Ok(result)
     }
 
     /// Read a resource from the specified server.
@@ -511,8 +508,8 @@ impl McpConnectionManager {
     }
 }
 
-fn remove_collection_error(meta: &mut Option<MetaObject>) {
-    if let Some(meta) = meta {
-        meta.0.remove(COLLECTION_ERROR_META_KEY);
-    }
+fn loose_server_name(name: &str) -> String {
+    let name = name.trim().to_ascii_lowercase();
+    let name = name.strip_prefix(MCP_TOOL_NAME_PREFIX).unwrap_or(&name);
+    name.trim_end_matches('_').replace(|ch: char| !ch.is_alphanumeric(), "_")
 }

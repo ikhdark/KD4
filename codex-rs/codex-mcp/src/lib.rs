@@ -1,3 +1,4 @@
+pub use connection_manager::ALL_SERVERS_PATIENCE;
 pub use connection_manager::McpConnectionManager;
 pub use connection_manager::McpDiagnosticFuture;
 pub use connection_manager::McpInputContractError;
@@ -9,6 +10,7 @@ pub use connection_manager::McpServerCollectionError;
 pub use connection_manager::McpStartupOrigin;
 pub use connection_manager::McpToolCatalogSnapshot;
 pub use connection_manager::mcp_tool_contract_matches;
+pub use connection_manager::mcp_tool_takes_same_call;
 pub use connection_manager::redacted_mcp_diagnostic;
 pub use elicitation::ElicitationLifecycle;
 pub use elicitation::ElicitationRequestRouter;
@@ -19,6 +21,7 @@ pub use resource_client::McpResourceReadResult;
 pub use rmcp_client::DEFAULT_TOOL_TIMEOUT;
 pub use rmcp_client::MCP_SANDBOX_STATE_META_CAPABILITY;
 pub use rmcp_client::McpCatalogGap;
+pub use rmcp_client::is_valid_mcp_server_name;
 pub use runtime::McpRuntimeContext;
 pub use runtime::SandboxState;
 pub use tools::ToolInfo;
@@ -37,6 +40,7 @@ pub use mcp::ToolPluginProvenance;
 
 pub use mcp::configured_mcp_servers;
 pub use mcp::tool_plugin_provenance;
+pub use plugin_config::PluginFolders;
 pub use plugin_config::PluginMcpConfigParseOutcome;
 pub use plugin_config::PluginMcpServerParseError;
 pub use plugin_config::parse_plugin_mcp_config;

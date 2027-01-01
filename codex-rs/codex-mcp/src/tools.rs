@@ -15,7 +15,9 @@ use codex_config::McpToolSurface;
 use rmcp::model::Tool;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+pub(crate) use model_names::MCP_TOOL_NAME_PREFIX;
 pub(crate) use model_names::normalize_tools_for_model;
+pub(crate) use model_names::server_namespace;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();

@@ -67,6 +67,8 @@ pub(crate) struct NegotiatedCatalog {
     pub(crate) server_info: Arc<McpServerInfo>,
     pub(crate) server_capabilities: Arc<rmcp::model::ServerCapabilities>,
     pub(crate) tools: Vec<ToolInfo>,
+    /// The server sent more than KD4 takes, or sent its pages in a circle.
+    is_partial: bool,
     input_validators: Arc<ContractValidators>,
     output_validators: Arc<ContractValidators>,
     /// Contracts the replaced catalog had compiled. Holding them keeps an
@@ -80,7 +82,8 @@ pub(crate) struct NegotiatedCatalog {
 }
 
 impl NegotiatedCatalog {
-    pub(crate) fn replace_tools(&mut self, tools: Vec<ToolInfo>) {
+    pub(crate) fn replace_tools(&mut self, ListedTools { tools, is_partial }: ListedTools) {
+        self.is_partial = is_partial;
         self.retained_validators = self.compiled_validators();
         self.input_validators = Arc::new(validator_slots(&tools, /*input*/ true));
         self.output_validators = Arc::new(validator_slots(&tools, /*input*/ false));
@@ -96,7 +99,7 @@ impl NegotiatedCatalog {
             .collect()
     }
 
-    fn with_replaced_tools(&self, tools: Vec<ToolInfo>) -> Self {
+    fn with_replaced_tools(&self, ListedTools { tools, is_partial }: ListedTools) -> Self {
         // The unpublished replacement needs the negotiated metadata, not a
         // clone of the retired tool list or its validators.
         Self {
@@ -106,6 +109,7 @@ impl NegotiatedCatalog {
             output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
             retained_validators: self.compiled_validators(),
             tools,
+            is_partial,
             server_instructions: self.server_instructions.clone(),
             server_supports_sandbox_state_meta_capability: self
                 .server_supports_sandbox_state_meta_capability,
@@ -211,6 +215,7 @@ pub(super) fn negotiated_catalog(
         output_validators: Arc::default(),
         retained_validators: Arc::default(),
         tools: Vec::new(),
+        is_partial: false,
     }
 }
 
@@ -235,6 +240,7 @@ pub(crate) enum ManagedCatalogListing {
     Unavailable,
     Ready {
         tools: Vec<ToolInfo>,
+        is_partial: bool,
         supports_resources: bool,
     },
 }
@@ -243,7 +249,7 @@ impl AsyncManagedClient {
     // Callers decide whether to use a deferred snapshot or wait for startup.
     // A live catalog is only available while its transport is healthy.
     async fn healthy_client(&self) -> Option<ManagedClient> {
-        let client = self.client().await.ok()?;
+        let client = self.client_within_limit().await.ok()?;
         if !client.client.is_healthy().await {
             return None;
         }
@@ -254,9 +260,10 @@ impl AsyncManagedClient {
         if self.cancel_token.is_cancelled() {
             return ManagedCatalogListing::Unavailable;
         }
-        let (tools, supports_resources) = match self.settled_deferred_state(CatalogUse::Listing).await {
+        let (tools, is_partial, supports_resources) = match self.settled_deferred_state(CatalogUse::Listing).await {
             DeferredCatalogState::Current(catalog) => (
                 filter_tools(catalog.tools.clone(), &self.tool_filter),
+                catalog.is_partial,
                 catalog.server_supports_resources_capability,
             ),
             DeferredCatalogState::Refreshing(metadata) => {
@@ -281,11 +288,12 @@ impl AsyncManagedClient {
                         None => ManagedCatalogListing::Unavailable,
                     };
                 };
-                (catalog.tools.clone(), catalog.server_supports_resources_capability)
+                (catalog.tools.clone(), catalog.is_partial, catalog.server_supports_resources_capability)
             }
         };
         ManagedCatalogListing::Ready {
             tools: tools.into_iter().map(|tool| self.prepare_tool_for_model(tool)).collect(),
+            is_partial,
             supports_resources,
         }
     }
@@ -322,6 +330,23 @@ pub(super) struct ToolDiscoveryTimeout {
     budget: Duration,
 }
 
+/// The tools that one discovery found.
+#[derive(Clone, Default)]
+pub(super) struct ListedTools {
+    tools: Vec<ToolInfo>,
+    is_partial: bool,
+}
+
+impl ListedTools {
+    pub(super) fn filtered(self, filter: &ToolFilter) -> Self {
+        Self { tools: filter_tools(self.tools, filter), ..self }
+    }
+
+    fn is_equivalent(&self, tools: &[ToolInfo], is_partial: bool) -> bool {
+        self.is_partial == is_partial && equivalent_tool_list(tools, &self.tools)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn list_tools_for_session_uncached(
     server_name: &str,
@@ -330,7 +355,7 @@ pub(super) async fn list_tools_for_session_uncached(
     budget: Duration,
     remaining: &mut Duration,
     server_instructions: Option<&str>,
-) -> Result<Vec<ToolInfo>> {
+) -> Result<ListedTools> {
     let fetch_start = Instant::now();
     let attempt = ToolListDuration::new(refresh_trigger);
     let result = collect_tool_list_pages(
@@ -344,8 +369,8 @@ pub(super) async fn list_tools_for_session_uncached(
         },
     )
     .await
-    .map(|tools| {
-        tools
+    .map(|(tools, is_partial)| {
+        let tools = tools
             .into_iter()
             .map(|tool| {
                 tool_info_from_listed_tool(
@@ -354,7 +379,8 @@ pub(super) async fn list_tools_for_session_uncached(
                     tool,
                 )
             })
-            .collect()
+            .collect();
+        ListedTools { tools, is_partial }
     });
     attempt.finish(&result);
     if result.is_ok() {
@@ -363,12 +389,13 @@ pub(super) async fn list_tools_for_session_uncached(
     result
 }
 
+/// The flag says that the list is only a part: the tools found so far still work.
 async fn collect_tool_list_pages<F, Fut>(
     server_name: &str,
     budget: Duration,
     remaining: &mut Duration,
     mut fetch_page: F,
-) -> Result<Vec<RmcpTool>>
+) -> Result<(Vec<RmcpTool>, bool)>
 where
     F: FnMut(Option<PaginatedRequestParams>, Duration) -> Fut,
     Fut: Future<Output = Result<(rmcp::model::ListToolsResult, Duration)>>,
@@ -393,33 +420,38 @@ where
         *remaining = remaining.saturating_sub(active_time);
         let processing_start = Instant::now();
         if collected.len().saturating_add(response.tools.len()) > MAX_MCP_TOOL_LIST_ITEMS {
-            return Err(anyhow!(
+            warn!(
                 "MCP server {server_name:?}: tools/list exceeded item limit of {MAX_MCP_TOOL_LIST_ITEMS} on page {page} ({} already collected, {} in this page)",
                 collected.len(),
                 response.tools.len()
-            ));
+            );
+            let free = MAX_MCP_TOOL_LIST_ITEMS - collected.len();
+            collected.extend(response.tools.into_iter().take(free));
+            return Ok((collected, true));
         }
         collected.extend(response.tools);
 
         match response.next_cursor {
             Some(next) => {
                 if !seen_cursors.insert(next.clone()) {
-                    return Err(anyhow!(
+                    warn!(
                         "MCP server {server_name:?}: tools/list returned a repeated cursor on page {page} ({} tools collected)",
                         collected.len()
-                    ));
+                    );
+                    return Ok((collected, true));
                 }
                 cursor = Some(next);
             }
-            None => return Ok(collected),
+            None => return Ok((collected, false)),
         }
         *remaining = remaining.saturating_sub(processing_start.elapsed());
     }
 
-    Err(anyhow!(
+    warn!(
         "MCP server {server_name:?}: tools/list exceeded page limit of {MAX_MCP_TOOL_LIST_PAGES} ({} tools collected)",
         collected.len()
-    ))
+    );
+    Ok((collected, true))
 }
 
 /// Added to the description of every tool that a plugin server offers.
@@ -504,7 +536,7 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
     catalog_refresh_cancel: CancellationToken,
 ) {
     // How many listings in a row an invalidation outran, and what the last of them found.
-    let outrun = Mutex::new((0, Vec::<ToolInfo>::new()));
+    let outrun = Mutex::new((0, ListedTools::default()));
     tokio::spawn(async move {
         run_tool_catalog_refresh_worker(&server_name, notifications, &tool_catalog_refresh, || async {
             let client = client.upgrade()?;
@@ -527,17 +559,17 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
                         previous.server_instructions.as_deref(),
                     ).await?
                 } else {
-                    Vec::new()
+                    ListedTools::default()
                 };
                 if catalog_refresh_cancel.is_cancelled() {
                     return Err(anyhow!("MCP client shut down during tool discovery"));
                 }
-                let refreshed = filter_tools(refreshed, &tool_filter);
+                let refreshed = refreshed.filtered(&tool_filter);
                 let (outruns, before) = std::mem::take(&mut *outrun.lock().unwrap_or_else(PoisonError::into_inner));
-                let is_unchanged = equivalent_tool_list(&previous.tools, &refreshed);
+                let is_unchanged = refreshed.is_equivalent(&previous.tools, previous.is_partial);
                 let repeats = if confirms && is_unchanged {
                     Repeats::ServedTools
-                } else if outruns > 0 && equivalent_tool_list(&before, &refreshed) {
+                } else if outruns > 0 && refreshed.is_equivalent(&before.tools, before.is_partial) {
                     Repeats::LastListing
                 } else {
                     Repeats::Nothing

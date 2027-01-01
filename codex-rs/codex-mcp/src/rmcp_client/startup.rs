@@ -46,10 +46,8 @@ use crate::elicitation::ElicitationRequestManager;
 use crate::mcp::ToolPluginProvenance;
 use crate::runtime::McpRuntimeContext;
 use crate::tools::ToolFilter;
-use crate::tools::filter_tools;
 use super::CatalogRefresh;
 use super::catalog_refresh::Repeats;
-use super::MCP_SERVER_NAME_PATTERN;
 use super::ManagedClient;
 use super::ManagedClientFuture;
 use super::StartupOutcomeError;
@@ -64,6 +62,36 @@ pub const OPENAI_FORM_CAPABILITY: &str = "openai/form";
 pub(crate) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// An optional server of a session may take this long, for a first `npx` download as an example.
+/// Nobody waits for it after its own limit.
+const LONGEST_START: Duration = Duration::from_secs(600);
+
+/// Tells when a start has passed the limit of its server. Tool discovery has a budget of its own.
+#[derive(Clone)]
+pub(super) struct LateStart {
+    limit: Duration,
+    is_initialized: tokio::sync::watch::Sender<bool>,
+}
+
+impl LateStart {
+    pub(super) fn new(server: &McpServerConfig) -> Self {
+        Self {
+            limit: server.startup_timeout_sec.unwrap_or(DEFAULT_STARTUP_TIMEOUT),
+            is_initialized: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    /// Returns the limit once the server has not answered within it.
+    pub(super) async fn passed(&self) -> Duration {
+        let mut is_initialized = self.is_initialized.subscribe();
+        let answered = is_initialized.wait_for(|is_initialized| *is_initialized);
+        if tokio::time::timeout(self.limit, answered).await.is_ok() {
+            std::future::pending::<()>().await;
+        }
+        self.limit
+    }
+}
 
 fn make_progress_sender(
     tx_event: Sender<Event>,
@@ -114,6 +142,7 @@ pub(super) struct ManagedClientStartup {
     pub(super) provenance: Arc<ToolPluginProvenance>,
     pub(super) deferred_key: Option<DeferredCatalogKey>,
     pub(super) startup_complete: Arc<AtomicBool>,
+    pub(super) late_start: Option<LateStart>,
     pub(super) discover_tools: bool,
 }
 
@@ -134,6 +163,7 @@ impl ManagedClientStartup {
             provenance,
             deferred_key,
             startup_complete,
+            late_start,
             discover_tools,
         } = self;
         let tool_filter = ToolFilter::from_config(&server);
@@ -149,8 +179,9 @@ impl ManagedClientStartup {
                     });
                 }
 
-                let startup_timeout = server.startup_timeout_sec
+                let limit = server.startup_timeout_sec
                     .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
+                let startup_timeout = if late_start.is_some() { limit.max(LONGEST_START) } else { limit };
                 let constructor_server_name = server_name.clone();
                 let constructor_server = server.clone();
                 let (client, startup_deadline, adopt) = construct_with_startup_budget(
@@ -166,6 +197,7 @@ impl ManagedClientStartup {
                     },
                 )
                 .await?;
+                let started_client = Arc::clone(&client);
                 let client = start_server_task(
                     server_name,
                     client,
@@ -185,9 +217,11 @@ impl ManagedClientStartup {
                         discover_tools,
                         catalog_refresh_cancel: cancel_token_for_fut.child_token(),
                         deferred_key,
+                        late_start,
                     },
                 )
-                .await?;
+                .await
+                .map_err(|error| error.with_server_output(started_client.stderr_tail()))?;
                 let _ = adopt.send(());
                 Ok(client)
             }
@@ -200,6 +234,7 @@ impl ManagedClientStartup {
                 Err(_) => Err(StartupOutcomeError::Failed {
                     error: "MCP startup task failed".to_owned(),
                     is_timeout: false,
+                    server_output: None,
                 }),
             };
             if let Ok(client) = &outcome
@@ -219,7 +254,7 @@ impl ManagedClientStartup {
 fn validate_mcp_server_name(server_name: &str) -> Result<()> {
     if !is_valid_mcp_server_name(server_name) {
         return Err(anyhow!(
-            "Invalid MCP server name '{server_name}': must match pattern {MCP_SERVER_NAME_PATTERN}"
+            "Invalid MCP server name {server_name:?}: it is blank or holds a control character"
         ));
     }
     Ok(())
@@ -239,6 +274,7 @@ where
     let timed_out = || StartupOutcomeError::Failed {
         error: format!("MCP client construction exceeded startup timeout of {budget:?}"),
         is_timeout: true,
+        server_output: None,
     };
     let (offer, observation) = oneshot::channel();
     let (adopt, adoption) = oneshot::channel();
@@ -292,6 +328,7 @@ async fn start_server_task(
         discover_tools,
         catalog_refresh_cancel,
         deferred_key,
+        late_start,
     } = params;
     let params = mcp_initialize_request_params(
         client_elicitation_capability,
@@ -320,6 +357,9 @@ async fn start_server_task(
         )
         .await
         .map_err(StartupOutcomeError::from)?;
+    if let Some(late_start) = late_start {
+        late_start.is_initialized.send_replace(true);
+    }
 
     let mut next = negotiated_catalog(peer, discover_tools);
     // Drain earlier notifications; only changes during discovery need a refresh.
@@ -329,7 +369,7 @@ async fn start_server_task(
         .expect("initial discovery is the first catalog publication");
     if next.server_supports_tools_capability {
         let mut remaining = tool_timeout;
-        let tools = list_tools_for_session_uncached(
+        let listed = list_tools_for_session_uncached(
             &server_name,
             "initial",
             &client,
@@ -337,7 +377,7 @@ async fn start_server_task(
             &mut remaining,
             next.server_instructions.as_deref(),
         ).await.map_err(StartupOutcomeError::from)?;
-        next.replace_tools(filter_tools(tools, &tool_filter));
+        next.replace_tools(listed.filtered(&tool_filter));
     }
     let catalog = Arc::new(CurrentValue::new(Arc::new(next)));
     tool_catalog_refresh.publish(initial, Repeats::Nothing, || {});
@@ -413,6 +453,7 @@ struct StartServerTaskParams {
     discover_tools: bool,
     catalog_refresh_cancel: CancellationToken,
     deferred_key: Option<DeferredCatalogKey>,
+    late_start: Option<LateStart>,
 }
 
 #[instrument(target = "codex_mcp::rmcp_client", level = "trace", skip_all, fields(server_name = %server_name))]

@@ -30,9 +30,15 @@ impl CatalogUse {
             // A listing usually takes milliseconds. Less than what a sampling step waits for all
             // of its servers together, so that one slow server cannot cost the others their tools.
             Self::Listing => Duration::from_millis(1500),
-            // Giving up here discards a granted approval.
-            Self::Call => Duration::from_secs(5),
+            // Giving up here discards a granted approval. A server that cannot list its tools
+            // is asked again after 1, 2, 4 ... seconds.
+            Self::Call => Duration::from_secs(60),
         }
+    }
+
+    /// The same for a list that is only borrowed: the client can start a server of its own.
+    pub(crate) fn borrowed_limit(self) -> Duration {
+        self.limit().min(Duration::from_secs(5))
     }
 }
 
@@ -63,7 +69,7 @@ impl McpCatalogGap {
 struct Generations {
     requested: u64,
     refreshed: Option<u64>,
-    /// The worker sleeps after a failed listing. No publication is close, so nobody waits for it.
+    /// The worker sleeps after a failed listing. Only a call waits for the next one.
     is_backing_off: bool,
     /// All who wait for the same listing share one limit, however often they look again.
     pending_since: Option<Instant>,
@@ -162,7 +168,9 @@ impl CatalogRefresh {
     pub(crate) async fn settled(&self, purpose: CatalogUse, limit: Duration, cancel: &CancellationToken) {
         let mut changes = self.generations.subscribe();
         let since = changes.borrow().pending_since.unwrap_or_else(Instant::now);
-        let settle = changes.wait_for(|state| state.allows(purpose) || state.is_backing_off);
+        let settle = changes.wait_for(|state| {
+            state.allows(purpose) || (state.is_backing_off && purpose == CatalogUse::Listing)
+        });
         tokio::select! {
             () = cancel.cancelled() => {}
             _ = tokio::time::timeout_at(since + limit, settle) => {}

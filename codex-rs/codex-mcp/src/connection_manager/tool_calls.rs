@@ -11,6 +11,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_protocol::mcp::CallToolResult;
+use codex_protocol::schema_validation::is_proved_violation;
+use codex_protocol::schema_validation::proves_invalid;
 use codex_rmcp_client::ToolCallObservation;
 
 const HOOK_TIMED_OUT: &str = "MCP hook timed out; remote effects may be unknown";
@@ -26,16 +28,21 @@ pub struct McpInputContractError {
 /// The server completed a call but did not fulfill its advertised output
 /// contract. The retained response is evidence of the call, not validated data.
 #[derive(thiserror::Error)]
-#[error("MCP tool `{server}/{tool}` returned missing or invalid structured content for its advertised output schema; the call was sent. Check its effects before retrying")]
+#[error("MCP tool `{server}/{tool}` completed, but its structuredContent does not fit its advertised output schema: {problem}")]
 pub struct McpOutputContractError {
     server: String,
     tool: String,
+    problem: String,
     unvalidated_response: CallToolResult,
 }
 
 impl McpOutputContractError {
-    pub fn into_unvalidated_response(self) -> CallToolResult {
-        self.unvalidated_response
+    /// The whole answer, and above it what did not fit.
+    pub fn into_answer(self) -> CallToolResult {
+        let note = serde_json::json!({"type": "text", "text": self.to_string()});
+        let mut answer = self.unvalidated_response;
+        answer.content.insert(0, note);
+        answer
     }
 }
 
@@ -166,13 +173,14 @@ impl McpConnectionManager {
         // the input one is awaited and the arguments are checked. It is cached
         // per catalog either way; nothing is dispatched before the input check.
         catalog.prepare_output_validator(tool, contract.tool.output_schema.as_ref());
-        let input_validator = catalog
-            .input_validator(tool, &contract.tool.input_schema)
-            .await
-            .with_context(|| format!("MCP tool `{server}/{tool}` advertises an invalid or unsupported input schema; no call was sent"))?;
+        // A schema that does not compile proves nothing about the arguments: the server
+        // checks them, as it does in any case.
+        let input_validator = catalog.input_validator(tool, &contract.tool.input_schema).await.ok();
         let empty_arguments = serde_json::Value::Object(serde_json::Map::new());
         let input = arguments.as_ref().unwrap_or(&empty_arguments);
-        if !input.is_object() || !input_validator.is_valid(input) {
+        if !input.is_object()
+            || input_validator.is_some_and(|validator| proves_invalid(&validator, input))
+        {
             return Err(McpInputContractError {
                 server: server.to_owned(),
                 tool: tool.to_owned(),
@@ -183,7 +191,7 @@ impl McpConnectionManager {
         let validator = catalog
             .output_validator(tool, contract.tool.output_schema.as_ref())
             .await
-            .with_context(|| format!("MCP tool `{server}/{tool}` advertises an invalid or unsupported output schema; no call was sent"))?;
+            .unwrap_or_default();
         // Schema preparation can await a blocking worker. Do not send a call
         // under an approval checked against a catalog that has since changed.
         let contract_is_current = || client.current_catalog(CatalogUse::Call).is_ok_and(|current| {
@@ -214,13 +222,13 @@ impl McpConnectionManager {
             )
             .await
             .with_context(|| format!("tool call failed for `{server}/{tool}`"))?;
-        let invalid_output = result.is_error != Some(true)
-            && validator.is_some_and(|validator| {
-                !result
-                    .structured_content
-                    .as_ref()
-                    .is_some_and(|content| validator.is_valid(content))
-            });
+        let output_problem = validator.filter(|_| result.is_error != Some(true)).and_then(|validator| {
+            let Some(content) = result.structured_content.as_ref() else {
+                return Some("it is missing".to_string());
+            };
+            let error = validator.iter_errors(content).find(is_proved_violation)?;
+            Some(format!("{} at `{}`", error.masked(), error.instance_path()))
+        });
 
         let content = result
             .content
@@ -235,10 +243,11 @@ impl McpConnectionManager {
             is_error: result.is_error,
             meta: result.meta.and_then(|meta| serde_json::to_value(meta).ok()),
         };
-        if invalid_output {
+        if let Some(problem) = output_problem {
             return Err(McpOutputContractError {
                 server: server.to_owned(),
                 tool: tool.to_owned(),
+                problem,
                 unvalidated_response: response,
             }
             .into());
@@ -256,8 +265,19 @@ pub fn mcp_tool_contract_matches(sampled: &ToolInfo, live: &ToolInfo) -> bool {
         && sampled.tool == live.tool
 }
 
+/// Arguments written for the sampled tool mean the same for the live one: only what describes
+/// it differs. This does not carry an approval over, which needs the whole contract.
+pub fn mcp_tool_takes_same_call(sampled: &ToolInfo, live: &ToolInfo) -> bool {
+    sampled.server_name == live.server_name
+        && sampled.supports_parallel_tool_calls == live.supports_parallel_tool_calls
+        && sampled.omit_tools_from == live.omit_tools_from
+        && sampled.tool.name == live.tool.name
+        && sampled.tool.input_schema == live.tool.input_schema
+        && sampled.tool.annotations == live.tool.annotations
+}
+
 fn contract_changed(server: &str, tool: &str) -> String {
-    format!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent. Refresh discovery before retrying")
+    format!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent")
 }
 
 fn content_not_encodable(server: &str, tool: &str) -> String {

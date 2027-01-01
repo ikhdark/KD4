@@ -41,22 +41,6 @@ impl Session {
         server_name: String,
         request: ElicitationRequest,
     ) -> McpServerElicitationOutcome {
-        if self
-            .services
-            .latest_mcp_runtime()
-            .manager()
-            .elicitations_auto_deny()
-        {
-            return McpServerElicitationOutcome {
-                response: Some(ElicitationResponse {
-                    action: codex_rmcp_client::ElicitationAction::Decline,
-                    content: None,
-                    meta: None,
-                }),
-                failure: None,
-            };
-        }
-
         // Provider and delegated request IDs can be reused in later turns.
         // The response route names this exact registration instead.
         let token = format!("{TURN_ELICITATION_PREFIX}{}", uuid::Uuid::new_v4());

@@ -88,7 +88,10 @@ impl Session {
         let environments = self.services.turn_environments.snapshot().await;
         let current = self.services.latest_mcp_runtime();
         let context = self.local_mcp_context(&environments, current.runtime_context());
-        if self.workspace_admits_runtime(&current).await && current.runtime_context().selected_scope_matches(&context) {
+        if self.workspace_admits_runtime(&current).await
+            && current.runtime_context().selected_scope_matches(&context)
+            && !current.manager().has_server_to_restart().await
+        {
             return Ok(current);
         }
         let configuration = self.state.lock().await.session_configuration.clone();
@@ -143,9 +146,11 @@ impl Session {
                             .server_scope_matches(&local_context, server)
                     })
             };
-            if expected_runtime
-                .runtime_context()
-                .selected_scope_matches(&local_context)
+            let has_server_to_restart = expected_runtime.manager().has_server_to_restart().await;
+            if !has_server_to_restart
+                && expected_runtime
+                    .runtime_context()
+                    .selected_scope_matches(&local_context)
                 && self.workspace_admits_runtime(&expected_runtime).await
             {
                 return Ok(expected_runtime);
@@ -176,7 +181,8 @@ impl Session {
                     continue;
                 }
                 let mcp_config = &mcp_projection.config;
-                if scope_matches(&current)
+                if !has_server_to_restart
+                    && scope_matches(&current)
                     && current.config().client_elicitation_capability == mcp_config.client_elicitation_capability
                     && current
                         .config()
@@ -323,8 +329,6 @@ impl Session {
             Some(expected_runtime.manager()),
         )
         .await;
-        refreshed_manager
-            .set_elicitations_auto_deny(expected_runtime.manager().elicitations_auto_deny());
 
         let Ok(projection_guard) = self.services.mcp_projection_lock.acquire().await else {
             unreachable!("{MCP_PROJECTION_GATE_OPEN}");

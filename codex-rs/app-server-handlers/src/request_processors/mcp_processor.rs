@@ -135,11 +135,11 @@ impl McpRequestProcessor {
             None => (self.load_threadless_mcp_config().await?, None),
         };
         let mcp_manager = self.thread_manager.mcp_manager();
-        let (mcp_config, runtime_context) = match thread {
+        let (mcp_config, runtime_context, runtime) = match thread {
             Some(thread) => {
                 let mcp_config = thread.runtime_mcp_config(&config).await;
                 let runtime = thread.current_mcp_runtime().await;
-                (mcp_config, runtime.runtime_context().clone())
+                (mcp_config, runtime.runtime_context().clone(), Some(runtime))
             }
             None => {
                 let mcp_config = mcp_manager.runtime_config(&config).await;
@@ -147,7 +147,7 @@ impl McpRequestProcessor {
                     self.thread_manager.environment_manager(),
                     config.cwd.to_path_buf(),
                 );
-                (mcp_config, runtime_context)
+                (mcp_config, runtime_context, None)
             }
         };
 
@@ -156,6 +156,7 @@ impl McpRequestProcessor {
             params,
             mcp_config,
             runtime_context,
+            runtime.as_ref().map(|runtime| runtime.manager()),
         )
         .await
     }
@@ -166,6 +167,7 @@ impl McpRequestProcessor {
         params: ListMcpServerStatusParams,
         mcp_config: codex_mcp::McpConfig,
         runtime_context: McpRuntimeContext,
+        thread_manager: Option<&codex_mcp::McpConnectionManager>,
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let detail = match params.detail.unwrap_or(McpServerStatusDetail::Full) {
             McpServerStatusDetail::Full => McpSnapshotDetail::Full,
@@ -203,6 +205,7 @@ impl McpRequestProcessor {
             runtime_context,
             detail,
             &selected_server_names,
+            thread_manager,
         )
         .await;
 
