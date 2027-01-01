@@ -58,8 +58,7 @@ async fn capsule_in_context(
     use codex_protocol::models::ContentItem;
     use codex_protocol::models::ResponseItem;
     let attempt = binding.attempt_id.to_string();
-    let state = session.state.lock().await;
-    state.history.raw_items().iter().any(|item| {
+    session.clone_history().await.raw_items().iter().any(|item| {
         let ResponseItem::Message { role, content, .. } = item else { return false };
         role == "user" && content.iter().any(|part| matches!(part, ContentItem::InputText { text }
             if text.starts_with(TASK_CAPSULE.0) && text.trim_end().ends_with(TASK_CAPSULE.1) && text.contains(&attempt)))

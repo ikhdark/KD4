@@ -23,7 +23,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::timing::observations;
 pub(crate) use codex_tools::builtin_specs::AgentAcceptance as Acceptance;
 pub(crate) use codex_tools::builtin_specs::ChildCompletionReason as CompletionReason;
-pub(crate) use codex_tools::builtin_specs::CompletionMode;
 use codex_turn_timing::CausalAgentKind;
 use futures::StreamExt;
 use serde::Serialize;
@@ -251,11 +250,11 @@ impl ChildWatch {
         let reads = self.pending.iter()
             .filter(|child| self.changed.contains(&child.binding.assignment_id))
             .map(|child| (child.binding.assignment_id, child.binding.attempt_id))
-            .collect::<Vec<_>>();
-        let read = futures::stream::iter(reads)
             .map(|(assignment, attempt)| async move {
                 (attempt, read_attempt(store, assignment, attempt).await)
             })
+            .collect::<Vec<_>>();
+        let read = futures::stream::iter(reads)
             .buffered(ATTEMPT_READS_IN_FLIGHT)
             .collect::<HashMap<_, _>>()
             .await;

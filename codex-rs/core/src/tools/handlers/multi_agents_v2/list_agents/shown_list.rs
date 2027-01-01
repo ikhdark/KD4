@@ -23,8 +23,7 @@ pub(super) async fn still_in_context(session: &Session, turn: &TurnContext, pref
     let lists = turn.extension_data.get_or_init(ShownLists::default);
     let (call, revision) = lists.0.lock().unwrap_or_else(PoisonError::into_inner)
         .get(prefix).map(|shown| (shown.call_id.clone(), shown.revision.clone()))?;
-    let state = session.state.lock().await;
-    state.history.raw_items().iter().rev()
+    session.clone_history().await.raw_items().iter().rev()
         .any(|item| matches!(item, ResponseItem::FunctionCallOutput { call_id, .. } if *call_id == call))
         .then_some(revision)
 }

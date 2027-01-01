@@ -183,7 +183,8 @@ async fn follow(
         }
         let ended = &mut awaited.watch.outcomes[judged..];
         if !ended.is_empty() {
-            let read = results_in_history(session, ended.iter().map(|outcome| &outcome.attempt_id)).await;
+            let attempts = ended.iter().map(|outcome| outcome.attempt_id).collect::<Vec<_>>();
+            let read = results_in_history(session, attempts.iter()).await;
             for outcome in ended {
                 outcome.returned_before = returned.contains(&outcome.attempt_id) || read.contains(&outcome.attempt_id);
                 judged += 1;
@@ -267,8 +268,10 @@ fn holding_threads(
 
 async fn resolve_threads(open: &OpenWait<'_>, targets: &[&str]) -> Result<Vec<ThreadId>, FunctionCallError> {
     // Overlap cold recoveries, but report the first failing target in caller order.
-    let resolved = futures::stream::iter(targets)
+    let lookups = targets.iter()
         .map(|target| resolve_agent_target(open.session, open.turn, target))
+        .collect::<Vec<_>>();
+    let resolved = futures::stream::iter(lookups)
         .buffered(TARGET_RESOLUTIONS)
         .collect::<Vec<_>>()
         .await;

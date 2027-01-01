@@ -20,7 +20,7 @@ pub(super) async fn kept(session: &Session) -> Vec<String> {
         let canonical = CanonicalToolResult::text(patch);
         match session.retain_exact_source(ORIGIN, &canonical).await {
             Ok(artifact_id) => lines.push(kept_patch(session.thread_id, &artifact_id, canonical.exact_bytes)),
-            Err(error) => tracing::warn!(?error, "could not keep a refused patch for root"),
+            Err(_) => tracing::warn!("could not keep a refused patch for root"),
         }
     }
     lines

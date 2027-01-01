@@ -26,7 +26,6 @@ use open_wait::OpenWait;
 use open_wait::earliest_deadline;
 use receivers::WaitReceivers;
 use receivers::annotate_wait_receivers;
-pub(crate) use result::WaitAgentResult;
 
 /// Every known way for a wait of the root to become pointless ends it. This is for an unknown one.
 const ROOT_WAIT_CEILING: Duration = Duration::from_secs(60 * 60);
