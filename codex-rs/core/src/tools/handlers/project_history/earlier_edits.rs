@@ -101,8 +101,9 @@ async fn look_up(
     let now = chrono::Utc::now().timestamp_millis();
     let mut turns = BTreeMap::<String, (TurnHistoryHit, Vec<String>)>::new();
     for file in files {
-        // Another checkout of the project has the file under the same name.
-        let Ok(name) = file.strip_prefix(&checkout) else { continue };
+        // Another checkout of the project has the file under the same name. Git and the tracker can
+        // spell the same folder with and without the verbatim prefix.
+        let Ok(name) = dunce::simplified(file).strip_prefix(dunce::simplified(&checkout)) else { continue };
         let name = name.to_string_lossy().replace('\\', "/");
         let query = TurnHistoryQuery {
             files: vec![name.clone()],
