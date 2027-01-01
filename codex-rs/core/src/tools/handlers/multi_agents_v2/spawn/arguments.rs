@@ -32,7 +32,7 @@ impl AssignmentRequest {
         Ok(OwnContract {
             objective: self.objective.clone().ok_or_else(|| missing_field("objective"))?,
             acceptance_criteria: self.acceptance_criteria.clone().ok_or_else(|| missing_field("acceptance_criteria"))?,
-            write_scope: self.write_scope.clone().ok_or_else(|| missing_field("write_scope"))?,
+            write_scope: self.write_scope.clone().unwrap_or_default(),
         })
     }
 }
@@ -59,6 +59,7 @@ pub(super) struct AssignmentRequest {
     pub(super) acceptance_criteria: Option<Vec<CriterionArgs>>,
     pub(super) read_scope: Option<Vec<DeclaredScope>>,
     pub(super) write_scope: Option<Vec<DeclaredScope>>,
+    /// No longer offered: the objective says when to stop.
     pub(super) stop_condition: Option<String>,
     /// Workers by name, or assignments by ID.
     #[serde(default)]
@@ -93,7 +94,6 @@ impl SpawnRequest {
 pub(super) struct TypedAssignmentArgs {
     pub(super) objective: String,
     pub(super) acceptance_criteria: Vec<AcceptanceCriterion>,
-    // Admission still asks a read-only assignment for its inputs.
     pub(super) read_scope: Vec<DeclaredScope>,
     pub(super) write_scope: Vec<DeclaredScope>,
     pub(super) stop_condition: String,

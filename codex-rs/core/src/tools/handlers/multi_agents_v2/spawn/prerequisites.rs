@@ -54,6 +54,8 @@ pub(super) struct Prerequisites {
     dependencies: Vec<Prerequisite>,
     reviews: Option<Prerequisite>,
     takes_over: Option<AssignmentId>,
+    /// Earlier writers of the same files. Only their end counts, not their result.
+    writers: Vec<Prerequisite>,
 }
 
 /// The same references once every prerequisite has ended.
@@ -84,11 +86,33 @@ impl Prerequisites {
             dependencies: assignment.dependencies.iter().map(find).collect::<Result<_, _>>()?,
             reviews: assignment.reviews.as_ref().map(find).transpose()?,
             takes_over,
+            writers: Vec::new(),
         })
     }
 
+    /// Queues the worker behind these as well. The one that it takes over is stopped instead.
+    pub(super) fn add_writers(&mut self, session: &Session, ticket: &SpawnTicket, writers: Vec<String>) {
+        for writer in writers {
+            if self.all().all(|known| known.name != writer)
+                && let Ok(prerequisite) = find(session, ticket, &writer)
+                && !matches!(prerequisite.source, Source::Started(started) if Some(started) == self.takes_over)
+            {
+                self.writers.push(prerequisite);
+            }
+        }
+    }
+
+    /// True if there were any. The caller wants another order than that of the writers.
+    pub(super) fn drop_writers(&mut self) -> bool {
+        !std::mem::take(&mut self.writers).is_empty()
+    }
+
+    pub(super) fn takes_over(&self) -> Option<AssignmentId> {
+        self.takes_over
+    }
+
     fn all(&self) -> impl Iterator<Item = &Prerequisite> {
-        self.dependencies.iter().chain(&self.reviews)
+        self.dependencies.iter().chain(&self.reviews).chain(&self.writers)
     }
 
     /// Names of the prerequisites whose work has not ended.
@@ -125,6 +149,10 @@ impl Prerequisites {
             Some(prerequisite) => Some(prerequisite.ended(session, ticket).await?),
             None => None,
         };
+        for writer in self.writers {
+            // One that never started, or whose state cannot be read, holds up nobody.
+            drop(writer.ended(session, ticket).await);
+        }
         Ok(ResolvedReferences { dependencies, reviews, takes_over: self.takes_over })
     }
 }

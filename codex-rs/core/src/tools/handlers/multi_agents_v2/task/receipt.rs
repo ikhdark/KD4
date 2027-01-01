@@ -38,7 +38,7 @@ use super::projection::canonical_task_json;
 use super::projection::receipt_projection_json_pointers;
 use super::super::*;
 
-const SEALED_AS_SUBMITTED: &str = "Sealed as submitted; read it back with result_recovery.";
+const SEALED_AS_SUBMITTED: &str = "Sealed. risks says where it differs from what you submitted; read it back with result_recovery.";
 const RECONCILE_CRITERION: &str = concat!(
     "Use agent_task/get with both IDs omitted to read your active task. ",
     "Submit one criterion_results entry per effective criterion in the assignment and current attempt amendment. ",
@@ -277,6 +277,9 @@ fn receipt_store_error(
     receipt_validation_refusal(reason, error.to_string(), correction)
 }
 
+const NOT_REPORTED: &str = "The report has no row for this criterion.";
+const CLAIM_LOWERED: &str = "Submitted as completed, sealed as needs_main because of:";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitAgentReceiptArgs {
@@ -293,7 +296,8 @@ struct SubmitAgentReceiptArgs {
 }
 
 impl SubmitAgentReceiptArgs {
-    fn into_receipt_draft(self, task: &AgentTask) -> Result<ReceiptDraft, FunctionCallError> {
+    fn into_receipt_draft(mut self, task: &AgentTask) -> Result<ReceiptDraft, FunctionCallError> {
+        self.settle_claim(task);
         let mut criterion_results = self
             .criterion_results
             .into_iter()
@@ -332,6 +336,38 @@ impl SubmitAgentReceiptArgs {
             next_action: self.next_action,
             host_layouts: Default::default(),
         })
+    }
+}
+
+impl SubmitAgentReceiptArgs {
+    /// Adds a row for each criterion that the report leaves out, and lowers a claimed completion
+    /// that its own rows or blockers contradict. A claim is never raised.
+    fn settle_claim(&mut self, task: &AgentTask) {
+        let assignment = &task.assignment;
+        for criterion in assignment.effective_criteria(task.current_attempt.amendment.as_ref()).iter() {
+            if self.criterion_results.iter().all(|row| row.criterion_id != criterion.id) {
+                self.criterion_results.push(ReceiptCriterionArgs {
+                    criterion_id: criterion.id.clone(),
+                    status: CriterionStatus::NotRun,
+                    evidence: Some(NOT_REPORTED.into()),
+                    evidence_ref: None,
+                });
+            }
+        }
+        if self.status != AgentStatusClaim::Completed {
+            return;
+        }
+        let mut reasons = self.criterion_results.iter()
+            .filter(|row| !assignment.completes_with(row.status))
+            .map(|row| format!("{} {}", row.criterion_id, row.status.as_str()))
+            .collect::<Vec<_>>();
+        if !self.blockers.is_empty() {
+            reasons.push("blockers".into());
+        }
+        if !reasons.is_empty() {
+            self.status = AgentStatusClaim::NeedsMain;
+            self.risks.push(format!("{CLAIM_LOWERED} {}.", reasons.join(", ")));
+        }
     }
 }
 

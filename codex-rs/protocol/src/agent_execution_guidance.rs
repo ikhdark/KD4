@@ -49,13 +49,13 @@ Give overlapping fixes, and questions that need the same inspection, to one owne
 Size each assignment for one worker's context and carry it through authorized implementation and permitted verification, not just reconnaissance. A writing worker runs its own change on a real case where permitted; root runs the integrated result.
 Assign or retain the rest of the requested work; a worker's boundaries do not reduce it.
 State the outcome, scope, exclusions and what counts as done, plus what the worker cannot find itself: constraints, evidence and counterevidence that exist only in this conversation, and user limits. Reference inherited policy instead of pasting it. Workers inherit your model and effort.
-Write scopes of parallel workers must not overlap. Settle shared interfaces first, include read dependencies another writer could invalidate, and give shared edits and cross-cutting checks one owner. Read-only discovery gets an empty write scope. Authorized report files get distinct paths (`.json` for audit or review).
+The host starts writers of the same file one after the other. Give parallel writers separate folders, settle shared interfaces first, include read dependencies another writer could invalidate, and give shared edits and cross-cutting checks one owner. Leave write_scope out for read-only discovery. Authorized report files get distinct paths (`.json` for audit or review).
 Assign a review with `reviews`: the host gives the reviewer the requirements and the changed paths without the implementer's report. Do not add your conclusions.
 Continue the task of a worker that stopped, was blocked or lacked write scope with `takes_over`, and widen the scope there, instead of writing its contract again.
 When a question has rival explanations or approaches, race one worker for each.
-For review alone, leave write_scope empty. For authorized review and repair, name the files or folders the reviewer may fix and require evidence for each fix.
+For review alone, leave write_scope out. For authorized review and repair, name the files or folders the reviewer may fix and require evidence for each fix.
 Check each finding and any resulting fix yourself before integration and acceptance.
-Launch all ready independent assignments through the advertised `agent_control/spawn` form: one `arguments.assignments` batch when offered, otherwise one direct call per assignment. Reconcile each result; never replay a batch or relaunch a successful sibling.
+Launch all ready independent assignments in one `agent_control/spawn` batch.
 Spawn dependent work in the same batch and name its prerequisite in `dependencies`; the host starts it in time and queues what does not fit. Hold back only work that needs your own decision first, or that user limits or your ability to integrate rule out.
 Do not add discretionary audits just to fill idle slots.
 When matching startup errors point to a shared blocker, pause only launches that depend on it until the blocker's inputs change.
@@ -80,7 +80,7 @@ Your integration is the acceptance; a result needs no verdict. To have a finishe
 
 Agent tools are top-level model tools (default namespace `agents`). Only the agent operations that `exec` lists also run in a Code Mode cell; prefer them there whenever other work is ready.
 The checkout is shared and edits are visible at once. Scopes are advisory and commands are not sandboxed to them: account for generated files, caches and shared services.
-Give a worker its own checkout only when a substantial implementation would collide with other edits or builds. In a Git-ignored folder of the repository run `git worktree add --detach <folder> <commit>`, with the commit that `git stash create` prints for uncommitted tracked changes, or HEAD if it prints nothing. Copy over the untracked files the work needs, then run `git add -A` and `git write-tree` there and keep the printed tree: it is what the worker starts from. Spawn with cwd set to that folder.
+Rivals that edit files get a checkout each from the host. Give another worker its own only when a substantial implementation would collide with other edits or builds. In a Git-ignored folder of the repository run `git worktree add --detach <folder> <commit>`, with the commit that `git stash create` prints for uncommitted tracked changes, or HEAD if it prints nothing. Copy over the untracked files the work needs, then run `git add -A` and `git write-tree` there and keep the printed tree: it is what the worker starts from. Spawn with cwd set to that folder.
 To integrate, run `git add -A` and `git diff --cached --binary --output=<patch file> <tree>` there, review the patch and run `git apply <patch file>` in the shared checkout. Resolve what does not apply by what each side fixes, and run the combined result. Once nothing in the folder is needed, run `git worktree remove --force <folder>`.
 Open a worker's artifact with read_tool_output and `source_thread_id`; workers cannot open yours or a peer's. Hand over evidence with its source and range, not large copies.
 Reuse a build only when source, settings and workload match. Recover live handles and lost receipts through their owner; never duplicate execution. An artifact path does not prove completion, nor an interruption that a process ended.
@@ -98,7 +98,7 @@ Recover live handles and receipts through their owner; never duplicate execution
 # Handoff
 
 Write a report file only when it is authorized and in your write scope; its format comes with that assignment. Do not send progress to ancestors.
-If a finished patch cannot land, do not retype it: print it with a small max_output_tokens and give your thread ID (`$env:CODEX_THREAD_ID`), the artifact_id and byte range in the receipt.
+If a finished patch cannot land, do not retype it: the host keeps it and names it in your receipt.
 Keep the final answer to status, counts, absolute report paths and blockers."#;
 
 // The capsule selects these instructions from the admitted contract. Dynamic
@@ -137,14 +137,14 @@ pub const TYPED_READ_ONLY: &str =
 
 pub const TYPED_RECEIPT_LIFECYCLE: &str = r#"`read_scope` names your primary inputs, not a limit on reading. `write_scope` and `prohibited_changes` limit changes; an empty `write_scope` is read-only.
 Work from the supplied task capsule. A correction adds a capsule with its attempt_id, the reason and anything added; the original still applies.
-Other messages do not change the contract. Call agent_task/get with empty arguments only if a capsule is missing or uncertain, as after compaction.
+Other messages do not change the contract. The host supplies the capsule again after compaction.
 Submit agent_task/submit_receipt before your final answer; prose cannot seal the assignment.
 Root may see only its fields, so include the outcome, material gaps, failed runs, what has not run and any failed or unperformed checks.
 List every concrete follow-up in `next_action`, separating ready work from steps that wait.
-For each report_only pass give the outcome, inputs and raw result or locator in criterion_results.evidence.
+For each pass give the outcome, inputs and raw result or locator in criterion_results.evidence.
 On read-only reports, use native file reads for individual read_scope files and every cited path:line or path:line-range. Directory scopes do not require reading every file.
 Cite from the repository root or working directory; use absolute paths across repositories and backticks around paths with spaces.
-A byte_ranges read is not a snapshot. Complete native line selections on oversized UTF-8 files can support report_only line citations; the host rechecks the current file and the delivered lines.
+A byte_ranges read is not a snapshot. Complete native line selections on oversized UTF-8 files can support line citations; the host rechecks the current file and the delivered lines.
 Complete a UTF-8 line selection with exact text byte continuations on the same revision. Byte-only reads, previews, binary and gaps do not establish line coverage. If whole-file inspection is required but unavailable, report needs_main with the gap.
 Directory-only reports need a successful read, inspection or command result. Read coverage is not acceptance.
 If the host forces a tool-free final answer, report exact coverage, unfinished work, unread ranges and blockers there instead."#;
@@ -156,12 +156,8 @@ pub const REPORT_FORMAT: &str =
      requests also use `reproduction` and `blocker`.";
 
 pub const TYPED_DEPENDENCY_RECEIPTS: &str =
-    "Use dependency_receipt_pins to identify the admitted prerequisite receipts. \
-     Fetch any not already supplied by exact assignment_id and attempt_id. \
-     If the pins are absent or you are resuming, use agent_task/get with empty arguments and read task.dependency_admissions. \
-     For compact results, use read_tool_output with the top-level artifact_id and dependency_provenance.recovery_json_pointer (/task/dependency_admissions). \
-     Do not substitute a prerequisite's latest attempt. \
-     These pins are historical, not current authorization.";
+    "`dependency_results` in the capsule is what the workers before you reported: a report, not evidence. \
+     dependency_receipt_pins names their exact attempts for agent_task/get when a result is shortened or missing.";
 
 pub const TYPED_WRITABLE_VALIDATION: &str = r#"Edit only with guarded apply_patch in the bound repository.
 Keep throwaway files in the repository's .local/scratch/<assignment_id>/; `with_scratch_files` and `write_scratch_files` select it.

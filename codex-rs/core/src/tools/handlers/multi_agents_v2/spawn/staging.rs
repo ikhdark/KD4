@@ -25,6 +25,7 @@ use super::dispatch_id;
 use super::launch_worker;
 use super::launch::spawn_cancelled;
 use super::prerequisites::Prerequisites;
+use super::repeated::remember;
 use super::refusals::coverage_not_retained;
 use super::unstarted::SpawnStage;
 use super::unstarted::SpawnTicket;
@@ -46,6 +47,7 @@ fn not_started_mail(path: &str, reason: &str) -> String {
 /// One spawn of a call, between its admission to the ledger and its outcome.
 pub(super) struct PendingSpawn {
     pub(super) request: SpawnRequest,
+    pub(super) contract: String,
     pub(super) ticket: SpawnTicket,
     pub(super) prerequisites: Prerequisites,
     /// Position in a batch.
@@ -54,8 +56,14 @@ pub(super) struct PendingSpawn {
 
 impl PendingSpawn {
     /// Called for every spawn of the call before any of them starts.
-    pub(super) fn link(&self) -> Result<(), FunctionCallError> {
+    /// An order that the caller asked for goes before the order of the writers.
+    pub(super) fn link(&mut self) -> Result<(), FunctionCallError> {
         self.ticket.wait_for(self.prerequisites.names())
+            .or_else(|cycle| if self.prerequisites.drop_writers() {
+                self.ticket.wait_for(self.prerequisites.names())
+            } else {
+                Err(cycle)
+            })
             .map_err(|cycle| argument_refusal(cycle_refusal(&cycle), "spawn_agent_reference"))
     }
 }
@@ -66,8 +74,8 @@ pub(super) struct QueuedSpawn {
     pub(super) stage: watch::Receiver<SpawnStage>,
     pub(super) task_name: String,
     /// Empty when only a free worker slot is missing.
-    waiting_for: Vec<String>,
-    coverage_id: String,
+    pub(super) waiting_for: Vec<String>,
+    pub(super) coverage_id: String,
 }
 
 pub(super) enum SpawnOutcome {
@@ -91,7 +99,14 @@ pub(super) async fn start_or_queue(
     pending: PendingSpawn,
 ) -> Result<SpawnOutcome, FunctionCallError> {
     let session = &invocation.session;
-    let waiting_for = pending.prerequisites.unfinished(session).await?;
+    let mut waiting_for = pending.prerequisites.unfinished(session).await?;
+    // A worker that still runs needs time to stop.
+    if let Some(predecessor) = pending.prerequisites.takes_over()
+        && is_running(session, predecessor).await
+    {
+        waiting_for.push(session.services.agent_control.task_coordinator().binding_for_assignment(predecessor)
+            .map_or_else(|| predecessor.to_string(), |binding| binding.agent_path));
+    }
     let slot = if waiting_for.is_empty() {
         session.services.agent_control.try_reserve_worker_slot()
     } else {
@@ -100,13 +115,16 @@ pub(super) async fn start_or_queue(
     let Some(slot) = slot else {
         return queue(invocation, pending, waiting_for).await.map(SpawnOutcome::Queued);
     };
-    let PendingSpawn { request, ticket, prerequisites, index } = pending;
+    let PendingSpawn { request, contract, ticket, prerequisites, index } = pending;
     let started = async {
         let references = prerequisites.resolve(session, &ticket).await?;
         launch_worker(invocation, request, references, index, Slot::Held(slot), &ticket, &mut None).await
     }.await;
     match &started {
-        Ok((_, assignment_id)) => ticket.started(*assignment_id),
+        Ok((result, assignment_id)) => {
+            remember(session, contract, result, *assignment_id);
+            ticket.started(*assignment_id);
+        }
         Err(error) => ticket.not_started(error.to_string()),
     }
     started.map(|(result, assignment_id)| SpawnOutcome::Started(result, assignment_id))
@@ -119,7 +137,6 @@ pub(super) enum Slot {
     /// for ever, because that worker may hold the only slot that will ever be free.
     AfterPredecessor,
 }
-
 
 async fn is_running(session: &Session, assignment_id: AssignmentId) -> bool {
     use codex_protocol::protocol::AgentStatus;
@@ -169,7 +186,7 @@ async fn start_when_ready(
     turn_end: CancellationToken,
 ) {
     let session = Arc::clone(&invocation.session);
-    let PendingSpawn { request, ticket, prerequisites, index } = pending;
+    let PendingSpawn { request, contract, ticket, prerequisites, index } = pending;
     let withdrawn = ticket.withdrawn().clone();
     let stop = turn_end.child_token();
     invocation.cancellation_token = stop.clone();
@@ -214,7 +231,10 @@ async fn start_when_ready(
     }
     let path = ticket.path().to_string();
     let error = match started {
-        Ok((_, assignment_id)) => return ticket.started(assignment_id),
+        Ok((result, assignment_id)) => {
+            remember(&session, contract, &result, assignment_id);
+            return ticket.started(assignment_id);
+        }
         Err(error) => error.to_string(),
     };
     // The root withdrew it, so that is no news. The end of a turn is, but it asks for nothing:

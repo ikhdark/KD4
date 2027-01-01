@@ -92,13 +92,22 @@ fn plain(
     Ok(TypedAssignmentArgs {
         objective: own.objective,
         acceptance_criteria: own.acceptance_criteria.into_iter().map(Into::into).collect(),
-        read_scope: request.read_scope.unwrap_or_default(),
+        read_scope: read_scope_or_all(request.read_scope, &own.write_scope),
         write_scope: own.write_scope,
         stop_condition: request.stop_condition.unwrap_or_default(),
         dependencies: references.dependencies,
         prohibited_changes: request.prohibited_changes.unwrap_or_default(),
         relation: None,
     })
+}
+
+/// Without named inputs a reader may look at the whole repository.
+fn read_scope_or_all(read: Option<Vec<DeclaredScope>>, write: &[DeclaredScope]) -> Vec<DeclaredScope> {
+    let read = read.unwrap_or_default();
+    if read.is_empty() && write.is_empty() {
+        return vec![RepoScope { path: ".".into(), recursive: true }.into()];
+    }
+    read
 }
 
 fn inherited_scopes(scopes: &[RepoScope]) -> Vec<DeclaredScope> {

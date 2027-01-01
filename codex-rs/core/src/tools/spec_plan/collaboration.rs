@@ -1,7 +1,6 @@
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::tools::context::ToolInvocation;
 use crate::tools::exposure::AgentSurfaceStage;
-use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_v2::AbandonAgentTaskHandler;
 use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::GetAgentTaskHandler;
@@ -44,11 +43,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
         let exposure = ToolExposure::DirectModelOnly;
         if can_spawn {
             planned_tools.add_arc_with_exposure_and_authorization_class(
-                multi_agent_v2_handler(
-                    SpawnAgentHandlerV2::new(SpawnAgentToolOptions {
-                        single_assignment_only: !context.exposure_identity.spawn_batch_available,
-                    }),
-                ),
+                multi_agent_v2_handler(SpawnAgentHandlerV2),
                 exposure,
                 TypedToolClass::RootTaskControl,
             );

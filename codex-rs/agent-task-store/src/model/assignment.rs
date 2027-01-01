@@ -277,7 +277,7 @@ impl Assignment {
 
     /// Whether a completed receipt may report this result for a criterion. A reviewer that
     /// finds a criterion unmet has done its work; anyone else has to meet it.
-    pub(crate) fn completes_with(&self, status: crate::CriterionStatus) -> bool {
+    pub fn completes_with(&self, status: crate::CriterionStatus) -> bool {
         match status {
             crate::CriterionStatus::Passed => true,
             crate::CriterionStatus::Failed => self.relation.is_some_and(|relation| relation.is_review()),

@@ -8,12 +8,10 @@ mod output;
 mod spawn;
 mod wait;
 
-pub use assignment::criterion_evidence_policy_schema;
 pub use interrupt::create_interrupt_agent_tool_v2;
 pub use list::create_list_agents_tool;
 pub use messaging::create_followup_task_tool;
 pub use messaging::create_send_message_tool;
-pub use spawn::SpawnAgentToolOptions;
 pub use spawn::create_spawn_agent_tool_v2;
 pub use wait::CompletionMode;
 pub use wait::wait_agent_tool;

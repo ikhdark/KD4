@@ -15,6 +15,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session::session::Session;
 
+use super::staging::QueuedSpawn;
+use super::write_order::Footprint;
+
 const LAUNCH_ENDED_EARLY: &str = "its launch ended early";
 
 #[derive(Clone, Debug)]
@@ -37,6 +40,9 @@ struct Unstarted {
     /// Agent paths, for the cycle check and for what the root is shown.
     waits_for: Vec<String>,
     takes_over: Option<AssignmentId>,
+    /// What the caller asked for, and what the worker may write.
+    contract: String,
+    footprint: Option<Arc<Footprint>>,
     /// The open plan row of a worker that the caller was told is queued. Cleared at the point
     /// of no return: from then on the worker belongs to its launch.
     queued: Option<String>,
@@ -66,7 +72,7 @@ impl UnstartedSpawns {
     }
 
     /// `None` when a worker with this path is already about to start.
-    pub(super) fn admit(self: &Arc<Self>, path: &AgentPath) -> Option<SpawnTicket> {
+    pub(super) fn admit(self: &Arc<Self>, path: &AgentPath, contract: String) -> Option<SpawnTicket> {
         let path = path.to_string();
         let mut entries = self.entries();
         if entries.contains_key(&path) {
@@ -81,12 +87,32 @@ impl UnstartedSpawns {
             stage: stage.subscribe(),
             settled: false,
         };
-        entries.insert(path, Unstarted { waits_for: Vec::new(), takes_over: None, queued: None, stage, stop });
+        entries.insert(path, Unstarted { waits_for: Vec::new(), takes_over: None, contract, footprint: None, queued: None, stage, stop });
         Some(ticket)
     }
 
     pub(crate) fn stage_of(&self, path: &str) -> Option<watch::Receiver<SpawnStage>> {
         self.entries().get(path).map(|entry| entry.stage.subscribe())
+    }
+
+    /// The worker with this name, if it is queued with this very contract.
+    pub(super) fn queued_as(&self, path: &str, contract: &str) -> Option<QueuedSpawn> {
+        let entries = self.entries();
+        let entry = entries.get(path).filter(|entry| entry.contract == contract)?;
+        Some(QueuedSpawn {
+            stage: entry.stage.subscribe(),
+            task_name: path.to_string(),
+            waiting_for: entry.waits_for.clone(),
+            coverage_id: entry.queued.clone()?,
+        })
+    }
+
+    /// Workers that were asked for earlier and write what `same` recognizes.
+    pub(super) fn writers(&self, same: impl Fn(&Footprint) -> bool) -> Vec<String> {
+        self.entries().iter()
+            .filter(|(_, entry)| entry.footprint.as_deref().is_some_and(&same))
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// The worker that is taking this assignment over right now. One that still waits for its own
@@ -173,6 +199,11 @@ impl SpawnTicket {
 
     pub(super) fn takes_over(&self, assignment_id: Option<AssignmentId>) {
         self.update(|entry| entry.takes_over = assignment_id);
+    }
+
+    /// From now on later writers can be told to wait for this one.
+    pub(super) fn writes(&self, footprint: Arc<Footprint>) {
+        self.update(|entry| entry.footprint = Some(footprint));
     }
 
     /// Returns the cycle that this wait would close, if any.

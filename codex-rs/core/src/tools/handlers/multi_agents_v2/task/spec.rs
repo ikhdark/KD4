@@ -29,24 +29,21 @@ const RECEIPT_CRITERION_ID: &str =
     "Acceptance-criterion id from the current effective contract, including original criteria and any additions.";
 const RECEIPT_CRITERION_STATUS: &str = "Result for this acceptance criterion.";
 const RECEIPT_CRITERION_EVIDENCE: &str = concat!(
-    "A report_only pass requires the result, exact inputs and raw evidence or its locator. ",
+    "A pass requires the result, exact inputs and raw evidence or its locator. ",
     "On read-only reports the host checks named input files and path:line citations against current native reads. ",
     "Use read_files or read_file for those files and cited lines; use absolute paths across repositories. ",
     "Directory-only reports need a successful read, inspection or command result. ",
     "Otherwise use this field for a short explanation when evidence needs interpretation. ",
-    "For a passing source_inspection criterion, a completed or needs_main receipt cites this attempt's recorded read automatically. ",
-    "To cite a particular read, supply its criterion_evidence as evidence_ref. ",
-    "The store still validates freshness and applicability; this does not infer coverage or correctness.",
+    "The host does not infer coverage or correctness.",
 );
-const EVIDENCE_CALL_ID: &str = "call_id of the criterion_evidence that this attempt's read returned.";
 const CHANGED_PATH: &str = "Repository-relative changed path.";
 const CHANGE_SUMMARY: &str = "Concise description of the change.";
 const SUBMIT_RECEIPT: &str = "Seal the calling typed agent's receipt against its bound assignment and current attempt. \
     The caller cannot select an assignment or attempt, and a sealed receipt is immutable. \
     An abandoned receipt can only report not_run criteria; it does not resolve requirements.";
-const RECEIPT_STATUS: &str = "Agent's terminal status claim.";
+const RECEIPT_STATUS: &str = "Your claim. A blocker or an unmet criterion turns completed into needs_main.";
 const RECEIPT_SUMMARY: &str = "Concise final task summary.";
-const RECEIPT_CRITERIA: &str = "One result for every effective acceptance criterion.";
+const RECEIPT_CRITERIA: &str = "One result per acceptance criterion. One left out counts as not_run.";
 const RECEIPT_CHANGES: &str =
     "Only files whose change needs explaining. The host adds every other file this attempt patched.";
 const RECEIPT_BLOCKERS: &str = "Blockers that prevented completion. Omit when empty.";
@@ -104,14 +101,6 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
             (
                 "evidence",
                 JsonSchema::string(Some(RECEIPT_CRITERION_EVIDENCE.to_string())).allow_null(),
-            ),
-            (
-                "evidence_ref",
-                object_schema(
-                    [("call_id", JsonSchema::string(Some(EVIDENCE_CALL_ID.to_string())))],
-                    &["call_id"],
-                )
-                .allow_null(),
             ),
         ],
         &["criterion_id", "status"],

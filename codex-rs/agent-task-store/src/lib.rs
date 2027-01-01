@@ -40,6 +40,7 @@ pub use local::TaskStoreFuture;
 pub use model::*;
 pub use scope::DeclaredScope;
 pub use scope::RepoScope;
+pub use scope::normalize_declared_scopes;
 pub use scope::normalize_repo_path;
 pub use scope::normalize_repo_scopes;
 pub use scope::repo_path_identity_keys;

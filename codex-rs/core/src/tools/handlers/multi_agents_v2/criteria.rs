@@ -1,4 +1,4 @@
-//! Owns the acceptance criterion a caller supplies to spawn or amend an assignment.
+//! Owns the acceptance criterion a caller supplies to spawn or correct an assignment.
 
 use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::CriterionEvidencePolicy;
@@ -21,6 +21,16 @@ struct EvidencePolicyArgs {
     kind: CriterionEvidenceRequirement,
     #[serde(default)]
     required_evidence: Option<String>,
+}
+
+impl CriterionArgs {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 impl From<CriterionArgs> for AcceptanceCriterion {
