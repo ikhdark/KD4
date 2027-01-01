@@ -36,8 +36,6 @@ pub const EXACT_TEXT_MARKER: &str = "@@ codex-text ";
 /// The descriptor names that may follow `@@ ` in an Update File hunk.
 pub(crate) const RANGE_FORM: &str = "codex-range";
 pub const COUNTED_REPLACE_FORM: &str = "codex-replace";
-pub(crate) const ANCHOR_FORM: &str = "codex-anchor";
-pub(crate) const EXACT_ANCHOR_FORM: &str = "codex-anchor-exact";
 pub(crate) const JSON_FORM: &str = "codex-json";
 
 /// What follows `form` in a chunk's context when the chunk uses that form.
@@ -105,12 +103,6 @@ pub enum Hunk {
 }
 
 impl Hunk {
-    /// Whether this hunk carries an explicit exact-site guard.
-    pub fn has_exact_anchor(&self) -> bool {
-        matches!(self, Self::UpdateFile { chunks, .. }
-            if chunks.iter().any(crate::unique_anchor::is_exact_chunk))
-    }
-
     pub fn resolve_path(&self, cwd: &PathUri) -> Result<PathUri, PathUriParseError> {
         cwd.join(&self.source_path().to_string_lossy())
     }
@@ -150,8 +142,7 @@ impl Hunk {
 #[derive(Debug, Clone)]
 pub struct UpdateFileChunk {
     /// A source line immediately preceding the chunk, or a revision-bound
-    /// `codex-range`, `codex-replace`, `codex-json`, or `codex-anchor` descriptor,
-    /// or a site-guarded `codex-anchor-exact` descriptor.
+    /// `codex-range`, `codex-replace` or `codex-json` descriptor.
     /// A textual anchor is not a containing scope.
     pub change_context: Option<String>,
 

@@ -13,7 +13,6 @@ use crate::UpdateFileChunk;
 use crate::counted_replace;
 use crate::parser;
 use crate::json_edit;
-use crate::unique_anchor;
 use matching::compute_replacements_with_hash;
 use mismatch::bounded_expected_lines;
 
@@ -147,11 +146,6 @@ fn edit_from_prepared(
         }
         error
     };
-
-    if chunks.iter().any(unique_anchor::is_anchor_chunk) {
-        return unique_anchor::edit(path, original_contents, || source.source_hash(), chunks, materialize)
-            .map_err(explain_rejection);
-    }
 
     if chunks.iter().any(json_edit::is_json_chunk) {
         // JSON operations must apply in sequence even when only checking the result.

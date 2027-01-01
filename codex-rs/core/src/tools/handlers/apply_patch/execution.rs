@@ -240,9 +240,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {
-                let replayable = parsed.as_ref().is_some_and(|args| {
-                    super::retries::can_offer_retry(&args.hunks, runtime.revision_guard_mismatch())
-                });
+                let replayable = parsed.is_some() && !runtime.revision_guard_mismatch();
                 let retry = (replayable
                     && !terminal_failure.as_ref().is_some_and(|failure|
                         matches!(failure.code, ToolFailureCode::PermissionDenied | ToolFailureCode::Cancelled)))

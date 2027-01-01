@@ -17,7 +17,6 @@ mod seek_sequence;
 mod source_hash;
 mod streaming_parser;
 mod transaction;
-mod unique_anchor;
 mod verified_action;
 
 use std::io;
