@@ -1,5 +1,6 @@
 use codex_api::SearchCommands;
 use codex_api::SearchQuery;
+use codex_api::SearchResponseLength;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ToolCall;
 use codex_extension_items::web_search::WebSearchAction;
@@ -17,10 +18,8 @@ pub(super) fn parse_commands(call: &ToolCall) -> Result<SearchCommands, Function
 
 const OPERATION_REQUIRED: &str =
     "web.run requires at least one operation; response_length alone is not an operation";
-const TOO_MANY_SEARCH_QUERIES: &str =
-    "No search ran. Split the original search_query list into calls of at most four entries without dropping any query. In each four-entry call set response_length to \"medium\" unless it is already \"long\".";
-const FOUR_QUERIES_NEED_LONGER_RESPONSE: &str =
-    "No search ran. Retry the same four queries with response_length set to \"medium\".";
+/// The service takes this many queries in one request, and that many only with a longer response.
+const MAX_QUERIES_PER_REQUEST: usize = 4;
 const PAGE_REFERENCE_REQUIRED: &str =
     "page operations require a nonblank ref_id (a returned reference or URL)";
 
@@ -43,19 +42,7 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
             OPERATION_REQUIRED,
         ));
     }
-    if counts[0] > 4 {
-        return Err(invalid(TOO_MANY_SEARCH_QUERIES));
-    }
-    if counts[0] == 4
-        && !matches!(
-            commands.response_length,
-            Some(codex_api::SearchResponseLength::Medium | codex_api::SearchResponseLength::Long)
-        )
-    {
-        return Err(invalid(
-            FOUR_QUERIES_NEED_LONGER_RESPONSE,
-        ));
-    }
+
     // Empty query text is accepted. Page references may be opaque but not blank.
     let references = commands
         .open
@@ -80,6 +67,49 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
         ));
     }
     Ok(())
+}
+
+/// The requests that run `commands` within the limits of the service, in order. The first one
+/// carries every operation that is not a search query.
+pub(super) fn split_requests(mut commands: SearchCommands) -> Vec<SearchCommands> {
+    let length = commands.response_length.clone();
+    let queries = commands.search_query.take().unwrap_or_default();
+    let mut groups = queries
+        .chunks(MAX_QUERIES_PER_REQUEST)
+        .map(|queries| SearchCommands {
+            search_query: Some(queries.to_vec()),
+            response_length: match &length {
+                None | Some(SearchResponseLength::Short)
+                    if queries.len() == MAX_QUERIES_PER_REQUEST =>
+                {
+                    Some(SearchResponseLength::Medium)
+                }
+                length => length.clone(),
+            },
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    match groups.first_mut() {
+        Some(first) => {
+            *first = SearchCommands {
+                search_query: first.search_query.take(),
+                response_length: first.response_length.take(),
+                ..commands
+            };
+        }
+        None => groups.push(commands),
+    }
+    groups
+}
+
+/// Names the queries of the requests that did not run.
+pub(super) fn query_list(requests: &[SearchCommands]) -> String {
+    requests
+        .iter()
+        .flat_map(|request| request.search_query.iter().flatten())
+        .map(|query| format!("`{}`", query.q))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(super) fn command_action(commands: &SearchCommands) -> WebSearchAction {

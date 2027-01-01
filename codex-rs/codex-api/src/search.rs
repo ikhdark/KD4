@@ -27,7 +27,7 @@ pub enum SearchInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, JsonSchema)]
 pub struct SearchCommands {
-    /// Search the internet with up to four queries; four require medium or long response_length.
+    /// Search the internet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_query: Option<Vec<SearchQuery>>,
     /// Query the image search engine for a given list of queries.
