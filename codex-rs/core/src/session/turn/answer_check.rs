@@ -29,6 +29,9 @@ pub(super) const NEEDS_OPEN_WORK: &str =
 pub(super) const NEEDS_CHECK_RESULT: &str =
     "An answer is written, but a check that it depends on had no result yet. KD4 asked for that first.";
 
+pub(super) const NEEDS_CURRENT_CHECK: &str =
+    "An answer is written, but files changed while a check in it was running. KD4 asked to look at that first.";
+
 /// Marks the answer as held until the next request, and says so if that takes long.
 /// The caller never waits for this: dropping the guard ends it.
 pub(super) fn begin(

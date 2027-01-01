@@ -38,10 +38,19 @@ const HOOK_CHANGED_FILES: &str =
     "A Stop hook changed files after this answer was written, so no earlier run covers them:";
 const WORK_CHANGED_AFTER_ANSWER: &str =
     "The work changed after this answer was written. The answer and earlier runs may not cover its current state.";
-const RESULT_MISSES_EDITS: &str =
+pub(super) const RESULT_MISSES_EDITS: &str =
     "Files changed after a build, check or test run had started, so its result does not cover them.";
 const RESULT_NOT_COMPARED: &str =
     "Whether files changed during a build, check or test run could not be established, so its result may not cover the current source.";
+
+/// What the checks found, for the user and for a request that goes back to the model.
+struct AssessedCompletion {
+    assessment: codex_protocol::protocol::TurnCompletionAssessment,
+    runtime_gap: Option<crate::session::candidate::RuntimeGap>,
+    failed_runs: Option<String>,
+    /// Rows of files that changed while a check ran, which the model was not told.
+    missed_edits: Vec<serde_json::Value>,
+}
 
 async fn assess_completion_state(
     sess: &Session,
@@ -54,7 +63,7 @@ async fn assess_completion_state(
     delivery: Option<&DeliveryScope>,
     native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
-) -> (codex_protocol::protocol::TurnCompletionAssessment, Option<crate::session::candidate::RuntimeGap>) {
+) -> AssessedCompletion {
     let changed_existing = tracker.lock().await.changed_existing_contents();
     // One scan budget includes queueing and the conventional fallback.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -87,13 +96,16 @@ async fn assess_completion_state(
     }
     assessment.advisories.extend(crate::tools::reruns::completion_note(sess, turn_context).await);
     let mut runtime_gap = None;
+    let mut failed_runs = None;
+    let mut missed_edits = Vec::new();
     let mut stale_delivery = false;
     // The root agent answers for what its workers changed.
     if !turn_context.session_source.is_non_root_agent() {
         let Candidate { scope: current, gap, failed_last, ran } =
             crate::session::candidate::current(sess, turn_context, tracker).await;
         crate::session::candidate::record_runs(sess, turn_context, &ran, gap.as_ref()).await;
-        assessment.advisories.extend(failed_last);
+        assessment.advisories.extend(failed_last.clone());
+        failed_runs = failed_last;
         if let Some(scope) = delivery {
             stale_delivery = if hook_may_have_changed_state {
                 !scope.unchanged_after_hook(sess, turn_context).await
@@ -122,6 +134,7 @@ async fn assess_completion_state(
         let runs = edits_during_run::settle_ended(sess, turn_context, Some(environment)).await;
         if !runs.missed.is_empty() {
             assessment.advisories.push(RESULT_MISSES_EDITS.into());
+            missed_edits = runs.missed;
         }
         not_compared = !runs.not_compared.is_empty();
     }
@@ -130,7 +143,7 @@ async fn assess_completion_state(
         assessment.advisories.push(RESULT_NOT_COMPARED.into());
     }
     assessment.advisories.extend(changed_tests.advisories());
-    (assessment, runtime_gap)
+    AssessedCompletion { assessment, runtime_gap, failed_runs, missed_edits }
 }
 
 /// Tell the client what is not established about the answer it is about to get.
@@ -231,7 +244,7 @@ pub(super) async fn run_completion_checks(
     } else {
         delivery_scope.as_ref()
     };
-    let (assessment, runtime_gap) = Box::pin(assess_completion_state(
+    let AssessedCompletion { assessment, runtime_gap, failed_runs, missed_edits } = Box::pin(assess_completion_state(
         sess,
         turn_context,
         turn_execution,
@@ -247,6 +260,8 @@ pub(super) async fn run_completion_checks(
     )).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
     state.completion_assessment = Some(assessment);
     state.runtime_gap = runtime_gap;
+    state.failed_runs = failed_runs;
+    state.missed_edits = missed_edits;
     Ok(CompletionChecks {
         completion_message,
         reused_final,

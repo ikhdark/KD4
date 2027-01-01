@@ -30,6 +30,7 @@ use super::answer_check;
 use super::answer_check::AnswerWaitsFor;
 use super::answer_delivery::MISSING_ANSWER_REPAIR_DIRECTIVE;
 use super::completion::CompletionStopHookReport;
+use super::completion::RESULT_MISSES_EDITS;
 use super::generation_budget::LogicalGenerationBudget;
 use super::generation_budget::admit_follow_up;
 use super::loop_state::TurnLoopState;
@@ -266,6 +267,7 @@ pub(super) enum MissingAnswerRepair {
 const MISSING_ANSWER_OPEN_WORK: &str =
     "The response ended without a completed final answer, and the listed plan obligations are open.";
 const DEFERRED_ANSWER_OPEN_WORK: &str = "Final answer deferred: declared work is still open.";
+const DEFERRED_ANSWER_OLD_CHECK: &str = "Final answer deferred: a check in it is older than the work. Run it again if the answer depends on it, then answer.";
 /// Behind a request for a run.
 const OPEN_WORK_AS_WELL: &str = "Declared work is still open as well.";
 
@@ -502,6 +504,7 @@ pub(super) async fn repair_after_stop_hook(
         None => false,
     };
     let open_plan = open_plan.filter(|_| asks_for_plan);
+    let missed_edits = std::mem::take(&mut state.missed_edits);
     // One request names everything that is open.
     let (kind, reason, notice, disposition) = match (gap, open_plan) {
         (Some(gap), plan) => {
@@ -521,8 +524,23 @@ pub(super) async fn repair_after_stop_hook(
                 settled_state.tool_exposure_revision,
             )),
         ),
+        // A result that a tool hands over as the answer skips the notice of the next request.
+        (None, None) if !missed_edits.is_empty() => (
+            "check_missed_edits",
+            answer_check::NEEDS_CURRENT_CHECK,
+            DEFERRED_ANSWER_OLD_CHECK.to_owned(),
+            None,
+        ),
         (None, None) => return Ok(StopHookRepair::Proceed),
     };
+    let mut notice = notice;
+    if !missed_edits.is_empty() {
+        notice = format!("{notice}\n{RESULT_MISSES_EDITS} {}", serde_json::Value::from(missed_edits));
+    }
+    // A failure alone costs no request: it can be intended.
+    if let Some(failed_runs) = state.failed_runs.take() {
+        notice = format!("{notice}\n{failed_runs}");
+    }
     record_developer_steering(sess, turn_context, kind, notice).await?;
     answer_check::tell_refusal(sess, turn_context, reason).await;
     state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
