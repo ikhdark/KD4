@@ -1,4 +1,5 @@
 use super::ConfigManager;
+use super::policy_generation::repeat_if_overtaken;
 use codex_config::json_to_toml;
 use codex_core::config::Config;
 use codex_core::config::ConfigOverrides;
@@ -167,13 +168,35 @@ impl OverridePathNode {
 }
 
 impl ConfigManager {
+    pub(super) async fn load_with_cli_overrides_inner(
+        &self,
+        cli_overrides: &[(String, TomlValue)],
+        request_overrides: Option<HashMap<String, serde_json::Value>>,
+        typesafe_overrides: ConfigOverrides,
+        fallback_cwd: Option<PathBuf>,
+        ignore_project_config: bool,
+        persisted_permission_profile: Option<PermissionProfileSnapshot>,
+    ) -> std::io::Result<Config> {
+        repeat_if_overtaken(|| {
+            self.load_with_cli_overrides_once(
+                cli_overrides,
+                request_overrides.clone(),
+                typesafe_overrides.clone(),
+                fallback_cwd.clone(),
+                ignore_project_config,
+                persisted_permission_profile.clone(),
+            )
+        })
+        .await
+    }
+
     // Preserve the original manager trace target for subscriber filters.
     #[instrument(target = "codex_app_server_config::config_manager", level = "trace", skip_all)]
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Single-flight gate: equal concurrent loads share the first completed build result"
     )]
-    pub(super) async fn load_with_cli_overrides_inner(
+    async fn load_with_cli_overrides_once(
         &self,
         cli_overrides: &[(String, TomlValue)],
         request_overrides: Option<HashMap<String, serde_json::Value>>,
