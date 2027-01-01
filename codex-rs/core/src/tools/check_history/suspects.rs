@@ -87,7 +87,8 @@ impl Suspects {
         let mut unsettled = failed.unsettled(&moment).await;
         unsettled.extend(pass.unsettled.iter().cloned());
         let thread = session.thread_id().to_string();
-        let edits = edits_after(&session.codex_home().await, pass.position).await.unwrap_or_default();
+        // Without the record nobody can tell own changes from those of others, so nothing is said.
+        let edits = edits_after(&session.codex_home().await, pass.position).await?;
         let named = failed.failure.iter().flat_map(|failure| &failure.problems)
             .filter_map(|problem| problem.path.clone()).collect::<Vec<_>>();
         let (root, mentioned) = (failed.launch.root.clone(), failed.mentioned.clone());
