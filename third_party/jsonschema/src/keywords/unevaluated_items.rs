@@ -296,7 +296,8 @@ fn compile_markers<'a, F: Json>(
         } else {
             None
         },
-        contains: if siblings {
+        // Only Draft 2020-12 counts items that `contains` matches as evaluated.
+        contains: if siblings && ctx.draft() != Draft::Draft201909 {
             compile_subschema(ctx, parent, "contains")?
         } else {
             None

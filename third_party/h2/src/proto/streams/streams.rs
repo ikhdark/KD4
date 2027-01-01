@@ -705,10 +705,21 @@ impl Inner {
             let is_end_stream = frame.is_end_stream();
             let payload_len = frame.payload().len();
             let buffered = actions.recv.recv_data(frame, stream);
+            // Some peers end each write with an empty DATA frame. Exempt one
+            // per delivered payload; further empties share the budget below.
+            let allowed_empty = match buffered {
+                Ok(true) => {
+                    stream.allow_empty_data = true;
+                    false
+                }
+                Ok(false) => payload_len == 0 && std::mem::take(&mut stream.allow_empty_data),
+                Err(_) => false,
+            };
             // Non-final empty DATA has a separate rolling-window budget. A small
             // payload can incur overhead debt only if retained; large frames
             // still replenish the connection's traffic-averaging budget.
             let res = match buffered {
+                Ok(_) if allowed_empty => Ok(()),
                 Ok(retained)
                     if !is_end_stream && (retained || payload_len == 0
                         || payload_len >= proto::DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD) => {

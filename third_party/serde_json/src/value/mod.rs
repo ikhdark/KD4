@@ -117,7 +117,7 @@ pub use crate::raw::{to_raw_value, RawValue};
 /// Deeply nested values can exhaust the stack during ordinary drop. Cloning
 /// does not use an unbounded call stack. Serializing a `Value` and
 /// deserializing through `&Value` or [`from_value`] return an error after
-/// 128 nested levels instead of recursing indefinitely. This is not a
+/// 255 nested levels instead of recursing indefinitely. This is not a
 /// round-trip guarantee: the default text deserializer allows at most 127
 /// nested arrays or objects when parsing a `Value`, including any enclosing
 /// containers.
@@ -189,8 +189,10 @@ pub enum Value {
 }
 
 // In-memory conversions permit this many containers and do not
-// inherit the text deserializer's optional configuration.
-const VALUE_CONVERSION_DEPTH: u8 = 128;
+// inherit the text deserializer's optional configuration. This must stay well
+// above the 127 containers that text parsing allows: callers wrap parsed values
+// in further containers, and `Value::to_string` panics if conversion fails.
+const VALUE_CONVERSION_DEPTH: u8 = u8::MAX;
 
 impl Clone for Value {
     fn clone(&self) -> Self {

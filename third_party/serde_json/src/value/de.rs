@@ -889,10 +889,6 @@ impl<'de> ValueRef<'de> {
     fn invalid_type(self, expected: &dyn Expected) -> Error {
         self.0.invalid_type(expected)
     }
-
-    fn descend(self) -> Result<Self, Error> {
-        Ok(Self(self.0, tri!(child_depth(self.1))))
-    }
 }
 
 macro_rules! forward_value_ref {
@@ -1002,7 +998,7 @@ impl<'de> serde::Deserializer<'de> for ValueRef<'de> {
     {
         match *self.0 {
             Value::Null => visitor.visit_none(),
-            _ => visitor.visit_some(tri!(self.descend())),
+            _ => visitor.visit_some(self),
         }
     }
 
@@ -1048,7 +1044,7 @@ impl<'de> serde::Deserializer<'de> for ValueRef<'de> {
         }
 
         let _ = name;
-        visitor.visit_newtype_struct(tri!(self.descend()))
+        visitor.visit_newtype_struct(self)
     }
 
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value, Error>

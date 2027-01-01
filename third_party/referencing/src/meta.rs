@@ -236,6 +236,19 @@ pub(crate) static META_SCHEMAS_DRAFT2020: LazyLock<[(&'static str, &'static Valu
         ]
     });
 
+/// The draft whose bundled meta-schemas have `uri` among them.
+pub(crate) fn bundled_draft(uri: &str) -> Option<Draft> {
+    [
+        ("https://json-schema.org/draft/2020-12/", Draft::Draft202012),
+        ("https://json-schema.org/draft/2019-09/", Draft::Draft201909),
+        ("http://json-schema.org/draft-07/", Draft::Draft7),
+        ("http://json-schema.org/draft-06/", Draft::Draft6),
+        ("http://json-schema.org/draft-04/", Draft::Draft4),
+    ]
+    .into_iter()
+    .find_map(|(prefix, draft)| uri.starts_with(prefix).then_some(draft))
+}
+
 /// Return all the meta-schemas which are part of a given draft.
 pub(crate) fn metas_for_draft(draft: Draft) -> &'static [(&'static str, &'static Value)] {
     match draft {

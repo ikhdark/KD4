@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::{
     cache::UriCache,
-    meta::{metas_for_draft, META_SCHEMAS_ALL},
+    meta::{bundled_draft, metas_for_draft, META_SCHEMAS_ALL},
     path::JsonPointerSegment,
     pointer::{pointer, ParsedPointer, ParsedPointerSegment},
     uri, Draft, Error, JsonPointerNode, Retrieve,
@@ -130,7 +130,8 @@ type DeferredTarget<'a> = (Arc<Uri<String>>, Draft, &'a Value);
 /// Lifetime-free traversal state passed to external-resource collection helpers.
 struct CrawlState {
     external: AHashSet<(String, Uri<String>, ReferenceKind)>,
-    found_metaschema_ref: bool,
+    /// Drafts whose bundled meta-schemas a reference names, whatever draft the schema uses.
+    metaschema_drafts: Vec<Draft>,
     /// Tracks schema/base/draft traversal contexts we have already processed.
     visited_schemas: AHashSet<VisitedSchemaContext>,
     deferred_refs: Vec<PendingLocalRef>,
@@ -140,7 +141,7 @@ impl CrawlState {
     fn new() -> Self {
         Self {
             external: AHashSet::new(),
-            found_metaschema_ref: false,
+            metaschema_drafts: Vec::new(),
             visited_schemas: AHashSet::new(),
             deferred_refs: Vec::new(),
         }
@@ -298,13 +299,7 @@ fn fetch_and_index<'a>(
         fetch_external_resources(state, documents, known_resources, default_draft, retriever)?;
     }
 
-    finalize_index(
-        state,
-        documents,
-        known_resources,
-        resolution_cache,
-        default_draft,
-    )
+    finalize_index(state, documents, known_resources, resolution_cache)
 }
 
 /// Shared async processing loop used during registry preparation. Batches
@@ -325,13 +320,7 @@ async fn fetch_and_index_async<'a>(
             .await?;
     }
 
-    finalize_index(
-        state,
-        documents,
-        known_resources,
-        resolution_cache,
-        default_draft,
-    )
+    finalize_index(state, documents, known_resources, resolution_cache)
 }
 
 /// Convert resources into stored documents, register them with the
@@ -529,15 +518,8 @@ fn finalize_index<'a>(
     documents: &mut ResourceStore<'a>,
     known_resources: &mut KnownResources,
     resolution_cache: &mut UriCache,
-    default_draft: Draft,
 ) -> Result<(), Error> {
-    inject_metaschemas(
-        state.crawl.found_metaschema_ref,
-        documents,
-        known_resources,
-        default_draft,
-        state,
-    )?;
+    inject_metaschemas(documents, known_resources, state)?;
 
     if !state.queue.is_empty() {
         let mut visited_local_refs = VisitedLocalRefs::new();
@@ -1032,7 +1014,12 @@ fn record_refs<'doc>(
             || base.as_str().starts_with("https://json-schema.org/draft/")
         {
             if key == "$ref" {
-                crawl.found_metaschema_ref = true;
+                let named = bundled_draft(reference).or_else(|| bundled_draft(base.as_str()));
+                if let Some(draft) = named {
+                    if !crawl.metaschema_drafts.contains(&draft) {
+                        crawl.metaschema_drafts.push(draft);
+                    }
+                }
             }
             continue;
         }
@@ -1178,10 +1165,8 @@ fn enqueue_fragment_entry(
 }
 
 fn inject_metaschemas<'a>(
-    found_metaschema_ref: bool,
     documents: &mut ResourceStore<'a>,
     known_resources: &mut KnownResources,
-    draft_version: Draft,
     state: &mut BuildState<'a>,
 ) -> Result<(), Error> {
     // A `$schema` naming one of the bundled vocabulary meta-schemas is never retrieved, so the
@@ -1190,14 +1175,13 @@ fn inject_metaschemas<'a>(
         .custom_metaschemas
         .iter()
         .any(|uri| uri.starts_with("https://json-schema.org/draft/"));
-    let schemas: &[(&str, &Value)] = if names_bundled_meta_schema {
-        META_SCHEMAS_ALL.as_slice()
-    } else if found_metaschema_ref {
-        metas_for_draft(draft_version)
+    let sets: Vec<&[(&str, &Value)]> = if names_bundled_meta_schema {
+        vec![META_SCHEMAS_ALL.as_slice()]
     } else {
-        return Ok(());
+        let drafts = &state.crawl.metaschema_drafts;
+        drafts.iter().map(|draft| metas_for_draft(*draft)).collect()
     };
-    for (uri, schema) in schemas {
+    for (uri, schema) in sets.into_iter().flatten() {
         let key = Arc::new(uri::from_str(uri.trim_end_matches('#'))?);
         if documents.contains_key(&key) {
             continue;

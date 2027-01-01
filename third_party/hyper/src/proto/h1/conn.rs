@@ -423,7 +423,12 @@ where
                 if let Writing::Init = self.state.writing {
                     trace!("automatically sending 100 Continue");
                     let cont = b"HTTP/1.1 100 Continue\r\n\r\n";
-                    self.io.headers_buf().extend_from_slice(cont);
+                    if self.io.can_headers_buf() {
+                        self.io.headers_buf().extend_from_slice(cont);
+                    } else {
+                        // The previous response's body is still queued.
+                        self.io.buffer(EncodedBuf::from_static(cont));
+                    }
                 }
 
                 // And now recurse once in the Reading::Body state...

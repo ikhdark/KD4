@@ -11,6 +11,7 @@ use crate::{
     validator::{Validate, ValidationContext},
     Json, Node, Object, SerdeJson,
 };
+use ahash::AHashSet;
 use referencing::Vocabulary;
 use serde_json::{Map, Value};
 
@@ -25,7 +26,7 @@ pub(crate) struct RequiredValidator<F: Json = SerdeJson> {
 impl RequiredValidator {
     #[inline]
     pub(crate) fn compile<F: Json>(
-        items: &[Value],
+        items: Vec<&Value>,
         location: Location,
     ) -> CompilationResult<'_, F> {
         let mut required = Vec::with_capacity(items.len());
@@ -514,7 +515,7 @@ pub(crate) fn compile<'a, F: Json>(
             .get("properties")
             .and_then(Value::as_object)
             .is_some_and(|m| m.len() < HASHMAP_THRESHOLD);
-        if matches!(items.as_slice(), [Value::String(_), Value::String(_)])
+        if matches!(items.as_slice(), [Value::String(first), Value::String(second)] if first != second)
             && has_properties
             && !ctx.is_keyword_overridden("properties")
             && properties_below_threshold
@@ -529,6 +530,16 @@ pub(crate) fn compile<'a, F: Json>(
     compile_with_path(schema, location)
 }
 
+/// The validators compare counts of names, so a repeated name must be listed once. Meta-schema
+/// validation rejects repeats, but it does not reach schemas outside subschema keywords.
+fn without_repeated_names(items: &[Value]) -> Vec<&Value> {
+    let mut seen = AHashSet::with_capacity(items.len());
+    items
+        .iter()
+        .filter(|item| item.as_str().is_none_or(|name| seen.insert(name)))
+        .collect()
+}
+
 #[inline]
 pub(crate) fn compile_with_path<F: Json>(
     schema: &Value,
@@ -536,9 +547,9 @@ pub(crate) fn compile_with_path<F: Json>(
 ) -> Option<CompilationResult<'_, F>> {
     // IMPORTANT: If this function will ever return `None`, adjust `dependencies.rs` accordingly
     match schema {
-        Value::Array(items) => match items.len() {
-            1 => {
-                let item = &items[0];
+        Value::Array(items) => match without_repeated_names(items) {
+            items if items.len() == 1 => {
+                let item = items[0];
                 if let Value::String(item) = item {
                     Some(SingleItemRequiredValidator::compile(item, location))
                 } else {
@@ -551,8 +562,8 @@ pub(crate) fn compile_with_path<F: Json>(
                     )))
                 }
             }
-            2 => {
-                let (first, second) = (&items[0], &items[1]);
+            items if items.len() == 2 => {
+                let (first, second) = (items[0], items[1]);
                 match (first, second) {
                     (Value::String(first), Value::String(second)) => Some(
                         Required2Validator::compile(first.clone(), second.clone(), location),
@@ -568,8 +579,8 @@ pub(crate) fn compile_with_path<F: Json>(
                     }
                 }
             }
-            3 => {
-                let (first, second, third) = (&items[0], &items[1], &items[2]);
+            items if items.len() == 3 => {
+                let (first, second, third) = (items[0], items[1], items[2]);
                 match (first, second, third) {
                     (Value::String(first), Value::String(second), Value::String(third)) => {
                         Some(Required3Validator::compile(
@@ -590,7 +601,7 @@ pub(crate) fn compile_with_path<F: Json>(
                     ))),
                 }
             }
-            _ => Some(RequiredValidator::compile(items, location)),
+            items => Some(RequiredValidator::compile(items, location)),
         },
         _ => Some(Err(ValidationError::single_type_error(
             location.clone(),

@@ -1080,16 +1080,19 @@ impl Recv {
             return;
         }
 
-        if counts.can_inc_num_reset_streams() {
-            counts.inc_num_reset_streams();
-            tracing::trace!("enqueue_reset_expiration; added {:?}", stream.id);
-            self.pending_reset_expired.push(stream);
-        } else {
-            tracing::trace!(
-                "enqueue_reset_expiration; dropped {:?}, over max_concurrent_reset_streams",
-                stream.id
-            );
+        if !counts.can_inc_num_reset_streams() {
+            // The newest reset is the likeliest to still have frames in flight.
+            let Some(oldest) = self.pending_reset_expired.pop(stream) else {
+                // Retention is disabled.
+                return;
+            };
+            tracing::trace!("enqueue_reset_expiration; evicted {:?}", oldest.id);
+            counts.transition_after(oldest, true);
         }
+
+        counts.inc_num_reset_streams();
+        tracing::trace!("enqueue_reset_expiration; added {:?}", stream.id);
+        self.pending_reset_expired.push(stream);
     }
 
     pub fn clear_expired_reset_streams(&mut self, store: &mut Store, counts: &mut Counts) {

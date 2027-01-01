@@ -317,8 +317,7 @@ pub(crate) fn compile<'a, F: Json>(
         Draft::Draft4 | Draft::Draft6 | Draft::Draft7 => {
             Some(ContainsValidator::compile(ctx, schema, None, None))
         }
-        Draft::Draft201909 | Draft::Draft202012 => compile_contains(ctx, parent, schema),
-        _ => None,
+        _ => compile_contains(ctx, parent, schema),
     }
 }
 

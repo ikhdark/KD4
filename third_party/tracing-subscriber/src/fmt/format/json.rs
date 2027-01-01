@@ -363,6 +363,7 @@ impl<T: FormatTime> Format<Json, T> {
         // JsonFields uses tracing-serde's streaming path for events, preserving
         // its existing field order and representations. Custom formatters may
         // transform/drop fields, but never write arbitrary text into the event.
+        // Output that isn't a JSON object is ignored in favor of the event's own fields.
         let event_fields = if let Some(message) = diagnostic {
             // Do not call the formatter that just rejected this event again.
             let mut fields = Map::new();
@@ -374,7 +375,7 @@ impl<T: FormatTime> Format<Json, T> {
         } else {
             let mut fields = String::new();
             ctx.format_fields(Writer::new(&mut fields), event)?;
-            Some(serde_json::from_str::<Map<String, Value>>(&fields).map_err(|_| fmt::Error)?)
+            serde_json::from_str::<Map<String, Value>>(&fields).ok()
         };
 
         let mut visit = || {

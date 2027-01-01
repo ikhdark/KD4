@@ -466,9 +466,17 @@ impl<'a, F: Json> Context<'a, F> {
             draft != self.draft || (!self.location.as_str().is_empty() && dialect.is_some());
         if new_dialect && draft == Draft::Unknown {
             if let Some(uri) = dialect {
-                draft = crate::meta::walk_meta_schema_chain(uri.trim_end_matches('#'), |uri| {
+                match crate::meta::walk_meta_schema_chain(uri.trim_end_matches('#'), |uri| {
                     Ok(self.resolver.lookup(uri)?.contents().clone())
-                })?;
+                }) {
+                    Ok(base) => draft = base,
+                    Err(error @ referencing::Error::CircularMetaschema { .. }) => {
+                        return Err(error.into());
+                    }
+                    // A dialect that is not available leaves the draft unknown, as in the
+                    // registry. It must not make the surrounding schema unusable.
+                    Err(_) => {}
+                }
             }
         }
         let resource = draft.create_resource_ref(contents);

@@ -157,6 +157,7 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
         let clone = self.hyper.clone();
         let mut inner = std::mem::replace(&mut self.hyper, clone);
         let mut req = req;
+        strip_userinfo(req.uri_mut());
         if let Some(deadline) = req.extensions().get::<super::request::RequestDeadline>().copied() {
             // A response head can outlive the request future's ownership of
             // the upload. Carry the same cutoff, not a new relative timeout.
@@ -165,6 +166,20 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
             );
         }
         Box::pin(async move { inner.call(req).await.map_err(crate::error::request) })
+    }
+}
+
+/// A redirect target or a directly executed request can still carry URL userinfo.
+/// It is never sent, and the pooled client rejects it.
+fn strip_userinfo(uri: &mut Uri) {
+    let stripped = uri.authority().and_then(|authority| {
+        let (_, host) = authority.as_str().rsplit_once('@')?;
+        let mut parts = uri.clone().into_parts();
+        parts.authority = Some(host.parse().ok()?);
+        Uri::from_parts(parts).ok()
+    });
+    if let Some(stripped) = stripped {
+        *uri = stripped;
     }
 }
 

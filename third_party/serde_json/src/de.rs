@@ -1165,7 +1165,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
     }
 
-    fn ignore_value(&mut self) -> Result<()> {
+    pub(crate) fn ignore_value(&mut self) -> Result<()> {
         self.scratch.clear();
         let mut enclosing = None;
 

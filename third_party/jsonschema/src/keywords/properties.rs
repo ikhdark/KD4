@@ -617,7 +617,10 @@ fn extract_required2<F: Json>(
             if let (Some(Value::String(first)), Some(Value::String(second))) =
                 (items.first(), items.get(1))
             {
-                return Some((first.clone(), second.clone()));
+                // `required::compile` keeps its own validator for one repeated name
+                if first != second {
+                    return Some((first.clone(), second.clone()));
+                }
             }
         }
     }

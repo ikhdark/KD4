@@ -523,6 +523,18 @@ mod dispatchers {
     static LOCKED_DISPATCHERS: Lazy<RwLock<Vec<dispatcher::Registrar>>> =
         Lazy::new(Default::default);
 
+    /// The registry's only dispatcher, or `Many`.
+    ///
+    /// `register_dispatch` keeps the registry locked while the new dispatcher's
+    /// callbacks run. With a single dispatcher, callsites those callbacks reach
+    /// (on any thread) must register without waiting for that lock.
+    static SOLE_DISPATCHER: RwLock<Sole> = RwLock::new(Sole::AtMostOne(None));
+
+    enum Sole {
+        AtMostOne(Option<dispatcher::Registrar>),
+        Many,
+    }
+
     pub(super) enum Rebuilder<'a> {
         One(Option<dispatcher::Dispatch>),
         Read(RwLockReadGuard<'a, Vec<dispatcher::Registrar>>),
@@ -537,18 +549,20 @@ mod dispatchers {
         pub(super) fn rebuilder(&self) -> Rebuilder<'_> {
             // The registered dispatcher may be thread-local on a different thread.
             // The caller's current default isn't necessarily in this registry.
-            let registered = LOCKED_DISPATCHERS.read().unwrap();
-            match registered.as_slice() {
-                [] => Rebuilder::One(None),
-                [only] => Rebuilder::One(only.upgrade()),
-                _ => Rebuilder::Read(registered),
+            if let Sole::AtMostOne(only) = &*SOLE_DISPATCHER.read().unwrap() {
+                return Rebuilder::One(only.as_ref().and_then(dispatcher::Registrar::upgrade));
             }
+            Rebuilder::Read(LOCKED_DISPATCHERS.read().unwrap())
         }
 
         pub(super) fn register_dispatch(&self, dispatch: &dispatcher::Dispatch) -> Rebuilder<'_> {
             let mut dispatchers = LOCKED_DISPATCHERS.write().unwrap();
             dispatchers.retain(|d| d.upgrade().is_some());
             dispatchers.push(dispatch.registrar());
+            *SOLE_DISPATCHER.write().unwrap() = match dispatchers.len() {
+                1 => Sole::AtMostOne(Some(dispatch.registrar())),
+                _ => Sole::Many,
+            };
             Rebuilder::Write(dispatchers)
         }
     }

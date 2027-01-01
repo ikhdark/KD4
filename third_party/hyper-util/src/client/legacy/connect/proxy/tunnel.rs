@@ -286,6 +286,7 @@ where
     let mut start = 0;
     let mut scanned = 0;
     let mut line_start = 0;
+    let mut checked = 0;
     let mut saw_status = false;
 
     loop {
@@ -323,6 +324,16 @@ where
             }
         }
         scanned = pos;
+
+        // A peer that isn't speaking HTTP may keep the connection open without ever
+        // sending a blank line. Recheck only once per completed header line.
+        if !saw_status || checked != line_start {
+            checked = line_start;
+            let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+            if httparse::Response::new(&mut headers).parse(&buf[start..pos]).is_err() {
+                return Err(TunnelError::TunnelUnsuccessful);
+            }
+        }
 
         if pos == buf.len() {
             return Err(TunnelError::ProxyHeadersTooLong);

@@ -304,6 +304,15 @@ impl<DB: Database> PoolInner<DB> {
         Some(DecrementSizeGuard::new_permit(Arc::clone(self)))
     }
 
+    /// A full pool does not mean a closed one: let the other task finish, then retry.
+    async fn yield_unless_closed(&self) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(Error::PoolClosed);
+        }
+        crate::rt::yield_now().await;
+        Ok(())
+    }
+
     pub(super) async fn acquire(self: &Arc<Self>) -> Result<Floating<DB, Live<DB>>, Error> {
         self.acquire_before(PoolDeadline::after(self.options.acquire_timeout))
             .await
@@ -332,9 +341,14 @@ impl<DB: Database> PoolInner<DB> {
                                     continue;
                                 }
 
-                                let guard = self
-                                    .try_increment_size(self.options.max_connections)
-                                    .ok_or(Error::PoolClosed)?;
+                                // A removed session repays its loan just before it leaves `size`.
+                                let Some(guard) =
+                                    self.try_increment_size(self.options.max_connections)
+                                else {
+                                    drop(loan);
+                                    self.yield_unless_closed().await?;
+                                    continue;
+                                };
                                 return self.connect(deadline, guard, Some(loan)).await;
                             }
                         }
@@ -351,9 +365,15 @@ impl<DB: Database> PoolInner<DB> {
                             // retry, so another idle session can be used without reconnecting.
                         }
                         Err(permit) if self.allocation.is_none() => {
-                            let guard = self
-                                .try_increment_size(self.options.max_connections)
-                                .ok_or(Error::PoolClosed)?;
+                            // Since the pop, another session may have become idle while
+                            // `min_connections` maintenance filled the pool.
+                            let Some(guard) =
+                                self.try_increment_size(self.options.max_connections)
+                            else {
+                                drop(permit);
+                                self.yield_unless_closed().await?;
+                                continue;
+                            };
                             permit.disarm();
                             return self.connect(deadline, guard, None).await;
                         }

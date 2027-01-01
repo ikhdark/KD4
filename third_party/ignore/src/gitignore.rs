@@ -416,20 +416,24 @@ pub(crate) fn open_ignore_reader(
 
 // On Windows, holding a handle opened without delete sharing pins the
 // final component while a path-based custom reader opens it. The default
-// reader uses this same handle. Never open the target of a .gitignore link.
+// reader uses this same handle, so it shares delete access like `File::open`:
+// otherwise a concurrent atomic replacement of the file fails, or makes this
+// open fail and drop the rules. Never open the target of a .gitignore link.
 #[cfg(windows)]
-fn open_worktree_gitignore(path: &Path) -> io::Result<Option<File>> {
+fn open_worktree_gitignore(path: &Path, pin: bool) -> io::Result<Option<File>> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+    let share_delete = if pin { 0 } else { FILE_SHARE_DELETE };
     let file = File::options()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | share_delete)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = file.metadata()?;
@@ -439,7 +443,7 @@ fn open_worktree_gitignore(path: &Path) -> io::Result<Option<File>> {
 }
 
 #[cfg(not(windows))]
-fn open_worktree_gitignore(path: &Path) -> io::Result<Option<File>> {
+fn open_worktree_gitignore(path: &Path, _pin: bool) -> io::Result<Option<File>> {
     if !path.symlink_metadata()?.is_file() {
         return Ok(None);
     }
@@ -558,7 +562,7 @@ impl GitignoreBuilder {
             if let Err(err) = check_reader(path, reader) {
                 return Some(err);
             }
-            match open_worktree_gitignore(path) {
+            match open_worktree_gitignore(path, reader.is_some()) {
                 Ok(Some(file)) => match reader {
                     Some(reader) => read_custom(path, reader)
                         .map(|bytes| Box::new(io::Cursor::new(bytes)) as Box<dyn BufRead>),

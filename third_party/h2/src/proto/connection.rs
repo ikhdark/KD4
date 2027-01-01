@@ -272,6 +272,16 @@ where
         }
     }
 
+    /// The peer's shutdown reason, once all streams have finished or been
+    /// rejected by its GOAWAY. A later transport error must not hide it.
+    fn remote_go_away_if_idle(&self) -> Option<Error> {
+        let frame = self.inner.error.as_ref()?;
+        if frame.reason() == Reason::NO_ERROR || self.inner.streams.has_streams() {
+            return None;
+        }
+        Some(Error::remote_go_away(frame.debug_data().clone(), frame.reason()))
+    }
+
     /// Closes the connection by transitioning to a GOAWAY state
     /// iff there are no streams or references
     pub fn maybe_close_connection_if_no_streams(&mut self) {
@@ -325,6 +335,9 @@ where
                             if let Err(err) =
                                 ready!(self.inner.streams.poll_complete(cx, &mut self.codec))
                             {
+                                if let Some(err) = self.remote_go_away_if_idle() {
+                                    return Poll::Ready(Err(err));
+                                }
                                 let err = Error::from(err);
                                 self.inner.streams.as_dyn().handle_error(err.clone());
                                 return Poll::Ready(Err(err));
@@ -342,12 +355,19 @@ where
                         }
                     };
 
+                    if matches!(result, Err(Error::Io(..))) {
+                        if let Some(err) = self.remote_go_away_if_idle() {
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+
                     self.inner.as_dyn().handle_poll2_result(result)?
                 }
                 State::Closing(reason, initiator) => {
                     tracing::trace!("connection closing after flush");
                     // Flush/shutdown the codec
-                    ready!(self.codec.shutdown(cx))?;
+                    ready!(self.codec.shutdown(cx))
+                        .map_err(|err| self.remote_go_away_if_idle().unwrap_or_else(|| err.into()))?;
 
                     // Transition the state to error
                     self.inner.state = State::Closed(reason, initiator);
