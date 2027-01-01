@@ -8,19 +8,14 @@ use super::*;
 
 const CONFIG_KEY: &str = "model_reasoning_summary";
 
-/// A client can attach a summary mode to every message without the user having
-/// chosen one, so a configured value decides first. A worker never asks for
-/// summaries: its result goes to the agent that started it.
-pub(super) fn resolve(
-    session: &SessionConfiguration,
-    model_info: &ModelInfo,
-) -> ReasoningSummaryConfig {
+/// Only a configured mode is somebody's choice: a client attaches one to every message, and the
+/// default of a model knows nothing of the wait. A worker never asks for summaries: its result
+/// goes to the agent that started it.
+pub(super) fn resolve(session: &SessionConfiguration) -> ReasoningSummaryConfig {
     if session.session_source.is_non_root_agent() {
         return ReasoningSummaryConfig::None;
     }
-    configured(&session.original_config_do_not_use)
-        .or(session.model_reasoning_summary)
-        .unwrap_or(model_info.default_reasoning_summary)
+    configured(&session.original_config_do_not_use).unwrap_or(ReasoningSummaryConfig::None)
 }
 
 /// Read the layers rather than `Config::model_reasoning_summary`, which can

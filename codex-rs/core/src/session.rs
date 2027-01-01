@@ -77,7 +77,6 @@ use codex_thread_store::LiveThread;
 use codex_thread_store::LocalThreadStore;
 use codex_utils_path_uri::PathUri;
 use futures::prelude::*;
-use futures::stream::FuturesOrdered;
 use rmcp::model::RequestId;
 use serde_json::Value;
 use sha2::Digest;
@@ -219,7 +218,6 @@ use service_tier::unsupported_service_tier_warning;
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-pub(super) const EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn active_turn_has_other_id(active: &crate::state::ActiveTurn, turn_id: &str) -> bool {
     active
