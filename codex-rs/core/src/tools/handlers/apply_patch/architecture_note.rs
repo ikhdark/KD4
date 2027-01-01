@@ -54,17 +54,15 @@ pub(super) async fn architecture_note(edits: ManifestEdits) -> Option<Value> {
 /// Who declares a published package, and what the lock holds only because of it. Uses in the code
 /// are not looked for: that would read every source.
 fn dependency(architecture: &Architecture, name: &str) -> Vec<Value> {
-    architecture.technology(name, Instant::now()).into_iter().filter_map(|technology| {
-        let facts = serde_json::to_value(technology).ok()?;
-        let declared_by = facts["declared_by"].as_array()?.iter().map(|row| row["package"].clone()).collect::<Vec<_>>();
-        let with_it = facts["leaves_with_it"].as_array().cloned().unwrap_or_default();
-        Some(json!({
+    architecture.technology(name, Instant::now()).into_iter().map(|technology| {
+        let declared_by = technology.declared_by.iter().map(|declaration| &declaration.package).collect::<Vec<_>>();
+        json!({
             "name": name, "declared_by": declared_by,
-            "locked_only_for_it": with_it.len(), "such_as": with_it.iter().take(MAX_LOCKED).collect::<Vec<_>>(),
-        }))
+            "locked_only_for_it": technology.leaves_with_it.len() + technology.leaves_with_it_omitted,
+            "such_as": technology.leaves_with_it.iter().take(MAX_LOCKED).collect::<Vec<_>>(),
+        })
     }).collect()
 }
-
 async fn note(edits: ManifestEdits) -> Result<Option<Value>, String> {
     // A removed manifest can have taken its folder with it.
     let Some(folder) = edits.keys().flat_map(|path| path.ancestors().skip(1)).find(|folder| folder.is_dir()) else {

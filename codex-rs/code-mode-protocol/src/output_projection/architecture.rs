@@ -17,7 +17,7 @@ pub(super) const SURVEY: &str = "architecture_survey";
 pub(super) fn survey_table(printed: &mut Value) {
     let Some(packages) = printed["packages"].as_array() else { return };
     let rows = packages.iter().map(|package| json!([
-        package["name"], package["depth"], package["used_by"].as_array().map_or(0, Vec::len), package["path"],
+        package["name"], package["depth"], package["used_by"], package["path"],
     ])).collect::<Vec<_>>();
     let unnamed = packages.iter()
         .filter(|package| package["unnamed_dependencies"].as_array().is_some_and(|names| !names.is_empty()))
