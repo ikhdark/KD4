@@ -33,6 +33,7 @@ use serde_json::from_slice;
 use serde_json::to_vec;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tracing::info;
 use tracing::warn;
 
 use crate::stdio_process_error::StdioProcessError;
@@ -44,6 +45,7 @@ mod stderr;
 use line_buffer::LineBuffer;
 pub(super) use process_handle::StdioServerProcessHandle;
 use process_handle::RootExit;
+pub(super) use stderr::StderrTail;
 
 // The path this transport has always logged under, so existing log filters
 // keep matching. Child modules use it too.
@@ -86,6 +88,7 @@ pub(super) struct StdioProcessTransport {
 
     /// Drains and logs stderr until it ends, whether or not rmcp is receiving.
     stderr: JoinHandle<()>,
+    stderr_tail: StderrTail,
 
     /// Only an observed exit after complete streams is a clean end.
     receive_state: ReceiveState,
@@ -95,10 +98,12 @@ impl StdioProcessTransport {
     pub(super) fn new(spawned: SpawnedProcess, program_name: String) -> Self {
         let SpawnedProcess { session, stdout_rx, stderr_rx, exit_rx } = spawned;
         let program_name: Arc<str> = program_name.into();
+        let stderr_tail = StderrTail::default();
         let stderr = tokio::spawn(stderr::drain(
             Arc::clone(&program_name),
             stderr_rx,
             session.output_capture(),
+            stderr_tail.clone(),
         ));
         Self {
             process: StdioServerProcessHandle::new(Arc::clone(&program_name), session, exit_rx),
@@ -110,12 +115,17 @@ impl StdioProcessTransport {
             program_name,
             stdout: LineBuffer::default(),
             stderr,
+            stderr_tail,
             receive_state: ReceiveState::Open,
         }
     }
 
     pub(super) fn process_handle(&self) -> StdioServerProcessHandle {
         self.process.clone()
+    }
+
+    pub(super) fn stderr_tail(&self) -> StderrTail {
+        self.stderr_tail.clone()
     }
 }
 
@@ -246,6 +256,10 @@ impl StdioProcessTransport {
             {
                 continue;
             }
+            if is_plain_text(&line) {
+                info!(target: LOG_TARGET, "MCP server stdout text ({}): {}", self.program_name, String::from_utf8_lossy(&line));
+                continue;
+            }
             match from_slice::<RxJsonRpcMessage<RoleClient>>(&line) {
                 Ok(message) => return Some(message),
                 Err(error) => {
@@ -270,4 +284,12 @@ impl StdioProcessTransport {
         }
         line
     }
+}
+
+/// A banner or a log line (also `[info] ...`) that a server printed between its messages.
+/// It cannot be a reply. A message behind such a text on the same line can be one, and a
+/// broken object can be a cut one: neither is skipped.
+fn is_plain_text(line: &[u8]) -> bool {
+    line.trim_ascii_start().first() != Some(&b'{')
+        && memchr::memmem::find(line, b"\"jsonrpc\"").is_none()
 }

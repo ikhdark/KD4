@@ -10,6 +10,8 @@ use codex_utils_pty::SpawnedProcess;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
 
+use super::batch_command::is_batch_file;
+use super::batch_command::through_cmd;
 use crate::stdio_process_error::StdioProcessError;
 
 pub(super) struct ServerCommand {
@@ -65,9 +67,15 @@ impl ServerCommand {
                 )));
             }
         }
+        let through_cmd = is_batch_file(program)
+            .then(|| through_cmd(program, &self.args))
+            .transpose()?;
+        let (native_program, args) = through_cmd
+            .as_ref()
+            .map_or((program, &self.args), |(cmd, args)| (cmd, args));
         NativeLaunch {
-            program,
-            args: &self.args,
+            program: native_program,
+            args,
             cwd,
             env: &self.env,
             terminal: None,

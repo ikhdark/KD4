@@ -29,6 +29,7 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::elicitation_timing::ElicitationPauseState;
 use crate::rmcp_client::Elicitation;
 use crate::rmcp_client::SendElicitation;
 use crate::rmcp_client::SendProgress;
@@ -39,7 +40,7 @@ use crate::rmcp_client::SendToolListChanged;
 #[derive(Default)]
 pub(crate) struct ProgressRoutes {
     pub(crate) registration: tokio::sync::Mutex<()>,
-    routes: Mutex<HashMap<ProgressToken, ProgressToken>>,
+    routes: Mutex<HashMap<ProgressToken, (ProgressToken, ElicitationPauseState)>>,
 }
 
 impl ProgressRoutes {
@@ -47,24 +48,27 @@ impl ProgressRoutes {
         self: &Arc<Self>,
         wire: ProgressToken,
         item: ProgressToken,
+        timing: ElicitationPauseState,
     ) -> ProgressRouteLease {
         self.routes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(wire.clone(), item);
+            .insert(wire.clone(), (item, timing));
         ProgressRouteLease {
             routes: Arc::clone(self),
             wire,
         }
     }
 
+    /// The item of a running request. Its progress also restarts the time limit of the request.
     async fn resolve(&self, wire: &ProgressToken) -> Option<ProgressToken> {
         let _registration = self.registration.lock().await;
-        self.routes
+        let routes = self.routes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(wire)
-            .cloned()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (item, timing) = routes.get(wire)?;
+        timing.note_progress();
+        Some(item.clone())
     }
 }
 

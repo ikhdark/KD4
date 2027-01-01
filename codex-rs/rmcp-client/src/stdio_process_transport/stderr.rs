@@ -1,6 +1,7 @@
 //! Owns draining, bounded framing and logging of server stderr, separate from the JSON-RPC stream.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -14,6 +15,30 @@ use tracing::warn;
 const MCP_STDERR_MAX_LINE_BYTES: usize = 1024 * 1024;
 const MCP_STDERR_LOG_QUEUE_CAPACITY: usize = 16;
 
+/// How much of the newest stderr a failed start shows to the user.
+const MCP_STDERR_TAIL_BYTES: usize = 1_000;
+
+/// The newest stderr of one server: the reason of a failed start is mostly in it.
+#[derive(Clone, Default)]
+pub(crate) struct StderrTail(Arc<Mutex<Vec<u8>>>);
+
+impl StderrTail {
+    fn push(&self, bytes: &[u8]) {
+        let mut tail = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tail.extend_from_slice(&bytes[bytes.len().saturating_sub(MCP_STDERR_TAIL_BYTES)..]);
+        let excess = tail.len().saturating_sub(MCP_STDERR_TAIL_BYTES);
+        tail.drain(..excess);
+    }
+
+    pub(crate) fn text(&self) -> Option<String> {
+        let tail = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&tail);
+        // A cut at the front can split a character.
+        let text = text.trim_start_matches(char::REPLACEMENT_CHARACTER).trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+}
+
 enum StderrDiagnostic {
     Line(Vec<u8>),
     Oversized,
@@ -25,9 +50,11 @@ pub(super) async fn drain(
     program_name: Arc<str>,
     mut stderr_rx: mpsc::Receiver<Vec<u8>>,
     capture: OutputCapture,
+    tail: StderrTail,
 ) {
     let mut diagnostics = StderrDiagnostics::new(Arc::clone(&program_name));
     while let Some(bytes) = stderr_rx.recv().await {
+        tail.push(&bytes);
         diagnostics.push(&bytes);
     }
     if capture.stderr_complete() {
