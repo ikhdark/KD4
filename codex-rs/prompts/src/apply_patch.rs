@@ -123,7 +123,7 @@ Pass the complete patch as the tool's single multiline argument, preserving actu
 /// apply_patch_plan, which writes this grammar; the complete contract is one lookup away.
 pub const APPLY_PATCH_EAGER_INSTRUCTIONS: &str = concat!(
     "The raw patch grammar behind apply_patch_plan, for forms that helper does not cover. ",
-    "Read `resolve_tool(\"apply_patch\").description` and the sections you need before a direct call. ",
+    "Plain Add, Update and Delete File hunks need no lookup; a malformed one is refused with the right form. For the other forms read `resolve_tool(\"apply_patch\").description`. ",
     "A rejection returns success:false without throwing. Do not proceed as if the edit landed; read text, diagnostics, and any tool_failure.safe_next_actions. ",
     "If changes_exact:false, read the paths in the input patch and manifest to establish effects before another write. Otherwise use changes to identify committed edits and do not replay them. ",
     "For a context mismatch, use its current-source excerpt where it covers the hunk. Reread missing or stale source with read_file before correcting that hunk.",
