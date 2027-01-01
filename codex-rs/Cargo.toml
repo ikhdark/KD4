@@ -27,6 +27,7 @@ members = [
     "chatgpt",
     "codex-home",
     "cloud-config",
+    "build-seed",
     "cli",
     "command-analysis",
     "connectors",
@@ -141,6 +142,7 @@ codex-core-plugins = { path = "core-plugins" }
 codex-exec = { path = "exec" }
 codex-file-system = { path = "file-system" }
 codex-exec-server = { path = "exec-server" }
+codex-build-seed = { path = "build-seed" }
 codex-execpolicy = { path = "execpolicy" }
 codex-extension-api = { path = "ext/extension-api" }
 codex-extension-items = { path = "ext/items" }

@@ -187,6 +187,8 @@ impl UnifiedExecProcessManager {
 
         let (exec_approval_requirement, approved_powershell_direct_argv) =
             resolve_launch_approval(request, context, &env).await;
+        std::mem::take(&mut request.cargo_commands)
+            .seed(&env, &exec_approval_requirement, context).await;
         let req = UnifiedExecToolRequest {
             command: request.command.clone(),
             command_for_approval: request.command_for_safety.clone(),

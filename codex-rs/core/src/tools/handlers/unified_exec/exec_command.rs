@@ -273,6 +273,9 @@ impl ExecCommandHandler {
         let build = crate::unified_exec::process_manager::checkout_build::Launch::of(
             &context, &site.turn_environment, site.native_cwd.as_path(), &contents, &hook_command,
         ).await;
+        let cargo_commands = crate::unified_exec::process_manager::build_seeding::CargoCommands::of(
+            &contents, site.native_cwd.as_path(), &hook_command,
+        );
         if let Some(notice) = build_listing::notice(&session, &turn, &site.turn_environment, &hook_command).await {
             super::append_notice(&mut repair_notice, "\n", notice);
         }
@@ -311,6 +314,7 @@ impl ExecCommandHandler {
                     stall_timeout_ms,
                     runtime_timeout_ms,
                     max_output_tokens,
+                    cargo_commands,
                     cwd: site.cwd.clone(),
 
                     normalization_cwd: site.native_cwd.as_path().to_path_buf(),

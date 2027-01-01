@@ -1,0 +1,22 @@
+[package]
+name = "codex-build-seed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Starts cold Cargo builds from dependencies that earlier builds already compiled."
+
+[lib]
+name = "codex_build_seed"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+codex-shell-command = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }

@@ -1086,6 +1086,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-build-seed"
+version = "0.0.0"
+dependencies = [
+ "codex-shell-command",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "codex-builtin-extensions"
 version = "0.0.0"
 dependencies = [
@@ -1415,6 +1427,7 @@ dependencies = [
  "codex-apply-patch",
  "codex-architecture",
  "codex-async-utils",
+ "codex-build-seed",
  "codex-code-graph",
  "codex-code-mode",
  "codex-command-analysis",

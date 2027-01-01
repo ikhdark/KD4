@@ -32,6 +32,7 @@ use codex_protocol::protocol::ToolLifecycleWakeReason;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathUri;
 
+pub(crate) mod build_seeding;
 pub(crate) mod checkout_build;
 mod cleanup;
 pub(crate) use cleanup::UNPUBLISHED_ACCOUNTING_FAILED;

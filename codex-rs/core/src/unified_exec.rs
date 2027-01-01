@@ -139,6 +139,7 @@ pub(crate) struct ExecCommandRequest {
     pub stall_timeout_ms: Option<u64>,
     pub runtime_timeout_ms: Option<std::num::NonZeroU32>,
     pub max_output_tokens: Option<usize>,
+    pub cargo_commands: process_manager::build_seeding::CargoCommands,
     pub cwd: PathUri,
 
     pub normalization_cwd: PathBuf,
