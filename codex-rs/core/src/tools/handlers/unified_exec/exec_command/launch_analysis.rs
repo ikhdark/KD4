@@ -25,10 +25,6 @@ use super::launch_failure::analysis_failure;
 use super::policy_refusal::policy_refusal;
 use super::request::LaunchSite;
 
-fn regenerate_command(issue: impl std::fmt::Display) -> String {
-    format!("{issue}\nRegenerate the command and call `exec_command` again.")
-}
-
 pub(super) struct LaunchAnalysis {
     /// The request as it will run, after any repaired command replaced its own.
     pub(super) args: ExecCommandArgs,
@@ -87,7 +83,7 @@ pub(super) async fn analyze_launch(
     .await
     // Returned before process reservation or spawn below.
     .map_err(|issue| {
-        let message = regenerate_command(&issue);
+        let message = issue.to_string();
         issue.into_pre_launch_error(message)
     })?;
     let repair_notice = {
