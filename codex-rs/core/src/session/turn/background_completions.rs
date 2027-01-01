@@ -9,15 +9,30 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::code_mode::PendingContinuationAcknowledgment;
 
-/// Shared preview token budget for one background completion batch. The
-/// contextual envelope separately limits bytes after escaping. Of 24 recorded
-/// results 7 exceeded 700 tokens, and the model fetched 6 of those with another
-/// request; the reports among them had 5 to 8 KB, the rest were data dumps.
-const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 2_000;
+/// Shared preview token budget for one background completion batch: what one
+/// contextual envelope holds, which limits bytes after escaping separately. Of
+/// 126 recorded results 33 were clipped at 2,000 tokens, and a later call
+/// fetched the rest of 17.
+const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 3_000;
+/// The smallest preview before details beside the output are left out.
+const MIN_PREVIEW_TOKENS: usize = 64;
 
 const BACKGROUND_COMPLETION_LIMIT: usize = 4;
 
 pub(in crate::session::turn) type BackgroundCommandCompletion = (u32, crate::tools::context::ExecCommandToolOutput);
+
+/// Gives every result what it needs; results that need more share what the short ones leave.
+fn preview_shares(needs: &[usize]) -> Vec<usize> {
+    let mut order = (0..needs.len()).collect::<Vec<_>>();
+    order.sort_by_key(|index| needs[*index]);
+    let mut shares = vec![0; needs.len()];
+    let mut left = BACKGROUND_COMPLETION_OUTPUT_TOKENS;
+    for (taken, index) in order.into_iter().enumerate() {
+        shares[index] = needs[index].min(left / (needs.len() - taken)).max(MIN_PREVIEW_TOKENS);
+        left = left.saturating_sub(shares[index]);
+    }
+    shares
+}
 
 impl Session {
     /// Automatic drains have no tool invocation to run the launch's PostToolUse.
@@ -83,9 +98,11 @@ async fn background_completion_receipts(
     if news.is_empty() {
         return Vec::new();
     }
-    let per_receipt_tokens = (BACKGROUND_COMPLETION_OUTPUT_TOKENS / news.len()).max(120);
+    let shares = preview_shares(
+        &news.iter().map(|(_, output)| output.raw_output.len().div_ceil(4)).collect::<Vec<_>>(),
+    );
     let mut entries = Vec::with_capacity(news.len());
-    for (session_id, output) in &news {
+    for ((session_id, output), share) in news.iter().zip(&shares) {
         let reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
             output.raw_output_artifact.as_ref(),
         );
@@ -113,7 +130,7 @@ async fn background_completion_receipts(
             "error": output.error,
             "raw_output_artifact_id": artifact_id,
         });
-        set_preview(&mut entry, output, per_receipt_tokens);
+        set_preview(&mut entry, output, *share);
         // Reuse the capture owner's executable selector. An ID alone may be
         // pending, private to a failed writer or wholly unavailable.
         if artifact_id.is_some()
@@ -137,8 +154,14 @@ async fn background_completion_receipts(
     entries
         .into_iter()
         .zip(news)
-        .map(|(mut entry, (_, output))| {
+        .zip(shares)
+        .map(|((mut entry, (_, output)), mut tokens)| {
             let mut value = encode(std::slice::from_ref(&entry));
+            while tokens > MIN_PREVIEW_TOKENS && AdditionalContextUserFragment::value_requires_recovery(&value) {
+                tokens = (tokens * 7 / 8).max(MIN_PREVIEW_TOKENS);
+                set_preview(&mut entry, output, tokens);
+                value = encode(std::slice::from_ref(&entry));
+            }
             if AdditionalContextUserFragment::value_requires_recovery(&value) {
                 // Command, error and output are display text; never truncate
                 // the handle, completion state or artifact identity.
@@ -149,7 +172,6 @@ async fn background_completion_receipts(
                         entry[key] = format!("{}…", &text[..end]).into();
                     }
                 }
-                set_preview(&mut entry, output, 64);
                 value = encode(std::slice::from_ref(&entry));
                 if AdditionalContextUserFragment::value_requires_recovery(&value) {
                     entry["current_chunk_display_complete"] = false.into();
