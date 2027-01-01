@@ -9,7 +9,7 @@ pub async fn update_thread_settings(
     sess: &Arc<Session>,
     sub_id: String,
     thread_settings: ThreadSettingsOverrides,
-) {
+) -> Result<(), String> {
     let updates = SessionSettingsUpdate::from(thread_settings);
     match sess.update_settings_durable(&updates).await {
         Ok(msg) => {
@@ -17,6 +17,7 @@ pub async fn update_thread_settings(
             let event = Event { id: sub_id, msg };
             sess.send_event_raw_with_persistence(event, /*persist*/ false)
                 .await;
+            Ok(())
         }
         Err(err) => {
             let codex_error_info = match &err {
@@ -25,13 +26,14 @@ pub async fn update_thread_settings(
                     CodexErrorInfo::InternalServerError
                 }
             };
+            let message = err.to_string();
             // This error settles the settings request, not the current
             // turn. Rollout records do not retain the submission ID.
             sess.send_event_raw_with_persistence(
                 Event {
                     id: sub_id,
                     msg: EventMsg::Error(ErrorEvent {
-                        message: err.to_string(),
+                        message: message.clone(),
                         replay_disposition: None,
                         codex_error_info: Some(codex_error_info),
                     }),
@@ -39,6 +41,7 @@ pub async fn update_thread_settings(
                 /*persist*/ false,
             )
             .await;
+            Err(message)
         }
     }
 }

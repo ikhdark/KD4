@@ -152,7 +152,7 @@ impl Codex {
             .await?;
         // Fresh root threads have no reconstruction step. Resolve inherited
         // defaults against the same catalog entry used for session startup.
-        if matches!(&conversation_history, InitialHistory::New | InitialHistory::Cleared)
+        if matches!(&conversation_history, InitialHistory::New)
             && !session_source.is_non_root_agent()
             && config.model.is_some()
             && let Some(effort) = &config.model_reasoning_effort

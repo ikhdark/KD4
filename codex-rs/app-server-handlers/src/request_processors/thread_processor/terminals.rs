@@ -10,7 +10,6 @@ use codex_core::RetainedCommandOutputPage;
 use codex_core::read_retained_command_output_page;
 use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::JSONRPCErrorError;
-use crate::request_processors::Op;
 use crate::request_processors::Result;
 use crate::request_processors::SortDirection;
 use crate::request_processors::ThreadBackgroundTerminal;
@@ -22,15 +21,11 @@ use crate::request_processors::ThreadBackgroundTerminalsTerminateParams;
 use crate::request_processors::ThreadBackgroundTerminalsTerminateResponse;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadItemsListParams;
-use crate::request_processors::ThreadShellCommandParams;
-use crate::request_processors::ThreadShellCommandResponse;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::thread_access::load_thread;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
-use crate::request_processors::thread_access::submit_core_op;
-use codex_app_server_exec::COMMAND_EMPTY;
 
 fn thread_background_terminal_from_core(
     terminal: codex_core::BackgroundTerminalInfo,
@@ -41,10 +36,16 @@ fn thread_background_terminal_from_core(
         command: terminal.command,
         cwd: terminal.cwd.to_abs_path().ok(),
         cwd_uri: terminal.cwd,
-        os_pid: None,
-        cpu_percent: None,
-        rss_kb: None,
     }
+}
+
+async fn running_terminals(thread: &codex_core::CodexThread) -> Vec<ThreadBackgroundTerminal> {
+    thread
+        .list_background_terminals()
+        .await
+        .into_iter()
+        .map(thread_background_terminal_from_core)
+        .collect()
 }
 
 impl ThreadRequestProcessor {
@@ -62,18 +63,16 @@ impl ThreadRequestProcessor {
             .map_err(|err| {
                 internal_error(format!("failed to clean background terminals: {err}"))
             })?;
-        Ok(ThreadBackgroundTerminalsCleanResponse {})
+        Ok(ThreadBackgroundTerminalsCleanResponse {
+            still_running: Some(running_terminals(&thread).await),
+        })
     }
 
     pub(crate) async fn thread_background_terminals_list(
         &self,
         params: ThreadBackgroundTerminalsListParams,
     ) -> Result<ThreadBackgroundTerminalsListResponse, JSONRPCErrorError> {
-        let ThreadBackgroundTerminalsListParams {
-            thread_id,
-            cursor,
-            limit,
-        } = params;
+        let ThreadBackgroundTerminalsListParams { thread_id } = params;
 
         let thread = match load_thread(&self.thread_manager, &thread_id).await {
             Ok((_, thread)) => thread,
@@ -90,16 +89,10 @@ impl ThreadRequestProcessor {
                 });
             }
         };
-        let terminals = thread
-            .list_background_terminals()
-            .await
-            .into_iter()
-            .map(thread_background_terminal_from_core)
-            .collect::<Vec<_>>();
-
-        let (data, next_cursor) = paginate_background_terminals(&terminals, cursor, limit)?;
-
-        Ok(ThreadBackgroundTerminalsListResponse { data, next_cursor })
+        Ok(ThreadBackgroundTerminalsListResponse {
+            data: running_terminals(&thread).await,
+            next_cursor: None,
+        })
     }
 
     pub(crate) async fn thread_background_terminals_terminate(
@@ -109,42 +102,22 @@ impl ThreadRequestProcessor {
         let ThreadBackgroundTerminalsTerminateParams {
             thread_id,
             process_id,
+            item_id,
         } = params;
         let process_id = process_id.parse::<u32>().map_err(|err| {
             invalid_request(format!("invalid background terminal process id: {err}"))
         })?;
 
         let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
+        if let Some(item_id) = item_id
+            && !thread.list_background_terminals().await.iter().any(|terminal| {
+                terminal.item_id == item_id && terminal.process_id == process_id.to_string()
+            })
+        {
+            return Ok(ThreadBackgroundTerminalsTerminateResponse { terminated: false });
+        }
         let terminated = thread.terminate_background_terminal(process_id).await;
         Ok(ThreadBackgroundTerminalsTerminateResponse { terminated })
-    }
-
-    pub(crate) async fn thread_shell_command(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: ThreadShellCommandParams,
-    ) -> Result<ThreadShellCommandResponse, JSONRPCErrorError> {
-        let ThreadShellCommandParams { thread_id, command } = params;
-        let command = command.trim().to_string();
-        if command.is_empty() {
-            return Err(invalid_request(COMMAND_EMPTY));
-        }
-        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
-        match thread.primary_environment_has_shell().await {
-            None | Some(false) => {
-                return Err(internal_error("local shell is unavailable for this thread"));
-            }
-            Some(true) => {}
-        }
-        submit_core_op(
-            &self.outgoing,
-            request_id,
-            thread.as_ref(),
-            Op::RunUserShellCommand { command },
-        )
-        .await
-        .map_err(|err| internal_error(format!("failed to start shell command: {err}")))?;
-        Ok(ThreadShellCommandResponse {})
     }
 
     pub(crate) async fn thread_command_output_read(
@@ -157,7 +130,6 @@ impl ThreadRequestProcessor {
             thread_id,
             turn_id,
             item_id,
-            stream,
             cursor,
         } = params;
         let thread_id = parse_thread_id_for_request(&thread_id)?;
@@ -195,12 +167,6 @@ impl ThreadRequestProcessor {
             .await?
         else {
             return Ok(no_data(Unavailable));
-        };
-        use codex_protocol::protocol::ExecOutputStream;
-        let artifact_id = match stream {
-            Some(ExecOutputStream::Stdout) => format!("{artifact_id}:stdout"),
-            Some(ExecOutputStream::Stderr) => format!("{artifact_id}:stderr"),
-            None => artifact_id,
         };
         if cursor_owner.is_some_and(|owner| owner != artifact_id) {
             return Ok(no_data(Incomplete));
@@ -288,32 +254,4 @@ impl ThreadRequestProcessor {
             cursor = Some(next_cursor);
         }
     }
-}
-
-fn paginate_background_terminals(
-    terminals: &[ThreadBackgroundTerminal],
-    cursor: Option<String>,
-    limit: Option<u32>,
-) -> Result<(Vec<ThreadBackgroundTerminal>, Option<String>), JSONRPCErrorError> {
-    let start = match cursor {
-        Some(cursor) => {
-            let cursor = cursor
-                .parse::<u32>()
-                .map_err(|err| invalid_request(format!("invalid cursor: {err}")))?;
-            terminals
-                .iter()
-                .position(|terminal| {
-                    terminal
-                        .process_id
-                        .parse::<u32>()
-                        .is_ok_and(|process_id| process_id > cursor)
-                })
-                .unwrap_or(terminals.len())
-        }
-        None => 0,
-    };
-    let effective_limit = limit.unwrap_or(terminals.len() as u32).max(1) as usize;
-    let end = start.saturating_add(effective_limit).min(terminals.len());
-    let next_cursor = (end < terminals.len()).then(|| terminals[end - 1].process_id.clone());
-    Ok((terminals[start..end].to_vec(), next_cursor))
 }

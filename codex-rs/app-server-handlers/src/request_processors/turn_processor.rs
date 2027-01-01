@@ -6,7 +6,7 @@ mod settings;
 mod start;
 mod steer;
 
-pub(super) use self::start::{QueuedTurnStartError, uncertain_submission};
+pub(super) use self::start::{MAX_CLOSE_WAIT, QueuedTurnStartError, server_restarting, start_settles_by_itself, uncertain_submission};
 
 use super::AnalyticsEventsClient;
 use super::AnalyticsJsonRpcError;

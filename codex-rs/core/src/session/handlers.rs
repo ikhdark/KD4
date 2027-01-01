@@ -5,9 +5,6 @@ use codex_protocol::error::CodexErr;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
-use crate::tasks::UserShellCommandMode;
-use crate::tasks::UserShellCommandTask;
-use crate::tasks::execute_user_shell_command;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
@@ -60,36 +57,6 @@ pub async fn user_input_or_turn(
     client_user_message_id: Option<String>,
 ) {
     user_input_or_turn_inner(sess, sub_id, op, client_user_message_id).await;
-}
-
-pub async fn run_user_shell_command(sess: &Arc<Session>, sub_id: String, command: String) {
-    let active_command = command.clone();
-    let session = Arc::clone(sess);
-    if sess
-        .spawn_active_turn_auxiliary(move |turn_context, cancellation_token| async move {
-            execute_user_shell_command(
-                session,
-                turn_context,
-                active_command,
-                cancellation_token,
-                UserShellCommandMode::ActiveTurnAuxiliary,
-            )
-            .await;
-        })
-        .await
-    {
-        return;
-    }
-
-    let Some(turn_context) = default_turn_or_report(sess, sub_id, CodexErrorInfo::Other).await else {
-        return;
-    };
-    sess.spawn_task(
-        Arc::clone(&turn_context),
-        Vec::new(),
-        UserShellCommandTask::new(command),
-    )
-    .await;
 }
 
 pub async fn request_user_input_response(

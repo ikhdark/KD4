@@ -70,9 +70,7 @@ impl ThreadRequestProcessor {
             base_instructions,
             developer_instructions,
             dynamic_tools,
-            experimental_raw_events,
             personality,
-            session_start_source,
             thread_source,
             project_id,
         } = params;
@@ -127,11 +125,9 @@ impl ThreadRequestProcessor {
                     config.clone(),
                     typesafe_overrides.clone(),
                     dynamic_tools.clone(),
-                    session_start_source,
                     thread_source.clone(),
                     project_id.clone(),
                     service_name.clone(),
-                    experimental_raw_events,
                     request_trace.clone(),
                     Arc::clone(&initial_config_warnings),
                     thread_start_started_at,
@@ -174,11 +170,9 @@ impl ThreadRequestProcessor {
         config_overrides: Option<HashMap<String, serde_json::Value>>,
         typesafe_overrides: ConfigOverrides,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
-        session_start_source: Option<codex_app_server_protocol_types::ThreadStartSource>,
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
         service_name: Option<String>,
-        experimental_raw_events: bool,
         request_trace: Option<W3cTraceContext>,
         initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
         thread_start_started_at: std::time::Instant,
@@ -272,16 +266,7 @@ impl ThreadRequestProcessor {
                 .thread_manager
                 .start_thread_with_options(StartThreadOptions {
                     config,
-                    initial_history: match session_start_source
-                        .unwrap_or(codex_app_server_protocol_types::ThreadStartSource::Startup)
-                    {
-                        codex_app_server_protocol_types::ThreadStartSource::Startup => {
-                            InitialHistory::New
-                        }
-                        codex_app_server_protocol_types::ThreadStartSource::Clear => {
-                            InitialHistory::Cleared
-                        }
-                    },
+                    initial_history: InitialHistory::New,
                     session_source: None,
                     thread_source,
                     dynamic_tools,
@@ -371,7 +356,6 @@ impl ThreadRequestProcessor {
             thread_id,
             Arc::clone(&thread),
             request_id.connection_id,
-            experimental_raw_events,
             crate::request_processors::SubscriptionKind::Requested,
         )
         .await

@@ -311,7 +311,7 @@ impl ThreadRequestProcessor {
         thread.session_id = session_configured.session_id.to_string();
 
         match self
-            .ensure_conversation_listener(thread_id, request_id.connection_id, false)
+            .ensure_conversation_listener(thread_id, request_id.connection_id)
             .await
         {
             Ok(EnsureConversationListenerResult::Attached) => {}

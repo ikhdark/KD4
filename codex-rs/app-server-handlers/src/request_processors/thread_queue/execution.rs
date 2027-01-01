@@ -7,6 +7,7 @@ use super::Queue;
 use super::QueueAttemptError;
 use super::QueueKickTarget;
 use super::QueueOrigin;
+use super::QueuePatience;
 use super::QueuePauseSnapshot;
 use super::RefusedQueueStart;
 use super::ThreadQueueRequestProcessor;
@@ -21,53 +22,108 @@ use codex_app_server_protocol_types::ThreadQueueStartResponse;
 use codex_app_server_protocol_types::TurnItemsView;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
+use crate::request_processors::ClientResponsePayload;
+use crate::request_processors::ConfigWarningNotification;
 use crate::request_processors::Duration;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::RequestId;
 use crate::request_processors::Result;
+use crate::request_processors::ServerNotification;
 use crate::request_processors::ThreadId;
 use crate::request_processors::TurnStartParams;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
+use crate::request_processors::late_answer::answer_in_order_or_later;
 use crate::request_processors::outcome::{PhaseOutcome, finish_phase};
-use crate::request_processors::turn_processor::{QueuedTurnStartError, uncertain_submission};
+use crate::request_processors::turn_processor::{MAX_CLOSE_WAIT, QueuedTurnStartError, server_restarting, start_settles_by_itself, uncertain_submission};
 use sha2::Digest as _;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 
+const QUEUED_MESSAGE_NOT_STARTED: &str =
+    "A queued message could not start and is still in the queue. Use Send now to run it.";
 const QUEUE_RETRY_INITIAL: Duration = Duration::from_millis(125);
 const QUEUE_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 const QUEUE_RECOVERY_ATTEMPTS: usize = 5;
+const MANUAL_START_SETTLE_LIMIT: Duration = Duration::from_secs(60);
 
 impl ThreadQueueRequestProcessor {
     pub(crate) async fn start(
         &self,
         params: ThreadQueueStartParams,
         origin: QueueOrigin,
-        cancellation: Option<tokio_util::sync::CancellationToken>,
-    ) -> Result<ThreadQueueStartResponse, JSONRPCErrorError> {
+        cancellation: Option<CancellationToken>,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let id = parse_thread_id_for_request(&params.thread_id)?;
         validate_queue_submission_id(&params.queued_submission_id)?;
         let processor = self.clone();
+        let request_id = origin.request_id.clone();
+        let waiting = CancellationToken::new();
         // Own the entire durable claim -> submit -> consume sequence on disconnect.
-        self.background_tasks
-            .spawn(async move {
+        answer_in_order_or_later(
+            &self.background_tasks,
+            &self.outgoing,
+            request_id,
+            waiting.clone(),
+            async move {
                 processor
-                    .start_inner(
-                        id,
-                        Some(&params.queued_submission_id),
-                        params.expected_revision,
-                        Some(origin),
-                        cancellation,
-                        None,
-                    )
-                    .await?
-                    .ok_or_else(|| invalid_params(SUBMISSION_NOT_FOUND))
-            })
-            .await
-            .map_err(|error| uncertain_submission(queue_error(error), None))?
+                    .start_selected(id, params, origin, cancellation.unwrap_or_default(), waiting)
+                    .await
+                    .map(|response| Some(response.into()))
+            },
+        )
+        .await
     }
 
+    /// Starts the entry that the user chose, after whatever KD4 itself is still
+    /// settling: the last turn, a running pause or the handoff of another entry.
+    async fn start_selected(
+        &self,
+        id: ThreadId,
+        params: ThreadQueueStartParams,
+        origin: QueueOrigin,
+        cancellation: CancellationToken,
+        waiting: CancellationToken,
+    ) -> Result<ThreadQueueStartResponse, JSONRPCErrorError> {
+        if let Ok(thread) = self.thread_manager.get_thread(id).await
+            && thread.wait_for_turn_finalization(Duration::ZERO).await.is_err()
+        {
+            waiting.cancel();
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {}
+                _ = self.kick_shutdown.cancelled() => return Err(server_restarting()),
+                // A turn that never closes is refused by the start itself.
+                _ = thread.wait_for_turn_finalization(MAX_CLOSE_WAIT) => {}
+            }
+        }
+        let deadline = tokio::time::Instant::now() + MANUAL_START_SETTLE_LIMIT;
+        let mut delay = QUEUE_RETRY_INITIAL;
+        loop {
+            let attempt = self
+                .start_inner(
+                    id,
+                    Some(&params.queued_submission_id),
+                    params.expected_revision,
+                    Some(origin.clone()),
+                    Some(cancellation.clone()),
+                    None,
+                )
+                .await;
+            match attempt {
+                Err(error) if error.retryable && tokio::time::Instant::now() < deadline => {}
+                attempt => return attempt?.ok_or_else(|| invalid_params(SUBMISSION_NOT_FOUND)),
+            }
+            waiting.cancel();
+            tokio::select! {
+                biased;
+                _ = self.kick_shutdown.cancelled() => return Err(server_restarting()),
+                _ = cancellation.cancelled() => {}
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(QUEUE_RETRY_MAX_DELAY);
+        }
+    }
     async fn replay_accepted_start(
         &self,
         id: ThreadId,
@@ -133,10 +189,10 @@ impl ThreadQueueRequestProcessor {
                 biased;
                 _ = self.kick_shutdown.cancelled() => return Ok(None),
                 _ = cancel.cancelled() => return Ok(None),
-                admission = self.lock_for_queue(id) => admission?,
+                admission = self.lock_for_queue(id, QueuePatience::Request) => admission?,
             }
         } else {
-            self.lock_for_queue(id).await?
+            self.lock_for_queue(id, QueuePatience::Request).await?
         };
         if cancellation.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Err(invalid_request("queued start was cancelled by startup interrupt").into());
@@ -175,7 +231,7 @@ impl ThreadQueueRequestProcessor {
                 return Ok(None);
             }
             if !fence.failed {
-                return Err(invalid_request("thread queue pause is settling; retry the queued start").into());
+                return Err(QueueAttemptError::retryable("thread queue pause is settling; retry the queued start"));
             }
             // Before a manual start can resume an unresolved pause, retire
             // the old capabilities under this admission and finish the pause.
@@ -196,12 +252,9 @@ impl ThreadQueueRequestProcessor {
             self.finish_pause_fence(id, &fence.generation, true);
         }
         if queue.pending_start.is_some() {
-            // An automatic owner can wait for the existing handoff to settle.
+            // The caller can wait for the existing handoff to settle.
             // Re-run recovery under a fresh admission; never submit it again.
-            return Err(QueueAttemptError {
-                error: invalid_request("a queued submission is still starting"),
-                retryable: automatic_cancel.is_some(),
-            });
+            return Err(QueueAttemptError::retryable("a queued submission is still starting"));
         }
         if selected.is_none() && queue.paused {
             return Ok(None);
@@ -244,7 +297,8 @@ impl ThreadQueueRequestProcessor {
                 .with_live_connection(connection_id, || self.origin(id, &item.id).is_some())
                 .await != Some(true)
             {
-                return Err(closed().into());
+                // The entry now waits for a connection that takes it over.
+                return Ok(None);
             }
             origin.request_id.request_id =
                 RequestId::String(format!("thread-queue-{}", uuid::Uuid::new_v4()));
@@ -365,7 +419,7 @@ impl ThreadQueueRequestProcessor {
                     self.publish_recovery(id, revision);
                     self.retry_queue_recovery(id);
                 }
-                Err(error.into())
+                Err(QueueAttemptError::refused(error))
             }
             Err(QueuedTurnStartError::OutcomeUnknown(error)) => {
                 // The acknowledgement can fail after installation. Recovery,
@@ -519,8 +573,9 @@ impl ThreadQueueRequestProcessor {
         // skip the lock file, queue write, and change notification.
         let (has_queued, snapshot) = match db.read_thread_queue(id).await {
             Ok(Some(payload)) => {
+                let directory = self.content_directory(id);
                 let preflight = self.queue_codec(move || {
-                    let queue = decode_row(&payload)?;
+                    let queue = decode_row(&payload, &directory)?;
                     let has_queued = !queue.submissions.is_empty() || queue.pending_start.is_some();
                     // Retain only one bounded preflight and re-read visibility
                     // and the row under admission before using it for mutation.
@@ -545,7 +600,7 @@ impl ThreadQueueRequestProcessor {
             return Ok(());
         }
 
-        let admission = self.lock_for_queue(id).await?;
+        let admission = self.lock_for_queue(id, QueuePatience::Runtime).await?;
         // Retire the current origins under the same admission as recovery and
         // the pause. A later explicit start can replace them only after our
         // durable mutation, and recovery must already see them retired.
@@ -613,6 +668,23 @@ impl ThreadQueueRequestProcessor {
         });
     }
 
+    /// The user sees only an idle queue. Say why, and that the message is still there.
+    async fn report_unstarted(&self, id: ThreadId, error: &JSONRPCErrorError) {
+        let connections = self.thread_state_manager.subscribed_connection_ids(id).await;
+        if !connections.is_empty() {
+            // Desktop keeps this notification for the user; it ignores `warning`.
+            let warning = ConfigWarningNotification {
+                summary: QUEUED_MESSAGE_NOT_STARTED.to_string(),
+                details: Some(format!("Thread {id}: {}", error.message)),
+                path: None,
+                range: None,
+            };
+            self.outgoing
+                .send_server_notification_to_connections(&connections, ServerNotification::ConfigWarning(warning))
+                .await;
+        }
+    }
+
     async fn run_kick(&self, id: ThreadId, cancel: &CancellationToken, target: &QueueKickTarget) {
         let Ok(thread) = self.thread_manager.get_thread(id).await else {
             return;
@@ -643,11 +715,26 @@ impl ThreadQueueRequestProcessor {
             if !ready {
                 return;
             }
+            // The close of the last turn can take longer than a start may hold
+            // the queue. Wait for it here, before taking the lock.
+            let Ok(thread) = self.thread_manager.get_thread(id).await else {
+                return;
+            };
+            tokio::select! {
+                biased;
+                _ = self.kick_shutdown.cancelled() => return,
+                _ = cancel.cancelled() => return,
+                _ = thread.wait_for_turn_finalization(MAX_CLOSE_WAIT) => {}
+            }
+            drop(thread);
             match self.start_inner(id, None, None, None, None, Some((cancel, target))).await {
                 Ok(_) => return,
                 Err(error) if error.retryable => {}
                 Err(error) => {
                     tracing::warn!(target: "codex_app_server_handlers::request_processors::thread_queue", %id, error = %error.error.message, "queued follow-up was not started");
+                    if !start_settles_by_itself(&error.error) {
+                        self.report_unstarted(id, &error.error).await;
+                    }
                     return;
                 }
             }

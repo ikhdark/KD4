@@ -3,9 +3,9 @@
 use super::queue_error;
 use super::validate_queue_submission_content;
 use super::validate_queue_text_spans;
+use super::content_files::with_file_contents;
 use codex_app_server_protocol_types::QueuedSubmission;
 use codex_app_server_protocol_types::ThreadQueueAddParams;
-use codex_app_server_protocol_types::ThreadQueueListParams;
 use codex_app_server_protocol_types::ThreadQueueListResponse;
 use codex_app_server_protocol_types::ThreadQueueUpdateParams;
 use crate::request_processors::HashMap;
@@ -16,7 +16,6 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use std::borrow::Cow;
 use codex_app_server_protocol_types::ThreadQueueReplaceReceipt;
 use indexmap::IndexMap;
@@ -25,6 +24,7 @@ use serde_json::value::RawValue;
 use sha2::Digest as _;
 use sha2::Sha256;
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::OnceLock;
 use super::super::Arc;
 use super::super::PathBuf;
@@ -293,12 +293,12 @@ impl Queue {
             error.data = Some(serde_json::json!({ "reason": "replacementOperationConflict" }));
             return Err(error);
         }
-        // A replaceable submission has no client message ID. Reconstruct the
-        // original reply without copying prompt bytes into the durable receipt.
+        // Reconstruct the original reply without copying prompt bytes into the
+        // durable receipt.
         Ok(Some((
             QueuedSubmission {
                 id: params.queued_submission_id.clone(),
-                client_user_message_id: None,
+                client_user_message_id: receipt.disposition.client_user_message_id.clone(),
                 input: params.input.clone(),
                 additional_context: None,
             },
@@ -326,6 +326,7 @@ impl Queue {
             operation,
             disposition: ReplacementDisposition {
                 queued_submission_id: submission.id.clone(),
+                client_user_message_id: submission.client_user_message_id.clone(),
                 pending_submissions_superseded: u8::from(changed),
             },
         });
@@ -464,37 +465,11 @@ impl Queue {
         Ok(execution_input)
     }
 
-    pub(super) fn page(
-        &self,
-        params: &ThreadQueueListParams,
-        manual_only_submission_ids: Vec<String>,
-    ) -> Result<ThreadQueueListResponse, JSONRPCErrorError> {
-        let offset = match params.cursor.as_deref() {
-            None => 0,
-            Some(cursor) => {
-                let (revision, offset) = cursor
-                    .split_once(':')
-                    .ok_or_else(|| invalid_params("invalid queue cursor"))?;
-                let revision = revision
-                    .parse::<u64>()
-                    .map_err(|_| invalid_params("invalid queue cursor"))?;
-                let offset = offset
-                    .parse::<usize>()
-                    .map_err(|_| invalid_params("invalid queue cursor"))?;
-                if revision != self.revision || offset > self.submissions.len() {
-                    return Err(invalid_params("queue changed; restart pagination"));
-                }
-                offset
-            }
-        };
-        let limit = params.limit.unwrap_or(100).clamp(1, 100) as usize;
-        let end = offset.saturating_add(limit).min(self.submissions.len());
-        Ok(ThreadQueueListResponse {
-            data: self.submissions[offset..end]
-                .iter()
-                .map(|submission| (**submission).clone())
-                .collect(),
-            next_cursor: (end < self.submissions.len()).then(|| format!("{}:{end}", self.revision)),
+    /// The whole queue. It holds at most `MAX_QUEUE_ENTRIES`, so it needs no pages.
+    pub(super) fn listing(&self, manual_only_submission_ids: Vec<String>) -> ThreadQueueListResponse {
+        ThreadQueueListResponse {
+            data: self.submissions.iter().map(|submission| (**submission).clone()).collect(),
+            next_cursor: None,
             snapshot: Some(codex_app_server_protocol_types::ThreadQueueSnapshot {
                 revision: self.revision,
                 supports_expected_revision: Some(true),
@@ -525,7 +500,7 @@ impl Queue {
                     )
                     .collect(),
             }),
-        })
+        }
     }
 }
 
@@ -553,14 +528,48 @@ pub(super) struct QueueContent<T>(Arc<QueueContentInner<T>>);
 struct QueueContentInner<T> {
     value: T,
     encoded: OnceLock<Box<RawValue>>,
+    /// The hash that names the content's file, once it has one.
+    file: OnceLock<String>,
 }
+
+/// The key of a row entry that stands for a content in a file.
+pub(super) const QUEUE_CONTENT_FILE: &str = "queueContentFile";
 
 impl<T> QueueContent<T> {
     pub(super) fn new(value: T) -> Self {
         Self(Arc::new(QueueContentInner {
             value,
             encoded: OnceLock::new(),
+            file: OnceLock::new(),
         }))
+    }
+
+    pub(super) fn file(&self) -> Option<&str> {
+        self.0.file.get().map(String::as_str)
+    }
+}
+
+impl<T: Serialize> QueueContent<T> {
+    fn encoded(&self) -> Result<&RawValue, serde_json::Error> {
+        let QueueContentInner { value, encoded, .. } = self.0.as_ref();
+        if let Some(raw) = encoded.get() {
+            return Ok(raw);
+        }
+        let raw = serde_json::value::to_raw_value(value)?;
+        Ok(encoded.get_or_init(|| raw))
+    }
+
+    /// Offers the encoded content to `store`, which names the file it put it in.
+    pub(super) fn store_with(
+        &self,
+        store: impl FnOnce(&str) -> Result<Option<String>, JSONRPCErrorError>,
+    ) -> Result<(), JSONRPCErrorError> {
+        if self.file().is_none()
+            && let Some(hash) = store(self.encoded().map_err(queue_error)?.get())?
+        {
+            let _ = self.0.file.set(hash);
+        }
+        Ok(())
     }
 }
 
@@ -574,12 +583,14 @@ impl<T> Deref for QueueContent<T> {
 
 impl<T: Serialize> Serialize for QueueContent<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let QueueContentInner { value, encoded } = self.0.as_ref();
-        if let Some(raw) = encoded.get() {
-            return raw.serialize(serializer);
+        use serde::ser::SerializeMap as _;
+
+        if let Some(hash) = self.file() {
+            let mut reference = serializer.serialize_map(Some(1))?;
+            reference.serialize_entry(QUEUE_CONTENT_FILE, hash)?;
+            return reference.end();
         }
-        let raw = serde_json::value::to_raw_value(value).map_err(serde::ser::Error::custom)?;
-        encoded.get_or_init(|| raw).serialize(serializer)
+        self.encoded().map_err(serde::ser::Error::custom)?.serialize(serializer)
     }
 }
 
@@ -616,43 +627,65 @@ pub(super) struct Queue {
     pub(super) task_observations: HashMap<String, QueueTaskObservation>,
 }
 
-/// The part of a stored row that every format shares. It decides whether a row that
-/// is not in the current format still holds work.
+/// What an older row has to offer. Every field is required as far as a wrong guess
+/// could lose or repeat a message: a row without the pending start has an unknown
+/// one, not none. The steer key was always omitted when empty.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct QueueRowHead {
-    version: u32,
+struct OlderQueue {
     revision: u64,
-    submissions: Vec<IgnoredAny>,
-    // `deserialize_with` makes the key required: a row without it has an unknown
-    // pending start, not none. The steer key was always omitted when empty.
+    submissions: Vec<QueueContent<QueuedSubmission>>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pending_start: Option<IgnoredAny>,
+    pending_start: Option<PendingStart>,
     #[serde(default)]
-    pending_steer: Option<IgnoredAny>,
+    pending_steer: Option<PendingSteer>,
+    #[serde(default)]
+    execution_inputs: HashMap<String, QueueContent<Vec<V2UserInput>>>,
 }
 
-/// The only reader of a stored row. An older row without pending work is an empty
-/// queue at its own revision; its retry receipts are not carried over. An older row
-/// with work, and any newer row, is refused.
-pub(super) fn decode_row(payload: &str) -> Result<Queue, JSONRPCErrorError> {
+#[derive(Deserialize)]
+struct QueueRowVersion {
+    version: u32,
+}
+
+/// The only reader of a stored row. An older row keeps its messages, but only the
+/// user starts them: its handoffs are settled from history like any other, and its
+/// retry receipts are not carried over. A newer row, and one that cannot be read
+/// completely, is refused and left unchanged.
+pub(super) fn decode_row(payload: &str, directory: &Path) -> Result<Queue, JSONRPCErrorError> {
+    if let Some(row) = with_file_contents(payload, directory)?
+        && let Ok(queue) = serde_json::from_value::<Queue>(row)
+        && queue.version == QUEUE_VERSION
+    {
+        return Ok(queue);
+    }
     let current = serde_json::from_str::<Queue>(payload);
     if let Ok(queue) = &current && queue.version == QUEUE_VERSION {
         return current.map_err(queue_error);
     }
-    let head: QueueRowHead = serde_json::from_str(payload).map_err(queue_error)?;
-    if head.version == QUEUE_VERSION {
+    let QueueRowVersion { version } = serde_json::from_str(payload).map_err(queue_error)?;
+    if version == QUEUE_VERSION {
         return current.map_err(queue_error);
     }
-    let has_work = !head.submissions.is_empty() || head.pending_start.is_some() || head.pending_steer.is_some();
-    if head.version > QUEUE_VERSION || has_work {
-        return Err(internal_error(format!(
-            "unsupported persisted thread queue version {}{}",
-            head.version,
-            if has_work { "; the queue still holds unfinished work and was left unchanged" } else { "" },
-        )));
+    let refused = |reason: &dyn std::fmt::Display| {
+        internal_error(format!(
+            "unsupported persisted thread queue version {version}: {reason}; the queue was left unchanged"
+        ))
+    };
+    if version > QUEUE_VERSION {
+        return Err(refused(&"a newer KD4 wrote it"));
     }
-    Ok(Queue { revision: head.revision, ..Queue::default() })
+    let older: OlderQueue = serde_json::from_str(payload).map_err(|error| refused(&error))?;
+    Ok(Queue {
+        revision: older.revision,
+        paused: !older.submissions.is_empty(),
+        manual_only: older.submissions.iter().map(|item| item.id.clone()).collect(),
+        submissions: older.submissions,
+        pending_start: older.pending_start,
+        pending_steer: older.pending_steer,
+        execution_inputs: older.execution_inputs,
+        ..Queue::default()
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -797,6 +830,8 @@ pub(super) struct ReplacementReceipt {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReplacementDisposition {
     queued_submission_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_user_message_id: Option<String>,
     // Measures only superseded queue input.
     pending_submissions_superseded: u8,
 }

@@ -18,7 +18,6 @@ mod prompt_provenance;
 mod task_capsule;
 mod turn_aborted;
 mod user_instructions;
-mod user_shell_command;
 pub mod world_state;
 
 pub use approved_command_prefix_saved::ApprovedCommandPrefixSaved;
@@ -57,7 +56,6 @@ pub use turn_aborted::TurnAborted;
 pub(crate) use user_instructions::INSTRUCTIONS_BODY_OPEN;
 pub(crate) use user_instructions::INSTRUCTIONS_BODY_TAG;
 pub use user_instructions::UserInstructions;
-pub use user_shell_command::UserShellCommand;
 
 /// Preserve source syntax in model-facing prose while keeping embedded copies of
 /// the fragment's own delimiters from closing or reopening its sections.

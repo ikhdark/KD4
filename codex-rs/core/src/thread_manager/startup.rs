@@ -189,7 +189,7 @@ impl ThreadManager {
         let source_thread_id = match &history {
             InitialHistory::Resumed(resumed) => Some(resumed.conversation_id),
             InitialHistory::Forked(_) => history.forked_from_id(),
-            InitialHistory::New | InitialHistory::Cleared => None,
+            InitialHistory::New => None,
         };
         let fork_origins = match &mut history {
             InitialHistory::Resumed(resumed) => std::mem::take(&mut resumed.diagnostic_origins),

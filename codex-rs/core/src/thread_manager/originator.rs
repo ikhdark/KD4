@@ -57,7 +57,7 @@ impl ThreadManagerState {
     ) -> String {
         let persisted_originator = initial_history.get_session_originator();
         let inherited_originator = match initial_history {
-            InitialHistory::New | InitialHistory::Cleared => {
+            InitialHistory::New => {
                 self.inherited_originator_for_parent_thread(
                     session_source,
                     parent_thread_id,

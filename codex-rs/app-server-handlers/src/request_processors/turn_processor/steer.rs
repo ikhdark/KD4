@@ -24,7 +24,7 @@ use super::super::V2UserInput;
 use super::super::internal_error;
 use super::super::invalid_request;
 
-fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<AnalyticsJsonRpcError>) {
+pub(super) fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<AnalyticsJsonRpcError>) {
     let message = err.message();
     let (data, error_type) = match err {
         SteerInputError::ReceiptUnavailable { .. } => return (internal_error(message), None),

@@ -21,10 +21,7 @@ use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use indexmap::IndexMap;
 
-const MAX_ADDITIONAL_CONTEXT_ENTRIES: usize = 64;
 const MAX_ADDITIONAL_CONTEXT_SOURCE_BYTES: usize = 256;
-const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES: usize = 128 * 1_024;
-const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES: usize = 128 * 1_024;
 
 pub(super) fn validate_user_input_image_urls(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
     if let Some(error) = input.iter().find_map(|item| match item {
@@ -75,13 +72,6 @@ pub(super) fn map_additional_context(
     additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
 ) -> Result<IndexMap<String, CoreAdditionalContextEntry>, JSONRPCErrorError> {
     let additional_context = additional_context.unwrap_or_default();
-    if additional_context.len() > MAX_ADDITIONAL_CONTEXT_ENTRIES {
-        return Err(invalid_request(format!(
-            "additionalContext may contain at most {MAX_ADDITIONAL_CONTEXT_ENTRIES} entries (received {})",
-            additional_context.len()
-        )));
-    }
-
     let longest_source_bytes = additional_context
         .keys()
         .map(String::len)
@@ -91,25 +81,6 @@ pub(super) fn map_additional_context(
         return Err(invalid_request(format!(
             "additionalContext source identifiers may contain at most {MAX_ADDITIONAL_CONTEXT_SOURCE_BYTES} bytes (longest was {longest_source_bytes} bytes)"
         )));
-    }
-
-    let raw_bytes = additional_context
-        .iter()
-        .fold(0usize, |total, (source, entry)| {
-            total
-                .saturating_add(source.len())
-                .saturating_add(entry.value.len())
-        });
-    if raw_bytes > MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES {
-        let mut error = invalid_request(format!(
-            "additionalContext may contain at most {MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES} raw bytes (received {raw_bytes} bytes)"
-        ));
-        error.data = Some(serde_json::json!({
-            "reason": "additionalContextTooLarge",
-            "maxBytes": MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES,
-            "actualBytes": raw_bytes,
-        }));
-        return Err(error);
     }
 
     let mapped = additional_context
@@ -129,13 +100,9 @@ pub(super) fn map_additional_context(
             )
         })
         .collect();
-    let estimated_rendered_bytes = codex_core::additional_context_rendered_bytes(&mapped)
-        .map_err(invalid_request)?;
-    if estimated_rendered_bytes > MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES {
-        return Err(invalid_request(format!(
-            "additionalContext may render to at most {MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES} bytes (estimated {estimated_rendered_bytes} bytes)"
-        )));
-    }
+    // Core keeps untrusted values that do not fit inline as an artifact. Policy
+    // is indivisible, so refuse it here, before the message is accepted.
+    codex_core::validate_application_context(&mapped).map_err(invalid_request)?;
     Ok(mapped)
 }
 

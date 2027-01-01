@@ -50,13 +50,6 @@ pub use settings::ThreadSettingsUpdateRejectedNotification;
 pub use settings::ThreadSettingsUpdateResponse;
 pub use settings::ThreadSettingsUpdatedNotification;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase", export_to = "v2/")]
-pub enum ThreadStartSource {
-    Startup,
-    Clear,
-}
 
 // Thread start, settings, resume, and fork.
 #[derive(
@@ -95,8 +88,6 @@ pub struct ThreadStartParams {
     pub developer_instructions: Option<String>,
     #[ts(optional = nullable)]
     pub personality: Option<Personality>,
-    #[ts(optional = nullable)]
-    pub session_start_source: Option<ThreadStartSource>,
     /// Optional client-supplied analytics source classification for this thread.
     #[ts(optional = nullable)]
     pub thread_source: Option<ThreadSource>,
@@ -108,12 +99,6 @@ pub struct ThreadStartParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
-    /// If true, opt into emitting raw Responses API items on the event stream.
-    /// This is for internal use only (e.g. Codex Cloud).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(skip)]
-    #[ts(skip)]
-    pub experimental_raw_events: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]

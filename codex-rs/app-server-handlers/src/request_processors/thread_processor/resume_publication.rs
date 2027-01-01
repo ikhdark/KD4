@@ -12,6 +12,7 @@ use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::EnsureConversationListenerResult;
 use crate::request_processors::HashMap;
 use crate::request_processors::JSONRPCErrorError;
+use crate::request_processors::QueueOrigin;
 use crate::request_processors::Result;
 use crate::request_processors::SessionConfiguredEvent;
 use crate::request_processors::StoredThread;
@@ -37,7 +38,7 @@ pub(super) struct ResumedThread<'a> {
     pub(super) view: ResumeView,
     /// The raw config overrides of this load and the layers it resolved with them.
     pub(super) applied_config: Option<(HashMap<String, serde_json::Value>, Arc<ConfigLayerStack>)>,
-    pub(super) app_server_client: (Option<String>, Option<String>),
+    pub(super) queue_origin: QueueOrigin,
     pub(super) dynamic_tool_executor: bool,
     pub(super) thread_list_state_permit: ThreadResumePermit,
     pub(super) diagnostic_operation: Option<&'a str>,
@@ -56,15 +57,15 @@ impl ThreadRequestProcessor {
             resume_source_thread,
             mut view,
             applied_config,
-            app_server_client: (app_server_client_name, app_server_client_version),
+            queue_origin,
             dynamic_tool_executor,
             thread_list_state_permit: mut _thread_list_state_permit,
             diagnostic_operation,
         } = resumed;
         if let Err(err) = set_app_server_client_info(
             codex_thread.as_ref(),
-            app_server_client_name,
-            app_server_client_version,
+            queue_origin.client_name.clone(),
+            queue_origin.client_version.clone(),
         )
         .await
         {
@@ -80,7 +81,7 @@ impl ThreadRequestProcessor {
         let instruction_sources = codex_thread.instruction_source_paths().await;
         let SessionConfiguredEvent { rollout_path, .. } = session_configured;
         match self
-            .ensure_conversation_listener(thread_id, request_id.connection_id, false)
+            .ensure_conversation_listener(thread_id, request_id.connection_id)
             .await
         {
             Ok(EnsureConversationListenerResult::Attached) => {
@@ -218,6 +219,9 @@ impl ThreadRequestProcessor {
                         token_usage_snapshot,
                     )
                     .await;
+                }
+                if let Some(queue) = &processor.thread_queue_processor {
+                    queue.adopt_orphans(thread_id, queue_origin);
                 }
             })
             .await

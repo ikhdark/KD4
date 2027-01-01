@@ -16,7 +16,6 @@ mod terminal_records;
 mod terminal_result;
 mod terminal_schedule;
 mod terminal_timing;
-mod user_shell;
 
 pub(crate) use pending_work::TasklessTurnStartupGuard;
 
@@ -35,9 +34,6 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::error::Result as CodexResult;
 pub(crate) use compact::CompactTask;
 pub(crate) use regular::RegularTask;
-pub(crate) use user_shell::UserShellCommandMode;
-pub(crate) use user_shell::UserShellCommandTask;
-pub(crate) use user_shell::execute_user_shell_command;
 pub(crate) use crate::compact::analytics::emit_compact_metric;
 pub(crate) use failed_turn_agents::FailedTurnStops;
 pub(crate) use history_markers::interrupted_turn_history_marker;

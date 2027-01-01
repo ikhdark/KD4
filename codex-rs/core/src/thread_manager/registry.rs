@@ -216,7 +216,7 @@ impl ThreadManagerState {
             InitialHistory::Resumed(resumed) => {
                 Some(self.resume_leases.acquire(resumed.conversation_id).await)
             }
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
+            InitialHistory::New | InitialHistory::Forked(_) => None,
         }
     }
 

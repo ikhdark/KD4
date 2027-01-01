@@ -227,6 +227,12 @@ impl InitializeRequestProcessor {
             .map(|feature| feature.key().to_string())
             .collect();
         enabled_features.sort();
+        let runtime_info = crate::runtime_provenance::current();
+        let build_warnings = if codex_app_server_protocol_types::is_desktop_client(&name) {
+            crate::runtime_provenance::desktop_build_warnings(&runtime_info)
+        } else {
+            Vec::new()
+        };
         let response = InitializeResponse {
             user_agent,
             codex_home,
@@ -235,7 +241,7 @@ impl InitializeRequestProcessor {
             build_info: Some(crate::build_info::server_build_info(
                 codex_utils_build_info::BuildInfo::current(),
             )),
-            runtime_info: Some(crate::runtime_provenance::current()),
+            runtime_info: Some(runtime_info),
             server_capabilities: Some(codex_app_server_protocol_types::ServerCapabilities {
                 enabled_features: enabled_features.clone(),
                 thread_settings_update_correlation: thread_settings_update_correlation.then_some(true),
@@ -257,6 +263,14 @@ impl InitializeRequestProcessor {
         self.outgoing
             .send_response(connection_request_id, response)
             .await;
+        for warning in build_warnings {
+            self.outgoing
+                .send_server_notification_to_connections(
+                    &[connection_id],
+                    ServerNotification::ConfigWarning(warning),
+                )
+                .await;
+        }
 
         let receipt_codex_home = self.config.codex_home.clone();
         let receipt_process_rpc_transport = match self.rpc_transport {

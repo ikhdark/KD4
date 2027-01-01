@@ -303,12 +303,10 @@ impl ThreadStateManager {
             state.in_flight_turn_starts.remove(&thread_id);
             state.in_flight_client_submissions.remove(&thread_id);
             state.in_flight_turn_requests.remove(&thread_id);
+            state.joined_turn_requests.remove(&thread_id);
             if let Some(cancellation) = state.turn_start_cancellation.remove(&thread_id) {
                 cancellation.cancel();
             }
-            state
-                .in_flight_tasks
-                .retain(|_, entry| entry.thread_id != thread_id);
             thread_state
         };
         if let Some(thread_state) = thread_state {
@@ -385,30 +383,20 @@ impl ThreadStateManager {
         &self,
         thread_id: ThreadId,
         connection_id: ConnectionId,
-        experimental_raw_events: bool,
         kind: SubscriptionKind,
     ) -> Option<Arc<Mutex<ThreadState>>> {
-        let thread_state = {
-            let mut state = self.state.lock().await;
-            if !state.live_connections.contains_key(&connection_id) {
-                return None;
-            }
-            state
-                .thread_ids_by_connection
-                .entry(connection_id)
-                .or_default()
-                .insert(thread_id);
-            let thread_entry = state.threads.entry(thread_id).or_default();
-            thread_entry.subscribe(connection_id, kind);
-            thread_entry.state.clone()
-        };
-        {
-            let mut thread_state_guard = thread_state.lock().await;
-            if experimental_raw_events {
-                thread_state_guard.experimental_raw_events = true;
-            }
+        let mut state = self.state.lock().await;
+        if !state.live_connections.contains_key(&connection_id) {
+            return None;
         }
-        Some(thread_state)
+        state
+            .thread_ids_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(thread_id);
+        let thread_entry = state.threads.entry(thread_id).or_default();
+        thread_entry.subscribe(connection_id, kind);
+        Some(thread_entry.state.clone())
     }
 
     pub(crate) async fn prepare_connection_subscription(

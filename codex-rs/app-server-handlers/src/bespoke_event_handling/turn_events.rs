@@ -1,7 +1,6 @@
 //! In-progress turn notices: diff, plan, raw item, token count.
 
 use codex_app_server_protocol_types::AccountRateLimitsUpdatedNotification;
-use codex_app_server_protocol_types::RawResponseItemCompletedNotification;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ThreadTokenUsage;
 use codex_app_server_protocol_types::ThreadTokenUsageUpdatedNotification;
@@ -53,22 +52,6 @@ pub(super) async fn handle_turn_plan_update(
     let notification = ServerNotification::TurnPlanUpdated(notification);
     thread_state.lock().await.note_turn_snapshot(&notification);
     outgoing.send_server_notification(notification).await;
-}
-
-pub(super) async fn maybe_emit_raw_response_item_completed(
-    conversation_id: ThreadId,
-    turn_id: &str,
-    item: codex_protocol::models::ResponseItem,
-    outgoing: &ThreadScopedOutgoingMessageSender,
-) {
-    let notification = RawResponseItemCompletedNotification {
-        thread_id: conversation_id.to_string(),
-        turn_id: turn_id.to_string(),
-        item,
-    };
-    outgoing
-        .send_server_notification(ServerNotification::RawResponseItemCompleted(notification))
-        .await;
 }
 
 pub(super) async fn handle_token_count_event(

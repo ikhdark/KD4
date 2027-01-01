@@ -156,7 +156,6 @@ impl MessageProcessor {
                     | ClientRequest::ThreadFork { .. }
                     | ClientRequest::ThreadQueueStart { .. }
                     | ClientRequest::ThreadQueueAdd { .. }
-                    | ClientRequest::ThreadShellCommand { .. }
             )
         {
             return Err(JSONRPCErrorError {

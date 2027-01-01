@@ -19,7 +19,6 @@ pub(crate) use codex_conversation::context::PluginInstructions;
 pub(crate) use codex_conversation::context::PromptContextCategory;
 pub(crate) use codex_conversation::context::TaskCapsuleFragment;
 pub(crate) use codex_conversation::context::UserInstructions;
-pub(crate) use codex_conversation::context::UserShellCommand;
 pub(crate) use codex_conversation::context::{desktop_instructions, mcp_catalog_notice, world_state};
 mod turn_aborted;
 pub(crate) use turn_aborted::{TurnAborted, append_replayed_plan, lost_turn_recovery};

@@ -1,8 +1,8 @@
-use super::MAX_QUEUE_BYTES;
 use super::MAX_QUEUE_ENTRIES;
 use super::Queue;
 use super::QueueContent;
 use super::QueueOrigin;
+use super::QueuePatience;
 use super::ReplacementOperation;
 use super::ThreadQueueRequestProcessor;
 use super::model::QUEUE_FULL;
@@ -41,6 +41,7 @@ use crate::request_processors::V2UserInput;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
+use codex_protocol::user_input::MAX_USER_ATTACHMENT_BYTES;
 use std::fs::File;
 
 const SUBMISSION_STARTING: &str =
@@ -56,7 +57,7 @@ impl ThreadQueueRequestProcessor {
         TurnRequestProcessor::validate_queue_input(&params.input)?;
         TurnRequestProcessor::validate_queue_context(&params.additional_context)?;
         let id = parse_thread_id_for_request(&params.thread_id)?;
-        let mut admission = self.lock_for_queue(id).await?;
+        let mut admission = self.lock_for_queue(id, QueuePatience::Request).await?;
         let mut sealed = None;
         let mut prepared_queue = None;
         if params.input.iter().any(|input| matches!(input, V2UserInput::LocalImage { .. })) {
@@ -82,7 +83,7 @@ impl ThreadQueueRequestProcessor {
                 // A failed seal is retained until the locked duplicate check:
                 // a winning retry still owns its original immutable snapshot.
                 sealed = Some(seal_queue_input(params.input.clone()).await);
-                admission = self.lock_for_queue(id).await?;
+                admission = self.lock_for_queue(id, QueuePatience::Request).await?;
             } else {
                 prepared_queue = Some(queue);
             }
@@ -181,7 +182,6 @@ impl ThreadQueueRequestProcessor {
         &self,
         params: ThreadQueueReplaceParams,
     ) -> Result<ThreadQueueReplaceResponse, JSONRPCErrorError> {
-        let omit_echoed_input = params.omit_echoed_input.unwrap_or(false);
         let operation = if let Some(id) = params.operation_id {
             let expected_revision = replacement_operation_revision(&id)?;
             if expected_revision != params.expected_revision {
@@ -209,9 +209,8 @@ impl ThreadQueueRequestProcessor {
                 operation,
             )
             .await?;
-        if omit_echoed_input {
-            queued_submission.input = Vec::new();
-        }
+        // The client has the input. Its rendered images can be large.
+        queued_submission.input = Vec::new();
         Ok(ThreadQueueReplaceResponse {
             queued_submission,
             pending_submissions_superseded: u8::from(changed),
@@ -255,7 +254,7 @@ impl ThreadQueueRequestProcessor {
             .iter()
             .any(|input| matches!(input, V2UserInput::LocalImage { .. }))
         {
-            let admission = self.lock_for_queue(id).await?;
+            let admission = self.lock_for_queue(id, QueuePatience::Request).await?;
             let processor = self.clone();
             let (params, operation, replay) = self.background_tasks
                 .spawn(async move {
@@ -283,7 +282,7 @@ impl ThreadQueueRequestProcessor {
         } else {
             (params, operation, Ok(None))
         };
-        let (guard, publication) = self.lock_for_queue(id).await?;
+        let (guard, publication) = self.lock_for_queue(id, QueuePatience::Request).await?;
         let processor = self.clone();
         self.background_tasks
             .spawn(async move {
@@ -341,11 +340,10 @@ impl ThreadQueueRequestProcessor {
                 None => invalid_request(message),
             });
         }
-        let (index, item) = queue
+        let index = queue
             .submissions
             .iter()
-            .enumerate()
-            .find(|(_, item)| item.id == params.queued_submission_id)
+            .position(|item| item.id == params.queued_submission_id)
             .ok_or_else(|| match expected_revision {
                 Some(_) => replace_error(
                     "submissionNotPending",
@@ -353,19 +351,11 @@ impl ThreadQueueRequestProcessor {
                 ),
                 None => invalid_params(SUBMISSION_NOT_FOUND),
             })?;
-        if let Some(expected_revision) = expected_revision {
-            if item.client_user_message_id.is_some() {
-                return Err(replace_error(
-                    "submissionSupportsSteer",
-                    "replace only supports submissions without a client user message ID",
-                ));
-            }
-            if queue.revision != expected_revision {
-                return Err(replace_error(
-                    "queueRevisionMismatch",
-                    "the queue changed; reload before replacing",
-                ));
-            }
+        if expected_revision.is_some_and(|expected| queue.revision != expected) {
+            return Err(replace_error(
+                "queueRevisionMismatch",
+                "the queue changed; reload before replacing",
+            ));
         }
         Ok(index)
     }
@@ -399,36 +389,61 @@ impl ThreadQueueRequestProcessor {
         &self,
         params: ThreadQueueDeleteParams,
     ) -> Result<ThreadQueueDeleteResponse, JSONRPCErrorError> {
-        let id = parse_thread_id_for_request(&params.thread_id)?;
-        validate_queue_submission_id(&params.queued_submission_id)?;
-        let admission = self.lock_for_queue(id).await?;
+        let ThreadQueueDeleteParams {
+            thread_id,
+            queued_submission_id,
+            queued_submission_ids,
+            expected_revision,
+            wake_next,
+        } = params;
+        let id = parse_thread_id_for_request(&thread_id)?;
+        // A list is a finished decision about the queue. One ID can also be the
+        // first half of an edit or a transfer, which must not start the next entry.
+        let wake_next = queued_submission_ids.is_some()
+            || wake_next == Some(true) && expected_revision.is_some();
+        let targets: Vec<String> = queued_submission_ids
+            .into_iter()
+            .flatten()
+            .chain(queued_submission_id)
+            .collect();
+        if targets.is_empty() {
+            return Err(invalid_params("queuedSubmissionId or queuedSubmissionIds is required"));
+        }
+        for target in &targets {
+            validate_queue_submission_id(target)?;
+        }
+        let admission = self.lock_for_queue(id, QueuePatience::Request).await?;
         let processor = self.clone();
         // Recovery can commit too. Keep durable state, capability bookkeeping
         // and change publication together when the requesting connection closes.
         self.background_tasks
-            .spawn(async move { processor.delete_owned(params, id, admission).await })
+            .spawn(async move {
+                processor.delete_owned(targets, expected_revision, wake_next, id, admission).await
+            })
             .await
             .map_err(queue_error)?
     }
 
     async fn delete_owned(
         &self,
-        params: ThreadQueueDeleteParams,
+        targets: Vec<String>,
+        expected_revision: Option<u64>,
+        wake_next: bool,
         id: ThreadId,
         admission: QueueAdmission,
     ) -> Result<ThreadQueueDeleteResponse, JSONRPCErrorError> {
-        let wake_next = params.wake_next == Some(true) && params.expected_revision.is_some();
         let (deleted, revision) = self
             .mutate_locked(id, admission, None, wake_next, |queue| {
-                require_queue_revision(queue, params.expected_revision)?;
+                require_queue_revision(queue, expected_revision)?;
                 // Only an unguarded steer needs idempotent cleanup.
                 // A guarded delete must actually remove the input before an
                 // editor or transfer can take ownership of it.
-                if params.expected_revision.is_none()
+                if expected_revision.is_none()
+                    && let [target] = targets.as_slice()
                     && queue.accepted.iter().any(|receipt| {
                         receipt.0.steered
                             && receipt.0.steered_revision.is_none()
-                            && receipt.0.queued_submission_id == params.queued_submission_id
+                            && receipt.0.queued_submission_id == *target
                     })
                 {
                     return Ok((true, false));
@@ -436,7 +451,7 @@ impl ThreadQueueRequestProcessor {
                 if queue
                     .pending_start
                     .as_ref()
-                    .is_some_and(|pending| pending.submission_id == params.queued_submission_id)
+                    .is_some_and(|pending| targets.contains(&pending.submission_id))
                 {
                     return Err(invalid_request(
                         SUBMISSION_STARTING,
@@ -445,13 +460,15 @@ impl ThreadQueueRequestProcessor {
                 let before = queue.submissions.len();
                 queue
                     .submissions
-                    .retain(|item| item.id != params.queued_submission_id);
+                    .retain(|item| !targets.contains(&item.id));
                 let deleted = before != queue.submissions.len();
                 Ok((deleted, deleted))
             })
             .await?;
         if revision.is_some() {
-            self.remove_origin(id, &params.queued_submission_id);
+            for target in &targets {
+                self.remove_origin(id, target);
+            }
         }
         Ok(ThreadQueueDeleteResponse { deleted, revision })
     }
@@ -462,7 +479,7 @@ impl ThreadQueueRequestProcessor {
     ) -> Result<ThreadQueueReorderResponse, JSONRPCErrorError> {
         let id = parse_thread_id_for_request(&params.thread_id)?;
         validate_queue_reorder_ids(&params.queued_submission_ids)?;
-        let admission = self.lock_for_queue(id).await?;
+        let admission = self.lock_for_queue(id, QueuePatience::Request).await?;
         let processor = self.clone();
         // Recovery can commit too. Keep durable state, capability bookkeeping
         // and change publication together when the requesting connection closes.
@@ -514,7 +531,7 @@ async fn seal_queue_input(input: Vec<V2UserInput>) -> Result<Vec<V2UserInput>, J
         use codex_protocol::models::ContentItem;
         use std::io::Read;
         let mut sealed = Vec::new();
-        let mut remaining = MAX_QUEUE_BYTES;
+        let mut remaining = MAX_USER_ATTACHMENT_BYTES;
         for item in input {
             if let V2UserInput::LocalImage { path, detail } = item {
                 if path.as_os_str().is_empty() {
@@ -532,7 +549,7 @@ async fn seal_queue_input(input: Vec<V2UserInput>) -> Result<Vec<V2UserInput>, J
                     .read_to_end(&mut bytes)
                     .map_err(queue_error)?;
                 if bytes.len() > remaining {
-                    return Err(invalid_params("queued images exceed their storage limit"));
+                    return Err(invalid_params("queued images exceed the 32 MiB attachment limit"));
                 }
                 remaining -= bytes.len();
                 let prepared = codex_protocol::models::local_image_content_items_with_label_number(
@@ -565,11 +582,6 @@ async fn seal_queue_input(input: Vec<V2UserInput>) -> Result<Vec<V2UserInput>, J
             } else {
                 sealed.push(item);
             }
-        }
-        if serde_json::to_vec(&sealed).map_err(queue_error)?.len() > MAX_QUEUE_BYTES {
-            return Err(invalid_params(
-                "sealed queue input exceeds its storage limit",
-            ));
         }
         Ok(sealed)
     })

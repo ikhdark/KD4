@@ -16,7 +16,6 @@ pub(crate) use self::subscriptions::ResumeSubscriptionFence;
 pub(crate) use self::subscriptions::SubscriptionKind;
 pub(crate) use self::turn_start::DirectTurnStartCancellation;
 pub(crate) use self::turn_start::DirectTurnStartRegistration;
-pub(crate) use self::turn_start::InFlightTaskReference;
 pub(crate) use self::turn_start::PendingDirectTurnStart;
 pub(crate) use self::turn_start::TurnStartClaim;
 
@@ -24,6 +23,7 @@ use self::subscriptions::ThreadEntry;
 use self::turn_index::ThreadTurnIndex;
 use self::turn_start::DirectTurnStarts;
 use self::turn_start::InFlightTurnRequest;
+use self::turn_start::JoinedTurnRequest;
 
 use crate::outgoing_message::ConnectionId;
 use codex_app_server_protocol_types::SortDirection;
@@ -86,7 +86,6 @@ pub(crate) struct ThreadState {
     // only that unfinished turn's metadata, never a second copy of its items.
     pending_turn_summaries: HashMap<String, TurnSummary>,
     pub(crate) listener_cancellation: Option<CancellationToken>,
-    pub(crate) experimental_raw_events: bool,
     pub(crate) listener_generation: u64,
     resume_history_seeded_generation: Option<u64>,
     last_thread_settings: Option<ThreadSettings>,
@@ -674,10 +673,10 @@ struct ThreadStateManagerInner {
     /// Threads whose running turn's end a connection inherited, so that the
     /// stream that replaces it in turn inherits the same.
     inherited_turn_ends: HashMap<ConnectionId, HashSet<ThreadId>>,
-    in_flight_tasks: HashMap<String, InFlightTaskReference>,
     in_flight_turn_starts: HashMap<ThreadId, String>,
     in_flight_client_submissions: HashMap<ThreadId, (String, String, String)>,
     in_flight_turn_requests: HashMap<ThreadId, InFlightTurnRequest>,
+    joined_turn_requests: HashMap<ThreadId, JoinedTurnRequest>,
     turn_start_cancellation: HashMap<ThreadId, tokio_util::sync::CancellationToken>,
 }
 

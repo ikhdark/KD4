@@ -96,10 +96,8 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path) -> Result<()> {
     let elicitation = format!(
         "({{ action: {accept} }} | {{ action: Exclude<McpServerElicitationAction, {accept}>, content?: null }})"
     );
-    // Preserve the existing internal desktop/cloud binding, without making
-    // an omitted serde-default bool mandatory for ordinary clients.
     let thread_start = format!(
-        "{{ {}, /** @internal */ experimentalRawEvents?: boolean }}",
+        "{{ {} }}",
         unsupported("ThreadStartParams", &["ephemeral", "disabledPluginIds"])?,
     );
     let thread_fork = format!("{{ {} }}", unsupported("ThreadForkParams", &["ephemeral"])?);

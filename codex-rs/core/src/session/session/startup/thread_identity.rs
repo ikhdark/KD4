@@ -35,7 +35,7 @@ pub(super) fn resolve_thread_lineage(
         .or_else(|| initial_history.get_resumed_parent_thread_id());
     session_configuration.parent_thread_id = parent_thread_id;
     let thread_id = match initial_history {
-        InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
+        InitialHistory::New | InitialHistory::Forked(_) => {
             ThreadId::default()
         }
         InitialHistory::Resumed(resumed_history) => resumed_history.conversation_id,
@@ -61,7 +61,7 @@ pub(super) fn resolve_session_id(
                 _ => None,
             })
         }
-        InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
+        InitialHistory::New | InitialHistory::Forked(_) => None,
     };
     resumed_session_id.unwrap_or_else(|| {
         if session_source.is_non_root_agent() {

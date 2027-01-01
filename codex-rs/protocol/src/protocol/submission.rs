@@ -176,28 +176,19 @@ pub enum Op {
     /// to generate a summary which will be returned as an AgentMessage event.
     Compact,
 
-    /// Request Codex to drop the last N user turns from in-memory context.
+    /// Request Codex to drop the last N user turns from in-memory context, or
+    /// without a count the expected turn and all later ones.
     ///
     /// This does not attempt to revert local filesystem changes. Clients are
     /// responsible for undoing any edits on disk.
     ThreadRollback {
-        num_turns: u32,
+        num_turns: Option<u32>,
         /// When present, require the rollback boundary to match this instruction turn.
         expected_turn_id: Option<String>,
     },
 
     /// Request to shut down codex instance.
     Shutdown,
-
-    /// Execute a user-initiated one-off shell command (triggered by "!cmd").
-    ///
-    /// The command string is executed using the user's default shell and may
-    /// include shell syntax (pipes, redirects, etc.). Output is streamed via
-    /// `ExecCommand*` events and the UI regains control upon `TurnComplete`.
-    RunUserShellCommand {
-        /// The raw command string after '!'
-        command: String,
-    },
 }
 
 impl From<Vec<UserInput>> for Op {
@@ -229,7 +220,6 @@ impl Op {
             Self::Compact => "compact",
             Self::ThreadRollback { .. } => "thread_rollback",
             Self::Shutdown => "shutdown",
-            Self::RunUserShellCommand { .. } => "run_user_shell_command",
         }
     }
 }

@@ -218,7 +218,7 @@ impl ThreadQueueRequestProcessor {
     }
 
     pub(super) async fn recover_owned(&self, id: ThreadId) -> Result<(), QueueAttemptError> {
-        let _admission = self.lock_for_queue(id).await?;
+        let _admission = self.lock_for_queue(id, super::QueuePatience::Runtime).await?;
         let mut queue = self.load(id).await?;
         self.recover(id, &mut queue).await
     }

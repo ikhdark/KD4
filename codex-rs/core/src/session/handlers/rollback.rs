@@ -6,7 +6,6 @@ use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadRolledBackEvent;
 
 use crate::session::session::Session;
 use super::default_turn_or_report;
@@ -15,10 +14,10 @@ use crate::tasks::TASK_START_GATE_OPEN;
 pub async fn thread_rollback(
     sess: &Arc<Session>,
     sub_id: String,
-    num_turns: u32,
+    num_turns: Option<u32>,
     expected_turn_id: Option<&str>,
 ) {
-    if num_turns == 0 {
+    if num_turns == Some(0) {
         sess.send_event_raw(Event {
             id: sub_id,
             msg: EventMsg::Error(ErrorEvent {
@@ -56,29 +55,31 @@ pub async fn thread_rollback(
     else {
         return;
     };
-    let rollback_event = ThreadRolledBackEvent { num_turns };
-    if let Err(err) = sess
+    let committed = sess
         .commit_rollback_history(
             &turn_context,
-            rollback_event.clone(),
+            num_turns,
             expected_turn_id,
             task_start_permit,
         )
-        .await
-    {
-        sess.send_event_raw(Event {
-            id: turn_context.sub_id.clone(),
-            msg: EventMsg::Error(ErrorEvent {
-                message: format!(
-                    "failed to commit rollback marker; no rollback success was published: {err}"
-                ),
-                replay_disposition: None,
-                codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
-            }),
-        })
         .await;
-        return;
-    }
+    let rollback_event = match committed {
+        Ok(event) => event,
+        Err(err) => {
+            sess.send_event_raw(Event {
+                id: turn_context.sub_id.clone(),
+                msg: EventMsg::Error(ErrorEvent {
+                    message: format!(
+                        "failed to commit rollback marker; no rollback success was published: {err}"
+                    ),
+                    replay_disposition: None,
+                    codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
+                }),
+            })
+            .await;
+            return;
+        }
+    };
     sess.deliver_event_raw(Event {
         id: turn_context.sub_id.clone(),
         msg: EventMsg::ThreadRolledBack(rollback_event),

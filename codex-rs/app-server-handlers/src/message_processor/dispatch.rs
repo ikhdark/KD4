@@ -321,8 +321,7 @@ impl MessageProcessor {
                             },
                             turn_start_cancellation,
                         )
-                        .await
-                        .map(|response| Some(response.into())),
+                        .await,
                     ClientRequest::ThreadList { params, .. } => self
                         .thread_processor
                         .thread_list(params, mobile_observation_id.as_deref())
@@ -377,11 +376,6 @@ impl MessageProcessor {
                     ClientRequest::ThreadItemsList { params, .. } => self
                         .thread_processor
                         .thread_items_list(params)
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::ThreadShellCommand { params, .. } => self
-                        .thread_processor
-                        .thread_shell_command(&request_id, params)
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::GetConversationSummary { params, .. } => self

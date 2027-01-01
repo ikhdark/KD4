@@ -148,10 +148,9 @@ mod invariants;
 mod plan_store;
 pub mod retry;
 mod state;
-pub use state::additional_context_rendered_bytes;
+pub use state::validate_application_context;
 mod task_disposition;
 mod tasks;
-mod user_shell_command;
 
 pub use attestation::AttestationContext;
 pub use attestation::AttestationProvider;

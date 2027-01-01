@@ -26,21 +26,22 @@ pub(super) fn is_home_bookkeeping(
         return Ok(false);
     };
     // These directories are reserved for ownership, not export or recovery.
-    // In particular, never walk or remove persistent per-thread lock files.
-    let lock_directory = matches!(name, "thread-writer-locks" | "thread-queue-locks");
+    // In particular, never walk or remove persistent per-thread lock files or the
+    // queued input that its queue owns.
+    let owned_directory = matches!(name, "thread-writer-locks" | "thread-queue-locks" | "thread-queue-files");
     if !kind.is_symlink() {
-        return Ok(lock_directory && kind.is_dir());
+        return Ok(owned_directory && kind.is_dir());
     }
     // A regular file with a configuration name is scanned like any other. Only
     // recognized bookkeeping redirects may bypass the direct-path check; a
     // wrong-kind target can still be an export tree or a loose rollout.
     let config = matches!(name, "config.toml" | "auth.json" | ".env" | POLICY_FILE);
     let database = home_database_kind(name);
-    if !lock_directory && !config && database.is_none() {
+    if !owned_directory && !config && database.is_none() {
         return Ok(false);
     }
     match fs::metadata(path) {
-        Ok(target) if lock_directory => Ok(target.is_dir()),
+        Ok(target) if owned_directory => Ok(target.is_dir()),
         Ok(target) if config && target.is_file() => {
             is_non_reference_config_redirect(&fs::canonicalize(path)?, budget)
         }

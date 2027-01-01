@@ -126,7 +126,6 @@ impl PendingThreadUnloads {
         thread_state_manager: &ThreadStateManager,
         thread_id: ThreadId,
         connection_id: ConnectionId,
-        raw_events_enabled: bool,
         kind: SubscriptionKind,
     ) -> ThreadConnectionAdmission<Arc<Mutex<ThreadState>>> {
         let gate = self.admission_gate(thread_id);
@@ -137,7 +136,7 @@ impl PendingThreadUnloads {
             return ThreadConnectionAdmission::ThreadClosing;
         }
         let thread_state = thread_state_manager
-            .try_ensure_connection_subscribed(thread_id, connection_id, raw_events_enabled, kind)
+            .try_ensure_connection_subscribed(thread_id, connection_id, kind)
             .await;
         match thread_state {
             Some(thread_state) => ThreadConnectionAdmission::Admitted(thread_state),

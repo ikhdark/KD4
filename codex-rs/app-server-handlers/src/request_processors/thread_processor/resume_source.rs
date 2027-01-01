@@ -110,7 +110,7 @@ pub(super) fn prepare_resume_response_history(
                 prepared_initial_turns_page,
             ))
         }
-        history @ (InitialHistory::New | InitialHistory::Cleared) => {
+        history @ (InitialHistory::New) => {
             let response_history = history.clone();
             Ok((
                 history,
@@ -434,7 +434,7 @@ impl ThreadRequestProcessor {
                 Ok(thread)
             }
             ResumeResponseHistory::Resumed(
-                InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_),
+                InitialHistory::New | InitialHistory::Forked(_),
             ) => Err(format!(
                 "failed to build resume response for thread {thread_id}: initial history missing"
             )),

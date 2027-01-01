@@ -1,5 +1,5 @@
 use super::*;
-use crate::rollout::instruction_turns::rollback_target_turn_id;
+use crate::rollout::instruction_turns::turns_to_roll_back;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use std::sync::atomic::AtomicBool;
@@ -62,10 +62,10 @@ impl Session {
     pub(crate) async fn commit_rollback_history(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
-        rollback: ThreadRolledBackEvent,
+        num_turns: Option<u32>,
         expected_turn_id: Option<&str>,
         task_start_permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<ThreadRolledBackEvent> {
         // Fence retained input and mail commits as well as new turn starts.
         // Validate the exact prefix that will be replayed, before appending anything.
         let commit_permit = Arc::clone(&self.durable_history_commit_gate)
@@ -84,15 +84,15 @@ impl Session {
             })?
             .items;
         codex_rollout::ensure_rollout_source_integrity(&replay_items)?;
-        if let Some(expected) = expected_turn_id
-            && (expected.is_empty()
-                || rollback_target_turn_id(&replay_items, rollback.num_turns) != Some(expected))
-        {
-            return Err(std::io::Error::other(
-                "Cannot confirm expectedTurnId at the rollback boundary. Refresh the thread before retrying.",
-            ));
-        }
-        let rollback_msg = EventMsg::ThreadRolledBack(rollback);
+        let num_turns = match expected_turn_id {
+            Some(expected) => turns_to_roll_back(&replay_items, expected, num_turns)
+                .ok_or_else(|| std::io::Error::other(
+                    "Cannot confirm expectedTurnId at the rollback boundary. Refresh the thread before retrying.",
+                ))?,
+            None => num_turns.unwrap_or(1),
+        };
+        let rollback = ThreadRolledBackEvent { num_turns };
+        let rollback_msg = EventMsg::ThreadRolledBack(rollback.clone());
         replay_items.push(RolloutItem::EventMsg(rollback_msg.clone()));
 
         let session = Arc::clone(self);
@@ -126,7 +126,7 @@ impl Session {
             if let Some(event) = token_count {
                 session.send_token_count(turn_context.as_ref(), event).await;
             }
-            Ok(())
+            Ok(rollback)
         }).await.map_err(std::io::Error::other)?
     }
 

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 pub use desktop_receipt::DESKTOP_CLIENT_NAME;
+pub use desktop_receipt::is_desktop_client;
 pub use desktop_receipt::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
 pub use desktop_receipt::DESKTOP_RUNTIME_RECEIPT_VERSION;
 pub use desktop_receipt::DesktopNativeDiagnostics;

@@ -77,23 +77,39 @@ pub(crate) fn user_message_positions_in_rollout(items: &[RolloutItem]) -> Vec<us
     PriorUserTurnTracker::from_rollout(items).turn.user_turn_positions
 }
 
-/// Use the surviving instruction ledger, not the visible user-message projection.
-/// A gap can hide an intervening turn or rollback, so never attest a target across it.
-pub(crate) fn rollback_target_turn_id(items: &[RolloutItem], num_turns: u32) -> Option<&str> {
-    if items.iter().flat_map(notices).next().is_some() {
+/// How many instruction turns a rollback drops so that `turn_id` is the oldest of
+/// them, or `None` if it is not there or not at the `requested` distance. Uses the
+/// surviving instruction ledger, not the visible user-message projection. A gap can
+/// hide an intervening turn or rollback, so never attest a target across it.
+pub(crate) fn turns_to_roll_back(
+    items: &[RolloutItem],
+    turn_id: &str,
+    requested: Option<u32>,
+) -> Option<u32> {
+    if turn_id.is_empty() || items.iter().flat_map(notices).next().is_some() {
         return None;
     }
     let tracker = PriorUserTurnTracker::from_rollout(items);
     let positions = &tracker.turn.rollback_turn_positions;
-    let index = positions.len().checked_sub(usize::try_from(num_turns).ok()?)?;
-    let start = *positions.get(index)?;
-    let owner = tracker.implicit_turn_owners.get(&start).copied().unwrap_or(start);
-    match items.get(owner)? {
-        RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => Some(&event.turn_id),
-        RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => Some(&event.turn_id),
-        RolloutItem::ResponseItem(item) => item.turn_id(),
-        _ => None,
-    }
+    let owned_by_turn = |start: &usize| {
+        let owner = tracker.implicit_turn_owners.get(start).unwrap_or(start);
+        let owner_id = match items.get(*owner) {
+            Some(RolloutItem::EventMsg(EventMsg::TurnStarted(event))) => Some(event.turn_id.as_str()),
+            Some(RolloutItem::EventMsg(EventMsg::ItemCompleted(event))) => Some(event.turn_id.as_str()),
+            Some(RolloutItem::ResponseItem(item)) => item.turn_id(),
+            _ => None,
+        };
+        owner_id == Some(turn_id)
+    };
+    let oldest = match requested {
+        Some(count) => {
+            let index = positions.len().checked_sub(usize::try_from(count).ok()?)?;
+            positions.get(index).filter(|start| owned_by_turn(start))?;
+            index
+        }
+        None => positions.iter().position(owned_by_turn)?,
+    };
+    u32::try_from(positions.len() - oldest).ok()
 }
 
 #[derive(Default)]

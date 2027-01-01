@@ -149,7 +149,7 @@ impl Session {
         };
         let last_token_info = startup_rollout_facts.last_token_info;
         match conversation_history {
-            InitialHistory::New | InitialHistory::Cleared => {
+            InitialHistory::New => {
                 // Defer initial context insertion until the first real turn starts so
                 // turn/start overrides can be merged before we write model-visible context.
                 self.set_previous_turn_settings(/*previous_turn_settings*/ None)

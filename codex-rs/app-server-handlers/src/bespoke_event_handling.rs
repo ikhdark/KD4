@@ -44,7 +44,6 @@ use self::turn_error::report_stream_error;
 use self::turn_events::handle_token_count_event;
 use self::turn_events::handle_turn_diff;
 use self::turn_events::handle_turn_plan_update;
-use self::turn_events::maybe_emit_raw_response_item_completed;
 use self::turn_start::announce_turn_started;
 use self::user_input::request_user_input;
 
@@ -270,15 +269,6 @@ pub(crate) async fn apply_bespoke_event_handling(
         }
         EventMsg::HookCompleted(event) => {
             publish_hook_completed(event, event_turn_id, conversation_id, &outgoing).await;
-        }
-        EventMsg::RawResponseItem(raw_response_item_event) => {
-            maybe_emit_raw_response_item_completed(
-                conversation_id,
-                &event_turn_id,
-                raw_response_item_event.item,
-                &outgoing,
-            )
-            .await;
         }
         EventMsg::ExecCommandOutputDelta(exec_command_output_delta_event) => {
             if let Some(notification) =
