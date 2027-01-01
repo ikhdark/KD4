@@ -44,15 +44,15 @@ streamStdin?: boolean,
  * Stream stdout/stderr via `command/exec/outputDelta` notifications.
  *
  * Streamed bytes are not duplicated into the final response and require a
- * client-supplied `processId`. Do not suppress these notifications:
- * filtered deltas are not replayed in the final response.
+ * client-supplied `processId`. A client that opted out of these
+ * notifications gets the output in the final response instead.
  */
 streamStdoutStderr?: boolean,
 /**
  * Optional per-stream stdout/stderr capture cap in bytes.
  *
- * When omitted, the server default applies. Cannot be combined with
- * `disableOutputCap`.
+ * When omitted, the server default limits what was not yet sent to the client.
+ * Cannot be combined with `disableOutputCap`.
  */
 outputBytesCap?: number | null,
 /**
@@ -71,8 +71,8 @@ disableTimeout?: boolean,
 /**
  * Optional timeout in milliseconds.
  *
- * When omitted, the server default applies. Cannot be combined with
- * `disableTimeout`.
+ * When omitted, a command with a client-supplied `processId` has no time limit, and
+ * any other command has the server default. Cannot be combined with `disableTimeout`.
  */
 timeoutMs?: number | null,
 /**

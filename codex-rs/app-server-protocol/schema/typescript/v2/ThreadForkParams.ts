@@ -42,7 +42,7 @@ permissions?: string | null, config?: { [key in string]: JsonValue } | null, bas
 threadSource?: ThreadSource | null,
 /**
  * When true, return only thread metadata and live fork state without
- * populating `thread.turns`. This is useful when the client plans to call
- * `thread/turns/list` immediately after forking.
+ * populating `thread.turns`, which `thread/turns/list` pages. Desktop leaves
+ * it out for a temporary fork, because it shows the turns of the answer.
  */
 excludeTurns?: boolean, } & { ephemeral?: false | null } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

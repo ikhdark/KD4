@@ -1,5 +1,79 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AbsolutePathBuf": {
+      "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
+      "type": "string"
+    },
+    "PathUri": {
+      "type": "string"
+    },
+    "ThreadBackgroundTerminal": {
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AbsolutePathBuf"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Host-native cwd, present when the terminal cwd can be represented on the app-server host."
+            },
+            {
+              "not": {
+                "not": {
+                  "pattern": "^\\\\\\\\\\?\\\\"
+                },
+                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2})(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)",
+                "type": "string"
+              },
+              "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
+            }
+          ]
+        },
+        "cwdUri": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PathUri"
+            }
+          ],
+          "description": "Authoritative environment-native cwd for the terminal."
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "processId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "cwdUri",
+        "itemId",
+        "processId"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "stillRunning": {
+      "description": "The terminals that still run after the request, because they did not stop or started meanwhile. Absent on older peers.",
+      "items": {
+        "$ref": "#/definitions/ThreadBackgroundTerminal"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
   "title": "ThreadBackgroundTerminalsCleanResponse",
   "type": "object"
 }

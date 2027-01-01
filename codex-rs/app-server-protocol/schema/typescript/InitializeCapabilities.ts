@@ -7,7 +7,7 @@
  */
 export type InitializeCapabilities = {
 /**
- * Opt into receiving experimental API methods and fields.
+ * Ignored: every client may use the whole API.
  */
 experimentalApi?: boolean,
 /**
@@ -18,11 +18,6 @@ requestAttestation?: boolean,
  * Allow downstream MCP servers to request OpenAI extended form elicitations.
  */
 mcpServerOpenaiFormElicitation?: boolean,
-/**
- * Opt into settled before/after file bodies (`effects`) on completed
- * `fileChange` items. They repeat whole files and are omitted otherwise.
- */
-fileChangeEffects?: boolean,
 /**
  * Opt into a replacement connection when the server retires this stdio
  * connection because its input or output backlog cannot be admitted. The

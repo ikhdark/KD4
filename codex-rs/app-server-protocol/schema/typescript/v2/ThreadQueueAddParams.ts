@@ -8,7 +8,7 @@ export type ThreadQueueAddParams = { threadId: string,
 /**
  * Must contain usable input. Instructions are limited to 1,048,576 characters.
  * Local-path attachments allow up to 32 MiB total, subject to locator and transport limits.
- * The durable queue holds at most 100 entries and 16 MiB of serialized state, including sealed local images.
+ * The durable queue holds at most 100 entries and 16 MiB of messages, not counting images and attached files.
  */
 input: Array<SubmittedUserInput>,
 /**

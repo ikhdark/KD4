@@ -45,7 +45,7 @@
           "type": "null"
         }
       ],
-      "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; the server returns an error if that listing cannot fit."
+      "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; if that listing cannot fit, the server returns an error whose data reason is `directoryListingTooLarge`."
     },
     "path": {
       "allOf": [

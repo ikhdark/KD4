@@ -4,12 +4,11 @@
 
 export type PermissionProfileListParams = {
 /**
- * Opaque pagination cursor returned by a previous call.
+ * Accepted and ignored: one answer holds every profile.
  */
 cursor?: string | null,
 /**
- * Page size. Omitted or null means 100, zero means one, and larger values
- * are capped at 1,000. Follow `nextCursor` for additional pages.
+ * Accepted and ignored: one answer holds every profile.
  */
 limit?: number | null,
 /**

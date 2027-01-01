@@ -13,4 +13,4 @@ cwd?: AbsolutePathBuf,
 /**
  * Authoritative environment-native cwd for the terminal.
  */
-cwdUri: PathUri, osPid: number | null, cpuPercent: number | null, rssKb: number | null, };
+cwdUri: PathUri, };

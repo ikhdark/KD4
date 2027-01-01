@@ -32,7 +32,7 @@
       ]
     },
     "recursive": {
-      "description": "Required for directory copies; ignored for file copies.",
+      "description": "Ignored: a directory is always copied with its contents. Older clients still send it.",
       "type": "boolean"
     },
     "sourcePath": {

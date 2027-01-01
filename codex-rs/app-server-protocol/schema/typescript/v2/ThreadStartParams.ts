@@ -6,7 +6,6 @@ import type { Personality } from "../Personality";
 import type { JsonValue } from "../serde_json/JsonValue";
 import type { AskForApproval } from "./AskForApproval";
 import type { ThreadSource } from "./ThreadSource";
-import type { ThreadStartSource } from "./ThreadStartSource";
 
 export type ThreadStartParams = {model?: string | null, serviceTier?: string | null | null, cwd?: string | null,
 /**
@@ -16,8 +15,8 @@ runtimeWorkspaceRoots?: Array<AbsolutePathBuf> | null, approvalPolicy?: AskForAp
 /**
  * Named profile id for this thread.
  */
-permissions?: string | null, config?: { [key in string]: JsonValue } | null, serviceName?: string | null, baseInstructions?: string | null, developerInstructions?: string | null, personality?: Personality | null, sessionStartSource?: ThreadStartSource | null,
+permissions?: string | null, config?: { [key in string]: JsonValue } | null, serviceName?: string | null, baseInstructions?: string | null, developerInstructions?: string | null, personality?: Personality | null,
 /**
  * Optional client-supplied analytics source classification for this thread.
  */
-threadSource?: ThreadSource | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };
+threadSource?: ThreadSource | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

@@ -75,7 +75,7 @@ fn followup_refusal(attempt: TypedFollowupAttempt, reason: &str) -> FunctionCall
 const CORRECTION_FOR_CURRENT_ATTEMPT: &str =
     "The task has a newer active attempt. If the message still fits it, pass details.current_call unchanged to followup_task.";
 const LOOK_UP_ACTIVE_ATTEMPT: &str =
-    "details.current_task_recovery shows which attempt is active now, if any. Without one a correction needs agent_control/amend first.";
+    "details.current_task_recovery shows which attempt is active now, if any. Without one, followup_task with target alone starts the correction.";
 
 /// A correction for an ended attempt can be wrong for the next one, so the sender decides.
 async fn refuse_ended_attempt(

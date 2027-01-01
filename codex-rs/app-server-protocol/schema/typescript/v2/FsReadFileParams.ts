@@ -14,7 +14,7 @@ export type FsReadFileParams = {
 path: AbsolutePathBuf,
 /**
  * Refuse a file above this many bytes without returning partial data.
- * Defaults to 32 MiB over remote control and 10 MiB otherwise. Zero permits only empty files.
+ * Defaults to 32 MiB, the maximum. Zero permits only empty files.
  * A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.
  */
 maxBytes?: number | null, };

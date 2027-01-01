@@ -403,30 +403,6 @@
             },
             "method": {
               "enum": [
-                "thread/shellCommand"
-              ],
-              "title": "Thread/shellCommandRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ThreadShellCommandParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Thread/shellCommandRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
                 "thread/backgroundTerminals/clean"
               ],
               "title": "Thread/backgroundTerminals/cleanRequestMethod",
@@ -1244,102 +1220,6 @@
             },
             "method": {
               "enum": [
-                "plugin/share/save"
-              ],
-              "title": "Plugin/share/saveRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/PluginShareSaveParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Plugin/share/saveRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "plugin/share/updateTargets"
-              ],
-              "title": "Plugin/share/updateTargetsRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/PluginShareUpdateTargetsParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Plugin/share/updateTargetsRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "plugin/share/list"
-              ],
-              "title": "Plugin/share/listRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/PluginShareListParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Plugin/share/listRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "plugin/share/delete"
-              ],
-              "title": "Plugin/share/deleteRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/PluginShareDeleteParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Plugin/share/deleteRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
                 "app/read"
               ],
               "title": "App/readRequestMethod",
@@ -1355,30 +1235,6 @@
             "params"
           ],
           "title": "App/readRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "app/installed"
-              ],
-              "title": "App/installedRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/AppsInstalledParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "App/installedRequest",
           "type": "object"
         },
         {
@@ -1844,30 +1700,6 @@
             },
             "method": {
               "enum": [
-                "modelProvider/capabilities/read"
-              ],
-              "title": "ModelProvider/capabilities/readRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ModelProviderCapabilitiesReadParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "ModelProvider/capabilities/readRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
                 "experimentalFeature/list"
               ],
               "title": "ExperimentalFeature/listRequestMethod",
@@ -1907,30 +1739,6 @@
             "params"
           ],
           "title": "PermissionProfile/listRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "experimentalFeature/enablement/set"
-              ],
-              "title": "ExperimentalFeature/enablement/setRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/v2/ExperimentalFeatureEnablementSetParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "ExperimentalFeature/enablement/setRequest",
           "type": "object"
         },
         {
@@ -2202,37 +2010,6 @@
           "type": "object"
         },
         {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "account/usage/read"
-              ],
-              "title": "Account/usage/readRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "anyOf": [
-                {
-                  "type": "null"
-                },
-                {
-                  "maxProperties": 0,
-                  "type": "object"
-                }
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "method"
-          ],
-          "title": "Account/usage/readRequest",
-          "type": "object"
-        },
-        {
           "description": "Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.",
           "properties": {
             "id": {
@@ -2432,30 +2209,6 @@
             "params"
           ],
           "title": "Account/readRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/v2/RequestId"
-            },
-            "method": {
-              "enum": [
-                "fuzzyFileSearch"
-              ],
-              "title": "FuzzyFileSearchRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/FuzzyFileSearchParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "FuzzyFileSearchRequest",
           "type": "object"
         },
         {
@@ -2889,33 +2642,6 @@
       ],
       "type": "string"
     },
-    "FuzzyFileSearchParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "cancellationToken": {
-          "description": "Cancels the previous request with this value on the same connection.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "query": {
-          "type": "string"
-        },
-        "roots": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "query",
-        "roots"
-      ],
-      "title": "FuzzyFileSearchParams",
-      "type": "object"
-    },
     "FuzzyFileSearchResponse": {
       "not": {
         "anyOf": [
@@ -3253,11 +2979,7 @@
       "properties": {
         "experimentalApi": {
           "default": false,
-          "description": "Opt into receiving experimental API methods and fields.",
-          "type": "boolean"
-        },
-        "fileChangeEffects": {
-          "description": "Opt into settled before/after file bodies (`effects`) on completed `fileChange` items. They repeat whole files and are omitted otherwise.",
+          "description": "Ignored: every client may use the whole API.",
           "type": "boolean"
         },
         "mcpServerOpenaiFormElicitation": {
@@ -5756,19 +5478,9 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "description": "Params sent with a request_user_input event.",
       "properties": {
-        "autoResolutionMs": {
-          "default": null,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "isBlocking": {
           "default": false,
-          "description": "Keep the prompt open without auto-resolution until the user responds or cancels.",
+          "description": "Keep the prompt open until the user responds or cancels.",
           "type": "boolean"
         },
         "itemId": {
@@ -6006,75 +5718,6 @@
           "us_cr"
         ],
         "type": "string"
-      },
-      "AccountTokenUsageDailyBucket": {
-        "properties": {
-          "startDate": {
-            "type": "string"
-          },
-          "tokens": {
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "startDate",
-          "tokens"
-        ],
-        "type": "object"
-      },
-      "AccountTokenUsageSummary": {
-        "properties": {
-          "currentStreakDays": {
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "lifetimeTokens": {
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "longestRunningTurnSec": {
-            "description": "Historical maximum, not a typical latency or a timing breakdown.",
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "longestStreakDays": {
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "peakDailyTokens": {
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
       },
       "AccountUpdatedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -6350,42 +5993,6 @@
         ],
         "type": "string"
       },
-      "AppsInstalledParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Without authentication or with workspace plugins disabled, returns no apps. Otherwise both reads and refreshes fail: no supported KD4 connector runtime publishes an installed-app snapshot. Use `app/read` for directory metadata.",
-        "properties": {
-          "forceRefresh": {
-            "description": "Request a live refresh before reading. A missing runtime is an error, not an empty set.",
-            "type": "boolean"
-          },
-          "threadId": {
-            "description": "Optional loaded thread id used to evaluate effective app configuration.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "title": "AppsInstalledParams",
-        "type": "object"
-      },
-      "AppsInstalledResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Installed connectors, empty when unauthenticated or workspace plugins are disabled. A missing runtime snapshot for an enabled workspace is an RPC error.",
-        "properties": {
-          "apps": {
-            "items": {
-              "$ref": "#/definitions/v2/InstalledApp"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "apps"
-        ],
-        "title": "AppsInstalledResponse",
-        "type": "object"
-      },
       "AppsReadParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -6482,25 +6089,6 @@
             "description": "ChatGPT OAuth managed by Codex (tokens persisted and refreshed by Codex).",
             "enum": [
               "chatgpt"
-            ],
-            "type": "string"
-          }
-        ]
-      },
-      "AutoCompactTokenLimitScope": {
-        "description": "Selects which part of the active context is charged against the model's auto-compaction limit.",
-        "oneOf": [
-          {
-            "description": "Count the full active context against the limit.",
-            "enum": [
-              "total"
-            ],
-            "type": "string"
-          },
-          {
-            "description": "Count sampled output and later growth after the carried window prefix.",
-            "enum": [
-              "body_after_prefix"
             ],
             "type": "string"
           }
@@ -7417,7 +7005,7 @@
             ]
           },
           "outputBytesCap": {
-            "description": "Optional per-stream stdout/stderr capture cap in bytes.\n\nWhen omitted, the server default applies. Cannot be combined with `disableOutputCap`.",
+            "description": "Optional per-stream stdout/stderr capture cap in bytes.\n\nWhen omitted, the server default limits what was not yet sent to the client. Cannot be combined with `disableOutputCap`.",
             "format": "uint",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -7463,11 +7051,11 @@
             "type": "boolean"
           },
           "streamStdoutStderr": {
-            "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. Do not suppress these notifications: filtered deltas are not replayed in the final response.",
+            "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. A client that opted out of these notifications gets the output in the final response instead.",
             "type": "boolean"
           },
           "timeoutMs": {
-            "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Cannot be combined with `disableTimeout`.",
+            "description": "Optional timeout in milliseconds.\n\nWhen omitted, a command with a client-supplied `processId` has no time limit, and any other command has the server default. Cannot be combined with `disableTimeout`.",
             "format": "int64",
             "maximum": 9223372036854775807,
             "minimum": 0.0,
@@ -7903,16 +7491,6 @@
             "type": [
               "string",
               "null"
-            ]
-          },
-          "model_auto_compact_token_limit_scope": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AutoCompactTokenLimitScope"
-              },
-              {
-                "type": "null"
-              }
             ]
           },
           "model_reasoning_effort": {
@@ -8918,40 +8496,6 @@
         ],
         "type": "string"
       },
-      "ExperimentalFeatureEnablementSetParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "enablement": {
-            "additionalProperties": {
-              "type": "boolean"
-            },
-            "description": "Process-wide runtime feature enablement keyed by canonical feature name.\n\nOnly `auth_elicitation` is currently supported. Other keys are ignored. Omitted features are left unchanged. Send an empty map for a no-op.",
-            "type": "object"
-          }
-        },
-        "required": [
-          "enablement"
-        ],
-        "title": "ExperimentalFeatureEnablementSetParams",
-        "type": "object"
-      },
-      "ExperimentalFeatureEnablementSetResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "enablement": {
-            "additionalProperties": {
-              "type": "boolean"
-            },
-            "description": "Feature enablement entries updated by this request.",
-            "type": "object"
-          }
-        },
-        "required": [
-          "enablement"
-        ],
-        "title": "ExperimentalFeatureEnablementSetResponse",
-        "type": "object"
-      },
       "ExperimentalFeatureListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -9186,7 +8730,7 @@
             ]
           },
           "recursive": {
-            "description": "Required for directory copies; ignored for file copies.",
+            "description": "Ignored: a directory is always copied with its contents. Older clients still send it.",
             "type": "boolean"
           },
           "sourcePath": {
@@ -9439,7 +8983,7 @@
                 "type": "null"
               }
             ],
-            "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; the server returns an error if that listing cannot fit."
+            "description": "Options for a lexicographic page. Omit or set to null for a complete bounded listing; if that listing cannot fit, the server returns an error whose data reason is `directoryListingTooLarge`."
           },
           "path": {
             "allOf": [
@@ -9506,7 +9050,7 @@
         "description": "Read an entire file of up to 32 MiB from the host filesystem. Use `fs/readFileRange` when only part of a file is needed.",
         "properties": {
           "maxBytes": {
-            "description": "Refuse a file above this many bytes without returning partial data. Defaults to 32 MiB over remote control and 10 MiB otherwise. Zero permits only empty files. A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.",
+            "description": "Refuse a file above this many bytes without returning partial data. Defaults to 32 MiB, the maximum. Zero permits only empty files. A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.",
             "format": "uint",
             "maximum": 33554432.0,
             "minimum": 0,
@@ -10033,33 +9577,6 @@
           }
         },
         "title": "GetAccountResponse",
-        "type": "object"
-      },
-      "GetAccountTokenUsageResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "dailyUsageBuckets": {
-            "items": {
-              "$ref": "#/definitions/v2/AccountTokenUsageDailyBucket"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "summary": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/AccountTokenUsageSummary"
-              }
-            ],
-            "description": "Aggregate account statistics, not request-level input, cached input, or output usage."
-          }
-        },
-        "required": [
-          "summary"
-        ],
-        "title": "GetAccountTokenUsageResponse",
         "type": "object"
       },
       "GitInfo": {
@@ -10954,55 +10471,6 @@
             "type": "string"
           }
         ]
-      },
-      "InstalledApp": {
-        "description": "Installed connector runtime state.",
-        "if": {
-          "properties": {
-            "callable": {
-              "const": true
-            }
-          },
-          "required": [
-            "callable"
-          ]
-        },
-        "properties": {
-          "callable": {
-            "description": "Whether the app is enabled and has a model-visible, allowed tool in the live snapshot.",
-            "type": "boolean"
-          },
-          "enabled": {
-            "description": "Effective enabled state after applying global, workspace, local, and managed policy.",
-            "type": "boolean"
-          },
-          "id": {
-            "type": "string"
-          },
-          "runtimeName": {
-            "description": "Name carried by the runtime tool catalog, if available. See `app/read` for directory metadata.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "callable",
-          "enabled",
-          "id"
-        ],
-        "then": {
-          "properties": {
-            "enabled": {
-              "const": true
-            }
-          },
-          "required": [
-            "enabled"
-          ]
-        },
-        "type": "object"
       },
       "InternalChatMessageMetadataPassthrough": {
         "description": "Internal Responses API passthrough metadata copied into underlying chat messages.\n\nResponses API strongly types this payload. Do not modify it without first getting API approval and making the corresponding Responses API change.",
@@ -13048,28 +12516,6 @@
         "title": "ModelListResponse",
         "type": "object"
       },
-      "ModelProviderCapabilitiesReadParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "ModelProviderCapabilitiesReadParams",
-        "type": "object"
-      },
-      "ModelProviderCapabilitiesReadResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "imageGeneration": {
-            "type": "boolean"
-          },
-          "webSearch": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "imageGeneration",
-          "webSearch"
-        ],
-        "title": "ModelProviderCapabilitiesReadResponse",
-        "type": "object"
-      },
       "ModelSafetyBufferingUpdatedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -13393,7 +12839,7 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "cursor": {
-            "description": "Opaque pagination cursor returned by a previous call.",
+            "description": "Accepted and ignored: one answer holds every profile.",
             "type": [
               "string",
               "null"
@@ -13407,7 +12853,7 @@
             ]
           },
           "limit": {
-            "description": "Page size. Omitted or null means 100, zero means one, and larger values are capped at 1,000. Follow `nextCursor` for additional pages.",
+            "description": "Accepted and ignored: one answer holds every profile.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -14238,26 +13684,6 @@
         ],
         "type": "object"
       },
-      "PluginShareDeleteParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "remotePluginId": {
-            "minLength": 1,
-            "pattern": "^[A-Za-z0-9_~-]+$",
-            "type": "string"
-          }
-        },
-        "required": [
-          "remotePluginId"
-        ],
-        "title": "PluginShareDeleteParams",
-        "type": "object"
-      },
-      "PluginShareDeleteResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "PluginShareDeleteResponse",
-        "type": "object"
-      },
       "PluginShareDiscoverability": {
         "enum": [
           "LISTED",
@@ -14265,82 +13691,6 @@
           "PRIVATE"
         ],
         "type": "string"
-      },
-      "PluginShareListItem": {
-        "properties": {
-          "localPluginPath": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "plugin": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/PluginSummary"
-              }
-            ],
-            "if": {
-              "properties": {
-                "source": {
-                  "properties": {
-                    "type": {
-                      "enum": [
-                        "remote"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "type"
-                  ]
-                }
-              },
-              "required": [
-                "source"
-              ]
-            },
-            "then": {
-              "properties": {
-                "remotePluginId": {
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "remotePluginId"
-              ]
-            }
-          }
-        },
-        "required": [
-          "plugin"
-        ],
-        "type": "object"
-      },
-      "PluginShareListParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "PluginShareListParams",
-        "type": "object"
-      },
-      "PluginShareListResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "data": {
-            "items": {
-              "$ref": "#/definitions/v2/PluginShareListItem"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "data"
-        ],
-        "title": "PluginShareListResponse",
-        "type": "object"
       },
       "PluginSharePrincipal": {
         "properties": {
@@ -14380,188 +13730,6 @@
           "workspace"
         ],
         "type": "string"
-      },
-      "PluginShareSaveParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "if": {
-          "properties": {
-            "remotePluginId": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "remotePluginId"
-          ]
-        },
-        "properties": {
-          "discoverability": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/PluginShareUpdateDiscoverability"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "On creation, omit or pass null to leave visibility to the service default. On republishing, omit or pass null to leave visibility unchanged; other values are rejected."
-          },
-          "pluginPath": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
-              },
-              {
-                "pattern": "^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+)"
-              }
-            ]
-          },
-          "remotePluginId": {
-            "description": "Omit or pass null to create a share; supply the remote ID to republish its contents.",
-            "minLength": 1,
-            "pattern": "^[A-Za-z0-9_~-]+$",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "shareTargets": {
-            "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
-            "items": {
-              "$ref": "#/definitions/v2/PluginShareTarget"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "pluginPath"
-        ],
-        "then": {
-          "properties": {
-            "discoverability": {
-              "type": "null"
-            },
-            "shareTargets": {
-              "type": "null"
-            }
-          }
-        },
-        "title": "PluginShareSaveParams",
-        "type": "object"
-      },
-      "PluginShareSaveResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "remotePluginId": {
-            "type": "string"
-          },
-          "shareUrl": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "remotePluginId",
-          "shareUrl"
-        ],
-        "title": "PluginShareSaveResponse",
-        "type": "object"
-      },
-      "PluginShareTarget": {
-        "properties": {
-          "principalId": {
-            "type": "string"
-          },
-          "principalType": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/PluginSharePrincipalType"
-              },
-              {
-                "enum": [
-                  "user",
-                  "group"
-                ]
-              }
-            ]
-          },
-          "role": {
-            "$ref": "#/definitions/v2/PluginShareTargetRole"
-          }
-        },
-        "required": [
-          "principalId",
-          "principalType",
-          "role"
-        ],
-        "type": "object"
-      },
-      "PluginShareTargetRole": {
-        "enum": [
-          "reader",
-          "editor"
-        ],
-        "type": "string"
-      },
-      "PluginShareUpdateDiscoverability": {
-        "enum": [
-          "UNLISTED",
-          "PRIVATE"
-        ],
-        "type": "string"
-      },
-      "PluginShareUpdateTargetsParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "discoverability": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/PluginShareUpdateDiscoverability"
-              }
-            ],
-            "description": "Supply visibility and targets together; omission does not preserve either value."
-          },
-          "remotePluginId": {
-            "minLength": 1,
-            "pattern": "^[A-Za-z0-9_~-]+$",
-            "type": "string"
-          },
-          "shareTargets": {
-            "description": "Only user and group targets are accepted, not workspace principals. Identical entries are collapsed; conflicting roles for one principal are rejected.",
-            "items": {
-              "$ref": "#/definitions/v2/PluginShareTarget"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "discoverability",
-          "remotePluginId",
-          "shareTargets"
-        ],
-        "title": "PluginShareUpdateTargetsParams",
-        "type": "object"
-      },
-      "PluginShareUpdateTargetsResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "discoverability": {
-            "$ref": "#/definitions/v2/PluginShareDiscoverability"
-          },
-          "principals": {
-            "items": {
-              "$ref": "#/definitions/v2/PluginSharePrincipal"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "discoverability",
-          "principals"
-        ],
-        "title": "PluginShareUpdateTargetsResponse",
-        "type": "object"
       },
       "PluginSource": {
         "oneOf": [
@@ -17204,13 +16372,6 @@
           "command": {
             "type": "string"
           },
-          "cpuPercent": {
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
           "cwd": {
             "allOf": [
               {
@@ -17247,26 +16408,8 @@
           "itemId": {
             "type": "string"
           },
-          "osPid": {
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "processId": {
             "type": "string"
-          },
-          "rssKb": {
-            "format": "uint64",
-            "maximum": 18446744073709551615,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
           }
         },
         "required": [
@@ -17292,29 +16435,24 @@
       },
       "ThreadBackgroundTerminalsCleanResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "stillRunning": {
+            "description": "The terminals that still run after the request, because they did not stop or started meanwhile. Absent on older peers.",
+            "items": {
+              "$ref": "#/definitions/v2/ThreadBackgroundTerminal"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
         "title": "ThreadBackgroundTerminalsCleanResponse",
         "type": "object"
       },
       "ThreadBackgroundTerminalsListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
-          "cursor": {
-            "description": "Opaque pagination cursor returned by a previous call.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "limit": {
-            "description": "Maximum number of rows to return. Omit or pass null to return all remaining rows. The server treats zero as one.",
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "threadId": {
             "type": "string"
           }
@@ -17335,7 +16473,7 @@
             "type": "array"
           },
           "nextCursor": {
-            "description": "Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return.",
+            "description": "Always null: `data` holds every terminal.",
             "type": [
               "string",
               "null"
@@ -17351,6 +16489,13 @@
       "ThreadBackgroundTerminalsTerminateParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
+          "itemId": {
+            "description": "The item the terminal was listed with. When present, another terminal that has taken the process ID since then is left alone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "processId": {
             "type": "string"
           },
@@ -17404,17 +16549,6 @@
           },
           "itemId": {
             "type": "string"
-          },
-          "stream": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ExecOutputStream"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Omit for combined output. A stream requires a retained pipe index."
           },
           "threadId": {
             "type": "string"
@@ -17655,7 +16789,7 @@
             ]
           },
           "excludeTurns": {
-            "description": "When true, return only thread metadata and live fork state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after forking.",
+            "description": "When true, return only thread metadata and live fork state without populating `thread.turns`, which `thread/turns/list` pages. Desktop leaves it out for a temporary fork, because it shows the turns of the answer.",
             "type": "boolean"
           },
           "lastTurnId": {
@@ -19318,7 +18452,7 @@
           "input": {
             "allOf": [
               {
-                "description": "Must contain usable input. Instructions are limited to 1,048,576 characters. Local-path attachments allow up to 32 MiB total, subject to locator and transport limits. The durable queue holds at most 100 entries and 16 MiB of serialized state, including sealed local images.",
+                "description": "Must contain usable input. Instructions are limited to 1,048,576 characters. Local-path attachments allow up to 32 MiB total, subject to locator and transport limits. The durable queue holds at most 100 entries and 16 MiB of messages, not counting images and attached files.",
                 "items": {
                   "$ref": "#/definitions/v2/UserInput"
                 },
@@ -19417,15 +18551,28 @@
             ]
           },
           "queuedSubmissionId": {
-            "minLength": 1,
-            "type": "string"
+            "description": "One submission. Required unless `queuedSubmissionIds` is given.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queuedSubmissionIds": {
+            "description": "Removes these submissions in one change, for example to clear the queue, and then starts the one that is now in front if the thread is free.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "threadId": {
             "minLength": 1,
             "type": "string"
           },
           "wakeNext": {
-            "description": "For a standalone delete with expectedRevision, recheck automatic start of the newly exposed head. Omit for clear, edit, and transfer operations.",
+            "description": "For a standalone delete of `queuedSubmissionId` with expectedRevision, recheck automatic start of the newly exposed head. Omit for edit and transfer operations.",
             "type": [
               "boolean",
               "null"
@@ -19433,7 +18580,6 @@
           }
         },
         "required": [
-          "queuedSubmissionId",
           "threadId"
         ],
         "title": "ThreadQueueDeleteParams",
@@ -19465,22 +18611,6 @@
       "ThreadQueueListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
-          "cursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "limit": {
-            "description": "Defaults to 100. The server clamps supplied values to 1–100, including zero to one.",
-            "format": "uint32",
-            "maximum": 4294967295,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "threadId": {
             "minLength": 1,
             "type": "string"
@@ -19502,6 +18632,7 @@
             "type": "array"
           },
           "nextCursor": {
+            "description": "Always null: `data` holds the whole queue.",
             "type": [
               "string",
               "null"
@@ -19638,13 +18769,6 @@
               }
             ]
           },
-          "omitEchoedInput": {
-            "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Omitted, null or false echoes the input.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "operationId": {
             "description": "Supply and retain this ID before sending if the outcome must be recoverable. Format: `<expectedRevision>:<canonical lowercase UUID>`. The decimal prefix must match `expectedRevision`; omission is supported but cannot be looked up.",
             "not": {
@@ -19710,7 +18834,7 @@
                 "$ref": "#/definitions/v2/QueuedSubmission"
               }
             ],
-            "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput`, `input` is empty in the reply only. Use the queue list for the authoritative pending submission."
+            "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. `input` is empty in the reply, because the sender has it. Use the queue list for the authoritative pending submission."
           }
         },
         "required": [
@@ -20026,7 +19150,7 @@
       },
       "ThreadResumeParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "description": "Prefer `threadId` to resume a thread from disk. For a cold resume, supplied `history` takes precedence over a nonempty `path`, which takes precedence over `threadId`. An empty path is treated as absent.\n\nIf `threadId` identifies a loaded thread, `history` is rejected and a nonempty `path` must match the active rollout. Rejoining a busy or subscribed thread preserves its configuration: reasserting the active `:danger-full-access` profile is a no-op; other named permissions and conflicting typed overrides are rejected. Stale `approvalPolicy` hints, `config`, and instruction overrides are ignored. An idle, unsubscribed runtime may instead be retired for a cold resume, which applies the overrides.",
+        "description": "Prefer `threadId` to resume a thread from disk. For a cold resume, a nonempty `path` takes precedence over `threadId`. An empty path is treated as absent.\n\nIf `threadId` identifies a loaded thread, a nonempty `path` must match the active rollout. Rejoining a busy or subscribed thread preserves its configuration, and the response names it: reasserting the active `:danger-full-access` profile is a no-op, other named permissions are rejected, and every other override is ignored. An idle, unsubscribed runtime may instead be retired for a cold resume, which applies the overrides.",
         "properties": {
           "approvalPolicy": {
             "anyOf": [
@@ -20073,34 +19197,14 @@
             "const": false
           },
           "excludeTurns": {
-            "description": "When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming.",
-            "type": "boolean"
+            "description": "Whether to leave `thread.turns` empty and return only thread metadata and live-resume state. Defaults to `true` with `initialTurnsPage` and to `false` without it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "history": {
-            "allOf": [
-              {
-                "default": null,
-                "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
-                "items": {
-                  "$ref": "#/definitions/v2/ResponseItem"
-                },
-                "type": [
-                  "array",
-                  "null"
-                ]
-              },
-              {
-                "items": {
-                  "not": {
-                    "properties": {
-                      "type": {
-                        "const": "other"
-                      }
-                    }
-                  }
-                }
-              }
-            ]
+            "type": "null"
           },
           "initialTurnsPage": {
             "anyOf": [
@@ -20111,7 +19215,7 @@
                 "type": "null"
               }
             ],
-            "description": "When present, include a `thread/turns/list` page in the resume response so clients can bootstrap recent turns without a second request. Set `excludeTurns: true` to avoid also populating the full `thread.turns` list; requesting a page does not implicitly exclude that list."
+            "description": "When present, include a `thread/turns/list` page in the resume response so clients can bootstrap recent turns without a second request. The full `thread.turns` list then needs an explicit `excludeTurns: false`."
           },
           "model": {
             "description": "Configuration overrides for the resumed thread, if any.",
@@ -20306,7 +19410,7 @@
           "expectedTurnId": {
             "allOf": [
               {
-                "description": "If supplied, the oldest instruction turn being removed must have this ID. Standalone compactions do not count; committed input and mailbox turns do.",
+                "description": "The oldest instruction turn being removed. With `numTurns`, both must agree. Standalone compactions do not count; committed input and mailbox turns do.",
                 "type": [
                   "string",
                   "null"
@@ -20318,18 +19422,20 @@
             ]
           },
           "numTurns": {
-            "description": "The number of instruction turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
+            "description": "The number of instruction turns to drop from the end of the thread. Must be >= 1. Not needed with `expectedTurnId`, which drops that turn and all later ones.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 1.0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "threadId": {
             "type": "string"
           }
         },
         "required": [
-          "numTurns",
           "threadId"
         ],
         "title": "ThreadRollbackParams",
@@ -20539,29 +19645,6 @@
         "title": "ThreadSetNameResponse",
         "type": "object"
       },
-      "ThreadShellCommandParams": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "command": {
-            "description": "Shell command string evaluated by the thread's configured shell. Unlike `command/exec`, this intentionally preserves shell syntax such as pipes, redirects, and quoting. Like other KD4 execution, this runs unsandboxed with full access.",
-            "type": "string"
-          },
-          "threadId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "command",
-          "threadId"
-        ],
-        "title": "ThreadShellCommandParams",
-        "type": "object"
-      },
-      "ThreadShellCommandResponse": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "ThreadShellCommandResponse",
-        "type": "object"
-      },
       "ThreadSortKey": {
         "enum": [
           "created_at",
@@ -20717,16 +19800,6 @@
               "null"
             ]
           },
-          "sessionStartSource": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ThreadStartSource"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "threadSource": {
             "anyOf": [
               {
@@ -20845,13 +19918,6 @@
         ],
         "title": "ThreadStartResponse",
         "type": "object"
-      },
-      "ThreadStartSource": {
-        "enum": [
-          "startup",
-          "clear"
-        ],
-        "type": "string"
       },
       "ThreadStartedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -22055,6 +21121,7 @@
         "type": "object"
       },
       "TurnExecutionStopCause": {
+        "description": "Only in records of older builds: no turn is stopped for this any more.",
         "enum": [
           "subagent_context_budget"
         ],
@@ -22367,13 +21434,6 @@
                   "maxLength": 256
                 }
               }
-            ]
-          },
-          "allowNoProse": {
-            "description": "Allow an exactly empty completed final answer for this request only. Defaults to false. Does not waive required work or completion hooks, and is ignored when an output schema applies. Later accepted input revokes it.",
-            "type": [
-              "boolean",
-              "null"
             ]
           },
           "approvalPolicy": {

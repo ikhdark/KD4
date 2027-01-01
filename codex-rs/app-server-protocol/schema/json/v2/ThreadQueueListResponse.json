@@ -375,6 +375,7 @@
       "type": "array"
     },
     "nextCursor": {
+      "description": "Always null: `data` holds the whole queue.",
       "type": [
         "string",
         "null"

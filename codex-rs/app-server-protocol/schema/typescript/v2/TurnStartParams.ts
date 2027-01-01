@@ -74,10 +74,4 @@ personality?: Personality | null,
  * Optional JSON Schema object used to constrain the final assistant message
  * for this turn. Omit it or set it to null to leave the answer unconstrained.
  */
-outputSchema?: { [key in string]: JsonValue } | null,
-/**
- * Allow an exactly empty completed final answer for this request only.
- * Defaults to false. Does not waive required work or completion hooks,
- * and is ignored when an output schema applies. Later accepted input revokes it.
- */
-allowNoProse?: boolean | null, } & { toolOutput?: null, disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };
+outputSchema?: { [key in string]: JsonValue } | null, } & { toolOutput?: null, disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

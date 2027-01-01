@@ -4,7 +4,11 @@
 import type { QueuedSubmission } from "./QueuedSubmission";
 import type { ThreadQueueSnapshot } from "./ThreadQueueSnapshot";
 
-export type ThreadQueueListResponse = { data: Array<QueuedSubmission>, nextCursor: string | null,
+export type ThreadQueueListResponse = { data: Array<QueuedSubmission>,
+/**
+ * Always null: `data` holds the whole queue.
+ */
+nextCursor: string | null,
 /**
  * Absent on older peers, not proof that no submission was accepted.
  */

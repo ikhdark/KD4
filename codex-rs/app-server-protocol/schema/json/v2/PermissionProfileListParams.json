@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "cursor": {
-      "description": "Opaque pagination cursor returned by a previous call.",
+      "description": "Accepted and ignored: one answer holds every profile.",
       "type": [
         "string",
         "null"
@@ -16,7 +16,7 @@
       ]
     },
     "limit": {
-      "description": "Page size. Omitted or null means 100, zero means one, and larger values are capped at 1,000. Follow `nextCursor` for additional pages.",
+      "description": "Accepted and ignored: one answer holds every profile.",
       "format": "uint32",
       "maximum": 4294967295,
       "minimum": 0,

@@ -8,13 +8,14 @@
 export type ThreadRollbackParams = { threadId: string,
 /**
  * The number of instruction turns to drop from the end of the thread. Must be >= 1.
+ * Not needed with `expectedTurnId`, which drops that turn and all later ones.
  *
  * This only modifies the thread's history and does not revert local file changes
  * that have been made by the agent. Clients are responsible for reverting these changes.
  */
-numTurns: number,
+numTurns?: number,
 /**
- * If supplied, the oldest instruction turn being removed must have this ID.
+ * The oldest instruction turn being removed. With `numTurns`, both must agree.
  * Standalone compactions do not count; committed input and mailbox turns do.
  */
 expectedTurnId?: string, };

@@ -13,12 +13,6 @@ expectedRevision: number,
  */
 input: Array<SubmittedUserInput>,
 /**
- * When true, omit input from the acknowledgement without changing the
- * stored submission, revision, or retry identity. Omitted, null or false
- * echoes the input.
- */
-omitEchoedInput?: boolean | null,
-/**
  * Supply and retain this ID before sending if the outcome must be recoverable.
  * Format: `<expectedRevision>:<canonical lowercase UUID>`. The decimal prefix
  * must match `expectedRevision`; omission is supported but cannot be looked up.

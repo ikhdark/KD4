@@ -907,19 +907,9 @@
     "ToolRequestUserInputParams": {
       "description": "Params sent with a request_user_input event.",
       "properties": {
-        "autoResolutionMs": {
-          "default": null,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "isBlocking": {
           "default": false,
-          "description": "Keep the prompt open without auto-resolution until the user responds or cancels.",
+          "description": "Keep the prompt open until the user responds or cancels.",
           "type": "boolean"
         },
         "itemId": {

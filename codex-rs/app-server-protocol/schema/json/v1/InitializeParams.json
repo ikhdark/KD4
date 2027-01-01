@@ -28,11 +28,7 @@
       "properties": {
         "experimentalApi": {
           "default": false,
-          "description": "Opt into receiving experimental API methods and fields.",
-          "type": "boolean"
-        },
-        "fileChangeEffects": {
-          "description": "Opt into settled before/after file bodies (`effects`) on completed `fileChange` items. They repeat whole files and are omitted otherwise.",
+          "description": "Ignored: every client may use the whole API.",
           "type": "boolean"
         },
         "mcpServerOpenaiFormElicitation": {

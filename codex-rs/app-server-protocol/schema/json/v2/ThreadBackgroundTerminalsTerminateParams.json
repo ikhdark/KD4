@@ -1,6 +1,13 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
+    "itemId": {
+      "description": "The item the terminal was listed with. When present, another terminal that has taken the process ID since then is left alone.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "processId": {
       "type": "string"
     },

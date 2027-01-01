@@ -60,13 +60,6 @@
     },
     "ThreadSource": {
       "type": "string"
-    },
-    "ThreadStartSource": {
-      "enum": [
-        "startup",
-        "clear"
-      ],
-      "type": "string"
     }
   },
   "properties": {
@@ -196,16 +189,6 @@
       "type": [
         "string",
         "null"
-      ]
-    },
-    "sessionStartSource": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/ThreadStartSource"
-        },
-        {
-          "type": "null"
-        }
       ]
     },
     "threadSource": {

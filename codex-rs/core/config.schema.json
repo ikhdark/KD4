@@ -59,12 +59,22 @@
     },
     "AppToolApproval": {
       "description": "When a tool call needs the user's approval. `writes` asks like `prompt`, for every call: what a tool says about its own effects is no reason to leave the question out.",
-      "enum": [
-        "auto",
-        "prompt",
-        "approve"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "auto",
+            "approve"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Older configurations also name it `writes`, which always asked before every call too.",
+          "enum": [
+            "prompt"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "AppToolConfig": {
       "additionalProperties": false,

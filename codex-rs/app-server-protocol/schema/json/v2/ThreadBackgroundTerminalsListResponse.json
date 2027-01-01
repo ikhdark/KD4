@@ -13,13 +13,6 @@
         "command": {
           "type": "string"
         },
-        "cpuPercent": {
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
         "cwd": {
           "allOf": [
             {
@@ -56,26 +49,8 @@
         "itemId": {
           "type": "string"
         },
-        "osPid": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "processId": {
           "type": "string"
-        },
-        "rssKb": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "required": [
@@ -95,7 +70,7 @@
       "type": "array"
     },
     "nextCursor": {
-      "description": "Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return.",
+      "description": "Always null: `data` holds every terminal.",
       "type": [
         "string",
         "null"

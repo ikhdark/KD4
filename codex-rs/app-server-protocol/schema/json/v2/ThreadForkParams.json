@@ -105,7 +105,7 @@
       ]
     },
     "excludeTurns": {
-      "description": "When true, return only thread metadata and live fork state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after forking.",
+      "description": "When true, return only thread metadata and live fork state without populating `thread.turns`, which `thread/turns/list` pages. Desktop leaves it out for a temporary fork, because it shows the turns of the answer.",
       "type": "boolean"
     },
     "lastTurnId": {

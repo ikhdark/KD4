@@ -28,7 +28,8 @@ pub(super) fn constrain_submission(name: &str, object: &mut Map<String, Value>) 
                 }
             }),
         };
-        object["properties"][field.name] = harmless;
+        // A request whose only fields are unsupported ones exports none of its own.
+        object.entry("properties").or_insert_with(|| json!({}))[field.name] = harmless;
     }
     if matches!(name, "TurnStartParams" | "TurnSteerParams" | "ThreadQueueAddParams"
         | "ThreadQueueUpdateParams" | "ThreadQueueReplaceParams")

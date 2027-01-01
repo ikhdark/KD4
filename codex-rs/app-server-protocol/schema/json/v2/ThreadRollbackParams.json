@@ -5,7 +5,7 @@
     "expectedTurnId": {
       "allOf": [
         {
-          "description": "If supplied, the oldest instruction turn being removed must have this ID. Standalone compactions do not count; committed input and mailbox turns do.",
+          "description": "The oldest instruction turn being removed. With `numTurns`, both must agree. Standalone compactions do not count; committed input and mailbox turns do.",
           "type": [
             "string",
             "null"
@@ -17,18 +17,20 @@
       ]
     },
     "numTurns": {
-      "description": "The number of instruction turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
+      "description": "The number of instruction turns to drop from the end of the thread. Must be >= 1. Not needed with `expectedTurnId`, which drops that turn and all later ones.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
       "format": "uint32",
       "maximum": 4294967295,
       "minimum": 1.0,
-      "type": "integer"
+      "type": [
+        "integer",
+        "null"
+      ]
     },
     "threadId": {
       "type": "string"
     }
   },
   "required": [
-    "numTurns",
     "threadId"
   ],
   "title": "ThreadRollbackParams",

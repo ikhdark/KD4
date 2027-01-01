@@ -206,7 +206,7 @@
       ]
     },
     "outputBytesCap": {
-      "description": "Optional per-stream stdout/stderr capture cap in bytes.\n\nWhen omitted, the server default applies. Cannot be combined with `disableOutputCap`.",
+      "description": "Optional per-stream stdout/stderr capture cap in bytes.\n\nWhen omitted, the server default limits what was not yet sent to the client. Cannot be combined with `disableOutputCap`.",
       "format": "uint",
       "maximum": 18446744073709551615,
       "minimum": 0,
@@ -252,11 +252,11 @@
       "type": "boolean"
     },
     "streamStdoutStderr": {
-      "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. Do not suppress these notifications: filtered deltas are not replayed in the final response.",
+      "description": "Stream stdout/stderr via `command/exec/outputDelta` notifications.\n\nStreamed bytes are not duplicated into the final response and require a client-supplied `processId`. A client that opted out of these notifications gets the output in the final response instead.",
       "type": "boolean"
     },
     "timeoutMs": {
-      "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Cannot be combined with `disableTimeout`.",
+      "description": "Optional timeout in milliseconds.\n\nWhen omitted, a command with a client-supplied `processId` has no time limit, and any other command has the server default. Cannot be combined with `disableTimeout`.",
       "format": "int64",
       "maximum": 9223372036854775807,
       "minimum": 0.0,

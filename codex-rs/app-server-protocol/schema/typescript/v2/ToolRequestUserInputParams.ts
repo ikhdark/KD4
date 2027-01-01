@@ -13,6 +13,6 @@ export type ToolRequestUserInputParams = { threadId: string, turnId: string, ite
  */
 questions: Array<ToolRequestUserInputQuestion>,
 /**
- * Keep the prompt open without auto-resolution until the user responds or cancels.
+ * Keep the prompt open until the user responds or cancels.
  */
-isBlocking: boolean, autoResolutionMs: number | null, };
+isBlocking: boolean, };

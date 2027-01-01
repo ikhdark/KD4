@@ -12,15 +12,28 @@
       ]
     },
     "queuedSubmissionId": {
-      "minLength": 1,
-      "type": "string"
+      "description": "One submission. Required unless `queuedSubmissionIds` is given.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "queuedSubmissionIds": {
+      "description": "Removes these submissions in one change, for example to clear the queue, and then starts the one that is now in front if the thread is free.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     },
     "threadId": {
       "minLength": 1,
       "type": "string"
     },
     "wakeNext": {
-      "description": "For a standalone delete with expectedRevision, recheck automatic start of the newly exposed head. Omit for clear, edit, and transfer operations.",
+      "description": "For a standalone delete of `queuedSubmissionId` with expectedRevision, recheck automatic start of the newly exposed head. Omit for edit and transfer operations.",
       "type": [
         "boolean",
         "null"
@@ -28,7 +41,6 @@
     }
   },
   "required": [
-    "queuedSubmissionId",
     "threadId"
   ],
   "title": "ThreadQueueDeleteParams",

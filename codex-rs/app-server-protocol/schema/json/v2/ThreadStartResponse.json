@@ -2962,6 +2962,7 @@
       "type": "object"
     },
     "TurnExecutionStopCause": {
+      "description": "Only in records of older builds: no turn is stopped for this any more.",
       "enum": [
         "subagent_context_budget"
       ],

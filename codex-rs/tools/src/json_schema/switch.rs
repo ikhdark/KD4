@@ -20,8 +20,6 @@ pub enum SwitchNeed {
     Scope,
     /// It says how the given text is to be matched.
     Matching,
-    /// It asks for other facts, whose cost the answer to the usual question should not carry.
-    Question,
     /// It says how a process starts: its terminal, its input pipe or its shell profile.
     Launch,
     /// A Code Mode helper or a recipe issued by the host fills it in. The model never chooses it,

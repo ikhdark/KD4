@@ -14,6 +14,7 @@ export type FsReadDirectoryParams = {
 path: AbsolutePathBuf,
 /**
  * Options for a lexicographic page. Omit or set to null for a complete
- * bounded listing; the server returns an error if that listing cannot fit.
+ * bounded listing; if that listing cannot fit, the server returns an error
+ * whose data reason is `directoryListingTooLarge`.
  */
 pagination?: FsReadDirectoryPageParams | null, };
