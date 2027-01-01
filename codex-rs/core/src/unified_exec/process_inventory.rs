@@ -152,6 +152,12 @@ impl UnifiedExecProcessManager {
             .collect()
     }
 
+    /// Whether one of these processes has not ended yet.
+    pub(crate) async fn any_running(&self, ids: &[u32]) -> bool {
+        let store = self.process_store.lock().await;
+        ids.iter().any(|id| store.processes.get(id).is_some_and(|entry| !entry.process.has_exited()))
+    }
+
     /// The identities that control the processes still alive.
     pub(crate) async fn running_handles(&self) -> Vec<Value> {
         let store = self.process_store.lock().await;

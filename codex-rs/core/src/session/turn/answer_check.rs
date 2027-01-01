@@ -17,6 +17,11 @@ use super::client_notice;
 const SLOW_CHECK: Duration = Duration::from_secs(10);
 
 const STILL_CHECKING: &str = "The answer is written. KD4 is still checking it before showing it.";
+const WAITS_FOR_CHECK: &str = "The answer is written. KD4 waits for a check that is still running before showing it; a message from you ends the wait:";
+
+/// The running checks that the held answer waits for.
+pub(super) struct AnswerWaitsFor(pub(super) String);
+
 pub(super) const NEEDS_RUN: &str =
     "An answer is written, but the changed code has not been seen running. KD4 asked for that first.";
 pub(super) const NEEDS_OPEN_WORK: &str =
@@ -46,7 +51,11 @@ pub(super) fn begin(
             _ = tokio::time::sleep(SLOW_CHECK) => {
                 // A stopped turn has shown the answer already, while its check winds down.
                 if turn_context.extension_data.get::<DeferredFinalOutput>().is_some_and(|held| held.is_held()) {
-                    client_notice::show(&sess, &turn_context, STILL_CHECKING.to_owned()).await;
+                    let text = match turn_context.extension_data.get::<AnswerWaitsFor>() {
+                        Some(checks) => format!("{WAITS_FOR_CHECK} {}", checks.0),
+                        None => STILL_CHECKING.to_owned(),
+                    };
+                    client_notice::show(&sess, &turn_context, text).await;
                 }
             }
         }
