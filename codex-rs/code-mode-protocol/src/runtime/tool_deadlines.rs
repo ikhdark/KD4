@@ -34,7 +34,8 @@ pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
 
 /// What a nested call may spend on getting into the workspace, beside the time for its own work.
 pub fn workspace_admission_ms(native_name: &str) -> Option<u64> {
-    if native_name == "apply_patch" {
+    // A plan change waits for the same turn as a write.
+    if matches!(native_name, "apply_patch" | "update_plan") {
         return Some(WORKSPACE_WRITE_WAIT_MS);
     }
     workspace_read_admission_ms(native_name)
