@@ -38,7 +38,8 @@ define_handler!(
     publish_spec,
     publish,
     false,
-    shares_workspace = true
+    shares_workspace = true,
+    retired = "expected_version"
 );
 define_handler!(GetAgentPartialResultHandler, GET_TOOL, get_spec, get, true);
 

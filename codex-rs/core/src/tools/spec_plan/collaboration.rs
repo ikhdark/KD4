@@ -199,6 +199,10 @@ impl CoreToolRuntime for AgentsNamespace {
         self.handler.only_observes(payload)
     }
 
+    fn retired_arguments(&self) -> &'static [&'static str] {
+        self.handler.retired_arguments()
+    }
+
     fn hidden_from_model(&self) -> bool {
         self.in_cells_only
     }

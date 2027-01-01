@@ -187,6 +187,10 @@ impl Handler {
 }
 
 impl CoreToolRuntime for Handler {
+    fn retired_arguments(&self) -> &'static [&'static str] {
+        &["since_revision"]
+    }
+
     fn only_observes(&self, _payload: &ToolPayload) -> bool {
         true
     }

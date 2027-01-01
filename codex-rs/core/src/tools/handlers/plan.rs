@@ -253,6 +253,10 @@ impl PlanHandler {
 }
 
 impl CoreToolRuntime for PlanHandler {
+    fn retired_arguments(&self) -> &'static [&'static str] {
+        &["expected_revision", "resolve"]
+    }
+
     fn delegates_workspace_admission(&self) -> bool {
         // Publication is admitted by PlanStore, not by a workspace lease.
         true

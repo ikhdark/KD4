@@ -308,6 +308,12 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         })
     }
 
+    /// Arguments that earlier contracts had. The handler ignores them or can do without them, so a
+    /// call that still gives one, from habit or from a resumed session, is not refused for it.
+    fn retired_arguments(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Registered as a top-level control, but not offered as one any more.
     fn hidden_from_model(&self) -> bool {
         false

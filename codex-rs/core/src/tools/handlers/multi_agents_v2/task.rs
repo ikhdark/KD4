@@ -49,7 +49,7 @@ pub(crate) struct SubmitAgentReceiptHandler;
 pub(crate) struct AbandonAgentTaskHandler;
 
 macro_rules! define_handler {
-    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $only_reads:expr $(, shares_workspace = $shares:expr)?) => {
+    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $only_reads:expr $(, shares_workspace = $shares:expr)? $(, retired = $retired:expr)?) => {
         impl ToolExecutor<ToolInvocation> for $handler {
             fn tool_name(&self) -> ToolName {
                 ToolName::plain($tool_name)
@@ -71,6 +71,10 @@ macro_rules! define_handler {
         }
 
         impl CoreToolRuntime for $handler {
+            $(fn retired_arguments(&self) -> &'static [&'static str] {
+                &[$retired]
+            })?
+
             fn only_observes(&self, _payload: &ToolPayload) -> bool {
                 $only_reads
             }
@@ -87,7 +91,8 @@ define_handler!(
     GET_AGENT_TASK_TOOL,
     get_agent_task_spec(worker),
     handle_get_agent_task,
-    true
+    true,
+    retired = "observation_limit"
 );
 define_handler!(
     SubmitAgentReceiptHandler,
