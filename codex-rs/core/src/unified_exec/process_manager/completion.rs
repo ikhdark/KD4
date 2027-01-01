@@ -57,7 +57,8 @@ pub(super) fn process_response(
         hook_command: None,
         tool_cwd: None,
         raw_output_artifact: None,
-        repair_notice: None,
+        repair_notice: exit_code.filter(|_| process_exited)
+            .and_then(|exit| crate::unified_exec::hidden_failure::notice(process, exit)),
         end_publication: None,
         pending_deferred_completions: Vec::new(),
     }

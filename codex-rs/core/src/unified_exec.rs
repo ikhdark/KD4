@@ -46,6 +46,7 @@ mod async_watcher;
 mod command_end;
 mod errors;
 pub(crate) mod head_tail_buffer;
+mod hidden_failure;
 mod pending_spawns;
 mod process;
 mod process_ids;

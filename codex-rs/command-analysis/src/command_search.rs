@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 mod exit_one;
 mod hidden_directories;
+mod hidden_failure;
 mod reexports;
 mod rg_arguments;
 mod suggestions;
@@ -17,6 +18,8 @@ pub use reexports::RustModuleResolution;
 pub use reexports::resolve_rust_module;
 pub use suggestions::missing_rg_path_advisory_with_cancellation;
 pub use suggestions::nearest_existing_paths;
+pub use hidden_failure::RanProgram;
+pub use hidden_failure::hidden_failures;
 pub use exit_one::ExitOne;
 pub use exit_one::exit_one_candidate;
 pub use exit_one::only_searches_missed;
