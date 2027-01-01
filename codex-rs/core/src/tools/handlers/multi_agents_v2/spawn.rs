@@ -308,9 +308,12 @@ async fn spawn_agent_with_coverage(
             let error = roll_back_launch(
                 &session, failure.into_error(), turn.session_telemetry.clone(), admitted_launch_guard,
             ).await;
-            return Err(admitted_launch_failure(
+            let failure = admitted_launch_failure(
                 error, assignment.assignment_id, attempt.attempt_id, &coverage_id,
-            ));
+            ).failure();
+            return Err(FunctionCallError::structured(super::task::with_current_attempt(
+                &session, &turn.session_telemetry, assignment.assignment_id, failure,
+            ).await));
         }
     };
     drop(admitted_launch_guard.launch_lease.take());

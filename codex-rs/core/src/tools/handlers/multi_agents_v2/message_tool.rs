@@ -42,7 +42,7 @@ const FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT: &str =
 const FOLLOWUP_RECOVERY: &str = concat!(
     "Use details.current_task_recovery to read the current attempt, receipt and gates, and agent_team/list typed_tasks to check the receiver binding. ",
     "Do not silently retarget a successor. ",
-    "For an eligible correction, use agent_control/amend and pass its returned attempt.attempt_id to followup_task; new work requires agent_control/spawn.",
+    "For an eligible correction, use agent_control/amend, which also starts it; new work requires agent_control/spawn.",
 );
 
 fn followup_refusal(attempt: TypedFollowupAttempt, reason: &str) -> FunctionCallError {
@@ -219,6 +219,33 @@ impl ToolExecutor<ToolInvocation> for FollowupTaskHandler {
     }
 }
 
+/// Pin a concrete ID, never a path that could resolve to a successor.
+/// Canonical UUIDs cannot be mistaken for compact task-name aliases.
+fn bound_thread(invocation: &ToolInvocation, attempt: TypedFollowupAttempt) -> Result<String, FunctionCallError> {
+    invocation.session.services.agent_control.task_coordinator()
+        .binding_for_assignment(attempt.assignment_id)
+        .filter(|binding| attempt.matches(binding))
+        .and_then(|binding| binding.thread_id)
+        .and_then(|id| codex_protocol::ThreadId::from_string(&id).ok())
+        .map(|id| id.to_string())
+        .ok_or_else(|| followup_refusal(attempt, FOLLOWUP_UNBOUND))
+}
+
+/// Sends a new attempt to the worker that is bound to it, as `followup_task` does.
+pub(super) async fn start_attempt(
+    invocation: ToolInvocation,
+    attempt: TypedFollowupAttempt,
+    message: String,
+) -> Result<JsonValue, FunctionCallError> {
+    let target = bound_thread(&invocation, attempt)?;
+    handle_message_string_tool(
+        invocation, MessageDeliveryMode::Followup(attempt), target, message_content(message)?, /*fanout_index*/ None,
+    )
+    .await
+    .map(|acknowledgment| serde_json::json!(acknowledgment))
+    .map_err(|failure| failure.error)
+}
+
 impl FollowupTaskHandler {
     async fn handle_call(
         &self,
@@ -234,15 +261,7 @@ impl FollowupTaskHandler {
         };
         let target = match args.target {
             Some(target) => target,
-            // Pin a concrete ID, never a path that could resolve to a successor.
-            // Canonical UUIDs cannot be mistaken for compact task-name aliases.
-            None => invocation.session.services.agent_control.task_coordinator()
-                .binding_for_assignment(attempt.assignment_id)
-                .filter(|binding| attempt.matches(binding))
-                .and_then(|binding| binding.thread_id)
-                .and_then(|id| codex_protocol::ThreadId::from_string(&id).ok())
-                .ok_or_else(|| followup_refusal(attempt, FOLLOWUP_UNBOUND))?
-                .to_string(),
+            None => bound_thread(&invocation, attempt)?,
         };
         handle_message_string_tool(
             invocation,

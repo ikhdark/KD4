@@ -11,6 +11,7 @@ use std::sync::Arc;
 mod abandonment;
 mod amendment;
 mod gates;
+pub(super) use gates::with_current_attempt;
 mod lookup;
 mod projection;
 mod receipt;

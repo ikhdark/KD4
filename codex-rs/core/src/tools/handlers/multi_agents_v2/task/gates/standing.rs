@@ -16,8 +16,7 @@ use crate::agent::task_coordinator::AgentTaskCoordinator;
 const NO_SEALED_RECEIPT: &str =
     "The worker has not sealed a receipt. A waiver does not attest to the one sealed later.";
 const CORRECTION_OPEN: &str = concat!(
-    "The review asks for changes. agent_control/amend creates the one correction attempt; ",
-    "then followup_task with its new attempt_id starts the worker on it. ",
+    "The review asks for changes. agent_control/amend creates the one correction attempt and starts the worker on it. ",
     "If you finish the work yourself instead, verify it yourself; if its plan row is still open, settle it with that evidence.",
 );
 const ROOT_OWNS_REMAINDER: &str = concat!(

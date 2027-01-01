@@ -15,7 +15,7 @@ const SEND_MESSAGE: &str = concat!(
 );
 const FOLLOWUP_TASK: &str = concat!(
     "Root only: send an authorized correction or urgent instruction within the assignment to a worker's exact active attempt, and start a turn if it is idle. ",
-    "After a review gate recorded changes_requested, use agent_control/amend first and pass the new attempt_id. ",
+    "After a review gate recorded changes_requested, agent_control/amend starts the correction itself. ",
     "It cannot open a new assignment; use agent_control/spawn. ",
     "Use send_message when no new turn is needed. ",
     "A returned coverage_id is an entry in your plan inventory that delivery does not settle.",

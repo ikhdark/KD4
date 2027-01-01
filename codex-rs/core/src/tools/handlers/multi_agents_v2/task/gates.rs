@@ -32,7 +32,6 @@ const UNSEALED_GATE_ATTEMPT: &str = "requested attempt is current, but its worke
 const NO_GATE_RETARGET: &str =
     "Do not give this verdict to a newer attempt that you have not evaluated, and do not repeat a recorded verdict.";
 const AWAIT_SEALED_RECEIPT: &str = concat!(
-    "After an amendment, first start the worker with followup_task. ",
     "Wait for its receipt with agent_team/wait, then evaluate it and record the verdict.",
 );
 
@@ -51,7 +50,7 @@ fn gate_attempt_refusal(
         GateAttemptRefusal::Wrong { observed_current } => (
             ToolFailureCode::StaleInput, WRONG_GATE_ATTEMPT, observed_current,
             format!(
-                "Use agent_task/get with assignment_id={assignment_id} and omit attempt_id to read current_attempt, receipt and gates. {NO_GATE_RETARGET}"
+                "details.current_attempt is how the assignment stands now. {NO_GATE_RETARGET}"
             ),
         ),
         // Not a blocked operation, which would end the root's turn: the receipt can still come.
@@ -72,6 +71,22 @@ fn gate_attempt_refusal(
         "current_task_recovery": super::lookup::task_recovery(assignment_id, None),
     }));
     FunctionCallError::structured(failure)
+}
+
+/// Adds how the assignment stands now, so that the caller need not read it first.
+pub(in crate::tools::handlers::multi_agents_v2) async fn with_current_attempt(
+    session: &crate::session::session::Session,
+    telemetry: &codex_otel::SessionTelemetry,
+    assignment_id: AssignmentId,
+    mut failure: ToolFailure,
+) -> ToolFailure {
+    let coordinator = session.services.agent_control.task_coordinator();
+    if let Some(standing) = AttemptStanding::read(coordinator, assignment_id, telemetry).await
+        && let Some(details) = failure.details.as_mut()
+    {
+        details["current_attempt"] = json!(standing);
+    }
+    failure
 }
 
 fn gate_write_error(
@@ -121,8 +136,16 @@ pub(super) async fn handle_waive_agent_gate(
             args.gate,
             args.reason,
         )
-        .await
-        .map_err(|error| gate_write_error(WAIVE_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
+        .await;
+    let gate = match gate {
+        Ok(gate) => gate,
+        Err(error) => {
+            let failure = gate_write_error(WAIVE_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error).failure();
+            return Err(FunctionCallError::structured(
+                with_current_attempt(&session, &turn.session_telemetry, assignment_id, failure).await,
+            ));
+        }
+    };
     let attempt = AttemptStanding::read(coordinator, assignment_id, &turn.session_telemetry).await;
     Ok(boxed_tool_output(WaiveAgentGateResult { gate: gate.kind, recorded: gate.status, attempt }))
 }

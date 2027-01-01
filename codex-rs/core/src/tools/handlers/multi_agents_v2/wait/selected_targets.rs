@@ -11,7 +11,6 @@ use crate::FunctionCallError;
 use crate::agent::control::completion::ChildCompletionSelection;
 use crate::agent::control::completion::ChildCompletionWait;
 use crate::agent::control::completion::CompletionReason;
-use crate::agent::task_coordinator::WaitingWorker;
 
 use super::super::target::resolve_agent_target;
 use super::super::task_store_errors::task_store_context_error;
@@ -33,12 +32,12 @@ const STOPPED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const STOPPED_WAKE: &str =
     "None of the pending agents is working. They were stopped and keep their work: followup_task continues one, agent_control/abandon ends its assignment.";
 const PARKED_WAKE: &str = concat!(
-    "None of the pending agents is working. Those listed here published a result you have not read and wait for a message. ",
-    "Read it with the given call and answer with send_message:",
+    "None of the pending agents is working. Those listed here published the given result and wait for a message: ",
+    "answer with send_message. A result too long for here has the call that reads it:",
 );
 const AMENDED_WAKE: &str = concat!(
-    "None of the pending agents is working. An amended task has had no followup_task yet: ",
-    "send one with its new attempt_id to start the correction. ",
+    "None of the pending agents is working. The correction of an amended task was not started: ",
+    "send followup_task with its new attempt_id. ",
     "followup_task also continues a stopped agent; agent_control/abandon ends an assignment.",
 );
 const SELECTED_WAIT_PARTIAL_RECOVERY: &str = concat!(
@@ -176,7 +175,9 @@ pub(super) async fn none_working(
         let wake = if working {
             None
         } else if !waiting.is_empty() {
-            let workers = waiting.iter().map(WaitingWorker::describe).collect::<Vec<_>>();
+            let shown = if seen_before { coordinator.show_waiting(&waiting).await } else { Vec::new() };
+            coordinator.record_shown(&shown);
+            let workers = shown.into_iter().map(|worker| worker.row).collect::<Vec<_>>();
             Some(format!("{PARKED_WAKE} {}", serde_json::Value::from(workers)))
         } else if correction_unsent(session, &threads).await {
             Some(AMENDED_WAKE.to_string())

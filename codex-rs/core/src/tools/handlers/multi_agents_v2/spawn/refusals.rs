@@ -15,7 +15,7 @@ const DELEGATION_UNAVAILABLE: &str = concat!(
     "Do not claim this spawn produced a worker without evidence or automatically replay it.",
 );
 const CHECK_ADMITTED_ATTEMPT: &str = concat!(
-    "Call agent_task/get with details.assignment_id and details.attempt_id to read the original attempt and any sealed receipt. ",
+    "details.current_attempt is how the admitted attempt stands; without it, agent_task/get reads it. ",
     "Check agent_team/list typed_tasks for a retained binding with those IDs; a missing row alone does not prove cleanup.",
 );
 const RECONCILE_CAPSULE_CLEANUP: &str = concat!(

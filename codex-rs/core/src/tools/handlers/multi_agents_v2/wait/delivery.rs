@@ -13,9 +13,6 @@ use super::open_wait::OpenWait;
 use super::result::WaitAgentResult;
 use super::result::decode_previous_delivery;
 
-const CONCURRENT_CURSOR_CONSUMER: &str =
-    "agent_team/wait concurrent consumer advanced the cursor; call agent_team/wait again to recover its retained delivery";
-
 /// Finish every fallible hydration before acknowledgment. Retain the
 /// exact prepared result before atomically publishing its cursor and
 /// recovery receipt. A lost/interrupted response remains addressable
@@ -108,7 +105,13 @@ pub(super) async fn publish_delivery(
         "agent_team/wait delivery commit owner failed: {error}"
     )))??;
     if !published {
-        return Err(FunctionCallError::RespondToModel(CONCURRENT_CURSOR_CONSUMER.to_string()).into());
+        // Another wait of this agent delivered first and its cursor counts. This result is complete
+        // in itself; the pointer leads to what the other wait retained.
+        let winner = open.before_delivery(
+            store.automatic_wake_delivery(root.to_string(), consumer.agent_path.clone()), cursor,
+        ).await?.map_err(publish_error)?;
+        result.previous_delivery = decode_previous_delivery(winner)?;
+        return Ok(false);
     }
     Ok(true)
 }

@@ -29,7 +29,7 @@ const GET_AGENT_TASK: &str = concat!(
 const AMEND_AGENT_TASK: &str = concat!(
     "Create the one allowed correction attempt for a sealed scoped write after its review gate recorded changes_requested. ",
     "It adds to the original contract and cannot revise an original criterion or its evidence policy. ",
-    "It does not notify or start the worker: send followup_task with the new attempt_id to run the correction. ",
+    "It sends the change to the worker and starts it; worker.started says whether that worked. ",
     "The one-correction limit is per assignment; it does not limit authorized repair or requested reviews. ",
     "Keep unresolved obligations open.",
 );

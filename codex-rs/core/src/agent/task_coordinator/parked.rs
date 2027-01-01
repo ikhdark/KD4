@@ -25,11 +25,13 @@ use super::AgentTaskCoordinator;
 
 const WAITING_WORKERS_SOURCE: &str = "waiting_workers";
 const WAITING_WORKERS_NOTE: &str = concat!(
-    "Each listed worker published a result you have not read and is now waiting for a message. ",
-    "Read it with the given call. send_message reaches the worker.",
+    "Each listed worker published the given result and is now waiting for a message; send_message reaches it. ",
+    "A result too long for here has the call that reads it.",
 );
 /// Recorded summaries have 115 bytes at the median and 312 at most.
 const SUMMARY_BYTES: usize = 240;
+/// A longer publication is named by the call that reads it.
+const SHOWN_RESULT_BYTES: usize = 6 * 1024;
 /// The notice is advisory. A slow store leaves it to a later request.
 const NOTICE_BUDGET: Duration = Duration::from_millis(250);
 
@@ -116,13 +118,22 @@ pub(crate) struct WaitingWorker {
 }
 
 impl WaitingWorker {
-    pub(crate) fn describe(&self) -> Value {
-        json!({
-            "agent_path": self.agent_path,
-            "summary": self.summary,
-            "read": partial_result_locator(self.assignment_id, self.attempt_id, Some(self.version)),
-        })
+    fn describe(&self, published: Option<&AgentPartialResult>) -> Value {
+        match published {
+            Some(published) => json!({"agent_path": self.agent_path, "result": published.result}),
+            None => json!({
+                "agent_path": self.agent_path,
+                "summary": self.summary,
+                "read": partial_result_locator(self.assignment_id, self.attempt_id, Some(self.version)),
+            }),
+        }
     }
+}
+
+/// A waiting worker as the root is told of it.
+pub(crate) struct ShownWorker {
+    pub(crate) row: Value,
+    published: Option<AgentPartialResult>,
 }
 
 /// Marks its worker as parked until it is dropped, however the wait ends.
@@ -184,6 +195,28 @@ impl AgentTaskCoordinator {
         }
     }
 
+    /// The rows that carry each publication itself, if it is short enough.
+    pub(crate) async fn show_waiting(&self, workers: &[WaitingWorker]) -> Vec<ShownWorker> {
+        let mut shown = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let published = match (self.store(), self.root_session_id()) {
+                (Some(store), Some(root)) => store
+                    .get_agent_partial_result(&root, worker.assignment_id, Some(worker.attempt_id), Some(worker.version))
+                    .await.ok().and_then(|(_, published)| published)
+                    .filter(|published| serde_json::to_string(&published.result)
+                        .is_ok_and(|text| text.len() <= SHOWN_RESULT_BYTES)),
+                _ => None,
+            };
+            shown.push(ShownWorker { row: worker.describe(published.as_ref()), published });
+        }
+        shown
+    }
+
+    /// Call when the rows go to the root: a publication in them needs no other read.
+    pub(crate) fn record_shown(&self, shown: &[ShownWorker]) {
+        shown.iter().filter_map(|worker| worker.published.as_ref()).for_each(|published| self.record_root_read(published));
+    }
+
     /// The `wanted` workers that wait on the root and whose attempt is still open. Asks the
     /// store only when memory names such a worker. A store error names none.
     pub(crate) async fn waiting_on_root(
@@ -214,8 +247,8 @@ impl AgentTaskCoordinator {
     }
 }
 
-fn notice_text(workers: &[WaitingWorker]) -> String {
-    let workers = workers.iter().map(WaitingWorker::describe).collect::<Vec<_>>();
+fn notice_text(shown: &[ShownWorker]) -> String {
+    let workers = shown.iter().map(|worker| &worker.row).collect::<Vec<_>>();
     json!({"note": WAITING_WORKERS_NOTE, "waiting_workers": workers}).to_string()
 }
 
@@ -226,20 +259,37 @@ pub(crate) async fn report_waiting_workers(session: &Session, turn: &TurnContext
         return Ok(());
     }
     let coordinator = session.services.agent_control.task_coordinator();
-    let waiting = coordinator.waiting_on_root(|worker| !worker.announced);
-    let Ok(mut workers) = tokio::time::timeout(NOTICE_BUDGET, waiting).await else {
+    let waiting = async {
+        let workers = coordinator.waiting_on_root(|worker| !worker.announced).await;
+        let shown = coordinator.show_waiting(&workers).await;
+        (workers, shown)
+    };
+    let Ok((workers, shown)) = tokio::time::timeout(NOTICE_BUDGET, waiting).await else {
         tracing::warn!("the notice about waiting workers is left to a later request");
         return Ok(());
     };
     // Workers that do not fit stay unannounced for the next request.
-    while workers.len() > 1 && AdditionalContextUserFragment::value_requires_recovery(&notice_text(&workers)) {
-        workers.pop();
+    let mut rows = workers.into_iter().zip(shown).collect::<Vec<_>>();
+    let too_long = |rows: &[(WaitingWorker, ShownWorker)]| {
+        let shown = rows.iter().map(|(_, shown)| &shown.row).collect::<Vec<_>>();
+        AdditionalContextUserFragment::value_requires_recovery(&json!(shown).to_string())
+    };
+    while rows.len() > 1 && too_long(&rows) {
+        rows.pop();
     }
-    workers.retain(|worker| coordinator.parked_workers().claim_announcement(worker));
-    if workers.is_empty() {
+    // One result alone can still be too long for a notice, which then names the call again.
+    if too_long(&rows) {
+        for (worker, shown) in &mut rows {
+            *shown = ShownWorker { row: worker.describe(None), published: None };
+        }
+    }
+    rows.retain(|(worker, _)| coordinator.parked_workers().claim_announcement(worker));
+    if rows.is_empty() {
         return Ok(());
     }
-    let notice = AdditionalContextUserFragment::runtime_notice(WAITING_WORKERS_SOURCE, &notice_text(&workers));
+    let shown = rows.into_iter().map(|(_, shown)| shown).collect::<Vec<_>>();
+    let notice = AdditionalContextUserFragment::runtime_notice(WAITING_WORKERS_SOURCE, &notice_text(&shown));
     session.record_conversation_items(turn, std::slice::from_ref(&notice)).await?;
+    coordinator.record_shown(&shown);
     Ok(())
 }
