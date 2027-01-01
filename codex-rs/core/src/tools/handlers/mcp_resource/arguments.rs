@@ -1,5 +1,6 @@
 //! Owns which MCP resource tool arguments are accepted.
 
+use codex_mcp::McpConnectionManager;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -31,8 +32,6 @@ pub(super) struct ListResourcesArgs {
     pub(super) server: Option<String>,
     #[serde(default)]
     pub(super) cursor: Option<String>,
-    #[serde(default)]
-    pub(super) page_only: bool,
 }
 
 impl ListResourcesArgs {
@@ -41,17 +40,15 @@ impl ListResourcesArgs {
             .map(|server| server.trim().to_string());
         let cursor = validate_optional_selector("cursor", self.cursor)?;
         ensure_cursor_has_server(server.as_deref(), cursor.as_deref())?;
-        if self.page_only && server.is_none() {
-            return Err(settled_recovery_failure(FunctionCallError::RespondToModel(
-                "page_only can only be used when a server is specified".to_string(),
-            )));
-        }
-        Ok(Self {
-            server,
-            cursor,
-            page_only: self.page_only,
-        })
+        Ok(Self { server, cursor })
     }
+}
+
+/// The configured name of the server that Astra means.
+pub(super) fn known_server(manager: &McpConnectionManager, name: &str) -> Result<String, FunctionCallError> {
+    manager.resource_server_name(name).map_err(|error| {
+        settled_recovery_failure(FunctionCallError::RespondToModel(error.to_string()))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,8 +68,8 @@ pub(super) fn normalize_required_string(field: &str, value: String) -> Result<St
     Ok(value.to_string())
 }
 
-// Only the server name is normalized. Cursor and prefix bytes are opaque.
-pub(super) fn validate_optional_selector(
+// Only the server name is normalized. Cursor bytes are opaque.
+fn validate_optional_selector(
     field: &str,
     value: Option<String>,
 ) -> Result<Option<String>, FunctionCallError> {

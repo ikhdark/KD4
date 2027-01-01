@@ -15,13 +15,12 @@ use super::ListResourcesArgs;
 use super::McpResourcePreviewPlan;
 use super::RESOURCES;
 use super::execute_resource_call;
-use super::list_mcp_server_page;
+use super::known_server;
 use super::parse_args_with_default;
 use super::parse_arguments;
 use super::serialize_function_output;
 use super::take_server_result;
 use super::take_selector;
-use super::validate_optional_selector;
 
 pub struct ListMcpResourcesHandler;
 
@@ -63,25 +62,8 @@ impl ListMcpResourcesHandler {
         // decoder omits the canonical front door's operation discriminator.
         let mut selectors = arguments.clone();
         let kind = take_selector::<ResourceListKind>(&mut selectors, "kind")?.unwrap_or_default();
-        let stop_after_uri_prefix = validate_optional_selector(
-            "stop_after_uri_prefix",
-            take_selector(&mut selectors, "stop_after_uri_prefix")?,
-        )?;
         let args: ListResourcesArgs = parse_args_with_default(selectors)?;
-        let args = args.normalize()?;
-        if stop_after_uri_prefix.is_some()
-            && (args.server.is_none() || args.cursor.is_some() || kind == ResourceListKind::Templates)
-        {
-            return Err(super::settled_recovery_failure(FunctionCallError::RespondToModel(
-                "stop_after_uri_prefix requires a server and can only list concrete resources without a cursor"
-                    .to_string(),
-            )));
-        }
-        if stop_after_uri_prefix.is_some() && args.page_only {
-            return Err(super::settled_recovery_failure(FunctionCallError::RespondToModel(
-                "stop_after_uri_prefix cannot be combined with page_only".to_string(),
-            )));
-        }
+        let mut args = args.normalize()?;
         let ToolInvocation {
             session,
             step_context,
@@ -92,6 +74,9 @@ impl ListMcpResourcesHandler {
         } = invocation;
         let turn = std::sync::Arc::clone(&step_context.turn);
         let manager = step_context.mcp.manager();
+        if let Some(server) = &mut args.server {
+            *server = known_server(manager, server)?;
+        }
 
         let invocation = McpInvocation {
             server: args.server.clone().unwrap_or_else(|| "codex".to_string()),
@@ -111,7 +96,7 @@ impl ListMcpResourcesHandler {
             cancellation_token,
             async {
                 let (payload, canonical) = match kind {
-                    ResourceListKind::Resources => list_resources(manager, args, stop_after_uri_prefix).await?,
+                    ResourceListKind::Resources => list_resources(manager, args).await?,
                     ResourceListKind::Templates => list_resource_templates(manager, args).await?,
                 };
                 serialize_function_output(payload, canonical, truncation_policy)
@@ -124,49 +109,15 @@ impl ListMcpResourcesHandler {
 async fn list_resources(
     manager: &McpConnectionManager,
     args: ListResourcesArgs,
-    stop_after_uri_prefix: Option<String>,
 ) -> Result<(McpResourcePreviewPlan, serde_json::Value), FunctionCallError> {
-    let ListResourcesArgs {
-        server,
-        cursor,
-        page_only,
-    } = args;
+    let ListResourcesArgs { server, cursor } = args;
     if let Some(server_name) = server {
-        let result = list_mcp_server_page(
-            cursor,
-            page_only,
-            || async {
-                let collection = if let Some(prefix) = stop_after_uri_prefix.as_deref() {
-                    manager
-                        .list_resources_through_uri_prefix(&server_name, prefix)
-                        .await
-                } else {
-                    manager
-                        .list_resources_for_server(&server_name)
-                        .await
-                };
-                take_server_result(
-                    collection,
-                    &server_name,
-                    "resources/list",
-                )
-            },
-            |params| async {
-                manager
-                    .list_resources(&server_name, params)
-                    .await
-                    .map_err(|err| {
-                        FunctionCallError::RespondToModel(format!(
-                            "resources/list failed: {err:#}"
-                        ))
-                    })
-            },
-        )
-        .await?;
+        let collection = manager.list_resources_for_server(&server_name, cursor).await;
+        let result = take_server_result(collection, &server_name, "resources/list")?;
         RESOURCES.single(&server_name, &result)
     } else {
         let collection = manager
-            .list_all_resources(|_| true)
+            .list_all_resources(codex_mcp::ALL_SERVERS_PATIENCE)
             .await;
         RESOURCES.all(&collection)
     }
