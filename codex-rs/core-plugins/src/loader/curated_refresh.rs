@@ -108,16 +108,18 @@ pub(crate) fn refresh_curated_plugin_cache(
             continue;
         };
 
-        let refreshed = match store.read_plugin(plugin_id) {
-            Ok(installed)
-                if installed.root.as_ref().is_some_and(|root| {
-                    root == &store.plugin_root(plugin_id, &cache_plugin_version)
-                        || installed_tree_matches(source_path.as_path(), root.as_path(), None)
-                }) =>
-            {
-                continue;
-            }
-            Ok(_) | Err(PluginStoreError::Uncommitted) => store
+        // The read lease ends here: the installation below needs the entry for itself.
+        let current = match store.read_plugin(plugin_id) {
+            Ok(installed) => Ok(installed.root.as_ref().is_some_and(|root| {
+                root == &store.plugin_root(plugin_id, &cache_plugin_version)
+                    || installed_tree_matches(source_path.as_path(), root.as_path(), None)
+            })),
+            Err(PluginStoreError::Uncommitted) => Ok(false),
+            Err(err) => Err(err),
+        };
+        let refreshed = match current {
+            Ok(true) => continue,
+            Ok(false) => store
                 .install_with_version(source_path, plugin_id.clone(), cache_plugin_version.clone()),
             Err(err) => Err(err),
         };

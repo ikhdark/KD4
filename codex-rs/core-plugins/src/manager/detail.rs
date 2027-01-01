@@ -3,6 +3,7 @@
 use super::ConfiguredMarketplacePlugin;
 use super::PluginsConfigInput;
 use super::PluginsManager;
+use super::own_thread::on_own_thread;
 use crate::app_mcp_routing::projected_mcp_server_names;
 use crate::is_openai_curated_marketplace_name;
 use crate::loader::discover_plugin_apps_from_manifest;
@@ -317,7 +318,7 @@ impl PluginDetailSource {
         let plugin_key_for_read = plugin_key.clone();
         let fallback = plugin.manifest_fallback.clone();
         let effective_config = config.config_layer_stack.effective_config();
-        let (source_path, manifest, held) = tokio::task::spawn_blocking(move || {
+        let (source_path, manifest, held) = on_own_thread("plugin-detail", move || {
             let mut download = None;
             let mut marketplace_lease = if is_openai_curated_marketplace_name(&marketplace_name) {
                 None

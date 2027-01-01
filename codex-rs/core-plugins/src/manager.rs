@@ -28,6 +28,7 @@ mod loading;
 mod maintenance;
 mod marketplace_refresh;
 mod non_curated_refresh;
+mod own_thread;
 mod remote_refresh;
 mod workspace_access;
 

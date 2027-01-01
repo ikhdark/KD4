@@ -16,6 +16,7 @@ use super::PluginMarketplaceScope;
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use super::marketplace_refresh::EffectivePluginsChangedNotifier;
+use super::own_thread::on_own_thread;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::resolve_configured_marketplace_root;
 use crate::is_openai_curated_marketplace_name;
@@ -105,7 +106,8 @@ impl PluginsManager {
                     return;
                 };
                 let inputs = inputs.clone();
-                let succeeded = tokio::task::spawn_blocking(move || manager.run_maintenance_pass(&inputs))
+                let pass = move || manager.run_maintenance_pass(&inputs);
+                let succeeded = on_own_thread("plugins-maintenance", pass)
                     .await
                     .unwrap_or_else(|err| {
                         warn!(target: "codex_core_plugins::manager", error = %err, "plugin maintenance worker failed");
