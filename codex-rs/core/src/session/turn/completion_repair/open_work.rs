@@ -47,25 +47,30 @@ const SHORT_TEXT_BYTES: usize = 200;
 /// A row that keeps its IDs, operation and recovery calls and shortens only its texts.
 fn shortened_row(row: &Value) -> Value {
     let mut row = row.clone();
+    let mut shortened = false;
     for (field, value) in row.as_object_mut().into_iter().flatten() {
         // A shortened call would no longer work.
         if field != "owner_recovery" {
-            shorten_texts(value);
+            shortened |= shorten_texts(value);
         }
     }
-    row["shortened"] = json!(true);
+    if shortened {
+        row["shortened"] = json!(true);
+    }
     row
 }
 
-fn shorten_texts(value: &mut Value) {
+/// Whether a text was too long.
+fn shorten_texts(value: &mut Value) -> bool {
     match value {
         Value::String(text) if text.len() > SHORT_TEXT_BYTES => {
             text.truncate(text.floor_char_boundary(SHORT_TEXT_BYTES));
             text.push('…');
+            true
         }
-        Value::Array(items) => items.iter_mut().for_each(shorten_texts),
-        Value::Object(fields) => fields.values_mut().for_each(shorten_texts),
-        _ => {}
+        Value::Array(items) => items.iter_mut().fold(false, |any, item| shorten_texts(item) | any),
+        Value::Object(fields) => fields.values_mut().fold(false, |any, field| shorten_texts(field) | any),
+        _ => false,
     }
 }
 
