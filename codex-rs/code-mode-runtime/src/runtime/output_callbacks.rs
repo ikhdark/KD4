@@ -1,7 +1,6 @@
 //! The text output callbacks.
 
 mod images;
-mod tool_result_format;
 
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::OutputAttribution;
@@ -11,7 +10,6 @@ use super::value::serialize_output_text;
 use super::value::throw_type_error;
 pub(super) use images::generated_image_callback;
 pub(super) use images::image_callback;
-pub(super) use tool_result_format::format_tool_result_callback;
 
 pub(super) fn text_callback(
     scope: &mut v8::PinScope<'_, '_>,

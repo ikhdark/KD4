@@ -21,11 +21,12 @@ const NAMESPACE_READ_FAILED: &str = "failed to read tool namespace";
 const TOOL_NAME_ALLOCATION_FAILED: &str = "failed to allocate tool name";
 const CALLBACK_INDEX_OUT_OF_RANGE: &str = "tool callback index exceeds u32";
 
-/// The bare call form the model reaches for inside a cell. It forwards to the
-/// native `exec_command` nested tool when enabled. Otherwise it points to the
+/// The bare call form the model reaches for inside a cell. It is `run_command`
+/// when the native `exec_command` is enabled. Otherwise it points to the
 /// same discovery names and resolution guidance as the public resolver.
 const EXEC_COMMAND_ALIAS: &str = "exec";
 const EXEC_COMMAND_GLOBAL_NAME: &str = "exec_command";
+const RUN_COMMAND_GLOBAL_NAME: &str = "run_command";
 const MISSING_COMMAND: &str =
     "No native `exec_command` is enabled in this cell, so `exec(...)` cannot run a command.";
 const AVAILABLE_NAMES: &str = "Enabled names: ";
@@ -40,8 +41,13 @@ pub(super) fn install_exec_alias<'s>(
     if enabled_tools.index_of(EXEC_COMMAND_ALIAS).is_some() {
         return Ok(());
     }
-    if let Some(index) = enabled_tools.native_index(EXEC_COMMAND_GLOBAL_NAME) {
-        return install_tool_property(scope, global, EXEC_COMMAND_ALIAS, index);
+    if enabled_tools.native_index(EXEC_COMMAND_GLOBAL_NAME).is_some() {
+        let key = v8::String::new(scope, RUN_COMMAND_GLOBAL_NAME)
+            .ok_or_else(|| TOOL_NAME_ALLOCATION_FAILED.to_string())?;
+        let run_command = global.get(scope, key.into())
+            .filter(|value| value.is_function())
+            .ok_or_else(|| "missing command collection helper".to_string())?;
+        return set_global(scope, global, EXEC_COMMAND_ALIAS, run_command);
     }
     let function = helper_function(scope, EXEC_COMMAND_ALIAS, missing_exec_alias_callback)?;
     set_global(scope, global, EXEC_COMMAND_ALIAS, function.into())
@@ -108,16 +114,27 @@ pub(super) fn resolve_native_tool_callback(
     }
 }
 
-fn return_diagnostic(
+/// A script may test for an optional tool, so a miss is undefined. The reason is kept for the
+/// error of a script that did not test.
+fn return_unresolved(
     scope: &mut v8::PinScope<'_, '_>,
     mut retval: v8::ReturnValue<v8::Value>,
-    diagnostic: &serde_json::Value,
-    kind: &str,
+    asked_for_diagnostic: bool,
+    requested_name: Option<&str>,
+    mut diagnostic: serde_json::Value,
 ) {
-    match value::json_to_v8(scope, diagnostic) {
-        Some(value) => retval.set(value),
-        None => throw_type_error(scope, &format!("failed to create {kind} diagnostic")),
+    diagnostic["name"] = serde_json::json!(requested_name);
+    if asked_for_diagnostic {
+        match value::json_to_v8(scope, &diagnostic) {
+            Some(value) => retval.set(value),
+            None => throw_type_error(scope, "failed to create resolution diagnostic"),
+        }
+        return;
     }
+    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+        state.unresolved_tool = Some(diagnostic);
+    }
+    retval.set(v8::undefined(scope).into());
 }
 
 pub(super) fn resolve_tool_callback(
@@ -160,15 +177,11 @@ pub(super) fn resolve_tool_callback(
             .as_deref()
             .and_then(|name| enabled_tools.resolve_script_spelling(name))
     }) else {
-        if diagnostic {
-            let value = enabled_tools
-                .as_deref()
-                .unwrap_or(&EnabledToolCatalog::default())
-                .resolution_diagnostic(requested_name.as_deref());
-            return_diagnostic(scope, retval, &value, "resolution");
-            return;
-        }
-        retval.set(v8::undefined(scope).into());
+        let value = enabled_tools
+            .as_deref()
+            .unwrap_or(&EnabledToolCatalog::default())
+            .resolution_diagnostic(requested_name.as_deref());
+        return_unresolved(scope, retval, diagnostic, requested_name.as_deref(), value);
         return;
     };
     if let Some(operation) = required_operation
@@ -176,14 +189,10 @@ pub(super) fn resolve_tool_callback(
             .as_deref()
             .is_some_and(|catalog| catalog.supports_operation(index, operation))
     {
-        if diagnostic {
-            let value = serde_json::json!({
-                "status": ResolutionStatus::OperationUnavailable, "name": requested_name, "operation": operation,
-            });
-            return_diagnostic(scope, retval, &value, "operation");
-        } else {
-            retval.set(v8::undefined(scope).into());
-        }
+        let value = serde_json::json!({
+            "status": ResolutionStatus::OperationUnavailable, "operation": operation,
+        });
+        return_unresolved(scope, retval, diagnostic, requested_name.as_deref(), value);
         return;
     }
     match tool_function(scope, index) {

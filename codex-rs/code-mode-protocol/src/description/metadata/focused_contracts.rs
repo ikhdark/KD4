@@ -3,7 +3,6 @@
 use serde_json::Value as JsonValue;
 
 use crate::description::contract_sections::exceeds_section;
-use crate::description::exec_prompt::RECOVER_OUTPUT;
 use crate::description::schema_ts::hoist_shared_fragments;
 use crate::description::schema_ts::render_json_schema_to_typescript_recording;
 use crate::description::tool_definition::ToolDefinition;
@@ -158,7 +157,7 @@ pub(super) fn add_focused_contracts<'a>(
                 *needs_output_root |= referenced;
                 let suffix = if receipt_hint.is_empty() { row_hint } else { receipt_hint };
                 sections.push(("selection_receipt", format!(
-                    "{SELECTION_RECEIPT_GUIDANCE}\n{RECOVER_OUTPUT}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
+                    "{SELECTION_RECEIPT_GUIDANCE}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
                 )));
             }
         }

@@ -15,7 +15,7 @@ It checks caller-supplied booleans, not evidence or coverage. Establish result i
 - If delivery is refused, follow delivery_refused.category and its evidence; see `/workflows/declared_workflows/delivery`. Print no failure answer in the cell.
 - Use a normal final for long reports, genuine blockers or answers needing judgment."#;
 
-pub(super) const SETTLEMENT: &str = r#"- Await every call; for a background command, its launch. Effects made before a failure remain: recover receipts, never replay. Use `Promise.allSettled` for independent calls that can fail. Command and search results and failures already print compactly, so use `text(result)` or `text(results)` instead of unpacking `.output`, `.files` or `.reason` yourself; select fields only to show less, and show full file reads with `show_source`."#;
+pub(super) const SETTLEMENT: &str = r#"- Await a call to use its result; the cell ends only when every started call has settled, also after an error, and then shows what the others returned. Effects made before a failure remain: recover receipts, never replay. Command, search, patch and image results and failures already print compactly, so use `text(result)` or `text(a, b)` instead of unpacking `.output`, `.files` or `.reason` yourself; select fields only to show less, and show file text with `show_source`."#;
 
 pub(super) const FAILURES: &str = r#"- A native failure carries `tool_failure` (also on caught exceptions): follow its safe_next_actions, and retry only if retry_safe. Resume live_operations through their handle instead of starting a duplicate. {timeout_ms} overrides a nested call's deadline; expiry does not stop the process."#;
 
@@ -25,16 +25,15 @@ pub(super) const STATE: &str = concat!(
     "They keep functions too: store(\"grep\", async (path, re) => {...}) once, then await load(\"grep\")(path, /x/) in later cells. ",
     "A stored function keeps its own source, not outer variables; pass those or load() them inside. ",
     "Reuse a key when its value is superseded; deleteStored(key) frees a key. ",
-    "listKeys() returns {keys,entries,entry_bytes,usage,next_after}; page with listKeys({after: page.next_after}) until null. ",
-    "Aligned entries distinguish committed values from this cell's staged writes. ",
+    "listKeys() is the array of keys; printed, it also shows their types, sizes and the usage. ",
     "An uncaught quota error rolls back stored keys, not completed tools.",
 );
 
 const PLAN_WORKFLOW: &str = concat!(
-    "await set_plan_status(prior,[[index,status],...],resolveIds?) changes and closes steps; prior is the latest update_plan result. ",
+    "await set_plan_status([[index,status],...],resolveIds?) changes and closes steps of the plan as this turn was last shown it. ",
     "[index,'blocked',reason] reports a step that cannot go on. ",
-    "await advance_plan_step(prior,completedIndex,nextIndex) completes one step and starts the next. ",
-    "Both send the revision and return the new result; keep it as the next prior. ",
+    "await advance_plan_step(completedIndex,nextIndex) completes one step and starts the next. ",
+    "Both return the new result. Passed as the first argument, an update_plan result makes them refuse a plan that has changed since. ",
     "To break a step down or add found work, see update_plan section('breakdown'). ",
     "To drop steps that the user withdrew, see update_plan section('withdrawal').",
 );
@@ -95,14 +94,14 @@ const STATE_BOUNDARY: &str = concat!(
 
 pub(super) fn cell_state() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["store", "load", "listKeys", "deleteStored", "image", "yield_control"],
+        "helpers": ["store", "load", "listKeys", "deleteStored", "yield_control"],
+        "text": "text(...values) prints every argument. An image result of a tool, an MCP result with image blocks or a data URI object {image_url, detail?} prints as an image. A plan result that the script does not print or inspect prints itself at the end of the cell.",
         "return": "A top-level return runs the cell as the body of an async function: it ends the cell, and a returned value other than undefined is printed. Static export does not compile in such a cell.",
         "storage": concat!(
-            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 16 MiB, drafts of refused plans included. ",
+            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 16 MiB. Drafts that KD4 keeps of refused plans and failed cells give way first. ",
             "Retain parsed inputs that fit so later edits, checks and new questions can reuse them with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
             "Keep related fields in one value, overwrite a key when its value is superseded and retire stale copies with deleteStored(key). ",
-            "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes and .entries, .next_after (pass it as after; null ends) and .usage. The default page is 32 keys. ",
-            "Call before writes for the committed snapshot. Like load, later pages reflect this cell's replacements, additions and deletions. ",
+            "listKeys() is an array of all keys with aligned .entry_bytes and .entries and with .usage. Like load, it reflects this cell's replacements, additions and deletions. ",
             "Each entry has JSON type, state (committed or staged), producer_cell (null for staged or unknown) and sources (up to four retained read references, not proof of freshness or coverage). ",
             "A host restart can lose producer IDs: rely on them only within one host lifetime. ",
             "An uncaught quota error rolls back staged keys, not completed tools. ",
@@ -112,9 +111,9 @@ pub(super) fn cell_state() -> serde_json::Value {
         "integers": "Native JSON results hold integers outside JavaScript's safe range as BigInt, which does not mix with Number in arithmetic. JSON.stringify writes their exact digits (not with a property-list replacer); JSON.parse of that text rounds them. text(result) shows them as {\"$bigint\":\"...\"}.",
         "persist": PERSIST,
         "settlement": concat!(
-            "Outstanding unawaited calls cause a cell error and cancellation, not rollback, and an uncaught rejection ends the cell. ",
+            "The cell waits for calls that the script did not await. After an uncaught rejection no further call starts, those already started get up to 15 seconds to settle, and the results appear under the error. ",
+            "At most 128 calls run at once; further ones wait for a free place. ",
             "Earlier effects survive failure; recover receipts, never replay them. ",
-            "Prefer read_files for independent file reads and Promise.allSettled, not Promise.all, for other independent fallible calls. ",
             "Commands can run at the same time; start one only after another when it reads or writes what the other writes."
         ),
         "failures": concat!(

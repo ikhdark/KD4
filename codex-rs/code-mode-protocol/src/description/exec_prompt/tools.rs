@@ -21,7 +21,7 @@ pub(super) fn helpers(workflows: &str) -> String {
 }
 
 const RESOLVE_TOOL_CONTRACT: &str = concat!(
-    "resolve_tool(name,{operation?,diagnostic?}) returns the admitted callable, or undefined if the tool or the operation is unavailable; diagnostic:true returns a diagnostic object instead of undefined. ",
+    "resolve_tool(name,{operation?}) returns the admitted callable, or undefined if the tool or the operation is unavailable; a script that calls undefined gets the reason and the closest names in its error. ",
     ".description is the core contract and .section(name) a listed detail section; an unknown section returns an index or notice, not a contract. ",
     "Check numbered continuations. Namespace instructions may appear in .description or its listed guidance section. ",
     "Discovery names are not interchangeable with JavaScript property paths: invoke the returned function or the exact declared tools namespace/member. ",

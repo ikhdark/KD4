@@ -16,12 +16,9 @@ pub(crate) const MAX_STORED_WRITES: usize = 2 * MAX_SESSION_STORED_VALUES;
 /// beside the session's other values. It is written to disk with the session, so
 /// it stays below the largest read batch; `store` names the limit when it refuses.
 pub(crate) const MAX_SESSION_STORED_VALUE_BYTES: usize = 16 * 1024 * 1024;
-/// Keys returned by one `listKeys` page when the caller does not ask.
-pub(crate) const DEFAULT_LIST_KEYS_LIMIT: u64 = 32;
-/// Largest `listKeys` page. A larger request is clamped to this and paged with
-/// `next_after`, so the ceiling bounds one result without hiding any key.
+/// Largest `listKeys` page, which is the whole store unless the caller asks for less.
 /// Public so the tool contract can state the real number to the model.
-pub const MAX_LIST_KEYS_LIMIT: u64 = 64;
+pub const MAX_LIST_KEYS_LIMIT: u64 = MAX_SESSION_STORED_VALUES as u64;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

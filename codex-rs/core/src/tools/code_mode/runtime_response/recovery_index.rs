@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const NOTICE_DECODER: &str =
-    "await recovery_directory(notice) returns historical rows, not fresh execution";
-const DIRECTORY_DECODER: &str = "await recovery_directory(directory)";
+    "(await select_output(notice)).nested_results: historical rows, not fresh execution";
+const DIRECTORY_DECODER: &str = "(await select_output(directory)).nested_results";
 
 const DIRECTORY_VERSION: u8 = 1;
 

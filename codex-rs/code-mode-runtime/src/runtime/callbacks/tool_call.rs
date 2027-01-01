@@ -1,5 +1,7 @@
 //! Owns dispatch of a nested tool call from JavaScript.
 
+use std::sync::Arc;
+
 use codex_code_mode_protocol::MAX_TOOL_TIMEOUT_MS;
 use codex_protocol::ToolName;
 
@@ -37,7 +39,11 @@ pub(in crate::runtime) fn tool_callback(
             return;
         }
     };
-    // Only the canonical callable and its original payload are sent to the host.
+    let input = scope.get_slot::<RuntimeState>()
+        .map(|state| Arc::clone(&state.enabled_tools))
+        .and_then(|catalog| catalog.grouped_input(tool_index, input.as_ref()))
+        .or(input);
+    // Only the canonical callable and its payload are sent to the host.
     // A trusted catalog annotation selects local policy and result projection.
     let invocation = (|| {
         let state = scope
@@ -104,6 +110,10 @@ pub(in crate::runtime) fn tool_callback(
             return;
         }
     };
+    if let Some(refused) = scope.get_slot::<RuntimeState>().and_then(super::super::completion::refused_after_failure) {
+        throw_type_error(scope, refused);
+        return;
+    }
     if native
         && let Some(held) = scope.get_slot::<RuntimeState>()
             .and_then(|state| state.command_exits.held(&semantic_name.name))
@@ -143,29 +153,26 @@ pub(in crate::runtime) fn tool_callback(
     }
 
     let resolver = v8::Global::new(scope, resolver);
-    let (id, event_tx) = {
+    let id = {
         let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
             throw_type_error(scope, RuntimeState::UNAVAILABLE);
             return;
         };
         let id = format!("{}:tool-{}", state.tool_call_id, state.next_tool_call_id);
         state.next_tool_call_id = state.next_tool_call_id.saturating_add(1);
-        let event_tx = state.event_tx.clone();
         state.pending_tool_calls.insert(id.clone(), (resolver, semantic_name));
-        (id, event_tx)
+        id
     };
     let causal_predecessors = super::super::causal::tool(scope, promise, &id);
-    if event_tx
-        .send(RuntimeEvent::ToolCall {
-            id: id.clone(),
-            causal_predecessors,
-            name: tool_name,
-            kind: tool_kind,
-            input,
-            timeout_ms,
-        })
-        .is_err()
-    {
+    let call = RuntimeEvent::ToolCall {
+        id: id.clone(),
+        causal_predecessors,
+        name: tool_name,
+        kind: tool_kind,
+        input,
+        timeout_ms,
+    };
+    if scope.get_slot_mut::<RuntimeState>().is_some_and(|state| !state.dispatch_or_queue(&id, call)) {
         if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
             state.pending_tool_calls.remove(&id);
         }

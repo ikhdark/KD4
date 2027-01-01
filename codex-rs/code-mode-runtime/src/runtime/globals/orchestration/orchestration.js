@@ -44,6 +44,8 @@ function reparsedJson(value) {
     fail, integer, capped, bytes: utf8Length, capability, isLineWindow, ownDescriptor, nativeIsArray,
     arrayPush, arrayMap, arrayEvery, defineProperty, nativeJSON, nativeStringify,
   };
+  installPrinting(common);
+  installKeyList(common);
   const packets = createCommandPackets(common);
   installOutputRecovery(common);
   const {exactLineSpan, restoreLineWindows} = installSourceLines(common);
@@ -55,10 +57,13 @@ function reparsedJson(value) {
 
   const stepStatuses = Object.freeze(Object.values(StepStatus));
   Object.defineProperty(globalThis, "set_plan_status", {
-    value: async function set_plan_status(prior, updates, resolve = []) {
-      if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
+    value: async function set_plan_status(...args) {
+      // Without a prior result the plan owner compares with the plan that this turn was shown.
+      const [prior, updates = [], resolve = []] = Array.isArray(args[0]) ? [undefined, ...args] : args;
+      const revision = prior?.revision;
+      if ((revision !== undefined && !/^[a-f0-9]{64}$/.test(revision)) ||
           !Array.isArray(updates) || !Array.isArray(resolve) || (!updates.length && !resolve.length))
-        throw new TypeError("expected a prior plan result and status pairs or explicit resolution IDs");
+        throw new TypeError("expected [index,status] pairs or explicit resolution IDs");
       const set = updates.map(pair => {
         const blocks = Array.isArray(pair) && pair[1] === StepBlock.Blocked;
         if (!Array.isArray(pair) || pair.length !== (blocks ? 3 : 2) || !Number.isSafeInteger(pair[0]) ||
@@ -66,7 +71,7 @@ function reparsedJson(value) {
           throw new TypeError("expected [index,status] pairs, or [index,\"blocked\",reason]");
         return {index: pair[0], status: pair[1], ...(blocks && {reason: pair[2]})};
       });
-      return capability("update_plan")({expected_revision: prior.revision,
+      return capability("update_plan")({...(revision !== undefined && {expected_revision: revision}),
         ...(set.length && {set}),
         ...(resolve.length && {resolve})});
     },
@@ -75,7 +80,8 @@ function reparsedJson(value) {
   // The caller certifies the outgoing step. Send both statuses in one CAS
   // update so the plan never observes two in-progress steps.
   Object.defineProperty(globalThis, "advance_plan_step", {
-    value: async function advance_plan_step(prior, completed, next) {
+    value: async function advance_plan_step(...args) {
+      const [prior, completed, next] = typeof args[0] === "number" ? [undefined, ...args] : args;
       if (completed === next) throw new TypeError("expected distinct outgoing and incoming step indexes");
       return globalThis.set_plan_status(prior, [[completed, StepStatus.Completed], [next, StepStatus.InProgress]]);
     },

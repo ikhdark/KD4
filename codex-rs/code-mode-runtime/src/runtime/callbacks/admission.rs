@@ -4,7 +4,7 @@ use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 
-use super::super::MAX_OUTSTANDING_CALLBACKS_PER_CELL;
+use super::super::MAX_ADMITTED_CALLBACKS_PER_CELL;
 use super::super::RuntimeState;
 use super::super::value::throw_type_error;
 
@@ -44,7 +44,7 @@ pub(super) fn reject_callback_limit(
     retval: &mut v8::ReturnValue<v8::Value>,
 ) {
     let message = format!(
-        "code mode cell exceeded its limit of {MAX_OUTSTANDING_CALLBACKS_PER_CELL} outstanding tool calls"
+        "code mode cell exceeded its limit of {MAX_ADMITTED_CALLBACKS_PER_CELL} outstanding tool calls"
     );
     let mut failure = ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message);
     failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
@@ -56,7 +56,7 @@ pub(super) fn reject_callback_limit(
         failure.details = Some(serde_json::json!({
             "reason": "callback_capacity",
             "requested_tool": requested_tool.map(|tool| &tool.tool_name),
-            "limit": MAX_OUTSTANDING_CALLBACKS_PER_CELL,
+            "limit": MAX_ADMITTED_CALLBACKS_PER_CELL,
             "outstanding_callbacks": state.pending_tool_calls.len(),
         }));
     }
@@ -72,13 +72,4 @@ pub(super) fn reject_callback_limit(
     }
     resolver.reject(scope, error);
     retval.set(promise.into());
-}
-
-pub(in crate::runtime) fn callback_capacity_available(
-    scope: &mut v8::PinScope<'_, '_>,
-    _args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let available = scope.get_slot::<RuntimeState>().is_some_and(RuntimeState::can_admit_callback);
-    retval.set(v8::Boolean::new(scope, available).into());
 }

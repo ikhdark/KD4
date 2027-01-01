@@ -172,10 +172,6 @@ return function project(value, original, projected, sourceFragments) {
         registerSearchDisplay(target, clone(target), context);
       return;
     }
-    if (arguments.length === 3 && original === 'extract_result') {
-      attributionRealmIntact();
-      return extractResult(value, projected);
-    }
     // The transport codec shares this cell-owned, captured serializer, not
     // script-overridable JSON methods. BigInt never silently becomes Number.
     if (arguments.length === 3 && original === 'graph_evidence') {
