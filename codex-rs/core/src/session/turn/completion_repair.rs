@@ -137,7 +137,9 @@ pub(super) async fn recover_pending_validation(
         if !running.is_empty() {
             notices.push(pending_validation_notice(sess, turn_execution).await);
         }
-        record_developer_steering(sess, turn_context, "final_answer_deferred", notices.join("\n")).await?;
+        record_developer_steering(
+            sess, turn_context, "final_answer_deferred", answer_check::sent_back(notices.join("\n")),
+        ).await?;
         answer_check::tell_refusal(sess, turn_context, answer_check::NEEDS_CHECK_RESULT).await;
         state.nudged_checks.extend(running);
         state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
@@ -487,7 +489,7 @@ pub(super) async fn repair_after_stop_hook(
         ),
         (None, None) => return Ok(StopHookRepair::Proceed),
     };
-    record_developer_steering(sess, turn_context, kind, notice).await?;
+    record_developer_steering(sess, turn_context, kind, answer_check::sent_back(notice)).await?;
     answer_check::tell_refusal(sess, turn_context, reason).await;
     state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
     state.surfaced_result = None;
