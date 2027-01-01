@@ -6,7 +6,7 @@ mod pending_send;
 use super::WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT;
 use super::errors::map_wrapped_websocket_error_event;
 use super::errors::websocket_closed_before_dispatch;
-use super::errors::websocket_dispatch_outcome_unknown;
+use super::errors::socket_error_loses_connection;
 use super::errors::websocket_response_close_error;
 use super::silence::LinkProbe;
 use crate::error::ApiError;
@@ -431,34 +431,45 @@ impl WsStream {
         let prior_write_id = self.last_write_id();
         let write_deadline = Instant::now() + write_timeout;
         permit.send(WsCommand::Send { message, dispatch_guard, receipt });
-        let reason = match tokio::time::timeout_at(write_deadline, rx_result).await {
+        let (mut connection_lost, reason) = match tokio::time::timeout_at(write_deadline, rx_result).await {
             Ok(Ok(Ok(()))) => return Ok(()),
             Ok(Ok(Err(WsSendError::NotSent))) => {
                 return Err(websocket_closed_before_dispatch());
             }
             Ok(Ok(Err(WsSendError::Admission(error)))) => return Err(ApiError::Transport(TransportError::Build(error))),
-            Ok(Ok(Err(WsSendError::Socket(error)))) => format!("failed to send websocket request: {error}"),
-            Ok(Ok(Err(WsSendError::OutcomeUnknown))) => "websocket write was interrupted".into(),
-            Ok(Err(_)) => "websocket send acknowledgement was lost".into(),
-            Err(_) => format!(
-                "websocket request write timed out after {}ms",
-                write_timeout.as_millis(),
+            Ok(Ok(Err(WsSendError::Socket(error)))) => (
+                socket_error_loses_connection(&error),
+                format!("Sending the request to the model failed: {error}."),
             ),
+            // The reader or a close frame ended the write. What it saw is asked below.
+            Ok(Ok(Err(WsSendError::OutcomeUnknown))) | Ok(Err(_)) => {
+                (false, "Sending the request to the model was interrupted.".into())
+            }
+            Err(_) => (false, format!(
+                "Sending the request to the model took longer than {} seconds.",
+                write_timeout.as_secs(),
+            )),
         };
         let recover_until = write_deadline.min(Instant::now() + WEBSOCKET_WRITE_ERROR_READ_GRACE);
-        if let Some(rejection) = self.early_rejection(prior_write_id, recover_until).await {
-            return Err(rejection);
+        match self.end_during_send(prior_write_id, recover_until).await {
+            Some(EndDuringSend::Rejected(rejection)) => return Err(rejection),
+            Some(EndDuringSend::ConnectionLost) => connection_lost = true,
+            None => {}
         }
-        Err(websocket_dispatch_outcome_unknown(format_args!(
-            "Model request outcome is unknown after dispatch ({reason})"
-        )))
+        tracing::warn!(target: LOG_TARGET, connection_lost, %reason,
+            "the outcome of a model request is unknown after its dispatch began");
+        Err(if connection_lost {
+            ApiError::dispatch_connection_lost()
+        } else {
+            ApiError::dispatch_outcome_unknown(reason)
+        })
     }
 
-    async fn early_rejection(
+    async fn end_during_send(
         &mut self,
         prior_write_id: usize,
         deadline: Instant,
-    ) -> Option<ApiError> {
+    ) -> Option<EndDuringSend> {
         // Examine at most the first queued application frame. If it shows
         // progress, belongs to an earlier send, or is unrecognized, a later
         // rejection does not prove this dispatch was never accepted.
@@ -468,9 +479,16 @@ impl WsStream {
             if Instant::now() >= deadline {
                 return None;
             }
-            tokio::time::timeout_at(deadline, self.next()).await.ok()??.ok()?
+            match tokio::time::timeout_at(deadline, self.next()).await.ok()?? {
+                Ok(staged) => staged,
+                Err(WsReceiveFailure::Eof) => return Some(EndDuringSend::ConnectionLost),
+                Err(WsReceiveFailure::Socket(error)) => {
+                    return socket_error_loses_connection(&error).then_some(EndDuringSend::ConnectionLost);
+                }
+                Err(WsReceiveFailure::Local(_)) => return None,
+            }
         };
-        classify_early_rejection(staged, prior_write_id)
+        classify_end_during_send(staged, prior_write_id)
     }
 
     /// Never waits: a full queue already shows that the socket task is not draining it.
@@ -530,7 +548,13 @@ impl Drop for WsStream {
     }
 }
 
-fn classify_early_rejection(staged: StagedWsMessage, prior_write_id: usize) -> Option<ApiError> {
+/// What the peer's side shows about a request whose write did not finish.
+enum EndDuringSend {
+    Rejected(ApiError),
+    ConnectionLost,
+}
+
+fn classify_end_during_send(staged: StagedWsMessage, prior_write_id: usize) -> Option<EndDuringSend> {
     if staged.write_id != prior_write_id.wrapping_add(1) {
         return None;
     }
@@ -547,5 +571,11 @@ fn classify_early_rejection(staged: StagedWsMessage, prior_write_id: usize) -> O
         Message::Close(frame) => websocket_response_close_error(frame, false),
         _ => return None,
     };
-    matches!(error, ApiError::WebsocketRejected { .. }).then_some(error)
+    match error {
+        ApiError::WebsocketRejected { .. } => Some(EndDuringSend::Rejected(error)),
+        ApiError::WebsocketClosed { code, .. } if ApiError::close_loses_connection(code) => {
+            Some(EndDuringSend::ConnectionLost)
+        }
+        _ => None,
+    }
 }

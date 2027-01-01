@@ -184,6 +184,7 @@ fn prepare_all(
     invocation: &ToolInvocation,
     requests: Vec<Result<SpawnRequest, FunctionCallError>>,
 ) -> Vec<Result<PendingSpawn, FunctionCallError>> {
+    #[expect(clippy::needless_collect, reason = "Every name has to be registered before the first reference is resolved")]
     let admitted = requests.into_iter()
         .map(|request| request.and_then(|request| Ok((admit(invocation, &request)?, request))))
         .collect::<Vec<_>>();

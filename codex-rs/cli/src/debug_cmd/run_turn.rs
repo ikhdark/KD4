@@ -62,7 +62,8 @@ pub(crate) struct DebugRunTurnCommand {
     /// thread. Calls are call_<entry>_<item>, and call_<task_name>_<entry>_<item> in a worker.
     ///
     /// A reply that does not complete is {"items": [...], "close": 1012}, which closes the
-    /// connection with that code, {"items": [...], "close": "drop"}, which loses it, or
+    /// connection with that code (1005: without one), {"items": [...], "close": "drop"},
+    /// which loses it, or
     /// {"items": [...], "error": {"status": 503, "error": {"code": "server_is_overloaded"}}},
     /// which sends this error event, with optional "headers". Without items it ends before the
     /// response starts. Add an entry for each request that recovery should send. See

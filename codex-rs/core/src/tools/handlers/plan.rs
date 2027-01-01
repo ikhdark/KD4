@@ -173,6 +173,8 @@ impl PlanHandler {
                 revision: staged.revision().to_owned(),
                 lineage: staged.update.lineage.clone(),
                 delegations: Default::default(),
+                later_messages: staged.later_messages.clone()
+                    .filter(|_| !turn.session_source.is_non_root_agent()),
                 verification_gap: None,
                 gap_holds_answer: false,
             };

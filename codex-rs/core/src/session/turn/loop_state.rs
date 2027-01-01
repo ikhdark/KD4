@@ -22,7 +22,6 @@ use super::context_maintenance::ContextPressureRelief;
 use super::context_maintenance::SoftLimitWaiver;
 use super::held_delivery::BlockedNativeDelivery;
 use super::completion_repair::OpenWorkRepair;
-use super::sampling_retry::StreamInterruptionRecovery;
 use super::answer_delivery::NoProseAuthorization;
 use super::generation_budget::LogicalGenerationBudget;
 use super::input::RecordedInputOutcome;
@@ -36,7 +35,6 @@ pub(super) struct TurnLoopState {
     pub(super) stop_hook_bookkeeping_revisions: u64,
     pub(super) completion_evidence: Option<String>,
     pub(super) provider_overflow_recovery_attempted: bool,
-    pub(super) stream_interruption_recovery: StreamInterruptionRecovery,
     // How the overflow arm last relieved the context, until a request
     // completes. A summary leaves no smaller history to summarize.
     pub(super) unsampled_overflow_relief: Option<ContextPressureRelief>,
@@ -76,7 +74,6 @@ impl TurnLoopState {
             stop_hook_bookkeeping_revisions: 0_u64,
             completion_evidence: None,
             provider_overflow_recovery_attempted: false,
-            stream_interruption_recovery: StreamInterruptionRecovery::default(),
             unsampled_overflow_relief: None,
             soft_limit_waiver: SoftLimitWaiver::new(pending_soft_limit_waiver),
             last_agent_message: None,

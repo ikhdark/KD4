@@ -7,6 +7,7 @@ use std::sync::Arc;
 use sha2::Digest;
 use sha2::Sha256;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::plan_tool::pending::NextOperation;
 
 use super::PlanDelegationObservations;
 use super::PlanStore;
@@ -20,13 +21,17 @@ use crate::plan_store::repair_rows::quoted_step;
 
 const STATUS_AND_RESOLUTION: &str = concat!(
     "Finish unfinished_steps, then set them completed by set[].step_id. ",
-    "A step that cannot go on without something you cannot get: set it blocked, with what is missing as reason. ",
-    "Rows with blocked or waits_for (row indexes) cannot go on yet; the others can, so do those first. ",
     "open_obligations are what completed steps alone do not close; next_operation says how. ",
     "plan.continues: carry the exact ID in a new or replacement step. ",
     "inventory.dispositions: use the qualified ID, only with the required evidence. ",
     "What the user no longer wants: name its IDs in withdrawn (root only). ",
     "Recover missing lineage from the plan owner; if unavailable, report the gap. No route grants permission or proves closure.",
+);
+
+/// Sent beside the unfinished steps, so that it never takes the place of a row.
+pub const STEPS_THAT_CANNOT_GO_ON: &str = concat!(
+    "A step that cannot go on without something you cannot get: set it blocked, with what is missing as reason. ",
+    "Rows with blocked or waits_for (row indexes) cannot go on yet; the others can, so do those first.",
 );
 
 const LINEAGE_GAP: &str = "Part of the plan's history is missing, so its open work is not fully known.";
@@ -101,7 +106,8 @@ pub struct PlanExecutionSnapshot {
     pub step_states: Option<Arc<StepStates>>,
     /// Open obligations that no open step carries, such as delegated work.
     open_beside_steps: bool,
-    input_while_open: bool,
+    /// The user wrote into the running turn while the plan was open.
+    steered: bool,
     /// The step in progress: its position, ID and shortened text.
     pub active_step: Option<(usize, String, String)>,
     repair_lineage: Arc<PlanLineage>,
@@ -129,18 +135,30 @@ impl PlanExecutionSnapshot {
             && self.step_states.as_ref().is_some_and(|states| states.ready.is_empty() && !states.blocked.is_empty())
     }
 
-    /// The step in progress, when it is all that is left: a finished answer completes it. None when
-    /// the user wrote while the plan was open, because those messages have to be accounted for.
-    pub fn last_open_step(&self) -> Option<&str> {
+    /// The step in progress, when it is all that is left and nobody has reported on it since. An
+    /// answer does not show whether the step is done, so its status stays as it is. Nor is it worth
+    /// another request. None when the user wrote into this turn: closing the plan is what shows the
+    /// model those messages.
+    pub fn unreported_step(&self) -> Option<&str> {
         let states = self.step_states.as_deref();
         let mut open = self.repair_steps.iter().enumerate()
             .filter(|(index, (_, status))| *status != StepStatus::Completed
                 && !states.is_some_and(|states| states.is_parent(*index)));
         let (index, (id, status)) = open.next()?;
         (open.next().is_none() && *status == StepStatus::InProgress
-            && !self.open_beside_steps && !self.input_while_open
+            && !self.open_beside_steps && !self.steered
             && states.and_then(|states| states.block(index)).is_none())
             .then_some(id.as_str())
+    }
+
+    pub fn has_unfinished_steps(&self) -> bool {
+        self.repair_steps.iter().any(|(_, status)| *status != StepStatus::Completed)
+    }
+
+    /// Whether every open obligation is one that nothing can close any more.
+    pub fn can_only_report(&self, delegations: &PlanDelegationObservations) -> bool {
+        let rows = self.repair_lineage.pending_with_delegations(&self.obligations.unresolved, delegations);
+        !rows.is_empty() && rows.values().all(|row| row["next_operation"] == serde_json::json!(NextOperation::ReportGap))
     }
 
     /// Complete current inventory for a refused answer or seal: the unfinished
@@ -239,7 +257,7 @@ impl PlanStore {
                     has_steps: !plan.plan.is_empty(),
                     step_states: states.map(Arc::new),
                     open_beside_steps,
-                    input_while_open: current.input_while_open,
+                    steered: false,
                     active_step: plan.plan.iter().enumerate()
                         .find(|(_, step)| step.status == StepStatus::InProgress)
                         .map(|(index, step)| (index, lineage.step_id(&step.step), quoted_step(&step.step))),
@@ -257,6 +275,8 @@ impl PlanStore {
                 if snapshot.revision != current.revision() {
                     snapshot.revision = current.revision().to_owned();
                 }
+                // A message changes this without changing the plan.
+                snapshot.steered = current.later_messages.steered();
                 snapshot
             })
     }

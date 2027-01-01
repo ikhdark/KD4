@@ -456,7 +456,8 @@ impl TurnRun {
                 }
                 self.observed.reply_end(match &step.end {
                     ReplyEnd::Completed(_) => "completed".to_string(),
-                    ReplyEnd::Interrupted(ScriptedInterruption::Close(code)) => format!("closed with {code}"),
+                    ReplyEnd::Interrupted(ScriptedInterruption::Close(Some(code))) => format!("closed with {code}"),
+                    ReplyEnd::Interrupted(ScriptedInterruption::Close(None)) => "closed without a code".to_string(),
                     ReplyEnd::Interrupted(ScriptedInterruption::Dropped) => "connection dropped".to_string(),
                     ReplyEnd::Interrupted(ScriptedInterruption::Error(event)) => {
                         format!("error event with status {}", event["status"])

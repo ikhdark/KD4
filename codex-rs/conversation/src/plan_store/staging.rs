@@ -7,6 +7,7 @@ use crate::plan_store::removed_steps::account_for_removed_steps;
 use crate::plan_store::tool_request::replaces_steps;
 use super::mapped_requirement_ids;
 use super::PlanLineage;
+use super::later_messages::is_closed;
 use super::PlanStepArg;
 use super::PlanStore;
 use super::PlanStoreUpdate;
@@ -14,7 +15,6 @@ use super::PlanToolArgs;
 use super::PlanUpdateEffect;
 use super::StagedPlanUpdate;
 use codex_protocol::plan_tool::PlanItemArg;
-use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -193,9 +193,13 @@ impl PlanStore {
                 PlanUpdateEffect::StructuralRevision
             };
         }
-        if !update.lineage.has_open_work(&update.current) {
-            current.input_while_open = false;
-        }
-        Ok(StagedPlanUpdate::new(guard, Some(current), update))
+        let later_messages = if is_closed(&update.current, Some(&update.lineage)) {
+            current.later_messages.take()
+        } else {
+            None
+        };
+        let mut staged = StagedPlanUpdate::new(guard, Some(current), update);
+        staged.later_messages = later_messages;
+        Ok(staged)
     }
 }

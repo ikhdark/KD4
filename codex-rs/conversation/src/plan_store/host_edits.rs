@@ -69,7 +69,6 @@ impl PlanStore {
         for input in inputs.turn_inputs {
             Arc::make_mut(&mut next.lineage).retain_input(input.text, input.source)?;
         }
-        next.input_while_open |= next.lineage != current.lineage;
         Ok(StagedPlanUpdate::host(current, next, HostEdit::Steering))
     }
 }

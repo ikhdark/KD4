@@ -154,6 +154,7 @@ impl UnifiedExecProcessManager {
                 _ = crate::unified_exec::wait_for_turn_handoff(request.turn_handoff) => None,
             }
         };
+        locked_process.settle_search().await;
         let not_admitted = || {
             Self::unadmitted_interaction_result(
                 &prepared_handles,

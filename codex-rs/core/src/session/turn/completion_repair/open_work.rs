@@ -8,6 +8,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::plan_store::PlanExecutionSnapshot;
+use crate::plan_store::STEPS_THAT_CANNOT_GO_ON;
 use crate::session::Session;
 use crate::tool_history::CONTEXT_ORIGIN_PREFIX;
 
@@ -82,6 +83,8 @@ impl Session {
         let mut full = plan.open_work_repair(&delegations);
         let indexed = full["open_obligations"].as_object().expect("plan repair rows are indexed");
         let steps = full["unfinished_steps"].as_array().expect("plan repair steps are ordered");
+        // Like the call shape, the guidance goes along without counting toward the limits.
+        let has_steps = !steps.is_empty();
         let takes_disposition = indexed.values()
             .any(|row| row["next_operation"] == json!(NextOperation::InventoryDispositions));
         if indexed.len() <= INLINE_ROWS && steps.len() <= INLINE_ROWS
@@ -89,6 +92,9 @@ impl Session {
         {
             if takes_disposition {
                 full["disposition_call"] = json!(DISPOSITION_CALL);
+            }
+            if has_steps {
+                full["steps_that_cannot_go_on"] = json!(STEPS_THAT_CANNOT_GO_ON);
             }
             return full;
         }
@@ -134,6 +140,9 @@ impl Session {
         );
         if takes_disposition {
             preview["disposition_call"] = json!(DISPOSITION_CALL);
+        }
+        if has_steps {
+            preview["steps_that_cannot_go_on"] = json!(STEPS_THAT_CANNOT_GO_ON);
         }
 
         // The stored rows are an array, so the native structured selector can

@@ -314,6 +314,7 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
+        process.settle_search().await;
         // Observe the process before waiting for its artifact.
         let mut response = ExecCommandToolOutput {
             process_output,

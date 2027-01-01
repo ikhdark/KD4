@@ -29,6 +29,8 @@ const PLAN_RECEIPT_STEP_STATES_DESCRIPTION: &str = concat!(
     "Once steps have sub-steps, needs or a block: what each open row can do, by index. ready can go on now, blocked has a reason, ",
     "waiting needs the rows in for, and sub_steps lists the parts of a row.",
 );
+const PLAN_RECEIPT_LATER_MESSAGES_DESCRIPTION: &str =
+    "Once all steps are completed: what the user sent while the plan was open, shortened.";
 const PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION: &str =
     "Runtime evidence that is still missing.";
 const PLAN_RECEIPT_REMAINING_REQUIREMENTS_DESCRIPTION: &str =
@@ -111,6 +113,9 @@ pub(super) fn update_plan_output_schema() -> Value {
             "index":{"type":"integer","minimum":0},"steps":indexes()
         },"required":["index","steps"],"additionalProperties":false}}
     },"required":["ready"],"additionalProperties":false});
+    let later_messages = json!({"type":"object","description":PLAN_RECEIPT_LATER_MESSAGES_DESCRIPTION,"properties":{
+        "texts":ids(),"older_omitted":{"type":"integer","minimum":0},"earlier_unknown":{"type":"string"},"next":{"type":"string"}
+    },"required":["texts","older_omitted","next"],"additionalProperties":false});
     json!({
         "type":"object",
         "properties":{
@@ -131,6 +136,7 @@ pub(super) fn update_plan_output_schema() -> Value {
             "inventory":inventory,
             "pending":pending,
             "step_states":step_states,
+            "later_messages":later_messages,
             "verification_gap":{"type":"string","description":PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION}
         },
         "required":["effect","revision","current_plan","step_ids","changed","unresolved","obligations"],

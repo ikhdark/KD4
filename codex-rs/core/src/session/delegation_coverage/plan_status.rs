@@ -1,10 +1,22 @@
 //! Observe exact attempt identities for unresolved plan routes; never settles dispatches.
 
 use crate::plan_store::PlanDelegationObservations;
+use crate::plan_store::PlanExecutionSnapshot;
 use crate::plan_store::PlanLineage;
 use crate::session::Session;
 
 impl Session {
+    /// Whether another request would bring nothing but a status. Either all steps are completed and
+    /// each dispatch that is left can only be reported, or the one step in progress has no report:
+    /// the answer is delivered, and the assessment names that step as open, never as completed.
+    pub(crate) async fn can_only_report(&self, plan: &PlanExecutionSnapshot) -> bool {
+        if plan.has_unfinished_steps() {
+            return plan.unreported_step().is_some();
+        }
+        let observed = self.observe_plan_delegations(plan.repair_lineage(), &plan.obligations.unresolved).await;
+        plan.can_only_report(&observed)
+    }
+
     pub(crate) async fn observe_plan_delegations(
         &self,
         lineage: &PlanLineage,

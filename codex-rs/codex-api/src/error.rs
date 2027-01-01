@@ -74,9 +74,23 @@ pub(crate) fn websocket_idle_timeout(idle: std::time::Duration) -> String {
 }
 
 impl ApiError {
-    pub const DISPATCH_OUTCOME_UNKNOWN_CODE: &str = "dispatch_outcome_unknown";
+    pub const DISPATCH_OUTCOME_UNKNOWN_CODE: &str = codex_protocol::error::DISPATCH_OUTCOME_UNKNOWN_CODE;
+    pub const DISPATCH_CONNECTION_LOST_CODE: &str = codex_protocol::error::DISPATCH_CONNECTION_LOST_CODE;
     pub const SEARCH_DEADLINE_CODE: &str = "search_deadline_exceeded";
     pub const SEARCH_DECODE_DEADLINE_CODE: &str = "search_response_decode_deadline_exceeded";
+
+    pub(crate) fn dispatch_connection_lost() -> Self {
+        Self::ProviderFailure {
+            code: Some(Self::DISPATCH_CONNECTION_LOST_CODE.into()),
+            message: "The connection to the model dropped while the request was being sent.".into(),
+        }
+    }
+
+    /// Whether the peer's close only ends the connection. Any other code is the server's own
+    /// statement about the request or about itself.
+    pub(crate) fn close_loses_connection(code: Option<u16>) -> bool {
+        matches!(code, None | Some(1000 | 1001 | 1012 | 1013))
+    }
 
     pub(crate) fn dispatch_outcome_unknown(message: String) -> Self {
         Self::ProviderFailure {

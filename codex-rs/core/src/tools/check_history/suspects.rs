@@ -57,7 +57,7 @@ impl Suspect {
         let (first, last) = self.edits.first().zip(self.edits.last())?;
         // Where the next edit found other content, somebody changed it without a record.
         let is_unbroken = self.edits.windows(2).all(|pair| pair[0].2 == pair[1].1);
-        (is_unbroken && self.edits.iter().all(|(own, ..)| *own)).then(|| (first.1.as_deref(), last.2.as_deref()))
+        (is_unbroken && self.edits.iter().all(|(own, ..)| *own)).then_some((first.1.as_deref(), last.2.as_deref()))
     }
 }
 
@@ -87,7 +87,8 @@ impl Suspects {
         let mut unsettled = failed.unsettled(&moment).await;
         unsettled.extend(pass.unsettled.iter().cloned());
         let thread = session.thread_id().to_string();
-        let edits = edits_after(&session.codex_home().await, pass.position).await.unwrap_or_default();
+        // Without the record nobody can tell own changes from those of others, so nothing is said.
+        let edits = edits_after(&session.codex_home().await, pass.position).await?;
         let named = failed.failure.iter().flat_map(|failure| &failure.problems)
             .filter_map(|problem| problem.path.clone()).collect::<Vec<_>>();
         let (root, mentioned) = (failed.launch.root.clone(), failed.mentioned.clone());

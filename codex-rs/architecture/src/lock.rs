@@ -135,13 +135,14 @@ impl Lock {
         (chain, owners)
     }
 
-    /// The names that it pins in several versions.
-    pub(crate) fn split_versions(&self) -> BTreeMap<&str, Vec<usize>> {
-        let mut versions = BTreeMap::<&str, Vec<usize>>::new();
+    /// The names that it pins in several versions, with the entries of each version. A lock can have
+    /// several entries of one version, such as one for each platform.
+    pub(crate) fn split_versions(&self) -> BTreeMap<&str, BTreeMap<&str, Vec<usize>>> {
+        let mut names = BTreeMap::<&str, BTreeMap<&str, Vec<usize>>>::new();
         for (at, locked) in self.packages.iter().enumerate().filter(|(_, locked)| locked.own.is_none()) {
-            versions.entry(&locked.name).or_default().push(at);
+            names.entry(&locked.name).or_default().entry(&locked.version).or_default().push(at);
         }
-        versions.retain(|_, places| places.len() > 1);
-        versions
+        names.retain(|_, versions| versions.len() > 1);
+        names
     }
 }

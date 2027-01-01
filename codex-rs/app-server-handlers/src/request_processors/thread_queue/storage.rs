@@ -9,6 +9,7 @@ use super::QueueGate;
 use super::ThreadQueueRequestProcessor;
 use super::decode_row;
 use super::queue_error;
+use super::queue_unavailable;
 use crate::request_processors::Arc;
 use crate::request_processors::Duration;
 use crate::request_processors::HashSet;
@@ -94,10 +95,15 @@ impl Queue {
 }
 
 impl ThreadQueueRequestProcessor {
+    /// The store behind every queue operation, or why this process has none.
     pub(super) fn db(&self) -> Result<&StateDbHandle, JSONRPCErrorError> {
-        self.state_db
+        let db = self.state_db
             .as_ref()
-            .ok_or_else(|| internal_error("thread queue requires the state database"))
+            .ok_or_else(|| internal_error("thread queue requires the state database"))?;
+        match db.queue_db_unavailable() {
+            Some(unavailable) => Err(queue_unavailable(unavailable)),
+            None => Ok(db),
+        }
     }
 
     /// Wait for index coverage before taking the per-thread file lock.

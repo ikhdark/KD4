@@ -14,6 +14,13 @@ use serde_json::Value as JsonValue;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 
+const EARLIER_MESSAGES_UNKNOWN: &str =
+    "This session was restored without part of its history, so the user may have sent more than these.";
+const COVER_LATER_MESSAGES: &str = concat!(
+    "The user sent these while the plan was open, oldest first. Completed steps do not show that each was dealt with. ",
+    "Before you answer, do what is still missing, or say in the answer what is not done.",
+);
+
 pub struct PlanToolOutput {
     pub(super) changed: Vec<(String, StepStatus)>,
     pub(super) current_plan: UpdatePlanArgs,
@@ -21,6 +28,7 @@ pub struct PlanToolOutput {
     pub(super) revision: String,
     pub(super) lineage: Arc<crate::plan_store::PlanLineage>,
     pub(super) delegations: crate::plan_store::PlanDelegationObservations,
+    pub(super) later_messages: Option<crate::plan_store::LaterMessages>,
     pub(super) verification_gap: Option<String>,
     /// The gap still keeps a tool-owned answer from being delivered.
     pub(super) gap_holds_answer: bool,
@@ -46,6 +54,14 @@ impl PlanToolOutput {
         });
         if let Some(states) = self.lineage.step_states(&self.current_plan) {
             result["step_states"] = serde_json::json!(states);
+        }
+        if let Some(messages) = &self.later_messages {
+            result["later_messages"] = serde_json::json!({
+                "texts": messages.texts, "older_omitted": messages.omitted, "next": COVER_LATER_MESSAGES,
+            });
+            if messages.earlier_unknown {
+                result["later_messages"]["earlier_unknown"] = EARLIER_MESSAGES_UNKNOWN.into();
+            }
         }
         let inventory = self.lineage.inventory();
         if !inventory.is_empty() {

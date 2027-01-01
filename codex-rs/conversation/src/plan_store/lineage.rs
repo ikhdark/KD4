@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use serde::Serialize;
 use std::sync::Arc;
 use super::inventory::InventoryItem;
+use super::later_messages::LaterMessages;
+use super::later_messages::is_closed;
 use super::step_graph::StepDetails;
 use super::withdrawal::Withdrawal;
 use super::WithdrawalOrder;
@@ -460,6 +462,7 @@ pub struct RestoredPlanLineage {
     pub(super) lineage: Arc<PlanLineage>,
     pub(super) history_head: Option<String>,
     pub(super) withdrawal_order: Arc<WithdrawalOrder>,
+    pub(super) later_messages: LaterMessages,
 }
 
 impl RestoredPlanLineage {
@@ -470,7 +473,11 @@ impl RestoredPlanLineage {
     pub fn with_gap(plan: Option<&UpdatePlanArgs>) -> Self {
         let mut lineage = PlanLineage::default().reconcile_restored(plan);
         lineage.lineage_gap = true;
-        Self { lineage: Arc::new(lineage), history_head: None, withdrawal_order: Default::default() }
+        let later_messages = LaterMessages {
+            earlier_unknown: plan.is_some_and(|plan| !is_closed(plan, Some(&lineage))),
+            ..Default::default()
+        };
+        Self { lineage: Arc::new(lineage), history_head: None, withdrawal_order: Default::default(), later_messages }
     }
 }
 

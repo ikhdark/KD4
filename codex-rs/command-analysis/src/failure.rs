@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 const LINK_REMEDY: &str = "The linker found no definition for a symbol: add the library, build script or definition that provides it.";
-const STALE_LOCKFILE_REMEDY: &str = "The lock file does not match the manifests and a locked run may not change it: update the lock file, then run this again.";
+const STALE_LOCKFILE_REMEDY: &str = "The lock file does not match the manifests and a locked run may not change it: update the lock file, then run this again. If somebody else is changing the manifests, leave that update to them and wait.";
 const TOOLCHAIN_REMEDY: &str = "A dependency is missing for this compiler or was built by another one: use the toolchain and flags that built it, or rebuild it.";
 const MISSING_PROGRAM_REMEDY: &str = "A program is not installed or not on PATH: correct its name, give its full path or install it.";
 const MISSING_PATH_REMEDY: &str = "A file, folder or module was not found where the command looked: correct the path or the working directory, or create it.";

@@ -54,6 +54,7 @@ pub use tools::is_built;
 pub use tools::is_launcher;
 pub use tools::is_network_client;
 pub use tools::is_process_wrapper;
+pub use tools::is_shell;
 pub use tools::is_shell_script;
 pub use tools::node_package_tool;
 pub use tools::only_formats;

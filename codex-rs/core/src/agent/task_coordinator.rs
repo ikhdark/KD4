@@ -298,7 +298,7 @@ impl AgentTaskCoordinator {
 
     /// What all reviewers of the same attempt say by now, when this task is one of its reviews.
     pub(crate) async fn review_notice(&self, review: &AgentTask) -> Option<String> {
-        let relation = review.assignment.relation.filter(|relation| relation.is_review())?;
+        let relation = review.assignment.relation.filter(codex_agent_task_store::AssignmentRelation::is_review)?;
         let target = relation.target();
         let tally = self.store()?.review_tally(target).await.ok()??;
         let worker = self.binding_for_assignment(target.assignment_id)

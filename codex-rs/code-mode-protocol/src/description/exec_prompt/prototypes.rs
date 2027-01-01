@@ -15,7 +15,7 @@ const EXECUTION_EVIDENCE_GUIDANCE: &str = concat!(
 );
 
 const PROJECT_HISTORY: &str = concat!(
-    "await project_history({query?,files?,thread?,turn?,since?,workers?,limit?}) returns {turns,matched,index}. ",
+    "await project_history({query?,files?,thread?,turn?,since?,limit?}) returns {turns,matched,index}. ",
     "It covers every thread and worktree of this project, and your own turns from before a compaction (thread:'current'). ",
     "query matches words, not meaning: use names, error text and the terms of the topic, then other terms if nothing fits. files:['src/a.rs'] finds the turns that patched a file. Neither lists the newest turns. ",
     "Read one turn in full with {thread,turn} of its row: asked, found, files, runs (command, exit_code, line, failure) and workers. ",
