@@ -392,6 +392,15 @@ impl PlanStore {
                 })
                 .map(|sampled| sampled.step);
         }
-        Ok(StagedPlanUpdate::new(guard, Some(current), update))
+        // A plan of inventory rows alone has no step that could be the last one.
+        let completed = if update.current.plan.is_empty() {
+            !update.lineage.has_open_work(&update.current)
+        } else {
+            update.current.plan.iter().all(|step| step.status == StepStatus::Completed)
+        };
+        let later_messages = if completed { current.later_messages.take() } else { None };
+        let mut staged = StagedPlanUpdate::new(guard, Some(current), update);
+        staged.later_messages = later_messages;
+        Ok(staged)
     }
 }
