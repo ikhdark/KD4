@@ -109,6 +109,13 @@ pub(crate) fn installed_marketplace_source_identity(root: &Path) -> Result<Optio
     .map(Some)
 }
 
+/// The canonical repository address of an installed Git marketplace.
+pub(crate) fn installed_git_repository(root: &Path) -> Result<Option<String>, String> {
+    Ok(read_installed_marketplace_metadata(root)?
+        .filter(|metadata| metadata.source_type == MarketplaceSourceType::Git)
+        .map(|metadata| metadata.source))
+}
+
 pub(crate) fn read_installed_marketplace_metadata(
     root: &Path,
 ) -> Result<Option<InstalledMarketplaceMetadata>, String> {

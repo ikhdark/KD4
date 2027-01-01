@@ -11,6 +11,7 @@ use super::load_marketplace;
 use super::load_raw_marketplace_manifest;
 use super::marketplace_root_dir;
 use super::read_marketplace_source_identity;
+use super::restart_if_changed;
 use super::supported_marketplace_manifest_path;
 use crate::installed_marketplaces::MarketplacePublicationReadBudget;
 use crate::installed_marketplaces::configured_marketplace_entries;
@@ -236,7 +237,9 @@ pub(crate) fn list_configured_marketplaces_with_home(
             let found_path = listing_path.is_some();
             let listing = listing_path.filter(|path| !seen.contains(path)).map(|path| {
                 let cached = snapshots.as_ref().and_then(|snapshots| snapshots.get(&path));
-                let result = read_marketplace_listing(&path, cached, snapshots.is_some(), mode, &include);
+                let result = restart_if_changed(|| {
+                    read_marketplace_listing(&path, cached, snapshots.is_some(), mode, &include)
+                });
                 (path, result)
             });
             (observation, found_path, listing)

@@ -4,12 +4,15 @@ use super::marketplace_root_dir;
 use crate::marketplace_add::normalize_git_url;
 use crate::marketplace_add::normalize_github_shorthand_url;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_absolute_path::is_windows_absolute_path;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::path::Component;
 use std::path::Path;
-use tracing::warn;
+use std::path::PathBuf;
 
+const UNSUPPORTED_SOURCE: &str =
+    "its source is none of `local`, `github`, `url`, `git-subdir` and `npm`, or lacks a required field";
 const OUTSIDE_MARKETPLACE_ROOT: &str = "relative git plugin source url must stay within the marketplace root";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,46 +23,52 @@ enum NpmPackageScope {
 
 pub(super) fn resolve_supported_plugin_source(
     marketplace_path: &AbsolutePathBuf,
-    plugin_name: &str,
+    plugin_root: Option<&str>,
     source: RawMarketplaceManifestPluginSource,
-) -> Option<MarketplacePluginSource> {
+) -> Result<MarketplacePluginSource, String> {
     let source = match source {
         RawMarketplaceManifestPluginSource::Path(path) => {
             RawMarketplaceManifestPluginSourceObject::Local { path }
         }
         RawMarketplaceManifestPluginSource::Object(source) => source,
         RawMarketplaceManifestPluginSource::Unsupported(IgnoredAny) => {
-            warn!(
-                target: "codex_core_plugins::marketplace",
-                path = %marketplace_path.display(),
-                plugin = plugin_name,
-                "skipping marketplace plugin with unsupported source"
-            );
-            return None;
+            return Err(UNSUPPORTED_SOURCE.to_string());
         }
     };
-    match resolve_plugin_source(marketplace_path, source) {
-        Ok(source) => Some(source),
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::marketplace",
-                path = %marketplace_path.display(),
-                plugin = plugin_name,
-                error = %err,
-                "skipping marketplace plugin that failed to resolve"
-            );
-            None
-        }
-    }
+    resolve_plugin_source(marketplace_path, plugin_root, source).map_err(|err| match err {
+        // The caller names the marketplace.
+        MarketplaceError::InvalidMarketplaceFile { message, .. } => message,
+        err => err.to_string(),
+    })
 }
 
 fn resolve_plugin_source(
     marketplace_path: &AbsolutePathBuf,
+    plugin_root: Option<&str>,
     source: RawMarketplaceManifestPluginSourceObject,
 ) -> Result<MarketplacePluginSource, MarketplaceError> {
     match source {
         RawMarketplaceManifestPluginSourceObject::Local { path } => Ok(MarketplacePluginSource::Local {
-            path: resolve_local_plugin_source_path(marketplace_path, &path)?,
+            path: resolve_local_plugin_source_path(marketplace_path, plugin_root, &path)?,
+        }),
+        RawMarketplaceManifestPluginSourceObject::Github {
+            repo,
+            path,
+            ref_name,
+            sha,
+        } => Ok(MarketplacePluginSource::Git {
+            url: normalize_github_shorthand_url(repo.trim()).ok_or_else(|| {
+                MarketplaceError::InvalidMarketplaceFile {
+                    path: marketplace_path.to_path_buf(),
+                    message: format!("github plugin source `{repo}` is not `owner/repo`"),
+                }
+            })?,
+            path: path
+                .as_deref()
+                .map(|path| normalize_remote_plugin_subdir(marketplace_path, path))
+                .transpose()?,
+            ref_name: normalize_optional_git_selector(&ref_name),
+            sha: normalize_optional_git_selector(&sha),
         }),
         RawMarketplaceManifestPluginSourceObject::Url {
             url,
@@ -100,6 +109,7 @@ fn resolve_plugin_source(
 
 fn resolve_local_plugin_source_path(
     marketplace_path: &AbsolutePathBuf,
+    plugin_root: Option<&str>,
     path: &str,
 ) -> Result<AbsolutePathBuf, MarketplaceError> {
     match path {
@@ -113,15 +123,13 @@ fn resolve_local_plugin_source_path(
         _ => {}
     }
 
-    // Non-root local sources must keep the explicit `./` prefix and remain normalized.
-    let Some(relative_path) = path.strip_prefix("./") else {
-        return Err(MarketplaceError::InvalidMarketplaceFile {
-            path: marketplace_path.to_path_buf(),
-            message: "local plugin source path must start with `./`".to_string(),
-        });
+    // `./x` starts at the marketplace root, a bare `x` below `metadata.pluginRoot` if that is set.
+    let relative_source_path = match (path.strip_prefix("./"), plugin_root) {
+        (None, Some(plugin_root)) => {
+            Path::new(plugin_root.strip_prefix("./").unwrap_or(plugin_root)).join(path)
+        }
+        (from_root, _) => PathBuf::from(from_root.unwrap_or(path)),
     };
-
-    let relative_source_path = Path::new(relative_path);
     if relative_source_path
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
@@ -183,7 +191,7 @@ fn normalize_git_plugin_source_url(
     {
         return normalize_relative_git_plugin_source_url(marketplace_path, url);
     }
-    if url.starts_with("file://") || url.starts_with('/') {
+    if url.starts_with("file://") || url.starts_with('/') || is_windows_absolute_path(url) {
         return Ok(url.to_string());
     }
     if url.starts_with("ssh://") || url.starts_with("git@") && url.contains(':') {
@@ -367,6 +375,13 @@ pub(super) enum RawMarketplaceManifestPluginSourceObject {
     },
     Url {
         url: String,
+        path: Option<String>,
+        #[serde(rename = "ref")]
+        ref_name: Option<String>,
+        sha: Option<String>,
+    },
+    Github {
+        repo: String,
         path: Option<String>,
         #[serde(rename = "ref")]
         ref_name: Option<String>,

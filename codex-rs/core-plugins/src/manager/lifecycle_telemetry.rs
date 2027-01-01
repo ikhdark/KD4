@@ -162,6 +162,7 @@ impl PluginsManager {
             } => PluginId::new(plugin_name.clone(), marketplace_name.clone()).ok(),
             MarketplaceError::Io { .. }
             | MarketplaceError::MarketplaceNotFound { .. }
+            | MarketplaceError::SourceChanged { .. }
             | MarketplaceError::InvalidMarketplaceFile { .. }
             | MarketplaceError::InvalidPlugin(_) => None,
         };
@@ -252,6 +253,7 @@ fn marketplace_error_type(err: &MarketplaceError) -> &'static str {
     match err {
         MarketplaceError::Io { .. } => "marketplace_io",
         MarketplaceError::MarketplaceNotFound { .. } => "marketplace_not_found",
+        MarketplaceError::SourceChanged { .. } => "marketplace_changed",
         MarketplaceError::InvalidMarketplaceFile { .. } => "invalid_marketplace_file",
         MarketplaceError::PluginNotFound { .. } => "plugin_not_found",
         MarketplaceError::PluginNotAvailable { .. } => "plugin_not_available",
@@ -262,6 +264,7 @@ fn marketplace_error_type(err: &MarketplaceError) -> &'static str {
 fn plugin_store_error_type(err: &PluginStoreError) -> &'static str {
     match err {
         PluginStoreError::Io { .. } => "store_io",
+        PluginStoreError::Uncommitted => "store_uncommitted",
         PluginStoreError::Invalid(_) => "store_invalid",
     }
 }

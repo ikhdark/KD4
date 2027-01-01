@@ -54,6 +54,24 @@ pub struct Marketplace {
     pub(crate) source_identity: String,
     pub interface: Option<MarketplaceInterface>,
     pub plugins: Vec<MarketplacePlugin>,
+    pub unusable_plugins: Vec<UnusableMarketplacePlugin>,
+}
+
+/// An entry that the marketplace declares but that this build cannot offer. The
+/// other entries of the same marketplace stay usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableMarketplacePlugin {
+    pub name: Option<String>,
+    pub reason: String,
+}
+
+impl std::fmt::Display for UnusableMarketplacePlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.name {
+            Some(name) => write!(f, "plugin `{name}` cannot be offered: {}", self.reason),
+            None => write!(f, "a plugin without a name cannot be offered: {}", self.reason),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +186,10 @@ pub enum MarketplaceError {
     #[error("marketplace file `{path}` does not exist")]
     MarketplaceNotFound { path: PathBuf },
 
+    /// What was read does not belong together any more. A new attempt may succeed.
+    #[error("marketplace file `{path}` keeps changing while it is read")]
+    SourceChanged { path: PathBuf },
+
     #[error("invalid marketplace file `{path}`: {message}")]
     InvalidMarketplaceFile { path: PathBuf, message: String },
 
@@ -195,23 +217,33 @@ pub fn find_marketplace_plugin(
 ) -> Result<ResolvedMarketplacePlugin, MarketplaceError> {
     let marketplace = load_raw_marketplace_manifest(marketplace_path)?;
     let marketplace_name = marketplace.name;
-    let marketplace_name_for_not_found = marketplace_name.clone();
+    let mut unusable = marketplace.unusable;
     for plugin in marketplace.plugins {
         if plugin.name != plugin_name {
             continue;
         }
 
-        if let Some(plugin) =
-            resolve_marketplace_plugin_entry(marketplace_path, &marketplace_name, plugin, /*include_metadata*/ true)?
-        {
-            return Ok(plugin);
+        match resolve_marketplace_plugin_entry(
+            marketplace_path,
+            (&marketplace_name, marketplace.plugin_root.as_deref()),
+            plugin,
+            /*include_metadata*/ true,
+        )? {
+            Ok(plugin) => return Ok(plugin),
+            Err(entry) => unusable.push(entry),
         }
     }
 
-    Err(MarketplaceError::PluginNotFound {
-        plugin_name: plugin_name.to_string(),
-        marketplace_name: marketplace_name_for_not_found,
-    })
+    // Declared, but not usable by this build: say why instead of "not found".
+    match unusable.into_iter().find(|entry| entry.name.as_deref() == Some(plugin_name)) {
+        Some(entry) => Err(MarketplaceError::InvalidPlugin(format!(
+            "{entry} (marketplace `{marketplace_name}`)"
+        ))),
+        None => Err(MarketplaceError::PluginNotFound {
+            plugin_name: plugin_name.to_string(),
+            marketplace_name,
+        }),
+    }
 }
 
 pub fn find_installable_marketplace_plugin(
@@ -281,7 +313,27 @@ pub(crate) fn load_marketplace_with_declared_names(
     Ok((marketplace, declared_names))
 }
 
+/// Starts over once if the marketplace changed between two reads of one attempt.
+pub(crate) fn restart_if_changed<T>(
+    mut attempt: impl FnMut() -> Result<T, MarketplaceError>,
+) -> Result<T, MarketplaceError> {
+    match attempt() {
+        Err(MarketplaceError::SourceChanged { .. }) => attempt(),
+        result => result,
+    }
+}
+
 fn read_and_expand_marketplace(
+    path: &AbsolutePathBuf,
+    selected_plugin: Option<&str>,
+    mut declared_names: Option<&mut Vec<String>>,
+) -> Result<Marketplace, MarketplaceError> {
+    restart_if_changed(|| {
+        read_and_expand_marketplace_once(path, selected_plugin, declared_names.as_deref_mut())
+    })
+}
+
+fn read_and_expand_marketplace_once(
     path: &AbsolutePathBuf,
     selected_plugin: Option<&str>,
     declared_names: Option<&mut Vec<String>>,
@@ -290,8 +342,10 @@ fn read_and_expand_marketplace(
     let source_identity = read_marketplace_source_identity(path, &root)?;
     let raw = load_raw_marketplace_manifest(path)?;
     if let Some(declared_names) = declared_names {
-        // Refresh deletion decisions need the declared inventory, including unusable sources.
+        // Refresh deletion decisions need the declared inventory, including unusable entries.
+        declared_names.clear();
         declared_names.extend(raw.plugins.iter().map(|plugin| plugin.name.clone()));
+        declared_names.extend(raw.unusable.iter().filter_map(|entry| entry.name.clone()));
     }
     expand_marketplace(path, &root, source_identity, raw, selected_plugin, MarketplaceListingMode::Full)
 }
@@ -311,10 +365,7 @@ fn confirm_marketplace_source_identity(
     expected: &str,
 ) -> Result<(), MarketplaceError> {
     if read_marketplace_source_identity(path, root)? != expected {
-        return Err(MarketplaceError::InvalidMarketplaceFile {
-            path: path.to_path_buf(),
-            message: "marketplace source changed during discovery; retry".to_string(),
-        });
+        return Err(MarketplaceError::SourceChanged { path: path.to_path_buf() });
     }
     Ok(())
 }
@@ -347,6 +398,8 @@ fn expand_marketplace(
     mode: MarketplaceListingMode,
 ) -> Result<Marketplace, MarketplaceError> {
     let mut plugins = Vec::new();
+    let mut unusable_plugins = marketplace.unusable;
+    unusable_plugins.retain(|entry| selected_plugin.is_none_or(|name| entry.name.as_deref() == Some(name)));
 
     for plugin in marketplace.plugins {
         if selected_plugin.is_some_and(|name| name != plugin.name.as_str()) {
@@ -354,20 +407,19 @@ fn expand_marketplace(
         }
         let include_metadata = mode.includes_metadata(plugin.policy.products.as_deref());
         let plugin = match resolve_marketplace_plugin_entry(
-            path, &marketplace.name, plugin, include_metadata,
-        ) {
-            Ok(Some(plugin)) => plugin,
-            Ok(None) => continue,
-            Err(MarketplaceError::InvalidPlugin(message)) => {
-                warn!(
-                    path = %path.display(),
-                    marketplace = %marketplace.name,
-                    error = %message,
-                    "skipping invalid marketplace plugin"
-                );
+            path,
+            (&marketplace.name, marketplace.plugin_root.as_deref()),
+            plugin,
+            include_metadata,
+        )? {
+            Ok(plugin) => plugin,
+            Err(entry) => {
+                // A listing for this product does not mention entries of other products.
+                if include_metadata {
+                    unusable_plugins.push(entry);
+                }
                 continue;
             }
-            Err(err) => return Err(err),
         };
 
         let manifest_fallback = plugin
@@ -396,6 +448,14 @@ fn expand_marketplace(
         });
     }
 
+    for entry in &unusable_plugins {
+        warn!(
+            target: "codex_core_plugins::marketplace",
+            path = %path.display(),
+            marketplace = %marketplace.name,
+            "{entry}"
+        );
+    }
     confirm_marketplace_source_identity(path, root, &source_identity)?;
     Ok(Marketplace {
         name: marketplace.name,
@@ -403,6 +463,7 @@ fn expand_marketplace(
         source_identity,
         interface: resolve_marketplace_interface(marketplace.interface),
         plugins,
+        unusable_plugins,
     })
 }
 
@@ -429,10 +490,10 @@ fn load_raw_marketplace_manifest(
 
 fn resolve_marketplace_plugin_entry(
     marketplace_path: &AbsolutePathBuf,
-    marketplace_name: &str,
+    (marketplace_name, plugin_root): (&str, Option<&str>),
     plugin: RawMarketplaceManifestPlugin,
     include_metadata: bool,
-) -> Result<Option<ResolvedMarketplacePlugin>, MarketplaceError> {
+) -> Result<Result<ResolvedMarketplacePlugin, UnusableMarketplacePlugin>, MarketplaceError> {
     let RawMarketplaceManifestPlugin {
         name,
         source,
@@ -440,19 +501,22 @@ fn resolve_marketplace_plugin_entry(
         category,
         manifest_fields,
     } = plugin;
-    let Some(source) = resolve_supported_plugin_source(marketplace_path, &name, source) else {
-        return Ok(None);
+    let unusable = |reason| UnusableMarketplacePlugin { name: Some(name.clone()), reason };
+    let source = match resolve_supported_plugin_source(marketplace_path, plugin_root, source) {
+        Ok(source) => source,
+        Err(reason) => return Ok(Err(unusable(reason))),
     };
-    let plugin_id = PluginId::new(name.clone(), marketplace_name.to_string()).map_err(|err| match err {
-        PluginIdError::Invalid(message) => MarketplaceError::InvalidPlugin(message),
-    })?;
+    let plugin_id = match PluginId::new(name.clone(), marketplace_name.to_string()) {
+        Ok(plugin_id) => plugin_id,
+        Err(PluginIdError::Invalid(message)) => return Ok(Err(unusable(message))),
+    };
     let policy = MarketplacePluginPolicy {
         installation: policy.installation,
         authentication: policy.authentication,
         products: policy.products,
     };
     if !include_metadata {
-        return Ok(Some(ResolvedMarketplacePlugin {
+        return Ok(Ok(ResolvedMarketplacePlugin {
             plugin_id,
             source,
             policy,
@@ -489,7 +553,7 @@ fn resolve_marketplace_plugin_entry(
         category,
     );
 
-    Ok(Some(ResolvedMarketplacePlugin {
+    Ok(Ok(ResolvedMarketplacePlugin {
         plugin_id,
         source,
         policy,
@@ -513,12 +577,53 @@ pub fn plugin_interface_with_marketplace_category(
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "RawMarketplaceManifestFile")]
 struct RawMarketplaceManifest {
+    name: String,
+    interface: Option<RawMarketplaceManifestInterface>,
+    /// The folder below the marketplace root that bare plugin names refer to.
+    plugin_root: Option<String>,
+    plugins: Vec<RawMarketplaceManifestPlugin>,
+    unusable: Vec<UnusableMarketplacePlugin>,
+}
+
+#[derive(Deserialize)]
+struct RawMarketplaceManifestFile {
     name: String,
     #[serde(default)]
     interface: Option<RawMarketplaceManifestInterface>,
-    plugins: Vec<RawMarketplaceManifestPlugin>,
+    #[serde(default)]
+    metadata: JsonValue,
+    plugins: Vec<JsonValue>,
+}
+
+/// Each entry is decoded on its own. One that this build cannot read, for example
+/// because of an unknown install policy, stays uninstallable and hides no other.
+impl From<RawMarketplaceManifestFile> for RawMarketplaceManifest {
+    fn from(file: RawMarketplaceManifestFile) -> Self {
+        let mut plugins = Vec::with_capacity(file.plugins.len());
+        let mut unusable = Vec::new();
+        for entry in file.plugins {
+            match RawMarketplaceManifestPlugin::deserialize(&entry) {
+                Ok(plugin) => plugins.push(plugin),
+                Err(err) => unusable.push(UnusableMarketplacePlugin {
+                    name: entry.get("name").and_then(JsonValue::as_str).map(str::to_string),
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        Self {
+            name: file.name,
+            interface: file.interface,
+            plugin_root: file
+                .metadata
+                .get("pluginRoot")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+            plugins,
+            unusable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -1,3 +1,5 @@
+//! Owns reading what one plugin of a marketplace provides, installed or not.
+
 use super::ConfiguredMarketplacePlugin;
 use super::PluginsConfigInput;
 use super::PluginsManager;
@@ -8,6 +10,8 @@ use crate::loader::discover_plugin_mcp_servers_from_manifest;
 use crate::loader::load_plugin_hooks;
 use crate::loader::materialize_marketplace_plugin_source;
 use crate::loader::plugin_hooks_unreadable;
+use crate::loader::source_needs_marketplace_lease_during_materialization;
+use crate::loader::unusable_parts;
 use crate::manifest::PLUGIN_MANIFEST_UNUSABLE;
 use crate::manifest::PLUGIN_ROOT_MISSING;
 use crate::manifest::load_plugin_manifest_at_path;
@@ -19,6 +23,7 @@ use crate::marketplace_policy::MarketplacePolicy;
 use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::startup_sync::curated_plugins_repo_path;
 use crate::startup_sync::lock_curated_plugins_catalog;
+use crate::store::PluginStore;
 use codex_hooks::plugin_hook_declarations;
 use codex_plugin::PluginId;
 use codex_plugin::PluginIdError;
@@ -28,9 +33,12 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 use codex_plugin::AppConnectorId;
-use codex_plugin::PluginCapabilitySummary;
-use codex_plugin::prompt_safe_plugin_description;
 use codex_protocol::protocol::HookEventName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use crate::manifest::PluginManifestInterface;
@@ -48,6 +56,17 @@ impl PluginsManager {
     }
 
     pub async fn read_plugin_for_config(
+        &self,
+        config: &PluginsConfigInput,
+        request: &PluginReadRequest,
+    ) -> Result<PluginReadOutcome, MarketplaceError> {
+        match self.read_plugin_once(config, request).await {
+            Err(MarketplaceError::SourceChanged { .. }) => self.read_plugin_once(config, request).await,
+            result => result,
+        }
+    }
+
+    async fn read_plugin_once(
         &self,
         config: &PluginsConfigInput,
         request: &PluginReadRequest,
@@ -162,14 +181,26 @@ impl PluginsManager {
             read.await.map_err(|err| {
                 MarketplaceError::InvalidPlugin(format!("failed to read plugin source: {err}"))
             })??;
-        let plugin = self
-            .read_plugin_detail_with_curated_snapshot(
-                config,
-                &marketplace_name,
-                configured_plugin,
-                curated_snapshot,
-            )
-            .await?;
+        if !self.restriction_product_matches(configured_plugin.policy.products.as_deref()) {
+            return Err(MarketplaceError::PluginNotFound {
+                plugin_name: configured_plugin.name,
+                marketplace_name,
+            });
+        }
+        let needs_download = configured_plugin.source.is_install_materialized() && !configured_plugin.installed;
+        let source = PluginDetailSource {
+            store: self.store.clone(),
+            codex_home: self.codex_home.clone(),
+            config: config.clone(),
+            marketplace_path: request.marketplace_path.clone(),
+            marketplace_name: marketplace_name.clone(),
+            curated_snapshot,
+        };
+        let plugin = if needs_download {
+            self.downloaded_plugin_detail(source, configured_plugin).await
+        } else {
+            source.read(configured_plugin).await?
+        };
 
         Ok(PluginReadOutcome {
             marketplace_name,
@@ -178,20 +209,93 @@ impl PluginsManager {
         })
     }
 
-    async fn read_plugin_detail_with_curated_snapshot(
+    /// Downloads an uninstalled Git or npm plugin into a temporary folder and reads
+    /// it there, so that its hooks and servers are visible before the installation.
+    /// Nothing of it runs. Without a result the answer says why.
+    async fn downloaded_plugin_detail(
         &self,
-        config: &PluginsConfigInput,
-        marketplace_name: &str,
+        source: PluginDetailSource,
         plugin: ConfiguredMarketplacePlugin,
-        curated_snapshot: Option<File>,
-    ) -> Result<PluginDetail, MarketplaceError> {
-        if !self.restriction_product_matches(plugin.policy.products.as_deref()) {
-            return Err(MarketplaceError::PluginNotFound {
-                plugin_name: plugin.name,
-                marketplace_name: marketplace_name.to_string(),
-            });
+    ) -> PluginDetail {
+        if let Some(detail) = self.downloaded_details.get(&plugin) {
+            return detail;
         }
+        let downloads = Arc::clone(&self.downloaded_details);
+        let requested = plugin.clone();
+        // The download goes on after the wait below and serves the next request.
+        let download = tokio::spawn(async move {
+            let detail = source.read(requested.clone()).await?;
+            downloads.insert(requested, detail.clone());
+            Ok::<_, MarketplaceError>(detail)
+        });
+        let reason = match tokio::time::timeout(DOWNLOADED_DETAIL_WAIT, download).await {
+            Ok(Ok(Ok(detail))) => return detail,
+            Ok(Ok(Err(err))) => err.to_string(),
+            Ok(Err(err)) => err.to_string(),
+            Err(_) => DOWNLOAD_STILL_RUNNING.to_string(),
+        };
+        PluginDetail {
+            id: plugin.id,
+            local_version: None,
+            description: Some(unread_plugin_description(&plugin.source, &reason)),
+            name: plugin.name,
+            source: plugin.source,
+            policy: plugin.policy,
+            interface: plugin.interface,
+            keywords: plugin.keywords,
+            installed: plugin.installed,
+            enabled: plugin.enabled,
+            hooks: Vec::new(),
+            apps: Vec::new(),
+            app_category_by_id: HashMap::new(),
+            mcp_server_names: Vec::new(),
+            capability_warnings: Vec::new(),
+        }
+    }
+}
 
+const DOWNLOADED_DETAIL_WAIT: Duration = Duration::from_secs(45);
+const DOWNLOADED_DETAIL_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_DOWNLOADED_DETAILS: usize = 16;
+const DOWNLOAD_STILL_RUNNING: &str = "the download is still running in the background";
+
+/// What was read from downloads of uninstalled plugins, for a short time.
+#[derive(Default)]
+pub(super) struct DownloadedPluginDetails(Mutex<Vec<(Instant, ConfiguredMarketplacePlugin, PluginDetail)>>);
+
+impl DownloadedPluginDetails {
+    fn get(&self, plugin: &ConfiguredMarketplacePlugin) -> Option<PluginDetail> {
+        let mut details = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        details.retain(|(at, _, _)| at.elapsed() < DOWNLOADED_DETAIL_TTL);
+        details
+            .iter()
+            .find(|(_, read, _)| read == plugin)
+            .map(|(_, _, detail)| detail.clone())
+    }
+
+    fn insert(&self, plugin: ConfiguredMarketplacePlugin, detail: PluginDetail) {
+        let mut details = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        details.retain(|(_, read, _)| *read != plugin);
+        if details.len() == MAX_DOWNLOADED_DETAILS {
+            details.remove(0);
+        }
+        details.push((Instant::now(), plugin, detail));
+    }
+}
+
+/// The places that one plugin detail is read from.
+struct PluginDetailSource {
+    store: PluginStore,
+    codex_home: PathBuf,
+    config: PluginsConfigInput,
+    marketplace_path: AbsolutePathBuf,
+    marketplace_name: String,
+    curated_snapshot: Option<File>,
+}
+
+impl PluginDetailSource {
+    async fn read(self, plugin: ConfiguredMarketplacePlugin) -> Result<PluginDetail, MarketplaceError> {
+        let Self { store, codex_home, config, marketplace_path, marketplace_name, mut curated_snapshot } = self;
         let plugin_id =
             PluginId::new(plugin.name.clone(), marketplace_name.to_string()).map_err(|err| {
                 match err {
@@ -199,38 +303,16 @@ impl PluginsManager {
                 }
             })?;
         let plugin_key = plugin_id.as_key();
-        if plugin.source.is_install_materialized() && !plugin.installed {
-            let description = remote_plugin_install_required_description(&plugin.source);
-            return Ok(PluginDetail {
-                id: plugin_key,
-                name: plugin.name,
-                local_version: None,
-                description: Some(description),
-                source: plugin.source,
-                policy: plugin.policy,
-                interface: plugin.interface,
-                keywords: plugin.keywords,
-                installed: plugin.installed,
-                enabled: plugin.enabled,
-                hooks: Vec::new(),
-                apps: Vec::new(),
-                app_category_by_id: HashMap::new(),
-                mcp_server_names: Vec::new(),
-                capability_warnings: Vec::new(),
-            });
-        }
-
-        let store = self.store.clone();
-        let codex_home = self.codex_home.clone();
+        let plugin_data_root = store.plugin_data_root(&plugin_id);
         let source = plugin.source.clone();
         let installed = plugin.installed;
         let plugin_id_for_read = plugin_id.clone();
         let plugin_key_for_read = plugin_key.clone();
         let fallback = plugin.manifest_fallback.clone();
         let effective_config = config.config_layer_stack.effective_config();
-        let marketplace_name = marketplace_name.to_string();
-        let (source_path, manifest, _installation, _marketplace_lease, curated_snapshot) = tokio::task::spawn_blocking(move || {
-            let marketplace_lease = if is_openai_curated_marketplace_name(&marketplace_name) {
+        let (source_path, manifest, held) = tokio::task::spawn_blocking(move || {
+            let mut download = None;
+            let mut marketplace_lease = if is_openai_curated_marketplace_name(&marketplace_name) {
                 None
             } else {
                 Some(crate::installed_marketplaces::lock_marketplace_publication_for_detail(
@@ -254,7 +336,7 @@ impl PluginsManager {
                 if expected_source.as_ref().is_some_and(|expected|
                     !installation.matches_marketplace_source(expected))
                 {
-                    return Err(MarketplaceError::InvalidPlugin("installed plugin marketplace source changed; reload the listing".to_string()));
+                    return Err(MarketplaceError::SourceChanged { path: marketplace_path.to_path_buf() });
                 }
                 Some(installation)
             } else { None };
@@ -263,9 +345,15 @@ impl PluginsManager {
                     "installed plugin cache entry is missing for {plugin_key_for_read}"
                 )))?
             } else {
-                materialize_marketplace_plugin_source(&codex_home, &source)
-                    .map_err(MarketplaceError::InvalidPlugin)?
-                    .path
+                if !source_needs_marketplace_lease_during_materialization(&source) {
+                    // A download must not hold up an update of the marketplace.
+                    drop((marketplace_lease.take(), curated_snapshot.take()));
+                }
+                let materialized = materialize_marketplace_plugin_source(&codex_home, &source)
+                    .map_err(MarketplaceError::InvalidPlugin)?;
+                let path = materialized.path.clone();
+                download = Some(materialized);
+                path
             };
             if !source_path.as_path().is_dir() {
                 return Err(MarketplaceError::InvalidPlugin(
@@ -283,7 +371,9 @@ impl PluginsManager {
                 .ok_or_else(|| {
                     MarketplaceError::InvalidPlugin(PLUGIN_MANIFEST_UNUSABLE.to_string())
                 })?;
-            Ok::<_, MarketplaceError>((source_path, manifest, installation, marketplace_lease, curated_snapshot))
+            // What the files below are read from must stay until that is done.
+            let held = (installation, marketplace_lease, curated_snapshot, download);
+            Ok::<_, MarketplaceError>((source_path, manifest, held))
         })
         .await
         .map_err(|err| {
@@ -298,7 +388,6 @@ impl PluginsManager {
             manifest.interface.clone(),
             marketplace_category,
         );
-        let plugin_data_root = self.store.plugin_data_root(&plugin_id);
         let manifest_paths = manifest.paths.clone();
         // The read task owns the leases, including when the caller is cancelled
         // while its blocking hook read is still running.
@@ -324,7 +413,7 @@ impl PluginsManager {
                         /*plugin_policy*/ None,
                     ),
                 );
-                drop((curated_snapshot, _installation, _marketplace_lease));
+                drop(held);
                 (result, manifest)
             })
             .await
@@ -333,8 +422,13 @@ impl PluginsManager {
             .map_err(|err| MarketplaceError::InvalidPlugin(plugin_hooks_unreadable(err)))?;
         capability_warnings.extend(app_declarations.warnings);
         capability_warnings.extend(mcp_servers.warnings);
+        capability_warnings.extend(manifest.paths.warnings.interface.iter().cloned());
         let app_declarations = app_declarations.apps;
         let mcp_servers = mcp_servers.mcp_servers;
+        capability_warnings.extend(unusable_parts(
+            &app_declarations,
+            mcp_servers.is_empty() && hook_sources.is_empty(),
+        ));
         let hooks = plugin_hook_declarations(&hook_sources)
             .into_iter()
             .map(|hook| PluginHookSummary {
@@ -358,7 +452,7 @@ impl PluginsManager {
             id: plugin.id,
             name: plugin.name,
             local_version: manifest.version.clone(),
-            description,
+            description: description_with_problems(description, &capability_warnings),
             source: plugin.source,
             policy: plugin.policy,
             interface,
@@ -374,9 +468,21 @@ impl PluginsManager {
     }
 }
 
-fn remote_plugin_install_required_description(
-    source: &MarketplacePluginSource,
-) -> String {
+/// Clients show the description of a plugin, so what is wrong with it stands there too.
+fn description_with_problems(description: Option<String>, problems: &[String]) -> Option<String> {
+    if problems.is_empty() {
+        return description;
+    }
+    let problems = format!("{PROBLEMS_HEADING}\n- {}", problems.join("\n- "));
+    Some(match description {
+        Some(description) => format!("{description}\n\n{problems}"),
+        None => problems,
+    })
+}
+
+const PROBLEMS_HEADING: &str = "Problems in this plugin:";
+
+fn unread_plugin_description(source: &MarketplacePluginSource, reason: &str) -> String {
     let source_description = match source {
         MarketplacePluginSource::Git {
             url,
@@ -415,14 +521,14 @@ fn remote_plugin_install_required_description(
 
     const NPM_PLUGIN: &str = "npm plugin";
     const CROSS_REPO_PLUGIN: &str = "Cross-repo plugin";
-    const INSTALLATION_REQUIRED: &str = "Full details require installation.";
+    const DETAILS_UNREAD: &str = "Its details could not be read:";
     const SOURCE_LABEL: &str = "Source:";
     let source_kind = if matches!(source, MarketplacePluginSource::Npm { .. }) {
         NPM_PLUGIN
     } else {
         CROSS_REPO_PLUGIN
     };
-    format!("{source_kind}. {INSTALLATION_REQUIRED} {SOURCE_LABEL} {source_description}.")
+    format!("{source_kind}. {DETAILS_UNREAD} {reason}. {SOURCE_LABEL} {source_description}.")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,14 +570,3 @@ pub struct PluginHookSummary {
     pub event_name: HookEventName,
 }
 
-impl From<PluginDetail> for PluginCapabilitySummary {
-    fn from(value: PluginDetail) -> Self {
-        Self {
-            config_name: value.id,
-            display_name: value.name,
-            description: prompt_safe_plugin_description(value.description.as_deref()),
-            mcp_server_names: value.mcp_server_names,
-            app_connector_ids: value.apps,
-        }
-    }
-}

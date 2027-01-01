@@ -420,7 +420,7 @@ fn validate_staged_manifest(
     if normalize_name {
         // Resolve against the original source basename, enforcing full
         // manifest validation before a JSON map could collapse duplicate keys.
-        let original = parse_plugin_manifest(source, &path, &contents)
+        let original = parse_plugin_manifest(source, &contents)
             .map_err(staged_manifest_invalid)?;
         let mut value: JsonValue = serde_json::from_str(&contents)
             .map_err(staged_manifest_unparsable)?;
@@ -435,7 +435,7 @@ fn validate_staged_manifest(
             return Err(PluginStoreError::Invalid("staged plugin manifest exceeds size limit".to_string()));
         }
     }
-    let finalized = parse_plugin_manifest(staged_root, &path, &contents)
+    let finalized = parse_plugin_manifest(staged_root, &contents)
         .map_err(staged_manifest_invalid)?;
     if finalized.name != result.plugin_id.plugin_name() {
         return Err(PluginStoreError::Invalid(

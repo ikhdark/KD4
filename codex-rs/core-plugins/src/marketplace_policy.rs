@@ -430,13 +430,33 @@ fn managed_marketplace_config_name(
     managed_local_marketplace_name(codex_home, path)
 }
 
+const CLIENT_BUNDLED_MARKETPLACES_DIR: &str = ".tmp/bundled-marketplaces";
+
+/// Whether the client installs, updates and removes this marketplace by itself.
+pub(crate) fn client_manages_marketplace(codex_home: &Path, marketplace: &toml::Value) -> bool {
+    marketplace.get("source_type").and_then(toml::Value::as_str) == Some("local")
+        && marketplace
+            .get("source")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|source| client_manages_marketplace_root(codex_home, Path::new(source)))
+}
+
+/// The client keeps its bundled marketplaces in one folder, also those of older or
+/// preview versions that have no fixed name here.
+pub(crate) fn client_manages_marketplace_root(codex_home: &Path, root: &Path) -> bool {
+    managed_local_marketplace_name(codex_home, root).is_some()
+        || root.parent().is_some_and(|parent| {
+            paths_match_after_normalization(parent, codex_home.join(CLIENT_BUNDLED_MARKETPLACES_DIR))
+        })
+}
+
 fn managed_local_marketplace_name(codex_home: &Path, root: &Path) -> Option<&'static str> {
     for marketplace_name in [
         OPENAI_BUNDLED_MARKETPLACE_NAME,
         OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME,
     ] {
         let expected_root = codex_home
-            .join(".tmp/bundled-marketplaces")
+            .join(CLIENT_BUNDLED_MARKETPLACES_DIR)
             .join(marketplace_name);
         if paths_match_after_normalization(root, &expected_root) {
             return Some(marketplace_name);

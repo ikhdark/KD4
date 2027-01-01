@@ -191,8 +191,10 @@ async fn run_add(overrides: Vec<(String, toml::Value)>, args: AddMarketplaceArgs
         )?;
     } else {
         out_println!(
-            "Added marketplace `{}` from {}.",
-            outcome.marketplace_name, outcome.source_display
+            "{} marketplace `{}` from {}.",
+            if outcome.replaced { "Replaced" } else { "Added" },
+            outcome.marketplace_name,
+            outcome.source_display
         )?;
     }
     out_println!(
@@ -443,6 +445,9 @@ async fn run_remove(
         MarketplaceRemoveRequest { marketplace_name },
     )
     .await?;
+    for (plugin, reason) in &outcome.kept_plugins {
+        eprintln!("Plugin `{plugin}` is still installed: {reason}");
+    }
 
     if json {
         let output = JsonMarketplaceRemoveOutput::from_outcome(outcome);
@@ -457,6 +462,9 @@ async fn run_remove(
             installed_root.as_path().display()
         )?;
     }
+    for plugin in outcome.uninstalled_plugins {
+        out_println!("Uninstalled plugin `{plugin}`.")?;
+    }
 
     Ok(())
 }
@@ -466,6 +474,7 @@ async fn run_remove(
 struct JsonMarketplaceRemoveOutput {
     marketplace_name: String,
     installed_root: Option<String>,
+    uninstalled_plugins: Vec<String>,
 }
 
 impl JsonMarketplaceRemoveOutput {
@@ -475,6 +484,7 @@ impl JsonMarketplaceRemoveOutput {
             installed_root: outcome
                 .removed_installed_root
                 .map(|root| root.as_path().display().to_string()),
+            uninstalled_plugins: outcome.uninstalled_plugins,
         }
     }
 }

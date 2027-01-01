@@ -231,6 +231,9 @@ pub async fn run_plugin_list(
     .await
     .context(MARKETPLACE_DIAGNOSTICS_FAILED)??;
 
+    for (path, entry) in &outcome.unusable_plugins {
+        eprintln!("{}: {entry}", path.display());
+    }
     let marketplaces = outcome
         .marketplaces
         .into_iter()
@@ -663,6 +666,7 @@ async fn find_marketplace_for_plugin(
     })
     .await
     .context(MARKETPLACE_DIAGNOSTICS_FAILED)??;
+    let unusable_plugins = outcome.unusable_plugins;
     let mut matches = outcome
         .marketplaces
         .into_iter()
@@ -676,6 +680,12 @@ async fn find_marketplace_for_plugin(
 
     match (matches.next(), matches.next()) {
         (None, _) => {
+            if let Some((_, entry)) = unusable_plugins
+                .iter()
+                .find(|(_, entry)| entry.name.as_deref() == Some(plugin_name))
+            {
+                bail!("{entry} (marketplace `{marketplace_name}`)");
+            }
             bail!(MarketplaceError::PluginNotFound {
                 plugin_name: plugin_name.to_string(),
                 marketplace_name: marketplace_name.to_string(),

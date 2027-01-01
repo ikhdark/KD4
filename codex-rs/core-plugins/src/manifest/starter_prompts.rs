@@ -4,6 +4,7 @@ use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_COUNT;
 use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
 use serde::Deserialize;
 
+const DEFAULT_PROMPT_FIELD: &str = "interface.defaultPrompt";
 const MAX_DEFAULT_PROMPT_COUNT: usize = PLUGIN_STARTER_PROMPT_MAX_COUNT as usize;
 
 const MAX_DEFAULT_PROMPT_LEN: usize = PLUGIN_STARTER_PROMPT_MAX_LENGTH as usize;
@@ -93,8 +94,8 @@ impl<'de> serde::de::Visitor<'de> for PromptVisitor {
 }
 
 pub(super) fn resolve_default_prompts(
-    manifest_path: &str,
     value: Option<&RawPluginManifestDefaultPrompt>,
+    warnings: &mut Vec<String>,
 ) -> Option<Vec<String>> {
     match value? {
         RawPluginManifestDefaultPrompt::String(Ok(prompt)) => Some(vec![prompt.clone()]),
@@ -103,25 +104,27 @@ pub(super) fn resolve_default_prompts(
                 InvalidDefaultPrompt::Empty => "prompt must not be empty".to_string(),
                 InvalidDefaultPrompt::TooLong => format!("prompt must be at most {MAX_DEFAULT_PROMPT_LEN} characters"),
             };
-            warn_invalid_default_prompt(manifest_path, &message);
+            super::record_manifest_warning(warnings, DEFAULT_PROMPT_FIELD, message);
             None
         }
         RawPluginManifestDefaultPrompt::List { prompts, invalid, overflow } => {
             if *invalid != 0 {
-                tracing::warn!(target: super::LOG_TARGET, path = %manifest_path, invalid, "ignoring invalid interface.defaultPrompt entries");
+                super::record_manifest_warning(warnings, DEFAULT_PROMPT_FIELD, format!("{invalid} entries are empty, too long or not text"));
             }
             if *overflow {
-                warn_invalid_default_prompt(
-                    manifest_path,
-                    &format!("maximum of {MAX_DEFAULT_PROMPT_COUNT} prompts is supported"),
+                super::record_manifest_warning(
+                    warnings,
+                    DEFAULT_PROMPT_FIELD,
+                    format!("maximum of {MAX_DEFAULT_PROMPT_COUNT} prompts is supported"),
                 );
             }
             (!prompts.is_empty()).then(|| prompts.clone())
         }
         RawPluginManifestDefaultPrompt::Invalid(kind) => {
-            warn_invalid_default_prompt(
-                manifest_path,
-                &format!("expected a string or array of strings, found {kind}"),
+            super::record_manifest_warning(
+                warnings,
+                DEFAULT_PROMPT_FIELD,
+                format!("expected a string or array of strings, found {kind}"),
             );
             None
         }
@@ -160,6 +163,3 @@ pub(crate) fn normalize_default_prompt(raw: &str) -> Result<String, InvalidDefau
     Ok(prompt)
 }
 
-fn warn_invalid_default_prompt(manifest_path: &str, message: &str) {
-    tracing::warn!(target: super::LOG_TARGET, path = %manifest_path, "ignoring interface.defaultPrompt: {message}");
-}

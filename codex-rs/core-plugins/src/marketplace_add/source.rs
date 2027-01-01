@@ -52,6 +52,12 @@ pub(crate) fn parse_marketplace_source(
     let (base_source, parsed_ref) = split_source_ref(source);
     let ref_name = explicit_ref.as_deref().and_then(non_empty_ref).or(parsed_ref);
 
+    if let Some((repository, rest)) = split_github_tree_url(&base_source) {
+        return Err(MarketplaceAddError::InvalidRequest(format!(
+            "`{rest}` may name a branch or a folder; add `{repository}` with the branch as its ref"
+        )));
+    }
+
     if is_ssh_git_url(&base_source) || is_git_url(&base_source) {
         return Ok(MarketplaceSource::Git {
             url: normalize_git_url(&base_source),
@@ -111,7 +117,22 @@ fn split_source_ref(source: &str) -> (String, Option<String>) {
     {
         return (base.to_string(), non_empty_ref(ref_name));
     }
+    if let Some((repository, ref_name)) = split_github_tree_url(source)
+        && !ref_name.contains('/')
+    {
+        return (repository.to_string(), non_empty_ref(ref_name));
+    }
     (source.to_string(), None)
+}
+
+/// Splits a copied `https://github.com/owner/repo/tree/<ref>` address. What follows
+/// a slash in `<ref>` may be more of the ref or a folder, so that case stays open.
+fn split_github_tree_url(source: &str) -> Option<(&str, &str)> {
+    let source = source.trim_end_matches('/');
+    let path = source.strip_prefix("https://github.com/")?;
+    let (repository, ref_name) = path.split_once("/tree/")?;
+    (repository.split('/').count() == 2)
+        .then(|| (&source[..source.len() - path.len() + repository.len()], ref_name))
 }
 
 // A blank explicit ref is absent and does not override an inline ref.
@@ -154,6 +175,7 @@ fn looks_like_local_path(source: &str) -> bool {
         || source.starts_with("../")
         || source.starts_with("..\\")
         || source.starts_with("~/")
+        || source.starts_with("~\\")
         || source == "."
         || source == ".."
 }
@@ -180,7 +202,7 @@ fn resolve_local_source_path(source: &str) -> Result<PathBuf, MarketplaceAddErro
 }
 
 fn expand_tilde_path(source: &str) -> PathBuf {
-    let Some(rest) = source.strip_prefix("~/") else {
+    let Some(rest) = source.strip_prefix("~/").or_else(|| source.strip_prefix("~\\")) else {
         return PathBuf::from(source);
     };
     let Some(home) = std::env::var_os("USERPROFILE") else {

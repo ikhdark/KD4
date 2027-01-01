@@ -13,6 +13,7 @@ use crate::bounded_command::ensure_git_success;
 use crate::bounded_command::git_command;
 use crate::bounded_command::git_transfer_command;
 use crate::bounded_command::run_command;
+use crate::marketplace::git::git_path_arg;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
@@ -25,7 +26,7 @@ pub(super) fn sync_openai_plugins_repo_via_git(
     refresh: &Refresh<'_>,
     git_binary: &Path,
 ) -> Result<String, SyncError> {
-    let repo_path = curated_plugins_repo_path(refresh.home);
+    let repo_path = git_path_arg(&curated_plugins_repo_path(refresh.home));
     let remote_sha = git_ls_remote_head_sha(git_binary, refresh.deadline)?;
     let has_local_commit = {
         let _publication = lock_publication_until(refresh.home, false, refresh.deadline)?;
@@ -47,8 +48,9 @@ pub(super) fn sync_openai_plugins_repo_via_git(
     };
 
     let staged_repo_dir = refresh.prepare_staging(&repo_path)?;
+    let staged_path = git_path_arg(staged_repo_dir.path());
     run_staging_git(
-        staged_repo_dir.path(),
+        &staged_path,
         git_binary,
         &["init"],
         "git init curated plugins repo",
@@ -59,7 +61,7 @@ pub(super) fn sync_openai_plugins_repo_via_git(
         let _publication = lock_publication_until(refresh.home, false, refresh.deadline)?;
         // Reuse the prior commit for negotiation without modifying the live checkout.
         fetch_curated_plugins_commit_from(
-            staged_repo_dir.path(),
+            &staged_path,
             &repo_path,
             "HEAD",
             git_binary,
@@ -68,7 +70,7 @@ pub(super) fn sync_openai_plugins_repo_via_git(
         )?;
     }
     fetch_curated_plugins_commit_from(
-        staged_repo_dir.path(),
+        &staged_path,
         OPENAI_PLUGINS_GIT_URL.as_ref(),
         &remote_sha,
         git_binary,
@@ -77,20 +79,20 @@ pub(super) fn sync_openai_plugins_repo_via_git(
     )?;
 
     run_staging_git(
-        staged_repo_dir.path(),
+        &staged_path,
         git_binary,
         &["reset", "--hard", CURATED_PLUGINS_FETCH_REF],
         "git reset curated plugins repo",
         refresh.deadline,
     )?;
     run_staging_git(
-        staged_repo_dir.path(),
+        &staged_path,
         git_binary,
         &["clean", "-fdx"],
         "git clean curated plugins repo",
         refresh.deadline,
     )?;
-    let fetched_sha = git_head_sha(staged_repo_dir.path(), git_binary, refresh.deadline)?;
+    let fetched_sha = git_head_sha(&staged_path, git_binary, refresh.deadline)?;
     if fetched_sha != remote_sha {
         return Err(SyncError::Transport(format!(
             "curated plugins fetch HEAD mismatch: expected {remote_sha}, got {fetched_sha}"

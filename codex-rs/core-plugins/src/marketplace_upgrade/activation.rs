@@ -26,7 +26,7 @@ pub(super) fn installed_marketplace_metadata_matches(
 }
 
 
-pub(super) fn activate_marketplace_root(
+pub(crate) fn activate_marketplace_root(
     destination: &Path,
     marketplace_name: &str,
     staged_dir: TempDir,
@@ -120,7 +120,7 @@ pub(super) fn activate_marketplace_root(
 
 fn activation_failed(destination: &Path, err: std::io::Error) -> String {
     format!(
-        "failed to activate upgraded marketplace at {}: {err}",
+        "failed to activate marketplace at {}: {err}",
         destination.display()
     )
 }

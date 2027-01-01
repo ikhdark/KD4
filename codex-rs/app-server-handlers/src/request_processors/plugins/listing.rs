@@ -14,6 +14,7 @@ use codex_app_server_protocol_types::RemoteMarketplaceLoadErrorInfo;
 use codex_core_plugins::OPENAI_CURATED_MARKETPLACE_NAME;
 use codex_core_plugins::PluginMarketplaceScope;
 use codex_core_plugins::is_openai_curated_marketplace_name;
+use codex_core_plugins::marketplace::UnusableMarketplacePlugin;
 use codex_core_plugins::remote::REMOTE_CREATED_BY_ME_MARKETPLACE_NAME;
 use codex_core_plugins::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use codex_core_plugins::remote::REMOTE_WORKSPACE_MARKETPLACE_NAME;
@@ -100,6 +101,17 @@ fn convert_configured_marketplace_plugin_to_plugin_summary(
         interface: plugin.interface.map(local_plugin_interface_to_info),
         keywords: plugin.keywords,
     }
+}
+
+/// Entries that a marketplace declares but that cannot be offered, as the load
+/// errors that clients already show. The rest of the marketplace is listed.
+fn unusable_plugin_load_errors(
+    entries: Vec<(AbsolutePathBuf, UnusableMarketplacePlugin)>,
+) -> impl Iterator<Item = MarketplaceLoadErrorInfo> {
+    entries.into_iter().map(|(marketplace_path, entry)| MarketplaceLoadErrorInfo {
+        marketplace_path,
+        message: entry.to_string(),
+    })
 }
 
 const REMOTE_INSTALLED_PLUGIN_MARKETPLACES: &[&str] = &[
@@ -259,6 +271,7 @@ impl PluginRequestProcessor {
                             marketplace_path: err.path,
                             message: err.message,
                         })
+                        .chain(unusable_plugin_load_errors(outcome.unusable_plugins))
                         .collect(),
                 ))
             })

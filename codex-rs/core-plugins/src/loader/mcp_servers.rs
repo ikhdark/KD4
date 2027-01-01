@@ -37,6 +37,55 @@ fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginM
     }
 }
 
+/// Applies the user's settings for the servers of one plugin. Settings whose name
+/// differs only by case or by `-` and `_` still restrict the server they can only
+/// mean. They never grant an approval there, and the warning gives the exact name.
+fn apply_plugin_mcp_policies(
+    servers: &mut HashMap<String, McpServerConfig>,
+    policies: &HashMap<String, PluginMcpServerConfig>,
+) -> Vec<String> {
+    let mut unmatched = Vec::new();
+    for (name, policy) in policies {
+        match servers.get_mut(name) {
+            Some(config) => apply_plugin_mcp_server_policy(config, policy),
+            None => unmatched.push((name, policy)),
+        }
+    }
+    unmatched.sort_unstable_by_key(|(name, _)| *name);
+    let similar_form = |name: &str| name.to_ascii_lowercase().replace('_', "-");
+    let mut warnings = Vec::new();
+    for (name, policy) in unmatched {
+        let mut similar = servers
+            .iter_mut()
+            .filter(|(server, _)| {
+                !policies.contains_key(server.as_str()) && similar_form(server) == similar_form(name)
+            });
+        if let (Some((server, config)), None) = (similar.next(), similar.next()) {
+            let enabled = config.enabled && policy.enabled;
+            let restrictions = PluginMcpServerConfig {
+                default_tools_approval_mode: None,
+                tools: HashMap::new(),
+                ..policy.clone()
+            };
+            apply_plugin_mcp_server_policy(config, &restrictions);
+            config.enabled = enabled;
+            if policy.default_tools_approval_mode.is_some() || !policy.tools.is_empty() {
+                warnings.push(format!(
+                    "the approval settings for MCP server `{name}` are not applied, because the server is named `{server}`"
+                ));
+            }
+            continue;
+        }
+        let mut known = servers.keys().map(|server| format!("`{server}`")).collect::<Vec<_>>();
+        known.sort_unstable();
+        warnings.push(format!(
+            "the settings for MCP server `{name}` have no effect; the plugin provides {}",
+            known.join(", ")
+        ));
+    }
+    warnings
+}
+
 fn plugin_mcp_config_paths(
     plugin_root: &Path,
     manifest_paths: &PluginManifestPaths,
@@ -61,10 +110,7 @@ pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
         Some(PluginManifestMcpServers::Object(object_servers)) => {
             let plugin_mcp = load_mcp_servers_from_manifest_object(plugin_root, object_servers);
             discovery.warnings.extend(plugin_mcp.warnings);
-            for (name, mut config) in plugin_mcp.mcp_servers {
-                if let Some(policy) = plugin_policy.and_then(|policy| policy.get(&name)) {
-                    apply_plugin_mcp_server_policy(&mut config, policy);
-                }
+            for (name, config) in plugin_mcp.mcp_servers {
                 if mcp_servers.insert(name.clone(), config).is_some() {
                     warn!(
                         target: "codex_core_plugins::loader",
@@ -99,10 +145,7 @@ pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
                 let plugin_mcp = load_mcp_servers_from_file(plugin_root, &mcp_config_path).await;
                 discovery.retryable_failure |= plugin_mcp.retryable_failure;
                 discovery.warnings.extend(plugin_mcp.warnings);
-                for (name, mut config) in plugin_mcp.mcp_servers {
-                    if let Some(policy) = plugin_policy.and_then(|policy| policy.get(&name)) {
-                        apply_plugin_mcp_server_policy(&mut config, policy);
-                    }
+                for (name, config) in plugin_mcp.mcp_servers {
                     if mcp_servers.insert(name.clone(), config).is_some() {
                         warn!(
                             target: "codex_core_plugins::loader",
@@ -117,6 +160,13 @@ pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
         }
     }
 
+    // Without any server the other warnings already say what is wrong.
+    if let Some(policies) = plugin_policy
+        && !discovery.mcp_servers.is_empty()
+    {
+        let warnings = apply_plugin_mcp_policies(&mut discovery.mcp_servers, policies);
+        discovery.warnings.extend(warnings);
+    }
     discovery
 }
 

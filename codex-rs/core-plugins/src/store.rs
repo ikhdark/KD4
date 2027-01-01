@@ -178,7 +178,7 @@ impl PluginStore {
         };
         if base.join(INSTALL_OWNER_FILE).as_path().try_exists()
             .map_err(|err| PluginStoreError::io(PUBLICATION_STATE_NOT_INSPECTED, err))? {
-            return Err(PluginStoreError::Invalid("plugin installation is not committed; reinstall the plugin".to_string()));
+            return Err(PluginStoreError::Uncommitted);
         }
         Ok(entry_lock)
     }
@@ -360,6 +360,11 @@ pub enum PluginStoreError {
         source: io::Error,
     },
 
+    /// An install was interrupted and left no record to recover from. The refresh of
+    /// installed plugins replaces such an entry; until then it is not installed.
+    #[error("plugin installation is not complete")]
+    Uncommitted,
+
     #[error("{0}")]
     Invalid(String),
 }
@@ -372,7 +377,7 @@ impl PluginStoreError {
     pub(crate) fn sub_error_type(&self) -> Option<String> {
         match self {
             Self::Io { context, .. } => Some(error_context_sub_error_type(context)),
-            Self::Invalid(_) => None,
+            Self::Uncommitted | Self::Invalid(_) => None,
         }
     }
 }

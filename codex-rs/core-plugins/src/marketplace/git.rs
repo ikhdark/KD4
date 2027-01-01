@@ -240,7 +240,8 @@ fn git_transfer_command() -> Command {
     crate::bounded_command::git_transfer_command("git")
 }
 
-fn git_path_arg(path: &Path) -> PathBuf {
+/// Git does not accept every argument in the `\\?\` form that `canonicalize` returns.
+pub(crate) fn git_path_arg(path: &Path) -> PathBuf {
     path.to_str()
         .and_then(strip_windows_verbatim_path_prefix)
         .map(PathBuf::from)

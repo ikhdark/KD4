@@ -12,6 +12,7 @@ use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
 use crate::marketplace::MarketplaceListingMode;
 use crate::marketplace::MarketplacePluginSource;
+use crate::marketplace::UnusableMarketplacePlugin;
 use crate::marketplace::home_dir;
 use crate::marketplace::list_configured_marketplaces_with_home;
 use crate::marketplace::plugin_interface_with_marketplace_category;
@@ -61,6 +62,11 @@ impl PluginsManager {
                 &mut discovery_cache,
             )?;
             combined.errors.extend(outcome.errors);
+            for unusable in outcome.unusable_plugins {
+                if !combined.unusable_plugins.contains(&unusable) {
+                    combined.unusable_plugins.push(unusable);
+                }
+            }
             for mut marketplace in outcome.marketplaces {
                 let marketplace_index = combined.marketplaces.len();
                 let source_identity = scope_sources.remove(&marketplace.path);
@@ -157,6 +163,16 @@ impl PluginsManager {
             discovery_cache,
         );
         let mut seen_plugin_keys = HashSet::new();
+        let unusable_plugins = marketplace_outcome
+            .marketplaces
+            .iter()
+            .flat_map(|marketplace| {
+                marketplace
+                    .unusable_plugins
+                    .iter()
+                    .map(|entry| (marketplace.path.clone(), entry.clone()))
+            })
+            .collect();
         let marketplaces = marketplace_outcome
             .marketplaces
             .into_iter()
@@ -254,6 +270,7 @@ impl PluginsManager {
         Ok(ConfiguredMarketplaceListOutcome {
             marketplaces,
             errors: marketplace_outcome.errors,
+            unusable_plugins,
         })
     }
 
@@ -371,4 +388,6 @@ pub struct ConfiguredMarketplacePlugin {
 pub struct ConfiguredMarketplaceListOutcome {
     pub marketplaces: Vec<ConfiguredMarketplace>,
     pub errors: Vec<MarketplaceListError>,
+    /// Entries that are declared but cannot be offered, with their marketplace file.
+    pub unusable_plugins: Vec<(AbsolutePathBuf, UnusableMarketplacePlugin)>,
 }

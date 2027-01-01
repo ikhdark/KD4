@@ -2,15 +2,15 @@ use super::MarketplaceAddError;
 use super::source::MarketplaceSource;
 use super::source::canonicalize_configured_git_source;
 use super::source::canonicalize_git_sparse_paths;
+use crate::installed_marketplaces::base_user_config;
+use crate::installed_marketplaces::metadata::installed_git_repository;
 use crate::installed_marketplaces::metadata::last_updated_timestamp;
+use crate::installed_marketplaces::metadata::parse_configured_git_marketplace;
 use crate::installed_marketplaces::resolve_configured_marketplace_root;
 use crate::marketplace::validate_marketplace_root;
-use codex_config::CONFIG_TOML_FILE;
 use codex_config::MarketplaceConfigUpdate;
 use codex_config::record_user_marketplace;
 use codex_utils_absolute_path::paths_match_after_normalization;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -70,13 +70,7 @@ pub(super) fn installed_marketplace_root_for_source(
     install_root: &Path,
     install_metadata: &MarketplaceInstallMetadata,
 ) -> Result<Option<ReusableMarketplace>, MarketplaceAddError> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let config = match fs::read_to_string(&config_path) {
-        Ok(config) => config,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(user_config_unreadable(&config_path, err)),
-    };
-    let config: toml::Value = toml::from_str(&config).map_err(|err| user_config_invalid(&config_path, err))?;
+    let config = base_user_config(codex_home).map_err(MarketplaceAddError::Internal)?;
     let Some(marketplaces) = config.get("marketplaces").and_then(toml::Value::as_table) else {
         return Ok(None);
     };
@@ -117,18 +111,31 @@ pub(super) fn installed_marketplace_root_for_source(
     Ok(None)
 }
 
+/// Whether the configured and the installed marketplace of this name both come
+/// from `url`, so that only the ref or the sparse paths can differ.
+pub(super) fn installed_from_repository(
+    codex_home: &Path,
+    destination: &Path,
+    marketplace_name: &str,
+    url: &str,
+) -> Result<bool, MarketplaceAddError> {
+    let config = base_user_config(codex_home).map_err(MarketplaceAddError::Internal)?;
+    let configured = config
+        .get("marketplaces")
+        .and_then(|marketplaces| marketplaces.get(marketplace_name))
+        .and_then(|marketplace| parse_configured_git_marketplace(marketplace_name, marketplace).ok()?);
+    Ok(configured.is_some_and(|configured| configured.git_source().0 == url)
+        && installed_git_repository(destination)
+            .map_err(MarketplaceAddError::Internal)?
+            .is_some_and(|installed| installed == url))
+}
+
 pub(super) fn find_marketplace_root_by_name(
     codex_home: &Path,
     install_root: &Path,
     marketplace_name: &str,
 ) -> Result<Option<PathBuf>, MarketplaceAddError> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let config = match fs::read_to_string(&config_path) {
-        Ok(config) => config,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(user_config_unreadable(&config_path, err)),
-    };
-    let config: toml::Value = toml::from_str(&config).map_err(|err| user_config_invalid(&config_path, err))?;
+    let config = base_user_config(codex_home).map_err(MarketplaceAddError::Internal)?;
     let Some(marketplace) = config
         .get("marketplaces")
         .and_then(toml::Value::as_table)
@@ -258,16 +265,3 @@ fn utc_timestamp_now() -> Result<String, MarketplaceAddError> {
     Ok(last_updated_timestamp(now))
 }
 
-fn user_config_unreadable(config_path: &Path, err: std::io::Error) -> MarketplaceAddError {
-    MarketplaceAddError::Internal(format!(
-        "failed to read user config {}: {err}",
-        config_path.display()
-    ))
-}
-
-fn user_config_invalid(config_path: &Path, err: toml::de::Error) -> MarketplaceAddError {
-    MarketplaceAddError::Internal(format!(
-        "failed to parse user config {}: {err}",
-        config_path.display()
-    ))
-}

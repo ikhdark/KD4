@@ -18,11 +18,18 @@ use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::startup_sync::curated_plugins_api_marketplace_path;
 use crate::startup_sync::curated_plugins_marketplace_path;
 use crate::store::PluginStore;
+use crate::store::PluginStoreError;
 
-pub fn refresh_curated_plugin_cache(
+/// An error about one plugin does not keep the others from being refreshed.
+pub(crate) struct CuratedCacheRefreshOutcome {
+    pub(crate) cache_refreshed: bool,
+    pub(crate) errors: Vec<String>,
+}
+
+pub(crate) fn refresh_curated_plugin_cache(
     codex_home: &Path,
     configured_curated_plugin_ids: &[PluginId],
-) -> Result<bool, String> {
+) -> Result<CuratedCacheRefreshOutcome, String> {
     // A different sync may have published since the caller's sync returned.
     // Re-read the version under the same authority as manifests and source copy.
     let _snapshot = crate::startup_sync::lock_curated_plugins_startup_sync(codex_home)?;
@@ -73,7 +80,7 @@ pub fn refresh_curated_plugin_cache(
         }
     }
 
-    let mut cache_refreshed = false;
+    let mut outcome = CuratedCacheRefreshOutcome { cache_refreshed: false, errors: Vec::new() };
     for plugin_id in configured_curated_plugin_ids {
         let plugin_key = plugin_id.as_key();
         if !marketplace_plugin_keys.contains(&plugin_key) {
@@ -87,13 +94,12 @@ pub fn refresh_curated_plugin_cache(
                 "configured curated plugin no longer exists in curated marketplace during cache refresh"
             );
             if store.plugin_base_root(plugin_id).as_path().exists() {
-                store.uninstall(plugin_id).map_err(|err| {
-                    format!(
-                        "failed to remove stale curated plugin cache for {}: {err}",
-                        plugin_id.as_key()
-                    )
-                })?;
-                cache_refreshed = true;
+                match store.uninstall(plugin_id) {
+                    Ok(()) => outcome.cache_refreshed = true,
+                    Err(err) => outcome.errors.push(format!(
+                        "failed to remove stale curated plugin cache for {plugin_key}: {err}"
+                    )),
+                }
             }
             continue;
         }
@@ -102,27 +108,28 @@ pub fn refresh_curated_plugin_cache(
             continue;
         };
 
-        let installed = store.read_plugin(plugin_id).map_err(|err| err.to_string())?;
-        if let Some(root) = installed.root.as_ref()
-            && (root == &store.plugin_root(plugin_id, &cache_plugin_version)
-                || installed_tree_matches(source_path.as_path(), root.as_path(), None))
-        {
-            continue;
+        let refreshed = match store.read_plugin(plugin_id) {
+            Ok(installed)
+                if installed.root.as_ref().is_some_and(|root| {
+                    root == &store.plugin_root(plugin_id, &cache_plugin_version)
+                        || installed_tree_matches(source_path.as_path(), root.as_path(), None)
+                }) =>
+            {
+                continue;
+            }
+            Ok(_) | Err(PluginStoreError::Uncommitted) => store
+                .install_with_version(source_path, plugin_id.clone(), cache_plugin_version.clone()),
+            Err(err) => Err(err),
+        };
+        match refreshed {
+            Ok(_) => outcome.cache_refreshed = true,
+            Err(err) => outcome.errors.push(format!(
+                "failed to refresh curated plugin cache for {plugin_key}: {err}"
+            )),
         }
-        drop(installed);
-
-        store
-            .install_with_version(source_path, plugin_id.clone(), cache_plugin_version.clone())
-            .map_err(|err| {
-                format!(
-                    "failed to refresh curated plugin cache for {}: {err}",
-                    plugin_id.as_key()
-                )
-            })?;
-        cache_refreshed = true;
     }
 
-    Ok(cache_refreshed)
+    Ok(outcome)
 }
 
 fn curated_marketplace_paths_for_cache_refresh(

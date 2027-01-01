@@ -141,7 +141,7 @@ fn lock_marketplace_publication_shared(
             }
         }
     }
-    Err("timed out waiting for marketplace publication; retry".to_string())
+    Err("timed out waiting for an update of the marketplace to finish".to_string())
 }
 
 pub(crate) fn with_marketplace_publication_read<T>(

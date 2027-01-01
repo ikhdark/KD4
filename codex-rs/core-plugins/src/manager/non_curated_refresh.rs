@@ -8,6 +8,7 @@ use std::time::Instant;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tracing::warn;
 
+use crate::loader::NonCuratedCacheRefreshOutcome;
 use crate::loader::refresh_non_curated_plugin_cache_from_marketplaces;
 use crate::manager::ConfigLayerStackIdentity;
 use crate::manager::PluginMarketplaceScope;
@@ -101,6 +102,43 @@ impl PluginsManager {
         }
     }
 
+    /// Blocking. Installs, updates or rebinds the plugins that the scopes configure.
+    pub(super) fn refresh_non_curated_plugins(
+        &self,
+        scopes: &[PluginMarketplaceScope],
+    ) -> Result<NonCuratedCacheRefreshOutcome, String> {
+        let mut keys = scopes.iter().flat_map(|scope| configured_plugins_from_stack(
+            &scope.config.config_layer_stack, self.codex_home.as_path(),
+        ).into_keys()).collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        // Cache refresh trusts already-admitted plugins, unlike catalog
+        // display's product filter. Merge raw source declarations in the
+        // same scope order without routing through display metadata.
+        let mut outcome = MarketplaceListOutcome::default();
+        let mut seen = HashSet::new();
+        let mut discovery_cache = MarketplaceDiscoveryCache::for_scope_count(scopes.len());
+        for scope in scopes {
+            let discovered = Self::list_marketplaces_with_policy(
+                self.codex_home.as_path(),
+                &scope.config,
+                &scope.roots,
+                /*curated_marketplace_path*/ None,
+                /*observations*/ None,
+                MarketplaceListingMode::Full,
+                &mut discovery_cache,
+            );
+            outcome.errors.extend(discovered.errors);
+            for mut marketplace in discovered.marketplaces {
+                marketplace.plugins.retain(|plugin| seen.insert(
+                    format!("{}@{}", plugin.name, marketplace.name),
+                ));
+                outcome.marketplaces.push(marketplace);
+            }
+        }
+        refresh_non_curated_plugin_cache_from_marketplaces(self.codex_home.as_path(), &keys, outcome)
+    }
+
     fn run_non_curated_plugin_cache_refresh_loop(self: Arc<Self>) {
         loop {
             let request = {
@@ -121,48 +159,11 @@ impl PluginsManager {
                 return;
             };
 
-            let refresh_result = (|| {
-                let scopes = request.scopes.iter().map(|(stack, roots)| PluginMarketplaceScope {
-                    config: PluginsConfigInput::new(Arc::clone(&stack.0), String::new()),
-                    roots: roots.clone(),
-                }).collect::<Vec<_>>();
-                // Cache refresh trusts already-admitted plugins, unlike catalog
-                // display's product filter. Merge raw source declarations in the
-                // same scope order without routing through display metadata.
-                let mut outcome = MarketplaceListOutcome::default();
-                let mut seen = HashSet::new();
-                let mut discovery_cache = MarketplaceDiscoveryCache::for_scope_count(scopes.len());
-                for scope in &scopes {
-                    let discovered = Self::list_marketplaces_with_policy(
-                        self.codex_home.as_path(),
-                        &scope.config,
-                        &scope.roots,
-                        /*curated_marketplace_path*/ None,
-                        /*observations*/ None,
-                        MarketplaceListingMode::Full,
-                        &mut discovery_cache,
-                    );
-                    outcome.errors.extend(discovered.errors);
-                    for mut marketplace in discovered.marketplaces {
-                        marketplace.plugins.retain(|plugin| seen.insert(
-                            format!("{}@{}", plugin.name, marketplace.name),
-                        ));
-                        outcome.marketplaces.push(marketplace);
-                    }
-                }
-                let mut keys = scopes.iter().flat_map(|scope| configured_plugins_from_stack(
-                    &scope.config.config_layer_stack, self.codex_home.as_path(),
-                ).into_keys()).collect::<Vec<_>>();
-                keys.sort_unstable();
-                keys.dedup();
-                let refreshed = refresh_non_curated_plugin_cache_from_marketplaces(
-                    self.codex_home.as_path(),
-                    &keys,
-                    outcome,
-                )?;
-                Ok::<_, String>(refreshed)
-            })();
-            let refreshed = match refresh_result {
+            let scopes = request.scopes.iter().map(|(stack, roots)| PluginMarketplaceScope {
+                config: PluginsConfigInput::new(Arc::clone(&stack.0), String::new()),
+                roots: roots.clone(),
+            }).collect::<Vec<_>>();
+            let refreshed = match self.refresh_non_curated_plugins(&scopes) {
                 Ok(refresh_outcome) => {
                     if refresh_outcome.cache_refreshed {
                         // Read the callback now: a request that joined this pass may have
