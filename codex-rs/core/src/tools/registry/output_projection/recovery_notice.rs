@@ -11,6 +11,9 @@ use super::rendering::BoundedModelProjection;
 use crate::tools::registry::output_projection::cell_paging::CellGap;
 use crate::tools::registry::unavailable_delivery::cell_recovery_receipt;
 
+/// Below this a fitted text says nothing that the recovery notice does not say.
+const MIN_REFIT_TOKENS: usize = 32;
+
 fn output_lost() -> String {
     format!("{OUTPUT_TRUNCATED_START}; saved output unavailable]")
 }
@@ -174,6 +177,22 @@ impl<'a> ProducerPacket<'a> {
     }
 }
 
+/// The text was fitted to tokens and is mostly only a little too long in bytes.
+fn fit_bytes(
+    max_bytes: usize,
+    refit: impl Fn(usize) -> Option<BoundedModelProjection>,
+) -> Option<BoundedModelProjection> {
+    let mut token_limit = max_bytes / 4;
+    while token_limit >= MIN_REFIT_TOKENS {
+        let fitted = refit(token_limit)?;
+        if fitted.rendered().len() <= max_bytes {
+            return Some(fitted);
+        }
+        token_limit /= 2;
+    }
+    None
+}
+
 pub(super) fn overflow_notice(
     direct_history_bytes: usize,
     projection_truncated: bool,
@@ -183,6 +202,7 @@ pub(super) fn overflow_notice(
     deterministic_continuation_receipt: Option<
         codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt,
     >,
+    refit: impl Fn(usize) -> Option<BoundedModelProjection>,
 ) -> Option<(
     bool,
     BoundedModelProjection,
@@ -192,7 +212,12 @@ pub(super) fn overflow_notice(
     let history_overflow = bounded.rendered().len() > direct_history_bytes;
     let projection_truncated = projection_truncated || history_overflow;
     let (bounded, drained_content, deterministic_continuation_receipt) =
-        if history_overflow {
+        if let Some(smaller) = history_overflow
+            .then(|| fit_bytes(direct_history_bytes, refit))
+            .flatten()
+        {
+            (smaller, Vec::new(), None)
+        } else if history_overflow {
             let mut compact = bounded.envelope()?.clone();
             compact.result = serde_json::json!({"selected_text":""});
             compact.omitted_sections = compact.sections.iter().map(|section| section.id.clone()).collect();

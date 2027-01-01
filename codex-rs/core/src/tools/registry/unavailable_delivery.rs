@@ -12,30 +12,10 @@ use crate::tool_history::MODEL_DELIVERY_UNAVAILABLE_PREFIX;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
-use crate::tools::registry::result::AnyToolResult;
-
-const PRIVATE_RESULT_WITHHELD: &str =
-    "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Recover the required evidence through the producer's documented read-only interface without dropping scope. If the producer has no authorized read-only route, report the missing evidence. Do not repeat a mutation just to recover its response.";
 
 pub(in crate::tools::registry) struct UnavailableModelProjectionOutput {
     pub(in crate::tools::registry) original: Box<dyn ToolOutput>,
     pub(in crate::tools::registry) model_visible: FunctionToolOutput,
-}
-
-/// An output its producer keeps private, at a size that cannot be shown inline.
-pub(in crate::tools::registry) fn withhold_private_output(result: &mut AnyToolResult) {
-    let model_visible = FunctionToolOutput::from_text(
-        PRIVATE_RESULT_WITHHELD.to_string(),
-        Some(result.success_for_logging()),
-    );
-    let original = std::mem::replace(
-        &mut result.result,
-        Box::new(FunctionToolOutput::from_text(String::new(), None)),
-    );
-    result.result = Box::new(UnavailableModelProjectionOutput {
-        original,
-        model_visible,
-    });
 }
 
 const CELL_RECOVERY_NOTICE: &str = "In Code Mode use await select_output(notice) on this whole notice; otherwise read with recovery.arguments.";
@@ -75,10 +55,6 @@ pub(crate) fn model_delivery_unavailable_receipt(call_id: &str) -> ResponseItem 
 impl ToolOutput for UnavailableModelProjectionOutput {
     fn tool_failure(&self) -> Option<codex_protocol::tool_failure::ToolFailure> {
         self.original.tool_failure()
-    }
-
-    fn allows_generic_artifact_retention(&self) -> bool {
-        self.original.allows_generic_artifact_retention()
     }
 
     fn model_delivery_unavailable(&self) -> bool {

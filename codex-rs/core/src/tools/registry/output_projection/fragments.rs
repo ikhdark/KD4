@@ -16,7 +16,6 @@ use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 use serde_json::Value;
 
 use super::ProjectionSelectionFacts;
-use super::ProjectionSelectionMode;
 use codex_tools::ToolOutputProjectionMetadata;
 use crate::tools::registry::output_projection::ProjectionMaterialization;
 
@@ -224,34 +223,13 @@ fn unique_projection_fragments(
     fragments.iter().enumerate().filter(|(_, fragment)| seen.insert(*fragment)).collect()
 }
 
-fn typed_fragment_facts(
-    available_fragments: usize,
-    unique: &[(usize, &ToolOutputProjectionFragment)],
-    selected_ids: Vec<String>,
-    partial_ids: Vec<String>,
-) -> ProjectionSelectionFacts {
-    let selected = selected_ids.iter().collect::<HashSet<_>>();
-    let omitted_inline_ids = unique.iter()
-        .map(|(index, fragment)| fragment_id(*index, fragment))
-        .filter(|id| !selected.contains(id))
+fn full_typed_fragment_facts(fragments: &[ToolOutputProjectionFragment]) -> ProjectionSelectionFacts {
+    let selected_ids = unique_projection_fragments(fragments)
+        .into_iter()
+        .filter(|(_, fragment)| !fragment.text.is_empty())
+        .map(|(index, fragment)| fragment_id(index, fragment))
         .collect();
-    ProjectionSelectionFacts {
-        mode: ProjectionSelectionMode::TypedFragments,
-        available_fragments,
-        selected_fragments: selected_ids.len(),
-        exact_duplicates_removed: available_fragments.saturating_sub(unique.len()),
-        selected_ids,
-        omitted_inline_ids,
-        partial_ids,
-    }
-}
-
-pub(super) fn full_typed_fragment_facts(fragments: &[ToolOutputProjectionFragment]) -> ProjectionSelectionFacts {
-    let unique = unique_projection_fragments(fragments);
-    let selected_ids = PROJECTION_FRAGMENT_KIND_ORDER.into_iter().flat_map(|kind| {
-        unique.iter().filter(move |(_, fragment)| fragment.kind == kind && !fragment.text.is_empty())
-    }).map(|(index, fragment)| fragment_id(*index, fragment)).collect();
-    typed_fragment_facts(fragments.len(), &unique, selected_ids, Vec::new())
+    ProjectionSelectionFacts { selected_ids, partial_ids: Vec::new() }
 }
 
 pub(super) fn select_typed_projection_fragments(
@@ -378,7 +356,7 @@ pub(super) fn select_typed_projection_fragments(
     }
     (
         selected_text,
-        typed_fragment_facts(fragments.len(), &unique, selected_ids, partial_ids),
+        ProjectionSelectionFacts { selected_ids, partial_ids },
     )
 }
 
@@ -422,31 +400,18 @@ pub(super) fn select_fragments(
             (
                 None,
                 ProjectionSelectionFacts {
-                    mode: crate::tools::registry::output_projection::ProjectionSelectionMode::InlineContinuationCarrier,
-                    available_fragments: metadata.fragments.len(),
-                    selected_fragments: metadata.fragments.len(),
-                    exact_duplicates_removed: 0,
                     selected_ids: metadata
                         .fragments
                         .iter()
                         .filter_map(|fragment| fragment.id.clone())
                         .collect(),
-                    omitted_inline_ids: Vec::new(),
                     partial_ids: Vec::new(),
                 },
             )
         } else if metadata.fragments.is_empty() {
             (
                 None,
-                ProjectionSelectionFacts {
-                    mode: crate::tools::registry::output_projection::ProjectionSelectionMode::GenericFallback,
-                    available_fragments: 0,
-                    selected_fragments: 0,
-                    exact_duplicates_removed: 0,
-                    selected_ids: Vec::new(),
-                    omitted_inline_ids: Vec::new(),
-                    partial_ids: Vec::new(),
-                },
+                ProjectionSelectionFacts::default(),
             )
         } else if materialization == ProjectionMaterialization::AdmissionOnly {
             // Admission delivers the producer's packet. Only its directory

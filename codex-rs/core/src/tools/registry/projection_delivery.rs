@@ -53,7 +53,7 @@ pub(super) async fn deliver_model_projection(
     let phase_started = Instant::now();
     let projection_input = prepare_model_projection(
         invocation,
-        &mut result,
+        &result,
         parsed_function_arguments,
         force_inline_carrier,
         projection_admission_required,

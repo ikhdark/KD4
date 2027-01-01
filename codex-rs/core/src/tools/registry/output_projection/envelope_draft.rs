@@ -4,11 +4,7 @@ use codex_tools::CanonicalToolResult;
 use codex_tools::ToolProjectionV1;
 use serde_json::Value;
 
-use crate::tools::registry::output_projection::ProjectionSelectionFacts;
-
 pub(super) struct EnvelopeDraft<'a> {
-    pub(super) selection_facts: &'a ProjectionSelectionFacts,
-    pub(super) origin_call_id: &'a str,
     pub(super) preserved_content: &'a [Value],
     pub(super) tool_name: &'a str,
     pub(super) outcome: &'a str,
@@ -22,22 +18,11 @@ impl EnvelopeDraft<'_> {
         projected_text: &str,
         artifact_id: Option<String>,
     ) -> ToolProjectionV1 {
-        let Self { selection_facts, origin_call_id, preserved_content, tool_name, outcome, canonical } = self;
+        let Self { preserved_content, tool_name, outcome, canonical } = self;
         let result_value = serde_json::json!({
             "essential": essential_inline,
-            "selection": {
-                "mode": selection_facts.mode,
-                "origin_call_id": origin_call_id,
-                "available_fragments": selection_facts.available_fragments,
-                "selected_fragments": selection_facts.selected_fragments,
-                "exact_duplicates_removed": selection_facts.exact_duplicates_removed,
-                "selected_ids": selection_facts.selected_ids,
-                "omitted_inline_ids": selection_facts.omitted_inline_ids,
-                "partial_ids": selection_facts.partial_ids,
-            },
             "selected_text": projected_text,
             "preserved_content": preserved_content,
-            "artifact": null,
         });
         ToolProjectionV1 {
             version: 1,
