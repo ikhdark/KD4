@@ -17,8 +17,7 @@ use super::sha256;
 const ARTIFACT_PINS_HELP: &str = concat!(
     "Each reference_check is an audit already made; use the recovery it gives. ",
     "Arguments with selectors: read directly, replacing those selectors with the original ones you still miss. ",
-    "Arguments with audit_only: run them unchanged, then read with that artifact_id, any source_thread_id and the missing selectors. ",
-    "No arguments: follow the instruction. ",
+    "Otherwise follow the instruction. ",
     "Only identity_match matched confirms the recorded artifact. Follow continuations. Audit and recovered_selectors are not examination. Reject mismatches; never replay producers.",
 );
 const ARTIFACT_DIRECTORY_ORIGIN: &str = "context:artifact_directory";

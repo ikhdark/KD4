@@ -45,7 +45,7 @@ const SUMMARY_ONLY_REPORT: &str =
 const HOST_DIAGNOSTICS_OMITTED: &str =
     "Material host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); recover /host_diagnostics and /status from the Full result recovery artifact above.";
 const CHILD_EVIDENCE_RETRIEVAL: &str =
-    "For evidence IDs produced by this child, call read_tool_output with source_thread_id set to this report's source_thread_id; retain that argument on every continuation. Only an ancestor is authorized.";
+    "Read evidence IDs of this child with read_tool_output. Only an ancestor is authorized.";
 const PROJECTED_STATUS_REPORT: &str =
     "Projected status below; original terminal event retained separately.";
 const SURFACE_NOT_INLINE: &str =

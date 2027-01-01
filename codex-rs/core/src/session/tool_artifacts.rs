@@ -208,7 +208,7 @@ impl Session {
         ).await;
         // History can reference a descendant's handle. Reuse one bounded
         // lineage lookup per batch; recovery still verifies access itself.
-        crate::tools::handlers::route_audit_to_readable_owner(self, &mut audit, id, descendants).await;
+        crate::tools::handlers::audit_at_readable_owner(self, home, &mut audit, id, recovery_bytes, descendants).await;
         audit
     }
 

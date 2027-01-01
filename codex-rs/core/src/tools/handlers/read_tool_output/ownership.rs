@@ -5,36 +5,10 @@ use crate::tools::command_output_artifact::find_other_thread_artifact_owner;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_BYTES;
-use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_TOOL_NAME;
 use codex_tool_artifacts::ArtifactAccess;
 use codex_tool_artifacts::ArtifactAccessReason;
-use codex_tool_artifacts::DESCENDANT_RECHECKED;
-use codex_tool_artifacts::DO_NOT_REPLAY;
-use codex_tool_artifacts::OWNERSHIP_CAVEAT;
-use codex_tool_artifacts::PRIOR_OUTPUT;
 use codex_tools::JsonToolOutput;
 use serde_json::Value;
-
-fn caller_owned_handle_instruction() -> String {
-    format!(
-        concat!(
-            "The handle was found in the calling thread. ",
-            "Audit or read it directly through read_tool_output without source_thread_id. {DO_NOT_REPLAY}",
-        ),
-        DO_NOT_REPLAY = DO_NOT_REPLAY,
-    )
-}
-
-fn descendant_owned_handle_instruction() -> String {
-    format!(
-        concat!(
-            "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
-            "{DESCENDANT_RECHECKED} {DO_NOT_REPLAY}",
-        ),
-        DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
-        DO_NOT_REPLAY = DO_NOT_REPLAY,
-    )
-}
 
 /// Audit through the same owners as recovery. This is a point-in-time access
 /// observation, not content delivery, semantic evidence or a retention lease.
@@ -45,15 +19,17 @@ pub(super) async fn audit_evidence_handle(
 ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
     let home = invocation.step_context.turn.config.codex_home.as_path();
     let thread_id = source_thread_id.to_string();
-    let (mut audit, command_log) =
+    let (mut audit, mut command_log) =
         crate::tools::command_output_artifact::audit_tool_output_reference(
             home, &thread_id, artifact_id, READ_TOOL_OUTPUT_MAX_BYTES,
         ).await;
-    let owner_routed =
-        route_audit_to_readable_owner(&invocation.session, &mut audit, artifact_id, &mut None)
-            .await;
+    let owner_log = audit_at_readable_owner(
+        &invocation.session, home, &mut audit, artifact_id, READ_TOOL_OUTPUT_MAX_BYTES, &mut None,
+    ).await;
+    command_log = owner_log.unwrap_or(command_log);
     let readable = audit["access"] == ArtifactAccess::Readable.as_str();
-    let directory = home.join(if command_log { "command-output" } else { "tool-output" }).join(&thread_id);
+    let owner = audit["owner_thread_id"].as_str().unwrap_or(&thread_id);
+    let directory = home.join(if command_log { "command-output" } else { "tool-output" }).join(owner);
     audit["retention"]["pressure"] = crate::tools::command_output_artifact::pressure::audit(
         directory, artifact_id.to_string(),
     ).await;
@@ -61,8 +37,8 @@ pub(super) async fn audit_evidence_handle(
         let history = invocation.session.clone_history().await;
         audit["retention"]["recovery_obligation"] = history.tool_history_state_ref()
             .retention_recovery_obligation(artifact_id);
-    } else if !owner_routed && audit["recovery"]["arguments"].is_object() {
-        // An owner route already names the thread to read; do not repoint it.
+    } else if owner_log.is_none() && audit["recovery"]["arguments"].is_object() {
+        // An audit at another owner already names the thread to read; do not repoint it.
         audit["recovery"]["arguments"]["source_thread_id"] = serde_json::json!(source_thread_id);
     }
     let output = JsonToolOutput::with_success(audit, Some(readable)).with_code_mode_failure_as_data();
@@ -73,45 +49,35 @@ pub(super) async fn audit_evidence_handle(
 /// Shared by handle audits and compaction pins. The storage owner sees neither
 /// the calling thread nor spawn lineage, so a `different_owner` audit advises
 /// against a handle the caller can read: its own (audited through a foreign
-/// `source_thread_id`) or a known live descendant's. Name that route instead.
+/// `source_thread_id`) or a known live descendant's. Make the audit there instead.
 /// Every other outcome, including an unknown relation, is left untouched.
 /// `descendants` reuses one bounded relation lookup across a caller's audits.
-pub(crate) async fn route_audit_to_readable_owner(
+/// Returns whether the artifact is a command log, if the audit was made again.
+pub(crate) async fn audit_at_readable_owner(
     session: &Session,
+    home: &std::path::Path,
     audit: &mut Value,
     artifact_id: &str,
+    recovery_bytes: usize,
     descendants: &mut Option<Vec<codex_protocol::ThreadId>>,
-) -> bool {
+) -> Option<bool> {
     if audit["reason"] != ArtifactAccessReason::DifferentOwner.as_str() {
-        return false;
+        return None;
     }
-    let Some(owner_thread_id) = audit["owner_thread_id"].as_str().map(str::to_string) else {
-        return false;
+    let owner = audit["owner_thread_id"].as_str()?.to_string();
+    let descendant = match owner_relation(session, &owner, descendants).await {
+        OwnerRelation::Unknown => return None,
+        OwnerRelation::Caller => false,
+        OwnerRelation::Descendant => true,
     };
-    let (arguments, instruction, message) = match owner_relation(session, &owner_thread_id, descendants).await {
-        OwnerRelation::Unknown => return false,
-        OwnerRelation::Caller => (
-            serde_json::json!({"artifact_id": artifact_id, "audit_only": true}),
-            caller_owned_handle_instruction(),
-            caller_owned_handle_message(&owner_thread_id),
-        ),
-        OwnerRelation::Descendant => (
-            serde_json::json!({"artifact_id": artifact_id, "source_thread_id": owner_thread_id, "audit_only": true}),
-            descendant_owned_handle_instruction(),
-            ReadToolOutputError::OwnedByOtherThread {
-                owner_thread_id: owner_thread_id.clone(),
-                known_descendant: true,
-            }.for_model(),
-        ),
-    };
-    audit["recovery"] = serde_json::json!({
-        "tool": READ_TOOL_OUTPUT_TOOL_NAME,
-        "owner_thread_id": owner_thread_id,
-        "arguments": arguments,
-        "instruction": instruction,
-    });
-    audit["message"] = message.into();
-    true
+    let (owned, command_log) = crate::tools::command_output_artifact::audit_tool_output_reference(
+        home, &owner, artifact_id, recovery_bytes,
+    ).await;
+    *audit = owned;
+    if descendant && audit["recovery"]["arguments"].is_object() {
+        audit["recovery"]["arguments"]["source_thread_id"] = owner.into();
+    }
+    Some(command_log)
 }
 
 // Ownership diagnosis must not turn a failed lookup into a long wait.
@@ -147,25 +113,10 @@ pub(super) async fn missing_artifact_error(
     let home = invocation.step_context.turn.config.codex_home.as_path();
     match find_other_thread_artifact_owner(home, &source_thread_id.to_string(), artifact_id).await {
         Some(owner_thread_id) => {
-            ReadToolOutputError::OwnedByOtherThread { owner_thread_id, known_descendant: false }.for_model()
+            ReadToolOutputError::OwnedByOtherThread { owner_thread_id }.for_model()
         }
         None => ReadToolOutputError::Expired.for_model(),
     }
-}
-
-// A handle the caller owns, addressed through a foreign `source_thread_id`.
-fn caller_owned_handle_message(owner_thread_id: &str) -> String {
-    format!(
-        concat!(
-            "artifact handle was found in the calling thread ({owner_thread_id}), not the named source thread; {OWNERSHIP_CAVEAT}",
-            "To recover it, call read_tool_output again with the same arguments but without source_thread_id. ",
-            "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
-        ),
-        owner_thread_id = owner_thread_id,
-        OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
-        PRIOR_OUTPUT = PRIOR_OUTPUT,
-        DO_NOT_REPLAY = DO_NOT_REPLAY,
-    )
 }
 
 enum OwnerRelation {
