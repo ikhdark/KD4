@@ -31,7 +31,7 @@ use crate::shutdown::normal_drain_completed;
 use crate::standalone::ProcessorTask;
 use crate::startup::SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY;
 use crate::startup::admission_window::AdmissionWindow;
-use crate::startup::config_warnings::collect_config_warnings;
+use codex_app_server_config::config_warnings::collect_config_warnings;
 use crate::startup::effective_config::EffectiveConfig;
 use crate::startup::effective_config::load_effective_config;
 use crate::startup::emit_startup_warning;
@@ -63,8 +63,6 @@ mod analytics;
 mod connection;
 pub mod in_process;
 mod shutdown;
-#[cfg(debug_assertions)]
-mod stall_capture;
 mod standalone;
 mod startup;
 mod stderr_log;
@@ -85,9 +83,7 @@ const OTEL_SERVICE_NAME: &str = "codex-app-server";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppServerRuntimeOptions {
     pub remote_control_startup_mode: RemoteControlStartupMode,
-    /// Private standalone diagnostic; off for ordinary app-server callers.
-    #[cfg(debug_assertions)]
-    pub dev_stall_capture: bool,
+
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -183,12 +179,7 @@ async fn run_main_owned(
         .await
         .map_err(std::io::Error::other)??;
     codex_protocol::timing::observations::configure_process(codex_home.as_path());
-    #[cfg(debug_assertions)]
-    let stall_capture = stall_capture::start_if_requested(
-        &runtime_options,
-        &transport,
-        codex_home.as_path(),
-    )?;
+
     let ignore_user_config = loader_overrides.ignore_user_config;
     let config_manager = ConfigManager::new(
         codex_home.to_path_buf(),
@@ -204,13 +195,6 @@ async fn run_main_owned(
         warnings: mut config_warnings,
     } = load_effective_config(&config_manager, strict_config).await?;
 
-    #[cfg(debug_assertions)]
-    if stall_capture.is_some() {
-        stall_capture::require_private_sqlite_home(
-            config.sqlite_home.as_path(),
-            codex_home.as_path(),
-        )?;
-    }
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
@@ -244,15 +228,9 @@ async fn run_main_owned(
     let unix_socket_startup_lock =
         prepare_control_socket(&transport, codex_home.as_path(), &mut startup).await?;
     let state_db_init_result = startup
-        .admit(
-            async {
-                #[cfg(debug_assertions)]
-                let _wait = stall_capture
-                    .as_ref()
-                    .map(|capture| capture.enter(stall_capture::Phase::SqliteAdmission));
-                init_sqlite_state_db_with_fresh_start_on_corruption(&config).await
-            },
-            "app-server database admission timed out",
+        .finish(
+            init_sqlite_state_db_with_fresh_start_on_corruption(&config),
+            "opening the local database",
         )
         .await?;
     let state_db_init = match state_db_init_result {
@@ -265,31 +243,31 @@ async fn run_main_owned(
         }
     };
     let state_db = state_db_init.state_db;
-    if let Some(recovery_notice) = state_db_init.recovery_notice {
-        config_warnings.push(ConfigWarningNotification {
+    let startup_notices = state_db_init
+        .recovery_notice
+        .map(|recovery_notice| ConfigWarningNotification {
             summary: SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY.to_string(),
             details: Some(recovery_notice),
             path: None,
             range: None,
-        });
-    }
-
-    collect_config_warnings(&config, &mut startup, &mut config_warnings).await?;
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    config_warnings.extend(startup_notices.iter().cloned());
+    config_warnings.extend(
+        startup
+            .finish(collect_config_warnings(&config), "checking the command rules")
+            .await?,
+    );
 
     let log_db = install_tracing(&state_db, otel.as_ref());
     for warning in &config_warnings {
         emit_startup_warning(warning);
     }
     let installation_id = startup
-        .admit(
-            async {
-                #[cfg(debug_assertions)]
-                let _wait = stall_capture
-                    .as_ref()
-                    .map(|capture| capture.enter(stall_capture::Phase::InstallationIdentity));
-                resolve_installation_id(&config.codex_home).await
-            },
-            "app-server identity admission timed out",
+        .finish(
+            resolve_installation_id(&config.codex_home),
+            "reading the installation identity",
         )
         .await??;
     let transport_shutdown_token = CancellationToken::new();
@@ -415,6 +393,7 @@ async fn run_main_owned(
             log_db: Some(log_db),
             state_db: Some(state_db.clone()),
             config_warnings,
+            startup_notices,
             session_source,
             auth_manager,
             installation_id,

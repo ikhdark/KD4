@@ -46,12 +46,6 @@ struct AppServerArgs {
     #[arg(long = "remote-control", hide = true)]
     remote_control: bool,
 
-    /// Arm one content-free stall sample for 90 seconds (private stdio dev only).
-    /// Run from a private CODEX_HOME subdirectory next to this executable.
-    /// At most one record is written to a new stall-capture.jsonl.
-    #[cfg(debug_assertions)]
-    #[arg(long, conflicts_with = "remote_control")]
-    dev_stall_capture: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -63,8 +57,6 @@ fn main() -> anyhow::Result<()> {
             auth,
             strict_config,
             remote_control,
-            #[cfg(debug_assertions)]
-            dev_stall_capture,
         } = AppServerArgs::parse();
         let transport = listen;
         let auth = auth.try_into_settings()?;
@@ -73,15 +65,7 @@ fn main() -> anyhow::Result<()> {
         } else {
             codex_app_server::RemoteControlStartupMode::ResolvePersisted
         };
-        #[cfg(debug_assertions)]
-        let remote_control_startup_mode = if dev_stall_capture {
-            codex_app_server::RemoteControlStartupMode::DisabledEphemeral
-        } else {
-            remote_control_startup_mode
-        };
         let runtime_options = AppServerRuntimeOptions {
-            #[cfg(debug_assertions)]
-            dev_stall_capture,
             remote_control_startup_mode,
         };
 

@@ -34,7 +34,8 @@ pub struct ClientInfo {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeCapabilities {
-    /// Opt into receiving experimental API methods and fields.
+    /// Opt into receiving experimental API methods and fields. Only a remote-control client
+    /// needs to: every other connection has them.
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub experimental_api: bool,
@@ -45,10 +46,7 @@ pub struct InitializeCapabilities {
     /// Allow downstream MCP servers to request OpenAI extended form elicitations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mcp_server_openai_form_elicitation: bool,
-    /// Opt into settled before/after file bodies (`effects`) on completed
-    /// `fileChange` items. They repeat whole files and are omitted otherwise.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub file_change_effects: bool,
+
     /// Opt into a replacement connection when the server retires this stdio
     /// connection because its input or output backlog cannot be admitted. The
     /// server writes one `transport/stdioConnectionRetired` control frame (see

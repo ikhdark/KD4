@@ -3,6 +3,9 @@ use std::sync::atomic::AtomicBool;
 
 use http::HeaderValue;
 use codex_analytics::AppServerRpcTransport;
+use codex_app_server_config::config_warnings::collect_config_warnings;
+use codex_app_server_config::config_warnings::config_warning_from_error;
+use codex_app_server_config::config_warnings::restart_required_warning;
 use codex_app_server_protocol_types::ServerLocalWatermark;
 use codex_app_server_protocol_types::schema_support::SERVER_NOTIFICATION_METADATA;
 use codex_login::default_client::SetOriginatorError;
@@ -48,7 +51,7 @@ pub(crate) struct InitializeRequestProcessor {
     analytics_events_client: AnalyticsEventsClient,
     config: Arc<Config>,
     config_manager: crate::config_manager::ConfigManager,
-    config_warnings: Arc<Vec<ConfigWarningNotification>>,
+    startup_notices: Arc<Vec<ConfigWarningNotification>>,
     state_db: Option<StateDbHandle>,
     rpc_transport: AppServerRpcTransport,
 }
@@ -59,7 +62,7 @@ impl InitializeRequestProcessor {
         analytics_events_client: AnalyticsEventsClient,
         config: Arc<Config>,
         config_manager: crate::config_manager::ConfigManager,
-        config_warnings: Vec<ConfigWarningNotification>,
+        startup_notices: Vec<ConfigWarningNotification>,
         state_db: Option<StateDbHandle>,
         rpc_transport: AppServerRpcTransport,
     ) -> Self {
@@ -68,7 +71,7 @@ impl InitializeRequestProcessor {
             analytics_events_client,
             config,
             config_manager,
-            config_warnings: Arc::new(config_warnings),
+            startup_notices: Arc::new(startup_notices),
             state_db,
             rpc_transport,
         }
@@ -104,10 +107,12 @@ impl InitializeRequestProcessor {
             .map_err(|error| super::internal_error(format!("failed to load initialize configuration: {error}")))?;
         let analytics_initialize_params = params.clone();
         let capabilities = params.capabilities.unwrap_or_default();
-        let experimental_api_enabled = capabilities.experimental_api;
+        // A local client is of the same making as this server and may use all of it. Only a phone
+        // says for itself what it knows.
+        let is_remote_control = self.outgoing.connection_is_remote_control(connection_id).await;
+        let experimental_api_enabled = capabilities.experimental_api || !is_remote_control;
         let request_attestation = capabilities.request_attestation;
         let supports_openai_form_elicitation = capabilities.mcp_server_openai_form_elicitation;
-        let file_change_effects = capabilities.file_change_effects;
         let opt_out_notification_methods = capabilities
             .opt_out_notification_methods
             .unwrap_or_default();
@@ -141,7 +146,6 @@ impl InitializeRequestProcessor {
                 connection_id,
                 experimental_api_enabled,
                 supports_openai_form_elicitation,
-                file_change_effects,
             )
             .await;
         let unknown_opt_out_positions: Vec<_> = opt_out_notification_methods
@@ -215,7 +219,7 @@ impl InitializeRequestProcessor {
         // Relay probes and phone clients must see the same compatibility version
         // as enrollment. Keep local Desktop's development marker and model/API
         // request identity unchanged; transport origin is not client-supplied.
-        let user_agent = if self.outgoing.connection_is_remote_control(connection_id).await {
+        let user_agent = if is_remote_control {
             codex_app_server_transport::remote_control_user_agent()
         } else {
             get_codex_user_agent()
@@ -290,7 +294,7 @@ impl InitializeRequestProcessor {
         &self,
         connection_id: ConnectionId,
     ) {
-        for notification in self.initialize_notifications() {
+        for notification in self.initialize_notifications().await {
             self.outgoing
                 .send_server_notification_to_connections(&[connection_id], notification)
                 .await;
@@ -298,21 +302,41 @@ impl InitializeRequestProcessor {
     }
 
     pub(crate) async fn send_initialize_notifications(&self) {
-        for notification in self.initialize_notifications() {
+        for notification in self.initialize_notifications().await {
             self.outgoing.send_server_notification(notification).await;
         }
     }
 
-    fn initialize_notifications(&self) -> Vec<ServerNotification> {
+    async fn initialize_notifications(&self) -> Vec<ServerNotification> {
         let unreadable = self.state_db.as_ref().and_then(|state_db| {
             unreadable_rollout_notice(&state_db.unreadable_rollouts().borrow())
         });
-        self.config_warnings
+        self.startup_notices
             .iter()
             .cloned()
+            .chain(self.current_config_warnings().await)
             .map(ServerNotification::ConfigWarning)
             .chain(unreadable)
             .collect()
+    }
+
+    /// Read again for each client, because the files can have changed since the server started.
+    async fn current_config_warnings(&self) -> Vec<ConfigWarningNotification> {
+        if matches!(self.rpc_transport, AppServerRpcTransport::InProcess) {
+            // The thread reports what loading the configuration found.
+            return Vec::new();
+        }
+        let config = match self
+            .config_manager
+            .load_latest_config(std::env::current_dir().ok())
+            .await
+        {
+            Ok(config) => config,
+            Err(error) => return vec![config_warning_from_error(&error)],
+        };
+        let mut warnings = collect_config_warnings(&config).await;
+        warnings.extend(restart_required_warning(&self.config, &config));
+        warnings
     }
 
     pub(crate) fn track_initialized_request(

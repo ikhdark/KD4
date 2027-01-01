@@ -174,6 +174,7 @@ pub(super) async fn start_uninitialized(
                 state_db: args.state_db,
                 // The thread reports what loading the configuration found.
                 config_warnings: Vec::new(),
+                startup_notices: Vec::new(),
                 session_source: SessionSource::Exec,
                 auth_manager,
                 installation_id,
