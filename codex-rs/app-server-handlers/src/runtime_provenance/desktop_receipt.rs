@@ -25,7 +25,7 @@ pub(crate) fn write_desktop_runtime_receipt(
     connection_id: u64,
     enabled_features: Vec<String>,
 ) -> io::Result<Option<PathBuf>> {
-    if !matches!(client_name, DESKTOP_CLIENT_NAME | "Codex Desktop") {
+    if !codex_app_server_protocol_types::is_desktop_client(client_name) {
         return Ok(None);
     }
     let started = std::time::Instant::now();

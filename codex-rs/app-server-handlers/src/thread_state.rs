@@ -16,7 +16,6 @@ pub(crate) use self::subscriptions::ResumeSubscriptionFence;
 pub(crate) use self::subscriptions::SubscriptionKind;
 pub(crate) use self::turn_start::DirectTurnStartCancellation;
 pub(crate) use self::turn_start::DirectTurnStartRegistration;
-pub(crate) use self::turn_start::InFlightTaskReference;
 pub(crate) use self::turn_start::PendingDirectTurnStart;
 pub(crate) use self::turn_start::TurnStartClaim;
 
@@ -24,6 +23,7 @@ use self::subscriptions::ThreadEntry;
 use self::turn_index::ThreadTurnIndex;
 use self::turn_start::DirectTurnStarts;
 use self::turn_start::InFlightTurnRequest;
+use self::turn_start::JoinedTurnRequest;
 
 use crate::outgoing_message::ConnectionId;
 use codex_app_server_protocol_types::SortDirection;
@@ -678,10 +678,10 @@ struct ThreadStateManagerInner {
     /// What recently closed connections were subscribed to, for a stream that replaces one of them
     /// but is initialized after it has closed.
     closed_subscriptions: VecDeque<(ConnectionId, HashSet<ThreadId>)>,
-    in_flight_tasks: HashMap<String, InFlightTaskReference>,
     in_flight_turn_starts: HashMap<ThreadId, String>,
     in_flight_client_submissions: HashMap<ThreadId, (String, String, String)>,
     in_flight_turn_requests: HashMap<ThreadId, InFlightTurnRequest>,
+    joined_turn_requests: HashMap<ThreadId, JoinedTurnRequest>,
     turn_start_cancellation: HashMap<ThreadId, tokio_util::sync::CancellationToken>,
 }
 

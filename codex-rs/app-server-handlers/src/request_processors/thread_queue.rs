@@ -2,6 +2,7 @@
 //! `recovery` settles pending transfers, and `publication` orders revision notifications.
 
 mod attempt_error;
+mod content_files;
 mod editing;
 mod execution;
 mod model;
@@ -60,6 +61,7 @@ use origins::QueueOrigins;
 use origins::QueueRetirement;
 use origins::RefusedQueueStart;
 use storage::QueueListMemo;
+use storage::QueuePatience;
 use storage::QueuePauseSnapshot;
 use storage::QueueWriteMemo;
 use submission::validate_queue_submission_content;
@@ -152,6 +154,10 @@ impl ThreadQueueRequestProcessor {
         if self.state_db.is_none() {
             return;
         }
+        if retirement == QueueRetirement::Deleted {
+            let directory = self.content_directory(id);
+            self.background_tasks.spawn_blocking(move || std::fs::remove_dir_all(directory));
+        }
         {
             let mut origins = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let intent = origins.retiring.entry(id).or_insert(retirement);
@@ -161,7 +167,7 @@ impl ThreadQueueRequestProcessor {
             origins.pause_fences.remove(&id);
             origins.clear_thread(id);
         }
-        if let Err(error) = self.lock(id).await {
+        if let Err(error) = self.lock(id, QueuePatience::Runtime).await {
             tracing::warn!(%id, error = %error.error.message, "queue retirement incomplete; capabilities fenced until the next queue admission");
             if retirement == QueueRetirement::Deleted {
                 let gate = self.publication(id);
@@ -194,32 +200,31 @@ impl ThreadQueueRequestProcessor {
         let id = parse_thread_id_for_request(&params.thread_id)?;
         // A committed snapshot without a pending transfer is read-only. It
         // need not wait behind another process's queue writer or open a lock file.
-        {
-            let queue = self.load_list_snapshot(id).await?;
+        // A change can remove a file of the row just read; the lock excludes that.
+        if let Ok(queue) = self.load_list_snapshot(id).await {
             if queue.pending_start.is_none() && queue.pending_steer.is_none() {
-                return queue.page(&params, self.manual_only_submission_ids(id, &queue).await);
+                return Ok(queue.listing(self.manual_only_submission_ids(id, &queue).await));
             }
         }
         // Recovery can change the revision. Re-read under the write lock
         // instead of using the pending state observed outside it.
-        let admission = self.lock_for_queue(id).await?;
+        let admission = self.lock_for_queue(id, QueuePatience::Request).await?;
         let processor = self.clone();
         // Recovery can commit too. Keep durable state, capability bookkeeping
         // and change publication together when the requesting connection closes.
         self.background_tasks
-            .spawn(async move { processor.list_owned(params, id, admission).await })
+            .spawn(async move { processor.list_owned(id, admission).await })
             .await
             .map_err(queue_error)?
     }
 
     async fn list_owned(
         &self,
-        params: ThreadQueueListParams,
         id: ThreadId,
         _admission: QueueAdmission,
     ) -> Result<ThreadQueueListResponse, JSONRPCErrorError> {
         let mut queue = self.load(id).await?;
         self.recover(id, &mut queue).await?;
-        queue.page(&params, self.manual_only_submission_ids(id, &queue).await)
+        Ok(queue.listing(self.manual_only_submission_ids(id, &queue).await))
     }
 }

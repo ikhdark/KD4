@@ -7,6 +7,11 @@ use serde::Serialize;
 
 pub const DESKTOP_CLIENT_NAME: &str = "codex_desktop";
 
+/// Whether a client calls itself Desktop. This is its own claim, not proof.
+pub fn is_desktop_client(name: &str) -> bool {
+    matches!(name, DESKTOP_CLIENT_NAME | "Codex Desktop")
+}
+
 pub const DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH: &str = "runtime/desktop-app-server-runtime.json";
 
 pub const DESKTOP_RUNTIME_RECEIPT_VERSION: u32 = 3;

@@ -117,33 +117,19 @@ pub struct ThreadCompactStartResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ThreadShellCommandParams {
-    pub thread_id: String,
-    /// Shell command string evaluated by the thread's configured shell.
-    /// Unlike `command/exec`, this intentionally preserves shell syntax
-    /// such as pipes, redirects, and quoting. Like other KD4 execution, this
-    /// runs unsandboxed with full access.
-    pub command: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ThreadShellCommandResponse {}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
 /// Drops the newest instruction turns of a thread.
 pub struct ThreadRollbackParams {
     pub thread_id: String,
     /// The number of instruction turns to drop from the end of the thread. Must be >= 1.
+    /// Not needed with `expectedTurnId`, which drops that turn and all later ones.
     ///
     /// This only modifies the thread's history and does not revert local file changes
     /// that have been made by the agent. Clients are responsible for reverting these changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
-    pub num_turns: u32,
-    /// If supplied, the oldest instruction turn being removed must have this ID.
+    #[ts(optional)]
+    pub num_turns: Option<u32>,
+    /// The oldest instruction turn being removed. With `numTurns`, both must agree.
     /// Standalone compactions do not count; committed input and mailbox turns do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

@@ -9,7 +9,6 @@ use codex_utils_output_truncation::OutputOutcome;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::approx_token_count_exceeds;
-use codex_utils_output_truncation::formatted_truncate_text_with_output_limit;
 use codex_utils_output_truncation::resolve_output_limits;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 use codex_utils_output_truncation::truncate_text_with_output_limit;
@@ -45,14 +44,6 @@ pub(crate) fn project_exec_output_for_model(
         reduced: summarized || truncated.was_truncated || text != rendered,
         text,
     }
-}
-
-pub fn format_exec_output_str(
-    exec_output: &ExecToolCallOutput,
-    truncation_policy: TruncationPolicy,
-) -> String {
-    let (content, limits, _) = exec_output_content(exec_output, truncation_policy, /*reserved_tokens*/ 0);
-    formatted_truncate_text_with_output_limit(&content, limits).text
 }
 
 pub(crate) struct FormattedExecOutput {

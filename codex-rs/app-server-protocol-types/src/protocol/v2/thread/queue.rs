@@ -27,11 +27,6 @@ pub struct QueuedSubmission {
 pub struct ThreadQueueListParams {
     #[schemars(length(min = 1))]
     pub thread_id: String,
-    #[ts(optional = nullable)]
-    pub cursor: Option<String>,
-    /// Defaults to 100. The server clamps supplied values to 1–100, including zero to one.
-    #[ts(optional = nullable)]
-    pub limit: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -39,6 +34,7 @@ pub struct ThreadQueueListParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueListResponse {
     pub data: Vec<QueuedSubmission>,
+    /// Always null: `data` holds the whole queue.
     pub next_cursor: Option<String>,
     /// Absent on older peers, not proof that no submission was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +105,7 @@ pub struct ThreadQueueAddParams {
     pub thread_id: String,
     /// Must contain usable input. Instructions are limited to 1,048,576 characters.
     /// Local-path attachments allow up to 32 MiB total, subject to locator and transport limits.
-    /// The durable queue holds at most 100 entries and 16 MiB of serialized state, including sealed local images.
+    /// The durable queue holds at most 100 entries and 16 MiB of messages, not counting images and attached files.
     #[schemars(length(min = 1))]
     #[ts(as = "Vec<crate::protocol::v2::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
@@ -275,14 +271,21 @@ fn nullable_replacement_receipt_schema(
 pub struct ThreadQueueDeleteParams {
     #[schemars(length(min = 1))]
     pub thread_id: String,
-    #[schemars(length(min = 1))]
-    pub queued_submission_id: String,
+    /// One submission. Required unless `queuedSubmissionIds` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queued_submission_id: Option<String>,
+    /// Removes these submissions in one change, for example to clear the queue, and
+    /// then starts the one that is now in front if the thread is free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queued_submission_ids: Option<Vec<String>>,
     /// When present, require this snapshot revision before making a new change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable, type = "number | null")]
     pub expected_revision: Option<u64>,
-    /// For a standalone delete with expectedRevision, recheck automatic start
-    /// of the newly exposed head. Omit for clear, edit, and transfer operations.
+    /// For a standalone delete of `queuedSubmissionId` with expectedRevision, recheck
+    /// automatic start of the newly exposed head. Omit for edit and transfer operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub wake_next: Option<bool>,

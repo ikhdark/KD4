@@ -17,20 +17,19 @@ pub struct ThreadBackgroundTerminalsCleanParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct ThreadBackgroundTerminalsCleanResponse {}
+pub struct ThreadBackgroundTerminalsCleanResponse {
+    /// The terminals that still run after the request, because they did not stop
+    /// or started meanwhile. Absent on older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub still_running: Option<Vec<ThreadBackgroundTerminal>>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadBackgroundTerminalsListParams {
     pub thread_id: String,
-    /// Opaque pagination cursor returned by a previous call.
-    #[ts(optional = nullable)]
-    pub cursor: Option<String>,
-    /// Maximum number of rows to return. Omit or pass null to return all remaining rows.
-    /// The server treats zero as one.
-    #[ts(optional = nullable)]
-    pub limit: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -47,9 +46,6 @@ pub struct ThreadBackgroundTerminal {
     pub cwd: Option<AbsolutePathBuf>,
     /// Authoritative environment-native cwd for the terminal.
     pub cwd_uri: PathUri,
-    pub os_pid: Option<u32>,
-    pub cpu_percent: Option<f64>,
-    pub rss_kb: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -57,8 +53,7 @@ pub struct ThreadBackgroundTerminal {
 #[ts(export_to = "v2/")]
 pub struct ThreadBackgroundTerminalsListResponse {
     pub data: Vec<ThreadBackgroundTerminal>,
-    /// Opaque cursor to pass to the next call to continue after the last item.
-    /// If None, there are no more items to return.
+    /// Always null: `data` holds every terminal.
     pub next_cursor: Option<String>,
 }
 
@@ -68,6 +63,11 @@ pub struct ThreadBackgroundTerminalsListResponse {
 pub struct ThreadBackgroundTerminalsTerminateParams {
     pub thread_id: String,
     pub process_id: String,
+    /// The item the terminal was listed with. When present, another terminal that
+    /// has taken the process ID since then is left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub item_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

@@ -36,7 +36,7 @@ pub(super) async fn open_live_thread(
         ..
     } = *lineage;
     let (live_thread, resume_snapshot) = match initial_history {
-        InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
+        InitialHistory::New | InitialHistory::Forked(_) => {
             let params = CreateThreadParams {
                 session_id,
                 thread_id,

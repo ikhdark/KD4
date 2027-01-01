@@ -5,17 +5,15 @@ mod startup_admission;
 
 use std::path::PathBuf;
 
-use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::ServerPackageLayout;
 use codex_app_server_protocol_types::ServerRuntimeInfo;
 use codex_app_server_protocol_types::ServerRuntimeWarning;
-use codex_app_server_protocol_types::WarningNotification;
 use codex_install_context::CodexPackageLayout;
 use codex_install_context::InstallContext;
 use codex_install_context::InstallMethod;
 use codex_utils_absolute_path as path_utils;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_build_info::BuildInfo;
 pub use startup_admission::NativeCaptureAdmission;
 pub use startup_admission::record_native_capture_admission;
 pub(crate) use desktop_receipt::write_desktop_runtime_receipt;
@@ -31,28 +29,7 @@ const EXPECTED_LOCAL_BINARY_MISSING_CODE: &str = "expectedLocalBinaryMissing";
 const RUNNING_BINARY_MISMATCH_CODE: &str = "runningBinaryMismatch";
 const INSTALL_DISCOVERY_WARNING_CODE: &str = "installDiscoveryIncomplete";
 
-/// Says that the desktop does not run the published program. No client reads the
-/// warnings in the runtime information, and only the user can act on these two.
-pub(crate) fn published_binary_notices() -> Vec<ServerNotification> {
-    current()
-        .warnings
-        .into_iter()
-        .filter_map(|warning| {
-            let step = match warning.code.as_str() {
-                RUNNING_BINARY_MISMATCH_CODE => "Restart Codex desktop to run the published one.",
-                EXPECTED_LOCAL_BINARY_MISSING_CODE => "Publish it again.",
-                _ => return None,
-            };
-            Some(ServerNotification::Warning(WarningNotification {
-                thread_id: None,
-                message: format!("{} {step}", warning.message),
-            }))
-        })
-        .collect()
-}
-
 pub(crate) fn current() -> ServerRuntimeInfo {
-    let build_info = BuildInfo::current();
     let executable_path = current_executable_path();
     let install_context = InstallContext::current();
     let expected_local_binary_path = expected_local_binary_path();
@@ -68,10 +45,6 @@ pub(crate) fn current() -> ServerRuntimeInfo {
         expected_local_binary_path.as_ref(),
         local_binary_match,
     );
-    warnings.extend(build_warnings(
-        build_info,
-        expected_local_binary_path.is_some(),
-    ));
     warnings.extend(InstallContext::current_discovery_issues().iter().map(|issue| {
         ServerRuntimeWarning {
             code: INSTALL_DISCOVERY_WARNING_CODE.to_string(),
@@ -187,17 +160,23 @@ fn local_binary_warnings(
     warnings
 }
 
-fn build_warnings(
-    build_info: BuildInfo,
-    expected_local_binary_configured: bool,
-) -> Vec<ServerRuntimeWarning> {
-    if !expected_local_binary_configured || build_info.dirty != "true" {
-        return Vec::new();
-    }
-
-    vec![ServerRuntimeWarning {
-        code: "localBuildDirty".to_string(),
-        message: "Running Codex was built from a dirty checkout; source edits are visible only after rebuilding, publishing the local Codex binary, and restarting the desktop app.".to_string(),
-        action: Some(ACTION_PUBLISH_LOCAL_CODEX.to_string()),
-    }]
+/// Tells Desktop's user that the app runs without the published build. Desktop
+/// keeps `configWarning` notifications; nothing shows `runtimeInfo.warnings`.
+pub(crate) fn desktop_build_warnings(info: &ServerRuntimeInfo) -> Vec<ConfigWarningNotification> {
+    info.warnings
+        .iter()
+        .filter_map(|warning| {
+            let details = match warning.action.as_deref()? {
+                ACTION_PUBLISH_LOCAL_CODEX => "Publish the local KD4 build, then restart the app.",
+                ACTION_RESTART_CODEX_DESKTOP => "Restart the app to run the published KD4 build.",
+                _ => return None,
+            };
+            Some(ConfigWarningNotification {
+                summary: warning.message.clone(),
+                details: Some(details.to_string()),
+                path: None,
+                range: None,
+            })
+        })
+        .collect()
 }

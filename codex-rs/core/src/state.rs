@@ -1,5 +1,5 @@
 mod additional_context;
-pub use additional_context::additional_context_rendered_bytes;
+pub use additional_context::validate_application_context;
 mod auto_compact_window;
 mod service;
 mod session;

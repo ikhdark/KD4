@@ -172,7 +172,7 @@ fn append_interrupted_boundary(
     }));
 
     let mut items = match history {
-        InitialHistory::New | InitialHistory::Cleared => Vec::new(),
+        InitialHistory::New => Vec::new(),
         InitialHistory::Forked(items) => items,
         InitialHistory::Resumed(resumed) => Arc::unwrap_or_clone(resumed.history),
     };

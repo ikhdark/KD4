@@ -16,7 +16,6 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_request_cwd;
 use crate::request_processors::resolve_runtime_workspace_roots;
 use crate::request_processors::thread_access::load_thread;
-use crate::request_processors::thread_access::submit_core_op;
 use super::super::Personality;
 use super::super::ReasoningEffort;
 use super::super::ReasoningSummary;
@@ -123,9 +122,6 @@ impl TurnRequestProcessor {
             personality,
         };
 
-        // `thread/settings/update` only acknowledges that the update was queued.
-        // Clients that send dependent partial updates should wait for
-        // `thread/settings/updated` or combine the fields in one request.
         if overrides != CodexThreadSettingsOverrides::default() {
             thread
                 .preview_thread_settings_overrides(overrides.clone())
@@ -163,6 +159,9 @@ impl TurnRequestProcessor {
             .await?;
         let has_settings =
             thread_settings != codex_protocol::protocol::ThreadSettingsOverrides::default();
+        // Without an update ID the answer itself tells whether core applied the
+        // change. With one, the answer says that it is queued and a notification
+        // tells the rest.
         if let Some(update_id) = params.update_id {
             if update_id.trim().is_empty() || update_id.len() > 128 {
                 return Err(invalid_request(
@@ -216,14 +215,10 @@ impl TurnRequestProcessor {
                 return Err(internal_error(settings_not_updated(&err)));
             }
         } else if has_settings {
-            submit_core_op(
-                &self.outgoing,
-                request_id,
-                thread.as_ref(),
-                Op::ThreadSettings { thread_settings },
-            )
-            .await
-            .map_err(|err| internal_error(settings_not_updated(&err)))?;
+            thread
+                .update_settings(thread_settings, self.outgoing.request_trace_context(request_id).await)
+                .await
+                .map_err(|err| internal_error(settings_not_updated(&err)))?;
         }
 
         Ok(ThreadSettingsUpdateResponse {})

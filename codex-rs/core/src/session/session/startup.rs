@@ -497,7 +497,7 @@ impl Session {
             phases.mark("hooks_services");
             sess.install_retained_request_capture();
             runtime_init.0 = Some(Arc::clone(&sess));
-            if matches!(&initial_history, InitialHistory::New | InitialHistory::Cleared)
+            if matches!(&initial_history, InitialHistory::New)
                 && let EventMsg::ThreadSettingsApplied(settings) = sess.thread_settings_applied_event().await
             {
                 sess.live_thread().defer_creation_settings(settings).await;
@@ -544,7 +544,6 @@ impl Session {
                 InitialHistory::New | InitialHistory::Forked(_) => {
                     codex_hooks::SessionStartSource::Startup
                 }
-                InitialHistory::Cleared => codex_hooks::SessionStartSource::Clear,
             };
 
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.

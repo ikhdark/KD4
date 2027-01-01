@@ -34,8 +34,8 @@ impl ThreadRequestProcessor {
             expected_turn_id,
         } = params;
 
-        if num_turns == 0 {
-            return Err(invalid_request("numTurns must be >= 1"));
+        if num_turns == Some(0) || num_turns.is_none() && expected_turn_id.is_none() {
+            return Err(invalid_request("numTurns must be >= 1, or name the oldest turn to drop in expectedTurnId"));
         }
 
         let (thread_id, thread) = load_thread(&self.thread_manager, &thread_id).await?;

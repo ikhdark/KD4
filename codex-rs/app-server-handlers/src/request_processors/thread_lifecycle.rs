@@ -168,7 +168,7 @@ pub(super) async fn ensure_conversation_listener_for_instance(
             return Err(thread_closing_error(conversation_id));
         }
     };
-    // The private history index needs input provenance. Tool outputs stay off.
+    // The private history index needs input provenance. Clients never see raw items.
     conversation.request_raw_user_turn_boundaries();
     if let Err(error) = ensure_listener_task_running(
         listener_task_context.clone(),
@@ -516,7 +516,6 @@ async fn process_thread_listener_event(
         active_turn_id.as_deref(),
     )
     .await;
-    // Only the history index, updated above, uses raw items.
     if matches!(&event.msg, EventMsg::RawResponseItem(_)) {
         return;
     }

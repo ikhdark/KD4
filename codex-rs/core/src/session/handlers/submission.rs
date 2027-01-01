@@ -293,7 +293,7 @@ async fn dispatch_submission(
     let crate::session::QueuedSubmission {
         submission: sub,
         mailbox_admission,
-        terminal_cleanup,
+        completion,
         manual_compact,
         preparation_permit: _preparation_permit,
     } = queued;
@@ -330,7 +330,7 @@ async fn dispatch_submission(
                 if let Err(error) = &result {
                     tracing::warn!(target: "codex_core::session::handlers", %error, "background process cleanup remains unconfirmed");
                 }
-                if let Some(completion) = terminal_cleanup {
+                if let Some(completion) = completion {
                     let _ = completion.send(result);
                 }
                 false
@@ -340,7 +340,10 @@ async fn dispatch_submission(
                 false
             }
             Op::ThreadSettings { thread_settings } => {
-                update_thread_settings(&sess, sub.id.clone(), thread_settings).await;
+                let result = update_thread_settings(&sess, sub.id.clone(), thread_settings).await;
+                if let Some(completion) = completion {
+                    let _ = completion.send(result);
+                }
                 false
             }
             Op::InterAgentCommunication { communication } => {
@@ -392,10 +395,6 @@ async fn dispatch_submission(
                 expected_turn_id,
             } => {
                 thread_rollback(&sess, sub.id.clone(), num_turns, expected_turn_id.as_deref()).await;
-                false
-            }
-            Op::RunUserShellCommand { command } => {
-                run_user_shell_command(&sess, sub.id.clone(), command).await;
                 false
             }
             Op::ResolveElicitation {

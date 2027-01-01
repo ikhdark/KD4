@@ -240,9 +240,6 @@ pub struct ThreadCommandOutputReadParams {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
-    /// Omit for combined output. A stream requires a retained pipe index.
-    #[ts(optional = nullable)]
-    pub stream: Option<codex_protocol::protocol::ExecOutputStream>,
     /// Omit for the first page. Continue with the cursor from the same command.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,

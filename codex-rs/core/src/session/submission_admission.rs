@@ -42,7 +42,8 @@ impl ManualCompactAdmission {
 pub(crate) struct QueuedSubmission {
     pub(crate) submission: Submission,
     pub(crate) mailbox_admission: Option<MailboxAdmission>,
-    pub(crate) terminal_cleanup: Option<oneshot::Sender<Result<(), String>>>,
+    /// Tells the sender how the submission ended. Only some operations report it.
+    pub(crate) completion: Option<oneshot::Sender<Result<(), String>>>,
     pub(crate) manual_compact: Option<Arc<ManualCompactAdmission>>,
     // Held through forwarding, deferred preparation, and dispatch. Dropping any
     // cancelled or rejected submission releases its admission automatically.
@@ -204,20 +205,23 @@ impl Codex {
             sub,
             validation_origin,
             task_message,
-            /*terminal_cleanup*/ None,
+            /*completion*/ None,
         )
         .await
     }
 
-    pub(crate) async fn clean_background_terminals(
+    /// Submits an operation that reports how it ended, and waits for that report.
+    pub(crate) async fn submit_and_settle(
         &self,
+        op: Op,
         trace: Option<W3cTraceContext>,
     ) -> Result<(), String> {
+        let kind = op.kind();
         let (tx, rx) = oneshot::channel();
         self.enqueue_submission_with_completion(
             Submission {
                 id: new_submission_id(),
-                op: Op::CleanBackgroundTerminals,
+                op,
                 client_user_message_id: None,
                 trace,
             },
@@ -227,7 +231,7 @@ impl Codex {
         )
         .await
         .map_err(|error| error.to_string())?;
-        rx.await.map_err(|_| "thread closed before background terminal cleanup was confirmed".to_string())?
+        rx.await.map_err(|_| format!("thread closed before {kind} was confirmed"))?
     }
 
     async fn enqueue_submission_with_completion(
@@ -235,7 +239,7 @@ impl Codex {
         mut sub: Submission,
         validation_origin: Option<(String, String)>,
         task_message: Option<crate::agent::control::MailboxTaskMessage>,
-        terminal_cleanup: Option<oneshot::Sender<Result<(), String>>>,
+        completion: Option<oneshot::Sender<Result<(), String>>>,
     ) -> CodexResult<Option<oneshot::Receiver<CodexResult<()>>>> {
         if self.rx_event.is_closed() {
             // Required stream failure is fatal to this runtime. Closing intake
@@ -288,7 +292,7 @@ impl Codex {
             .send(QueuedSubmission {
                 submission: sub,
                 mailbox_admission,
-                terminal_cleanup,
+                completion,
                 manual_compact,
                 preparation_permit,
             })

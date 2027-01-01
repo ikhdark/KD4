@@ -186,15 +186,6 @@ impl Codex {
             .map_or_else(Vec::new, |instructions| instructions.sources().collect())
     }
 
-    pub(crate) async fn thread_primary_environment_has_shell(&self) -> Option<bool> {
-        self.session
-            .services
-            .turn_environments
-            .snapshot()
-            .await
-            .primary()
-            .map(|_| true)
-    }
 }
 
 pub(crate) fn session_loop_termination_from_handle(

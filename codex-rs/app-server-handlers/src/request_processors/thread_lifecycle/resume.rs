@@ -329,6 +329,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
     if !committed {
         return;
     }
+    (pending.on_subscribed)();
     // Still on the listener command owner: enqueue the active prefix before
     // consuming any future suffix. These are live starts/deltas, not completed
     // history items. Existing subscribers already own their prefix.

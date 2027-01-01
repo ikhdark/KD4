@@ -72,8 +72,6 @@ pub struct ResumedHistory {
 pub enum InitialHistory {
     #[serde(rename = "New")]
     New,
-    #[serde(rename = "Cleared")]
-    Cleared,
     #[serde(rename = "Resumed")]
     Resumed(ResumedHistory),
     #[serde(rename = "Forked")]
@@ -84,7 +82,7 @@ impl InitialHistory {
 
     pub fn forked_from_id(&self) -> Option<ThreadId> {
         match self {
-            InitialHistory::New | InitialHistory::Cleared => None,
+            InitialHistory::New => None,
             InitialHistory::Resumed(resumed) => {
                 resumed.history.iter().find_map(|item| match item {
                     RolloutItem::SessionMeta(meta_line) => meta_line.meta.forked_from_id,
@@ -104,7 +102,7 @@ impl InitialHistory {
 
     pub fn get_rollout_items(&self) -> &[RolloutItem] {
         match self {
-            InitialHistory::New | InitialHistory::Cleared => &[],
+            InitialHistory::New => &[],
             InitialHistory::Resumed(resumed) => &resumed.history,
             InitialHistory::Forked(items) => items,
         }
@@ -147,7 +145,7 @@ impl InitialHistory {
 
     fn get_resumed_session_meta(&self) -> Option<&SessionMeta> {
         match self {
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
+            InitialHistory::New | InitialHistory::Forked(_) => None,
             InitialHistory::Resumed(resumed) => {
                 resumed.history.iter().find_map(|item| match item {
                     RolloutItem::SessionMeta(meta_line) => Some(&meta_line.meta),

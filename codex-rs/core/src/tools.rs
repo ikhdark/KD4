@@ -35,7 +35,6 @@ use std::borrow::Cow;
 pub(crate) use codex_command_analysis::run_blocking_command_analysis;
 use codex_tools::ToolName;
 pub use router::ToolRouter;
-pub use exec_output_text::format_exec_output_str;
 pub(crate) use exec_output_text::project_exec_output_for_model;
 
 pub(crate) const EXEC_COMMAND_TOOL_NAME: &str = "exec_command";

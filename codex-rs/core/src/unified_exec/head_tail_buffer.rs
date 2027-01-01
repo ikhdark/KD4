@@ -211,11 +211,6 @@ impl HeadTailBuffer {
     pub(super) fn report_silence(&mut self) {
         self.pending_silence = true;
     }
-    pub(crate) fn push_display_notice(&mut self, notice: &[u8]) {
-        // These bytes are not present in the cumulative producer artifact.
-        self.start_offset = None;
-        self.push_chunk(notice);
-    }
 
     /// Display ordering no longer has contiguous coordinates in the raw artifact.
     pub(crate) fn invalidate_output_ranges(&mut self) {
@@ -423,22 +418,6 @@ impl HeadTailBuffer {
         let (front, back) = self.tail.as_slices();
         output.extend_from_slice(front);
         output.extend_from_slice(back);
-        if self.capture_incomplete {
-            output.extend_from_slice(INCOMPLETE_CAPTURE_MARKER);
-        }
-        output
-    }
-
-    /// Like `to_bytes_with_loss_notice`, without the partial UTF-8 scalars that the
-    /// omission can leave on both sides of its marker.
-    pub(crate) fn to_text_bytes(&self) -> Vec<u8> {
-        if self.omitted_bytes == 0 {
-            return self.to_bytes_with_loss_notice();
-        }
-        let mut output = self.head[..complete_utf8_prefix_len(&self.head)].to_vec();
-        output.extend_from_slice(&omitted_output_marker(self.omitted_bytes));
-        let continuation = self.tail.iter().take(3).take_while(|byte| **byte & 0xc0 == 0x80).count();
-        output.extend(self.tail.iter().skip(continuation));
         if self.capture_incomplete {
             output.extend_from_slice(INCOMPLETE_CAPTURE_MARKER);
         }

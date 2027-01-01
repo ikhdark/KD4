@@ -275,8 +275,7 @@ fn application_entries(
         .filter(|(_, entry)| entry.kind == AdditionalContextKind::Application)
 }
 
-// Ingress accounting and source retention must reserve the same directory.
-// Reserving capacity can change which sources fit, but cannot make the full snapshot fit.
+// Reserving capacity for the directory can change which sources fit, but cannot make the full snapshot fit.
 fn plan_recoverable_snapshot(
     values: &IndexMap<String, AdditionalContextEntry>,
 ) -> (IndexMap<&str, ResponseInputItem>, Vec<&String>) {
@@ -325,16 +324,11 @@ fn plan_snapshot(
     (selected, omitted)
 }
 
-/// Text charged at ingress. Application policy is indivisible; originals
-/// selected for recovery share one directory, not a clipped body per entry.
-pub fn additional_context_rendered_bytes(
+/// Whether a client's application policy can be admitted whole.
+pub fn validate_application_context(
     values: &IndexMap<String, AdditionalContextEntry>,
-) -> Result<usize, String> {
-    AdditionalContextStore::validate_application_context(values)?;
-    let (selected, omitted) = plan_recoverable_snapshot(values);
-    let reserve = if omitted.is_empty() { 0 } else { CONTROL_BYTES };
-    Ok(selected.values().filter_map(input_text)
-        .fold(reserve, |bytes, text| bytes.saturating_add(text.len())))
+) -> Result<(), String> {
+    AdditionalContextStore::validate_application_context(values)
 }
 
 fn render_entry(key: &str, entry: &AdditionalContextEntry) -> ResponseInputItem {

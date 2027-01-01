@@ -23,10 +23,20 @@ impl From<QueueAttemptError> for JSONRPCErrorError {
 
 impl QueueAttemptError {
     pub(super) fn busy() -> Self {
+        Self::retryable("another KD4 process holds the thread queue; retry the request")
+    }
+
+    /// A start that core never saw. The refusal itself says whether it passes.
+    pub(super) fn refused(error: JSONRPCErrorError) -> Self {
         Self {
-            error: invalid_request("thread queue is busy; retry the request"),
-            retryable: true,
+            retryable: error.data.as_ref().is_some_and(|data| data["retryable"] == true),
+            error,
         }
+    }
+
+    /// The queue reaches the same point again by itself.
+    pub(super) fn retryable(message: &str) -> Self {
+        Self { error: invalid_request(message), retryable: true }
     }
 
     pub(super) fn io(error: std::io::Error) -> Self {

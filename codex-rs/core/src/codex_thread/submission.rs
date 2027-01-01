@@ -17,6 +17,13 @@ impl CodexThread {
             .map(|task| task.turn_context.sub_id.clone())
     }
 
+    /// Whether the running worker takes no added input until it ends. Only compaction does.
+    pub async fn running_turn_refuses_input(&self) -> bool {
+        self.codex.session.active_turn.lock().await.as_ref()
+            .and_then(|turn| turn.task.as_ref())
+            .is_some_and(|task| matches!(task.kind, crate::state::TaskKind::Compact))
+    }
+
     /// Bind the observation to the selected worker, never its successor.
     pub async fn live_turn_activity(
         &self,

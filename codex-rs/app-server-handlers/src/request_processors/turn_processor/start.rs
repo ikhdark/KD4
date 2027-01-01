@@ -3,6 +3,7 @@
 mod admission;
 mod closing_turn;
 mod fingerprint;
+mod join;
 mod replay;
 
 use super::ThreadSettingsBuildParams;
@@ -38,9 +39,13 @@ use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::PendingDirectTurnStart;
 use closing_turn::CloseWait;
 pub(super) use closing_turn::HeldTurnStarts;
+pub(in crate::request_processors) use closing_turn::MAX_CLOSE_WAIT;
+pub(in crate::request_processors) use closing_turn::server_restarting;
 use indexmap::IndexMap;
 use tracing::Instrument;
+use admission::PreviousTurn;
 use admission::TurnStartAdmission;
+use admission::active_turn_in_progress_error;
 use admission::claim_turn_start_before_connection_updates;
 use admission::direct_turn_start_cancelled_error;
 use codex_core::TURN_START_ID_NEEDS_INPUT;
@@ -52,7 +57,6 @@ const TURN_START_CANCELLED: &str = "turn start was cancelled by startup interrup
 #[serde(rename_all = "camelCase")]
 enum TurnStartReason {
     ActiveTurnInProgress,
-    IdenticalTaskInFlight,
     TurnStartCancelled,
     SubmissionOutcomeUnknown,
     TurnFinalizationPending,
@@ -103,6 +107,17 @@ pub(in crate::request_processors) fn uncertain_submission(
     error
 }
 
+/// Whether a start that failed this way needs nothing from the user: the turn
+/// that is in its way starts the queue when it ends, and recovery settles a
+/// start with an unknown outcome.
+pub(in crate::request_processors) fn start_settles_by_itself(error: &JSONRPCErrorError) -> bool {
+    error.data.as_ref().is_some_and(|data| {
+        [TurnStartReason::ActiveTurnInProgress, TurnStartReason::SubmissionOutcomeUnknown]
+            .iter()
+            .any(|reason| data["reason"] == serde_json::json!(reason))
+    })
+}
+
 // Fallible preparation steps before calling core can only refuse this start.
 impl From<JSONRPCErrorError> for QueuedTurnStartError {
     fn from(error: JSONRPCErrorError) -> Self {
@@ -135,18 +150,15 @@ impl TurnRequestProcessor {
         cancellation: Option<CancellationToken>,
         direct_start: DirectTurnStartRegistration,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let start = DirectStart {
+        self.start_in_order(DirectStart {
             request_id,
             params,
             client_info,
             supports_openai_form_elicitation,
             cancellation,
             direct_start,
-        };
-        match self.close_gate(&start.params.thread_id).await {
-            Some(gate) => self.start_after_close(gate, start).await,
-            None => self.run_direct_start(start, CloseWait::in_order()).await,
-        }
+        })
+        .await
     }
 
     async fn run_direct_start(
@@ -215,7 +227,7 @@ impl TurnRequestProcessor {
             Some(turn_id),
             cancellation,
             /*pending_direct*/ None,
-            CloseWait::in_order(),
+            CloseWait::queued(),
         )
         .await
     }
@@ -289,12 +301,10 @@ impl TurnRequestProcessor {
         // A client that stopped waiting for a slow start sends the same request
         // again under a new clientUserMessageId. Attach it to the turn it
         // repeats: rejecting it reports a failure for input that is running.
-        if !queued
-            && let Some((identity, original)) =
-                self.thread_state_manager.resendable_turn_start(thread_id).await
-            && fingerprint::resend_identity(&params, &additional_context)
-                .as_deref()
-                == Some(identity.as_str())
+        let request_identity = if queued { None }
+            else { fingerprint::request_identity(&params, &additional_context) };
+        if let Some(identity) = &request_identity
+            && let Some(original) = self.thread_state_manager.resent_turn_start(thread_id, identity).await
         {
             if pending_direct.as_ref().is_some_and(|pending| !pending.try_claim()) {
                 return Err(direct_turn_start_cancelled_error().into());
@@ -315,51 +325,27 @@ impl TurnRequestProcessor {
         // A finalizing turn is no longer steerable, but still fences its writes.
         // Wait for that owner rather than bouncing the client between a rejected
         // steer and a rejected start using the listener's lagging projection.
-        self.settle_previous_turn(
-            &request_id,
-            &params,
-            &cancellation,
-            thread_id,
-            &thread,
-            queued,
-            &close_wait,
-        )
-        .await?;
-        let thread_state = self.thread_state_manager.thread_state(thread_id).await;
-        crate::external_config_edits::take_over_external_edits(
-            &self.thread_manager,
-            &self.config_manager,
-            &thread_state,
-            thread_id,
-            &thread,
-        )
-        .await;
-        let turn_id = reserved_turn_id.unwrap_or_else(|| thread.reserve_turn_id());
-        // Direct intake accepts responsibility before configuration/preparation
-        // or execution admission can wait. Rejections remain censored attempts.
-        // Queued work already has a durable, idempotent acceptance identity.
-        if !queued {
-            observe_task_boundary(
+        let previous = self
+            .settle_previous_turn(&cancellation, thread_id, &thread, queued, &close_wait)
+            .await
+            .inspect_err(|error| {
+                self.track_error_response(&request_id, /*error_type*/ None);
+                tracing::warn!(target: "codex_task_observation", %thread_id, queued, error = %error.message,
+                    waited_ms = received_at.elapsed().as_millis() as u64,
+                    "turn/start refused while it waited for the previous turn");
+            })?;
+        if matches!(previous, PreviousTurn::Closed) {
+            let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+            crate::external_config_edits::take_over_external_edits(
+                &self.thread_manager,
+                &self.config_manager,
+                &thread_state,
                 thread_id,
-                &turn_id,
-                Some(&turn_id),
-                "direct_accepted",
-                task_wall_time_ms(),
-                Some(
-                    received_at
-                        .elapsed()
-                        .as_millis()
-                        .try_into()
-                        .unwrap_or(u64::MAX),
-                ),
-            );
+                &thread,
+            )
+            .await;
         }
-        let (task_fingerprint, request_identity) =
-            match Self::turn_task_fingerprint(&params, thread.as_ref(), &additional_context).await {
-                Some((task, request)) => (Some(task), (!queued).then_some(request)),
-                None => (None, None),
-            };
-
+        let turn_id = reserved_turn_id.unwrap_or_else(|| thread.reserve_turn_id());
         // Match only a standalone, directly submitted command. Replay identities
         // above continue to refer to the original request, not the resolved path.
         let project = if !queued
@@ -375,6 +361,38 @@ impl TurnRequestProcessor {
         } else {
             None
         };
+        // A running turn takes a message, but not an output schema or another folder.
+        let can_join = !queued
+            && project.is_none()
+            && params.output_schema.is_none()
+            && !params.input.is_empty();
+        match &previous {
+            PreviousTurn::Running(active) if !can_join => {
+                tracing::info!(target: "codex_task_observation", %thread_id, active_turn_id = %active, queued,
+                    has_client_user_message_id = params.client_user_message_id.is_some(),
+                    "turn/start rejected: thread has an active turn");
+                self.track_error_response(&request_id, /*error_type*/ None);
+                return Err(active_turn_in_progress_error(active).into());
+            }
+            // Direct intake accepts responsibility before configuration/preparation
+            // or execution admission can wait. Rejections remain censored attempts.
+            // Queued work already has a durable, idempotent acceptance identity.
+            PreviousTurn::Closed if !queued => observe_task_boundary(
+                thread_id,
+                &turn_id,
+                Some(&turn_id),
+                "direct_accepted",
+                task_wall_time_ms(),
+                Some(
+                    received_at
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                ),
+            ),
+            _ => {}
+        }
         let (cwd, runtime_workspace_roots) = match &project {
             Some(folder) => (Some(folder.clone()), Some(vec![folder.clone()])),
             None => (resolve_request_cwd(params.cwd)?, params.runtime_workspace_roots),
@@ -433,43 +451,83 @@ impl TurnRequestProcessor {
                     if cancellation.is_cancelled() {
                         return Err(invalid_request(TURN_START_CANCELLED).into());
                     }
-                    // Admission must precede connection capability mutations. Duplicate or overloaded turns
-                    // are rejected without changing shared thread or MCP state, and a failed capability update
-                    // releases the claim so the request can be retried.
-                    let admission = claim_turn_start_before_connection_updates(
-                        (&processor.thread_state_manager, &processor.background_tasks),
-                        task_fingerprint.as_deref(),
-                        (thread_id, &turn_id),
-                        client_user_message_id.as_deref().zip(submission_fingerprint.as_deref()),
-                        request_identity.as_deref(),
-                        pending_direct.as_deref(),
-                        || async {
-                            set_app_server_client_info(
-                                thread.as_ref(),
-                                app_server_client_name,
-                                app_server_client_version,
-                            )
-                            .await?;
-                            thread
-                                .set_openai_form_elicitation_support(
-                                    supports_openai_form_elicitation,
+                    let mut previous = previous;
+                    let mut pending_direct = pending_direct;
+                    let mut preparation = loop {
+                        let occupied_by = match previous {
+                            PreviousTurn::Running(active) => {
+                                if !can_join {
+                                    return Err(active_turn_in_progress_error(&active).into());
+                                }
+                                if pending_direct.take().is_some_and(|pending| !pending.try_claim()) {
+                                    return Err(direct_turn_start_cancelled_error().into());
+                                }
+                                if processor
+                                    .join_running_turn(&request_id, &thread, &active, client_user_message_id.clone(), &turn_op)
+                                    .await?
+                                {
+                                    tracing::info!(target: "codex_task_observation", %thread_id, turn_id = %active,
+                                        "turn/start joined the running turn");
+                                    if let Some(identity) = request_identity {
+                                        processor.thread_state_manager
+                                            .note_joined_turn_start(thread_id, identity, &active).await;
+                                    }
+                                    return Ok(active);
+                                }
+                                active
+                            }
+                            PreviousTurn::Closed => {
+                                // Admission must precede connection capability mutations. Duplicate or overloaded turns
+                                // are rejected without changing shared thread or MCP state, and a failed capability update
+                                // releases the claim so the request can be retried.
+                                let admission = claim_turn_start_before_connection_updates(
+                                    (&processor.thread_state_manager, &processor.background_tasks),
+                                    (thread_id, &turn_id),
+                                    client_user_message_id.as_deref().zip(submission_fingerprint.as_deref()),
+                                    request_identity.as_deref(),
+                                    pending_direct.as_deref(),
+                                    || async {
+                                        set_app_server_client_info(
+                                            thread.as_ref(),
+                                            app_server_client_name.clone(),
+                                            app_server_client_version.clone(),
+                                        )
+                                        .await?;
+                                        thread
+                                            .set_openai_form_elicitation_support(
+                                                supports_openai_form_elicitation,
+                                            )
+                                            .await
+                                            .map_err(|err| {
+                                                internal_error(format!(
+                                                    "failed to update OpenAI form elicitation support: {err}"
+                                                ))
+                                            })?;
+                                        Ok(())
+                                    },
                                 )
                                 .await
-                                .map_err(|err| {
-                                    internal_error(format!(
-                                        "failed to update OpenAI form elicitation support: {err}"
-                                    ))
+                                .inspect_err(|_| {
+                                    processor.track_error_response(&request_id, /*error_type*/ None);
                                 })?;
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .inspect_err(|_| {
-                        processor.track_error_response(&request_id, /*error_type*/ None);
-                    })?;
-                    let mut preparation = match admission {
-                        TurnStartAdmission::Replay(original) => return Ok(original),
-                        TurnStartAdmission::Claimed(preparation) => preparation,
+                                match admission {
+                                    TurnStartAdmission::Replay(original) => return Ok(original),
+                                    TurnStartAdmission::Claimed(preparation) => break preparation,
+                                    TurnStartAdmission::Occupied(active) if queued => {
+                                        return Err(active_turn_in_progress_error(&active).into());
+                                    }
+                                    TurnStartAdmission::Occupied(active) => active,
+                                }
+                            }
+                        };
+                        // The start that lost its caller also lost its cancellation owner.
+                        if pending_direct.as_ref().is_some_and(|pending| pending.is_cancelled()) {
+                            return Err(direct_turn_start_cancelled_error().into());
+                        }
+                        processor.wait_for_predecessor(&cancellation, &close_wait, &occupied_by).await?;
+                        previous = processor
+                            .settle_previous_turn(&cancellation, thread_id, &thread, queued, &close_wait)
+                            .await?;
                     };
                     if let (Some(client_id), Some(fingerprint)) = (&client_user_message_id, &submission_fingerprint) {
                         let original = match thread.reserve_start_input_receipt(client_id, fingerprint, &turn_id).await {

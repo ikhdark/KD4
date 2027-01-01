@@ -20,6 +20,7 @@ use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::Duration;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::NewThread;
+use crate::request_processors::QueueOrigin;
 use crate::request_processors::Result;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadResumeParams;
@@ -171,6 +172,12 @@ impl ThreadRequestProcessor {
         diagnostic_operation: Option<&str>,
         prepared_thread_id: Option<ThreadId>,
     ) -> Result<ResumeAttempt, JSONRPCErrorError> {
+        let queue_origin = QueueOrigin {
+            request_id: request_id.clone(),
+            client_name: app_server_client_name,
+            client_version: app_server_client_version,
+            supports_openai_form_elicitation,
+        };
         let mut revalidation_restarts = 0;
         'resume: loop {
         let parsed_thread_id = ParsedThreadId::parse(&params.thread_id);
@@ -203,8 +210,7 @@ impl ThreadRequestProcessor {
                 &request_id,
                 &params,
                 &parsed_thread_id,
-                app_server_client_name.clone(),
-                app_server_client_version.clone(),
+                queue_origin.clone(),
                 prepared_thread_id,
             )
             .await;
@@ -391,8 +397,7 @@ impl ThreadRequestProcessor {
                         &request_id,
                         &running_resume_params,
                         &parsed_thread_id,
-                        app_server_client_name.clone(),
-                        app_server_client_version.clone(),
+                        queue_origin.clone(),
                         prepared_thread_id,
                     ).await {
                         Ok(RunningThreadResumeResult::Queued(thread_id, handed_back)) => {
@@ -423,7 +428,7 @@ impl ThreadRequestProcessor {
                     resume_source_thread: current,
                     view,
                     applied_config,
-                    app_server_client: (app_server_client_name, app_server_client_version),
+                    queue_origin,
                     dynamic_tool_executor,
                     thread_list_state_permit: _thread_list_state_permit,
                     diagnostic_operation,

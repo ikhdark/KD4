@@ -23,6 +23,8 @@ pub(crate) struct PendingThreadResumeRequest {
     pub(crate) listener_generation: u64,
     pub(crate) dynamic_tool_executor: bool,
     pub(crate) thread_summary: codex_app_server_protocol_types::Thread,
+    /// Runs once the connection is subscribed and has its answer.
+    pub(crate) on_subscribed: Box<dyn FnOnce() + Send>,
     pub(crate) include_turns: bool,
     pub(crate) initial_turns_page:
         Option<codex_app_server_protocol_types::ThreadResumeInitialTurnsPageParams>,

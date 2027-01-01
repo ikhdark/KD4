@@ -12,6 +12,7 @@ use crate::request_processors::HashMap;
 use crate::request_processors::IdleThreadShutdownResult;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Path;
+use crate::request_processors::QueueOrigin;
 use crate::request_processors::Result;
 use crate::request_processors::ThreadConfigSnapshot;
 use crate::request_processors::ThreadId;
@@ -143,8 +144,7 @@ impl ThreadRequestProcessor {
         request_id: &ConnectionRequestId,
         params: &ThreadResumeParams,
         parsed_thread_id: &ParsedThreadId,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
+        queue_origin: QueueOrigin,
         prepared_thread_id: Option<ThreadId>,
     ) -> Result<RunningThreadResumeResult, JSONRPCErrorError> {
         let verify_path = |id: ThreadId, active: &std::path::Path| {
@@ -300,8 +300,8 @@ impl ThreadRequestProcessor {
         }
         set_app_server_client_info(
             existing_thread.as_ref(),
-            app_server_client_name,
-            app_server_client_version,
+            queue_origin.client_name.clone(),
+            queue_origin.client_version.clone(),
         )
         .await?;
 
@@ -363,6 +363,14 @@ impl ThreadRequestProcessor {
                 listener_generation,
                 dynamic_tool_executor: params.dynamic_tool_executor,
                 thread_summary,
+                on_subscribed: {
+                    let queue = self.thread_queue_processor.clone();
+                    Box::new(move || {
+                        if let Some(queue) = queue {
+                            queue.adopt_orphans(existing_thread_id, queue_origin);
+                        }
+                    })
+                },
                 include_turns,
                 initial_turns_page: params.initial_turns_page.clone(),
             }),

@@ -29,6 +29,17 @@ use codex_thread_store::THREAD_INDEX_BUILDING;
 
 const QUEUE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long an operation waits for this process's own queue work. The lock file
+/// of another process is always limited to `QUEUE_LOCK_TIMEOUT`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueuePatience {
+    /// A client request, which ends with its connection, or a cancellable wake.
+    Request,
+    /// Work that a listener or a retiring thread awaits. The start that holds the
+    /// queue can need that listener, so this wait must end.
+    Runtime,
+}
+
 pub(super) struct QueueLock {
     // Release the cross-process guard before admitting another local poller.
     _file: File,
@@ -177,6 +188,12 @@ impl ThreadQueueRequestProcessor {
 
     pub(super) async fn load_ready(&self, id: ThreadId) -> Result<Queue, JSONRPCErrorError> {
         self.wait_for_queue_thread_index(id).await?;
+        if let Ok(queue) = self.load(id).await {
+            return Ok(queue);
+        }
+        // A change can replace the row and remove its files between both reads.
+        // The lock excludes that, so an error under it is the queue's own.
+        let _admission = self.lock(id, QueuePatience::Request).await?;
         Ok(self.load(id).await?)
     }
 
@@ -237,6 +254,7 @@ impl ThreadQueueRequestProcessor {
         snapshot: Option<QueuePauseSnapshot>,
     ) -> Result<Queue, JSONRPCErrorError> {
         let committed = self.last_committed_queue(id);
+        let directory = self.content_directory(id);
         self.queue_codec(move || {
             // The database row remains authoritative even on a cache hit.
             // Compare outside the memo lock and before considering preflight.
@@ -251,7 +269,7 @@ impl ThreadQueueRequestProcessor {
                     return Ok(snapshot.queue);
                 }
             }
-            decode_row(&payload)
+            decode_row(&payload, &directory)
         })
         .await?
     }
@@ -266,6 +284,7 @@ impl ThreadQueueRequestProcessor {
             return Ok(Arc::new(Queue::default()));
         };
         let committed = self.last_committed_queue(id);
+        let directory = self.content_directory(id);
         self.queue_codec(move || {
             // A fresh visibility-checked read remains authoritative. On an
             // exact match reuse the already decoded queue without retaining
@@ -284,9 +303,9 @@ impl ThreadQueueRequestProcessor {
             {
                 return Ok(Arc::clone(queue));
             }
-            let mut queue = decode_row(&payload)?;
+            let mut queue = decode_row(&payload, &directory)?;
             // No cache entry for an active transfer or an out-of-budget row.
-            // Store only what Queue::page uses, never the sealed execution data.
+            // Store only what Queue::listing uses, never the sealed execution data.
             queue.execution_inputs.clear();
             queue.task_observations.clear();
             queue.rolled_back.clear();
@@ -385,8 +404,10 @@ impl ThreadQueueRequestProcessor {
         // Move only the codec off-worker, not the durable write or its lock.
         // A codec cancelled by its caller has no storage side effects.
         let mut owned_queue = std::mem::take(queue);
+        let directory = self.content_directory(id);
         let (encoded_queue, payload) = self.queue_codec(move || {
-            let payload = owned_queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation.as_deref())
+            let payload = owned_queue.store_large_contents(&directory)
+                .and_then(|()| owned_queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation.as_deref()))
                 .and_then(|payload| {
                     if check_claims {
                         owned_queue.ensure_claim_capacity(payload.len())?;
@@ -414,6 +435,10 @@ impl ThreadQueueRequestProcessor {
             .await
             .map_err(QueueAttemptError::database)?;
         self.clear_list_memo(id);
+        // The committed row no longer needs the files it left behind. Failure
+        // only leaves them for the next change.
+        let (committed, directory) = (queue.clone(), self.content_directory(id));
+        let _ = self.queue_codec(move || committed.remove_unused_contents(&directory)).await;
         let snapshot = Arc::new(QueueWriteSnapshot {
             id,
             payload,
@@ -431,27 +456,36 @@ impl ThreadQueueRequestProcessor {
         Ok(())
     }
 
-    pub(super) async fn lock_for_queue(&self, id: ThreadId) -> Result<QueueAdmission, QueueAttemptError> {
+    pub(super) async fn lock_for_queue(
+        &self,
+        id: ThreadId,
+        patience: QueuePatience,
+    ) -> Result<QueueAdmission, QueueAttemptError> {
         self.wait_for_queue_thread_index(id).await?;
-        self.lock(id).await
+        self.lock(id, patience).await
     }
 
     /// File locks span SQLite writes *and* core admission without holding a DB
     /// transaction while core itself writes state. OS release on exit also lets
     /// another process safely reconcile an interrupted admission.
-    pub(super) async fn lock(&self, id: ThreadId) -> Result<QueueAdmission, QueueAttemptError> {
+    pub(super) async fn lock(
+        &self,
+        id: ThreadId,
+        patience: QueuePatience,
+    ) -> Result<QueueAdmission, QueueAttemptError> {
         // Register publication lifetime before storage admission. A delayed
         // older operation must share the gate retained by a newer publisher.
-        let deadline = tokio::time::Instant::now() + QUEUE_LOCK_TIMEOUT;
         let busy = QueueAttemptError::busy;
         let publication = self.publication(id);
-        let local = tokio::time::timeout_at(deadline, Arc::clone(&publication.admission).acquire_owned())
-            .await
-            .map_err(|_| busy())?
-            .map_err(|_| busy())?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(busy());
+        let local = Arc::clone(&publication.admission).acquire_owned();
+        let local = match patience {
+            QueuePatience::Request => local.await,
+            QueuePatience::Runtime => tokio::time::timeout(QUEUE_LOCK_TIMEOUT, local).await.map_err(|_| {
+                QueueAttemptError::retryable("the thread queue is still starting a message")
+            })?,
         }
+        .map_err(|_| busy())?;
+        let deadline = tokio::time::Instant::now() + QUEUE_LOCK_TIMEOUT;
         let directory = self.codex_home.join("thread-queue-locks");
         let file = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&directory)?;

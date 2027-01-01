@@ -90,10 +90,10 @@ impl ThreadQueueRequestProcessor {
         // The Desktop references the queued submission by its stable client
         // message ID. Its active-turn projection can carry different context
         // bytes from the next-turn projection, so text is not the identity.
-        let Some(payload) = db.read_thread_queue(id).await.map_err(queue_error)? else {
+        if db.read_thread_queue(id).await.map_err(queue_error)?.is_none() {
             return self.turn_processor.turn_steer(request_id, params).await;
-        };
-        let snapshot = self.decode_queue(id, payload, None).await?;
+        }
+        let snapshot = self.load_ready(id).await?;
         let Some(item) = snapshot
             .submissions
             .iter()
@@ -127,7 +127,7 @@ impl ThreadQueueRequestProcessor {
         target: SteerTarget,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let turn_id = params.expected_turn_id.clone();
-        let admission = self.lock_for_queue(id).await?;
+        let admission = self.lock_for_queue(id, super::QueuePatience::Request).await?;
         let processor = self.clone();
         let request_id = request_id.clone();
         self.background_tasks

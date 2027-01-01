@@ -12,6 +12,7 @@ const REMOVED_REQUESTS: &[(&str, &str)] = &[
     ("plugin/share/save", PLUGINS_ARE_NOT_SHARED),
     ("plugin/share/updateTargets", PLUGINS_ARE_NOT_SHARED),
     ("remoteControl/pairing/status", "use remoteControl/client/list instead"),
+    ("thread/shellCommand", "send the command as a message instead"),
 ];
 
 const PLUGINS_ARE_NOT_SHARED: &str = "KD4 does not share plugins; nothing was changed";

@@ -7,10 +7,8 @@ use codex_app_server_protocol_types::InitializeParams;
 use codex_app_server_protocol_types::ServerRuntimeWarning;
 use serde_json::Value;
 
-/// Desktop publish/restart prompt (`publishLocalCodex`) from the app-server's
-/// runtime provenance; exec has no Desktop build to publish.
-/// Runtime warnings that ask for a Desktop republish or restart, which exec cannot act on.
-const DESKTOP_RUNTIME_WARNING_CODES: [&str; 2] = ["localBuildDirty", "runningBinaryMismatch"];
+/// A runtime warning that asks for a Desktop restart, which exec cannot act on.
+const DESKTOP_RUNTIME_WARNING_CODE: &str = "runningBinaryMismatch";
 
 /// Notifications that only feed streaming `item.progress` records. `--json`
 /// consumers get the complete `item.completed` snapshots without them unless
@@ -55,7 +53,7 @@ pub(super) fn print_runtime_warnings(initialize_response: Option<&Value>) {
         .unwrap_or_default();
     for warning in warnings
         .iter()
-        .filter(|warning| !DESKTOP_RUNTIME_WARNING_CODES.contains(&warning.code.as_str()))
+        .filter(|warning| warning.code != DESKTOP_RUNTIME_WARNING_CODE)
     {
         eprintln!("{}", format_runtime_warning(warning));
     }

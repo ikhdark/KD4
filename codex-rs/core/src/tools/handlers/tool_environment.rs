@@ -21,7 +21,7 @@ pub(crate) fn resolve_tool_environment(
     Ok(environments.primary())
 }
 
-pub(crate) fn environment_startup_error(error: impl std::fmt::Display) -> String {
+fn environment_startup_error(error: impl std::fmt::Display) -> String {
     format!("The local execution environment failed to start: {error}")
 }
 

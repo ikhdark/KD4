@@ -97,7 +97,6 @@ pub(crate) use refusals::before_launch;
 pub(crate) use refusals::call_not_started;
 pub(crate) use refusals::command_argument_refusal;
 pub(crate) use tool_environment::environment_required;
-pub(crate) use tool_environment::environment_startup_error;
 pub(crate) use tool_environment::resolve_tool_environment;
 pub(crate) use tool_environment::wait_for_observed_tool_environment;
 pub(crate) use tool_environment::wait_for_tool_environment;

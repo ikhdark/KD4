@@ -254,7 +254,16 @@ impl CodexThread {
         &self,
         trace: Option<W3cTraceContext>,
     ) -> Result<(), String> {
-        self.codex.clean_background_terminals(trace).await
+        self.codex.submit_and_settle(Op::CleanBackgroundTerminals, trace).await
+    }
+
+    /// Changes the settings of later turns and returns once they apply or are refused.
+    pub async fn update_settings(
+        &self,
+        thread_settings: codex_protocol::protocol::ThreadSettingsOverrides,
+        trace: Option<W3cTraceContext>,
+    ) -> Result<(), String> {
+        self.codex.submit_and_settle(Op::ThreadSettings { thread_settings }, trace).await
     }
 
     pub async fn set_app_server_client_info(
@@ -275,8 +284,7 @@ impl CodexThread {
     /// Declares that this thread has a consumer for `RawResponseItem` events.
     ///
     /// Producing raw events clones every recorded history item, so the runtime suppresses
-    /// them until a consumer opts in. Callers invoke this when a subscriber attaches with
-    /// raw events enabled.
+    /// them until a consumer asks. Only the offline `debug run-turn` does.
     pub fn request_raw_response_items(&self) {
         self.codex.session.request_raw_response_items();
     }
@@ -490,11 +498,6 @@ impl CodexThread {
             .await
     }
 
-    /// Reports whether the local shell is ready for this thread.
-    /// `None` means local environment resolution is not ready.
-    pub async fn primary_environment_has_shell(&self) -> Option<bool> {
-        self.codex.thread_primary_environment_has_shell().await
-    }
 
     pub async fn read_mcp_resource(
         &self,
