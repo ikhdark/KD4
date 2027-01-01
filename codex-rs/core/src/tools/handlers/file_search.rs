@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::FunctionCallError;
 use crate::tools::context::{ToolInvocation, ToolPayload, boxed_tool_output};
+use crate::tools::handlers::code_graph;
 use crate::tools::handlers::{parse_arguments, wait_for_tool_environment};
 use crate::tools::handlers::environment_required;
 use crate::tools::handlers::function_arguments_required;
@@ -259,7 +260,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }
             })?;
             let searched = cwd.as_path().join(args.paths.first().map_or(".", String::as_str));
-            let declarations = crate::tools::handlers::code_graph::declarations(&args.patterns, searched);
+            // Goes on behind this search when it is not ready in time.
+            let declarations = tokio::spawn(code_graph::declarations(args.patterns.clone(), searched));
             let mut projection = args.project_matches.then(|| projection::Projection::new(args.preview_matches));
             let output_key = if args.project_matches { "match_records" } else { "stdout" };
             let mut stdout = Vec::new();
@@ -298,17 +300,11 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }
                 Ok(code)
             };
-            // Beside the search and with its own short limit, so that the hits rarely wait for it.
-            let (result, declarations) = tokio::join!(
-                async {
-                    tokio::select! {
-                        biased;
-                        _ = invocation.cancellation_token.cancelled() => None,
-                        result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => Some(result),
-                    }
-                },
-                declarations,
-            );
+            let result = tokio::select! {
+                biased;
+                _ = invocation.cancellation_token.cancelled() => None,
+                result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => Some(result),
+            };
             // Confirm custody settlement even after a successful root exit; a PATH
             // shim must not leave a descendant behind this read-only operation.
             // Job-tree termination waits for the tree to empty (up to seconds on
@@ -436,7 +432,9 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             if regex_rejected {
                 result["regex_rejected"] = true.into();
                 result["repair"] = FILE_SEARCH_PATTERN_REPAIR.into();
-            } else if let Some(declarations) = declarations {
+            } else if let Ok(Ok(Some(declarations))) =
+                tokio::time::timeout(code_graph::DECLARATIONS_WAIT, declarations).await
+            {
                 result["repair"] = declarations.into();
             }
             let output = JsonToolOutput::new(result);

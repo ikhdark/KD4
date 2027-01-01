@@ -10,9 +10,11 @@ use codex_code_graph::queries::usages;
 
 use super::on_worker;
 
-/// Counted from the start of the search. The first index of a checkout takes longer and is kept,
-/// so that the next search finds it.
-const TIME: Duration = Duration::from_millis(1_500);
+/// How long the hits of a search wait for the declarations.
+pub(crate) const WAIT: Duration = Duration::from_millis(300);
+/// How long the lookup goes on behind the search. The first index of a checkout takes a while, and
+/// the next search finds it ready.
+const TIME: Duration = Duration::from_secs(20);
 const MAX_NAMES: usize = 4;
 const MAX_DECLARATIONS: usize = 4;
 const MAX_BYTES: usize = 1_200;
@@ -51,6 +53,9 @@ fn describe(found: &usages::Usages) -> Vec<String> {
         let uses = symbol.counts.values().sum::<usize>();
         format!("{} at {}: {uses} uses", symbol.declared.signature, symbol.declared.at)
     }).collect::<Vec<_>>();
+    if found.same_name_uses_not_linked > 0 && !rows.is_empty() {
+        rows.push(format!("{} more uses of the name {} could not be told apart", found.same_name_uses_not_linked, found.query));
+    }
     let more = found.symbols.len().saturating_sub(MAX_DECLARATIONS) + found.also_declared.len() + found.also_declared_omitted;
     if more > 0 && !rows.is_empty() {
         rows.push(format!("{more} more declarations of {}", found.query));
@@ -58,9 +63,9 @@ fn describe(found: &usages::Usages) -> Vec<String> {
     rows
 }
 
-/// None when the pattern is no name, when nothing declares it, or when the answer would be late.
-pub(crate) async fn declarations(patterns: &[String], searched: PathBuf) -> Option<String> {
-    let [pattern] = patterns else { return None };
+/// None when the pattern is no name or nothing declares it.
+pub(crate) async fn declarations(patterns: Vec<String>, searched: PathBuf) -> Option<String> {
+    let [pattern] = patterns.as_slice() else { return None };
     let names = names(pattern);
     if names.is_empty() {
         return None;
