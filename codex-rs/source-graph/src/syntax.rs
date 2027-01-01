@@ -508,7 +508,6 @@ impl<'a> Reader<'a> {
     }
 
     fn generics(&mut self, node: Node<'_>) {
-        let line = Self::line(node);
         for name in self.generic_names(node) {
             self.here().declare(Item {
                 name: name.into(), shape: Shape::Parameter, presence: Presence::default(), is_plain: false, is_type: true,

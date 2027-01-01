@@ -18,6 +18,7 @@ use crate::agent::task_capabilities::TypedToolClass;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::ParsedFunctionArguments;
+use crate::tools::handlers::architecture;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::NativeOperationRoute;
 use crate::tools::registry::RegisteredTool;
@@ -82,6 +83,17 @@ const GROUPS: &[Group] = &[
         "Inspect Git line history and compare tracked changes in the index, working tree or revisions.",
         TypedToolClass::ReadSearch,
         &[("blame", "git_blame"), ("diff", "git_diff")],
+    ),
+    (
+        "inspect_architecture",
+        "Read the packages of the repository and their layers, one published dependency, what takes in a change to a file, or what a change does to the architecture.",
+        TypedToolClass::ReadSearch,
+        &[
+            ("survey", architecture::SURVEY),
+            ("dependency", architecture::DEPENDENCY),
+            ("impact", architecture::IMPACT),
+            ("compare", architecture::COMPARE),
+        ],
     ),
     (
         "mcp_resources",

@@ -2,6 +2,7 @@
 pub(crate) mod apply_patch;
 pub(crate) use apply_patch::operations as apply_patch_operations;
 pub(crate) use apply_patch::retries as apply_patch_retries;
+mod architecture;
 pub(crate) mod workspace;
 mod checksum_file;
 pub(crate) mod code_graph;
@@ -44,6 +45,9 @@ mod missing_path;
 pub(crate) use crate::tools::code_mode::CodeModeExecuteHandler;
 pub(crate) use crate::tools::code_mode::CodeModeWaitHandler;
 pub use apply_patch::ApplyPatchHandler;
+pub(crate) use apply_patch::ARCHITECTURE_CHANGE;
+pub(crate) use apply_patch::ManifestEdits;
+pub(crate) use architecture::ArchitectureHandler;
 pub(crate) use checksum_file::ChecksumFileHandler;
 pub(crate) use code_graph::CodeGraphHandler;
 pub use dynamic::DynamicToolHandler;

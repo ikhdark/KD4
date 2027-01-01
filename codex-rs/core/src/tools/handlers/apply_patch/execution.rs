@@ -236,6 +236,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                     stale = stale_use_diagnostics(receipt_delta) => stale,
                 };
                 output.diagnostics.extend(stale);
+                output.manifest_edits = super::architecture_note::manifest_edits(receipt_delta);
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {

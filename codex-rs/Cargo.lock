@@ -1027,6 +1027,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-architecture"
+version = "0.0.0"
+dependencies = [
+ "aho-corasick",
+ "codex-git-utils",
+ "glob",
+ "semver",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "codex-arg0"
 version = "0.0.0"
 dependencies = [
@@ -1400,6 +1413,7 @@ dependencies = [
  "codex-app-server-protocol-projection",
  "codex-app-server-protocol-types",
  "codex-apply-patch",
+ "codex-architecture",
  "codex-async-utils",
  "codex-code-graph",
  "codex-code-mode",

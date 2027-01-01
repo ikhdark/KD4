@@ -71,7 +71,7 @@ pub(super) fn add_focused_contracts<'a>(
     // not an independent list of operations or the order of the union branches.
     if matches!(
         definition.tool_name.name.as_str(),
-        "inspect_code" | "inspect_files" | "inspect_git" | "manage_process" | "mcp_resources"
+        "inspect_architecture" | "inspect_code" | "inspect_files" | "inspect_git" | "manage_process" | "mcp_resources"
     ) && let Some(schema) = &definition.input_schema
         && let Some(operations) = schema
             .pointer("/properties/operation/enum")

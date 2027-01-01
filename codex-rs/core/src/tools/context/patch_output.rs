@@ -47,7 +47,8 @@ pub struct ApplyPatchToolOutput {
     pub retry: Option<JsonValue>,
     pub diagnostics: Vec<JsonValue>,
     pub tool_failure: Option<codex_protocol::tool_failure::ToolFailure>,
-
+    /// Kept until the patch has given back the workspace, for the note about the architecture.
+    pub(crate) manifest_edits: crate::tools::handlers::ManifestEdits,
 }
 
 struct PatchDiffDisplay {
@@ -261,7 +262,7 @@ impl ApplyPatchToolOutput {
             retry: None,
             diagnostics,
             tool_failure: None,
-
+            manifest_edits: Default::default(),
         }
     }
 

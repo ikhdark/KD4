@@ -9,6 +9,7 @@ use crate::tools::handlers::code_graph::Operation;
 use crate::tools::handlers::DynamicToolHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
+use crate::tools::handlers::ArchitectureHandler;
 use crate::tools::handlers::GitBlameHandler;
 use crate::tools::handlers::GitInspectionHandler;
 use crate::tools::handlers::ListFilesHandler;
@@ -199,6 +200,9 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             searchable,
             TypedToolClass::ReadSearch,
         );
+        for operation in ArchitectureHandler::ALL {
+            planned_tools.add_with_exposure_and_authorization_class(operation, searchable, TypedToolClass::ReadSearch);
+        }
     }
 
     let is_worker = turn_context.session_source.is_non_root_agent();

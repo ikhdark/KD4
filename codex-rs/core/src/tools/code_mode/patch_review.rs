@@ -17,6 +17,7 @@ pub(super) fn patch_review_notice(result: &JsonValue) -> Option<String> {
         let forwarded = match row["kind"].as_str() {
             Some("syntax_regression" | "javascript_fragment_syntax" | "conflict_marker" | STALE_USES) => true,
             Some(crate::tools::source_graph::UNRESOLVED_NAMES) => true,
+            Some(crate::tools::handlers::ARCHITECTURE_CHANGE) => true,
             // A bounded scan needs no action; an endpoint that failed its readback does.
             Some(crate::tools::source_path_repair::COVERAGE_INCOMPLETE) => row.get("after_commit").is_some(),
             _ => false,

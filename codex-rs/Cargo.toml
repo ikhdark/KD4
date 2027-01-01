@@ -14,6 +14,7 @@ members = [
     "app-server-protocol-projection",
     "app-server-protocol-schema",
     "apply-patch",
+    "architecture",
     "arg0",
     "features",
     "install-context",
@@ -114,6 +115,7 @@ codex-app-server-transport = { path = "app-server-transport" }
 codex-app-server-protocol-types = { path = "app-server-protocol-types" }
 codex-app-server-protocol-projection = { path = "app-server-protocol-projection" }
 codex-apply-patch = { path = "apply-patch" }
+codex-architecture = { path = "architecture" }
 codex-arg0 = { path = "arg0" }
 codex-async-utils = { path = "async-utils" }
 codex-backend-client = { path = "backend-client" }

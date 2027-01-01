@@ -1,4 +1,5 @@
 //! Coordinate patch admission, retry ownership and execution.
+mod architecture_note;
 mod conflict;
 pub(super) mod execution;
 mod literal_review;
@@ -21,6 +22,8 @@ fn reused_preflight_failure(call_id: impl std::fmt::Display) -> String {
     )
 }
 
+pub(crate) use architecture_note::ARCHITECTURE_CHANGE;
+pub(crate) use architecture_note::ManifestEdits;
 use execution::run_owned_patch;
 use policy::local_file_paths;
 pub(crate) use crate::tools::handlers::apply_patch::publication::publication_refusal;
@@ -180,6 +183,16 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 if let Some(receipt) = receipt {
                     tokio::task::spawn_blocking(move || operation.finish(&receipt)).await
                         .map_err(|e| FunctionCallError::Fatal(format!("Patch receipt owner failed: {e}")))??;
+                }
+                // The patch is settled and has given back the workspace: others need not wait for advice.
+                if let Ok(output) = &mut result {
+                    let edits = std::mem::take(&mut output.manifest_edits);
+                    let note = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => None,
+                        note = architecture_note::architecture_note(edits) => note,
+                    };
+                    output.diagnostics.extend(note);
                 }
                 result.map(boxed_tool_output)
             };

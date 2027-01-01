@@ -34,7 +34,8 @@ pub(super) const COLLECTION: &str = concat!(
     "It waits but returns nonzero exits as receipts (r.output, r.exit_code); r.session_id can mean running or unread output. ",
     "Collect with `await await_command(r)` before treating it as final; when a nonzero exit is an answer, pass {expected_exit_code: 1 or [0,1]} as second argument to it or run_command. ",
     "If collection hits a limit and error.evidence.terminal still has an owned polling handle, resume with await_command(error.evidence.terminal); keep error.evidence.observations. Limits, result fields and stdin: `/workflows/processes`. ",
-    "For a dev server or fixture that several cells use: `await keep_server(name, execArgs, {ready:[\"text it prints when up\"], inputs:[...files it reads only at start]})`; it reuses the running one while nothing changed.",
+    "For a dev server or fixture that several cells use: `await keep_server(name, execArgs, {ready:[\"text it prints when up\"], inputs:[...files it reads only at start]})`; it reuses the running one while nothing changed.\n",
+    "- To choose between designs by evidence, `await compare_designs({name: async root => {...}}, {prepare, measure, read})` tries each on its own copy of the current checkout. Contract: `/workflows/processes/compare_designs`.",
 );
 
 pub(super) const WAIT: &str = concat!(
@@ -83,6 +84,18 @@ const RESTORE_LAST_PASS: &str = concat!(
     "Returns {patch,restored,kept,reason?}; patch is null if there was nothing to restore. Check patch.success. ",
     "Use it to give up an approach, not to find a cause: isolate_failure does that without touching your files.",
 );
+const COMPARE_DESIGNS: &str = concat!(
+    "await compare_designs({name: async root => {...}, ...}, {prepare?, measure?, read?, runs = 5, keep = false}) tries 1–6 designs under equal conditions. ",
+    "It copies the checkout as it is now, uncommitted files included, once per design and once unchanged as `current`, so edits by others meanwhile do not distort the result. ",
+    "Each function edits only its own copy below the absolute path root, with the ordinary patch helpers or commands. ",
+    "prepare, such as a build, runs once in each copy; measure runs `runs` times (1–20) in each, in rotating order. Both take run_command arguments, with workdir relative to the session cwd as usual. ",
+    "read(done) turns one run_command result of measure into a finite number or named numbers. elapsed_ms, from launch to collected result, is always added; for short work let the program print its own time. ",
+    "Returns {base,head,runs,designs:[{name,status,changes,prepare_ms?,metrics?:{[name]:{values,median,min,max,of_current,separated}},error?}],left_behind?}. ",
+    "status is measured, prepared, edit_failed, prepare_failed or measure_failed; a design that fails does not stop the others. ",
+    "of_current is the ratio of the medians. separated means that no run overlaps those of current; by chance alone that happens in 1 of 10 comparisons with 3 runs and 1 of 126 with 5. ",
+    "Files that Git ignores, such as node_modules and build output, are not copied: let prepare create them, each copy in a build directory of its own. Let measure exit nonzero when the result is wrong, so that a design cannot win by being incorrect. ",
+    "The copies are removed at the end unless keep is true; then entries have root, and git worktree remove --force removes them. A cancelled cell cannot remove its copies: git worktree list shows them as design-*. To adopt a design, make its edits in the checkout, which nothing here changes.",
+);
 const COMMAND_BOUNDARY: &str = concat!(
     "For long noninteractive work await_command retains the same live handle and accumulated observations across wait windows; no custom poll loop. ",
     "Silence is live progress metadata in session_capabilities.observation, not output or a request to restart. ",
@@ -101,12 +114,13 @@ const COMMAND_BOUNDARY: &str = concat!(
 
 pub(super) fn processes() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["run_command", "run_commands", "await_command", "finish_stdin", "keep_server", "isolate_failure", "restore_last_pass"],
+        "helpers": ["run_command", "run_commands", "await_command", "finish_stdin", "keep_server", "isolate_failure", "restore_last_pass", "compare_designs"],
         "run_commands": RUN_COMMANDS,
         "finish_stdin": FINISH_STDIN,
         "keep_server": KEEP_SERVER,
         "isolate_failure": ISOLATE_FAILURE,
         "restore_last_pass": RESTORE_LAST_PASS,
+        "compare_designs": COMPARE_DESIGNS,
         "launch": "exec_command returns nonzero exits as receipts, which the host reports even when unprinted; dispatch or deadline errors can reject. success is optional: do not require success === true, but an explicit false is not success. To accept parsed output as a successful result require exit_code === 0 and complete expected records; streams_complete authenticates neither. retained_output, when present, is the whole transcript, not another delta. session_id can remain after process exit while output is unread; readiness, status and grouped waits do not collect output. For one manual observation use tools.manage_process({operation:'interact', arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:''}}).",
         "run_command": concat!(
             "await run_command(execArgs, options?) launches one noninteractive command (no pipe_stdin or tty) and collects it; options are those of await_command. await await_command(r, {expected_exit_code?, recover_streams?}) collects a receipt from exec_command or manage_process. Pass r unchanged, not a reconstruction. A finished command returns at once. ",

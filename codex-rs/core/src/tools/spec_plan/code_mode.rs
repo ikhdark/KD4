@@ -43,6 +43,10 @@ const NATIVE_CODE_GRAPH: &str = concat!(
     "`dependencies`, `unused`, and `runs` for coverage and stack traces. ",
     r#"Contracts: resolve_tool("inspect_code",{operation}). Use search_files for text, strings, comments and other languages."#,
 );
+const NATIVE_ARCHITECTURE: &str = concat!(
+    "- For packages instead of files use `inspect_architecture` rather than parsing manifests: `survey` (layers, cycles, duplicate versions, unnamed dependencies), ",
+    "`dependency` (who uses a published package and what leaves with it), `impact` (what takes in a change to a file) or `compare` (what the current changes do to the architecture).",
+);
 const COMMAND_LINE_HISTORY: &str = concat!(
     "- For line history, use `git log -L <start>,<end>:<path>`. ",
     "Use line numbers at the starting commit, not local edits; repeat -L for additional ranges.",
@@ -94,6 +98,7 @@ fn build_code_mode_executors(
     let mut has_line_history = false;
     let mut has_git_diff = false;
     let mut has_code_graph = false;
+    let mut has_architecture = false;
     let mut lazy_builtin_tool_names = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
@@ -140,6 +145,8 @@ fn build_code_mode_executors(
             has_line_history |= routes.get("blame") == Some(&ToolName::plain("git_blame"));
             has_git_diff |= routes.get("diff") == Some(&ToolName::plain("git_diff"));
         }
+
+        has_architecture |= native_name == Some("inspect_architecture");
 
         if exposure == ToolExposure::Deferred {
             deferred_code_mode_nested_tool_specs.push(spec);
@@ -188,6 +195,9 @@ fn build_code_mode_executors(
     }
     if has_git_diff {
         eager_nested_tool_descriptions.push(NATIVE_GIT_DIFF.to_owned());
+    }
+    if has_architecture {
+        eager_nested_tool_descriptions.push(NATIVE_ARCHITECTURE.to_owned());
     }
     if !has_native_apply_patch {
         eager_nested_tool_descriptions.push(PATCH_TOOL_UNAVAILABLE.to_string());

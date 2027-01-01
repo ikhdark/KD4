@@ -1,7 +1,9 @@
 //! Git reads with hooks, prompts and inherited repository routing disabled.
 
+mod change_coupling;
 mod diff_source;
 mod executable;
+mod file_sets;
 mod filter_config;
 mod fsmonitor;
 mod git_path;
@@ -34,6 +36,17 @@ pub use snapshots::Taken;
 pub use snapshots::Tree;
 pub use snapshots::folder as snapshots_folder;
 pub use snapshots::remove_unused as remove_unused_snapshots;
+pub use change_coupling::Coupling;
+pub use change_coupling::MAX_COMMIT_FILES;
+pub use change_coupling::MAX_COUPLING_PATHS;
+pub use change_coupling::MIN_SHARE_PERCENT;
+pub use change_coupling::MIN_SHARED_COMMITS;
+pub use change_coupling::Partner;
+pub use change_coupling::change_coupling;
+pub use file_sets::CheckoutFiles;
+pub use file_sets::CommitFiles;
+pub use file_sets::checkout_files;
+pub use file_sets::commit_files;
 pub use ignored::ignored_directories;
 pub use ignored::ignored_paths;
 pub use mentions::mentions_any;
@@ -44,6 +57,7 @@ pub use fsmonitor::FsmonitorOverride;
 pub use fsmonitor::FsmonitorProbeRunner;
 pub use fsmonitor::detect_fsmonitor_override;
 pub use historical::HistoricalFile;
+pub use git_path::relative_git_path;
 pub use git_path::repository_ignore_case;
 pub use historical::read_historical_file;
 pub use revision::validate_read_revision;

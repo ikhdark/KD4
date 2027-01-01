@@ -117,6 +117,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/files/file_workflows.js"), "\n",
         include_str!("orchestration/commands/kept_server.js"), "\n",
         include_str!("orchestration/commands/isolated_failure.js"), "\n",
+        include_str!("orchestration/commands/design_comparison.js"), "\n",
         "})",
     ),
     "orchestration helpers",

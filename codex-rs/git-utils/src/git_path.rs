@@ -18,7 +18,7 @@ pub(crate) fn repository_root(cwd: &Path, control: &GitCommandControl) -> Result
     Ok(PathBuf::from(strip_git_line_ending(&root)))
 }
 
-pub(crate) fn relative_git_path(path: &str) -> Result<String, String> {
+pub fn relative_git_path(path: &str) -> Result<String, String> {
     let path = path.replace('\\', "/");
     if path.is_empty()
         || path.contains(['\0', ':', '\n', '\r'])
