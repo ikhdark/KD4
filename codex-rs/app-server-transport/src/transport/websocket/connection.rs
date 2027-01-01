@@ -332,11 +332,20 @@ async fn forward_websocket_rpc(
     let Ok(input_bytes) = u32::try_from(text.len()) else {
         return false;
     };
-    // Do not wait for space while retaining an unadmitted frame. Input and
-    // worker credit stay with the offloaded job even if the client disconnects.
-    let Ok(input_credit) = WEBSOCKET_JSON_BYTES.try_acquire_many(input_bytes) else {
+    if text.len() > super::super::INGRESS_BYTE_BUDGET {
         warn!(target: super::LOG_TARGET, ?connection_id, "closing websocket over the shared JSON decode budget");
         return false;
+    }
+    // Waiting holds this one frame and reads no further, so the client feels
+    // the busy moment as backpressure. Input and worker credit stay with the
+    // offloaded job even if the client disconnects.
+    let input_credit = tokio::select! {
+        biased;
+        () = disconnect_token.cancelled() => return false,
+        credit = WEBSOCKET_JSON_BYTES.acquire_many(input_bytes) => match credit {
+            Ok(credit) => credit,
+            Err(_) => return false,
+        },
     };
     let job_credit = tokio::select! {
         biased;

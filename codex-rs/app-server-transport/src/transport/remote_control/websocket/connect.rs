@@ -201,7 +201,7 @@ impl RemoteControlWebsocket {
                 connect_result = async {
                     connect_remote_control_websocket(
                         &remote_control_target,
-                        self.state_db.as_deref(),
+                        &self.state_db,
                         auth_context,
                         &self.current_enrollment,
                         (connect_options, &mut self.connector_preparation),
@@ -302,6 +302,10 @@ impl RemoteControlWebsocket {
                             self.reconnect_attempt = 0;
                             info!(target: LOG_TARGET, "retrying app-server remote control websocket after auth changed");
                         }
+                        () = self.current_enrollment.enable_requested.notified() => {
+                            self.reconnect_attempt = 0;
+                            info!(target: LOG_TARGET, "retrying app-server remote control websocket after a new enable request");
+                        }
                         () = wait_for_policy_change(&mut self.policy_rx) => {
                             info!(target: LOG_TARGET, "retrying app-server remote control websocket after managed requirements changed");
                         }
@@ -388,7 +392,7 @@ fn build_remote_control_websocket_request(
 
 async fn connect_remote_control_websocket(
     remote_control_target: &RemoteControlTarget,
-    state_db: Option<&StateRuntime>,
+    state_db: &StateRuntime,
     mut auth_context: RemoteControlAuthContext<'_>,
     current_enrollment: &CurrentRemoteControlEnrollment,
     (connect_options, preparation): (RemoteControlConnectOptions<'_>, &mut ConnectorPreparation),

@@ -17,8 +17,11 @@ pub(super) struct ActiveConnection {
     pub(super) outstanding_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) initialized: Arc<AtomicBool>,
     pub(super) supports_openai_form_elicitation: bool,
-    experimental_api_enabled: bool,
+    /// Settled file bodies repeat whole files. Only a client in this process,
+    /// such as `exec --json`, gets them; they never go over a wire.
     pub(super) file_change_effects: bool,
+    /// Streamed command output would be filtered out and lost.
+    suppresses_command_output: bool,
     remote_control: bool,
     accepts_raw_results: bool,
     pub(super) delivery_failure: Arc<CancellationToken>,
@@ -27,7 +30,6 @@ pub(super) struct ActiveConnection {
 #[derive(Clone)]
 pub(super) struct DeliveryRoute {
     pub(super) initialized: Arc<AtomicBool>,
-    pub(super) experimental_api_enabled: bool,
     pub(super) failed: Arc<CancellationToken>,
     pub(super) remote_control: bool,
     /// The client gets the bytes of a result, and nothing on the way reads them.
@@ -52,7 +54,6 @@ impl ActiveConnection {
     pub(super) fn delivery_route(&self) -> DeliveryRoute {
         DeliveryRoute {
             initialized: Arc::clone(&self.initialized),
-            experimental_api_enabled: self.experimental_api_enabled,
             failed: Arc::clone(&self.delivery_failure),
             remote_control: self.remote_control,
             accepts_raw_results: self.accepts_raw_results,
@@ -76,14 +77,18 @@ impl OutgoingMessageSender {
         active.insert(
             connection_id,
             ActiveConnection {
-                outstanding: Arc::new(tokio::sync::Semaphore::new(64)),
+                // The byte budget below, not this count, bounds what a burst may hold.
+                outstanding: Arc::new(tokio::sync::Semaphore::new(256)),
                 outstanding_control: Arc::new(tokio::sync::Semaphore::new(8)),
                 // A maximum-size fs/writeFile request includes base64 expansion.
                 outstanding_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
                 initialized,
                 supports_openai_form_elicitation: false,
-                experimental_api_enabled: false,
-                file_change_effects: false,
+                suppresses_command_output: false,
+                file_change_effects: matches!(
+                    origin,
+                    codex_app_server_transport::ConnectionOrigin::InProcess
+                ),
                 remote_control: matches!(
                     origin,
                     codex_app_server_transport::ConnectionOrigin::RemoteControl
@@ -101,15 +106,22 @@ impl OutgoingMessageSender {
     pub async fn set_connection_capabilities(
         &self,
         connection_id: ConnectionId,
-        experimental_api_enabled: bool,
         supports_openai_form_elicitation: bool,
-        file_change_effects: bool,
+        suppresses_command_output: bool,
     ) {
         if let Some(connection) = self.active_connections.lock().await.get_mut(&connection_id) {
-            connection.experimental_api_enabled = experimental_api_enabled;
             connection.supports_openai_form_elicitation = supports_openai_form_elicitation;
-            connection.file_change_effects = file_change_effects;
+            connection.suppresses_command_output = suppresses_command_output;
         }
+    }
+
+    /// Whether the client opted out of `command/exec/outputDelta`.
+    pub async fn suppresses_command_output(&self, connection_id: ConnectionId) -> bool {
+        self.active_connections
+            .lock()
+            .await
+            .get(&connection_id)
+            .is_some_and(|connection| connection.suppresses_command_output)
     }
 
     pub async fn connection_is_remote_control(&self, connection_id: ConnectionId) -> bool {

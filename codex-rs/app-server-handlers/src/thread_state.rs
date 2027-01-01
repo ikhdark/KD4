@@ -86,7 +86,6 @@ pub(crate) struct ThreadState {
     // only that unfinished turn's metadata, never a second copy of its items.
     pending_turn_summaries: HashMap<String, TurnSummary>,
     pub(crate) listener_cancellation: Option<CancellationToken>,
-    pub(crate) experimental_raw_events: bool,
     pub(crate) listener_generation: u64,
     resume_history_seeded_generation: Option<u64>,
     last_thread_settings: Option<ThreadSettings>,

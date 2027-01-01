@@ -6,20 +6,14 @@ use ts_rs::TS;
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct RemoteControlEnableParams {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ephemeral: bool,
-}
+pub struct RemoteControlEnableParams {}
 
 pub type NullableRemoteControlEnableParams = Option<RemoteControlEnableParams>;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct RemoteControlDisableParams {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ephemeral: bool,
-}
+pub struct RemoteControlDisableParams {}
 
 pub type NullableRemoteControlDisableParams = Option<RemoteControlDisableParams>;
 
@@ -70,29 +64,13 @@ pub struct RemoteControlPairingStartResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
-pub struct RemoteControlPairingStatusParams {
-    #[ts(optional = nullable)]
-    pub pairing_code: Option<String>,
-    #[ts(optional = nullable)]
-    pub manual_pairing_code: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct RemoteControlPairingStatusResponse {
-    pub claimed: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
 pub struct RemoteControlClientsListParams {
-    pub environment_id: String,
+    /// Defaults to this server's own environment.
+    #[ts(optional = nullable)]
+    pub environment_id: Option<String>,
+    /// Only to go on after a response that had a `nextCursor`.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
-    #[ts(optional = nullable)]
-    pub limit: Option<u32>,
     #[ts(optional = nullable)]
     pub order: Option<RemoteControlClientsListOrder>,
 }
@@ -109,7 +87,9 @@ pub enum RemoteControlClientsListOrder {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct RemoteControlClientsListResponse {
+    /// Every paired device, however many pages the service keeps them on.
     pub data: Vec<RemoteControlClient>,
+    /// Set only for a list of thousands of devices.
     pub next_cursor: Option<String>,
 }
 

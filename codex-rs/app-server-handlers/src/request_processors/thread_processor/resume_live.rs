@@ -366,7 +366,7 @@ impl ThreadRequestProcessor {
                     thread_state.turn_index_history_generation(),
                 )
             };
-            let include_turns = !params.exclude_turns;
+            let include_turns = !params.excludes_turns();
             let history_items = if include_turns || !resume_history_is_seeded {
                 let history_source = self
                     .read_stored_thread_for_resume(

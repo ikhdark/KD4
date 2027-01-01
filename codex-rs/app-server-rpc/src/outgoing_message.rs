@@ -230,7 +230,6 @@ pub struct OutgoingMessageSender {
 pub struct ThreadScopedOutgoingMessageSender {
     outgoing: Arc<OutgoingMessageSender>,
     connection_ids: Arc<Vec<ConnectionId>>,
-    experimental_api_connection_ids: Arc<Vec<ConnectionId>>,
     thread_id: ThreadId,
 }
 
@@ -263,31 +262,14 @@ enum NotificationEnqueue {
 impl ThreadScopedOutgoingMessageSender {
     pub fn new(
         outgoing: Arc<OutgoingMessageSender>,
-        connection_ids: Vec<ConnectionId>,
-        thread_id: ThreadId,
-    ) -> Self {
-        Self::new_with_experimental_api_connections(
-            outgoing,
-            connection_ids.clone(),
-            connection_ids,
-            thread_id,
-        )
-    }
-
-    pub fn new_with_experimental_api_connections(
-        outgoing: Arc<OutgoingMessageSender>,
         mut connection_ids: Vec<ConnectionId>,
-        mut experimental_api_connection_ids: Vec<ConnectionId>,
         thread_id: ThreadId,
     ) -> Self {
         let mut seen = HashSet::new();
         connection_ids.retain(|id| seen.insert(*id));
-        seen.clear();
-        experimental_api_connection_ids.retain(|id| seen.insert(*id));
         Self {
             outgoing,
             connection_ids: Arc::new(connection_ids),
-            experimental_api_connection_ids: Arc::new(experimental_api_connection_ids),
             thread_id,
         }
     }

@@ -3,6 +3,7 @@
 use super::client_output::ClientOutputRecorder;
 use super::live_connections::LiveConnections;
 use crate::APP_SERVER_LOG_TARGET;
+use crate::transport::request_never_fits;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use codex_app_server_protocol_types::JSONRPCMessage;
@@ -36,15 +37,20 @@ impl LiveConnections {
                         // bounded rejection owner, including ID collision
                         // and delivery-failure handling, without stalling
                         // the shared dispatcher or canceling other turns.
+                        let error = if request_never_fits(&request) {
+                            codex_app_server_handlers::request_too_large()
+                        } else {
+                            overloaded_error(
+                                OverloadReason::TransportIngress,
+                                SERVER_OVERLOADED_RETRY,
+                            )
+                        };
                         self.initialize_notification_sender.send_unregistered_error(
                             ConnectionRequestId {
                                 connection_id,
                                 request_id: request.id,
                             },
-                            overloaded_error(
-                                OverloadReason::TransportIngress,
-                                SERVER_OVERLOADED_RETRY,
-                            ),
+                            error,
                         ).await;
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {

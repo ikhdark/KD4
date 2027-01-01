@@ -20,7 +20,6 @@ pub use transport::INGRESS_CAPACITY;
 pub use transport::MAX_CONTROL_REQUEST_BYTES;
 pub use transport::REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS;
 pub use transport::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
-pub use transport::REMOTE_CONTROL_WITHOUT_STATE_DB;
 pub use transport::REMOTE_PREVIEW_FIELD_BYTES;
 pub use transport::RemoteControlDisabledByRequirements;
 pub use transport::RemoteControlEnableError;

@@ -43,7 +43,7 @@ pub(super) fn thread_resume_params_from_config(
         approval_policy: Some(config.permissions.approval_policy.value().into()),
         permissions: permissions_selection_from_config(config),
         config: Some(thread_config_overrides_from_config(config)),
-        exclude_turns: true,
+        exclude_turns: Some(true),
         ..ThreadResumeParams::default()
     }
 }

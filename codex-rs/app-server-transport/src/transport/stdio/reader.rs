@@ -2,19 +2,24 @@ use super::LOG_TARGET;
 use super::StdioConnectionState;
 use super::StdioReaderEnd;
 use crate::transport::ControlReserveSender;
+use crate::transport::IngressFailure;
 use crate::transport::MalformedRpc;
 use crate::transport::TransportEvent;
 use crate::transport::count_ingress_message_bytes;
 use crate::transport::enqueue_incoming_message_with_admission;
+use crate::transport::enqueue_request_rejection;
 use crate::transport::inspect_malformed_rpc;
 use crate::transport::reject_malformed_rpc;
+use crate::transport::request_id_from_start;
 use crate::outgoing_message::QueuedOutgoingMessage;
+use codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE;
 use codex_app_server_protocol_types::InitializeParams;
+use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::JSONRPCRequest;
+use codex_app_server_protocol_types::RequestId;
 use serde::Deserialize;
 use std::io::BufRead;
-use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Result as IoResult;
 use std::sync::Arc;
@@ -27,8 +32,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
+use tracing::warn;
 
 // Bound allocation before JSON parsing and request-queue admission can run.
+// No request may be larger than 16 MiB anyway; the rest is room for replies.
 const MAX_STDIN_LINE_BYTES: usize = 32 * 1024 * 1024;
 const STDIN_READ_AHEAD: usize = 1;
 const STDIN_INLINE_JSON_BYTES: usize = 64 * 1024;
@@ -36,8 +43,17 @@ const STDIN_INLINE_JSON_BYTES: usize = 64 * 1024;
 // before spawning and keep the slot even if the awaiting connection cancels.
 static STDIN_JSON_JOBS: Semaphore = Semaphore::const_new(2);
 
+/// One newline-terminated piece of stdin. The next line is readable either way.
+enum StdinLine {
+    Text(String),
+    Unreadable {
+        request_id: Option<RequestId>,
+        problem: String,
+    },
+}
+
 pub(super) struct StdinLines {
-    receiver: mpsc::Receiver<IoResult<String>>,
+    receiver: mpsc::Receiver<IoResult<StdinLine>>,
     normal_eof: Arc<AtomicBool>,
 }
 
@@ -46,7 +62,7 @@ pub(super) fn spawn_stdin_line_reader() -> IoResult<StdinLines> {
     // Keep that read on a detached OS thread so closing the async receiver lets this transport and
     // its runtime finish even when the client deliberately leaves stdin open.
     // One queued line plus the native reader's current line bounds staging to
-    // two frames, rather than CHANNEL_CAPACITY potentially 32-MiB messages.
+    // two frames, rather than CHANNEL_CAPACITY potentially maximum-size messages.
     let (line_tx, line_rx) = mpsc::channel(STDIN_READ_AHEAD);
     let normal_eof = Arc::new(AtomicBool::new(false));
     let reader_eof = Arc::clone(&normal_eof);
@@ -64,7 +80,7 @@ pub(super) fn spawn_stdin_line_reader() -> IoResult<StdinLines> {
 
 fn read_stdin_lines(
     mut stdin: impl BufRead,
-    line_tx: mpsc::Sender<IoResult<String>>,
+    line_tx: mpsc::Sender<IoResult<StdinLine>>,
     normal_eof: &AtomicBool,
 ) {
     let mut complete_frames = true;
@@ -80,12 +96,23 @@ fn read_stdin_lines(
                 normal_eof.store(complete_frames, Ordering::Release);
                 break;
             }
-            Ok(length) if length > MAX_STDIN_LINE_BYTES => {
-                let _ = line_tx.blocking_send(Err(std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("stdin message exceeds the {MAX_STDIN_LINE_BYTES}-byte line limit"),
-                )));
-                break;
+            Ok(length) if length > MAX_STDIN_LINE_BYTES && bytes.last() != Some(&b'\n') => {
+                complete_frames = false;
+                let request_id = request_id_from_start(&bytes);
+                drop(bytes);
+                let line = match stdin.skip_until(b'\n') {
+                    Ok(_) => Ok(StdinLine::Unreadable {
+                        request_id,
+                        problem: format!(
+                            "Message exceeds the {MAX_STDIN_LINE_BYTES}-byte limit and was not read"
+                        ),
+                    }),
+                    Err(error) => Err(error),
+                };
+                let failed = line.is_err();
+                if line_tx.blocking_send(line).is_err() || failed {
+                    break;
+                }
             }
             Ok(_) => {
                 // Keep handling a final, unterminated line as before, but do
@@ -94,9 +121,17 @@ fn read_stdin_lines(
                 while matches!(bytes.last(), Some(b'\n' | b'\r')) {
                     bytes.pop();
                 }
-                let line = String::from_utf8(bytes)
-                    .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error));
-                if line_tx.blocking_send(line).is_err() {
+                let line = match String::from_utf8(bytes) {
+                    Ok(line) => StdinLine::Text(line),
+                    Err(error) => {
+                        complete_frames = false;
+                        StdinLine::Unreadable {
+                            problem: format!("Message is not valid UTF-8: {}", error.utf8_error()),
+                            request_id: request_id_from_start(error.as_bytes()),
+                        }
+                    }
+                };
+                if line_tx.blocking_send(Ok(line)).is_err() {
                     break;
                 }
             }
@@ -132,6 +167,36 @@ pub(super) fn spawn_stdio_reader(
             };
             match line {
                 Some(Ok(line)) => {
+                    let line = match line {
+                        StdinLine::Text(line) => line,
+                        StdinLine::Unreadable { .. } if discard_until_initialize => continue,
+                        StdinLine::Unreadable {
+                            request_id,
+                            problem,
+                        } => {
+                            faulted = true;
+                            warn!(target: LOG_TARGET, ?connection_id, "unreadable stdio line: {problem}");
+                            let rejected = match request_id {
+                                Some(request_id) => enqueue_request_rejection(
+                                    &transport_event_tx_for_reader,
+                                    connection_id,
+                                    request_id,
+                                    JSONRPCErrorError {
+                                        code: INVALID_REQUEST_ERROR_CODE,
+                                        message: problem,
+                                        data: None,
+                                    },
+                                ),
+                                None => Err(IngressFailure::InvalidFrame),
+                            };
+                            if let Err(failure) = rejected
+                                && state.ends_ingress(failure)
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     let prepared = tokio::select! {
                         biased;
                         _ = cancellation_for_reader.cancelled() => break,
@@ -172,11 +237,8 @@ pub(super) fn spawn_stdio_reader(
                                 connection_id,
                                 malformed,
                             ) {
-                                Ok(()) => continue,
-                                Err(failure) => {
-                                    error = state.end_ingress(failure);
-                                    break;
-                                }
+                                Err(failure) if state.ends_ingress(failure) => break,
+                                Ok(()) | Err(_) => continue,
                             }
                         }
                         Err(err) => {
@@ -205,10 +267,8 @@ pub(super) fn spawn_stdio_reader(
                             }
                         }
                         Ok(false) => {}
-                        Err(failure) => {
-                            error = state.end_ingress(failure);
-                            break;
-                        }
+                        Err(failure) if state.ends_ingress(failure) => break,
+                        Err(_) => {}
                     }
                 }
                 Some(Err(err)) => {
@@ -216,7 +276,6 @@ pub(super) fn spawn_stdio_reader(
                         err.kind(),
                         format!("failed reading stdin: {err}"),
                     ));
-                    // Invalid UTF-8 cannot supply a safely correlatable RPC ID.
                     state.transport_ended.store(true, Ordering::Release);
                     break;
                 }

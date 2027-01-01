@@ -32,12 +32,13 @@ use self::enrollment_state::RemoteControlEnrollmentState;
 use self::enrollment_state::RemoteControlLifecycle;
 use self::enrollment_state::RemoteControlServiceDeferred;
 use self::enrollment_state::publish_current_enrollment;
+use self::enrollment_state::transient_retry_delay;
+use self::enrollment_state::TRANSIENT_RETRY_STEP;
 use self::enrollment_state::same_remote_control_enrollment;
 
 pub use self::protocol::remote_control_user_agent;
 pub use self::segment::remote_control_response_size_error;
 pub use self::enrollment_state::remote_control_retry_details;
-pub use self::startup::REMOTE_CONTROL_WITHOUT_STATE_DB;
 pub use self::startup::start_remote_control;
 use self::protocol::normalize_remote_control_url;
 use super::CHANNEL_CAPACITY;
@@ -64,12 +65,15 @@ use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use tracing::warn;
 
 pub const REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS: &str =
     "remote control is disabled by managed requirements";
 
 const LOG_TARGET: &str = module_path!();
+
+// A queued disable waits for a running enable, so this stays short. A longer
+// wait that the service asks for is returned to the client.
+const TRANSIENT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub use delivery_observation::observe_remote_response;
 pub use delivery_observation::rpc_request_key_v1;
@@ -125,7 +129,7 @@ pub struct RemoteControlHandle {
     desired_state_rpc_lock: Arc<Semaphore>,
     desired_state_persistence_lock: Arc<Semaphore>,
     status_tx: Arc<watch::Sender<RemoteControlStatusChangedNotification>>,
-    state_db: Option<Arc<StateRuntime>>,
+    state_db: Arc<StateRuntime>,
     remote_control_url: String,
     current_enrollment: CurrentRemoteControlEnrollment,
     pairing_persistence_key: RemoteControlPairingPersistenceKey,
@@ -152,7 +156,7 @@ impl fmt::Display for RemoteControlUnavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "remote control worker or state database is unavailable"
+            "remote control worker is unavailable"
         )
     }
 }
@@ -210,6 +214,60 @@ impl RemoteControlHandle {
                     return Err(interrupted());
                 }
                 result
+            }
+        }
+    }
+
+    /// Repeats an operation whose failure passes by itself, such as a short
+    /// service error, so that nobody has to ask again. Every attempt makes its
+    /// own policy and identity checks. A disable retires `lifecycle`, and
+    /// another identity never inherits this request, so a later attempt cannot
+    /// undo the one or act for the other.
+    async fn retry_transient<T, F>(
+        &self,
+        lifecycle: Option<&RemoteControlLifecycle>,
+        mut attempt: impl FnMut() -> F,
+    ) -> io::Result<T>
+    where
+        F: std::future::Future<Output = io::Result<T>>,
+    {
+        let epoch = self.policy_auth_epoch()?;
+        let deadline = tokio::time::Instant::now() + TRANSIENT_RETRY_BUDGET;
+        let mut failures = 0;
+        loop {
+            let error = match attempt().await {
+                Err(error) => error,
+                result => return result,
+            };
+            failures += 1;
+            // A completed account id waits for its requirements decision, which
+            // the config owner is already fetching.
+            let policy_pending = error.kind() == io::ErrorKind::PermissionDenied
+                && self.policy_recheck_pending();
+            let delay = match transient_retry_delay(&error, failures) {
+                Some(delay) => delay,
+                None if policy_pending => TRANSIENT_RETRY_STEP,
+                None => return Err(error),
+            };
+            if tokio::time::Instant::now() + delay > deadline {
+                return Err(error);
+            }
+            tokio::select! {
+                biased;
+                _ = async {
+                    match lifecycle {
+                        Some(lifecycle) => lifecycle.retirement_wake.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => return Err(error),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let same_identity = self
+                .auth_manager
+                .with_policy_identity(|identity| identity.includes(epoch))
+                .unwrap_or(false);
+            if !same_identity || lifecycle.is_some_and(RemoteControlLifecycle::is_retired) {
+                return Err(error);
             }
         }
     }
@@ -345,29 +403,12 @@ impl RemoteControlHandle {
         }
     }
 
-    pub fn enable_ephemeral(
-        &self,
-    ) -> Result<RemoteControlStatusChangedNotification, RemoteControlEnableError> {
-        self.auth_manager
-            .with_policy_identity(|identity| {
-                let _lifecycle_commit = self.current_enrollment.lifecycle.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.enable_with_preference_at_identity(identity, /*persistence_preference*/ None)
-            })
-            .map_err(|_| {
-                RemoteControlEnableError::DisabledByRequirements(
-                    RemoteControlDisabledByRequirements,
-                )
-            })?
-    }
-
     // The caller must retain with_policy_identity's auth guard through this commit.
     // Durable enable acquires auth before lifecycle, matching policy denial, and
     // must not re-enter AuthManager while holding the lifecycle commit guard.
-    fn enable_with_preference_at_identity(
+    fn enable_at_identity(
         &self,
         identity: PolicyIdentity,
-        persistence_preference: Option<bool>,
     ) -> Result<RemoteControlStatusChangedNotification, RemoteControlEnableError> {
         // Holding the decision orders a concurrent denial before or after this enable.
         let decision = self.policy.borrow();
@@ -380,29 +421,10 @@ impl RemoteControlHandle {
         if self.worker_stopped.is_cancelled() {
             return Err(RemoteControlEnableError::Unavailable(RemoteControlUnavailable));
         }
-        if self.state_db.is_none() {
-            warn!(
-                "remote control cannot be enabled because sqlite state db is unavailable"
-            );
-            return Err(RemoteControlEnableError::Unavailable(
-                RemoteControlUnavailable,
-            ));
-        }
 
-        let mut effective_persistence_preference = persistence_preference;
         let desired_state_changed = self.desired_state_tx.send_if_modified(|state| {
-            if effective_persistence_preference.is_none()
-                && matches!(
-                    *state,
-                    RemoteControlDesiredState::Enabled {
-                        persistence_preference: Some(true)
-                    }
-                )
-            {
-                effective_persistence_preference = Some(true);
-            }
             let next_state = RemoteControlDesiredState::Enabled {
-                persistence_preference: effective_persistence_preference,
+                persistence_preference: Some(true),
             };
             let changed = *state != next_state;
             *state = next_state;
@@ -412,7 +434,6 @@ impl RemoteControlHandle {
         let status = self.status();
         info!(
             desired_state_changed,
-            ?effective_persistence_preference,
             current_status = ?status.status,
             environment_id = ?status.environment_id,
             installation_id = %status.installation_id,
@@ -433,6 +454,8 @@ impl RemoteControlHandle {
         if self.worker_stopped.is_cancelled() {
             return Err(RemoteControlEnableError::Unavailable(RemoteControlUnavailable));
         }
+        // The state may not have changed, yet the user wants a connection now.
+        self.current_enrollment.enable_requested.notify_waiters();
         Ok(self.status())
     }
 
@@ -493,10 +516,6 @@ impl RemoteControlHandle {
         Ok(disabled)
     }
 
-    pub async fn disable_ephemeral(&self) -> RemoteControlStatusChangedNotification {
-        self.transition_disabled()
-    }
-
     fn transition_disabled(&self) -> RemoteControlStatusChangedNotification {
         self.current_enrollment
             .retire_lifecycle_if(|| true, || self.publish_disabled())
@@ -504,10 +523,17 @@ impl RemoteControlHandle {
     }
 
     fn publish_disabled(&self) -> RemoteControlStatusChangedNotification {
+        self.publish_stopped(|_| RemoteControlDesiredState::Disabled)
+    }
+
+    fn publish_stopped(
+        &self,
+        next: impl FnOnce(RemoteControlDesiredState) -> RemoteControlDesiredState,
+    ) -> RemoteControlStatusChangedNotification {
         let desired_state_changed = self.desired_state_tx.send_if_modified(|state| {
-            let changed = *state != RemoteControlDesiredState::Disabled;
-            *state = RemoteControlDesiredState::Disabled;
-            changed
+            let previous = *state;
+            *state = next(previous);
+            *state != previous
         });
         let status = self.status();
         info!(
@@ -528,10 +554,7 @@ impl RemoteControlHandle {
         transition: OwnedSemaphorePermit,
         persistence: OwnedSemaphorePermit,
     ) -> io::Result<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-        let state_db = self
-            .state_db
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, RemoteControlUnavailable))?;
+        let state_db = self.state_db.clone();
         let remote_control_target = normalize_remote_control_url(&self.remote_control_url)?;
         let app_server_client_name = self.pairing_persistence_key(app_server_client_name)?;
         let account_id = account_id.to_string();
@@ -565,16 +588,18 @@ impl RemoteControlHandle {
         &self,
         params: RemoteControlClientsListParams,
     ) -> io::Result<RemoteControlClientsListResponse> {
-        self.run_with_policy(async {
-            self.ensure_remote_control_allowed_io()?;
-            clients::list_remote_control_clients_with_pool(
-                &self.http_clients,
-                &self.current_enrollment,
-                &self.remote_control_url,
-                &self.auth_manager,
-                params,
-            )
-            .await
+        self.retry_transient(None, || {
+            self.run_with_policy(async {
+                self.ensure_remote_control_allowed_io()?;
+                clients::list_remote_control_clients_with_pool(
+                    &self.http_clients,
+                    &self.current_enrollment,
+                    &self.remote_control_url,
+                    &self.auth_manager,
+                    &params,
+                )
+                .await
+            })
         })
         .await
     }

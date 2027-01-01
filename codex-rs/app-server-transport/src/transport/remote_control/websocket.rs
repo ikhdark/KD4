@@ -86,7 +86,7 @@ pub(crate) struct RemoteControlWebsocket {
     installation_id: String,
     server_name: String,
     remote_control_target: Option<RemoteControlTarget>,
-    state_db: Option<Arc<StateRuntime>>,
+    state_db: Arc<StateRuntime>,
     auth_manager: Arc<AuthManager>,
     status_publisher: RemoteControlStatusPublisher,
     shutdown_token: CancellationToken,
@@ -167,7 +167,7 @@ pub(super) struct RemoteControlConnectOptions<'a> {
 impl RemoteControlWebsocket {
     pub(crate) fn new(
         config: RemoteControlWebsocketConfig,
-        state_db: Option<Arc<StateRuntime>>,
+        state_db: Arc<StateRuntime>,
         auth_manager: Arc<AuthManager>,
         channels: RemoteControlChannels,
         shutdown_token: CancellationToken,

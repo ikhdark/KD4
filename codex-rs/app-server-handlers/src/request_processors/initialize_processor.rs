@@ -104,20 +104,17 @@ impl InitializeRequestProcessor {
             .map_err(|error| super::internal_error(format!("failed to load initialize configuration: {error}")))?;
         let analytics_initialize_params = params.clone();
         let capabilities = params.capabilities.unwrap_or_default();
-        let experimental_api_enabled = capabilities.experimental_api;
         let request_attestation = capabilities.request_attestation;
         let supports_openai_form_elicitation = capabilities.mcp_server_openai_form_elicitation;
-        let file_change_effects = capabilities.file_change_effects;
         let opt_out_notification_methods = capabilities
             .opt_out_notification_methods
             .unwrap_or_default();
-        let thread_settings_update_correlation = experimental_api_enabled
-            && !opt_out_notification_methods.iter().any(|method| {
-                matches!(
-                    method.as_str(),
-                    "thread/settings/updated" | "thread/settings/updateRejected"
-                )
-            });
+        let thread_settings_update_correlation = !opt_out_notification_methods.iter().any(|method| {
+            matches!(
+                method.as_str(),
+                "thread/settings/updated" | "thread/settings/updateRejected"
+            )
+        });
         let ClientInfo {
             name,
             title: _title,
@@ -139,9 +136,10 @@ impl InitializeRequestProcessor {
         self.outgoing
             .set_connection_capabilities(
                 connection_id,
-                experimental_api_enabled,
                 supports_openai_form_elicitation,
-                file_change_effects,
+                opt_out_notification_methods
+                    .iter()
+                    .any(|method| method == "command/exec/outputDelta"),
             )
             .await;
         let unknown_opt_out_positions: Vec<_> = opt_out_notification_methods
@@ -156,7 +154,6 @@ impl InitializeRequestProcessor {
             .collect();
         if session
             .initialize(InitializedConnectionSessionState {
-                experimental_api_enabled,
                 opted_out_notification_methods: opt_out_notification_methods.into_iter().collect(),
                 app_server_client_name: name.clone(),
                 client_version: version,
@@ -290,7 +287,12 @@ impl InitializeRequestProcessor {
         &self,
         connection_id: ConnectionId,
     ) {
-        for notification in self.initialize_notifications() {
+        let mut notifications = self.initialize_notifications();
+        // A phone cannot restart the desktop.
+        if !self.outgoing.connection_is_remote_control(connection_id).await {
+            notifications.extend(crate::runtime_provenance::published_binary_notices());
+        }
+        for notification in notifications {
             self.outgoing
                 .send_server_notification_to_connections(&[connection_id], notification)
                 .await;

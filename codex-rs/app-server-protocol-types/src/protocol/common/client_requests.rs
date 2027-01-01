@@ -32,9 +32,9 @@ pub use desktop_compat::unsupported_fields;
 use desktop_compat::normalize_desktop_params;
 
 mod desktop_compat;
-mod experimental_output;
 #[macro_use]
 mod macros;
+mod raw_result;
 mod request_lanes;
 
 /// Decode failures after the wire envelope has already been validated.
@@ -427,11 +427,6 @@ client_request_definitions! {
         serialization: None,
         response: v2::ModelListResponse,
     },
-    ModelProviderCapabilitiesRead => "modelProvider/capabilities/read" {
-        params: v2::ModelProviderCapabilitiesReadParams,
-        serialization: None,
-        response: v2::ModelProviderCapabilitiesReadResponse,
-    },
     ExperimentalFeatureList => "experimentalFeature/list" {
         params: v2::ExperimentalFeatureListParams,
         serialization: global_shared_read("config"),
@@ -470,12 +465,6 @@ client_request_definitions! {
         params: v2::RemoteControlPairingStartParams,
         serialization: global("remote-control-pairing"),
         response: v2::RemoteControlPairingStartResponse,
-    },
-    #[experimental("remoteControl/pairing/status")]
-    RemoteControlPairingStatus => "remoteControl/pairing/status" {
-        params: v2::RemoteControlPairingStatusParams,
-        serialization: global_shared_read("remote-control-pairing"),
-        response: v2::RemoteControlPairingStatusResponse,
     },
     #[experimental("remoteControl/client/list")]
     RemoteControlClientsList => "remoteControl/client/list" {
@@ -547,12 +536,6 @@ client_request_definitions! {
         params: v2::ConsumeAccountRateLimitResetCreditParams,
         serialization: global("account-auth"),
         response: v2::ConsumeAccountRateLimitResetCreditResponse,
-    },
-
-    GetAccountTokenUsage => "account/usage/read" {
-        params: #[ts(optional, type = "null | Record<string, never>")] #[schemars(default, schema_with = "crate::schema_support::no_params_schema")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
-        serialization: None,
-        response: v2::GetAccountTokenUsageResponse,
     },
 
     /// Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.
@@ -632,11 +615,6 @@ client_request_definitions! {
         response: v2::GetAccountResponse,
     },
 
-    GetConversationSummary => "getConversationSummary" {
-        params: v1::GetConversationSummaryParams,
-        serialization: None,
-        response: v1::GetConversationSummaryResponse,
-    },
     GitDiffToRemote => "gitDiffToRemote" {
         params: v1::GitDiffToRemoteParams,
         serialization: None,

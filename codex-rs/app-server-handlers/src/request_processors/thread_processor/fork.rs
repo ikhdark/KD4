@@ -63,6 +63,7 @@ impl ThreadRequestProcessor {
             thread_source,
             exclude_turns,
         } = params;
+        let exclude_turns = exclude_turns.unwrap_or(true);
         let include_turns = !exclude_turns;
         let parsed_thread_id = ParsedThreadId::parse(&thread_id);
         let mut source_thread = self
@@ -311,7 +312,7 @@ impl ThreadRequestProcessor {
         thread.session_id = session_configured.session_id.to_string();
 
         match self
-            .ensure_conversation_listener(thread_id, request_id.connection_id, false)
+            .ensure_conversation_listener(thread_id, request_id.connection_id)
             .await
         {
             Ok(EnsureConversationListenerResult::Attached) => {}

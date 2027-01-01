@@ -15,10 +15,12 @@ use super::ClientResponsePayload;
 use super::CodexAuth;
 use super::Config;
 use super::ConfigManager;
+use super::ConnectionId;
 use super::HashMap;
 use super::HashSet;
 use super::JSONRPCErrorError;
 use super::MarketplaceError;
+use super::OutgoingMessageSender;
 use super::Path;
 use super::PluginDetail;
 use super::PluginReadParams;
@@ -29,6 +31,7 @@ use super::PluginSource;
 use super::PluginSummary;
 use super::RemotePluginServiceConfig;
 use super::Result;
+use super::ServerNotification;
 use super::ThreadManager;
 use super::connectors;
 use super::load_latest_config;
@@ -38,6 +41,7 @@ use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use codex_app_server_protocol_types::MarketplaceLoadErrorInfo;
 use codex_app_server_protocol_types::PluginAvailability;
+use codex_app_server_protocol_types::WarningNotification;
 use codex_core_plugins::PluginMarketplaceScope;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_plugin::PluginId;
@@ -68,6 +72,9 @@ pub(crate) struct PluginRequestProcessor {
     analytics_events_client: AnalyticsEventsClient,
     config_manager: ConfigManager,
     workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
+    outgoing: Arc<OutgoingMessageSender>,
+    /// The load problems that were last shown for each plugin.
+    shown_capability_warnings: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
 }
 
 async fn hydrate_remote_plugin_local_versions(
@@ -113,6 +120,7 @@ impl PluginRequestProcessor {
         analytics_events_client: AnalyticsEventsClient,
         config_manager: ConfigManager,
         workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
+        outgoing: Arc<OutgoingMessageSender>,
     ) -> Self {
         Self {
             auth_manager,
@@ -120,16 +128,49 @@ impl PluginRequestProcessor {
             analytics_events_client,
             config_manager,
             workspace_settings_cache,
+            outgoing,
+            shown_capability_warnings: Arc::default(),
         }
     }
 
     pub(crate) async fn plugin_read(
         &self,
+        connection_id: ConnectionId,
         params: PluginReadParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.plugin_read_response(params)
-            .await
-            .map(|response| Some(response.into()))
+        let response = self.plugin_read_response(params).await?;
+        self.show_capability_warnings(connection_id, &response).await;
+        Ok(Some(response.into()))
+    }
+
+    /// A plugin page only shows a shorter list when hooks, apps or MCP entries
+    /// did not load. Say it once, and again when the problems change.
+    async fn show_capability_warnings(&self, connection_id: ConnectionId, response: &PluginReadResponse) {
+        let warnings = response.capability_warnings.clone().unwrap_or_default();
+        let plugin = &response.plugin.summary;
+        let changed = {
+            let mut shown = self
+                .shown_capability_warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shown.insert(plugin.id.clone(), warnings.clone()).unwrap_or_default() != warnings
+        };
+        if warnings.is_empty() || !changed {
+            return;
+        }
+        self.outgoing
+            .send_server_notification_to_connections(
+                &[connection_id],
+                ServerNotification::Warning(WarningNotification {
+                    thread_id: None,
+                    message: format!(
+                        "Parts of the plugin {} did not load: {}",
+                        plugin.name,
+                        warnings.join("; ")
+                    ),
+                }),
+            )
+            .await;
     }
 
     pub(crate) fn effective_plugins_changed_callback(&self) -> Arc<dyn Fn() + Send + Sync> {

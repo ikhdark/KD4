@@ -85,6 +85,10 @@ impl AppServerTransport {
         }
 
         if let Some(socket_addr) = listen_url.strip_prefix("ws://") {
+            let socket_addr = match socket_addr.strip_prefix("localhost:") {
+                Some(port) => format!("127.0.0.1:{port}"),
+                None => socket_addr.to_string(),
+            };
             let bind_address = socket_addr.parse::<SocketAddr>().map_err(|_| {
                 AppServerTransportParseError::InvalidWebSocketListenUrl(listen_url.to_string())
             })?;

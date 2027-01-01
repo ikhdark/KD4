@@ -353,7 +353,7 @@ async fn run_main_owned(
             installation_id: installation_id.clone(),
             policy: remote_control.policy,
         },
-        Some(state_db.clone()),
+        state_db.clone(),
         auth_manager.clone(),
         transport_event_tx.clone(),
         transport_shutdown_token.clone(),

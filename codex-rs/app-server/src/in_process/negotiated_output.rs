@@ -17,7 +17,6 @@ use tracing::warn;
 #[derive(Clone)]
 pub(super) struct NegotiatedOutput {
     pub(super) initialized: Arc<AtomicBool>,
-    experimental_api_enabled: Arc<AtomicBool>,
     opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
 }
 
@@ -25,7 +24,6 @@ impl NegotiatedOutput {
     pub(super) fn new() -> Self {
         Self {
             initialized: Arc::new(AtomicBool::new(false)),
-            experimental_api_enabled: Arc::new(AtomicBool::new(false)),
             opted_out_notification_methods: Arc::default(),
         }
     }
@@ -38,7 +36,6 @@ impl NegotiatedOutput {
         OutboundConnectionState::new(
             writer_tx,
             Arc::clone(&self.initialized),
-            Arc::clone(&self.experimental_api_enabled),
             Arc::clone(&self.opted_out_notification_methods),
             Some(delivery_failure.clone()),
             delivery_failure.clone(),
@@ -49,7 +46,6 @@ impl NegotiatedOutput {
     pub(super) fn adopt(&self, session: &ConnectionSessionState) {
         if !apply_session_capabilities(
             session,
-            &self.experimental_api_enabled,
             &self.opted_out_notification_methods,
         ) {
             warn!(target: TRACE_TARGET, "{OPTED_OUT_NOT_UPDATED}");

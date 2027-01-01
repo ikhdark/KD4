@@ -69,13 +69,11 @@ impl ThreadRequestProcessor {
         &self,
         conversation_id: ThreadId,
         connection_id: ConnectionId,
-        raw_events_enabled: bool,
     ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
         crate::request_processors::thread_lifecycle::ensure_conversation_listener(
             self.listener_task_context(),
             conversation_id,
             connection_id,
-            raw_events_enabled,
         )
         .await
     }
@@ -85,7 +83,6 @@ impl ThreadRequestProcessor {
         conversation_id: ThreadId,
         conversation: Arc<CodexThread>,
         connection_id: ConnectionId,
-        raw_events_enabled: bool,
         kind: SubscriptionKind,
     ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
         crate::request_processors::thread_lifecycle::ensure_conversation_listener_for_instance(
@@ -93,7 +90,6 @@ impl ThreadRequestProcessor {
             conversation_id,
             conversation,
             connection_id,
-            raw_events_enabled,
             kind,
         )
         .await
@@ -276,16 +272,6 @@ impl ThreadRequestProcessor {
                     .await;
             }
         }
-        let raw_events_enabled = if let Some(parent_thread_id) = config_snapshot.parent_thread_id {
-            self.thread_state_manager
-                .thread_state(parent_thread_id)
-                .await
-                .lock()
-                .await
-                .experimental_raw_events
-        } else {
-            false
-        };
 
         for connection_id in connection_ids {
             log_listener_attach_result(
@@ -293,7 +279,6 @@ impl ThreadRequestProcessor {
                     thread_id,
                     Arc::clone(&thread),
                     *connection_id,
-                    raw_events_enabled,
                     kind,
                 )
                 .await,

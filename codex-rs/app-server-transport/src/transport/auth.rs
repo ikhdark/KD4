@@ -26,7 +26,7 @@ const INVALID_AUTHORIZATION_HEADER_MESSAGE: &str = "invalid authorization header
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 pub struct AppServerWebsocketAuthArgs {
-    /// Websocket auth mode for non-loopback listeners.
+    /// Websocket auth mode for non-loopback listeners. The given secret decides it when omitted.
     #[arg(long = "ws-auth", value_name = "MODE", value_enum)]
     pub ws_auth: Option<WebsocketAuthCliMode>,
 
@@ -168,7 +168,17 @@ impl AppServerWebsocketAuthArgs {
                 .transpose()
         };
 
-        let config = match self.ws_auth {
+        // Each secret belongs to one mode, so naming the secret is enough.
+        let mode = self.ws_auth.or({
+            if self.ws_token_file.is_some() || self.ws_token_sha256.is_some() {
+                Some(WebsocketAuthCliMode::CapabilityToken)
+            } else if self.ws_shared_secret_file.is_some() {
+                Some(WebsocketAuthCliMode::SignedBearerToken)
+            } else {
+                None
+            }
+        });
+        let config = match mode {
             Some(WebsocketAuthCliMode::CapabilityToken) => {
                 if self.ws_shared_secret_file.is_some()
                     || self.ws_issuer.is_some()
@@ -225,15 +235,12 @@ impl AppServerWebsocketAuthArgs {
                 })
             }
             None => {
-                if self.ws_token_file.is_some()
-                    || self.ws_token_sha256.is_some()
-                    || self.ws_shared_secret_file.is_some()
-                    || self.ws_issuer.is_some()
+                if self.ws_issuer.is_some()
                     || self.ws_audience.is_some()
                     || self.ws_max_clock_skew_seconds.is_some()
                 {
                     anyhow::bail!(
-                        "websocket auth flags require `--ws-auth capability-token` or `--ws-auth signed-bearer-token`"
+                        "`--ws-issuer`, `--ws-audience`, and `--ws-max-clock-skew-seconds` require `--ws-shared-secret-file`"
                     );
                 }
                 None

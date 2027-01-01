@@ -33,10 +33,21 @@ pub fn remote_control_response_size_error(
     if let ResponseBody::Parsed(result) = &mut response.result {
         super::super::preview::response(result);
     }
-    (crate::transport::serialized_request_bytes_up_to(
-        response,
-        REMOTE_CONTROL_REASSEMBLED_MAX_BYTES,
-    ) > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES)
+    let too_large = |response: &crate::outgoing_message::OutgoingResponse| {
+        crate::transport::serialized_request_bytes_up_to(
+            response,
+            REMOTE_CONTROL_REASSEMBLED_MAX_BYTES,
+        ) > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES
+    };
+    // The first page with its cursor reaches every turn that the full list holds.
+    if too_large(response)
+        && let ResponseBody::Parsed(result) = &mut response.result
+        && result.get("initialTurnsPage").is_some_and(|page| !page.is_null())
+        && let Some(turns) = result.pointer_mut("/thread/turns")
+    {
+        *turns = serde_json::Value::Array(Vec::new());
+    }
+    too_large(response)
         .then(|| codex_app_server_protocol_types::JSONRPCErrorError {
             code: codex_app_server_protocol_types::INTERNAL_ERROR_CODE,
             message: "Response exceeds the Remote message size limit; request paginated history with thread/turns/list or thread/items/list, or resume with excludeTurns=true.".to_string(),

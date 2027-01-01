@@ -5,7 +5,6 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use codex_app_server_protocol_types::ExperimentalApi;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_app_server_transport::OutgoingMessage;
 use tracing::warn;
@@ -46,13 +45,9 @@ impl OutboundNotificationOptOuts {
 #[must_use]
 pub(crate) fn apply_session_capabilities(
     session: &ConnectionSessionState,
-    experimental_api_enabled: &AtomicBool,
     opted_out_notification_methods: &OutboundNotificationOptOuts,
 ) -> bool {
-    let opt_outs_updated =
-        opted_out_notification_methods.replace(session.opted_out_notification_methods());
-    experimental_api_enabled.store(session.experimental_api_enabled(), Ordering::Release);
-    opt_outs_updated
+    opted_out_notification_methods.replace(session.opted_out_notification_methods())
 }
 
 pub(super) fn should_skip_notification_for_connection(
@@ -60,24 +55,17 @@ pub(super) fn should_skip_notification_for_connection(
     message: &OutgoingMessage,
 ) -> bool {
     should_skip_notification(
-        &connection_state.experimental_api_enabled,
         &connection_state.opted_out_notification_methods,
         message,
     )
 }
 
 pub(super) fn should_skip_notification(
-    experimental_api_enabled: &AtomicBool,
     opted_out_notification_methods: &OutboundNotificationOptOuts,
     message: &OutgoingMessage,
 ) -> bool {
     match message {
         OutgoingMessage::AppServerNotification(notification) => {
-            if notification.experimental_reason().is_some()
-                && !experimental_api_enabled.load(Ordering::Acquire)
-            {
-                return true;
-            }
             // The common case is an empty set. Check its lock-free summary before taking the
             // lock or rendering the method name, which allocates for every stream delta.
             if !opted_out_notification_methods.has_any() {

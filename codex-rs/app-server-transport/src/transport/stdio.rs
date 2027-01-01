@@ -164,7 +164,8 @@ async fn open_stdio_connection<T>(
 /// Reattachment state shared by the two halves of one stdio connection.
 struct StdioConnectionState {
     connection_id: ConnectionId,
-    ingress_saturated: AtomicBool,
+    // A message was lost because the queue was full or the line was unreadable.
+    ingress_incomplete: AtomicBool,
     // The peer or the processor is gone, or a frame failed; the pipes are not reused.
     transport_ended: AtomicBool,
 }
@@ -177,28 +178,38 @@ impl StdioConnectionState {
             .insert(connection_id, false);
         Self {
             connection_id,
-            ingress_saturated: AtomicBool::new(false),
+            ingress_incomplete: AtomicBool::new(false),
             transport_ended: AtomicBool::new(false),
         }
     }
 
-    fn end_ingress(&self, failure: IngressFailure) -> Option<std::io::Error> {
+    /// Whether this connection stops reading. One message that nobody can be
+    /// answered for must not end the running turns: a client that can start over
+    /// on these pipes does so, because it may wait for that message, and for any
+    /// other client only this line is lost.
+    fn ends_ingress(&self, failure: IngressFailure) -> bool {
         match failure {
-            IngressFailure::Saturated => self.ingress_saturated.store(true, Ordering::Release),
             IngressFailure::Closed => self.transport_ended.store(true, Ordering::Release),
-            IngressFailure::InvalidFrame => {
-                self.transport_ended.store(true, Ordering::Release);
-                return Some(std::io::Error::new(
-                    ErrorKind::InvalidData,
-                    "malformed stdio RPC frame could not be matched to a request",
-                ));
+            IngressFailure::Saturated => self.ingress_incomplete.store(true, Ordering::Release),
+            IngressFailure::InvalidFrame if self.can_reattach() => {
+                self.ingress_incomplete.store(true, Ordering::Release);
             }
+            IngressFailure::InvalidFrame => return false,
         }
-        None
+        true
+    }
+
+    fn can_reattach(&self) -> bool {
+        STDIO_REATTACH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.connection_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn overload_reason(&self) -> Option<StdioConnectionRetiredReason> {
-        if self.ingress_saturated.load(Ordering::Acquire) {
+        if self.ingress_incomplete.load(Ordering::Acquire) {
             Some(StdioConnectionRetiredReason::IngressSaturation)
         } else if OUTPUT_RETIRED_CONNECTION.load(Ordering::Acquire) == self.connection_id.0 {
             Some(StdioConnectionRetiredReason::OutputBacklog)
@@ -211,14 +222,7 @@ impl StdioConnectionState {
         if self.transport_ended.load(Ordering::Acquire) {
             return None;
         }
-        let reason = self.overload_reason()?;
-        STDIO_REATTACH
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&self.connection_id)
-            .copied()
-            .unwrap_or_default()
-            .then_some(reason)
+        self.overload_reason().filter(|_| self.can_reattach())
     }
 }
 

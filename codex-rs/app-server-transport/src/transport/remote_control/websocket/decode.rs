@@ -1,6 +1,8 @@
 use super::observe_socket;
 use crate::transport::remote_control::protocol::ClientEnvelope;
 use crate::transport::remote_control::protocol::ClientEvent;
+use crate::transport::remote_control::protocol::ClientId;
+use crate::transport::remote_control::protocol::StreamId;
 use crate::transport::remote_control::segment::CompletedClientSegment;
 use crate::transport::remote_control::segment::client_routing_fits;
 use codex_app_server_protocol_types::JSONRPCMessage;
@@ -24,6 +26,54 @@ pub(super) fn count_client_message(envelope: &ClientEnvelope) -> Option<usize> {
         ClientEvent::ClientMessage { message } => Some(crate::transport::count_ingress_message_bytes(message)),
         _ => None,
     }
+}
+
+/// A message that cannot be used but names its request still gets an answer.
+fn invalid_message(payload: &[u8]) -> Option<ClientEvent> {
+    let request_id = match std::str::from_utf8(payload) {
+        Ok(payload) => {
+            let error = serde_json::from_str::<JSONRPCMessage>(payload).err()?;
+            crate::transport::inspect_malformed_rpc(payload, &error).request_id
+        }
+        Err(_) => crate::transport::request_id_from_start(payload),
+    }?;
+    Some(ClientEvent::InvalidMessage {
+        request_id,
+        problem: crate::transport::INVALID_REQUEST_ENVELOPE.to_string(),
+    })
+}
+
+pub(super) fn decode_client_message(payload: &[u8]) -> serde_json::Result<ClientEvent> {
+    serde_json::from_slice(payload)
+        .map(|message| ClientEvent::ClientMessage { message })
+        .or_else(|error| invalid_message(payload).ok_or(error))
+}
+
+pub(super) fn decode_client_envelope(text: &str) -> serde_json::Result<ClientEnvelope> {
+    #[derive(serde::Deserialize)]
+    struct UnusableMessage<'a> {
+        client_id: ClientId,
+        stream_id: Option<StreamId>,
+        seq_id: Option<u64>,
+        cursor: Option<String>,
+        #[serde(borrow)]
+        message: &'a serde_json::value::RawValue,
+    }
+
+    serde_json::from_str(text).or_else(|error| {
+        serde_json::from_str::<UnusableMessage<'_>>(text)
+            .ok()
+            .and_then(|envelope| {
+                Some(ClientEnvelope {
+                    event: invalid_message(envelope.message.get().as_bytes())?,
+                    client_id: envelope.client_id,
+                    stream_id: envelope.stream_id,
+                    seq_id: envelope.seq_id,
+                    cursor: envelope.cursor,
+                })
+            })
+            .ok_or(error)
+    })
 }
 
 pub(super) enum InboundDecodeInput {
@@ -59,7 +109,7 @@ impl InboundDecodePayload {
 
 enum InboundDecodedPayload {
     Direct(serde_json::Result<ClientEnvelope>),
-    Reassembled(serde_json::Result<JSONRPCMessage>),
+    Reassembled(serde_json::Result<ClientEvent>),
 }
 
 struct DecodedInbound {
@@ -170,12 +220,12 @@ impl InboundDecode {
                     let started_ns = codex_protocol::timing::process_monotonic_ns();
                     let (decoded, event, success) = match worker_payload {
                         InboundDecodePayload::Direct(text) => {
-                            let result = serde_json::from_str(&text);
+                            let result = decode_client_envelope(&text);
                             let success = result.is_ok();
                             (InboundDecodedPayload::Direct(result), "mobile_direct_decode_finished", success)
                         }
                         InboundDecodePayload::Reassembled(raw) => {
-                            let result = serde_json::from_slice(&raw);
+                            let result = decode_client_message(&raw);
                             let success = result.is_ok();
                             (InboundDecodedPayload::Reassembled(result), "mobile_reassembled_decode_finished", success)
                         }
@@ -191,7 +241,7 @@ impl InboundDecode {
                         {
                             count_client_message(envelope)
                         }
-                        InboundDecodedPayload::Reassembled(Ok(message)) =>
+                        InboundDecodedPayload::Reassembled(Ok(ClientEvent::ClientMessage { message })) =>
                             Some(crate::transport::count_ingress_message_bytes(message)),
                         _ => None,
                     };
@@ -208,7 +258,7 @@ impl InboundDecode {
             let (envelope, completed) = match (payload, reassembled) {
                 (InboundDecodedPayload::Direct(envelope), None) => (envelope, None),
                 (InboundDecodedPayload::Reassembled(decoded), Some((envelope, completed))) => (
-                    decoded.map(|message| ClientEnvelope { event: ClientEvent::ClientMessage { message }, ..*envelope }),
+                    decoded.map(|event| ClientEnvelope { event, ..*envelope }),
                     Some(completed),
                 ),
                 _ => return Err(io::Error::other("remote control decode result did not match its input")),

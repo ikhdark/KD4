@@ -68,18 +68,14 @@ pub struct ExperimentalFeatureListResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ExperimentalFeatureEnablementSetParams {
-    /// Process-wide runtime feature enablement keyed by canonical feature name.
-    ///
-    /// Only `auth_elicitation` is currently supported. Other keys are ignored.
-    /// Omitted features are left unchanged.
-    /// Send an empty map for a no-op.
+    /// Ignored: only the configuration and managed requirements decide features.
     pub enablement: BTreeMap<String, bool>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ExperimentalFeatureEnablementSetResponse {
-    /// Feature enablement entries updated by this request.
+    /// Always empty.
     pub enablement: BTreeMap<String, bool>,
 }

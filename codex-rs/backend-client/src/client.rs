@@ -15,7 +15,6 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 
 mod accounts;
-pub(crate) mod profile;
 mod rate_limit_resets;
 mod rate_limits;
 mod request_error;

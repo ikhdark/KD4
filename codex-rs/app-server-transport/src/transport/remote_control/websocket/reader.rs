@@ -9,6 +9,8 @@ use super::decode::InboundDecodeInput;
 use super::decode::InboundEnvelope;
 use super::decode::InboundReceipt;
 use super::decode::count_client_message;
+use super::decode::decode_client_envelope;
+use super::decode::decode_client_message;
 use super::ingress::run_client_ingress;
 use super::replay::AckObservation;
 use crate::transport::CONTROL_INGRESS_RESERVE;
@@ -20,6 +22,7 @@ use crate::transport::remote_control::protocol::ClientStreamChange;
 use crate::transport::remote_control::protocol::StreamId;
 use crate::transport::remote_control::segment::ClientSegmentObservation;
 use crate::transport::remote_control::segment::REMOTE_CONTROL_SEGMENT_MAX_BYTES;
+use crate::transport::remote_control::segment::REMOTE_CONTROL_SEGMENT_TOO_LARGE;
 use crate::transport::remote_control::segment::client_routing_fits;
 use crate::transport::remote_control::client_tracker::ClientTracker;
 use crate::transport::remote_control::client_tracker::REMOTE_CONTROL_IDLE_SWEEP_INTERVAL;
@@ -122,10 +125,10 @@ impl WebsocketState {
         {
             warn!(target: LOG_TARGET,
                 client_id = client_envelope.client_id.0.as_str(),
-                "dropping oversized segmented remote-control client envelope"
+                "refusing an upload with an oversized segmented remote-control client envelope"
             );
-            // Keep previously accepted prefixes and completed replay custody.
-            return ClientSegmentObservation::Dropped;
+            // Without this segment the upload can never complete.
+            return self.client_segment_reassembler.refuse(client_envelope, REMOTE_CONTROL_SEGMENT_TOO_LARGE);
         }
 
         self.client_segment_reassembler.observe(client_envelope)
@@ -320,7 +323,7 @@ impl RemoteControlWebsocket {
                 InboundFrame::Text(text, received) if decode_pending => {
                     let bytes = text.len();
                     let frame = if bytes <= INBOUND_DECODE_OFFLOAD_BYTES {
-                        let parsed = serde_json::from_str::<ClientEnvelope>(&text);
+                        let parsed = decode_client_envelope(&text);
                         if let Ok(envelope) = &parsed
                             && matches!(&envelope.event, ClientEvent::Ack { .. })
                             && client_routing_fits(&envelope.client_id, envelope.stream_id.as_ref())
@@ -353,7 +356,7 @@ impl RemoteControlWebsocket {
                     continue;
                 }
                 InboundFrame::Text(text, received) => InboundEnvelope {
-                    envelope: serde_json::from_str(&text),
+                    envelope: decode_client_envelope(&text),
                     message_bytes: None,
                     bytes: text.len(),
                     received,
@@ -406,8 +409,8 @@ impl RemoteControlWebsocket {
                         continue;
                     }
                     ClientSegmentObservation::Reassembled(envelope, completed) => {
-                        let message = match serde_json::from_slice(&completed.raw) {
-                            Ok(message) => message,
+                        let event = match decode_client_message(&completed.raw) {
+                            Ok(event) => event,
                             Err(error) => {
                                 warn!(target: LOG_TARGET, %error, "{REASSEMBLED_MESSAGE_INVALID}");
                                 state.lock().await.client_segment_reassembler.commit_completed(completed.id);
@@ -419,7 +422,7 @@ impl RemoteControlWebsocket {
                             }
                         };
                         completion = Some(completed);
-                        ClientEnvelope { event: ClientEvent::ClientMessage { message }, ..*envelope }
+                        ClientEnvelope { event, ..*envelope }
                     }
                     ClientSegmentObservation::RestartRequired(envelope) => {
                         state.lock().await.client_segment_reassembler.restart_incomplete();
@@ -439,7 +442,7 @@ impl RemoteControlWebsocket {
                     }
                     ClientSegmentObservation::Pending | ClientSegmentObservation::Dropped => continue,
                 };
-                let bytes = if matches!(&envelope.event, ClientEvent::ReassemblyRejected) { wire_size_bytes } else { bytes };
+                let bytes = if matches!(&envelope.event, ClientEvent::ReassemblyRejected | ClientEvent::InvalidMessage { .. }) { wire_size_bytes } else { bytes };
                 (envelope, bytes, completion)
             };
             let change = client_envelope.event.stream_change();
@@ -464,7 +467,7 @@ impl RemoteControlWebsocket {
             let mut delivery = ClientDeliveryMetadata::from(&client_envelope);
             {
                 let mut state = state.lock().await;
-                if (matches!(&client_envelope.event, ClientEvent::ClientMessage { .. }) || closing_route)
+                if (matches!(&client_envelope.event, ClientEvent::ClientMessage { .. } | ClientEvent::InvalidMessage { .. }) || closing_route)
                     && let Some(cursor) = client_envelope.cursor.as_deref()
                     && !state.client_segment_reassembler.replay.observe(
                         cursor, next_delivery_ordinal, pending.back().map_or(0, |delivery| delivery.ordinal), initialize,
@@ -526,7 +529,7 @@ impl RemoteControlWebsocket {
             let message_bytes = message_bytes.or_else(|| count_client_message(&client_envelope));
             let control = bytes <= MAX_CONTROL_REQUEST_BYTES && matches!(&client_envelope.event,
                 ClientEvent::ClientMessage { message } if crate::transport::ingress_message_is_control(message, message_bytes))
-                || matches!(&client_envelope.event, ClientEvent::ReassemblyRejected);
+                || matches!(&client_envelope.event, ClientEvent::ReassemblyRejected | ClientEvent::InvalidMessage { .. });
             let exhausted = if control {
                 control_count >= CONTROL_INGRESS_RESERVE
                     || bytes > (CONTROL_INGRESS_RESERVE * MAX_CONTROL_REQUEST_BYTES)

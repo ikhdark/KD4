@@ -27,8 +27,15 @@ const REJECTION_INGRESS_RESERVE: usize = 64;
 
 const MAX_REJECTION_ID_BYTES: usize = 64 * 1024;
 
+// Clients write the request ID and method before the large params.
+const REQUEST_ENVELOPE_PREFIX_BYTES: usize = 64 * 1024;
+
+// A burst of small requests waits here instead of being refused. The shared
+// byte budget, not this count, bounds what waiting requests may hold.
+const ORDINARY_INGRESS_CAPACITY: usize = 8 * CHANNEL_CAPACITY;
+
 pub const INGRESS_CAPACITY: usize =
-    CHANNEL_CAPACITY + REJECTION_INGRESS_RESERVE + CONTROL_INGRESS_RESERVE;
+    ORDINARY_INGRESS_CAPACITY + REJECTION_INGRESS_RESERVE + CONTROL_INGRESS_RESERVE;
 
 impl ControlReserveSender<TransportEvent> {
     /// Normal disconnects must reach the processor even under backpressure.
@@ -76,12 +83,14 @@ pub(super) fn forward_prepared_rpc(
     }
 }
 
+pub(super) const INVALID_REQUEST_ENVELOPE: &str = "Invalid request envelope";
+
 /// Reject only a complete, unambiguous request envelope with a safe ID. The
 /// wire protocol has no null-ID error, and a malformed reply must not provoke
 /// an error reply to a coincidentally matching client request.
 pub(super) struct MalformedRpc {
     category: serde_json::error::Category,
-    request_id: Option<RequestId>,
+    pub(super) request_id: Option<RequestId>,
 }
 
 pub(super) fn inspect_malformed_rpc(payload: &str, error: &serde_json::Error) -> MalformedRpc {
@@ -100,10 +109,11 @@ pub(super) fn inspect_malformed_rpc(payload: &str, error: &serde_json::Error) ->
         serde::Deserialize::deserialize(deserializer).map(|_: serde::de::IgnoredAny| true)
     }
 
-    let request_id = if error.is_data()
-        && payload
-            .trim_start_matches([' ', '\t', '\r', '\n'])
-            .starts_with('{')
+    let request_id = if !error.is_data() {
+        request_id_from_start(payload.as_bytes())
+    } else if payload
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .starts_with('{')
         && let Ok(envelope) = serde_json::from_str::<RequestEnvelope>(payload)
         && !envelope.result
         && !envelope.error
@@ -118,6 +128,61 @@ pub(super) fn inspect_malformed_rpc(payload: &str, error: &serde_json::Error) ->
     }
 }
 
+/// The ID of the request that `line` starts, if the envelope names the ID and
+/// the method before the part that cannot be read. Replies and repeated keys
+/// have no request to answer.
+pub(super) fn request_id_from_start(line: &[u8]) -> Option<RequestId> {
+    #[derive(Default)]
+    struct Envelope {
+        id: Option<RequestId>,
+        method: bool,
+        ambiguous: bool,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for &mut Envelope {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an RPC envelope")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                let repeated = match key.as_str() {
+                    "id" => self.id.replace(map.next_value()?).is_some(),
+                    "method" => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        std::mem::replace(&mut self.method, true)
+                    }
+                    "result" | "error" => true,
+                    _ => {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        false
+                    }
+                };
+                if repeated {
+                    self.ambiguous = true;
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut envelope = Envelope::default();
+    // The unreadable part ends this parse with an error; what came before it counts.
+    let _ = serde::Deserializer::deserialize_map(
+        &mut serde_json::Deserializer::from_slice(
+            &line[..line.len().min(REQUEST_ENVELOPE_PREFIX_BYTES)],
+        ),
+        &mut envelope,
+    );
+    envelope
+        .id
+        .filter(|_| envelope.method && !envelope.ambiguous)
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum IngressFailure {
     Saturated,
     Closed,
@@ -137,7 +202,7 @@ pub(super) fn reject_malformed_rpc(
         request_id,
         JSONRPCErrorError {
             code: INVALID_REQUEST_ERROR_CODE,
-            message: "Invalid request envelope".to_string(),
+            message: INVALID_REQUEST_ENVELOPE.to_string(),
             data: None,
         },
     )

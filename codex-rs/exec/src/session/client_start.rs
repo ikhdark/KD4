@@ -42,8 +42,6 @@ pub(super) fn initialize_params(json_mode: bool, json_progress: bool) -> Initial
             request_attestation: false,
             opt_out_notification_methods: json_stream_opt_out_methods(json_mode, json_progress),
             mcp_server_openai_form_elicitation: false,
-            // Only the JSON stream publishes settled file bodies to its consumer.
-            file_change_effects: json_mode,
             stdio_reattach: false,
         }),
     }

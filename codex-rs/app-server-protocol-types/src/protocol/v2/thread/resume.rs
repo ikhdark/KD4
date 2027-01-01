@@ -107,17 +107,23 @@ pub struct ThreadResumeParams {
     pub developer_instructions: Option<String>,
     #[ts(optional = nullable)]
     pub personality: Option<Personality>,
-    /// When true, return only thread metadata and live-resume state without
-    /// populating `thread.turns`. This is useful when the client plans to call
-    /// `thread/turns/list` immediately after resuming.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub exclude_turns: bool,
+    /// Whether to leave `thread.turns` empty and return only thread metadata and
+    /// live-resume state. Defaults to `true` with `initialTurnsPage` and to
+    /// `false` without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub exclude_turns: Option<bool>,
     /// When present, include a `thread/turns/list` page in the resume response
-    /// so clients can bootstrap recent turns without a second request.
-    /// Set `excludeTurns: true` to avoid also populating the full `thread.turns` list;
-    /// requesting a page does not implicitly exclude that list.
+    /// so clients can bootstrap recent turns without a second request. The full
+    /// `thread.turns` list then needs an explicit `excludeTurns: false`.
     #[ts(optional = nullable)]
     pub initial_turns_page: Option<ThreadResumeInitialTurnsPageParams>,
+}
+
+impl ThreadResumeParams {
+    pub fn excludes_turns(&self) -> bool {
+        self.exclude_turns.unwrap_or(self.initial_turns_page.is_some())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]

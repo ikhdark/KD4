@@ -36,9 +36,6 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-pub const REMOTE_CONTROL_WITHOUT_STATE_DB: &str =
-    "remote control disabled because sqlite state db is unavailable";
-
 fn remote_control_http_clients() -> RouteAwareClientPool {
     create_client_pool_without_request_logging(ClientRouteClass::Api)
 }
@@ -67,7 +64,7 @@ impl Drop for RemoteControlWorkerExit {
 
 pub async fn start_remote_control(
     config: RemoteControlStartConfig,
-    state_db: Option<Arc<StateRuntime>>,
+    state_db: Arc<StateRuntime>,
     auth_manager: Arc<AuthManager>,
     transport_event_tx: ControlReserveSender<TransportEvent>,
     shutdown_token: CancellationToken,
@@ -82,8 +79,6 @@ pub async fn start_remote_control(
     let (shared_policy, websocket_policy) = watch::channel((policy, policy_epoch));
     let shared_policy = Arc::new(shared_policy);
     let mut policy_auth_changes = auth_manager.auth_change_receiver();
-    let state_db_available = state_db.is_some();
-    let requested_initial_enabled = startup_mode == RemoteControlStartupMode::EnabledEphemeral;
     if codex_protocol::timing::observations::enabled() {
         use codex_protocol::timing::process_monotonic_ns;
         let build = codex_utils_build_info::BuildInfo::current();
@@ -99,20 +94,16 @@ pub async fn start_remote_control(
                 "build_version": build.version, "build_commit": build.commit,
                 "build_dirty": build.dirty, "build_profile": build.profile,
                 "startup_mode": format!("{startup_mode:?}"), "startup_policy": format!("{policy:?}"),
-                "state_db_available": state_db_available,
             }),
         );
     }
-    let desired_state = match (state_db_available, policy, startup_mode) {
-        (false, _, _) | (_, _, RemoteControlStartupMode::DisabledEphemeral)
-        | (_, RemoteControlPolicy::DisabledByRequirements, _) => RemoteControlDesiredState::Disabled,
-        (_, RemoteControlPolicy::Unresolved, mode) => RemoteControlDesiredState::DeferredStartup(mode),
-        (_, RemoteControlPolicy::Allowed, mode) => RemoteControlDesiredState::from_startup_mode(mode),
+    let desired_state = match (policy, startup_mode) {
+        (_, RemoteControlStartupMode::DisabledEphemeral)
+        | (RemoteControlPolicy::DisabledByRequirements, _) => RemoteControlDesiredState::Disabled,
+        (RemoteControlPolicy::Unresolved, mode) => RemoteControlDesiredState::DeferredStartup(mode),
+        (RemoteControlPolicy::Allowed, mode) => RemoteControlDesiredState::from_startup_mode(mode),
     };
     let initial_enabled = desired_state.is_enabled();
-    if requested_initial_enabled && !state_db_available {
-        warn!(target: LOG_TARGET, "{REMOTE_CONTROL_WITHOUT_STATE_DB}");
-    }
     let remote_control_target = if initial_enabled {
         Some(normalize_remote_control_url(&config.remote_control_url)?)
     } else {
@@ -157,7 +148,6 @@ pub async fn start_remote_control(
         remote_control_url = %remote_control_url_for_log,
         installation_id = %installation_id,
         server_name = %server_name,
-        state_db_available,
         ?desired_state,
         "starting app-server remote control websocket task"
     );
@@ -226,8 +216,10 @@ pub async fn start_remote_control(
                 changed = policy_auth_changes.changed() => {
                     if changed.is_ok() {
                         // A completed account id keeps its identity's decision, held for a
-                        // requirements re-check. Any other identity change disables remote
+                        // requirements re-check. Any other identity change stops remote
                         // control until a decision for the new identity is recorded.
+                        // Then a session that followed a saved preference looks up
+                        // what the new identity saved, exactly as at startup.
                         // Use the same auth -> lifecycle -> policy ordering as enable.
                         // A watch can coalesce disable and re-enable during backoff.
                         let disable_if_changed = |identity: Option<PolicyIdentity>| {
@@ -240,7 +232,16 @@ pub async fn start_remote_control(
                                         RemoteControlDesiredState::DeferredStartup(_) | RemoteControlDesiredState::Disabled
                                     )
                                 },
-                                || monitor.publish_disabled(),
+                                || monitor.publish_stopped(|state| match state {
+                                    RemoteControlDesiredState::Unknown
+                                    | RemoteControlDesiredState::NotSaved
+                                    | RemoteControlDesiredState::Enabled {
+                                        persistence_preference: Some(true),
+                                    } => RemoteControlDesiredState::DeferredStartup(
+                                        RemoteControlStartupMode::ResolvePersisted,
+                                    ),
+                                    _ => RemoteControlDesiredState::Disabled,
+                                }),
                             );
                         };
                         if monitor.auth_manager.with_policy_identity(|identity| {

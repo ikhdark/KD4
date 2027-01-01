@@ -17,11 +17,18 @@ pub(crate) struct ConnectionRequestIngress {
     control_bytes: Arc<tokio::sync::Semaphore>,
 }
 
-const CONNECTION_REQUEST_CAPACITY: usize = 64;
+// A burst waits here instead of being refused; the byte budget bounds its memory.
+const CONNECTION_REQUEST_CAPACITY: usize = 8 * codex_app_server_transport::CHANNEL_CAPACITY;
 
 const CONNECTION_CONTROL_CAPACITY: usize = 8;
 
 const CONNECTION_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether a refused request can never be admitted, however idle the connection is.
+pub(crate) fn request_never_fits(request: &JSONRPCRequest) -> bool {
+    codex_app_server_transport::serialized_request_bytes_up_to(request, CONNECTION_REQUEST_BYTES)
+        > CONNECTION_REQUEST_BYTES
+}
 
 impl ConnectionRequestIngress {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<QueuedConnectionRequest>) {

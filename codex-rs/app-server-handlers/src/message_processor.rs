@@ -2,6 +2,7 @@
 //! Disconnect and shutdown stay here because they drain work across processors.
 
 mod admission;
+pub use admission::request_too_large;
 mod dispatch;
 mod serialization;
 
@@ -300,6 +301,7 @@ impl MessageProcessor {
             analytics_events_client.clone(),
             config_manager.clone(),
             Arc::clone(&workspace_settings_cache),
+            outgoing.clone(),
         );
         let plugins_changed = plugin_processor.effective_plugins_changed_callback();
         thread_manager.plugins_manager().set_workspace_policy({
@@ -408,7 +410,6 @@ impl MessageProcessor {
                 Some(plugins_changed),
             );
         let config_processor = ConfigRequestProcessor::new(
-            outgoing.clone(),
             config_manager,
             thread_manager.clone(),
             analytics_events_client,

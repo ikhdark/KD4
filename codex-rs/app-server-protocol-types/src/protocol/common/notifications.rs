@@ -184,9 +184,6 @@ server_notification_definitions! {
     ItemStarted => "item/started" (v2::ItemStartedNotification),
     #[delivery(required)]
     ItemCompleted => "item/completed" (v2::ItemCompletedNotification),
-    #[json_export(excluded)]
-    /// This event is internal-only. Used by Codex Cloud.
-    RawResponseItemCompleted => "rawResponseItem/completed" (v2::RawResponseItemCompletedNotification),
     #[delivery(required)]
     AgentMessageDelta => "item/agentMessage/delta" (v2::AgentMessageDeltaNotification),
     #[delivery(required)]

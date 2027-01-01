@@ -6,7 +6,6 @@ use std::io;
 
 use http::StatusCode;
 use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
-use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
 use codex_http_client::RouteAwareClientPool;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -21,7 +20,6 @@ use super::response_body::read_remote_control_enrollment_response_body;
 use super::response_reports_missing_remote_app_server;
 use super::super::RemoteControlServiceDeferred;
 use super::super::diagnostic_remote_control_url;
-use super::super::protocol::RemoteControlPairingStatusRequest;
 use super::super::protocol::StartRemoteControlPairingRequest;
 use super::super::protocol::StartRemoteControlPairingResponse;
 
@@ -182,74 +180,6 @@ impl RemoteControlEnrollment {
             environment_id,
             expires_at,
         })
-    }
-
-    pub(in crate::transport::remote_control) async fn pairing_status_with_client(
-        &self,
-        client: &RouteAwareClientPool,
-        request_state: &super::super::RemoteControlEnrollmentState,
-        request: RemoteControlPairingStatusRequest,
-    ) -> io::Result<RemoteControlPairingStatusResponse> {
-        let remote_control_token = self.pairing_server_token()?;
-
-        request_state.admit_request()?;
-        let response = client
-            .post(&self.remote_control_target.pair_status_url)
-            .timeout(REMOTE_CONTROL_PAIRING_TIMEOUT)
-            .bearer_auth(remote_control_token)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| {
-                io::Error::other(format!(
-                    "failed to check remote control pairing status at `{}`: {}",
-                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
-                    err.without_url(),
-                ))
-            })?;
-        let headers = response.headers().clone();
-        let status = response.status();
-        let retry_at = request_state.record_retry_after(status, &headers);
-        let body = read_remote_control_enrollment_response_body(response)
-            .await
-            .map_err(|err| {
-                io::Error::other(format!(
-                    "failed to read remote control pairing status response from `{}`: {err}",
-                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
-                ))
-            })?;
-        let body_preview = || describe_remote_control_error_body(&body);
-        if !status.is_success() {
-            let error_kind = match status.as_u16() {
-                401 | 403 => ErrorKind::PermissionDenied,
-                404 | 410 => ErrorKind::InvalidInput,
-                _ => ErrorKind::Other,
-            };
-            return Err(pairing_http_error(
-                status,
-                retry_at,
-                &body,
-                error_kind,
-                format!(
-                    "remote control pairing status failed at `{}`: HTTP {status}, {}, body: {}",
-                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
-                    format_headers(&headers),
-                    body_preview()
-                ),
-            ));
-        }
-
-        let response = serde_json::from_slice::<RemoteControlPairingStatusResponse>(&body)
-            .map_err(|err| {
-                let err = format_remote_control_decode_error(&err);
-                io::Error::other(format!(
-                    "failed to parse remote control pairing status response from `{}`: HTTP {status}, {}, body: {}, decode error: {err}",
-                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
-                    format_headers(&headers),
-                    body_preview()
-                ))
-            })?;
-        Ok(response)
     }
 
     fn pairing_server_token(&self) -> io::Result<&str> {

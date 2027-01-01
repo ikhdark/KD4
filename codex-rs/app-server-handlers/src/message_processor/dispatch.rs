@@ -2,6 +2,7 @@ use super::InitializedClientMetadata;
 use super::MessageProcessor;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ClientResponsePayload;
+use codex_app_server_protocol_types::ExperimentalFeatureEnablementSetResponse;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::TurnStartCancelResponse;
 use codex_app_server_protocol_types::TurnStartCancelStatus;
@@ -66,23 +67,19 @@ impl MessageProcessor {
                     ClientRequest::ConfigBatchWrite { params, .. } => {
                         self.config_processor.batch_write(params).await.map(Some)
                     }
-                    ClientRequest::ExperimentalFeatureEnablementSet { params, .. } => {
-                        self.config_processor
-                            .experimental_feature_enablement_set(request_id.clone(), params)
-                            .await
+                    // Only config.toml and managed requirements decide features. Older
+                    // clients still send this, so tell them that nothing was changed.
+                    ClientRequest::ExperimentalFeatureEnablementSet { .. } => {
+                        Ok(Some(ExperimentalFeatureEnablementSetResponse::default().into()))
                     }
-                    ClientRequest::RemoteControlEnable { params, .. } => self
+                    ClientRequest::RemoteControlEnable { .. } => self
                         .remote_control_processor
-                        .enable(
-                            params.is_some_and(|params| params.ephemeral),
-                            app_server_client_name.as_deref(),
-                        )
+                        .enable(app_server_client_name.as_deref())
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::RemoteControlDisable { params, .. } => self
+                    ClientRequest::RemoteControlDisable { .. } => self
                         .remote_control_processor
                         .disable(
-                            params.is_some_and(|params| params.ephemeral),
                             app_server_client_name.as_deref(),
                             &request_id.request_id.to_string(),
                         )
@@ -95,11 +92,6 @@ impl MessageProcessor {
                     ClientRequest::RemoteControlPairingStart { params, .. } => self
                         .remote_control_processor
                         .pairing_start(params, app_server_client_name.as_deref())
-                        .await
-                        .map(|response| Some(response.into())),
-                    ClientRequest::RemoteControlPairingStatus { params, .. } => self
-                        .remote_control_processor
-                        .pairing_status(params)
                         .await
                         .map(|response| Some(response.into())),
                     ClientRequest::RemoteControlClientsList { params, .. } => self
@@ -384,11 +376,6 @@ impl MessageProcessor {
                         .thread_shell_command(&request_id, params)
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::GetConversationSummary { params, .. } => self
-                        .thread_processor
-                        .conversation_summary(params)
-                        .await
-                        .map(|response| Some(response.into())),
                     ClientRequest::HooksList { params, .. } => self
                         .catalog_processor
                         .hooks_list(params, mobile_observation_id.as_deref())
@@ -409,7 +396,7 @@ impl MessageProcessor {
                         self.plugin_processor.plugin_installed(params).await
                     }
                     ClientRequest::PluginRead { params, .. } => {
-                        self.plugin_processor.plugin_read(params).await
+                        self.plugin_processor.plugin_read(request_id.connection_id, params).await
                     }
                     ClientRequest::PluginShareSave { params, .. } => {
                         self.plugin_processor.plugin_share_save(params).await
@@ -438,15 +425,6 @@ impl MessageProcessor {
                     }
                     ClientRequest::PluginUninstall { params, .. } => {
                         self.plugin_processor.plugin_uninstall(params).await
-                    }
-                    ClientRequest::ModelProviderCapabilitiesRead { .. } => {
-                        use codex_app_server_protocol_types::ModelProviderCapabilitiesReadResponse;
-                        use codex_model_provider::ModelProvider;
-
-                        Ok(Some(ModelProviderCapabilitiesReadResponse {
-                            image_generation: ModelProvider::SUPPORTS_IMAGE_GENERATION,
-                            web_search: ModelProvider::SUPPORTS_WEB_SEARCH,
-                        }.into()))
                     }
                     ClientRequest::ModelList { params, .. } => {
                         self.catalog_processor.model_list(params).await
@@ -553,9 +531,6 @@ impl MessageProcessor {
                         self.account_processor
                             .consume_account_rate_limit_reset_credit(params)
                             .await
-                    }
-                    ClientRequest::GetAccountTokenUsage { .. } => {
-                        self.account_processor.get_account_token_usage().await
                     }
                     ClientRequest::GitDiffToRemote { params, .. } => {
                         git_diff_to_remote_response(params).await

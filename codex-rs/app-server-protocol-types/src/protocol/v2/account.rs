@@ -3,7 +3,6 @@
 mod login;
 mod rate_limits;
 mod reset_credits;
-mod token_usage;
 
 use crate::protocol::common::AuthMode;
 use codex_protocol::account::PlanType;
@@ -34,9 +33,6 @@ pub use reset_credits::RateLimitResetCredit;
 pub use reset_credits::RateLimitResetCreditStatus;
 pub use reset_credits::RateLimitResetCreditsSummary;
 pub use reset_credits::RateLimitResetType;
-pub use token_usage::AccountTokenUsageDailyBucket;
-pub use token_usage::AccountTokenUsageSummary;
-pub use token_usage::GetAccountTokenUsageResponse;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]

@@ -82,12 +82,12 @@ install:
 
 # Build with the full release profile, publish to LOCAL-KD and restart the Desktop app if needed.
 [no-cd]
-publish-local-codex-final *args:
+publish-local-codex-final *args: _refresh-app-server-schema
     @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\install\publish-local-codex.ps1") -Concise -Profile release -CloseRunningTargetTimeoutSeconds 30 -ConfigureDesktopLocalCli -DesktopCliEnvironmentTarget User -PublishForkFrontend -RestartDesktopIfNeeded {args}
 
 # Regular local rebuild/publish with release settings, no LTO and 16 codegen units.
 [no-cd]
-publish-local-codex-rebuild *args:
+publish-local-codex-rebuild *args: _refresh-app-server-schema
     @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\install\publish-local-codex.ps1") -Concise -Profile rebuild -CloseRunningTargetTimeoutSeconds 30 -ConfigureDesktopLocalCli -DesktopCliEnvironmentTarget User -PublishForkFrontend -RestartDesktopIfNeeded {args}
 
 # Profile-guided build: -Stage Prepare, Train, Optimize, then Publish.
@@ -163,6 +163,14 @@ write-config-schema:
 # Fail if the checked-in editor schema differs from ConfigToml; do not write.
 check-config-schema:
     @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --check --out (Join-Path $env:KD4_JUST_ROOT "codex-rs/core/config.schema.json"); exit $LASTEXITCODE
+
+# Regenerate the checked-in app-server schema. Publishing does this when a wire type changed.
+write-app-server-schema:
+    @just cargo-lane auto cargo run -p codex-app-server-protocol-schema --bin write_schema_fixtures; exit $LASTEXITCODE
+
+# An outdated schema must not hold up a build, so a failure only warns.
+_refresh-app-server-schema:
+    @$last = git -C $env:KD4_JUST_ROOT log -1 --format=%H -- codex-rs/app-server-protocol/schema; git -C $env:KD4_JUST_ROOT diff --quiet $last -- codex-rs/app-server-protocol-types codex-rs/app-server-protocol-schema; if ($LASTEXITCODE -ne 0) { just write-app-server-schema; if ($LASTEXITCODE -ne 0) { Write-Warning "The app-server schema could not be regenerated." } }; exit 0
 
 # Regenerate hook schema artifacts through the Rust workspace from any cwd.
 write-hooks-schema:

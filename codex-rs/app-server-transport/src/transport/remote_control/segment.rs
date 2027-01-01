@@ -32,6 +32,10 @@ const REMOTE_CONTROL_SEGMENT_ASSEMBLY_MAX_BYTES: usize = REMOTE_CONTROL_REASSEMB
 pub(super) const REMOTE_CONTROL_SEGMENT_ASSEMBLY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10 * 60);
 
+pub(super) const REMOTE_CONTROL_SEGMENT_TOO_LARGE: &str = "upload segment exceeds the size limit";
+const UPLOAD_TOO_LARGE: &str = "upload exceeds the 100 MiB limit";
+const UPLOAD_DAMAGED: &str = "upload segments do not add up to the announced message";
+
 #[derive(Debug)]
 struct ClientSegmentAssembly {
     metadata: ClientSegmentMetadata,
@@ -216,7 +220,7 @@ impl ClientSegmentReassembler {
                 message_size_bytes,
                 "dropping segmented remote-control client envelope without seq_id"
             );
-            return ClientSegmentObservation::Dropped;
+            return ClientSegmentObservation::Reject(Box::new(envelope));
         };
         let Some(stream_id) = envelope.stream_id.clone() else {
             warn!(
@@ -227,18 +231,27 @@ impl ClientSegmentReassembler {
                 message_size_bytes,
                 "dropping segmented remote-control client envelope without stream_id"
             );
-            return ClientSegmentObservation::Dropped;
+            return ClientSegmentObservation::Reject(Box::new(envelope));
         };
+        let too_large = segment_count > REMOTE_CONTROL_SEGMENT_COUNT_MAX
+            || message_size_bytes > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
+        if too_large {
+            warn!(
+                client_id = envelope.client_id.0.as_str(),
+                seq_id = metadata.seq_id,
+                segment_id,
+                segment_count,
+                message_size_bytes,
+                "refusing a remote-control upload over the size limit"
+            );
+            return self.refuse(envelope, UPLOAD_TOO_LARGE);
+        }
         let invalid_reason = if segment_count == 0 {
             Some("segment count is zero")
-        } else if segment_count > REMOTE_CONTROL_SEGMENT_COUNT_MAX {
-            Some("segment count exceeds limit")
         } else if segment_id >= segment_count {
             Some("segment id is outside segment count")
         } else if message_size_bytes == 0 {
             Some("message size is zero")
-        } else if message_size_bytes > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES {
-            Some("message size exceeds limit")
         } else if message_chunk_base64.is_empty() {
             Some("segment payload is empty")
         } else {
@@ -252,8 +265,6 @@ impl ClientSegmentReassembler {
                 segment_id,
                 segment_count,
                 message_size_bytes,
-                max_segment_count = REMOTE_CONTROL_SEGMENT_COUNT_MAX,
-                max_message_size_bytes = REMOTE_CONTROL_REASSEMBLED_MAX_BYTES,
                 reason,
                 "dropping invalid segmented remote-control client envelope"
             );
@@ -363,11 +374,7 @@ impl ClientSegmentReassembler {
             {
                 // Retire only the overloaded route and consume its suffixes;
                 // retrying the same interleaved prefixes cannot free capacity.
-                if self.rejected.len() < MAX_REJECTED_ROUTES {
-                    self.rejected.insert(key, (metadata.seq_id, prefix_cursor));
-                } else {
-                    self.reject_orphan_suffixes = true;
-                }
+                self.remember_rejected(key, metadata.seq_id, prefix_cursor);
                 return ClientSegmentObservation::Reject(Box::new(envelope));
             }
             // Reserve the declared final size, not just the currently decoded
@@ -440,7 +447,7 @@ impl ClientSegmentReassembler {
                             if assembly.replaces_incomplete {
                                 AssemblyUpdate::Restart
                             } else {
-                                AssemblyUpdate::Drop
+                                AssemblyUpdate::Refuse
                             }
                         } else {
                             AssemblyUpdate::Complete(CompletedClientSegment {
@@ -457,7 +464,7 @@ impl ClientSegmentReassembler {
                             "dropping segmented remote-control client envelope after size overflow"
                         );
                         assembly.raw.truncate(chunk_start);
-                        AssemblyUpdate::Ignore
+                        AssemblyUpdate::Refuse
                     }
                     Err(err) => {
                         warn!(
@@ -465,7 +472,7 @@ impl ClientSegmentReassembler {
                             "dropping segmented remote-control client envelope with invalid base64: {err}"
                         );
                         assembly.raw.truncate(chunk_start);
-                        AssemblyUpdate::Ignore
+                        AssemblyUpdate::Refuse
                     }
                 }
             }
@@ -475,10 +482,7 @@ impl ClientSegmentReassembler {
             AssemblyUpdate::Pending => ClientSegmentObservation::Pending,
             AssemblyUpdate::Ignore => ClientSegmentObservation::Dropped,
             AssemblyUpdate::Restart => ClientSegmentObservation::RestartRequired(Box::new(envelope)),
-            AssemblyUpdate::Drop => {
-                self.remove_assembly(&envelope.client_id, &stream_id);
-                ClientSegmentObservation::Dropped
-            }
+            AssemblyUpdate::Refuse => self.refuse(envelope, UPLOAD_DAMAGED),
             AssemblyUpdate::Complete(raw) => {
                 // Transfer the reservation; completed bytes are still retained.
                 let prefix_cursor = self.assemblies.remove(&key).and_then(|assembly| assembly.prefix_cursor);
@@ -495,6 +499,56 @@ impl ClientSegmentReassembler {
                 );
                 ClientSegmentObservation::Reassembled(Box::new(envelope), raw)
             }
+        }
+    }
+
+    fn remember_rejected(&mut self, route: (ClientId, StreamId), seq_id: u64, prefix: Option<CursorKey>) {
+        if self.rejected.len() < MAX_REJECTED_ROUTES || self.rejected.contains_key(&route) {
+            self.rejected.insert(route, (seq_id, prefix));
+        } else {
+            self.reject_orphan_suffixes = true;
+        }
+    }
+
+    /// Ends an upload that can never complete and ignores the rest of it. Its
+    /// request gets an error if the part that arrived names it; otherwise the
+    /// client learns from the end of its stream.
+    pub(super) fn refuse(&mut self, mut envelope: ClientEnvelope, problem: &str) -> ClientSegmentObservation {
+        let (Some(seq_id), Some(stream_id)) = (envelope.seq_id, envelope.stream_id.clone()) else {
+            return ClientSegmentObservation::Reject(Box::new(envelope));
+        };
+        let ClientEvent::ClientMessageChunk { segment_id, message_chunk_base64, .. } = &envelope.event else {
+            return ClientSegmentObservation::Dropped;
+        };
+        let key = (envelope.client_id.clone(), stream_id);
+        if *segment_id != 0 && self.rejected.get(&key).is_some_and(|(rejected, _)| *rejected == seq_id) {
+            return ClientSegmentObservation::Discarded(envelope.cursor);
+        }
+        let assembly = self.assemblies.get(&key).filter(|assembly| assembly.metadata.seq_id == seq_id);
+        let (request_id, prefix) = match assembly {
+            Some(assembly) => (
+                crate::transport::request_id_from_start(&assembly.raw),
+                assembly.prefix_cursor.as_deref().map(cursor_key),
+            ),
+            None if *segment_id == 0 => (
+                base64::engine::general_purpose::STANDARD
+                    .decode(message_chunk_base64)
+                    .ok()
+                    .and_then(|start| crate::transport::request_id_from_start(&start)),
+                envelope.cursor.as_deref().map(cursor_key),
+            ),
+            None => (None, None),
+        };
+        if assembly.is_some() {
+            self.remove_assembly(&key.0, &key.1);
+        }
+        self.remember_rejected(key, seq_id, prefix);
+        match request_id {
+            Some(request_id) => {
+                envelope.event = ClientEvent::InvalidMessage { request_id, problem: problem.to_string() };
+                ClientSegmentObservation::Forward(Box::new(envelope))
+            }
+            None => ClientSegmentObservation::Reject(Box::new(envelope)),
         }
     }
 
@@ -583,7 +637,7 @@ enum AssemblyUpdate {
     Pending,
     Ignore,
     Restart,
-    Drop,
+    Refuse,
     Complete(CompletedClientSegment),
 }
 

@@ -7,15 +7,12 @@ use ts_rs::TS;
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 /// Without authentication or with workspace plugins disabled, returns no apps.
-/// Otherwise both reads and refreshes fail: no supported KD4 connector runtime
+/// Otherwise the read fails: no supported KD4 connector runtime
 /// publishes an installed-app snapshot. Use `app/read` for directory metadata.
 pub struct AppsInstalledParams {
     /// Optional loaded thread id used to evaluate effective app configuration.
     #[ts(optional = nullable)]
     pub thread_id: Option<String>,
-    /// Request a live refresh before reading. A missing runtime is an error, not an empty set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub force_refresh: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

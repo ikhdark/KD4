@@ -198,6 +198,18 @@ pub(super) async fn run_client_ingress(
             }
             drop(locked);
             match effect {
+                Ok(IngressEffect::Undeliverable((client, stream))) => {
+                    // A client that is already opening a stream knows that the old one is gone.
+                    let reopening = opening.iter().any(|(other, _)| other == &client)
+                        || queued.iter().any(|((other, _), (envelope, _, _, _, _))| {
+                            other == &client
+                                && envelope.event.stream_change() == Some(ClientStreamChange::Initialize)
+                        });
+                    if !reopening {
+                        tracker.report_undeliverable(client, stream);
+                    }
+                    complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits);
+                }
                 Ok(IngressEffect::Ready) =>
                     complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits),
                 Ok(IngressEffect::Closing(stream)) => { closing.insert(stream, (key, receipts)); }

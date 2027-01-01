@@ -156,7 +156,6 @@ pub(super) fn prepare_connection(
 ) -> (ConnectionState, OutboundControlEvent) {
     let mut connection = ConnectionState::new(
         Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
         Arc::new(transport::OutboundNotificationOptOuts::default()),
     );
     connection.disconnect = disconnect_sender
@@ -165,7 +164,6 @@ pub(super) fn prepare_connection(
     let state = OutboundConnectionState::new(
         writer,
         Arc::clone(&connection.outbound_initialized),
-        Arc::clone(&connection.outbound_experimental_api_enabled),
         Arc::clone(&connection.outbound_opted_out_notification_methods),
         disconnect_sender,
         transport_shutdown,
@@ -213,7 +211,6 @@ pub(super) async fn process_connection_request(
     if !was_initialized && connection.session.initialized() {
         if !apply_session_capabilities(
             &connection.session,
-            &connection.outbound_experimental_api_enabled,
             &connection.outbound_opted_out_notification_methods,
         ) {
             warn!(target: APP_SERVER_LOG_TARGET, "{OPTED_OUT_NOT_UPDATED}");

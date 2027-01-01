@@ -103,7 +103,7 @@ impl FsRequestProcessor {
         diagnostic_operation: Option<&str>,
     ) -> Result<FsReadFileResponse, JSONRPCErrorError> {
         let mut observation = fs_observation(diagnostic_operation, "fs/readFile");
-        let max_bytes = params.max_bytes.unwrap_or(FsReadFileParams::DEFAULT_BYTES);
+        let max_bytes = params.max_bytes.unwrap_or(FsReadFileParams::MAX_BYTES);
         if max_bytes > FsReadFileParams::MAX_BYTES {
             finish_fs_observation(&mut observation, FsOutcome::InvalidSizeLimit, || {
                 serde_json::json!({"max_bytes":FsReadFileParams::MAX_BYTES})
@@ -295,9 +295,11 @@ impl FsRequestProcessor {
         {
             finish_fs_observation(&mut observation, FsOutcome::ResponseBudgetExceeded, || serde_json::json!({
                 "entry_count":entries.len(), "entry_limit_reached":batch.limit_reached}));
-            return Err(invalid_request(
+            let mut error = invalid_request(
                 "fs/readDirectory exceeds the directory response budget; set pagination to read a page",
-            ));
+            );
+            error.data = Some(serde_json::json!({"reason": "directoryListingTooLarge"}));
+            return Err(error);
         }
         finish_fs_observation(&mut observation, FsOutcome::DirectoryRead, || {
             let git_entry = entries.iter().find(|entry| entry.file_name == ".git");
@@ -341,7 +343,7 @@ impl FsRequestProcessor {
                 &source_path,
                 &destination_path,
                 CopyOptions {
-                    recursive: params.recursive,
+                    recursive: params.recursive.unwrap_or(true),
                 },
             )
             .await

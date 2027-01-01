@@ -14,6 +14,7 @@ const THREAD_SETTINGS_UPDATE: RequestType = ("thread/settings/update", "ThreadSe
 const THREAD_METADATA_UPDATE: RequestType = ("thread/metadata/update", "ThreadMetadataUpdateParams");
 const TURN_START: RequestType = ("turn/start", "TurnStartParams");
 const TURN_STEER: RequestType = ("turn/steer", "TurnSteerParams");
+const REMOTE_CONTROL_ENABLE: RequestType = ("remoteControl/enable", "RemoteControlEnableParams");
 const MCP_RESOURCE_READ: RequestType = ("mcpServer/resource/read", "McpResourceReadParams");
 
 const PERMISSION_REQUESTS: &[RequestType] =
@@ -128,6 +129,14 @@ static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
         requests: &[THREAD_START, THREAD_FORK],
         harmless: HarmlessValues::NullOrFalse,
         refusal: "KD4 cannot create a temporary thread; no persisted thread was created",
+    },
+    // Enable saves the consent, so a caller that wanted it for this process
+    // only must hear that, instead of getting more than it asked for.
+    UnsupportedField {
+        name: "ephemeral",
+        requests: &[REMOTE_CONTROL_ENABLE],
+        harmless: HarmlessValues::NullOrFalse,
+        refusal: "KD4 saves remote control for the account; it was not turned on for this process only",
     },
     UnsupportedField {
         name: "toolOutput",

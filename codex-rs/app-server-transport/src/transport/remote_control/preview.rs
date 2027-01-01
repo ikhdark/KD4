@@ -27,6 +27,8 @@ const AGGREGATE_MARKER: &str =
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextKind {
     Plain,
+    /// The output of a command or tool, whose end matters most.
+    Output,
     UnifiedDiff,
     /// The raw request and result envelope of a nested call that succeeded.
     /// Evidence for export, not conversation content; Desktop hides it too.
@@ -36,7 +38,7 @@ enum TextKind {
 impl TextKind {
     fn limit(self) -> usize {
         match self {
-            Self::Plain | Self::UnifiedDiff => REMOTE_PREVIEW_FIELD_BYTES,
+            Self::Plain | Self::Output | Self::UnifiedDiff => REMOTE_PREVIEW_FIELD_BYTES,
             Self::Receipt => FIELD_MARKER_RESERVE,
         }
     }
@@ -50,81 +52,167 @@ impl TextKind {
         {
             Self::Receipt
         } else {
-            Self::Plain
+            Self::Output
         }
     }
 }
 
 type TextVisitor<'a> = dyn FnMut(&mut String, TextKind) + 'a;
 
-// Oversized diff previews stop at a complete hunk, including a no-newline
-// marker if present. Omission prose is not unified diff syntax.
-fn complete_diff_prefix(value: &str, limit: usize) -> usize {
-    fn count(range: &str, sign: char) -> Option<usize> {
+/// What a preview keeps of a field that is too long for it.
+struct Cut {
+    head: usize,
+    /// Bytes kept from the end: a command's errors and test results stand there.
+    tail: usize,
+    /// The last hunk a cut diff still shows.
+    hunk: Option<CutHunk>,
+    /// The size of the preview, including any marker.
+    bytes: usize,
+}
+
+/// A hunk header must match the lines that follow it, so a cut hunk gets a new
+/// one. The header's free text is also the only place where a diff can say that
+/// something is missing: omission prose is not unified diff syntax.
+#[derive(Clone)]
+struct CutHunk {
+    header: std::ops::Range<usize>,
+    old_start: usize,
+    old_lines: usize,
+    new_start: usize,
+    new_lines: usize,
+}
+
+impl CutHunk {
+    fn header(&self, value: &str, omitted: usize) -> String {
+        let header = &value[self.header.clone()];
+        let line = header.trim_end_matches(['\r', '\n']);
+        let line_end = &header[line.len()..];
+        let heading = line.splitn(3, "@@").nth(2).unwrap_or_default();
+        let Self { old_start, old_lines, new_start, new_lines, .. } = self;
+        let note = FIELD_MARKER_PREFIX.trim_start();
+        format!(
+            "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@{heading} {note}{omitted}{FIELD_MARKER_SUFFIX}{line_end}"
+        )
+    }
+}
+
+/// The whole lines of `value` within `limit` that still form a diff. Nothing if
+/// not even one line of the first hunk fits.
+fn cut_diff(value: &str, limit: usize) -> Option<(usize, CutHunk)> {
+    fn range(range: &str, sign: char) -> Option<(usize, usize)> {
         let range = range.strip_prefix(sign)?;
         let (start, lines) = range.split_once(',').unwrap_or((range, "1"));
-        let _: usize = start.parse().ok()?;
-        lines.parse().ok()
+        Some((start.parse().ok()?, lines.parse().ok()?))
     }
 
     let mut offset = 0;
-    let mut safe_end = 0;
-    let mut hunk: Option<(usize, usize)> = None;
+    let mut kept = None;
+    // The open hunk and the lines its header still announces.
+    let mut open: Option<(CutHunk, usize, usize)> = None;
     for line in value[..value.floor_char_boundary(limit)].split_inclusive('\n') {
         if !line.ends_with('\n') {
             break;
         }
+        let start = offset;
         offset += line.len();
-        if let Some((old, new)) = &mut hunk {
-            match line.as_bytes().first() {
-                Some(b' ') if *old > 0 && *new > 0 => { *old -= 1; *new -= 1; }
-                Some(b'-') if *old > 0 => *old -= 1,
-                Some(b'+') if *new > 0 => *new -= 1,
-                Some(b'\\') if line.starts_with(NO_NEWLINE_MARKER) => {}
+        if let Some((hunk, old, new)) = &mut open {
+            let (removed, added) = match line.as_bytes().first() {
+                Some(b' ') => (1, 1),
+                Some(b'-') => (1, 0),
+                Some(b'+') => (0, 1),
+                Some(b'\\') if line.starts_with(NO_NEWLINE_MARKER) => (0, 0),
                 _ => break,
+            };
+            if *old < removed || *new < added {
+                break;
             }
-            if *old == 0 && *new == 0 {
-                // Do not cut just before a marker and change its line ending.
-                let rest = &value[offset..];
-                let end = if rest.starts_with(NO_NEWLINE_MARKER) {
-                    rest.find('\n').map_or(value.len(), |newline| offset + newline + 1)
-                } else {
-                    offset
-                };
-                if end > limit {
-                    break;
+            *old -= removed;
+            *new -= added;
+            hunk.old_lines += removed;
+            hunk.new_lines += added;
+            // Do not cut just before a marker and change its line's ending.
+            if !value[offset..].starts_with(NO_NEWLINE_MARKER) {
+                kept = Some((offset, hunk.clone()));
+                if *old == 0 && *new == 0 {
+                    open = None;
                 }
-                safe_end = end;
-                hunk = None;
             }
         } else if line.starts_with("@@ ") {
             let mut parts = line.split_ascii_whitespace().skip(1);
-            hunk = (|| Some((count(parts.next()?, '-')?, count(parts.next()?, '+')?)))();
-            if hunk.is_none() || parts.next() != Some("@@") {
+            let ranges = (|| Some((range(parts.next()?, '-')?, range(parts.next()?, '+')?)))();
+            let Some(((old_start, old), (new_start, new))) = ranges else {
+                break;
+            };
+            if parts.next() != Some("@@") {
                 break;
             }
+            let hunk = CutHunk {
+                header: start..offset,
+                old_start,
+                old_lines: 0,
+                new_start,
+                new_lines: 0,
+            };
+            open = Some((hunk, old, new));
         }
     }
-    safe_end
+    kept
 }
 
-/// Return the retained source bytes and total preview bytes, including any marker.
-fn field_size(value: &str, remaining: usize, kind: TextKind) -> (usize, usize) {
+fn cut(value: &str, remaining: usize, kind: TextKind) -> Cut {
     let limit = kind.limit().min(remaining);
     if value.len() <= limit {
-        return (value.len(), value.len());
+        return Cut { head: value.len(), tail: 0, hunk: None, bytes: value.len() };
     }
-    if kind == TextKind::UnifiedDiff {
-        let end = complete_diff_prefix(value, limit);
-        return (end, end);
+    let keep = limit.saturating_sub(FIELD_MARKER_RESERVE);
+    if kind == TextKind::UnifiedDiff
+        && let Some((end, hunk)) = cut_diff(value, keep)
+    {
+        return Cut { head: end, tail: 0, hunk: Some(hunk), bytes: end + FIELD_MARKER_RESERVE };
     }
-    // Keep the established per-field prefix and count when that preview fits.
-    let end = value.floor_char_boundary(limit.saturating_sub(FIELD_MARKER_RESERVE));
-    let digits = (value.len() - end).ilog10() as usize + 1;
-    (
-        end,
-        end + FIELD_MARKER_PREFIX.len() + digits + FIELD_MARKER_SUFFIX.len(),
-    )
+    let (head, tail) = if kind == TextKind::Output {
+        let head = value.floor_char_boundary(keep / 4);
+        (head, value.len() - value.ceil_char_boundary(value.len() - (keep - head)))
+    } else {
+        // Keep the established per-field prefix and count when that preview fits.
+        (value.floor_char_boundary(keep), 0)
+    };
+    let digits = (value.len() - head - tail).ilog10() as usize + 1;
+    Cut {
+        head,
+        tail,
+        hunk: None,
+        bytes: head + FIELD_MARKER_PREFIX.len() + digits + FIELD_MARKER_SUFFIX.len()
+            + usize::from(tail != 0) + tail,
+    }
+}
+
+impl Cut {
+    fn omitted(&self, value: &str) -> usize {
+        value.len() - self.head - self.tail
+    }
+
+    fn apply(&self, value: &mut String) {
+        let omitted = self.omitted(value);
+        if omitted == 0 {
+            return;
+        }
+        let preview = match &self.hunk {
+            Some(hunk) => format!(
+                "{}{}{}",
+                &value[..hunk.header.start],
+                hunk.header(value, omitted),
+                &value[hunk.header.end..self.head],
+            ),
+            None => format!(
+                "{}{FIELD_MARKER_PREFIX}{omitted}{FIELD_MARKER_SUFFIX}{}{}",
+                &value[..self.head],
+                if self.tail == 0 { "" } else { "\n" },
+                &value[value.len() - self.tail..],
+            ),
+        };
+        *value = preview;
+    }
 }
 
 fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
@@ -134,9 +222,9 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
     let mut needs_preview = false;
     visit(&mut |value, kind| {
         if let Some(remaining) = available {
-            let (end, bytes) = field_size(value, remaining, kind);
-            needs_preview |= end < value.len();
-            available = remaining.checked_sub(bytes);
+            let cut = cut(value, remaining, kind);
+            needs_preview |= cut.omitted(value) != 0;
+            available = remaining.checked_sub(cut.bytes);
         }
     });
     if !needs_preview {
@@ -146,19 +234,10 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
     let mut marker = available.is_none().then_some(AGGREGATE_MARKER);
     let mut remaining = limit - marker.map_or(0, str::len);
     visit(&mut |value, kind| {
-        let (end, bytes) = field_size(value, remaining, kind);
-        if bytes <= remaining {
-            remaining -= bytes;
-            let omitted = value.len() - end;
-            if omitted != 0 {
-                value.truncate(end);
-                if kind != TextKind::UnifiedDiff {
-                    value.push_str(&format!(
-                        "{FIELD_MARKER_PREFIX}{omitted}{FIELD_MARKER_SUFFIX}"
-                    ));
-                }
-                value.shrink_to_fit();
-            }
+        let cut = cut(value, remaining, kind);
+        if cut.bytes <= remaining {
+            remaining -= cut.bytes;
+            cut.apply(value);
         } else if let Some(marker) = marker.take() {
             // Use one existing text slot for the container-wide notice rather
             // than adding a marker to every subsequent field or changing shape.
@@ -173,7 +252,6 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
         }
     });
 }
-
 fn field(value: &mut Value, name: &str, kind: TextKind, visit: &mut TextVisitor<'_>) {
     if let Some(Value::String(value)) = value.get_mut(name) {
         visit(value, kind);
@@ -206,7 +284,7 @@ fn item(value: &mut Value, visit: &mut TextVisitor<'_>) {
                 fields.remove("stdout");
             }
             for name in ["aggregatedOutput", "stdout", "stderr"] {
-                field(value, name, TextKind::Plain, visit);
+                field(value, name, TextKind::Output, visit);
             }
         }
         Some("fileChange") => {
@@ -242,7 +320,7 @@ fn item(value: &mut Value, visit: &mut TextVisitor<'_>) {
                 .pointer_mut("/result/content")
                 .and_then(Value::as_array_mut)
             {
-                content(parts, TextKind::Plain, visit);
+                content(parts, TextKind::Output, visit);
             }
         }
         // User/assistant text, identities, arguments, statuses and errors are exact.
@@ -291,7 +369,7 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
                 *stdout = None;
             }
             for value in [aggregated_output, stdout, stderr].into_iter().flatten() {
-                visit(value, TextKind::Plain);
+                visit(value, TextKind::Output);
             }
         }
         ThreadItem::FileChange { changes, .. } => {
@@ -325,7 +403,7 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
         ThreadItem::McpToolCall {
             result: Some(result),
             ..
-        } => content(&mut result.content, TextKind::Plain, visit),
+        } => content(&mut result.content, TextKind::Output, visit),
         _ => {}
     }
 }
