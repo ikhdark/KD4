@@ -22,7 +22,9 @@ const MISSING_BASELINE: &str =
 const CANDIDATE_CHANGED: &str =
     "a new message or another change arrived while the finished work was being checked. Check the final state again.";
 const UNKNOWN_CHANGES: &str =
-    "Some changed files could not be identified or read. Inspect the changes and any worker receipts before claiming that they work.";
+    "Some files that a worker changed could not be identified. Inspect the changes and any worker receipts before claiming that they work.";
+const UNREADABLE: &str =
+    "These changed files could not be read, so nobody can tell whether they have run as they are now:";
 const UNFINISHED: &str =
     "KD4 did not finish checking in time which runs cover the changed files, so it is not established that they ran. That is no result about them.";
 const CHANGED_DURING_CHECK: &str =
@@ -44,11 +46,15 @@ const RUN_FAILED: &str = "A run KD4 linked to the changed code failed, which can
 const MAX_LISTED_FAILURES: usize = 3;
 const NOT_PROVEN_BY_CHECKS: &str = "Compiling, checking or testing it does not show that it works.";
 
+/// Behind the command that ran the earlier code.
+const SAME_CALL: &str = "The same call again: run_command";
 const DIRECT_ROUTE: &str = "If permitted, start the file by its plain path or use a consumer that visibly exercises it.";
 const INVENTORY_SOURCE: &str = "files_without_a_run";
 const INVENTORY_POINTER: &str = "/files";
-const INLINE_FILES: usize = 12;
-const NAMED_FILES: usize = 3;
+/// Names cost little next to the fixed text around them, and a count helps nobody.
+const INLINE_BYTES: usize = 4 * 1024;
+/// A record is one line for the user.
+const RECORD_BYTES: usize = 1024;
 const PAGE_FILES: usize = 100;
 
 #[derive(Debug)]
@@ -57,16 +63,26 @@ pub(crate) enum RuntimeGap {
     CandidateChanged,
     MissingBaseline,
     UnknownEndpoints,
+    /// Changed files with the error of their last read.
+    Unreadable(Vec<String>),
     /// The check took too long.
     Unfinished,
 }
 
 /// The files that a receipt seals in another state than the one that was checked.
 pub(super) fn changed_during_check(files: &[String]) -> String {
-    format!("{CHANGED_DURING_CHECK} {}.", listed(files, INLINE_FILES))
+    format!("{CHANGED_DURING_CHECK} {}.", listed(files, RECORD_BYTES))
 }
 
-fn listed(files: &[String], limit: usize) -> String {
+/// How many of the names fit, at least one.
+fn fitting(files: &[String], bytes: usize) -> usize {
+    let mut used = 0;
+    let fits = files.iter().take_while(|file| { used += file.len() + 2; used <= bytes }).count();
+    fits.max(1).min(files.len())
+}
+
+fn listed(files: &[String], bytes: usize) -> String {
+    let limit = fitting(files, bytes);
     let named = files.iter().take(limit).map(String::as_str).collect::<Vec<_>>().join(", ");
     match files.len().saturating_sub(limit) {
         0 => named,
@@ -107,7 +123,7 @@ impl RuntimeGap {
         match self {
             Self::Uncovered(files) => files.may_ask && turn.extension_data.get::<Asked>().is_none(),
             Self::CandidateChanged => turn.extension_data.get::<AskedToRecheck>().is_none(),
-            Self::MissingBaseline | Self::UnknownEndpoints | Self::Unfinished => false,
+            Self::MissingBaseline | Self::UnknownEndpoints | Self::Unreadable(_) | Self::Unfinished => false,
         }
     }
 
@@ -132,7 +148,7 @@ impl RuntimeGap {
         match self {
             Self::Uncovered(files) => {
                 let state = if files.only_failed() { format!("{ONLY_FAILED}.") } else { NO_RUN.to_owned() };
-                let nearest = files.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
+                let nearest = files.nearest().map(|nearest| format!(" {nearest}{}", files.same_call())).unwrap_or_default();
                 let elsewhere = files.elsewhere();
                 let mut request = format!("{state}{nearest}{elsewhere} {RUN_REQUIRED}");
                 if files.files.iter().all(|file| matches!(file.nearest, Some((_, Miss::Failed(_))))) {
@@ -156,6 +172,7 @@ impl RuntimeGap {
             Self::MissingBaseline => MISSING_BASELINE.into(),
             Self::CandidateChanged => CANDIDATE_CHANGED.into(),
             Self::UnknownEndpoints => UNKNOWN_CHANGES.into(),
+            Self::Unreadable(files) => format!("{UNREADABLE} {}.", listed(files, RECORD_BYTES)),
             Self::Unfinished => UNFINISHED.into(),
             Self::Uncovered(files) => files.record(),
         }
@@ -199,7 +216,7 @@ fn ran_elsewhere(name: &str, other: &str, command: &str) -> String {
 }
 
 /// As the model and the user read it: from the root of the project, if it lies there.
-fn name(root: &Path, path: &Path) -> String {
+pub(super) fn name(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
@@ -253,10 +270,18 @@ impl Uncovered {
         self.files.iter().find_map(|file| file.nearest.as_ref()).map(|(command, reason)| miss(command, *reason))
     }
 
+    /// The complete call behind the text of `nearest`, which is shortened. KD4 does not start it
+    /// itself: an earlier permission does not cover the changed code.
+    fn same_call(&self) -> String {
+        let nearest = self.files.iter().find(|file| file.nearest.is_some());
+        let call = nearest.filter(|file| matches!(file.nearest, Some((_, Miss::Outdated)))).and_then(|file| file.again.as_ref());
+        call.map(|call| format!(" {SAME_CALL}({call}).")).unwrap_or_default()
+    }
+
     /// The files and the nearest run in one short text.
     pub(crate) fn record(&self) -> String {
         let files = [self.names(false), self.names(true)].concat();
-        let named = listed(&files, NAMED_FILES);
+        let named = listed(&files, RECORD_BYTES);
         let nearest = self.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
         let state = if self.only_failed() { ONLY_FAILED } else { NOT_RUN };
         format!("{state}: {named}.{nearest}{} {NOT_PROVEN_BY_CHECKS}", self.elsewhere())
@@ -265,8 +290,9 @@ impl Uncovered {
     /// The files by name. A longer list is kept whole and can be read in pages.
     pub(crate) async fn inventory(&self, session: &Session) -> Value {
         let (changed, removed) = (self.names(false), self.names(true));
-        let shown = changed.len().min(INLINE_FILES);
-        let shown_removed = removed.len().min(INLINE_FILES - shown);
+        let shown = fitting(&changed, INLINE_BYTES);
+        let left = INLINE_BYTES.saturating_sub(changed.iter().take(shown).map(|name| name.len() + 2).sum());
+        let shown_removed = if shown == changed.len() { fitting(&removed, left) } else { 0 };
         let mut view = json!({
             "folder": self.root.to_string_lossy(),
             "changed": changed[..shown],

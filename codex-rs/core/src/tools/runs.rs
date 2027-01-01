@@ -65,10 +65,32 @@ fn text(output: &[u8]) -> String {
     }
 }
 
+/// A longer call would fill a notice, and the model still has it in its own context.
+const MAX_REPEATABLE_CALL: usize = 4 * 1024;
+
+/// What a call says about its program. How it is watched and allowed is chosen again each time.
+const REPEATABLE_ARGUMENTS: [&str; 6] = ["cmd", "program", "args", "script_body", "env", "login"];
+
+/// The call that starts the same command again. A program that gets input is not one call.
+fn repeatable_call(arguments: &str, cwd: &Path) -> Option<serde_json::Value> {
+    if arguments.len() > MAX_REPEATABLE_CALL {
+        return None;
+    }
+    let mut call: serde_json::Map<String, serde_json::Value> = serde_json::from_str(arguments).ok()?;
+    let is_set = |name: &str| call.get(name).is_some_and(|value| !value.is_null() && *value != false);
+    if ["tty", "pipe_stdin", "kept_server"].into_iter().any(is_set) {
+        return None;
+    }
+    call.retain(|name, value| REPEATABLE_ARGUMENTS.contains(&name.as_str()) && !value.is_null());
+    call.insert("workdir".into(), cwd.to_string_lossy().into());
+    Some(call.into())
+}
+
 /// Register before spawning so even a very short command has an owner.
 pub(crate) async fn launching(
     session: &Session,
     call_id: &str,
+    (arguments, cwd): (&str, &Path),
     environment: &HashMap<String, String>,
     edited: Vec<PathBuf>,
     expected_case: Option<ExpectedCase>,
@@ -76,6 +98,7 @@ pub(crate) async fn launching(
     let call = key(session, call_id);
     let around = Surroundings {
         environment: environment.clone(),
+        call: repeatable_call(arguments, cwd).map(Arc::new),
         edited,
         packages: |command: &FoundCommand, cwd: &Path, environment| {
             let inputs = cargo_packages(command, cwd, environment)?;
@@ -158,9 +181,15 @@ pub(crate) async fn judge(session: &Session, edits: Vec<Edit>) -> Judgement {
     let _stops_when_dropped = stop.clone().drop_guard();
     let judged = run_blocking_command_analysis(move || runs.judge(inputs, &|| stop.is_cancelled())).await;
     judged.ok().flatten().unwrap_or_else(|| Judgement {
-        not_run: edits.into_iter().map(|edit| NotRun { edit, nearest: None }).collect(),
+        not_run: edits.into_iter().map(|edit| NotRun { edit, nearest: None, again: None }).collect(),
         ..Judgement::default()
     })
+}
+
+/// The complete call that starts the same command again. Starting it stays the model's decision,
+/// with the permissions of that moment.
+pub(crate) async fn same_call(session: &Session, call_id: &str) -> Option<Arc<serde_json::Value>> {
+    runs(session).await.same_call(&key(session, call_id))
 }
 
 /// The newest command that ran code of a project and passed.

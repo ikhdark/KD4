@@ -222,7 +222,7 @@ impl WriteStdinHandler {
                 cancellation: &cancellation_token,
             }).await;
         }
-        let (incarnation, launch_turn_id) = match authorize_handle(&session, &args).await? {
+        let (incarnation, launch_turn_id) = match authorize_handle(&session, &args, failure_bound).await? {
             HandleAuthority::Live { incarnation, launch_turn_id } => (incarnation, launch_turn_id),
             HandleAuthority::Finished(receipt) => return Ok(receipt),
         };

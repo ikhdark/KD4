@@ -12,8 +12,8 @@ pub(crate) struct SessionConfiguration {
     pub(in crate::session) model: String,
     pub(in crate::session) model_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(in crate::session) model_reasoning_summary: Option<ReasoningSummaryConfig>,
-    /// Unset workers follow the root; a concrete value, including `default`,
-    /// is a persistent thread-local override.
+    /// A persistent override of the root thread, also with `default`. A worker follows its root,
+    /// whatever this says.
     pub(in crate::session) service_tier: Option<String>,
     /// Root thread and turn that the next turn's work belongs to.
     pub(in crate::session) validation_root_turn: Option<(String, String)>,

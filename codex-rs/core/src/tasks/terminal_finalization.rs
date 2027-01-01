@@ -33,6 +33,21 @@ use super::unsaved_turn_record_warning;
 const STOPPED_TURN_COVERAGE_LIMIT: Duration = Duration::from_secs(2);
 
 impl Session {
+    /// The turn whose work has ended, once its last records are written. An error names a turn that
+    /// still writes them after `limit`.
+    pub(crate) async fn wait_for_turn_finalization(&self, limit: Duration) -> Result<Option<String>, String> {
+        let terminal = {
+            let active = self.active_turn.lock().await;
+            active.as_ref().filter(|turn| turn.task.is_none()).and_then(|turn| turn.terminal.clone())
+        };
+        let Some(terminal) = terminal else { return Ok(None) };
+        let turn_id = terminal.turn_id().to_owned();
+        match tokio::time::timeout(limit, terminal.wait_completed()).await {
+            Ok(_) => Ok(Some(turn_id)),
+            Err(_) => Err(turn_id),
+        }
+    }
+
     pub(super) async fn finalize_turn_terminal(self: &Arc<Self>, finalization: &mut TerminalFinalization) {
         let turn_context = Arc::clone(&finalization.task.turn_context);
         turn_context

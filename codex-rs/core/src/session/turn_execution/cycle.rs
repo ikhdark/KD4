@@ -49,10 +49,7 @@ impl SamplingRequestSignalCollector {
             return Some(DeterministicCycle {
                 key: "empty".to_string(),
                 kind: DeterministicCycleKind::Empty,
-                failure_only: false,
                 failure_fingerprint: None,
-                repeated_failure: None,
-                failure_recovery: None,
             });
         }
         let wrappers = state.wrapper_ordinals();
@@ -69,9 +66,6 @@ impl SamplingRequestSignalCollector {
             .filter(|outcome| outcome.is_failure_evidence())
             .collect::<Vec<_>>();
         if !failures.is_empty() {
-            let suppressible_failure = failures.iter().all(|outcome| outcome.failure_is_terminal);
-            let failure_only = outcomes.len() == expected_outcomes
-                && outcomes.iter().all(|outcome| outcome.is_failure_evidence());
             let nested_only = failures.iter().all(|outcome| outcome.nested_in_code_mode);
             let mut fingerprints = failures
                 .iter()
@@ -80,18 +74,6 @@ impl SamplingRequestSignalCollector {
             fingerprints.sort_unstable();
             fingerprints.dedup();
             let failure_fingerprint = fingerprints.into_iter().collect::<Vec<_>>().join("|");
-            // Nested diagnostics belong to the actual nested action, never the
-            // surrounding script. A script can contain other effectful work,
-            // so it must not become a failure-suppression target.
-            let repeated_action_identity =
-                if failures.len() == 1 && !failures[0].nested_in_code_mode {
-                    state
-                        .structured_actions
-                        .get(&failures[0].ordinal)
-                        .map(|action| action.identity.clone())
-                } else {
-                    None
-                };
             let mut failure_action_bindings = failures
                 .iter()
                 .map(|outcome| {
@@ -118,15 +100,7 @@ impl SamplingRequestSignalCollector {
             return Some(DeterministicCycle {
                 key: format!("{key_prefix}:{failure_fingerprint}:{failure_action_identity}"),
                 kind,
-                failure_only,
-                failure_fingerprint: Some(failure_fingerprint.clone()),
-                failure_recovery: failures.iter().find_map(|outcome| outcome.failure_recovery.clone()),
-                repeated_failure: if suppressible_failure {
-                    repeated_action_identity
-                        .map(|action_identity| (action_identity, failure_fingerprint))
-                } else {
-                    None
-                },
+                failure_fingerprint: Some(failure_fingerprint),
             });
         }
         // An unresolved process or dependency wait can remain byte-for-byte
@@ -221,10 +195,7 @@ impl SamplingRequestSignalCollector {
                 semantic_evidence.as_deref().unwrap_or(&action_evidence)
             ),
             kind,
-            failure_only: false,
             failure_fingerprint: None,
-            repeated_failure: None,
-            failure_recovery: None,
         })
     }
 
@@ -290,10 +261,7 @@ pub(super) enum DeterministicCycleKind {
 pub(super) struct DeterministicCycle {
     pub(super) key: String,
     pub(super) kind: DeterministicCycleKind,
-    failure_only: bool,
     pub(super) failure_fingerprint: Option<String>,
-    pub(super) repeated_failure: Option<(String, String)>,
-    pub(super) failure_recovery: Option<Value>,
 }
 
 /// Shared only while consuming one settled request, never across tool execution.

@@ -97,6 +97,9 @@
   const commandEvidenceOf = commandEvidence.get.bind(commandEvidence);
   const setCommandEvidence = commandEvidence.set.bind(commandEvidence);
   const defineProperty = Object.defineProperty;
+  const coversAllOutput = ({streams_complete, stream_ranges, output_reduced, represented_producer_bytes}) =>
+    streams_complete === true && stream_ranges?.length === 2 &&
+    (output_reduced === true || represented_producer_bytes === stream_ranges[0].end + stream_ranges[1].end);
   const registerCommandEvidence = (value, completed = false) => {
     const observations = value.observations;
     const output = () => {
@@ -105,6 +108,10 @@
       const terminal = value.terminal;
       if (terminal?.retained_output_complete === true && typeof terminal.retained_output === "string")
         return terminal.retained_output;
+      // A poll after the end starts at the first byte again, so nothing joins it.
+      if (typeof terminal?.output === "string" && terminal.output !== "" &&
+          (terminal.completion_recovered === true || (observations.length > 1 && coversAllOutput(terminal))))
+        return terminal.output;
       let joined = "";
       for (let index = 0; index < observations.length; ++index)
         joined += observations[index]?.output ?? "";

@@ -10,6 +10,10 @@ pub(super) fn map_session_init_error(err: &anyhow::Error) -> CodexErr {
         return CodexErr::UnsupportedOperation(unsupported_operation(operation));
     }
 
+    if err.is::<super::session::ResumedHistoryChanged>() {
+        return CodexErr::InvalidRequest(crate::thread_manager::RESUMED_HISTORY_CHANGED.into());
+    }
+
     // Session startup also performs network-policy and configuration I/O.
     // An I/O kind alone cannot identify a storage path or justify data repair.
     CodexErr::Fatal(format!("Failed to initialize session: {err:#}"))

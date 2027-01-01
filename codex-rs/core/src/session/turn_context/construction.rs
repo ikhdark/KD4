@@ -30,7 +30,7 @@ impl Session {
         let configured_reasoning_effort =
             session_configuration.model_reasoning_effort.clone();
         let reasoning_effort = configured_reasoning_effort.clone();
-        let reasoning_summary = reasoning_summary::resolve(session_configuration, &model_info);
+        let reasoning_summary = reasoning_summary::resolve(session_configuration);
         let session_telemetry = session_telemetry.clone().with_model(
             session_configuration.model.as_str(),
             model_info.slug.as_str(),

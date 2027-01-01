@@ -58,21 +58,6 @@ pub(super) fn canonical_tool_action(payload: &ToolPayload) -> CanonicalToolActio
     }
 }
 
-pub(super) fn deterministic_action_identity(
-    tool_name: &ToolName,
-    action: &CanonicalToolAction,
-) -> Option<String> {
-    if !tool_name_matches(tool_name, "wait") && !tool_name_matches(tool_name, "wait_agent") {
-        return None;
-    }
-    if action.kind != ActionKind::Function {
-        return None;
-    }
-    let arguments = action.identity_payload.as_deref()?;
-    let action_class = serde_json::to_string(tool_name).ok()?;
-    Some(format!("{action_class}\n{arguments}"))
-}
-
 pub(super) fn structured_action_identity_from_canonical(
     tool_name: &ToolName,
     payload: &ToolPayload,

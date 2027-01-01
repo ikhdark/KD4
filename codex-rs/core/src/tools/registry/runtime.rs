@@ -52,15 +52,6 @@ impl ToolCleanupPolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum TerminalFailureReuse {
-    #[default]
-    Never,
-    /// Also permits reuse of a previously rejected malformed JSON payload.
-    /// The runtime must parse JSON before any effects. Syntax is rechecked by
-    /// the current parser; schema errors and transient failures do not qualify.
-    RequestRevisionAndJsonSyntax,
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ToolSemanticCapabilities {
@@ -107,9 +98,6 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
-    fn terminal_failure_reuse(&self) -> TerminalFailureReuse {
-        TerminalFailureReuse::Never
-    }
 
     /// Pure native front-door expansion, before scheduling and evidence policy
     /// select a runtime. No I/O, authorization or effects belong here.

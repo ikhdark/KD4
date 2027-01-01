@@ -450,7 +450,8 @@ impl ToolHistoryState {
         }
     }
 
-    fn artifact_identity(&self, id: &str) -> Option<(u64, &str)> {
+    /// The size and hash that the ledger recorded for an artifact.
+    pub fn artifact_identity(&self, id: &str) -> Option<(u64, &str)> {
         if let Some(ArtifactOrigin(_, bytes, sha, _)) = self.internal_artifact_origins.get(id) {
             return Some((*bytes, sha));
         }

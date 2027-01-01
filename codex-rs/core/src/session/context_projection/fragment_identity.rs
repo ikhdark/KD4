@@ -37,19 +37,16 @@ pub(super) fn fingerprint_fragments(
     fragment_digests.extend(
         rendered_turn_context_fragments
             .iter()
-            .map(|(key, slot, text)| {
+            .map(|(key, text)| {
                 let item = Session::build_context_contribution_items_from_rendered_fragments(
-                    vec![(*slot, text.clone())],
+                    vec![text.clone()],
                 );
                 let mut digest = digest_context_fragments(&item).remove(0);
                 digest.key = key.clone();
                 digest
             }),
     );
-    // A timeout is not an authoritative empty snapshot. Keep the exact
-    // earlier source identities so it cannot revoke or rename its neighbors.
-    // Only exact same-scope retained bodies count as delivered; a digest alone
-    // must never assert that an absent instruction survived replacement.
+
     fragment_digests.sort_by(|a, b| a.key.cmp(&b.key));
     fragment_digests
 }

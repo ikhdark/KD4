@@ -180,11 +180,9 @@ impl ThreadManagerState {
                 };
                 if let Some(reason) = late_reason {
                     // This caller reconstructed history and settings before the
-                    // drain. Retry with a fresh read instead of replaying it.
-                    return Err(CodexErr::InvalidRequest(format!(
-                        "stopped thread {} retired after {reason}; retry resume to reload persisted history",
-                        resumed.conversation_id,
-                    )));
+                    // drain. It reads them again instead of replaying them.
+                    tracing::info!(target: "codex_core::thread_manager", thread_id = %resumed.conversation_id, reason, "a stopped thread retired late; its history is read again");
+                    return Err(CodexErr::InvalidRequest(super::RESUMED_HISTORY_CHANGED.into()));
                 }
             }
         }

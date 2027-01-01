@@ -1,72 +1,39 @@
 //! Owns collecting the extension context of one projection.
 
-use codex_protocol::protocol::ContextFragmentDigest;
+use codex_context_fragments::ModelContextBudget;
 
 use super::CONTRIBUTION_SCOPE;
-use super::PromptSlot;
 use super::RenderedFragment;
 use super::context_contribution_index;
-use super::retention::retained_contributions;
-use crate::context_manager::ContextManager;
+use super::take_prompt_fragment_with_identity;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 pub(in crate::session) const CONTRIBUTION_KEY_PREFIX: &str = "turn-contributor:";
-const CONTRIBUTOR_UNAVAILABLE: &str =
-    "is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained.";
-
-pub(in crate::session) struct ContributedContext {
-    pub(in crate::session) rendered_turn_context_fragments: Vec<RenderedFragment>,
-    /// Notices for contributors that neither answered nor left accepted context.
-    pub(in crate::session) unavailable_items: Vec<(PromptSlot, String)>,
-}
 
 impl Session {
+    /// Contributors answer from memory, in registration order.
     pub(in crate::session) async fn collect_context_contributions(
         &self,
         turn_context: &TurnContext,
-        represented_digests: Option<&[ContextFragmentDigest]>,
-        retained_history: &ContextManager,
-    ) -> ContributedContext {
-        let mut contributions = Vec::new();
-        let mut unavailable_items = Vec::new();
-        let fallback_digests = if represented_digests.is_none() {
-            self.current_fragment_digests().await
-        } else {
-            None
-        };
-        let retention_digests = represented_digests.or(fallback_digests.as_deref());
-        let mut all_retained = Vec::new();
-        let batches = self.poll_context_contributors().await;
-        for (producer, batch) in batches.into_iter().enumerate() {
-            let prefix = format!("{CONTRIBUTION_KEY_PREFIX}{CONTRIBUTION_SCOPE}:{producer}:");
-            let Some(batch) = batch else {
-                let retained = retained_contributions(&prefix, retention_digests, retained_history);
-                if retained.is_empty() {
-                    unavailable_items.push((PromptSlot::SeparateDeveloper, format!(
-                        "Context contributor {CONTRIBUTION_SCOPE}:{producer} {CONTRIBUTOR_UNAVAILABLE}"
-                    )));
-                }
-                all_retained.extend(retained);
-                continue;
-            };
-            for (fragment_index, fragment) in batch.into_iter().enumerate() {
+    ) -> Vec<RenderedFragment> {
+        let mut budget = ModelContextBudget::default();
+        let mut rendered = Vec::new();
+        for (producer, contributor) in self.services.extensions.context_contributors().iter().enumerate() {
+            let fragments = contributor.contribute_thread_context(
+                &self.services.session_extension_data,
+                &self.services.thread_extension_data,
+            ).await;
+            for (fragment_index, fragment) in fragments.into_iter().enumerate() {
                 // Pair registration and source-local positions before admission.
                 let index = context_contribution_index(producer, fragment_index);
-                contributions.push((format!("{prefix}{index}"), index, fragment));
+                if let Some(text) = take_prompt_fragment_with_identity(
+                    &fragment, &mut budget, &turn_context.sub_id, index,
+                ) {
+                    rendered.push((format!("{CONTRIBUTION_KEY_PREFIX}{CONTRIBUTION_SCOPE}:{producer}:{index}"), text));
+                }
             }
         }
-        let rendered_turn_context_fragments = self
-            .admit_context_contributions(
-                turn_context,
-                retention_digests,
-                all_retained,
-                contributions,
-            )
-            .await;
-        ContributedContext {
-            rendered_turn_context_fragments,
-            unavailable_items,
-        }
+        rendered
     }
 }

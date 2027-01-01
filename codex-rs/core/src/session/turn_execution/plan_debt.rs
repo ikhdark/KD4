@@ -26,7 +26,6 @@ impl TurnExecutionControl {
                 != plan.as_ref().map(|plan| &plan.progress_revision)
             {
                 self.plan_updated_since_input = plan.is_some();
-                self.step_rounds = 0;
             }
         }
         self.plan = plan;

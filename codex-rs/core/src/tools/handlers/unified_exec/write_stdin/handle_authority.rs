@@ -26,6 +26,7 @@ pub(super) enum HandleAuthority {
 pub(super) async fn authorize_handle(
     session: &Session,
     args: &WriteStdinArgs,
+    failure_bound: Option<tokio::time::Instant>,
 ) -> Result<HandleAuthority, FunctionCallError> {
     // Capture the launch turn with the handle, before this interaction
     // can retire the process. A finished receipt cannot dispatch input.
@@ -41,8 +42,10 @@ pub(super) async fn authorize_handle(
         && args.intent().passive
         && let Some(incarnation) = args.incarnation
     {
-        match session.retained_process_result_with_streams(args.session_id, incarnation, args.recover_streams).await {
-            Ok(Some(result)) => return Ok(HandleAuthority::Finished(completed_process_output(result, args))),
+        match session.retained_process_result_with_streams(args.session_id, incarnation).await {
+            Ok(Some(result)) => return Ok(HandleAuthority::Finished(
+                completed_process_output(session, result, args, failure_bound).await,
+            )),
             Ok(None) => {}
             Err(cause) => durable_error = Some(cause),
         }

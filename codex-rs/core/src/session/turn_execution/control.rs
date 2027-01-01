@@ -1,6 +1,5 @@
 //! Advance execution baselines and build per-request collectors.
 
-use super::convergence::NO_PROGRESS_ASSESSMENT_THRESHOLD;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -11,8 +10,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_tools::ToolName;
-use codex_tools::ToolPayload;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -26,8 +23,6 @@ use super::SamplingRequestSettledState;
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
 use super::TurnExecutionControl;
-use super::action_identity::canonical_tool_action;
-use super::action_identity::structured_action_identity_from_canonical;
 use super::turn_checks::FIRST_REQUEST;
 
 impl TurnExecutionControl {
@@ -58,18 +53,8 @@ impl TurnExecutionControl {
             running_commands: BTreeMap::new(),
             earlier_commands: BTreeMap::new(),
             late_commands: Default::default(),
-            no_progress_streak: 0,
-            continuations_without_progress: 0,
-            source_actions_since_progress: 0,
-            next_assessment_at: NO_PROGRESS_ASSESSMENT_THRESHOLD,
             tool_free_exec_streak: 0,
-            unproductive_wait_streak: 0,
-            wait_advice_issued: false,
             inherited_blocks: BTreeSet::new(),
-            step_rounds: 0,
-            reviewed_steps: BTreeSet::new(),
-            guard_notice_pending: None,
-            guard_notice_outcome: None,
         }
     }
 
@@ -119,7 +104,6 @@ impl TurnExecutionControl {
             state: Arc::new(Mutex::new(SamplingRequestSignalState::default())),
             late_commands: Arc::clone(&self.late_commands),
             dispatch_ledger: Some(Arc::clone(&self.dispatch_ledger)),
-            request_state_revision: baselines.revision_key(),
             observed_state: format!(
                 "attributed_mutation={};plan={};input={};instruction={};tool_exposure={}",
                 baselines.attributed_mutation_revision,
@@ -165,17 +149,11 @@ impl TurnExecutionControl {
         self.issued_directives.clear();
 
         self.input_revision = self.input_revision.saturating_add(1);
-        // New input is progress; advisories re-arm for the new request.
-        self.reset_assessment(NO_PROGRESS_ASSESSMENT_THRESHOLD);
-        // What follows new input is not attributable to an earlier notice.
-        self.guard_notice_pending = None;
         self.tool_free_exec_streak = 0;
-        self.unproductive_wait_streak = 0;
         // A report from a child or peer is new information, not a new instruction.
         // New instructions reset passive cycle identity, not durable recovery debt.
         if instructions_changed {
-            self.wait_advice_issued = false;
-            self.step_rounds = 0;
+
             self.inherit_blocks();
             self.instruction_revision = self.instruction_revision.saturating_add(1);
             self.reset_convergence();
@@ -186,73 +164,14 @@ impl TurnExecutionControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let timing = Arc::clone(&ledger.timing);
 
-        let syntax_failures = std::mem::take(&mut ledger.argument_syntax_failures);
         let failure_identities = std::mem::take(&mut ledger.failure_identities);
         *ledger = DeterministicDispatchLedger::new(timing);
 
-        ledger.argument_syntax_failures = syntax_failures;
         // Attempt identity is not dispatch proof; the history's observed state
         // decides whether a later attempt is still an unchanged repeat.
         ledger.failure_identities = failure_identities;
         drop(ledger);
     }
-
-    /// Existing durable call/result pairs are the failure-memory journal.
-    /// Reparse with this build before retaining a versioned syntax diagnosis.
-    /// We do not rehydrate state-sensitive schema/plan/artifact failures.
-    pub(crate) fn rehydrate_argument_failures(
-        &self,
-        items: &[codex_protocol::models::ResponseItem],
-    ) {
-        use codex_protocol::models::ResponseItem;
-        let recent = &items[items.len().saturating_sub(256)..];
-        let mut calls = BTreeMap::new();
-        let mut diagnoses = BTreeMap::new();
-        for item in recent {
-            match item {
-                ResponseItem::FunctionCall {
-                    name,
-                    namespace: None,
-                    arguments,
-                    call_id,
-                    ..
-                } => {
-                    let payload = ToolPayload::Function {
-                        arguments: arguments.clone(),
-                    };
-                    let canonical = canonical_tool_action(&payload);
-                    if canonical.identity_payload.is_none()
-                        && let Some(action) = structured_action_identity_from_canonical(
-                            &ToolName::plain(name.clone()),
-                            &payload,
-                            &canonical,
-                        )
-                    {
-                        calls.insert(call_id, action.identity);
-                    }
-                }
-                ResponseItem::FunctionCallOutput {
-                    call_id, output, ..
-                } if output.success == Some(false) => {
-                    if let Some(identity) = calls.get(call_id) {
-                        diagnoses.insert(
-                            identity.clone(),
-                            format!("json-argument-syntax-v1:{identity}"),
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.dispatch_ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .argument_syntax_failures = diagnoses;
-    }
-
-
-
-
 
     pub(crate) fn admit_directive(&mut self, directive: &str) -> bool {
         self.issued_directives.insert(directive.to_string())

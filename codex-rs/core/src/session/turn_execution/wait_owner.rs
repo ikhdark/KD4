@@ -69,13 +69,5 @@ pub(crate) struct AuthoritativeWaitOwnerResult {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AuthoritativeWaitResolution {
-    Blocked(AuthoritativeWaitOwnerResult),
     Terminal(AuthoritativeWaitOwnerResult),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BlockedWaitGuard {
-    pub(crate) owner: String,
-    pub(crate) state_revision: String,
-    pub(crate) assignment_ids: Vec<String>,
 }

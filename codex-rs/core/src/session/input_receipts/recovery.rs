@@ -14,6 +14,40 @@ use crate::tool_history::INTERRUPTED_INPUT_SOURCE;
 const INTERRUPTED_SUBMISSION: &str =
     "was interrupted before recording and has not been re-admitted or executed by recovery. Its exact prompt and context are retained at /items/input and /items/additional_context. Do not resume it without an explicit user request. Preserve each source's original authority.";
 
+const PROMPT_BELOW: &str = "Its text:";
+/// A longer prompt is read from the place that the notice names.
+const MAX_INLINE_PROMPT_TOKENS: usize = 10_000;
+
+/// What the user had written, so that the model knows it when the user only says to go on.
+fn prompt_text(input: &[UserInput]) -> Option<String> {
+    let text = input.iter().filter_map(|part| match part {
+        UserInput::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join("\n");
+    (!text.is_empty() && !codex_utils_string::approx_token_count_exceeds(&text, MAX_INLINE_PROMPT_TOKENS)).then_some(text)
+}
+
+const MAYBE_UNHANDLED: &str =
+    "The record of this chat has a gap, so nobody can tell whether these messages of yours were handled. Send again what you still need:";
+const WITHOUT_TEXT: &str = "(a message without text)";
+const MAX_SHOWN_MESSAGE: usize = 2_000;
+
+/// A history with a gap neither replays nor settles them, so the user has to know which ones they are.
+pub(in crate::session) fn unhandled_messages_warning(pending: &[InputReceipt]) -> Option<String> {
+    let messages = pending.iter().filter(|receipt| !receipt.repair_only)
+        .filter_map(|receipt| serde_json::from_str::<ReceiptInput>(receipt.payload.as_deref()?).ok())
+        .filter(|payload| !payload.input.is_empty())
+        .map(|payload| {
+            let text = prompt_text(&payload.input).unwrap_or_else(|| WITHOUT_TEXT.to_owned());
+            match text.char_indices().nth(MAX_SHOWN_MESSAGE) {
+                Some((end, _)) => format!("- {}…", &text[..end]),
+                None => format!("- {text}"),
+            }
+        })
+        .collect::<Vec<_>>();
+    (!messages.is_empty()).then(|| format!("{MAYBE_UNHANDLED}\n{}", messages.join("\n")))
+}
+
 const RECOVERED_STEER_PREFIX: &str = "recovered_steer_";
 
 fn recovered_steer_notice(item: &RolloutItem) -> Option<(&ItemCompletedEvent, &str, &str)> {
@@ -288,6 +322,10 @@ impl Session {
                     user_item.id = id.to_string();
                     user_item.client_id = Some(receipt.client_id.clone());
                     user_item.content.push(UserInput::Text { text: notice.clone(), text_elements: Vec::new() });
+                    let notice = match prompt_text(&payload.input) {
+                        Some(text) => format!("{notice}\n{PROMPT_BELOW}\n{text}"),
+                        None => notice,
+                    };
                     let response = ResponseItem::Message {
                         id: Some(id), role: "user".to_string(),
                         content: vec![codex_protocol::models::ContentItem::InputText { text: notice }],

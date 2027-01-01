@@ -5,7 +5,6 @@ mod fragment_identity;
 mod world_state_messages;
 
 use super::*;
-use super::context_contributors::collection::ContributedContext;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ContextFragmentDigest;
 use crate::context::ContextualUserFragment;
@@ -60,16 +59,7 @@ impl Session {
             turn_context.config.include_environment_context,
             self.features.enabled(Feature::Personality),
         );
-        let ContributedContext {
-            rendered_turn_context_fragments,
-            unavailable_items,
-        } = self
-            .collect_context_contributions(
-                turn_context,
-                represented_digests,
-                &retained_history,
-            )
-            .await;
+        let rendered_turn_context_fragments = self.collect_context_contributions(turn_context).await;
         // Opaque extension contributions never share a message with typed stable
         // permissions/capabilities. Keep conservative stable classification intact.
         let multi_agent_v2_usage_hint_text = (turn::agent_surface_stage(self, turn_context)
@@ -82,11 +72,7 @@ impl Session {
         let delegation_policy: ResponseItem =
             ContextualUserFragment::into(crate::context::MultiAgentModeInstructions);
         let mut stable_items = vec![delegation_policy.clone()];
-        stable_items.extend(
-            Self::build_context_contribution_items_from_rendered_fragments(
-                unavailable_items.clone(),
-            ),
-        );
+
         if let Some(message) =
             crate::context_manager::updates::build_developer_update_item(stable_developer_sections)
         {
@@ -120,8 +106,7 @@ impl Session {
         let mut turn_context_items = Self::build_context_contribution_items_from_rendered_fragments(
             rendered_turn_context_fragments
                 .into_iter()
-                .map(|(_, slot, text)| (slot, text))
-                .chain(unavailable_items)
+                .map(|(_, text)| text)
                 .collect(),
         );
         if let Some(retractions) = crate::context_manager::updates::build_developer_update_item(

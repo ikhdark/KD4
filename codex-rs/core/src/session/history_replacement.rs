@@ -173,7 +173,17 @@ impl Session {
             }
             // Decided under the commit gate, so nothing can be recorded between
             // this answer and the replacement.
-            let Some(newer) = basis.newer_items(&expected_source_history, &source_history) else {
+            let newer = basis.newer_items(&expected_source_history, &source_history);
+            // A finished checkpoint still describes its source when something settled was recorded
+            // after it. Keep both, exactly as a checkpoint that was prepared ahead.
+            let (basis, newer) = match (basis, newer) {
+                (ReplacementBasis::WholeHistory, None) => (
+                    ReplacementBasis::SettledPrefix,
+                    ReplacementBasis::SettledPrefix.newer_items(&expected_source_history, &source_history),
+                ),
+                unchanged => unchanged,
+            };
+            let Some(newer) = newer else {
                 return Err(CodexErr::InvalidRequest(
                     "Conversation history changed during remote compaction; original history was retained.".to_string(),
                 ));

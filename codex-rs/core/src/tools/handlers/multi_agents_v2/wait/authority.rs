@@ -13,7 +13,6 @@ use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 
-use super::AgentPath;
 use super::JsonValue;
 use super::assignment_local_failure;
 use super::continuation::sha256_text;
@@ -219,48 +218,8 @@ fn authoritative_wait_snapshot(
     })
 }
 
-pub(crate) async fn inspect_authoritative_wait_snapshot(
-    session: &crate::session::session::Session,
-    turn: &crate::session::turn_context::TurnContext,
-    assignment_ids: &[String],
-) -> Option<AuthoritativeWaitSnapshot> {
-    if assignment_ids.is_empty() {
-        return None;
-    }
-    let coordinator = session.services.agent_control.task_coordinator();
-    let root_session_id = coordinator.root_session_id()?;
-    let consuming_agent_path = turn
-        .session_source
-        .get_agent_path()
-        .unwrap_or_else(AgentPath::root)
-        .to_string();
-    let guarded_assignment_ids = assignment_ids
-        .iter()
-        .map(|assignment_id| AssignmentId::parse(assignment_id).ok())
-        .collect::<Option<BTreeSet<_>>>()?;
-    let store = coordinator.store()?;
-    let assignments = hydrate_wait_owner_assignments(
-        coordinator,
-        Some(&store),
-        Some(&root_session_id),
-        &consuming_agent_path,
-    )
-    .await
-    .ok()?;
-    // The saved revision describes the complete owner set, not just the last
-    // delivered deltas. Never discard new recovery children before comparing it.
-    if !guarded_assignment_ids
-        .iter()
-        .all(|id| assignments.tasks.contains_key(id))
-    {
-        return None;
-    }
-    let states = authoritative_wait_states(&assignments)?;
-    authoritative_wait_snapshot(Some(&root_session_id), &consuming_agent_path, &states)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AuthoritativeWaitSnapshot {
-    pub(crate) owner: String,
-    pub(crate) state_revision: String,
+struct AuthoritativeWaitSnapshot {
+    owner: String,
+    state_revision: String,
 }

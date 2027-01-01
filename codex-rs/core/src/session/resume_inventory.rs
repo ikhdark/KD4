@@ -36,7 +36,7 @@ use outstanding::summarize_outstanding;
 const INVALID_IDENTITY: &str =
     "resume_filter identities must be nonempty, at most 512 bytes and contain no control characters; use occurrence from the inventory for a longer call ID";
 const INVALID_OCCURRENCE: &str =
-    "resume_filter.occurrence requires rollout_item_index and a 64-digit lowercase sha256 from the invocation. It selects invocations and arguments only; combine only with call_id or unresolved_only.";
+    "resume_filter.occurrence requires rollout_item_index and a 64-digit lowercase sha256 from the invocation.";
 const INVENTORY_POPULATION: &str =
     "retained durable command lifecycle/process checkpoints and unmatched prior-turn invocations, current process owner, and history/command artifact references; omitted historical records and unrecorded effects remain unknown";
 const INVENTORY_CONSISTENCY: &str =
@@ -174,8 +174,7 @@ impl ResumeInventoryFilter {
         }
         if let Some(key) = &self.occurrence
             && (key.sha256.len() != 64
-                || !key.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                || self.parent_cell_id.is_some() || self.artifact_id.is_some() || self.session_id.is_some())
+                || !key.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
         {
             return Err(INVALID_OCCURRENCE.into());
         }
@@ -188,6 +187,11 @@ impl ResumeInventoryFilter {
     }
 
     fn matches(&self, record: &Value) -> bool {
+        // An occurrence names one exact invocation. Its row has no cell, artifact or session of its
+        // own, so asking it for them would hide the very row that was named.
+        if self.occurrence.is_some() && (self.parent_cell_id.is_some() || self.artifact_id.is_some() || self.session_id.is_some()) {
+            return Self { parent_cell_id: None, artifact_id: None, session_id: None, ..self.clone() }.matches(record);
+        }
         self.parent_cell_id.as_deref().is_none_or(|id| record["parent_cell_id"].as_str() == Some(id))
             && self.occurrence.as_ref().is_none_or(|key| {
                 record["occurrence"]["rollout_item_index"] == key.rollout_item_index
@@ -201,6 +205,32 @@ impl ResumeInventoryFilter {
                 && record["current_status"] != ObservationStatus::Exited.as_str()
                 && record["status"] != ObservationStatus::Exited.as_str()))
     }
+}
+
+const FINISHED_LEFT_OUT: &str =
+    "Operations with a recorded end and readable evidence are only counted here, because all of them would not fit. resume_filter selects any of them.";
+
+/// Whether that took anything out.
+fn leave_out_finished(inventory: &mut Value) -> bool {
+    let mut left_out = json!({});
+    for (group, is_settled) in [
+        ("operations", (|row: &Value| row["terminal_receipt"].is_object()) as fn(&Value) -> bool),
+        ("retained_evidence", |row: &Value| {
+            row["access"] == codex_tool_artifacts::ArtifactAccess::Readable.as_str() && row["identity_matches_record"] != false
+        }),
+    ] {
+        let Some(rows) = inventory[group].as_array_mut() else { continue };
+        let before = rows.len();
+        rows.retain(|row| !is_settled(row));
+        if rows.len() < before {
+            left_out[group] = json!(before - rows.len());
+        }
+    }
+    let is_changed = left_out.as_object().is_some_and(|groups| !groups.is_empty());
+    if is_changed {
+        inventory["left_out"] = json!({"counts": left_out, "meaning": FINISHED_LEFT_OUT});
+    }
+    is_changed
 }
 
 impl Session {
@@ -224,8 +254,8 @@ impl Session {
         let mut pending = PendingToolRecovery::default();
         // Pending call rows have none of these identities; no invocation can
         // match a filter that requests one.
-        let mut prior_history = filter.is_none_or(|filter| filter.parent_cell_id.is_none()
-            && filter.artifact_id.is_none() && filter.session_id.is_none());
+        let mut prior_history = filter.is_none_or(|filter| filter.occurrence.is_some()
+            || filter.parent_cell_id.is_none() && filter.artifact_id.is_none() && filter.session_id.is_none());
         let call_filter = filter.and_then(|filter| filter.call_id.as_deref());
         let arguments_filter = filter.filter(|filter| call_filter.is_some() || filter.occurrence.is_some());
         let mut argument_items = Vec::new();
@@ -406,6 +436,17 @@ impl Session {
                 {
                     break;
                 }
+            }
+        }
+        // Finished work is the bulk of a long session, and what this is asked for is the rest.
+        if filter.is_none() && leave_out_finished(&mut inventory) {
+            let work_summary = inventory["outstanding"]["work_graph"].take();
+            summarize_outstanding(filter, total_operations, &mut inventory);
+            inventory["outstanding"]["work_graph"] = work_summary;
+            outstanding::bound_summary(&mut inventory["outstanding"]);
+            let mut snapshot = InventoryWriter::new(Vec::new());
+            if snapshot.write_json(&inventory)? {
+                return String::from_utf8(snapshot.inner).map_err(|error| error.to_string());
             }
         }
         pages::freeze(self, origin, inventory).await

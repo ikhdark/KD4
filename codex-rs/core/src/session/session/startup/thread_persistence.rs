@@ -78,6 +78,19 @@ pub(super) async fn open_live_thread(
     Ok((guarded, resume_snapshot))
 }
 
+/// Settings, ancestry and response pages come from a history that is no longer the newest one.
+/// Whoever prepared them has to read it again.
+#[derive(Debug)]
+pub(in crate::session) struct ResumedHistoryChanged;
+
+impl std::fmt::Display for ResumedHistoryChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::thread_manager::RESUMED_HISTORY_CHANGED)
+    }
+}
+
+impl std::error::Error for ResumedHistoryChanged {}
+
 /// Replaces the prepared history with the one the writer opened, if they agree.
 pub(super) async fn adopt_opened_history(
     initial_history: &mut InitialHistory,
@@ -90,8 +103,7 @@ pub(super) async fn adopt_opened_history(
         // admission. Compare the actual open prefix, not just its first header.
         let prepared = Arc::clone(&resumed.history);
         let history = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            const CHANGED: &str = "history changed while opening the resumed thread; retry resume";
-            anyhow::ensure!(prepared.len() == history.len(), "{CHANGED}");
+            anyhow::ensure!(prepared.len() == history.len(), ResumedHistoryChanged);
             let (mut before_record, mut opened_record) = (Vec::new(), Vec::new());
             for (before, opened) in prepared.iter().zip(history.iter()) {
                 // Equal records have equal values. Unequal ones may only order a map
@@ -112,9 +124,9 @@ pub(super) async fn adopt_opened_history(
                     && codex_rollout::is_rollout_reconstruction_notice(left)
                     && codex_rollout::is_rollout_reconstruction_notice(right)
                 {
-                    anyhow::ensure!(serde_json::to_value(a)? == serde_json::to_value(b)?, "{CHANGED}");
+                    anyhow::ensure!(serde_json::to_value(a)? == serde_json::to_value(b)?, ResumedHistoryChanged);
                 } else {
-                    anyhow::ensure!(serde_json::to_value(before)? == serde_json::to_value(opened)?, "{CHANGED}");
+                    anyhow::ensure!(serde_json::to_value(before)? == serde_json::to_value(opened)?, ResumedHistoryChanged);
                 }
             }
             Ok(history)

@@ -106,6 +106,28 @@ pub(super) struct Required {
     unknown: bool,
 }
 
+/// The files that have to run, as they are now.
+struct Files {
+    observed: Vec<Observed>,
+    /// With the error of the last try.
+    unreadable: Vec<String>,
+}
+
+/// Another program can hold a file for a moment, which says nothing about it.
+fn read_held(path: &Path) -> std::io::Result<Vec<u8>> {
+    const PAUSES_MS: [u64; 3] = [50, 200, 500];
+    let mut pauses = PAUSES_MS.into_iter();
+    loop {
+        match std::fs::read(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => match pauses.next() {
+                Some(pause) => std::thread::sleep(std::time::Duration::from_millis(pause)),
+                None => return Err(error),
+            },
+            result => return result,
+        }
+    }
+}
+
 /// What the runs so far say about the changed files.
 #[derive(Default)]
 pub(super) struct Assessed {
@@ -132,23 +154,22 @@ impl Required {
         self.files.entry(root.join(name)).or_default().workers.push(layouts.get(name).cloned());
     }
 
-    /// The files that have to run, and whether all of them are known and could be read.
-    async fn read(self, project: &Arc<Project>) -> (Vec<Observed>, bool) {
-        let Self { files, unknown } = self;
+    async fn read(self, project: &Arc<Project>) -> Files {
+        let files = self.files;
         let project = Arc::clone(project);
         let observed = tokio::task::spawn_blocking(move || {
-            let mut complete = !unknown;
+            let mut unreadable = Vec::new();
             let mut observed = Vec::new();
             for (path, evidence) in files {
                 if !project.has_to_run(&path) {
                     continue;
                 }
                 // A failed read is not a deletion.
-                let source = match std::fs::read(&path) {
+                let source = match read_held(&path) {
                     Ok(source) => Some(source),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(_) => {
-                        complete = false;
+                    Err(error) => {
+                        unreadable.push(format!("{} ({error})", super::runtime_gap::name(project.root(), &path)));
                         continue;
                     }
                 };
@@ -159,15 +180,16 @@ impl Required {
                 let is_own = evidence.local.as_ref().is_some_and(|last| last.is_own_state(source.as_deref()));
                 observed.push(Observed { path, evidence, source, digest, is_own });
             }
-            (observed, complete)
+            Files { observed, unreadable }
         });
-        observed.await.unwrap_or_default()
+        // Nothing read is not the same as nothing to read.
+        observed.await.unwrap_or_else(|error| Files { observed: Vec::new(), unreadable: vec![error.to_string()] })
     }
 
     /// The files that a run can cover.
     pub(super) async fn into_files(self, project: &Arc<Project>) -> FileChanges {
-        let (files, _) = self.read(project).await;
-        let (edits, _) = edits(files, Arc::default()).await;
+        let files = self.read(project).await;
+        let (edits, _) = edits(files.observed, Arc::default()).await;
         let (removed, changed): (Vec<_>, Vec<_>) = edits.into_iter().partition(|edit| edit.deleted);
         let paths = |edits: Vec<Edit>| edits.into_iter().map(|edit| edit.path).collect();
         FileChanges { changed: paths(changed), removed: paths(removed) }
@@ -215,7 +237,8 @@ impl Required {
     pub(super) async fn assess(self, session: &Session, turn: &TurnContext, is_beside: bool) -> Assessed {
         let project = super::project(turn);
         let work = super::work(turn);
-        let (files, is_complete) = self.read(&project).await;
+        let is_unknown = self.unknown;
+        let Files { observed: files, unreadable } = self.read(&project).await;
         let others = Arc::new(left_to_others(&files, session, turn).await);
         let (edits, contents) = edits(files, Arc::clone(&others)).await;
         let mut assessed = Assessed::default();
@@ -247,8 +270,12 @@ impl Required {
                 assessed.gap = Some(RuntimeGap::Uncovered(Uncovered::new(&project, open, &history.elsewhere, may_ask)));
             }
         }
-        if assessed.gap.is_none() && !is_complete {
-            assessed.gap = Some(RuntimeGap::UnknownEndpoints);
+        if assessed.gap.is_none() {
+            assessed.gap = if !unreadable.is_empty() {
+                Some(RuntimeGap::Unreadable(unreadable))
+            } else {
+                is_unknown.then_some(RuntimeGap::UnknownEndpoints)
+            };
         }
         assessed
     }

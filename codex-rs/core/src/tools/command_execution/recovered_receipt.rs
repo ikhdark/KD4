@@ -11,7 +11,7 @@ use super::CommandTerminalFacts;
 const TERMINAL_DETAILS_NOT_RETAINED: &str =
     "Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.";
 const RETAINED_RECEIPT_NOTICE: &str =
-    "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. End publication is separate from process outcome and output capture. Output is not replayed; use the retained output reference. Do not restart the command.";
+    "Retained receipt, not a live handle; do not restart the command. Without process_exited its end is not established. output is not filled in here: read output_reference.";
 
 impl CommandExecutionLedger {
     pub(crate) async fn completed_process_result(
@@ -19,14 +19,22 @@ impl CommandExecutionLedger {
         process_id: u32,
         incarnation: uuid::Uuid,
     ) -> Option<serde_json::Value> {
-        self.completed_process_result_with_streams(process_id, incarnation, false).await
+        self.retained_result(process_id, incarnation, /*with_streams*/ false).await
     }
 
     pub(crate) async fn completed_process_result_with_streams(
         &self,
         process_id: u32,
         incarnation: uuid::Uuid,
-        recover_streams: bool,
+    ) -> Option<serde_json::Value> {
+        self.retained_result(process_id, incarnation, /*with_streams*/ true).await
+    }
+
+    async fn retained_result(
+        &self,
+        process_id: u32,
+        incarnation: uuid::Uuid,
+        with_streams: bool,
     ) -> Option<serde_json::Value> {
         let state = self.state.lock().await;
         if state.process.running.get(&process_id).is_some_and(|command| command.incarnation == incarnation) {
@@ -128,7 +136,7 @@ impl CommandExecutionLedger {
             result["recovery"] = crate::tools::command_output_artifact::recovery_recipe(id.to_string(), [&selector]);
             result["recovery_selector"] = selector;
         }
-        let streams = if recover_streams && process_exited
+        let streams = if with_streams && process_exited
             && facts.is_some_and(|facts| facts.command.drained == Some(true))
         {
             state.process.terminal_streams.get(&execution_id).cloned()

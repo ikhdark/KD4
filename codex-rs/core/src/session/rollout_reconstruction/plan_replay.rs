@@ -10,7 +10,34 @@ use super::source_index::SourceIndex;
 
 const PLAN_GAP_ID: &str = "msg_plan_reconstruction_gap";
 
-const PLAN_GAP_TEXT: &str = "<plan_reconstruction_gap>Original plan scope could not be fully reconstructed from the surviving owner history. The restored checklist is not a complete original-requirement ledger. Recover the missing durable history before relying on checklist completion.</plan_reconstruction_gap>";
+const PLAN_GAP_TEXT: &str = "A part of the plan's record is missing, so the restored checklist may lack requirements. Compare it with what the user asked for, and add with update_plan what no step covers:";
+const MAX_LISTED_REQUESTS: usize = 12;
+const MAX_REQUEST_CHARS: usize = 240;
+
+/// The newest requests that the recording still has, oldest first.
+fn surviving_requests(rollout_items: &[RolloutItem], discarded: &HashSet<usize>) -> Vec<String> {
+    let mut requests = rollout_items.iter().enumerate().rev()
+        .filter(|(index, _)| !discarded.contains(index))
+        .filter_map(|(_, item)| match item {
+            RolloutItem::ResponseItem(ResponseItem::Message { id: Some(id), role, content, .. })
+                if role == "user" && crate::event_mapping::is_user_input_item_id(id) =>
+            {
+                let text = content.iter().filter_map(|part| match part {
+                    ContentItem::InputText { text } => Some(text.as_str()),
+                    _ => None,
+                }).collect::<Vec<_>>().join(" ");
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                (!text.is_empty()).then(|| match text.char_indices().nth(MAX_REQUEST_CHARS) {
+                    Some((end, _)) => format!("- {}…", &text[..end]),
+                    None => format!("- {text}"),
+                })
+            }
+            _ => None,
+        })
+        .take(MAX_LISTED_REQUESTS).collect::<Vec<_>>();
+    requests.reverse();
+    requests
+}
 
 pub(crate) fn is_plan_reconstruction_notice(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id: Some(id), role, .. }
@@ -78,20 +105,20 @@ pub(super) fn replay_plan(
 pub(super) fn append_plan_gap_notice(
     history: &mut Vec<ResponseItem>,
     plan_lineage: Option<&RestoredPlanLineage>,
+    rollout_items: &[RolloutItem],
+    discarded: &HashSet<usize>,
 ) -> Option<ResponseItem> {
-    // Compaction preserves integrity notices verbatim, including their IDs.
-    // Reuse only our exact notice; a similar user message cannot suppress it.
+    // Compaction preserves integrity notices verbatim, including their IDs, so
+    // one notice is enough. A similar user message cannot suppress it.
     if plan_lineage.is_some_and(|lineage| !lineage.is_complete())
-        && !history.iter().any(|item| {
-            is_plan_reconstruction_notice(item)
-                && matches!(item, ResponseItem::Message { content, .. }
-                    if matches!(content.as_slice(), [ContentItem::InputText { text }] if text == PLAN_GAP_TEXT))
-        })
+        && !history.iter().any(is_plan_reconstruction_notice)
     {
+        let requests = surviving_requests(rollout_items, discarded).join("\n");
+        let text = format!("<plan_reconstruction_gap>{PLAN_GAP_TEXT}\n{requests}</plan_reconstruction_gap>");
         let notice = ResponseItem::Message {
             id: Some(codex_protocol::ResponseItemId::new(PLAN_GAP_ID)),
             role: "developer".into(),
-            content: vec![ContentItem::InputText { text: PLAN_GAP_TEXT.into() }],
+            content: vec![ContentItem::InputText { text }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         };

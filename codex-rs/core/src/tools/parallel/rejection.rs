@@ -39,18 +39,16 @@ impl ToolCallRuntime {
         message: &str,
     ) {
         if let Some(collector) = &self.sampling_request_signals {
-            let registration = collector.register_deterministic_tool_call_with_reuse(
+            let registration = collector.register_deterministic_tool_call(
                 &self.semantic_tool_name(tool_name),
                 payload,
                 call_id,
-                crate::tools::registry::TerminalFailureReuse::Never,
             );
             // A parse rejection is diagnostic evidence, not task termination
             // and not permission to suppress future potentially effectful work.
             collector.record_failure(
                 registration.ordinal,
                 &format!("argument-parse:{message}"),
-                false,
                 None,
                 None,
             );
@@ -178,16 +176,14 @@ impl ToolCallRuntime {
                 payload => payload.clone(),
             };
             // Record unchanged repeats without suppressing routing.
-            let registration = collector.register_deterministic_tool_call_with_reuse(
+            let registration = collector.register_deterministic_tool_call(
                 &call.tool_name,
                 &rejected_payload,
                 &call.call_id,
-                crate::tools::registry::TerminalFailureReuse::Never,
             );
             collector.record_failure(
                 registration.ordinal,
                 &failure.message,
-                false,
                 None,
                 Some(&failure),
             );

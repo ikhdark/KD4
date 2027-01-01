@@ -217,7 +217,7 @@ async fn pending_validation_notice(session: &Session, execution: &TurnExecutionC
     format!("{notice}\n{routes}")
 }
 
-/// Whether an answer that violates the requested output schema earns its single repair.
+/// Whether an answer that violates the requested output schema earns another repair.
 async fn repair_rejected_schema(
     state: &mut TurnLoopState,
     sess: &Arc<Session>,
@@ -236,7 +236,7 @@ async fn repair_rejected_schema(
             .or_else(|| state.output_state.answer_text());
         if let Err(validation) = schema.validate_text(answer.as_deref()) {
             state.output_state.invalidate_for_repair();
-            if turn_context.claim_final_response_repair() {
+            if turn_context.claim_final_response_repair(&validation) {
                 logical_generation_budget.grant_repair();
                 record_developer_steering(
                     sess,
@@ -544,6 +544,9 @@ pub(super) async fn repair_after_stop_hook(
     // A failure alone costs no request: it can be intended. The request for a run names it.
     if let Some(failed_runs) = state.failed_runs.take().filter(|_| !asks_for_run) {
         notice = format!("{notice}\n{failed_runs}");
+    }
+    if let Some(failed_checks) = turn_execution.failed_checks_note(sess, turn_context).await {
+        notice = format!("{notice}\n{failed_checks}");
     }
     record_developer_steering(sess, turn_context, kind, answer_check::sent_back(notice)).await?;
     answer_check::tell_refusal(sess, turn_context, reason).await;

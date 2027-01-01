@@ -128,7 +128,6 @@ impl McpRuntimeSnapshot {
         &self.runtime_context
     }
 
-
 }
 
 impl fmt::Debug for McpRuntimeSnapshot {

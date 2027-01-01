@@ -11,6 +11,10 @@ use crate::session::input_receipts::UserInputIdentity;
 use crate::tasks::TASK_START_GATE_OPEN;
 use crate::tasks::TURN_ALREADY_ACTIVE;
 
+/// The command that opens the project follows on a line of its own, ready to be copied.
+const CHAT_KEEPS_ITS_PROJECT: &str =
+    "This chat has not moved, because its history belongs to another project. Open a new chat and send this as its first message:";
+
 /// Preparation owns the acknowledgement after it leaves the pending map.
 /// Cancelling that future must reject the start rather than drop its reply.
 struct TurnStartAdmission(
@@ -131,9 +135,10 @@ pub(in crate::session) async fn user_input_or_turn_inner(
         if !fresh_root || start_only_admission.is_none() {
             if let Some((permit, admission)) = start_only_admission.take() {
                 drop(permit);
-                let _ = admission.send(Err(CodexErr::InvalidRequest(
-                    "Send /project as the first message in a new chat. This chat has not moved.".into(),
-                )));
+                let folder = thread_settings.cwd.as_ref().map(|cwd| format!(" {}", cwd.display())).unwrap_or_default();
+                let _ = admission.send(Err(CodexErr::InvalidRequest(format!(
+                    "{CHAT_KEEPS_ITS_PROJECT}\n/project{folder}"
+                ))));
             }
             return;
         }

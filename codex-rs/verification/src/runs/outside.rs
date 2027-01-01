@@ -21,7 +21,7 @@ const MAX_ANCESTORS: usize = 4;
 /// that started it. `None` where Windows does not say what it is.
 pub(super) fn server(id: u32) -> Option<Command> {
     let environment = std::env::vars().collect();
-    let mut server = Command::new(None, Surroundings { environment, edited: Vec::new(), packages: |_, _, _| None });
+    let mut server = Command::new(None, Surroundings { environment, call: None, edited: Vec::new(), packages: |_, _, _| None });
     let around = Arc::clone(&server.surroundings);
     let mut next = Some(ProcessDetails::of(id)?);
     while let Some(details) = next.take() {

@@ -44,7 +44,6 @@ use activity::deadline_elapsed;
 use activity::earliest_deadline;
 use activity::wait_until_deadline;
 use arguments::WaitArgs;
-pub(crate) use authority::inspect_authoritative_wait_snapshot;
 use mode::run_selected_mode;
 use open_wait::EndedWait;
 use open_wait::OpenWait;

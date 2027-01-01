@@ -213,7 +213,7 @@ pub(super) fn try_run_sampling_request<'a>(
         .await;
         // In-memory history already contains the accepted ordered mutations.
         // Surface writer failures here; terminalization owns the durability barrier.
-        sess.check_tool_history_persistence()?;
+        sess.ensure_tool_history_persistence().await?;
         let steering = sess.input_queue.wait_for_user_intent_change(authoring_epoch);
         tokio::pin!(steering);
         let mut was_steered = false;

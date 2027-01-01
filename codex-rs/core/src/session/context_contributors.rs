@@ -2,20 +2,12 @@
 
 use super::*;
 
-mod admission;
 pub(super) mod collection;
-mod retention;
 
 const SOURCE_COUNT_FITS: &str = "context source count fits usize";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::session) enum PromptSlot {
-    DeveloperCapabilities,
-    SeparateDeveloper,
-}
-
-/// The fragment's identity across turns, its place in the prompt, and its text.
-pub(super) type RenderedFragment = (String, PromptSlot, String);
+/// The fragment's identity across turns and its text.
+pub(super) type RenderedFragment = (String, String);
 
 /// Part of the stored identity of every contribution.
 const CONTRIBUTION_SCOPE: &str = "thread";
@@ -83,7 +75,7 @@ pub(super) fn digest_context_fragments(items: &[ResponseItem]) -> Vec<ContextFra
 )]
 pub(super) fn context_contribution_index(producer: usize, fragment: usize) -> usize {
     // Cantor pairing is injective; source identity cannot shift when another
-    // contributor times out or an earlier fragment fails admission.
+    // contributor adds one or an earlier fragment fails admission.
     let sum = producer
         .checked_add(fragment)
         .expect(SOURCE_COUNT_FITS);
@@ -99,11 +91,11 @@ pub(super) fn context_contribution_index(producer: usize, fragment: usize) -> us
         .expect("context source identity fits usize")
 }
 
-pub(super) fn rendered_context_contribution_bytes(slot: PromptSlot, text: String, turn_id: &str) -> usize {
+fn rendered_context_contribution_bytes(text: String, turn_id: &str) -> usize {
     // Each fragment is charged for its own message and turn ID. Grouping
     // fragments later can only reduce this conservative charge.
     let mut items =
-        Session::build_context_contribution_items_from_rendered_fragments(vec![(slot, text)]);
+        Session::build_context_contribution_items_from_rendered_fragments(vec![text]);
     items.iter_mut().fold(0usize, |total, item| {
         item.set_turn_id_if_missing(turn_id);
         let token_bytes = codex_utils_string::approx_bytes_for_tokens(
@@ -122,17 +114,16 @@ pub(super) fn take_prompt_fragment_with_identity(
     budget: &mut ModelContextBudget,
     turn_id: &str,
     contribution_index: usize,
-) -> Option<(PromptSlot, String)> {
-    let slot = PromptSlot::DeveloperCapabilities;
+) -> Option<String> {
     // Charge each fragment as its own normal message, including its envelope and turn ID.
     // Grouping fragments into fewer messages later can only reduce this conservative charge.
     let identify = |text: &str| crate::stable_context::turn_contribution_text(contribution_index, text);
     let message_bytes =
-        |text: &str| rendered_context_contribution_bytes(slot, identify(text), turn_id);
+        |text: &str| rendered_context_contribution_bytes(identify(text), turn_id);
     let text = budget.clone().take(rendered)?;
     let charge = message_bytes(&text);
     if budget.try_take_bytes(charge) {
-        return Some((slot, identify(&text)));
+        return Some(identify(&text));
     }
 
     // Preserve the existing bounded head/tail truncation when the envelope leaves less room.
@@ -156,93 +147,13 @@ pub(super) fn take_prompt_fragment_with_identity(
     let (text, charge) = admitted?;
     budget
         .try_take_bytes(charge)
-        .then(|| (slot, identify(&text)))
-}
-
-fn push_rendered_prompt_fragment(
-    slot: PromptSlot,
-    text: String,
-    developer_sections: &mut Vec<String>,
-    separate_developer_sections: &mut Vec<String>,
-) {
-    match slot {
-        PromptSlot::DeveloperCapabilities => {
-            developer_sections.push(text);
-        }
-        PromptSlot::SeparateDeveloper => {
-            separate_developer_sections.push(text);
-        }
-    }
+        .then(|| identify(&text))
 }
 
 impl Session {
-    pub(super) async fn poll_context_contributors(
-        &self,
-    ) -> Vec<Option<Vec<String>>> {
-        // Poll contributors concurrently, but yield their fragments in registration order.
-        let mut pending = FuturesOrdered::new();
-        let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
-        for (contributor_index, contributor) in self
-            .services
-            .extensions
-            .context_contributors()
-            .iter()
-            .enumerate()
-        {
-            let contribution = contributor.contribute_thread_context(
-                &self.services.session_extension_data,
-                &self.services.thread_extension_data,
-            );
-            pending.push_back(async move {
-                match tokio::time::timeout_at(deadline, contribution).await {
-                    Ok(fragments) => Some(fragments),
-                    Err(_) => {
-                        warn!(target: "codex_core::session",
-                            contributor_index,
-                            scope = CONTRIBUTION_SCOPE,
-                            timeout = ?EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT,
-                            "extension context contributor timed out; omitting its fragments"
-                        );
-                        None
-                    }
-                }
-            });
-        }
-
-        let mut fragments = Vec::new();
-        while let Some(contributed_fragments) = pending.next().await {
-            fragments.push(contributed_fragments);
-        }
-        fragments
-    }
-
     pub(super) fn build_context_contribution_items_from_rendered_fragments(
-        rendered_fragments: Vec<(PromptSlot, String)>,
+        rendered_fragments: Vec<String>,
     ) -> Vec<ResponseItem> {
-        let mut developer_sections = Vec::new();
-        let mut separate_developer_sections = Vec::new();
-        for (slot, text) in rendered_fragments {
-            push_rendered_prompt_fragment(
-                slot,
-                text,
-                &mut developer_sections,
-                &mut separate_developer_sections,
-            );
-        }
-
-        let mut items = Vec::with_capacity(2);
-        if let Some(developer_message) =
-            crate::context_manager::updates::build_developer_update_item(developer_sections)
-        {
-            items.push(developer_message);
-        }
-        for section in separate_developer_sections {
-            if let Some(developer_message) =
-                crate::context_manager::updates::build_developer_update_item(vec![section])
-            {
-                items.push(developer_message);
-            }
-        }
-        items
+        crate::context_manager::updates::build_developer_update_item(rendered_fragments).into_iter().collect()
     }
 }

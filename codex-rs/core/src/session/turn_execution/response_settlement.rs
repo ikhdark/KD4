@@ -139,7 +139,6 @@ impl SamplingRequestSignalCollector {
         &self,
         ordinal: u64,
         failure: &str,
-        failure_is_terminal: bool,
         settlement: Option<&ToolDispatchSettlement>,
         owner_failure: Option<&codex_protocol::tool_failure::ToolFailure>,
     ) {
@@ -157,7 +156,6 @@ impl SamplingRequestSignalCollector {
             action.as_ref().map(|action| (action, &content)),
         );
         outcome.failure_fingerprint = Some(fingerprint);
-        outcome.failure_is_terminal = failure_is_terminal;
         outcome.failure_recovery = Some(owner_failure.unwrap_or_else(|| unstructured_failure_recovery(failure)));
         outcome.failure_repeats_unchanged_attempt = repeated;
         let mut state = self

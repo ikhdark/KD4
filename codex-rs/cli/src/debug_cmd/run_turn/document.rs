@@ -100,6 +100,8 @@ struct NestedCall {
 pub(super) struct Observed {
     normalizer: Normalizer,
     previous_input: Vec<Value>,
+    /// The latest request as it was sent, with its run identities.
+    previous_body: Value,
     prompt: Value,
     requests: Vec<Value>,
     sampling_requests: usize,
@@ -112,11 +114,23 @@ pub(super) struct Observed {
     plan: Value,
 }
 
+/// The members that do not begin with exactly the bytes that the request before sent for them. Of
+/// the input, that is everything but its closing bracket: what was sent can stay cached only then.
+fn changed_bytes(before: &Value, now: &Value) -> Vec<String> {
+    let names = before.as_object().into_iter().chain(now.as_object()).flat_map(|members| members.keys());
+    let changed = names.filter(|name| {
+        let (before, now) = (before[name.as_str()].to_string(), now[name.as_str()].to_string());
+        if *name == "input" { !now.starts_with(before.strip_suffix(']').unwrap_or(&before)) } else { before != now }
+    });
+    changed.cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
 impl Observed {
     pub(super) fn new(normalizer: Normalizer) -> Self {
         Self {
             normalizer,
             previous_input: Vec::new(),
+            previous_body: Value::Null,
             prompt: Value::Null,
             requests: Vec::new(),
             sampling_requests: 0,
@@ -135,6 +149,8 @@ impl Observed {
     }
 
     pub(super) fn request(&mut self, kind: RequestKind, body: &Value) {
+        let changed_bytes = (!self.previous_body.is_null()).then(|| changed_bytes(&self.previous_body, body));
+        self.previous_body = body.clone();
         let mut body = body.clone();
         if let Some(fields) = body.as_object_mut() {
             fields.retain(|name, _| !RUN_IDENTITY_FIELDS.contains(&name.as_str()));
@@ -172,6 +188,7 @@ impl Observed {
             "input_items": input.len(),
             "history_rewritten": kept < self.previous_input.len(),
             "prompt_changed": !self.prompt.is_null() && self.prompt != prompt,
+            "changed_bytes": changed_bytes,
             "new_items": input[kept..].iter().map(shown_item).collect::<Vec<_>>(),
         }));
         match kind {

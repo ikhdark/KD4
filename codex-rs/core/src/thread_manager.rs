@@ -79,6 +79,15 @@ pub(crate) use stored_thread::resumable_history;
 
 const RESUMED_THREAD_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(crate) const RESUMED_HISTORY_CHANGED: &str =
+    "The history of this chat changed while it was being opened. Open it again.";
+
+/// The caller prepared a resume from a history that is no longer the newest one. Reading it again
+/// and resuming once more is safe: nothing was started.
+pub fn is_resumed_history_changed(error: &CodexErr) -> bool {
+    matches!(error, CodexErr::InvalidRequest(message) if message == RESUMED_HISTORY_CHANGED)
+}
+
 /// Represents a newly created Codex thread, including the first event
 /// (which is [`EventMsg::SessionConfigured`]).
 pub struct NewThread {

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::build::Build;
@@ -19,6 +20,8 @@ use super::visit::Visit;
 /// What the host knows about a command beside its programs.
 pub struct Surroundings {
     pub environment: HashMap<String, String>,
+    /// The complete call that started it, where the same call can start it again.
+    pub call: Option<Arc<serde_json::Value>>,
     /// The files that this work has changed so far.
     pub edited: Vec<PathBuf>,
     /// The local packages that a Cargo command builds in a folder with an environment.

@@ -11,6 +11,7 @@ pub(crate) use codex_agent_task_store::parent_delivery_origin;
 pub(crate) use event_status::agent_status_from_event;
 pub(crate) use host_observation::NO_COMPLETION_DIAGNOSTICS;
 pub(crate) use host_observation::completion_diagnostics_from_task;
+pub(crate) use host_observation::terminal_diagnostics_from_task;
 use crate::agent::receipt_text::receipt_error_status;
 use host_observation::terminal_host_observation;
 

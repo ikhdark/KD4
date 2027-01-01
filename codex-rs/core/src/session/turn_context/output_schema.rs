@@ -156,28 +156,50 @@ impl PreparedOutputSchema {
     }
 }
 
-/// One final-schema repair per turn, including regular-task reentry. Context
-/// refreshes, hooks and compaction cannot replenish this delivery-only budget.
+const MAX_REPAIRS: u8 = 3;
+
+/// Repairs of the final answer of one turn, including regular-task reentry. Context refreshes,
+/// hooks and compaction cannot replenish this delivery-only budget.
 #[derive(Default)]
-struct FinalResponseRepair(std::sync::atomic::AtomicBool);
+struct FinalResponseRepair(std::sync::Mutex<RepairProgress>);
+
+#[derive(Clone, Copy, Default)]
+struct RepairProgress {
+    attempts: u8,
+    /// What was wrong with the answer before the last one.
+    defects: usize,
+}
+
+/// More means further from a valid answer. No answer at all is the furthest.
+fn defects(validation: &Value) -> usize {
+    match validation["category"].as_str() {
+        Some("schema_mismatch") => {
+            let errors = validation["errors"].as_array().map_or(0, Vec::len);
+            errors + if validation["details_omitted"] == true { 1_000 } else { 0 }
+        }
+        Some("invalid_json") => 10_000,
+        _ => 100_000,
+    }
+}
 
 impl TurnContext {
-    pub(crate) fn claim_final_response_repair(&self) -> bool {
-        !self
-            .extension_data
-            .get_or_init(FinalResponseRepair::default)
-            .0
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    /// The first repair is always granted, another one only while the answers get better.
+    pub(crate) fn claim_final_response_repair(&self, validation: &Value) -> bool {
+        let repair = self.extension_data.get_or_init(FinalResponseRepair::default);
+        let mut progress = repair.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let defects = defects(validation);
+        if progress.attempts >= MAX_REPAIRS || progress.attempts > 0 && defects >= progress.defects {
+            return false;
+        }
+        *progress = RepairProgress { attempts: progress.attempts + 1, defects };
+        true
     }
-
     pub(crate) fn final_response_validation_error(&self, validation: Value) -> CodexErr {
-        let attempted = self
-            .extension_data
-            .get::<FinalResponseRepair>()
-            .is_some_and(|state| state.0.load(std::sync::atomic::Ordering::Relaxed));
+        let attempts = self.extension_data.get::<FinalResponseRepair>()
+            .map_or(0, |repair| repair.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attempts);
         CodexErr::FinalResponseValidation(serde_json::json!({
-            "category": if attempted { "repair_exhausted" } else { "repair_unavailable" },
-            "repair_policy": { "max_attempts": 1, "attempts": u8::from(attempted) },
+            "category": if attempts > 0 { "repair_exhausted" } else { "repair_unavailable" },
+            "repair_policy": { "max_attempts": MAX_REPAIRS, "attempts": attempts },
             "validation": validation,
             "recoverable": true,
             "recovery": CORRECT_OUTPUT_OR_SCHEMA,

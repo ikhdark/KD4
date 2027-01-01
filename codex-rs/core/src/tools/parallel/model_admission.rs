@@ -153,14 +153,6 @@ impl ToolCallRuntime {
                 &self.step_context, false,
             ).await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
             let dispatch_hook_may_run = self.dispatch_hook_may_run(&call);
-            // A matching hook can change the wait or require its own effects.
-            // The owner snapshot alone cannot stand in for that dispatch.
-            if !dispatch_hook_may_run
-                && let Some(registration) = signal_registration.as_ref()
-                && let Some(completion) = self.answer_redundant_call(&call, &timing, registration).await
-            {
-                return Ok(completion);
-            }
             let signal_ordinal = signal_registration
                 .as_ref()
                 .map(|registration| registration.ordinal);

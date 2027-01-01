@@ -25,7 +25,6 @@ mod workspace_evidence;
 mod workspace_gate;
 mod workspace_baseline;
 pub(crate) mod required_terminal;
-mod repeat_suppression;
 mod failure_response;
 mod cancelled_outcome;
 mod rejection;

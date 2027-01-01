@@ -18,17 +18,20 @@ pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<Strin
         });
     };
     let turn_id = terminal.call_id.as_deref()?;
-    let mut summaries = Vec::new();
-    if terminal.summary != NO_COMPLETION_DIAGNOSTICS {
-        summaries.push(terminal.summary.as_str());
-    }
+    let mut summaries = terminal_diagnostics_from_task(task).into_iter().collect::<Vec<_>>();
     if let Some(delivery) = current_host_completions(task)
         .rev()
         .find(|observation| observation.call_id.as_deref().and_then(delivery_recovery_turn) == Some(turn_id))
     {
-        summaries.push(&delivery.summary);
+        summaries.push(delivery.summary.clone());
     }
     (!summaries.is_empty()).then(|| summaries.join("\n\n"))
+}
+
+/// Without the word about its delivery, which a delivery makes untrue.
+pub(crate) fn terminal_diagnostics_from_task(task: &AgentTask) -> Option<String> {
+    terminal_host_observation(task).map(|terminal| terminal.summary.clone())
+        .filter(|summary| summary != NO_COMPLETION_DIAGNOSTICS)
 }
 
 fn current_host_completions(

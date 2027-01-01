@@ -183,9 +183,6 @@ impl ToolExecutor<ToolInvocation> for AgentsNamespace {
 }
 
 impl CoreToolRuntime for AgentsNamespace {
-    fn terminal_failure_reuse(&self) -> crate::tools::registry::TerminalFailureReuse {
-        self.handler.terminal_failure_reuse()
-    }
 
     // The namespace changes only the model-facing name. Classification and
     // hook matching keep the wrapped handler's identity.

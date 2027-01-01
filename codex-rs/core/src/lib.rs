@@ -103,6 +103,7 @@ pub use thread_manager::ThreadManager;
 pub use thread_manager::ThreadSettingsReconstruction;
 pub use thread_manager::ThreadShutdownReport;
 pub use thread_manager::build_models_manager;
+pub use thread_manager::is_resumed_history_changed;
 pub use thread_manager::local_thread_store;
 pub use thread_manager::missing_persisted_history;
 pub(crate) mod agents_md;

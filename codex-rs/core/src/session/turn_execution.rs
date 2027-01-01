@@ -20,7 +20,6 @@ mod wait_owner;
 use tool_outcomes::serialized_evidence_identity;
 use tool_outcomes::value_evidence_identity;
 
-pub(crate) use convergence::ConvergenceGuardKind;
 pub(crate) use convergence::SamplingConvergenceDecision;
 
 use convergence::DeliveredSourceCoverage;
@@ -54,16 +53,13 @@ pub(crate) use tool_outcomes::collection_signal;
 pub(crate) use wait_owner::AuthoritativeWaitDisposition;
 pub(crate) use wait_owner::AuthoritativeWaitOwnerResult;
 pub(crate) use wait_owner::AuthoritativeWaitResolution;
-pub(crate) use wait_owner::BlockedWaitGuard;
 pub(crate) use wait_owner::WaitOwnerAdapter;
 use action_identity::StructuredActionClass;
 use action_identity::StructuredActionIdentity;
 use baselines::dispatch_revision_key;
 use completion::ExplicitCompletion;
 use cycle::DeterministicCycleKind;
-use dispatch::BlockedWaitGate;
 use dispatch::DeterministicDispatchLedger;
-use dispatch::RepeatedFailureGate;
 use tool_outcomes::SamplingToolOutcome;
 use turn_checks::TurnChecks;
 use validation_settlement::RunningCommand;
@@ -78,7 +74,6 @@ struct SamplingRequestSignalState {
     evidence_items: BTreeMap<u64, String>,
     /// Of the commands that were launched, as their own results tell.
     command_checks: BTreeMap<u64, CommandChecks>,
-    suppressed_blocked_wait: bool,
     deterministic_continuation_receipts: BTreeSet<String>,
     registered_count: usize,
     wait_call_count: usize,
@@ -239,7 +234,6 @@ pub(crate) struct SamplingRequestSignalCollector {
     state: Arc<Mutex<SamplingRequestSignalState>>,
     late_commands: LateCommandResults,
     dispatch_ledger: Option<Arc<Mutex<DeterministicDispatchLedger>>>,
-    request_state_revision: String,
     /// Attributed workspace, plan, input, instruction and tool exposure state
     /// this request observed; command execution alone does not advance it.
     observed_state: String,
@@ -327,27 +321,8 @@ pub(crate) struct TurnExecutionControl {
     /// not wait for them.
     earlier_commands: BTreeMap<u64, RunningCommand>,
     late_commands: LateCommandResults,
-    /// Consecutive tool continuations that added no progress kind, plan or
-    /// input change, delivered child event or process output.
-    no_progress_streak: u32,
-    /// Tool continuations without observed progress, including those whose
-    /// results the guard cannot classify (which do not advance the streak).
-    continuations_without_progress: u32,
-    source_actions_since_progress: u32,
-    next_assessment_at: u32,
     /// Consecutive exec-only generations with no nested calls. Diagnostic only.
     tool_free_exec_streak: u32,
-    /// Consecutive wait-only continuations that returned no new information.
-    unproductive_wait_streak: u32,
-    wait_advice_issued: bool,
     /// Steps that were blocked when the current instructions arrived, each with its revision then.
     inherited_blocks: BTreeSet<(String, u64)>,
-    /// Tool rounds since the plan last changed.
-    step_rounds: u32,
-    /// Steps that a review notice already named.
-    reviewed_steps: BTreeSet<String>,
-    /// A delivered guard notice whose next tool continuation has not settled.
-    guard_notice_pending: Option<ConvergenceGuardKind>,
-    /// Whether that continuation changed as the notice asked, until recorded.
-    guard_notice_outcome: Option<(ConvergenceGuardKind, bool)>,
 }

@@ -50,6 +50,7 @@ const PROJECTED_STATUS_REPORT: &str =
     "Projected status below; original terminal event retained separately.";
 const SURFACE_NOT_INLINE: &str =
     "Typed result not inline. Recover /status/completed_with_surface/surfaced_result from Full result recovery before integrating.";
+const UNREAD_MESSAGE_FROM: &str = "Message that this agent had not read, from";
 const COMPLETE_REPORT: &str = "Complete report below.";
 const RECEIPT_NOT_INLINE: &str =
     " Receipt not inline. Use the pinned agent_task/get for criteria; /receipt in the report is only its text locator.";
@@ -288,6 +289,13 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         }
         if approx_tokens_from_byte_count(message.len() + route.len()) < COMPLETION_MESSAGE_MAX_TOKENS as u64 {
             message.insert_str(start + recovery.len(), &route);
+        }
+    }
+    // Last, because other agents wrote it: nothing of it may pass for a fact of the host.
+    for mail in pending_peer_mail.iter().filter(|mail| !mail.content.is_empty()) {
+        let text = format!("\n\n{UNREAD_MESSAGE_FROM} {}:\n{}", mail.author, mail.content);
+        if approx_tokens_from_byte_count(message.len() + text.len()) < COMPLETION_MESSAGE_MAX_TOKENS as u64 {
+            message.push_str(&text);
         }
     }
     let mut communication =
