@@ -141,13 +141,23 @@ impl PluginsManager {
             }
         };
         let mut succeeded = true;
-        // The account catalog replaces the curated checkout, except for curated
-        // plugins that the user still has enabled.
-        if (!auth_manager.has_auth() || self.enables_curated_plugin(&config))
-            && let Err(err) = self.sync_curated_plugins(reload_config, notifier.as_ref())
-        {
-            failed("failed to refresh curated plugins", &err);
-            succeeded = false;
+        // First what needs no download: a slow server must not hold up the rest.
+        let scope = PluginMarketplaceScope { config: config.clone(), roots: Vec::new() };
+        match self.refresh_non_curated_plugins(std::slice::from_ref(&scope)) {
+            Ok(outcome) => {
+                if outcome.cache_refreshed {
+                    self.publish_installed_plugin_cache_refresh(notifier.as_ref());
+                }
+                for error in outcome.errors {
+                    let name = error.marketplace_name;
+                    failed(&format!("failed to refresh installed plugins of `{name}`"), &error.message);
+                    succeeded = false;
+                }
+            }
+            Err(err) => {
+                failed("failed to refresh installed plugins", &err);
+                succeeded = false;
+            }
         }
         match self.upgrade_configured_marketplaces(
             &config, /*marketplace_name*/ None, reload_config, notifier.as_ref(),
@@ -164,22 +174,13 @@ impl PluginsManager {
                 succeeded = false;
             }
         }
-        let scope = PluginMarketplaceScope { config, roots: Vec::new() };
-        match self.refresh_non_curated_plugins(std::slice::from_ref(&scope)) {
-            Ok(outcome) => {
-                if outcome.cache_refreshed {
-                    self.publish_installed_plugin_cache_refresh(notifier.as_ref());
-                }
-                for error in outcome.errors {
-                    let name = error.marketplace_name;
-                    failed(&format!("failed to refresh installed plugins of `{name}`"), &error.message);
-                    succeeded = false;
-                }
-            }
-            Err(err) => {
-                failed("failed to refresh installed plugins", &err);
-                succeeded = false;
-            }
+        // The account catalog replaces the curated checkout, except for curated
+        // plugins that the user still has enabled.
+        if (!auth_manager.has_auth() || self.enables_curated_plugin(&config))
+            && let Err(err) = self.sync_curated_plugins(reload_config, notifier.as_ref())
+        {
+            failed("failed to refresh curated plugins", &err);
+            succeeded = false;
         }
         succeeded
     }
