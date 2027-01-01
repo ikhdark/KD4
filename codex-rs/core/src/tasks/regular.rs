@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session::TurnInput;
 use crate::session::turn::LogicalGenerationBudget;
+use crate::session::turn::remember_returned_shares;
 use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
@@ -142,6 +143,7 @@ impl SessionTask for RegularTask {
                     } else if turn_result.surfaced_result.is_some() {
                         ctx.turn_timing_state.record_surfaced_final_answer();
                     }
+                    remember_returned_shares(&sess, &ctx).await;
                     // No further generation is owed. Compact the published final
                     // in this same turn, without manufacturing a follow-up request.
                     let compact_final = compaction.close();

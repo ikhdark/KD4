@@ -1,4 +1,4 @@
-//! Owns whether a trim or a summary is the cheaper way to make room.
+//! Owns what trims and summaries cost, and which is the cheaper way to make room.
 //!
 //! Prices are in uncached input tokens. A relief is worth what its window costs
 //! per request: the one-time cost spread over the requests its room lasts for,
@@ -8,8 +8,6 @@
 const OUTPUT_PRICE: f64 = 5.0;
 /// Recorded sessions grow by about this much per request near the limit.
 const DEFAULT_GROWTH_PER_REQUEST: i64 = 2_700;
-/// A recorded trim saw about an eighth of the text it retired shown again.
-const DEFAULT_RETURNED_SHARE: f64 = 0.125;
 /// Text to read again after a summary, and the requests that takes. The
 /// recorded summaries saw 13,000 to 33,000 tokens return. A summary loses
 /// detail that a trim keeps recoverable, so it is charged above that.
@@ -17,6 +15,11 @@ const SUMMARY_REREAD_TOKENS: f64 = 40_000.0;
 const SUMMARY_REREAD_REQUESTS: f64 = 5.0;
 const REREAD_REQUEST_OUTPUT_TOKENS: f64 = 500.0;
 const SUMMARY_OUTPUT_TOKENS: f64 = 5_000.0;
+/// How many times an early trim is charged for the text that it is expected to see
+/// again. Replayed over 912 recorded threads, twice kept the saving where little
+/// returns and the loss small where much does. A limit forces no early trim, so
+/// waiting is always open to it.
+const EARLY_RETURN_CHARGE: f64 = 2.0;
 /// Share of the limit that a summary leaves filled when this session has not
 /// had one yet. The recorded ones left 28 to 37 percent.
 const DEFAULT_SUMMARY_SHARE: f64 = 1.0 / 3.0;
@@ -43,8 +46,32 @@ pub(super) struct TrimForecast {
     pub(super) saved_tokens: i64,
     /// Input the next request is expected to send uncached.
     pub(super) uncached_tokens: i64,
-    /// Share of the previous trim's text that was shown again, if there was one.
-    pub(super) returned_share: Option<f64>,
+    /// Share of its text that is expected to be shown again.
+    pub(super) returned_share: f64,
+}
+
+/// A trim before the limit, which the cost of keeping its outputs has to cover.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EarlyTrim {
+    pub(super) saved_tokens: f64,
+    /// History that the next request sends uncached.
+    pub(super) rewritten_tokens: f64,
+    /// The whole prompt after the trim.
+    pub(super) prompt_tokens: f64,
+    pub(super) returned_share: f64,
+    pub(super) cached_price: f64,
+}
+
+impl EarlyTrim {
+    /// In uncached input tokens, like the other prices.
+    pub(super) fn cost(&self) -> f64 {
+        let returned = self.saved_tokens * self.returned_share.clamp(0.0, 1.0);
+        let reread_requests = returned * SUMMARY_REREAD_REQUESTS / SUMMARY_REREAD_TOKENS;
+        let reread = returned
+            + reread_requests
+                * (self.cached_price * self.prompt_tokens + OUTPUT_PRICE * REREAD_REQUEST_OUTPUT_TOKENS);
+        self.rewritten_tokens * (1.0 - self.cached_price) + EARLY_RETURN_CHARGE * reread
+    }
 }
 
 /// Expected miss after fixed prefix credit, both at planning and at admission.
@@ -105,7 +132,7 @@ impl FullWindow {
 
     pub(super) fn trim_price(&self, trim: &TrimForecast) -> WindowPrice {
         let saved = trim.saved_tokens as f64;
-        let returned = saved * trim.returned_share.unwrap_or(DEFAULT_RETURNED_SHARE).clamp(0.0, 1.0);
+        let returned = saved * trim.returned_share.clamp(0.0, 1.0);
         let start = self.scope_tokens as f64 - saved + returned;
         self.price(start, trim.uncached_tokens as f64 * (1.0 - self.cached_price) + returned)
     }

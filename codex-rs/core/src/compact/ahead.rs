@@ -51,9 +51,12 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
-/// Start with this much of the window left. Recorded checkpoints took 37 to 105
-/// seconds to write, and turns near the limit rarely filled this much meanwhile.
-pub(crate) const START_HEADROOM_TOKENS: i64 = 15_000;
+/// Start with this much of the window left. At 15,000 tokens, 19 of 33 recorded
+/// checkpoints were not ready at the limit and their turns stood still for 650
+/// seconds in total. Four in five of those checkpoints took 58 to 276 seconds. At
+/// this value the same turns wait for about 180, and a window ends about six
+/// requests earlier.
+pub(crate) const START_HEADROOM_TOKENS: i64 = 25_000;
 
 /// Longest a turn at its limit counts on an attempt, measured from its start.
 /// The slowest known checkpoint took five minutes. The request itself gives up

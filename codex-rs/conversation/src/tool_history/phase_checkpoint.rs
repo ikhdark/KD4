@@ -34,7 +34,7 @@ const PRESSURE_RETIREMENT_SOURCE: &str = "context_pressure";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PressureRetirementTrigger {
     /// Below the automatic-compaction limit, once re-sending the results had
-    /// cost more than the cache miss retiring them causes.
+    /// cost more than retiring them: the cache miss and what is read again.
     Proactive,
     /// At the automatic-compaction limit, before attempting remote compaction.
     ContextLimit,

@@ -11,17 +11,14 @@ use crate::session::turn::context_maintenance::RetirementOutcome;
 use crate::session::turn::context_maintenance::relief_ledger::ReliefLedger;
 use crate::session::turn::context_maintenance::relief_ledger::ReliefPrediction;
 use crate::session::turn::context_maintenance::retirement_pricing::project_retirement_checkpoint;
+use crate::session::turn::context_maintenance::retirement_pricing::saves_enough;
 use crate::session::turn_context::TurnContext;
 use crate::tool_history::PressureRetirementTrigger;
 
-// Demand substantial absolute and relative savings before rewriting an old prefix.
-// Switching back may still find the old model's prefix warm, and idle time
-// alone cannot establish eviction.
+// Demand a substantial context as well as substantial savings before rewriting an
+// old prefix. Switching back may still find the old model's prefix warm, and idle
+// time alone cannot establish eviction.
 const COLD_START_MIN_CONTEXT_TOKENS: i64 = 65_536;
-
-const COLD_START_MIN_SAVED_TOKENS: i64 = 16_384;
-
-const COLD_START_MIN_SAVED_DIVISOR: i64 = 5;
 
 /// After required model-transition compaction has had its chance, shorten a
 /// large first request without a summary or borrowed provider response state.
@@ -85,9 +82,7 @@ pub(in crate::session::turn::context_maintenance) async fn retire_consumed_tool_
     let saved = before.saturating_sub(after);
     observation.estimate_available = true;
     observation.estimated_saved_tokens = saved;
-    if saved < COLD_START_MIN_SAVED_TOKENS
-        || saved.saturating_mul(COLD_START_MIN_SAVED_DIVISOR) < before
-    {
+    if !saves_enough(saved, before) {
         observation.outcome = RetirementOutcome::InsufficientReclaim;
         return;
     }

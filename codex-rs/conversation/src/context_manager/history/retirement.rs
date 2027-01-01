@@ -160,9 +160,9 @@ impl ContextManager {
         crate::tool_history::pressure_retirement_checkpoint(call_ids, trigger, lifecycle, Some(index))
     }
 
-    /// See [`crate::tool_history::returned_output_share`].
-    pub fn returned_output_share(&self) -> Option<f64> {
-        crate::tool_history::returned_output_share(self.items.as_slice())
+    /// See [`crate::tool_history::returned_outputs`].
+    pub fn returned_outputs(&self) -> Vec<crate::tool_history::ReturnedOutput> {
+        crate::tool_history::returned_outputs(self.items.as_slice())
     }
 }
 

@@ -27,6 +27,7 @@ use super::relief_ledger::ReliefPrediction;
 use super::retirement_pricing::project_retirement_checkpoint;
 use super::retirement_pricing::retirement_target;
 use super::retirement_pricing::rewritten_history_reclaim;
+use super::returned_share::expected_returned_share;
 
 /// Whether this window will soon need a summary: little room is left, and the
 /// trim that this history allows would lose to one at the limit as well.
@@ -62,7 +63,7 @@ pub(in crate::session) async fn summary_is_coming(
         sess,
         turn_context,
         before: FormattedEstimate::new(&history, turn_context),
-        returned_share: history.returned_output_share(),
+        returned_share: expected_returned_share(sess, turn_context, &history).await,
         history: &history,
         prefix_credit: ledger.prefix_credit(),
         window,
@@ -102,7 +103,7 @@ struct TrimPlanner<'a> {
     before: FormattedEstimate,
     window: FullWindow,
     prefix_credit: f64,
-    returned_share: Option<f64>,
+    returned_share: f64,
 }
 
 struct TrimPlan {
@@ -249,7 +250,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         sess,
         turn_context,
         before: FormattedEstimate::new(&history, turn_context),
-        returned_share: history.returned_output_share(),
+        returned_share: expected_returned_share(sess, turn_context, &history).await,
         history: &history,
         prefix_credit: ledger.prefix_credit(),
         window,
