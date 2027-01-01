@@ -169,9 +169,9 @@ pub(super) fn add_focused_contracts<'a>(
                 return;
             };
             for (label, keys) in [
-                ("breakdown", &["add", "expected_revision"][..]),
-                ("inventory", &["inventory", "expected_revision"][..]),
-                ("withdrawal", &["withdrawn", "expected_revision"][..]),
+                ("breakdown", &["add"][..]),
+                ("inventory", &["inventory"][..]),
+                ("withdrawal", &["withdrawn"][..]),
             ] {
                 if let Some(fields) = selected_properties(properties, keys) {
                     let suffix = focused_root_notice(&fields, "input_schema", needs_input_root);

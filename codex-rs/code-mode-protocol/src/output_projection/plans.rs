@@ -22,10 +22,10 @@ pub(super) fn plan_receipt(raw: &Value) -> Option<Value> {
     object.get("current_plan")?;
     let effect = PlanUpdateEffect::deserialize(object.get("effect")?).ok()?;
     let shown: &[&str] = if effect.keeps_steps() {
-        &["effect", "revision", "changed", "step_states", "unresolved", "pending", "verification_gap", "resolve_skipped"]
+        &["effect", "revision", "changed", "step_states", "unresolved", "pending", "verification_gap"]
     } else {
         &["effect", "revision", "step_ids", "step_states", "unresolved", "remaining_requirements", "pending",
-            "previous_answer", "verification_gap", "resolve_skipped"]
+            "verification_gap"]
     };
     let mut printed = shown.iter()
         .filter_map(|key| Some(((*key).to_owned(), object.get(*key)?.clone())))

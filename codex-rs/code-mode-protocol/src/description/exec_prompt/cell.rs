@@ -31,10 +31,9 @@ pub(super) const STATE: &str = concat!(
 );
 
 const PLAN_WORKFLOW: &str = concat!(
-    "await set_plan_status(prior,[[index,status],...],resolveIds?) changes and closes steps; prior is the latest update_plan result. ",
+    "await set_plan_status([[index,status],...]) changes and closes steps. ",
     "[index,'blocked',reason] reports a step that cannot go on. ",
-    "await advance_plan_step(prior,completedIndex,nextIndex) completes one step and starts the next. ",
-    "Both send the revision and return the new result; keep it as the next prior. ",
+    "await advance_plan_step(completedIndex,nextIndex) completes one step and starts the next. ",
     "To break a step down or add found work, see update_plan section('breakdown'). ",
     "To drop steps that the user withdrew, see update_plan section('withdrawal').",
 );

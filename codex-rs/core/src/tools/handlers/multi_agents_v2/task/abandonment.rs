@@ -35,6 +35,19 @@ pub(super) async fn handle_abandon_agent_task(
     Ok(boxed_tool_output(AbandonAgentTaskResult { receipt }))
 }
 
+/// For work that left the plan. A worker that has already ended only has its row closed.
+pub(crate) async fn end_withdrawn_worker(
+    session: &Arc<crate::session::session::Session>,
+    turn: &crate::session::turn_context::TurnContext,
+    assignment_id: AssignmentId,
+    reason: &str,
+) {
+    if let Err(error) = stop_and_abandon(session, turn, assignment_id, None, reason.to_string()).await {
+        tracing::debug!(target: super::LOG_TARGET, %assignment_id, %error, "a withdrawn worker had nothing left to stop");
+    }
+    session.settle_replaced_delegation(assignment_id, format!("{ENDED_BY_ROOT} {reason}")).await;
+}
+
 /// Seals the attempt as abandoned, then interrupts its worker. The turn can end a little later.
 pub(in crate::tools::handlers::multi_agents_v2) async fn stop_and_abandon(
     session: &Arc<crate::session::session::Session>,

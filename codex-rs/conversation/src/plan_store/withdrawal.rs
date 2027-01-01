@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
+use codex_utils_string::truncate_middle_chars;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -25,7 +26,7 @@ const PART_OF_A_SENTENCE: &str = concat!(
     "Copy the whole sentence, from its first word to its final punctuation. A comma or a line break does not end it.",
 );
 const NOT_AFTER_WORK: &str =
-    "Scope reduction not authorized: the quote must come after the work was added to the plan; no changes were made.";
+    "Scope reduction not authorized: no message of the user came after this work was added to the plan; no changes were made.";
 const IF_NOT_WITHDRAWN: &str = concat!(
     "If the user did not withdraw this work, carry it through continues, or ask the user, ",
     "with request_user_input where it is offered and otherwise in your answer, and quote the reply.",
@@ -33,17 +34,20 @@ const IF_NOT_WITHDRAWN: &str = concat!(
 const NO_WORK_NAMED: &str = "withdrawn.step_ids names no step; no changes were made";
 const CURRENT_IDS: &str =
     "use IDs from step_ids or unresolved in the latest plan result; no changes were made";
-const DELEGATED_WORK: &str = concat!(
-    "is a task handed to a worker, and a withdrawal does not stop the worker. ",
-    "Interrupt or abandon it if it still runs, then settle the row through inventory.dispositions; no changes were made",
-);
+const DELEGATED_WORK: &str =
+    "is a task handed to a worker that only the root can end, with agent_control/abandon; no changes were made";
+const WITHDRAWN_BY_USER: &str = "Withdrawn by the user";
+/// Nobody quoted the user here, so the note only says which message came before.
+const DROPPED_AFTER: &str = "Dropped from the plan after your message";
+const MESSAGE_CHARS: usize = 400;
 
 /// The work that a call takes out of the plan, and the words in which the user withdrew it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WithdrawnWork {
     pub(super) step_ids: Vec<String>,
-    pub(super) user_words: String,
+    /// Optional: the host attaches the user's latest message itself.
+    pub(super) user_words: Option<String>,
 }
 
 /// Why an obligation is no longer open, with the accepted input that says so.
@@ -78,10 +82,15 @@ impl PlanLineage {
         if work.step_ids.is_empty() {
             return Err(NO_WORK_NAMED.into());
         }
-        let source = match inputs.map(|inputs| &inputs.quoted) {
-            Some(Quoted::Whole(source)) => source.clone(),
-            Some(Quoted::Part) => return Err(format!("{PART_OF_A_SENTENCE} {IF_NOT_WITHDRAWN}")),
-            Some(Quoted::Missing) | None => return Err(format!("{NOT_THE_USERS_WORDS} {IF_NOT_WITHDRAWN}")),
+        let latest = inputs.and_then(|inputs| inputs.latest.as_ref());
+        let (source, user_words) = match (&work.user_words, inputs.map(|inputs| &inputs.quoted)) {
+            (Some(words), Some(Quoted::Whole(source))) => (source.clone(), words.trim().to_owned()),
+            (Some(_), Some(Quoted::Part)) => return Err(format!("{PART_OF_A_SENTENCE} {IF_NOT_WITHDRAWN}")),
+            (Some(_), _) => return Err(format!("{NOT_THE_USERS_WORDS} {IF_NOT_WITHDRAWN}")),
+            (None, _) => {
+                let message = latest.ok_or_else(|| format!("{NOT_AFTER_WORK} {IF_NOT_WITHDRAWN}"))?;
+                (message.source.clone(), truncate_middle_chars(message.text.trim(), MESSAGE_CHARS))
+            }
         };
         let mapped = mapped_requirement_ids(&self.step_requirements);
         let mut obligations = BTreeSet::new();
@@ -122,8 +131,12 @@ impl PlanLineage {
         }
         Ok(AcceptedWithdrawal {
             obligations,
-            note: format!("Withdrawn by the user ({}): {}", quoted_step(work.user_words.trim()), withdrawn.join(", ")),
-            withdrawal: Withdrawal { user_words: work.user_words.clone(), source },
+            note: format!(
+                "{} ({}): {}",
+                if work.user_words.is_some() { WITHDRAWN_BY_USER } else { DROPPED_AFTER },
+                quoted_step(&user_words), withdrawn.join(", "),
+            ),
+            withdrawal: Withdrawal { user_words, source },
         })
     }
 }
@@ -138,7 +151,6 @@ impl AcceptedWithdrawal {
             .collect::<Vec<_>>();
         drop(mapped);
         for id in settled {
-            lineage.resolved_requirements.remove(&id);
             lineage.withdrawn.insert(id, self.withdrawal.clone());
         }
         match explanation.filter(|text| !text.trim().is_empty()) {

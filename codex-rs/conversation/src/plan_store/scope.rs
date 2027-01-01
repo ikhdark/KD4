@@ -53,7 +53,6 @@ impl PlanScopeInputs {
                 continue;
             };
             let prior = previous.take();
-            inputs.prior_answer = None;
             inputs.input_ids.push(id.to_string());
             let content = match input {
                 NativeInput::Answer(decision) => {
@@ -84,13 +83,19 @@ impl PlanScopeInputs {
                     inputs.turn_inputs.push(AcceptedInput { text: text.clone(), source });
                 }
             }
+            let text = content.iter().enumerate()
+                .filter(|(index, _)| !crate::event_mapping::is_image_presentation_wrapper(content, *index))
+                .filter_map(|(_, part)| match part {
+                    ContentItem::InputText { text } if !text.trim().is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>().join("\n");
+            if !text.is_empty() {
+                inputs.latest = Some(AcceptedInput { source: PlanInputReference::to(id, &text), text });
+            }
             // A part boundary, like a line break, cannot detach a negation.
             if let Some(words) = &quote {
                 inputs.look_for(words, id, &parts.join("\n"));
-                if this_turn && matches!(&inputs.quoted, Quoted::Whole(source) if source.input_id == id.as_str())
-                {
-                    inputs.prior_answer = prior.and_then(|answer| final_answer(answer, turn_id));
-                }
             }
         }
         inputs
@@ -99,6 +104,11 @@ impl PlanScopeInputs {
     /// The text of the answer that the message which started this turn replies to.
     pub fn preceding_answer(&self) -> Option<&str> {
         self.preceding_answer.as_ref().map(|answer| answer.text.as_str())
+    }
+
+    /// What the user wrote in this turn.
+    pub fn turn_texts(&self) -> impl Iterator<Item = &str> {
+        self.turn_inputs.iter().map(|input| input.text.as_str())
     }
 
     fn look_for(&mut self, words: &str, id: &ResponseItemId, text: &str) {
@@ -138,7 +148,8 @@ pub struct PlanScopeInputs {
     pub(super) turn_inputs: Vec<AcceptedInput>,
     pub(super) input_ids: Vec<String>,
     pub(super) quoted: Quoted,
-    pub(super) prior_answer: Option<PriorAnswer>,
+    /// The last message that the user wrote.
+    pub(super) latest: Option<AcceptedInput>,
     /// The answer that the message which started this turn replies to.
     preceding_answer: Option<PriorAnswer>,
 }
@@ -149,21 +160,14 @@ fn final_answer(item: &ResponseItem, turn_id: &str) -> Option<PriorAnswer> {
         return None;
     };
     let [ContentItem::OutputText { text }] = content.as_slice() else { return None };
-    (role == "assistant").then_some(())?;
-    Some(PriorAnswer {
-        id: item.id()?.to_string(),
-        turn: item.turn_id().filter(|turn| *turn != turn_id)?.to_owned(),
-        text: text.clone(),
-    })
+    (role == "assistant" && item.turn_id().is_some_and(|turn| turn != turn_id))
+        .then(|| PriorAnswer { text: text.clone() })
 }
 
-/// Only the terminal answer immediately preceding the quoted current request.
-/// Never interpret an answer, a quote or a source reference as a permission.
+/// Never interpret an answer as a permission.
 #[derive(Debug)]
-pub(super) struct PriorAnswer {
-    pub(super) id: String,
-    pub(super) turn: String,
-    pub(super) text: String,
+struct PriorAnswer {
+    text: String,
 }
 
 #[derive(Debug, Default)]

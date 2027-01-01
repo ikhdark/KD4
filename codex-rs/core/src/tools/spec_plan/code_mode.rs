@@ -64,7 +64,7 @@ const LAZY_TOOLS_HEADING: &str =
 const CELL_COORDINATION_HEADING: &str = "Agent coordination that a cell runs as well, with the same arguments as at top level:";
 const CELL_COORDINATION_USE: &str = concat!(
     "A top-level call uses a whole model request. ",
-    "Put a lookup, publication, verdict or message in the cell that does your next work, and read several tasks in one cell. ",
+    "Put a lookup, publication or message in the cell that does your next work, and read several tasks in one cell. ",
     "Call the top-level form only when nothing else is ready.",
 );
 const WORKER_CAPABILITIES: &str =
@@ -75,7 +75,7 @@ const LAZY_MANAGE_PROCESS: &str =
 const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
 const LAZY_UPDATE_PLAN: &str = concat!(
     "update_plan (checklist: create it with {plan:[{step,status,under?},...]}, where under is the index of the phase that a part belongs to; change it with set_plan_status or advance_plan_step; ",
-    "break a step down or add found work with {expected_revision,add:[{step,under?},...]}; set a step that cannot go on [index,\"blocked\",reason]; ",
+    "break a step down or add found work with {add:[{step,under?},...]}; set a step that cannot go on [index,\"blocked\",reason]; ",
     r#"before replacing it or for anything else read resolve_tool("update_plan").description)"#,
 );
 
@@ -249,15 +249,8 @@ fn build_code_mode_executors(
         // Names only: built-ins keep this line stable when external inventories change.
         lazy_builtin_tool_names.sort();
         lazy_builtin_tool_names.dedup();
-        let proposal = if !turn_context.session_source.is_non_root_agent()
-            && lazy_builtin_tool_names.iter().any(|name| name == "update_plan")
-        {
-            codex_tools::builtin_specs::PROPOSAL_HANDOFF
-        } else {
-            ""
-        };
         eager_nested_tool_descriptions.push(format!(
-            "{LAZY_TOOLS_HEADING} {}.{proposal}",
+            "{LAZY_TOOLS_HEADING} {}.",
             lazy_builtin_tool_names
                 .iter()
                 .map(|name| match name.as_str() {

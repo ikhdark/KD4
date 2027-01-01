@@ -49,6 +49,7 @@ pub(crate) use task::GetAgentPartialResultHandler;
 pub(crate) use task::GetAgentTaskHandler;
 pub(crate) use task::PublishAgentPartialResultHandler;
 pub(crate) use task::SubmitAgentReceiptHandler;
+pub(crate) use task::end_withdrawn_worker;
 pub(crate) use task::settle_owed_report;
 pub(crate) use wait::Handler as WaitAgentHandler;
 

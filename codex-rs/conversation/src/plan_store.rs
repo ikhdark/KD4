@@ -11,7 +11,6 @@ mod step_graph;
 mod execution_snapshot;
 mod host_edits;
 mod tool_request;
-mod conflict_view;
 mod repair_rows;
 mod removed_steps;
 mod delivery_scope;
@@ -31,7 +30,6 @@ use codex_protocol::plan_tool::UpdatePlanArgs;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -44,7 +42,6 @@ pub use lineage::PlanObligationSummary;
 pub use lineage::RestoredPlanLineage;
 pub use scope::PlanInputReference;
 pub use scope::PlanScopeInputs;
-pub use staging::DELEGATION_ROWS_NOT_RESOLVED;
 pub use step_graph::AddedStep;
 pub use step_graph::StepStates;
 pub use tool_request::PlanStatusUpdate;
@@ -79,22 +76,18 @@ struct PlanState {
     history_head: Option<String>,
     lineage_digest: LineageDigest,
     derived: std::sync::Arc<PlanDerived>,
-    /// The sampling step that made every change since its fence was captured,
-    /// each with a status-only effect on the checklist, ignoring hidden delegation coverage.
-    sampling_owner: Option<std::sync::Arc<()>>,
-    /// Changes on every visible edit, but not on hidden delegation coverage.
-    checklist_observation: std::sync::Arc<()>,
-    /// Exact closure accepted from the immediately preceding revision and still
-    /// owned by this live state. Never reconstructed from rollout prose.
-    last_closure: Option<[u8; 32]>,
-    /// Revisions held across host delegation coverage and steering inputs.
-    /// Those edits leave checklist rows, step IDs and step revisions intact;
-    /// an actual tool edit clears these predecessors.
-    delegation_predecessors: Vec<String>,
-    /// Last host settlement for each inventory row in this predecessor window.
-    delegation_settled_at: BTreeMap<String, u64>,
-    host_generation: u64,
+    /// The user wrote while this plan was open. Only the model can say whether that was dealt with,
+    /// so the host does not close the plan by itself.
+    input_while_open: bool,
+    /// Replaced whenever a position can mean another step than before.
+    rows: std::sync::Arc<()>,
+    /// Earlier revisions with the same rows at the same positions.
+    same_rows: std::collections::VecDeque<String>,
 }
+
+/// Scripts change one checklist a few times before they read it again.
+const REMEMBERED_REVISIONS: usize = 32;
+
 
 /// Derived views share the immutable owner revision, never durable authority.
 /// An update detaches this cache before changing either plan or lineage.
@@ -106,33 +99,38 @@ struct PlanDerived {
     execution: std::sync::Arc<std::sync::OnceLock<Option<PlanExecutionSnapshot>>>,
 }
 
-/// Host-only sampling fence. Every actual change detaches the immutable owner;
-/// identity also catches change-then-restore (ABA), without changing durable CAS.
-/// The second identity names the capturing step: two steps that sampled the
-/// same unchanged plan share the first and differ in this one.
+/// The rows that one sampling step could read, by identity. Positions that it names refer to them.
 #[derive(Debug, Clone)]
 pub struct PlanSamplingRevision {
-    state: std::sync::Arc<PlanDerived>,
-    step: std::sync::Arc<()>,
-    checklist: std::sync::Arc<()>,
-}
-
-impl PlanSamplingRevision {
-    /// Whether both fences were captured by the same sampling step.
-    pub fn same_step(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.step, &other.step)
-    }
-
-    /// The same plan observation without the capturing step's identity.
-    pub fn without_step(&self) -> Self {
-        Self {
-            step: std::sync::Arc::new(()),
-            ..self.clone()
-        }
-    }
+    rows: std::sync::Arc<()>,
 }
 
 impl PlanState {
+    /// `before` is the state that this one replaces.
+    fn remember_rows(&mut self, before: &Self) {
+        let kept = match (&before.plan, &self.plan) {
+            (Some(before), Some(now)) => same_steps(&before.plan, now.plan.iter().map(|item| &item.step)),
+            _ => false,
+        };
+        if !kept {
+            self.rows = Arc::new(());
+            self.same_rows.clear();
+        } else if before.revision() != self.revision() {
+            self.same_rows.push_back(before.revision().to_owned());
+            if self.same_rows.len() > REMEMBERED_REVISIONS {
+                self.same_rows.pop_front();
+            }
+        }
+    }
+
+    /// Whether the rows still stand where they stood at this revision. A copied identity can
+    /// lose its tail; 16 characters still name one revision.
+    fn has_rows_of(&self, revision: &str) -> bool {
+        revision.get(..16).is_some_and(|prefix| {
+            self.revision().starts_with(prefix) || self.same_rows.iter().any(|known| known.starts_with(prefix))
+        })
+    }
+
     fn revision(&self) -> &str {
         self.derived
             .revision
@@ -200,6 +198,9 @@ impl<'a> StagedPlanUpdate<'a> {
                 &current.lineage, &next.lineage, &mut next.lineage_digest,
             );
         }
+        if let Some(next) = next.as_mut() {
+            next.remember_rows(&current);
+        }
         let checkpoint_identity = current.history_head.is_none().then(uuid::Uuid::now_v7);
         Self { current, next, changes, checkpoint_identity, record_id: Default::default(), update }
     }
@@ -220,7 +221,6 @@ impl<'a> StagedPlanUpdate<'a> {
 
     pub fn needs_publication(&self) -> bool {
         match self.update.effect {
-            PlanUpdateEffect::AlreadySatisfied => false,
             PlanUpdateEffect::NoOp => !self.current.durably_published,
             _ => true,
         }
@@ -251,9 +251,7 @@ impl PlanStore {
     pub async fn sampling_revision(&self) -> PlanSamplingRevision {
         let current = self.current.lock().await;
         PlanSamplingRevision {
-            state: std::sync::Arc::clone(&current.derived),
-            step: std::sync::Arc::new(()),
-            checklist: std::sync::Arc::clone(&current.checklist_observation),
+            rows: std::sync::Arc::clone(&current.rows),
         }
     }
 
