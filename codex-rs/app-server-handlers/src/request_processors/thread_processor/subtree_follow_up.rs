@@ -61,16 +61,22 @@ impl ThreadRequestProcessor {
         match follow_up {
             SubtreeFollowUp::Archive => {
                 let deadline = tokio::time::Instant::now() + STOP_WAIT;
-                for thread_id in &descendants {
+                let (mut stopped, mut stopping) = (Vec::new(), Vec::new());
+                for thread_id in descendants {
                     // Only a descendant that the archive already told to stop is waited for.
-                    if let Ok(thread) = self.thread_manager.get_thread(*thread_id).await
+                    if let Ok(thread) = self.thread_manager.get_thread(thread_id).await
                         && !thread.is_running()
                         && !self.wait_for_stopping_thread(&thread, deadline).await
                     {
-                        return descendants;
+                        stopping.push(thread_id);
+                    } else {
+                        stopped.push(thread_id);
                     }
                 }
-                self.archive_left_over(root, &descendants).await
+                if !stopped.is_empty() {
+                    stopping.extend(self.archive_left_over(root, &stopped).await);
+                }
+                stopping
             }
             SubtreeFollowUp::Unarchive => self.unarchive_left_over(root, &descendants).await,
         }

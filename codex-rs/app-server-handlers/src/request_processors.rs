@@ -356,15 +356,16 @@ async fn load_latest_config(
     config_manager: &ConfigManager,
     fallback_cwd: Option<PathBuf>,
 ) -> Result<Config, JSONRPCErrorError> {
-    retry_changed_config(async || config_manager.load_latest_config(fallback_cwd.clone()).await)
+    retry_changed_config(|| config_manager.load_latest_config(fallback_cwd.clone()))
         .await
         .map_config_load_error()
 }
 
 /// A load that the configuration overtook has no effect yet, so it is made again.
-async fn retry_changed_config<T>(
-    load: impl AsyncFn() -> std::io::Result<T>,
-) -> std::io::Result<T> {
+async fn retry_changed_config<T, F>(load: impl Fn() -> F) -> std::io::Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
     const MAX_LOADS: usize = 3;
     for _ in 1..MAX_LOADS {
         match load().await {
@@ -402,9 +403,7 @@ async fn load_catalog_config(
     };
     let (_, thread) = thread_access::load_thread(thread_manager, thread_id).await?;
     let active = thread.config().await;
-    let config = retry_changed_config(async || {
-        config_manager.load_latest_config_for_thread(active.as_ref()).await
-    })
+    let config = retry_changed_config(|| config_manager.load_latest_config_for_thread(active.as_ref()))
         .await
         .map_config_load_error()?;
     Ok((config, Some(active)))

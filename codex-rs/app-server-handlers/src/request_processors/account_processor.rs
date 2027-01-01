@@ -124,10 +124,13 @@ impl AccountRequestProcessor {
     }
 
     /// An account read has no effect, so it is taken again with the new sign-in.
-    async fn read_account<T>(
+    async fn read_account<T, F>(
         &self,
-        read: impl AsyncFn(/*first*/ bool) -> Result<T, JSONRPCErrorError>,
-    ) -> Result<T, JSONRPCErrorError> {
+        read: impl Fn(/*first*/ bool) -> F,
+    ) -> Result<T, JSONRPCErrorError>
+    where
+        F: Future<Output = Result<T, JSONRPCErrorError>>,
+    {
         const MAX_READS: usize = 3;
         for reads in 1..MAX_READS {
             match read(reads == 1).await {
@@ -157,9 +160,7 @@ impl AccountRequestProcessor {
         &self,
         params: GetAccountParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.read_account(async |first| {
-            self.get_account_response(first && params.refresh_token).await
-        })
+        self.read_account(|first| self.get_account_response(first && params.refresh_token))
         .await
         .map(|response| Some(response.into()))
     }
@@ -170,9 +171,7 @@ impl AccountRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let include_token = params.include_token.unwrap_or(false);
         let do_refresh = params.refresh_token.unwrap_or(false);
-        self.read_account(async |first| {
-            self.get_auth_status_response(include_token, first && do_refresh).await
-        })
+        self.read_account(|first| self.get_auth_status_response(include_token, first && do_refresh))
         .await
         .map(|response| Some(response.into()))
     }

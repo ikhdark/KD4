@@ -15,7 +15,7 @@ impl AccountRequestProcessor {
     pub(crate) async fn get_account_rate_limits(
         &self,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.read_account(async |_| self.get_account_rate_limits_response().await)
+        self.read_account(|_| self.get_account_rate_limits_response())
             .await
             .map(|response| Some(response.into()))
     }

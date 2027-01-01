@@ -25,7 +25,6 @@ use super::PermissionProfileListResponse;
 use super::PermissionProfileSummary;
 use super::Result;
 use super::ThreadManager;
-use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
 use super::load_catalog_config;

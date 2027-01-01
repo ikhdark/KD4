@@ -177,11 +177,6 @@ impl PluginRequestProcessor {
         });
     }
 
-    fn clear_plugin_related_caches(&self) {
-        self.config_manager.invalidate_load_cache();
-        self.thread_manager.plugins_manager().clear_cache();
-    }
-
     async fn load_marketplace_scopes(
         &self,
         roots: &[AbsolutePathBuf],

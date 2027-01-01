@@ -42,14 +42,10 @@ pub use crate::remote::plugin_mutations::resolve_remote_plugin_uninstall_target;
 pub use crate::remote::plugin_mutations::uninstall_remote_plugin;
 pub(crate) use transport::MAX_PLUGIN_JSON_BYTES;
 pub(crate) use transport::PluginHttpResponseError;
-use transport::authenticated_request;
 pub(crate) use transport::decode_plugin_json;
 use transport::ensure_chatgpt_auth;
-use transport::fetch_installed_plugins_for_scope_with_client;
 use transport::fetch_installed_plugins_for_scope_with_download_url;
 pub(crate) use transport::read_plugin_http_response;
-use transport::remote_plugin_service_url;
-use transport::send_and_decode;
 
 /// Names the files of this module in the error for one that is too large.
 const REMOTE_PLUGIN_CACHE_LABEL: &str = "remote plugin cache";
