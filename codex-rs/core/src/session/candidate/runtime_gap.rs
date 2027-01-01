@@ -12,6 +12,7 @@ use codex_verification::runs::Miss;
 use codex_verification::runs::NotRun;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const MISSING_BASELINE: &str =
@@ -20,6 +21,10 @@ const CANDIDATE_CHANGED: &str =
     "a new message or another change arrived while the finished work was being checked. Check the final state again.";
 const UNKNOWN_CHANGES: &str =
     "Some changed files could not be identified or read. Inspect the changes and any worker receipts before claiming that they work.";
+const UNFINISHED: &str =
+    "KD4 did not finish checking in time which runs cover the changed files, so it is not established that they ran. That is no result about them.";
+const CHANGED_DURING_CHECK: &str =
+    "Changed while KD4 checked which runs cover the files of this attempt, so nothing here says whether they ran as they are sealed:";
 
 /// The first words name the notice in recorded sessions.
 const ANSWER_DEFERRED: &str = "Final answer deferred: ";
@@ -50,6 +55,21 @@ pub(crate) enum RuntimeGap {
     CandidateChanged,
     MissingBaseline,
     UnknownEndpoints,
+    /// The check took too long.
+    Unfinished,
+}
+
+/// The files that a receipt seals in another state than the one that was checked.
+pub(super) fn changed_during_check(files: &[String]) -> String {
+    format!("{CHANGED_DURING_CHECK} {}.", listed(files, INLINE_FILES))
+}
+
+fn listed(files: &[String], limit: usize) -> String {
+    let named = files.iter().take(limit).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match files.len().saturating_sub(limit) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
 }
 
 /// Changed files that no current run covers.
@@ -83,7 +103,7 @@ impl RuntimeGap {
         match self {
             Self::Uncovered(files) => files.may_ask && turn.extension_data.get::<Asked>().is_none(),
             Self::CandidateChanged => turn.extension_data.get::<AskedToRecheck>().is_none(),
-            Self::MissingBaseline | Self::UnknownEndpoints => false,
+            Self::MissingBaseline | Self::UnknownEndpoints | Self::Unfinished => false,
         }
     }
 
@@ -131,6 +151,7 @@ impl RuntimeGap {
             Self::MissingBaseline => MISSING_BASELINE.into(),
             Self::CandidateChanged => CANDIDATE_CHANGED.into(),
             Self::UnknownEndpoints => UNKNOWN_CHANGES.into(),
+            Self::Unfinished => UNFINISHED.into(),
             Self::Uncovered(files) => files.record(),
         }
     }
@@ -172,6 +193,12 @@ impl Uncovered {
         Self { root: project.root().to_path_buf(), is_harness: project.is_harness(), files, may_ask }
     }
 
+    /// Those that are not among these paths, if any is left.
+    pub(super) fn without(mut self, paths: &BTreeSet<PathBuf>) -> Option<Self> {
+        self.files.retain(|file| !paths.contains(&file.edit.path));
+        (!self.files.is_empty()).then_some(self)
+    }
+
     fn paths(&self) -> Vec<PathBuf> {
         self.files.iter().map(|file| file.edit.path.clone()).collect()
     }
@@ -205,14 +232,10 @@ impl Uncovered {
     /// The files and the nearest run in one short text.
     pub(crate) fn record(&self) -> String {
         let files = [self.names(false), self.names(true)].concat();
-        let named = files.iter().take(NAMED_FILES).map(String::as_str).collect::<Vec<_>>().join(", ");
-        let more = match files.len().saturating_sub(NAMED_FILES) {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
+        let named = listed(&files, NAMED_FILES);
         let nearest = self.nearest().map(|nearest| format!(" {nearest}")).unwrap_or_default();
         let state = if self.only_failed() { ONLY_FAILED } else { NOT_RUN };
-        format!("{state}: {named}{more}.{nearest} {NOT_PROVEN_BY_CHECKS}")
+        format!("{state}: {named}.{nearest} {NOT_PROVEN_BY_CHECKS}")
     }
 
     /// The files by name. A longer list is kept whole and can be read in pages.

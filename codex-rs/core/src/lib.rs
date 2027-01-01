@@ -46,6 +46,7 @@ pub use codex_thread::BackgroundTerminalInfo;
 pub use codex_thread::CodexThread;
 pub use codex_thread::CodexThreadSettingsOverrides;
 pub use codex_thread::ThreadConfigSnapshot;
+pub use codex_thread::IdleAgentUnload;
 pub use codex_thread::TurnFinalizationTimeout;
 pub use session::turn_context::TurnContext;
 mod agent;

@@ -2,8 +2,10 @@
 
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use std::sync::Arc;
 
 use super::CodexThread;
+use super::IdleAgentUnload;
 
 const TEARDOWN_UNCONFIRMED: &str = "no confirmed runtime teardown";
 
@@ -15,6 +17,21 @@ pub(crate) enum StoppedThreadRetirement {
 }
 
 impl CodexThread {
+    /// Whether an agent residency holds this runtime. Its owner then decides when to unload it.
+    pub fn is_resident_agent(self: &Arc<Self>) -> bool {
+        self.codex.session.services.agent_control.holds_resident(self)
+    }
+
+    /// Unload this agent if it is idle and owns no work. A follow-up reloads it with its history.
+    pub async fn unload_idle_agent(self: &Arc<Self>) -> IdleAgentUnload {
+        self.codex
+            .session
+            .services
+            .agent_control
+            .unload_idle_agent(self.session_configured.thread_id, self)
+            .await
+    }
+
     /// Confirm orderly shutdown including the exact generation's accepted
     /// owners and, for V2 residency, the durable writer retirement barrier.
     #[doc(hidden)]

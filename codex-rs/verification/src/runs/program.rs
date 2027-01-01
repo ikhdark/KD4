@@ -117,15 +117,6 @@ fn names_whole_paths(list: &Path) -> bool {
     sources.into_iter().any(|source| Path::new(source).is_absolute())
 }
 
-/// Whether the build script of a listed package names the file or a folder on the way to it. Cargo does
-/// not see what a script compiles or reads.
-fn is_for_script(edit: &Edit, sources: &BTreeSet<PathBuf>) -> bool {
-    let Some(package) = edit.package().filter(|_| !has_ending(&edit.path, RUST)) else { return false };
-    let Ok(path) = edit.path.strip_prefix(package) else { return false };
-    let text = script_of(package).and_then(|script| std::fs::read_to_string(script).ok());
-    text.is_some_and(|text| Words::of(&text).name_part(path)) && package_contained(&edit.path, sources)
-}
-
 /// A program or library file in one of its states.
 pub(super) type State = (PathBuf, Option<SystemTime>);
 
@@ -146,14 +137,33 @@ pub(super) struct Sources {
     listed: BTreeMap<State, BTreeSet<String>>,
     /// The keys of the folders of such sources.
     folders: BTreeMap<PathBuf, String>,
+    /// What the build script of each package names. It can change between two decisions.
+    scripts: BTreeMap<PathBuf, Option<Words>>,
 }
 
 impl Sources {
+    /// Forget what only holds for one decision.
+    pub(super) fn decide_anew(&mut self) {
+        self.scripts.clear();
+    }
+
+    /// Whether the build script of a listed package names the file or a folder on the way to it. Cargo
+    /// does not see what a script compiles or reads.
+    fn is_for_script(&mut self, edit: &Edit, sources: &BTreeSet<PathBuf>) -> bool {
+        let Some(package) = edit.package().filter(|_| !has_ending(&edit.path, RUST)) else { return false };
+        let Ok(path) = edit.path.strip_prefix(package) else { return false };
+        let words = self.scripts.entry(package.to_owned()).or_insert_with(|| {
+            let text = std::fs::read_to_string(script_of(package)?).ok()?;
+            Some(Words::of(&text))
+        });
+        words.as_ref().is_some_and(|words| words.name_part(path)) && package_contained(&edit.path, sources)
+    }
+
     pub(super) fn held(&mut self, program: &Program, edit: &Edit) -> Holds {
         match &program.sources {
             ProgramSources::Unknown => Holds::Unknown,
             ProgramSources::Installed(installed) => installed_content(installed, edit),
-            ProgramSources::Listed(sources) if self.lists(program.state(), sources, edit) || is_for_script(edit, sources) => {
+            ProgramSources::Listed(sources) if self.lists(program.state(), sources, edit) || self.is_for_script(edit, sources) => {
                 Holds::AsWritten(program.written)
             }
             ProgramSources::Listed(_) => Holds::Nothing,
@@ -225,11 +235,10 @@ fn installed_content(installed: &Installed, edit: &Edit) -> Holds {
     if installed.programs_of(&edit.path).next().is_none() {
         return Holds::Nothing;
     }
-    if edit.deleted && edit.left.is_none() {
+    if edit.is_gone() {
         return if installed.lists(&edit.path) { Holds::Older } else { Holds::Current };
     }
-    let content = edit.left.clone().or_else(|| digest(&edit.path));
-    if content.is_some_and(|hash| installed.contains(&edit.path, &hash)) {
+    if edit.content().is_some_and(|hash| installed.contains(&edit.path, hash)) {
         Holds::Current
     } else {
         Holds::Older

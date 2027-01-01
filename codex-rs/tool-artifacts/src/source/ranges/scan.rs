@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use aho_corasick::AhoCorasick;
-use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES};
+use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES, FileRangeChanged};
 use codex_tools::CanonicalByteRange;
 use codex_utils_path_uri::PathUri;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,8 @@ pub(super) struct Reader<'a> {
     pub cancellation_token: &'a CancellationToken,
     pub revision: Option<String>,
     pub size: Option<u64>,
+    /// A read failed because the source changed, not because it is unreadable.
+    pub changed: bool,
 }
 
 const REVISION_CHANGED: &str =
@@ -32,13 +34,17 @@ impl Reader<'_> {
             biased;
             _ = self.cancellation_token.cancelled() => return Err(super::READ_FILE_CANCELLED.into()),
             read = self.fs.read_file_range(self.path, start, len, self.revision.as_deref()) =>
-                read.map_err(|err| format!("unable to read byte range: {err}"))?,
+                read.map_err(|err| {
+                    self.changed = FileRangeChanged::is_cause_of(&err);
+                    format!("unable to read byte range: {err}")
+                })?,
         };
         let end = start.saturating_add(len as u64);
         if self.size.is_some_and(|size| size != read.file_bytes)
             || self.revision.as_ref().is_some_and(|expected| expected != &read.revision)
             || read.bytes.len() as u64 != end.min(read.file_bytes).saturating_sub(start)
         {
+            self.changed = true;
             return Err(REVISION_CHANGED.into());
         }
         self.size = Some(read.file_bytes);

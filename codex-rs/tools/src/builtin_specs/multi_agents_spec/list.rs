@@ -19,8 +19,11 @@ const LIST_AGENTS: &str = concat!(
     "A completed status proves neither task completion nor fresh sources.",
 );
 const LIST_STATUS_ONLY: &str = concat!(
-    "Omit task previews and the bodies of completed reports; ",
-    "completed_report_recovery recovers them. Default false.",
+    "Omit task previews and the bodies of completed reports, and shorten long failure texts; ",
+    "completed_report_recovery recovers the full reports. ",
+    "Task rows leave out null and empty fields, workspace_id and task_name. bound_thread_id stays only when null: no worker is bound. ",
+    "Rows with a receipt and nothing open also leave out progress, lease and nudge fields. ",
+    "Omit status_only to get every field. Default false.",
 );
 const LIST_SINCE_REVISION: &str = concat!(
     "Revision from an earlier list with the same path_prefix, compact and status_only. ",
@@ -76,7 +79,7 @@ pub(in crate::builtin_specs::multi_agents_spec) fn list_agents_output_schema() -
                         "last_task_message": { "type": ["string", "null"] },
                         "runtime_loaded": { "type": "boolean" }
                     },
-                    "required": ["agent_name", "agent_status", "last_task_message", "runtime_loaded"],
+                    "required": ["agent_name", "agent_status", "runtime_loaded"],
                     "additionalProperties": false
                 }
             },

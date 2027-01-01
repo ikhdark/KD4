@@ -1,35 +1,18 @@
-//! Check what an attempt changed while others may patch, and admit only the state that was checked.
+//! Check what an attempt changed while others may patch, and admit the state that lies there then.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-
-use codex_agent_task_store::{AgentTask, HostLayouts, LocalAgentTaskStore, ReceiptDraft};
-use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
+use codex_agent_task_store::{AgentTask, LocalAgentTaskStore, ReceiptDraft, StoreError};
 use tokio_util::sync::CancellationToken;
 
 use crate::FunctionCallError;
 use crate::scoped_workspace_gate::{OperationPhase, WorkspaceGateCall, WorkspaceLease};
 use crate::session::Session;
-use crate::session::candidate::{Uncovered, worker_contents, worker_handoff};
+use crate::session::candidate::{WorkerCheck, worker_handoff};
 use crate::session::step_context::StepContext;
 use crate::tools::context::SharedTurnDiffTracker;
 
 use super::super::{refusal, task_store_error};
 use super::SUBMIT_AGENT_RECEIPT_TOOL;
-
-/// A check can take long, and every patch in the workspace waits for the lease. After this many, other
-/// writers keep changing the attempt's files, and the last check holds the lease.
-const CHECKS_WITHOUT_LEASE: usize = 2;
-
-/// The files that an attempt changed, by what they contain.
-#[derive(PartialEq)]
-struct Changed {
-    names: Vec<String>,
-    contents: BTreeMap<PathBuf, Option<String>>,
-}
-
-/// The files that no run covers, and the layout evidence of all.
-type Check = (Option<Uncovered>, HostLayouts);
+use super::receipt_store_error;
 
 /// A writing attempt that hands in.
 pub(super) struct Handoff<'a> {
@@ -49,39 +32,46 @@ fn cancelled() -> FunctionCallError {
 
 impl Handoff<'_> {
     /// The lease protects the dispatch-to-handoff comparison, so keep it until the receipt is sealed.
-    pub(super) async fn admit(&self) -> Result<(WorkspaceLease, Check), FunctionCallError> {
+    /// The check can take long, and every patch in the workspace waits for the lease, so it never
+    /// holds one. What changed meanwhile is named in the receipt and not checked again.
+    pub(super) async fn admit(&self) -> Result<(WorkspaceLease, WorkerCheck), FunctionCallError> {
         // Under the lease no patch is half written, or written but not yet on record.
-        let mut lease = self.lease().await?;
-        let mut changed = self.changed().await?;
-        for _ in 0..CHECKS_WITHOUT_LEASE {
-            if changed.names.is_empty() {
-                break;
-            }
-            drop(lease);
-            let check = self.check(&changed).await?;
-            lease = self.lease().await?;
-            let now = self.changed().await?;
-            if now == changed {
-                return Ok((lease, check));
-            }
-            changed = now;
+        let lease = self.lease().await?;
+        self.preflight().await?;
+        let names = self.changed().await?;
+        if names.is_empty() {
+            return Ok((lease, WorkerCheck::default()));
         }
-        let check = self.check(&changed).await?;
+        drop(lease);
+        let check = worker_handoff(self.session, &self.step.turn, self.tracker, self.task, &names);
+        let mut check = self.cancellation.run_until_cancelled(check).await.ok_or_else(cancelled)?;
+        let lease = self.lease().await?;
+        // A patch of this attempt or of another writer can have finished since.
+        check.settle(&self.step.turn, &self.changed().await?).await;
         Ok((lease, check))
     }
 
-    async fn check(&self, changed: &Changed) -> Result<Check, FunctionCallError> {
-        if changed.names.is_empty() {
-            return Ok((None, HostLayouts::new()));
+    /// A receipt that the seal would refuse need not wait for the check first.
+    async fn preflight(&self) -> Result<(), FunctionCallError> {
+        let (assignment, attempt) = (self.task.assignment.assignment_id, self.task.current_attempt.attempt_id);
+        match self.store.check_agent_receipt(attempt, self.draft.clone()).await {
+            Ok(()) => Ok(()),
+            Err(
+                error @ (StoreError::CriterionResultsInvalid(_)
+                | StoreError::InvalidAssignment(_)
+                | StoreError::InvalidScope(_)
+                | StoreError::ValidationCallOwnership { .. }
+                | StoreError::DependencyBlocked { .. }
+                | StoreError::AttemptSealed(_)
+                | StoreError::AttemptNotActive(_)
+                | StoreError::ReceiptAlreadySealed(_)),
+            ) => Err(receipt_store_error(error, assignment, attempt)),
+            // The record could not be read now. That refuses nothing, and the seal reads it again.
+            Err(error) => {
+                tracing::debug!(%error, "receipt was not checked before its handoff");
+                Ok(())
+            }
         }
-        let check = worker_handoff(self.session, &self.step.turn, self.tracker, self.task, &changed.names);
-        self.cancellation.run_until_cancelled(check).await.ok_or_else(cancelled)
-    }
-
-    async fn changed(&self) -> Result<Changed, FunctionCallError> {
-        let names = self.names().await?;
-        let contents = worker_contents(&self.step.turn, &names).await;
-        Ok(Changed { names, contents })
     }
 
     /// Cancellation or a timeout withdraws this wait only; no other writer is interrupted.
@@ -98,10 +88,9 @@ impl Handoff<'_> {
             _ = self.cancellation.cancelled() => return Err(cancelled()),
             // Nothing was written, and a busy workspace does not establish that this
             // turn cannot proceed. The worker decides whether and when to submit again.
-            result = admission => result.map_err(|busy| FunctionCallError::structured(ToolFailure::no_effects(
-                ToolFailureCode::RetryableFailure,
-                refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!("no receipt was sealed. {busy}")),
-            )))?,
+            result = admission => result.map_err(|refused| FunctionCallError::structured(refused.into_failure(|reason| {
+                refusal(SUBMIT_AGENT_RECEIPT_TOOL, format_args!("no receipt was sealed. {reason}"))
+            })))?,
         };
         lease.set_phase(OperationPhase::HandoffCapture);
         Ok(lease)
@@ -109,27 +98,27 @@ impl Handoff<'_> {
 
     /// The store validates declarations at the seal. Don't open worker-supplied paths before then:
     /// prefer the host ledger, and confine any fallback to this assignment.
-    async fn names(&self) -> Result<Vec<String>, FunctionCallError> {
+    async fn changed(&self) -> Result<Vec<String>, FunctionCallError> {
         let assignment = &self.task.assignment;
         let store_error = |error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error);
-        let (mut names, complete) = self.store
+        let (mut changed, complete) = self.store
             .attempt_patch_paths(assignment, self.task.current_attempt.attempt_id).await.map_err(store_error)?;
         if complete || self.draft.declared_changes.is_empty() {
-            return Ok(names);
+            return Ok(changed);
         }
         let coordinator = self.session.services.agent_control.task_coordinator();
         let owner = coordinator.get_agent_task_authorization(assignment.assignment_id).await.map_err(store_error)?;
-        let declared = self.draft.declared_changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
+        let names = self.draft.declared_changes.iter().map(|change| change.path.clone()).collect::<Vec<_>>();
         let fallback = tokio::task::spawn_blocking(move || {
             let root = std::path::Path::new(&owner.repo_root);
-            declared.into_iter()
+            names.into_iter()
                 .filter_map(|name| codex_agent_task_store::normalize_repo_path(root, &name).ok())
                 .filter(|name| owner.assignment.write_scope.iter().any(|scope| scope.covers_path(name)))
                 .collect::<Vec<_>>()
         }).await.unwrap_or_default();
-        names.extend(fallback);
-        names.sort();
-        names.dedup();
-        Ok(names)
+        changed.extend(fallback);
+        changed.sort();
+        changed.dedup();
+        Ok(changed)
     }
 }

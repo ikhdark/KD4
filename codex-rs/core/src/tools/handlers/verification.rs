@@ -14,7 +14,7 @@ use codex_verification::adapter::EvidenceSource;
 use codex_verification::adapter::FileChanges;
 
 use crate::FunctionCallError;
-use crate::session::candidate::Uncovered;
+use crate::session::candidate::RuntimeGap;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -114,15 +114,15 @@ async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> 
     // Say now what this run left open, not when the answer is finished.
     if ran
         && result["status"] == FeatureStatus::Verified.as_str()
-        && let Some(files) = uncovered(inv).await
+        && let Some(gap) = crate::session::candidate::current(&inv.session, turn, &inv.tracker).await.gap
     {
-        result["uncovered"] = files.inventory(&inv.session).await;
+        match gap {
+            RuntimeGap::Uncovered(files) => result["uncovered"] = files.inventory(&inv.session).await,
+            RuntimeGap::Unfinished => result["uncovered"] = gap.record().into(),
+            RuntimeGap::CandidateChanged | RuntimeGap::MissingBaseline | RuntimeGap::UnknownEndpoints => {}
+        }
     }
     Ok(result)
-}
-
-async fn uncovered(inv: &ToolInvocation) -> Option<Uncovered> {
-    crate::session::candidate::uncovered(&inv.session, &inv.step_context.turn, &inv.tracker).await
 }
 
 struct Native<'a>(&'a ToolInvocation);

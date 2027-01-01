@@ -1,5 +1,6 @@
 //! Owns the bounded preview of a nested result.
 
+use codex_code_mode::command_outcome::CommandOutcome;
 use serde_json::Value as JsonValue;
 
 use super::super::BoundedJsonWriter;
@@ -87,12 +88,20 @@ const ELISION: &str = "… [middle omitted; see nested_result_recovery_directory
 
 pub(super) const MAX_RETAINED_NESTED_RESULT_BYTES: usize = 1_024;
 
+/// The output of a failed command that only an artifact still holds. A nonzero
+/// exit ends the script before it can print, so this text is the only view of
+/// an output that the next step usually needs, such as a search that ran after
+/// others and found nothing.
+const MAX_FAILED_COMMAND_OUTPUT_BYTES: usize = 12 * 1_024;
+
 /// Retained evidence of a completed nested call: a command's exit code and
-/// output, otherwise the bounded result JSON.
+/// output, otherwise the bounded result JSON. Also says whether that evidence
+/// is cut; `json_truncated` says so for `retained_json`.
 pub(in crate::tools::code_mode) fn retained_nested_output(
     native_command: bool,
     result_value: &JsonValue,
-    retained_json: String,
+    (retained_json, json_truncated): (String, bool),
+    inline_recovery: bool,
 ) -> (String, bool, Option<JsonValue>) {
     let failure = &result_value["tool_failure"];
     let failure_reference = failure.pointer("/details/output_reference")
@@ -101,7 +110,7 @@ pub(in crate::tools::code_mode) fn retained_nested_output(
         .then(|| result_value["output"].as_str())
         .flatten();
     if failure_reference.is_none() && command_text.is_none() {
-        return (retained_json, false, None);
+        return (retained_json, json_truncated, None);
     }
 
     let mut controls = serde_json::Map::new();
@@ -163,9 +172,17 @@ pub(in crate::tools::code_mode) fn retained_nested_output(
         // not the nominally bounded diagnostic preview.
         return (bounded_nested_preview(&rendered, MAX_RETAINED_NESTED_RESULT_BYTES), true, Some(controls));
     }
-    let budget = MAX_RETAINED_NESTED_RESULT_BYTES.saturating_sub(compact_controls.len() + 1);
+    let outcome = CommandOutcome::from_receipt(result_value);
+    // This text stands for the whole output, so a cut JSON copy does not count.
+    let (budget, cut_elsewhere) = if !inline_recovery && command_text.is_some() && failure_reference.is_none()
+        && outcome.closed() && outcome.success() == Some(false)
+    {
+        (MAX_FAILED_COMMAND_OUTPUT_BYTES, false)
+    } else {
+        (MAX_RETAINED_NESTED_RESULT_BYTES.saturating_sub(compact_controls.len() + 1), json_truncated)
+    };
     let body = bounded_nested_preview(&rendered, budget);
-    let truncated = body.len() < rendered.len();
+    let truncated = cut_elsewhere || body.len() < rendered.len();
     (format!("{compact_controls}\n{body}"), truncated, None)
 }
 

@@ -118,6 +118,10 @@ function installCommandCollection({
   const maxEvidenceBytes = 4 * 1024 * 1024;
   const maxObservations = 256;
   const unattendedCollectionMs = 60 * 60 * 1000;
+  // Working builds and runs can be quiet for 15 minutes or more. A stuck command
+  // must not hold the caller for the whole unattended budget.
+  const silentCollectionMs = 20 * 60 * 1000;
+  const stillSilent = "no command output for 20 minutes, so this wait ended; the command still runs and may be stuck. Check what it waits for, then resume the retained handle or stop it";
   // One exit code, or every code that answers the question. Windows DWORDs
   // surface as signed i32, so compare in that form.
   function expectedExitCodes(expected) {
@@ -378,11 +382,14 @@ function installCommandCollection({
         // same command; a successful process is never restarted or silently
         // stripped of its earlier output to fit text()/store().
         // Silence is not failure. The owner's no-output notice stays in this
-        // observation, so keep waiting on the same handle; a process that stays
-        // silent stops at the wait budget with that silence named.
+        // observation, so keep waiting on the same handle, but hand it back
+        // once this collection itself has been silent for its whole allowance.
         const silent =
           !exited &&
           current.session_capabilities.observation?.reason === ExecObservationReason.NoOutputObserved;
+        const silenceLeft = silent
+          ? silentCollectionMs - Math.min(current.session_capabilities.observation.silent_for_ms, now() - started)
+          : Infinity;
         if (observations.length >= maxObservations)
           reject("command observation limit reached", evidence);
         try {
@@ -393,7 +400,7 @@ function installCommandCollection({
           // Renew only the observation window. The monotonic deadline, byte
           // and observation limits, owner, and exact stream cursors span them all.
           const remaining = Math.min(commandWindowMs,
-            Math.floor((unattended ? unattendedDeadline : deadline) - now()));
+            Math.floor(Math.min(unattended ? unattendedDeadline : deadline, now() + silenceLeft) - now()));
           if (remaining <= 0) {
             // Record the expired collection budget with the native owner.
             // This acknowledgement does not poll, drain, or touch the process.
@@ -412,7 +419,7 @@ function installCommandCollection({
               evidence.wait_timeout_acknowledgement_error = cause?.tool_failure ?? String(cause);
             }
             reject(
-              silent
+              silenceLeft < 1 ? stillSilent : silent
                 ? "command wait budget reached with no output observed; inspect and resume the retained handle"
                 : "command wait budget reached; inspect and resume the retained handle",
               evidence, ToolFailureCode.TimedOut,

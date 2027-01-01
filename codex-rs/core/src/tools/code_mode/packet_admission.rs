@@ -20,6 +20,7 @@ use super::delegate;
 use super::delivery::DeliveryObservation;
 use super::delivery_recovery::next_delivery_recovery;
 use super::delivery_recovery::recovery_source_owner;
+use super::nested_results::CanonicalRetention;
 use super::operation_evidence;
 
 const CELL_CLOSED: &str =
@@ -96,6 +97,31 @@ enum AdmissionRefusal {
     TurnRecoveryCapacity,
     CellContinuationCapacity,
     PacketRecoveryMetadataCapacity,
+}
+
+impl CodeModePacketMetrics {
+    /// Replace the worst case reserved for a call by what its entry takes, so
+    /// that a wide batch of small reads does not run out of reserved space.
+    fn charge_settled_metadata(&mut self, ordinal: usize, reserved: usize) {
+        let entry = self.nested_recovery.get(&ordinal);
+        // The final reference can be larger than the pending one.
+        if entry.is_some_and(|entry| {
+            entry["outcome"]["canonical_retention"] == serde_json::json!(CanonicalRetention::Pending)
+        }) {
+            self.unsettled_reservations.insert(ordinal, reserved);
+            return;
+        }
+        let mut counter = BoundedJsonWriter::new(0);
+        if entry.is_some_and(|entry| serde_json::to_writer(&mut counter, entry).is_err()) {
+            return;
+        }
+        // Identities also appear in settlement receipts and keep their charge.
+        let used = reserved
+            .saturating_sub(PACKET_RECOVERY_METADATA_BASE_BYTES)
+            .saturating_add(counter.total_bytes)
+            .min(reserved);
+        self.recovery_metadata_bytes = self.recovery_metadata_bytes.saturating_sub(reserved - used);
+    }
 }
 
 impl CodeModeService {
@@ -266,6 +292,10 @@ impl CodeModeService {
         }
         if let Some(pending) = metrics.pending_calls.get_mut(&ordinal) {
             pending.inline_bytes = bytes;
+        } else if let Some(reserved) = metrics.unsettled_reservations.remove(&ordinal) {
+            // Storage failed after the call had settled. As in
+            // `complete_packet_call`, the inline charge replaces the reservation.
+            metrics.recovery_metadata_bytes = metrics.recovery_metadata_bytes.saturating_sub(reserved);
         }
         metrics.inline_recovery_bytes += bytes;
         metrics.nested_recovery.insert(ordinal, recovery);
@@ -276,6 +306,9 @@ impl CodeModeService {
         let mut admission = self.lock_packets();
         if let Some(metrics) = admission.metrics_mut(cell_id.as_str()) {
             metrics.nested_recovery.insert(ordinal, recovery);
+            if let Some(reserved) = metrics.unsettled_reservations.remove(&ordinal) {
+                metrics.charge_settled_metadata(ordinal, reserved);
+            }
             return true;
         }
         false
@@ -294,12 +327,15 @@ impl CodeModeService {
         let Some(metrics) = admission.metrics_mut(cell_id.as_str()) else {
             return;
         };
+        let mut reserved = None;
         if let Some(pending) = metrics.pending_calls.remove(&ordinal) {
             // Inline recovery is charged to the aggregate inline budget.
-            // Only non-inline retention still needs a descriptor reservation.
+            // Only non-inline retention still needs a descriptor charge.
             if pending.inline_bytes != 0 {
                 metrics.recovery_metadata_bytes =
                     metrics.recovery_metadata_bytes.saturating_sub(pending.metadata_bytes);
+            } else {
+                reserved = Some(pending.metadata_bytes);
             }
             let settled = &mut metrics.settled_calls;
             if settled_without_effects {
@@ -403,6 +439,9 @@ impl CodeModeService {
             {
                 metrics.nested_results[latest_index] = nested_result;
             }
+        }
+        if let Some(reserved) = reserved {
+            metrics.charge_settled_metadata(ordinal, reserved);
         }
         if let Some((cause, message)) = required_terminal {
             let candidate = CodeModeNestedTerminal {

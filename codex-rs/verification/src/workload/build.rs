@@ -477,7 +477,7 @@ pub(crate) fn dependencies(
     cancelled: impl Fn() -> bool,
 ) -> Option<(BTreeSet<PathBuf>, Pin)> {
     let mut linked = None;
-    let pin = crate::recorded::lines(path, None, &cancelled, |_, line| {
+    let pin = crate::recorded::lines(path, None, None, &cancelled, |_, line| {
         if let Some((product, deps)) = line.split_once(": ")
             && names_product(&product.replace("\\ ", " "), target)
         {

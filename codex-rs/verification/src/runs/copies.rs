@@ -20,7 +20,7 @@ const SKIPPED: &[&str] = &["node_modules", ".git", "target", ".next", ".venv", "
 pub(super) type Copies = BTreeMap<String, Vec<Staged>>;
 
 /// A match is for these exact source and artifact bytes, not all future versions at either path.
-#[derive(Clone)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Staged {
     path: PathBuf,
     source: String,

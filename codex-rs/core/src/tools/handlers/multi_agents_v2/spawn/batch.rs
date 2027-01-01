@@ -104,7 +104,7 @@ pub(super) async fn dispatch(
         if !names.insert(args.task_name.clone()) {
             return Err(argument_refusal(
                 REPEATED_TASK_NAME,
-                "spawn_agent_task_name",
+                SPAWN_TASK_NAME,
             ));
         }
         Ok(args)

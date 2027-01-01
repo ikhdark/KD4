@@ -15,7 +15,7 @@ use coverage::set_recovery;
 use coverage::update_range_coverage;
 
 mod citations;
-pub use citations::{LineScan, LiveLineRead};
+pub use citations::{LineScan, LiveLineRead, ReadGap};
 mod coverage;
 mod live;
 mod scan;
@@ -123,12 +123,77 @@ const LARGE_FILE_NEEDS_BYTES: &str =
 const SOURCE_HASH_NEEDS_SNAPSHOT: &str =
     "if_source_hash requires a whole-file snapshot (at most 8 MiB); use if_file_revision for large-file byte pages.";
 
+/// Reads of a file that is being written. Writers append in bursts with quiet
+/// time between them, so a read that met one starts over after a short wait.
+pub const SOURCE_READ_ATTEMPTS: usize = 3;
+const SOURCE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+/// A restart scans the file again. After this long another one would mostly
+/// multiply the wait, because a slow scan rarely fits between two appends.
+const SOURCE_RESTART_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Waits before the next attempt. False when the caller was cancelled.
+pub async fn source_settled(cancellation_token: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => false,
+        _ = tokio::time::sleep(SOURCE_SETTLE_WAIT) => true,
+    }
+}
+
+fn source_kept_changing(cause: &str, attempts: usize) -> String {
+    format!("{cause}. The file changed during every attempt ({attempts} made), so it is still being written. Nothing was delivered.")
+}
+const READ_A_GROWING_FILE: &str =
+    "Repeat the read when the writer is quiet, or use tail or bytes selectors: they do not scan the whole file. Byte offsets and line numbers of an append-only file stay valid.";
+const RESTART_WITHOUT_REVISION: &str =
+    "Repeat the remaining selectors without if_file_revision. Byte offsets and line numbers of an append-only file stay valid; otherwise discard the earlier pages.";
+
+/// A read without a caller revision starts over when the file changes under it.
+/// Every attempt is bound to one revision, so no page mixes two of them.
 pub async fn read_ranges(
-    args: RangeReadOptions<'_>,
+    mut args: RangeReadOptions<'_>,
     cancellation_token: &CancellationToken,
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
 ) -> Result<serde_json::Value, FunctionCallError> {
+    let started = std::time::Instant::now();
+    let mut attempt = 1;
+    loop {
+        let mut reader = scan::Reader {
+            fs, path, cancellation_token,
+            revision: args.if_file_revision.map(str::to_owned), size: None, changed: false,
+        };
+        let result = read_attempt(&mut args, &mut reader).await;
+        let Err(FunctionCallError::Structured(mut failure)) = result else { return result };
+        if !reader.changed {
+            return Err(FunctionCallError::Structured(failure));
+        }
+        if args.if_file_revision.is_some() {
+            failure.safe_next_actions = vec![RESTART_WITHOUT_REVISION.into()];
+            return Err(FunctionCallError::Structured(failure));
+        }
+        if attempt < SOURCE_READ_ATTEMPTS && started.elapsed() < SOURCE_RESTART_BUDGET {
+            if !source_settled(cancellation_token).await {
+                failure.message = READ_FILE_CANCELLED.into();
+                return Err(FunctionCallError::Structured(failure));
+            }
+        } else {
+            failure.message = source_kept_changing(&failure.message, attempt);
+            failure.safe_next_actions = vec![READ_A_GROWING_FILE.into()];
+            return Err(FunctionCallError::Structured(failure));
+        }
+        attempt += 1;
+        if let Some(scan) = args.line_scan.as_deref_mut() {
+            *scan = LineScan::default();
+        }
+    }
+}
+
+async fn read_attempt(
+    args: &mut RangeReadOptions<'_>,
+    reader: &mut scan::Reader<'_>,
+) -> Result<serde_json::Value, FunctionCallError> {
+    let scan::Reader { path, cancellation_token, .. } = *reader;
     // This owner only observes source bytes, including on cancellation or a
     // revision refusal. Settled failures cannot leave uncertain mutations.
     let error = |message: String| FunctionCallError::structured(
@@ -144,10 +209,6 @@ pub async fn read_ranges(
     if args.if_source_hash.is_some() {
         return Err(error(SOURCE_HASH_NEEDS_SNAPSHOT.into()));
     }
-    let mut reader = scan::Reader {
-        fs, path, cancellation_token,
-        revision: args.if_file_revision.map(str::to_owned), size: None,
-    };
     let Some(requested) = selectors.iter().map(|selector| match selector {
         FileSelector::Exact(ToolOutputSelector::Bytes { start, end }) => Some((*start, *end)),
         _ => None,
@@ -155,7 +216,7 @@ pub async fn read_ranges(
         if args.encoding.is_some() {
             return Err(error(ENCODING_NEEDS_BYTES.into()));
         }
-        return live::select(&mut reader, selectors, args).await.map_err(error);
+        return live::select(reader, selectors, args).await.map_err(error);
     };
     if requested.iter().any(|(start, end)| end <= start) {
         return Err(error(BYTE_RANGE_FORM.into()));

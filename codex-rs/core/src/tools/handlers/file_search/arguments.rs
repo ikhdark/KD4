@@ -3,6 +3,22 @@ use serde::Deserialize;
 
 use crate::FunctionCallError;
 
+const PATHS_RULE: &str = "paths needs at least one nonempty path, each at most 32768 bytes without NUL";
+const STDIN_RULE: &str = "paths cannot be \"-\": there is no standard input";
+const GLOBS_RULE: &str = "globs must be nonempty, each at most 32768 bytes without NUL";
+const PATTERNS_RULE: &str = "patterns needs 1 to 64 nonempty entries unless inventory is true, each at most 32768 bytes without NUL";
+const INVENTORY_RULE: &str = "inventory cannot combine with patterns, json or max_count";
+const COUNT_STATS_RULE: &str = "count_stats cannot combine with inventory or json";
+const PROJECTION_RULE: &str = "project_matches requires json and no max_count";
+const PREVIEW_RULE: &str = "preview_matches requires project_matches and exactly one pattern";
+const ASCII_CASE_RULE: &str = "ascii_case requires fixed";
+const MAX_COUNT_RULE: &str = "max_count must be 1 to 1001 and requires json";
+const FIXED_RULE: &str = "fixed patterns cannot contain a line feed";
+
+fn invalid_arguments(broken: &[&str]) -> String {
+    format!("invalid bounded file-search arguments, nothing was searched: {}", broken.join("; "))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Arguments {
@@ -41,27 +57,24 @@ impl Arguments {
                 .iter()
                 .all(|value| !value.is_empty() && !value.contains('\0') && value.len() <= 32768)
         };
-        if self.paths.is_empty()
-            || !valid(&self.paths)
-            || self.paths.iter().any(|p| p == "-")
-            || !valid(&self.globs)
-            || !valid(&self.patterns)
-            || self.patterns.len() > 64
-            || (!self.inventory && self.patterns.is_empty())
-            || (self.inventory
-                && (!self.patterns.is_empty() || self.json || self.max_count.is_some()))
-            || (self.count_stats && (self.inventory || self.json))
-            || (self.project_matches && (!self.json || self.max_count.is_some()))
-            || (self.preview_matches && (!self.project_matches || self.patterns.len() != 1))
-            || (self.ascii_case && !self.fixed)
-            || self
-                .max_count
-                .is_some_and(|n| n == 0 || n > 1001 || !self.json)
-            || (self.fixed && self.patterns.iter().any(|p| p.contains('\n')))
-        {
-            return Err(FunctionCallError::RespondToModel(
-                "invalid bounded file-search arguments".into(),
-            ));
+        let rules = [
+            (self.paths.is_empty() || !valid(&self.paths), PATHS_RULE),
+            (self.paths.iter().any(|p| p == "-"), STDIN_RULE),
+            (!valid(&self.globs), GLOBS_RULE),
+            (!valid(&self.patterns) || self.patterns.len() > 64
+                || (!self.inventory && self.patterns.is_empty()), PATTERNS_RULE),
+            (self.inventory
+                && (!self.patterns.is_empty() || self.json || self.max_count.is_some()), INVENTORY_RULE),
+            (self.count_stats && (self.inventory || self.json), COUNT_STATS_RULE),
+            (self.project_matches && (!self.json || self.max_count.is_some()), PROJECTION_RULE),
+            (self.preview_matches && (!self.project_matches || self.patterns.len() != 1), PREVIEW_RULE),
+            (self.ascii_case && !self.fixed, ASCII_CASE_RULE),
+            (self.max_count.is_some_and(|n| n == 0 || n > 1001 || !self.json), MAX_COUNT_RULE),
+            (self.fixed && self.patterns.iter().any(|p| p.contains('\n')), FIXED_RULE),
+        ];
+        let broken = rules.into_iter().filter_map(|(broken, rule)| broken.then_some(rule)).collect::<Vec<_>>();
+        if !broken.is_empty() {
+            return Err(FunctionCallError::RespondToModel(invalid_arguments(&broken)));
         }
         let mut args = vec!["--no-config", "--null", "--path-separator", "/"]
             .into_iter()

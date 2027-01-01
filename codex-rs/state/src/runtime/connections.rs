@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context as _;
 use log::LevelFilter;
 use sqlx::ConnectOptions;
 use sqlx::SqlitePool;
@@ -196,6 +197,53 @@ async fn open_runtime_sqlite_pool(path: &Path, started: Instant) -> anyhow::Resu
             }
         }
     }
+}
+
+/// Read one text value of an existing database before this process may change it.
+/// Returns `None` when the file is missing or damaged, or when `exists` is false.
+/// Any other failure is an error, never a guess.
+pub(super) async fn read_existing(
+    path: &Path,
+    exists: &'static str,
+    value: &'static str,
+) -> anyhow::Result<Option<Option<String>>> {
+    if !tokio::fs::try_exists(path).await? {
+        return Ok(None);
+    }
+    let mut found = read_existing_as(path, exists, value, /*read_only*/ true).await;
+    // A read-only connection cannot roll back a transaction that a crash interrupted.
+    if found.as_ref().is_err_and(|error| !recovery::is_sqlite_corruption_error(error)) {
+        found = read_existing_as(path, exists, value, /*read_only*/ false).await;
+    }
+    match found {
+        Err(error) if recovery::is_sqlite_corruption_error(&error) => Ok(None),
+        found => found.with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+async fn read_existing_as(
+    path: &Path,
+    exists: &'static str,
+    value: &'static str,
+    read_only: bool,
+) -> anyhow::Result<Option<Option<String>>> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(read_only)
+        .busy_timeout(Duration::from_secs(5))
+        .log_statements(LevelFilter::Off);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
+    let found = async {
+        if !sqlx::query_scalar::<_, bool>(exists).fetch_one(&pool).await? {
+            return Ok(None);
+        }
+        let row = sqlx::query_scalar::<_, Option<String>>(value).fetch_optional(&pool).await?;
+        Ok(Some(row.flatten()))
+    }
+    .await;
+    pool.close().await;
+    found
 }
 
 pub(crate) async fn open_read_only_state_pool(path: &Path) -> anyhow::Result<SqlitePool> {

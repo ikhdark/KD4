@@ -29,6 +29,8 @@ use batch_outcome::batch_message_output;
 
 const ONE_RECIPIENT_FORM: &str =
     "Provide exactly one of `target` or a non-empty `targets` list.";
+const IDLE_RECIPIENT: &str =
+    "The recipient has no running turn. It reads this message only if the root starts another turn for it with followup_task.";
 const FOLLOWUP_ROOT_ONLY: &str = "Only the root may send a typed follow-up";
 const FOLLOWUP_UNBOUND: &str =
     "no worker was woken; the requested IDs must match an active binding";
@@ -482,6 +484,7 @@ async fn handle_message_string_tool(
         return Err(FunctionCallError::structured(failure).into());
     }
     let coverage_id = coverage.map(|mut coverage| std::mem::take(&mut coverage.id));
+    let receiver_is_root = receiver_agent_path.is_root();
     emit_sub_agent_activity(
         &session,
         &turn,
@@ -502,6 +505,13 @@ async fn handle_message_string_tool(
     });
     if let Some(coverage_id) = coverage_id {
         output["coverage_id"] = serde_json::Value::String(coverage_id);
+    }
+    // Look after the handoff: a turn that ended before it cannot read the message.
+    // An idle root reads its mail in its next turn, which needs no follow-up.
+    if mode == MessageDeliveryMode::QueueOnly && !receiver_is_root
+        && matches!(control.spawn_child_running(receiver_thread_id).await, Ok(false))
+    {
+        output["delivery_note"] = IDLE_RECIPIENT.into();
     }
     Ok(output)
 }

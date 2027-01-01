@@ -328,8 +328,12 @@ impl UnifiedExecProcessManager {
         }
         // A command's eligibility must not change when it yields. The receipt
         // and End event still need a real exit 1 and exact terminal evidence.
-        let classified_search = request.attempt_key.search_no_match_eligible()
+        let mut classified_search = request.attempt_key.search_no_match_eligible()
             || crate::tools::shell_output_summary::ends_with_native_search(&request.hook_command);
+        if !classified_search && codex_command_analysis::command_search::ends_with_rg_search(&request.hook_command) {
+            process.is_search_chain.store(true, std::sync::atomic::Ordering::Release);
+            classified_search = true;
+        }
         let _initial_exec_command_guard = if process_started_alive {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             registration.set_initial_exec_command_active(Arc::clone(&initial_exec_command_active));

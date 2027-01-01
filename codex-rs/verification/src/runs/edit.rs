@@ -6,6 +6,7 @@ use std::fs::File;
 use std::fs::Metadata;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use super::names::Words;
@@ -92,7 +93,9 @@ pub struct Edit {
     /// Exact version before a continuous chain of layout-only edits.
     pub before_layout: Option<String>,
     /// The hash of what the session left in it, if others changed the file after that.
-    pub(super) left: Option<String>,
+    left: Option<String>,
+    /// The hash of what lies there, read once: a decision speaks of one state of the file.
+    digest: OnceLock<Option<String>>,
     pub(super) key: String,
     /// The extension, or Rust for a file that a Rust package embeds.
     language: String,
@@ -152,7 +155,7 @@ impl Edit {
         let language = if is_embedded { RUST.to_owned() } else { extension };
         let package = package.map(|folder| { let key = file_key(&folder); (folder, key) });
         let app = path.parent().and_then(home).as_deref().map(file_key);
-        Self { key: file_key(&path), path, deleted, at, before: None, before_layout: None, left: None, language, is_embedded, repository, app, package }
+        Self { key: file_key(&path), path, deleted, at, before: None, before_layout: None, left: None, digest: OnceLock::new(), language, is_embedded, repository, app, package }
     }
 
     /// The same edit in a copy of the file.
@@ -235,7 +238,17 @@ impl Edit {
     /// A recorded revision can name what we left, or the version before layout-only edits.
     pub(super) fn matches(&self, revision: &str) -> bool {
         !self.deleted && (self.before_layout.as_deref() == Some(revision)
-            || self.left.clone().or_else(|| super::program::digest(&self.path)).as_deref() == Some(revision))
+            || self.content() == Some(revision))
+    }
+
+    /// The hash of the content that the session answers for. None if nothing can be read there.
+    pub(super) fn content(&self) -> Option<&str> {
+        self.left.as_deref().or_else(|| self.digest.get_or_init(|| super::program::digest(&self.path)).as_deref())
+    }
+
+    /// Without what the session left in it, a deleted file has no content to compare.
+    pub(super) fn is_gone(&self) -> bool {
+        self.deleted && self.left.is_none()
     }
 }
 

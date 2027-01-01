@@ -118,7 +118,7 @@ pub(super) async fn init_sqlite_state_db_with_fresh_start_on_corruption(
             "Codex local database at {} appears damaged. Moving it into a backup folder so the app server can rebuild it from saved data.",
             database_path.display()
         ));
-        let backups = codex_state::StateRuntime::recover_for_fresh_start(database_path.clone())
+        let backups = rollout_state_integration::recover_for_fresh_start(config, database_path.clone())
             .await
             .map_err(|backup_err| {
                 anyhow::anyhow!(

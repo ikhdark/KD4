@@ -123,7 +123,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     let eligible = process_exited && output_drained && !tty && !failure && shutdown.is_none();
     let evidence = CommandExitEvidence {
         code: exit_code,
-        classified_search,
+        classified_search: classified_search && exit_code == Some(1) && process.search_missed(),
         snapshot: eligible.then_some(&snapshot),
     };
     let result = evidence.result(process.result_scope.get().map(Arc::as_ref));

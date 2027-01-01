@@ -1,10 +1,15 @@
+//! Owns the index of a live thread's terminal events and accepted inputs.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
+use codex_app_server_protocol_projection::PackedTiming;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
+use codex_protocol::protocol::TurnAbortedEvent;
+use codex_protocol::protocol::TurnCompleteEvent;
 use codex_rollout::ensure_rollout_source_integrity;
 
 use super::LiveThread;
@@ -39,13 +44,62 @@ impl TerminalEventIndex {
     }
 
     // Outer None means the index needs recovery; inner None is a trusted miss.
-    fn trusted_event(&self, turn_id: &str) -> Option<ThreadStoreResult<Option<Arc<EventMsg>>>> {
+    fn trusted_event(&self, turn_id: &str) -> Option<ThreadStoreResult<Option<Arc<StoredTerminal>>>> {
         Some(self.trusted_data()?.terminal_event(turn_id))
     }
 }
 
+/// A terminal event whose timing is kept packed.
+struct StoredTerminal {
+    event: EventMsg,
+    timing: Option<PackedTiming>,
+}
+
+impl StoredTerminal {
+    fn new(event: &EventMsg) -> Self {
+        // Name every field, so that no copy of the decoded timing is made.
+        let (event, timing) = match event {
+            EventMsg::TurnComplete(event) => (
+                EventMsg::TurnComplete(TurnCompleteEvent {
+                    turn_id: event.turn_id.clone(),
+                    last_agent_message: event.last_agent_message.clone(),
+                    surfaced_result: event.surfaced_result.clone(),
+                    error: event.error.clone(),
+                    completed_at: event.completed_at,
+                    duration_ms: event.duration_ms,
+                    time_to_first_token_ms: event.time_to_first_token_ms,
+                    timing: None,
+                }),
+                event.timing.as_deref(),
+            ),
+            EventMsg::TurnAborted(event) => (
+                EventMsg::TurnAborted(TurnAbortedEvent {
+                    turn_id: event.turn_id.clone(),
+                    reason: event.reason.clone(),
+                    completed_at: event.completed_at,
+                    duration_ms: event.duration_ms,
+                    timing: None,
+                }),
+                event.timing.as_deref(),
+            ),
+            event => (event.clone(), None),
+        };
+        Self { event, timing: timing.map(PackedTiming::new) }
+    }
+
+    fn event(&self) -> EventMsg {
+        let mut event = self.event.clone();
+        if let EventMsg::TurnComplete(TurnCompleteEvent { timing, .. })
+        | EventMsg::TurnAborted(TurnAbortedEvent { timing, .. }) = &mut event
+        {
+            *timing = self.timing.as_ref().and_then(PackedTiming::timing).map(Box::new);
+        }
+        event
+    }
+}
+
 pub(super) struct TerminalEventData {
-    by_turn_id: HashMap<String, Arc<EventMsg>>,
+    by_turn_id: HashMap<String, Arc<StoredTerminal>>,
     input_turn_ids: HashSet<String>,
     seen_input_owners: HashSet<String>,
     fresh_input_owners: HashSet<String>,
@@ -71,7 +125,7 @@ impl TerminalEventData {
         index
     }
 
-    fn terminal_event(&self, turn_id: &str) -> ThreadStoreResult<Option<Arc<EventMsg>>> {
+    fn terminal_event(&self, turn_id: &str) -> ThreadStoreResult<Option<Arc<StoredTerminal>>> {
         if let Some(error) = &self.source_error {
             return Err(ThreadStoreError::Internal {
                 message: format!("terminal custody is unknown: {error}"),
@@ -117,7 +171,7 @@ impl TerminalEventData {
             self.seen_input_owners.insert(turn_id.to_string());
             self.by_turn_id
                 .entry(turn_id.to_string())
-                .or_insert_with(|| Arc::new(event.clone()));
+                .or_insert_with(|| Arc::new(StoredTerminal::new(event)));
         }
     }
 }
@@ -255,13 +309,13 @@ impl LiveThread {
         include_archived: bool,
     ) -> ThreadStoreResult<Option<EventMsg>> {
         if let Some(Ok(event)) = self.trusted_terminal_event(turn_id) {
-            return Ok(event.as_deref().cloned());
+            return Ok(event.as_deref().map(StoredTerminal::event));
         }
 
         let mut metadata_sync = self.metadata_sync.lock().await;
         if let Some(Ok(event)) = self.trusted_terminal_event(turn_id) {
             // An append or another recovery may have repaired the index while we waited.
-            return Ok(event.as_deref().cloned());
+            return Ok(event.as_deref().map(StoredTerminal::event));
         }
         // Persist lazy writers on this cold path; a trusted lookup never
         // forces persistence. Successful retirement already flushed the prefix.
@@ -279,13 +333,13 @@ impl LiveThread {
                 message: format!("terminal index did not settle for thread {}", self.thread_id),
             }
         })??;
-        Ok(event.as_deref().cloned())
+        Ok(event.as_deref().map(StoredTerminal::event))
     }
 
     fn trusted_terminal_event(
         &self,
         turn_id: &str,
-    ) -> Option<ThreadStoreResult<Option<Arc<EventMsg>>>> {
+    ) -> Option<ThreadStoreResult<Option<Arc<StoredTerminal>>>> {
         self.terminal_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

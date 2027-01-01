@@ -133,6 +133,7 @@ pub(super) async fn settle_returned_call(
         result_value,
         large_result_receipt,
         oversized,
+        inline_recovery,
         exact_operation_result,
         preceding,
     } = nested_results::retain_settled_result(
@@ -170,8 +171,9 @@ pub(super) async fn settle_returned_call(
         native_name,
         patch_input_unchanged,
     );
-    let (retained_output, preview_truncated, overflow_controls) =
-        retained_nested_output(native_command, &result_value, retained_output);
+    let (retained_output, output_truncated, overflow_controls) = retained_nested_output(
+        native_command, &result_value, (retained_output, output_truncated), inline_recovery,
+    );
     let cancelled_wait = cancelled_wait.filter(|_| nested_failed);
     let nested_result = packet_evidence::describe(
         call,
@@ -186,7 +188,7 @@ pub(super) async fn settle_returned_call(
             scoped_artifact_recovery,
         },
         retained_output,
-        output_truncated || preview_truncated,
+        output_truncated,
     );
     let scoped_artifact_recovery = nested_result.delivery_observation
         == Some(DeliveryObservation::ScopedArtifactRecovery);

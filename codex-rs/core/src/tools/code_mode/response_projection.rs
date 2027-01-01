@@ -193,7 +193,8 @@ pub(super) fn format_runtime_response(
         })
         .collect::<Vec<_>>();
     let repeated = append_nested_results(
-        &mut content_items, nested_results, &nested_presentations, reported_failure, &covered_commands,
+        &mut content_items, nested_results, &nested_presentations, reported_failure,
+        script_error.as_deref(), &covered_commands,
     );
     let feedback_start = content_items.len();
     content_items.extend(post_tool_use_feedback);

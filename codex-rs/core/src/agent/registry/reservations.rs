@@ -222,6 +222,18 @@ impl AgentRegistry {
         Some(agent_nickname)
     }
 
+    /// An early refusal before a spawn has any effect. Only the reservation decides a race.
+    pub(crate) fn check_agent_path_free(&self, agent_path: &AgentPath) -> Result<()> {
+        let active_agents = self
+            .active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active_agents.agent_tree.contains_key(agent_path.as_str()) {
+            return Err(agent_path_exists(agent_path.as_str()));
+        }
+        Ok(())
+    }
+
     fn reserve_agent_path(&self, agent_path: &AgentPath) -> Result<()> {
         let mut active_agents = self
             .active_agents

@@ -2,6 +2,7 @@
 
 mod recorded_reads;
 mod worker;
+pub use worker::SnapshotRevision;
 
 use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;

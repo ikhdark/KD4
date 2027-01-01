@@ -36,7 +36,7 @@ pub(in crate::tools::code_mode) fn directory_covers_command(
     // Match the actual command renderer, not just the ends of a long
     // message. Overflow controls must stay independently visible.
     let (rendered, _, overflow) = retained_nested_output(
-        /*native_command*/ true, result, String::new(),
+        /*native_command*/ true, result, (String::new(), false), /*inline_recovery*/ true,
     );
     overflow.is_none() && rendered == preview.output
 }

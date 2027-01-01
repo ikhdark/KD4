@@ -188,7 +188,8 @@ impl Loaded {
     ) {
         let serves = SERVERS.iter().any(|server| source.contains(server));
         self.serves |= serves;
-        self.requests |= loads.connects && !serves;
+        // A driver can open a listener only to find a free port for the server that it starts.
+        self.requests |= loads.connects && (!serves || loads.open || !loads.starts.is_empty());
         self.browser |= loads.browser;
         self.loads_unnamed |= loads.loads_unnamed;
         if is_entry {

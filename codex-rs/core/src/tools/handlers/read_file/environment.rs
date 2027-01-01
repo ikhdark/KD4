@@ -16,6 +16,8 @@ use crate::tools::handlers::missing_path::nearest_existing_paths;
 use crate::tools::handlers::missing_path::suggestion_note;
 use crate::tools::handlers::wait_for_tool_environment;
 use codex_tool_artifacts::source::encoding;
+use codex_tool_artifacts::source::ranges::SOURCE_READ_ATTEMPTS;
+use codex_tool_artifacts::source::ranges::source_settled;
 
 use super::acquisition::EnvironmentFileRead;
 use super::acquisition::SourceOwner;
@@ -61,6 +63,10 @@ fn path_is_directory(entries: impl std::fmt::Display) -> String {
 
 fn file_over_snapshot_limit() -> String {
     format!("later metadata shows the file exceeds the {MAX_FILE_MIB} MiB snapshot limit; resolve the original read error before attempting a range read")
+}
+
+fn file_kept_changing(attempts: usize) -> String {
+    format!("the file changed while it was read, in each of {attempts} attempts, so no snapshot was taken. It is within the {MAX_FILE_MIB} MiB limit. Repeat the read when its writer is quiet. To read part of it now, pass bytes selectors with encoding hex or base64: they read only those bytes, whose offsets stay valid in an append-only file.")
 }
 
 /// Reads an ordinary path of the workspace's filesystem.
@@ -158,19 +164,33 @@ pub(super) async fn read_environment_file(
         }
     }
     // The filesystem validates the opened regular file and enforces the byte
-    // limit during the stable read. Query metadata only to explain a failure.
-    let result = if source_inspection.is_some() {
-        fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES).await.map(|result| result.map(|(bytes, opened)| {
-            if source_inspection.as_ref().is_some_and(|source|
-                opened.as_deref() != Some(source.start.canonical_path()))
-            {
-                *source_inspection = None;
-                *inspection_proof_error = Some(SOURCE_INSPECTION_TARGET_UNBOUND.into());
-            }
-            bytes
-        }))
-    } else {
-        fs.read_file_bounded(&path, MAX_FILE_BYTES).await
+    // limit during the stable read. Query metadata only when it delivered nothing.
+    let mut attempt = 1;
+    let result = loop {
+        let result = if source_inspection.is_some() {
+            fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES).await.map(|result| result.map(|(bytes, opened)| {
+                if source_inspection.as_ref().is_some_and(|source|
+                    opened.as_deref() != Some(source.start.canonical_path()))
+                {
+                    *source_inspection = None;
+                    *inspection_proof_error = Some(SOURCE_INSPECTION_TARGET_UNBOUND.into());
+                }
+                bytes
+            }))
+        } else {
+            fs.read_file_bounded(&path, MAX_FILE_BYTES).await
+        };
+        // No contents means too large or changed while read. Only a change can
+        // settle, and only the size tells them apart.
+        if !matches!(result, Ok(None)) || attempt == SOURCE_READ_ATTEMPTS
+            || !fs.get_metadata(&path).await.is_ok_and(|file| file.is_file && file.size <= MAX_FILE_BYTES as u64)
+        {
+            break result;
+        }
+        if !source_settled(&invocation.cancellation_token).await {
+            return Err(super::read_cancelled());
+        }
+        attempt += 1;
     };
     // The read_file boundary settles ordinary I/O errors as completed reads
     // with no effects; preserve the specific missing-path receipt below.
@@ -364,9 +384,7 @@ pub(super) async fn read_environment_file(
                 }
                 return Err(diagnostic_error(file_over_snapshot_limit()));
             }
-            return Err(FunctionCallError::RespondToModel(primary_error.unwrap_or_else(|| {
-                format!("file exceeds the {MAX_FILE_MIB} MiB read limit or changed while being read")
-            })));
+            return Err(FunctionCallError::RespondToModel(primary_error.unwrap_or_else(|| file_kept_changing(attempt))));
         }
     };
     let file_bytes = contents.len();

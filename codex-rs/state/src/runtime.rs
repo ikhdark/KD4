@@ -86,7 +86,8 @@ pub struct StateRuntime {
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::OnceCell<Option<sqlx::SqlitePool>>>,
     logs_pool: SqlitePool,
-    queue_pool: SqlitePool,
+    // Absent while an older version still serves the queues from the catalog.
+    queue_pool: Option<SqlitePool>,
     deleted_thread_log_cleanup: Arc<deleted_thread_logs::DeletedThreadLogCleanup>,
     closing: Arc<AtomicBool>,
     thread_updated_at_millis: Arc<AtomicI64>,
@@ -95,14 +96,22 @@ pub struct StateRuntime {
 }
 
 impl StateRuntime {
-    /// Initialize the state runtime using the provided Codex home.
+    /// Initialize the state runtime in the provided SQLite home.
     ///
-    /// This opens (and migrates) the SQLite databases under `codex_home`,
+    /// This opens (and migrates) the SQLite databases under `sqlite_home`,
     /// keeping logs in a dedicated file to reduce lock contention with the
-    /// rest of the state store.
-    pub async fn init(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
+    /// rest of the state store. Databases that belong to a rollout home other
+    /// than the canonical `rollout_root` are refused before any change.
+    pub async fn init(sqlite_home: PathBuf, rollout_root: &Path) -> anyhow::Result<Arc<Self>> {
         let total = RuntimeInitTimer::total("init");
-        let result = run_owned_initialization(codex_home, None, "init", Self::init_inner).await;
+        let result = async {
+            let root = rollout_root_text(rollout_root)?;
+            run_owned_initialization(sqlite_home, None, "init", move |home, initialization| {
+                Self::init_inner(home, root, initialization)
+            })
+            .await
+        }
+        .await;
         total.finish(&result);
         result
     }
@@ -111,6 +120,7 @@ impl StateRuntime {
     /// will report any independent failure in the other database.
     pub async fn recover_for_fresh_start(
         database_path: PathBuf,
+        rollout_root: &Path,
     ) -> anyhow::Result<Vec<RuntimeDbBackup>> {
         let total = RuntimeInitTimer::total("recover_for_fresh_start");
         let result = async {
@@ -126,11 +136,13 @@ impl StateRuntime {
                 .await?
                 .unwrap_or_default();
             let recovery_path = database_path.clone();
+            let root = rollout_root_text(rollout_root)?;
             run_owned_initialization(
                 home,
                 Some(&database_path),
                 "recover_for_fresh_start",
-                move |_, mut initialization| async move {
+                move |home, mut initialization| async move {
+                    backfill::refuse_other_home(&home, &root).await?;
                     let path = recovery_path.as_path();
                     if let Err(error) =
                         Self::recheck_runtime_database(path, spec, &mut initialization).await
@@ -173,14 +185,19 @@ impl StateRuntime {
 
     async fn init_inner(
         codex_home: PathBuf,
+        root: String,
         mut state_init: recovery::Initialization,
     ) -> anyhow::Result<Arc<Self>> {
         tokio::fs::create_dir_all(&codex_home).await?;
+        // Opening already resumes quarantines and migrates both databases.
+        backfill::refuse_other_home(&codex_home, &root).await?;
 
         let state_migrator = runtime_state_migrator();
         let state_path = STATE_DB.path(codex_home.as_path());
         let logs_migrator = runtime_logs_migrator();
         let logs_path = LOGS_DB.path(codex_home.as_path());
+        // Ask before this process holds connections of its own.
+        let queues_held = thread_queues::held_by_older_version(&state_path, &logs_path).await?;
         // Await both independent openers so failure cleanup can close
         // the pool that succeeded concurrently.
         let mut logs_init = state_init.clone();
@@ -205,7 +222,16 @@ impl StateRuntime {
             };
         let thread_updated_at_millis = thread_updated_at_millis.unwrap_or(0);
         let thread_recency_at_millis = thread_recency_at_millis.unwrap_or(0);
-        let queue_pool = match thread_queues::open_queue_pool(&codex_home, &pool).await {
+        let queue_pool = async {
+            backfill::bind_rollout_root(&pool, &root).await?;
+            if queues_held {
+                warn!("queued prompts stay with the older KD4 version that is still using this home");
+                return Ok(None);
+            }
+            thread_queues::open_queue_pool(&codex_home, &pool).await.map(Some)
+        }
+        .await;
+        let queue_pool = match queue_pool {
             Ok(queues) => queues,
             Err(err) => {
                 close_sqlite_pools(&[pool.as_ref(), &logs_pool]).await;
@@ -255,10 +281,18 @@ impl StateRuntime {
         if let Some(pool) = self.input_receipts_pool.get_or_init(|| async { None }).await {
             pool.close().await;
         }
-        self.queue_pool.close().await;
+        if let Some(queues) = &self.queue_pool {
+            queues.close().await;
+        }
         self.logs_pool.close().await;
         self.pool.close().await;
     }
+}
+
+fn rollout_root_text(root: &Path) -> anyhow::Result<String> {
+    root.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("thread index rollout home is not a UTF-8 path"))
 }
 
 async fn run_owned_initialization<T, Fut>(

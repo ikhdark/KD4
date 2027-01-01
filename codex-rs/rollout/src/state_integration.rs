@@ -11,6 +11,7 @@ use crate::metadata;
 use crate::sqlite_metrics;
 use anyhow::Context;
 pub use codex_state::LogEntry;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::warn;
@@ -67,13 +68,32 @@ pub async fn try_init(config: &impl RolloutConfigView) -> anyhow::Result<StateDb
     try_init_with_roots(config.codex_home, config.sqlite_home).await
 }
 
+/// Replace one damaged runtime database, unless it belongs to another rollout home.
+pub async fn recover_for_fresh_start(
+    config: &impl RolloutConfigView,
+    database_path: PathBuf,
+) -> anyhow::Result<Vec<codex_state::RuntimeDbBackup>> {
+    let root = canonical_rollout_root(&RolloutConfig::from_view(config).codex_home).await?;
+    codex_state::StateRuntime::recover_for_fresh_start(database_path, &root).await
+}
+
+async fn canonical_rollout_root(codex_home: &Path) -> anyhow::Result<PathBuf> {
+    async {
+        tokio::fs::create_dir_all(codex_home).await?;
+        tokio::fs::canonicalize(codex_home).await
+    }
+    .await
+    .with_context(|| format!("failed to resolve the rollout home {}", codex_home.display()))
+}
+
 /// Startup opens the schema and starts the existing background coverage owner.
 /// Catalog readers wait for certification before relying on the index.
 async fn try_init_with_roots(
     codex_home: PathBuf,
     sqlite_home: PathBuf,
 ) -> anyhow::Result<StateDbHandle> {
-    let runtime = codex_state::StateRuntime::init(sqlite_home.clone())
+    let root = canonical_rollout_root(&codex_home).await?;
+    let runtime = codex_state::StateRuntime::init(sqlite_home.clone(), &root)
         .await
         .with_context(|| {
             format!(
@@ -81,15 +101,6 @@ async fn try_init_with_roots(
                 sqlite_home.display()
             )
         })?;
-    let binding = async {
-        tokio::fs::create_dir_all(&codex_home).await?;
-        let root = tokio::fs::canonicalize(&codex_home).await?;
-        runtime.bind_thread_index_rollout_root(&root).await
-    }.await;
-    if let Err(error) = binding {
-        runtime.close().await;
-        return Err(error).context("failed to bind the SQLite thread index to its rollout home");
-    }
     // A crashed owner's witness must withdraw coverage before the first reader.
     // An inspection that failed established nothing, so it cannot leave the
     // previous certificate in force for this runtime's readers.

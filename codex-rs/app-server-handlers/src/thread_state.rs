@@ -12,6 +12,7 @@ mod turn_start;
 pub(crate) use self::command_output_replay::CommandOutputReplay;
 pub(crate) use self::subscriptions::ConnectionCapabilities;
 pub(crate) use self::subscriptions::ResumeSubscriptionFence;
+pub(crate) use self::subscriptions::SubscriptionKind;
 pub(crate) use self::turn_start::DirectTurnStartCancellation;
 pub(crate) use self::turn_start::DirectTurnStartRegistration;
 pub(crate) use self::turn_start::InFlightTaskReference;

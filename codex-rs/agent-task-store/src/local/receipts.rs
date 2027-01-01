@@ -52,54 +52,9 @@ impl LocalAgentTaskStore {
         let mut transaction = self.pool.begin_with(
             if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
         ).await?;
-        let attempt = load_attempt_tx(&mut transaction, attempt_id).await?;
-        if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
-            return Err(StoreError::AttemptSealed(attempt_id));
-        }
-        let current = load_current_attempt_tx(&mut transaction, attempt.assignment_id).await?;
-        if current.attempt_id != attempt_id {
-            return Err(StoreError::AttemptNotActive(attempt_id));
-        }
-        if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM receipts WHERE attempt_id = ?")
-            .bind(attempt_id.to_string())
-            .fetch_one(&mut *transaction)
-            .await?
-            != 0
-        {
-            return Err(StoreError::ReceiptAlreadySealed(attempt_id));
-        }
-        let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
-        if capsule_snapshot.as_ref().is_some_and(|(snapshot, _)| snapshot.task_capsule != assignment.task_capsule) {
-            return Err(StoreError::InvalidTaskCapsule("capsule authority changed before completion".into()));
-        }
-        if draft.status == AgentStatusClaim::Completed {
-            if !draft.blockers.is_empty() {
-                return Err(StoreError::CriterionResultsInvalid(
-                    COMPLETED_RECEIPT_HAS_BLOCKERS.into(),
-                ));
-            }
-            let admissions = load_dependency_admissions_tx(&mut transaction, assignment.assignment_id).await?;
-            let blockers = dependency_authority_blockers_tx(&mut transaction, &assignment, &admissions).await?;
-            if !blockers.is_empty() {
-                return Err(StoreError::DependencyBlocked { blockers });
-            }
-        }
-        crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
-        validate_criterion_results(&assignment, attempt.amendment.as_ref(), &draft)?;
-        validate_receipt_citations_tx(&mut transaction, attempt_id, &draft.validation_call_ids).await?;
-        let (assessments, _) = source_inspection::assess_tx(
-            &mut transaction, &assignment, &attempt, &draft.criterion_results,
-            &mut source_inspection::SourceObservation::default(),
-        ).await?;
-        source_inspection::require_passed(
-            &assessments, &draft.criterion_results, draft.status,
-            &effective_criteria(&assignment, attempt.amendment.as_ref()),
-        )?;
-        let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
-            validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
-        } else {
-            None
-        };
+        let capsule = capsule_snapshot.as_ref().map(|(snapshot, _)| snapshot);
+        let (assignment, attempt, handoff_source_manifest) =
+            validate_draft_tx(&mut transaction, attempt_id, &mut draft, capsule).await?;
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
             Some(crate::dispatch_manifest(&assignment, attempt.amendment.as_ref())?.sha256)
         } else { None };
@@ -143,6 +98,16 @@ impl LocalAgentTaskStore {
         Ok(receipt)
     }
 
+    /// Whether the seal would refuse this draft as things are now, so that a caller learns it before it
+    /// spends time on the receipt. It seals nothing, and the seal decides anew.
+    pub async fn check_agent_receipt(&self, attempt_id: AttemptId, mut draft: ReceiptDraft) -> StoreResult<()> {
+        crate::model::validate_nonempty("receipt summary", &draft.summary)?;
+        let mut transaction = self.pool.begin_with("BEGIN DEFERRED").await?;
+        validate_draft_tx(&mut transaction, attempt_id, &mut draft, /*capsule*/ None).await?;
+        transaction.rollback().await?;
+        Ok(())
+    }
+
     pub fn submit_agent_receipt(
         &self,
         attempt_id: AttemptId,
@@ -158,6 +123,64 @@ impl LocalAgentTaskStore {
             result
         })
     }
+}
+
+/// Everything that can refuse a receipt because of what it says or what its files hold now. Writes nothing.
+async fn validate_draft_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt_id: AttemptId,
+    draft: &mut ReceiptDraft,
+    capsule: Option<&Assignment>,
+) -> StoreResult<(Assignment, Attempt, Option<crate::SourceManifest>)> {
+    let attempt = load_attempt_tx(transaction, attempt_id).await?;
+    if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
+        return Err(StoreError::AttemptSealed(attempt_id));
+    }
+    let current = load_current_attempt_tx(transaction, attempt.assignment_id).await?;
+    if current.attempt_id != attempt_id {
+        return Err(StoreError::AttemptNotActive(attempt_id));
+    }
+    if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM receipts WHERE attempt_id = ?")
+        .bind(attempt_id.to_string())
+        .fetch_one(&mut **transaction)
+        .await?
+        != 0
+    {
+        return Err(StoreError::ReceiptAlreadySealed(attempt_id));
+    }
+    let assignment = load_assignment_tx(transaction, attempt.assignment_id).await?;
+    if capsule.is_some_and(|snapshot| snapshot.task_capsule != assignment.task_capsule) {
+        return Err(StoreError::InvalidTaskCapsule("capsule authority changed before completion".into()));
+    }
+    if draft.status == AgentStatusClaim::Completed {
+        if !draft.blockers.is_empty() {
+            return Err(StoreError::CriterionResultsInvalid(
+                COMPLETED_RECEIPT_HAS_BLOCKERS.into(),
+            ));
+        }
+        let admissions = load_dependency_admissions_tx(transaction, assignment.assignment_id).await?;
+        let blockers = dependency_authority_blockers_tx(transaction, &assignment, &admissions).await?;
+        if !blockers.is_empty() {
+            return Err(StoreError::DependencyBlocked { blockers });
+        }
+    }
+    crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
+    validate_criterion_results(&assignment, attempt.amendment.as_ref(), draft)?;
+    validate_receipt_citations_tx(transaction, attempt_id, &draft.validation_call_ids).await?;
+    let (assessments, _) = source_inspection::assess_tx(
+        transaction, &assignment, &attempt, &draft.criterion_results,
+        &mut source_inspection::SourceObservation::default(),
+    ).await?;
+    source_inspection::require_passed(
+        &assessments, &draft.criterion_results, draft.status,
+        &effective_criteria(&assignment, attempt.amendment.as_ref()),
+    )?;
+    let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
+        validate_declared_changes_tx(transaction, &assignment, &attempt, draft).await?
+    } else {
+        None
+    };
+    Ok((assignment, attempt, handoff_source_manifest))
 }
 
 pub(super) fn abandoned_receipt(

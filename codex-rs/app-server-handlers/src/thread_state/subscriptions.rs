@@ -11,10 +11,22 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
 
+/// Why a connection receives a thread's events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SubscriptionKind {
+    /// The client started, resumed or forked the thread, which keeps it loaded.
+    Requested,
+    /// The server attached the client to an agent that it did not ask for. The client still
+    /// receives every event, but the agent may unload once it is idle.
+    Automatic,
+}
+
 pub(super) struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
     connection_ids: HashSet<ConnectionId>,
+    automatic_connection_ids: HashSet<ConnectionId>,
     has_connections_watcher: watch::Sender<bool>,
+    kept_loaded_watcher: watch::Sender<bool>,
 }
 
 impl Default for ThreadEntry {
@@ -22,18 +34,45 @@ impl Default for ThreadEntry {
         Self {
             state: Arc::new(Mutex::new(ThreadState::default())),
             connection_ids: HashSet::new(),
+            automatic_connection_ids: HashSet::new(),
             has_connections_watcher: watch::channel(false).0,
+            kept_loaded_watcher: watch::channel(false).0,
         }
     }
 }
 
 impl ThreadEntry {
-    fn update_has_connections(&self) {
-        let _ = self.has_connections_watcher.send_if_modified(|current| {
-            let prev = *current;
-            *current = !self.connection_ids.is_empty();
-            prev != *current
-        });
+    fn subscribe(&mut self, connection_id: ConnectionId, kind: SubscriptionKind) -> bool {
+        let newly_subscribed = self.connection_ids.insert(connection_id);
+        match kind {
+            SubscriptionKind::Requested => {
+                self.automatic_connection_ids.remove(&connection_id);
+            }
+            SubscriptionKind::Automatic if newly_subscribed => {
+                self.automatic_connection_ids.insert(connection_id);
+            }
+            SubscriptionKind::Automatic => {}
+        }
+        self.publish_connections();
+        newly_subscribed
+    }
+
+    fn unsubscribe(&mut self, connection_id: ConnectionId) {
+        self.connection_ids.remove(&connection_id);
+        self.automatic_connection_ids.remove(&connection_id);
+        self.publish_connections();
+    }
+
+    fn publish_connections(&self) {
+        let publish = |watcher: &watch::Sender<bool>, value: bool| {
+            watcher.send_if_modified(|current| std::mem::replace(current, value) != value);
+        };
+        publish(&self.has_connections_watcher, !self.connection_ids.is_empty());
+        // Automatic members are a subset of all members.
+        publish(
+            &self.kept_loaded_watcher,
+            self.connection_ids.len() > self.automatic_connection_ids.len(),
+        );
     }
 }
 
@@ -292,8 +331,7 @@ impl ThreadStateManager {
                 }
             }
             if let Some(thread_entry) = state.threads.get_mut(&thread_id) {
-                thread_entry.connection_ids.remove(&connection_id);
-                thread_entry.update_has_connections();
+                thread_entry.unsubscribe(connection_id);
             }
         };
 
@@ -306,6 +344,7 @@ impl ThreadStateManager {
         thread_id: ThreadId,
         connection_id: ConnectionId,
         experimental_raw_events: bool,
+        kind: SubscriptionKind,
     ) -> Option<Arc<Mutex<ThreadState>>> {
         let thread_state = {
             let mut state = self.state.lock().await;
@@ -318,8 +357,7 @@ impl ThreadStateManager {
                 .or_default()
                 .insert(thread_id);
             let thread_entry = state.threads.entry(thread_id).or_default();
-            thread_entry.connection_ids.insert(connection_id);
-            thread_entry.update_has_connections();
+            thread_entry.subscribe(connection_id, kind);
             thread_entry.state.clone()
         };
         {
@@ -357,8 +395,8 @@ impl ThreadStateManager {
                 .or_default()
                 .insert(thread_id);
             let thread_entry = state.threads.entry(thread_id).or_default();
-            let newly_subscribed = thread_entry.connection_ids.insert(connection_id);
-            thread_entry.update_has_connections();
+            let newly_subscribed =
+                thread_entry.subscribe(connection_id, SubscriptionKind::Requested);
             ResumeSubscriptionFence { _state: state, newly_subscribed }
         }))
     }
@@ -375,8 +413,7 @@ impl ThreadStateManager {
                 .unwrap_or_default();
             for thread_id in &thread_ids {
                 if let Some(thread_entry) = state.threads.get_mut(thread_id) {
-                    thread_entry.connection_ids.remove(&connection_id);
-                    thread_entry.update_has_connections();
+                    thread_entry.unsubscribe(connection_id);
                 }
             }
             thread_ids
@@ -391,7 +428,8 @@ impl ThreadStateManager {
         }
     }
 
-    pub(crate) async fn subscribe_to_has_connections(
+    /// Whether some client asked for this thread, so that it must stay loaded.
+    pub(crate) async fn subscribe_to_kept_loaded(
         &self,
         thread_id: ThreadId,
     ) -> Option<watch::Receiver<bool>> {
@@ -399,6 +437,6 @@ impl ThreadStateManager {
         state
             .threads
             .get(&thread_id)
-            .map(|thread_entry| thread_entry.has_connections_watcher.subscribe())
+            .map(|thread_entry| thread_entry.kept_loaded_watcher.subscribe())
     }
 }

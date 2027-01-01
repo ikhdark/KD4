@@ -275,6 +275,8 @@ pub(in crate::tools::code_mode) struct StoredResult {
     /// Stands in for a result that is too large for the transport.
     pub(in crate::tools::code_mode) large_result_receipt: Option<JsonValue>,
     pub(in crate::tools::code_mode) oversized: bool,
+    /// The packet itself holds the whole result.
+    pub(in crate::tools::code_mode) inline_recovery: bool,
     pub(in crate::tools::code_mode) exact_operation_result: Option<operation_evidence::ExactResultArtifact>,
     /// Storage work that the operation receipt must follow.
     pub(in crate::tools::code_mode) preceding: Option<futures::future::BoxFuture<'static, ()>>,
@@ -429,7 +431,7 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
         }
         None
     };
-    StoredResult { result_value, large_result_receipt, oversized, exact_operation_result, preceding }
+    StoredResult { result_value, large_result_receipt, oversized, inline_recovery, exact_operation_result, preceding }
 }
 
 pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(

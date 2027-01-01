@@ -19,7 +19,7 @@ pub(crate) use beside::remember_start;
 pub(super) use route::first_run_route;
 pub(super) use run_record::record_runs;
 pub(crate) use runtime_gap::RuntimeGap;
-pub(crate) use runtime_gap::Uncovered;
+use runtime_gap::Uncovered;
 pub(crate) use runtime_gap::ask_again;
 pub(crate) use unfinished_work::record_worker_edits;
 pub(super) use unfinished_work::restore_unfinished_work;
@@ -33,6 +33,7 @@ use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::handlers::workspace::changed_by_others;
 use codex_agent_task_store::{AssignmentId, AttemptId, RepoScope, SourceManifest};
 use codex_verification::adapter::FileChanges;
+use codex_verification::changes::can_run;
 use codex_verification::runs::Ran;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -444,6 +445,14 @@ pub(crate) struct Candidate {
     pub(crate) ran: Vec<Ran>,
 }
 
+/// A finished answer, a plan update and a receipt wait for their check. One that takes longer than this
+/// leaves open what has run, and says so.
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn within_limit<T>(check: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(CHECK_LIMIT, check).await.ok()
+}
+
 async fn observe(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery], is_beside: bool,
@@ -453,14 +462,18 @@ async fn observe(
         let scope = DeliveryScope { revision: Revision::new(epoch, &tracker), lineage };
         (scope, behavior::Required::observe(&tracker))
     };
-    let mut published = None;
     let missing_baseline = turn.extension_data.get::<Inherited>().is_some_and(|i| i.work.missing_baseline);
-    if let Some(lineage) = scope.lineage.as_deref() {
-        let (mut paths, bindings) = delivered_paths(session, turn, lineage, closing).await;
-        required.include_workers(&mut paths);
-        published = Some(bindings);
-    }
-    let behavior::Assessed { gap, failed_last, ran } = required.assess(session, turn, is_beside).await;
+    let assessed = within_limit(async {
+        let mut published = None;
+        if let Some(lineage) = scope.lineage.as_deref() {
+            let (mut paths, bindings) = delivered_paths(session, turn, lineage, closing).await;
+            required.include_workers(&mut paths);
+            published = Some(bindings);
+        }
+        (required.assess(session, turn, is_beside).await, published)
+    }).await;
+    let is_unfinished = assessed.is_none();
+    let (behavior::Assessed { gap, failed_last, ran }, published) = assessed.unwrap_or_default();
     // All of this took time. Compare with the state that it started from.
     let bindings_changed = published.is_some_and(|published| {
         let inputs = turn.extension_data.get_or_init(DeliveryInputs::default);
@@ -473,7 +486,8 @@ async fn observe(
     let moved = now != scope.revision || bindings_changed;
     let gap = gap
         .or(moved.then_some(RuntimeGap::CandidateChanged))
-        .or(missing_baseline.then_some(RuntimeGap::MissingBaseline));
+        .or(missing_baseline.then_some(RuntimeGap::MissingBaseline))
+        .or(is_unfinished.then_some(RuntimeGap::Unfinished));
     let failed_last = runtime_gap::failure_notes(&failed_last);
     Candidate { scope, gap, failed_last, ran }
 }
@@ -511,14 +525,7 @@ pub(crate) async fn changed_files(
     required.into_files(&project(turn)).await
 }
 
-/// The changed files that no run covers yet, if they can be named.
-pub(crate) async fn uncovered(
-    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
-) -> Option<Uncovered> {
-    only_uncovered(current(session, turn, tracker).await.gap)
-}
-
-/// The same for the changes of one worker, wherever they were made or merged.
+/// What is missing for the changes of one worker, wherever they were made or merged.
 pub(crate) async fn gap_of_attempt(
     session: &Session, turn: &TurnContext, assignment: AssignmentId, attempt: AttemptId,
 ) -> Option<RuntimeGap> {
@@ -526,12 +533,59 @@ pub(crate) async fn gap_of_attempt(
         return Some(RuntimeGap::UnknownEndpoints);
     };
     let mut required = behavior::Required::default();
-    required.include_worker(session, turn, &worker).await;
-    required.assess(session, turn, false).await.gap
+    within_limit(async {
+        required.include_worker(session, turn, &worker).await;
+        required.assess(session, turn, false).await.gap
+    }).await.unwrap_or(Some(RuntimeGap::Unfinished))
+}
+
+/// What the runs so far say about the files of one attempt, as these were then.
+#[derive(Default)]
+pub(crate) struct WorkerCheck {
+    contents: BTreeMap<PathBuf, Option<String>>,
+    gap: Option<RuntimeGap>,
+    pub(crate) layouts: codex_agent_task_store::HostLayouts,
+    /// Files that can run and that this check does not describe as they are now.
+    moved: Vec<String>,
+}
+
+impl WorkerCheck {
+    /// Keep only what holds for the attempt's files as they are now. Every other file is named
+    /// instead of checked again, because that can take long and the files can change again meanwhile.
+    pub(crate) async fn settle(&mut self, turn: &TurnContext, names: &[String]) {
+        let project = project(turn);
+        let root = codex_utils_absolute_path::normalize_for_native_workdir(project.root());
+        let now = worker_contents(turn, names).await;
+        let moved = names.iter().map(|name| (name.clone(), root.join(name))).filter(|(_, path)| {
+            let content = now.get(path);
+            content.is_none() || content != self.contents.get(path)
+        }).collect::<Vec<_>>();
+        if moved.is_empty() {
+            return;
+        }
+        for (name, _) in &moved {
+            self.layouts.remove(name);
+        }
+        if let Some(RuntimeGap::Uncovered(files)) = self.gap.take_if(|gap| matches!(gap, RuntimeGap::Uncovered(_))) {
+            self.gap = files.without(&moved.iter().map(|(_, path)| path.clone()).collect()).map(RuntimeGap::Uncovered);
+        }
+        let all = moved.iter().map(|(name, _)| name.clone()).collect();
+        // Reads the files, like the check.
+        self.moved = tokio::task::spawn_blocking(move || {
+            let runs = moved.into_iter().filter(|(name, path)| can_run(Path::new(name)) && project.has_to_run(path));
+            runs.map(|(name, _)| name).collect()
+        }).await.unwrap_or(all);
+    }
+
+    /// What the receipt says about runs of the files that it seals.
+    pub(crate) fn risks(&self) -> Vec<String> {
+        let moved = (!self.moved.is_empty()).then(|| runtime_gap::changed_during_check(&self.moved));
+        self.gap.iter().map(RuntimeGap::record).chain(moved).collect()
+    }
 }
 
 /// What the files of an attempt contain now, None for one that is not there.
-pub(crate) async fn worker_contents(turn: &TurnContext, names: &[String]) -> BTreeMap<PathBuf, Option<String>> {
+async fn worker_contents(turn: &TurnContext, names: &[String]) -> BTreeMap<PathBuf, Option<String>> {
     let root = codex_utils_absolute_path::normalize_for_native_workdir(project(turn).root());
     crate::content_digests::content_digests(names.iter().map(|name| root.join(name))).await
 }
@@ -541,7 +595,12 @@ pub(crate) async fn worker_contents(turn: &TurnContext, names: &[String]) -> BTr
 pub(crate) async fn worker_handoff(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     task: &codex_agent_task_store::AgentTask, names: &[String],
-) -> (Option<Uncovered>, codex_agent_task_store::HostLayouts) {
+) -> WorkerCheck {
+    if names.is_empty() {
+        return WorkerCheck::default();
+    }
+    // Before anything is read, so that a later change cannot pass for the checked state.
+    let contents = worker_contents(turn, names).await;
     let project = project(turn);
     let root = codex_utils_absolute_path::normalize_for_native_workdir(project.root());
     let mut layouts = codex_agent_task_store::HostLayouts::new();
@@ -567,12 +626,7 @@ pub(crate) async fn worker_handoff(
     for name in names {
         required.add_worker_file(&root, name, &layouts);
     }
-    (only_uncovered(required.assess(session, turn, false).await.gap), layouts)
-}
-
-fn only_uncovered(gap: Option<RuntimeGap>) -> Option<Uncovered> {
-    match gap {
-        Some(RuntimeGap::Uncovered(files)) => Some(files),
-        _ => None,
-    }
+    let gap = within_limit(required.assess(session, turn, false)).await.map_or(Some(RuntimeGap::Unfinished), |assessed| assessed.gap);
+    let gap = gap.filter(|gap| matches!(gap, RuntimeGap::Uncovered(_) | RuntimeGap::Unfinished));
+    WorkerCheck { contents, gap, layouts, moved: Vec::new() }
 }

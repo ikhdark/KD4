@@ -331,10 +331,11 @@ impl Runs {
         self.commands().iter().rev().find_map(Command::passed_run)
     }
 
-    pub fn judge(&self, edits: Vec<Edit>) -> Judgement {
+    /// None if the caller stopped waiting for it. What was read by then is kept for the next time.
+    pub fn judge(&self, edits: Vec<Edit>, is_stopped: &dyn Fn() -> bool) -> Option<Judgement> {
         self.collect(None);
         if edits.is_empty() {
-            return Judgement::default();
+            return Some(Judgement::default());
         }
         let commands = &self.commands().clone();
         let runs = judge::ordered_runs(commands);
@@ -349,9 +350,9 @@ impl Runs {
             if let Some(before) = edit.before && commands.iter().any(|command| command.formatted_at(edit.at)) {
                 edit.at = before;
             }
-            let mut found = linked_runs(&edit, &mut case);
+            let mut found = linked_runs(&edit, &mut case, is_stopped)?;
             for whole in generated(&edit, &case) {
-                for mut ran in linked_runs(&whole, &mut case).outcomes {
+                for mut ran in linked_runs(&whole, &mut case, is_stopped)?.outcomes {
                     ran.linked_path = Some(ran.path);
                     ran.path = edit.path.clone();
                     found.outcomes.push(ran);
@@ -362,7 +363,7 @@ impl Runs {
             }
             judgement.outcomes.extend(found.outcomes);
         }
-        judgement
+        Some(judgement)
     }
 }
 
@@ -400,11 +401,17 @@ struct Found {
 
 /// Keep the nearest hint for a missing run separately from actual linked outcomes.
 /// A hint, or even a success on another case, cannot erase a failure.
-fn linked_runs(edit: &Edit, case: &mut Case<'_>) -> Found {
+fn linked_runs(edit: &Edit, case: &mut Case<'_>, is_stopped: &dyn Fn() -> bool) -> Option<Found> {
     let mut found = Found::default();
+    // Every launch from one folder finds the same copies there.
+    let mut staged = BTreeMap::new();
     for started in case.runs.iter().rev() {
+        if is_stopped() {
+            return None;
+        }
         let launch = &started.process.launch;
-        let copies = launch.copies.get(&edit.key).into_iter().flatten().filter_map(|copy| copy.of(edit)).collect::<Vec<_>>();
+        let copies = launch.copies.get(&edit.key).into_iter().flatten();
+        let copies = copies.filter_map(|copy| staged.entry(copy).or_insert_with(|| copy.of(edit)).clone()).collect::<Vec<_>>();
         for (entry, run) in launch.runs.iter().enumerate().rev() {
             for file in std::iter::once(edit).chain(&copies) {
                 let failure = match started.shows(run, file, case) {
@@ -456,5 +463,5 @@ fn linked_runs(edit: &Edit, case: &mut Case<'_>) -> Found {
             }
         }
     }
-    found
+    Some(found)
 }

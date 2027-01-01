@@ -95,6 +95,8 @@ pub(super) struct CodeModePacketMetrics {
     pub(super) nested_recovery: std::collections::BTreeMap<usize, JsonValue>,
     pub(super) inline_recovery_bytes: usize,
     pub(super) recovery_metadata_bytes: usize,
+    /// Reservations of settled calls whose artifact reference is not final yet.
+    pub(super) unsettled_reservations: HashMap<usize, usize>,
     /// Charge and name each admitted call until the callback settles.
     pub(super) pending_calls: std::collections::BTreeMap<usize, PendingNestedCall>,
     pub(super) settled_call_transitions: Vec<JsonValue>,

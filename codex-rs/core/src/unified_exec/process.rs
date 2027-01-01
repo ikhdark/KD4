@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use codex_command_analysis::checks::CommandChecks;
+use codex_command_analysis::command_search::only_searches_missed;
 use codex_utils_pty::ProcessHandle;
 use codex_utils_pty::SpawnedProcess;
 
@@ -49,6 +50,8 @@ pub(crate) struct UnifiedExecProcess {
     pub(super) launch_observed_at: std::time::Instant,
     incarnation: std::sync::OnceLock<uuid::Uuid>,
     pub(super) result_scope: std::sync::OnceLock<Arc<crate::tools::context::BoundSearch>>,
+    /// Other commands ran before the search whose exit code this is.
+    pub(super) is_search_chain: AtomicBool,
     checks: std::sync::OnceLock<CommandChecks>,
     process_handle: Arc<ProcessHandle>,
     owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
@@ -141,6 +144,7 @@ impl UnifiedExecProcess {
             checks: std::sync::OnceLock::new(),
             incarnation: std::sync::OnceLock::new(),
             result_scope: std::sync::OnceLock::new(),
+            is_search_chain: AtomicBool::new(false),
             process_handle,
             owner_runtime: std::sync::OnceLock::new(),
             published_owner: std::sync::OnceLock::new(),
@@ -219,6 +223,19 @@ impl UnifiedExecProcess {
 
     pub(crate) fn programs(&self) -> Option<Arc<codex_utils_pty::JobPrograms>> {
         self.process_handle.programs()
+    }
+
+    /// Whether exit 1 of a classified search means that it found nothing. After other commands only the
+    /// exit codes of all programs tell that. This reads Windows' job reports, so ask only for exit 1.
+    pub(super) fn search_missed(&self) -> bool {
+        !self.is_search_chain.load(Ordering::Acquire)
+            || self.programs().is_some_and(|programs| {
+                let programs = programs.all();
+                // The first one is the shell itself.
+                only_searches_missed(programs.iter().skip(1).map(|program| {
+                    (program.details.image.as_path(), program.end.map(|(_, code)| code))
+                }))
+            })
     }
 
     pub(super) fn set_stdin_enabled(&self, enabled: bool) {

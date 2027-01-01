@@ -126,7 +126,9 @@ fn listed_agent(
     row: &serde_json::Map<String, JsonValue>,
     budget: &mut ControlProjectionBudget,
 ) -> Option<JsonValue> {
-    if row.len() != 4 || !row.get("runtime_loaded")?.is_boolean() || !row.contains_key("last_task_message") {
+    // The list leaves out an absent task message.
+    let fields = 3 + usize::from(row.contains_key("last_task_message"));
+    if row.len() != fields || !row.get("runtime_loaded")?.is_boolean() {
         return None;
     }
     let name = row.get("agent_name")?.as_str()?;

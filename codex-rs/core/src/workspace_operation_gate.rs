@@ -8,6 +8,8 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use codex_protocol::protocol::ToolLifecycleWakeReason;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::git_workspace::nearest_git_marker;
@@ -17,7 +19,35 @@ use crate::scoped_workspace_gate::ScopedWorkspaceGate;
 use crate::scoped_workspace_gate::WorkspaceGateCall;
 use crate::scoped_workspace_gate::WorkspaceLease;
 
-const NOTHING_PATCHED: &str = "No files were changed by this attempt";
+const RESOLVE_ADMISSION: &str =
+    "Resolve the reported admission issue through the owning checkout and native guarded workflow before submitting this again.";
+const RETRY_WHEN_FREE: &str =
+    "Submit the same call again once the operation named in the message has finished; nothing of it was started. Until then continue with work that does not edit this repository. Do not split, shorten or reroute the call to get around the wait.";
+
+/// Why an operation was not admitted. It started nothing in either case. The caller names itself.
+#[derive(Debug)]
+pub(crate) enum AdmissionRefusal {
+    /// The workspace is not known, and waiting does not change that.
+    Unidentified(String),
+    /// Others held the workspace, or its filesystem did not answer, for the whole time.
+    Busy(String),
+}
+
+impl AdmissionRefusal {
+    pub(crate) fn into_failure(self, message: impl FnOnce(&str) -> String) -> ToolFailure {
+        let (mut failure, action) = match self {
+            Self::Unidentified(reason) => (
+                ToolFailure::handler_refusal(ToolFailureCode::Failed, message(&reason), "workspace_admission"),
+                RESOLVE_ADMISSION,
+            ),
+            Self::Busy(reason) => {
+                (ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message(&reason)), RETRY_WHEN_FREE)
+            }
+        };
+        failure.safe_next_actions = vec![action.into()];
+        failure
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum WorkspaceIdentity {
@@ -40,7 +70,7 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
     native_cwd: &AbsolutePathBuf,
     additions: Option<&[PathBuf]>,
     call: WorkspaceGateCall,
-) -> Result<WorkspaceLease, String> {
+) -> Result<WorkspaceLease, AdmissionRefusal> {
     let deadline = tokio::time::Instant::now() + PATCH_GATE_TIMEOUT;
     let mut record = OperationWait::begin(call.clone(), PATCH_GATE_TIMEOUT);
     let discovered = tokio::time::timeout_at(deadline, async {
@@ -63,7 +93,7 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
         let identity = repo.map_or(WorkspaceIdentity::LocalOutsideRepository, |root| {
             WorkspaceIdentity::LocalRepository(dunce::simplified(&root).to_path_buf())
         });
-        Ok::<_, String>((identity, footprint))
+        Ok::<_, AdmissionRefusal>((identity, footprint))
     })
     .await;
     let (identity, footprint) = match discovered {
@@ -78,10 +108,10 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
         }
         _ => {
             record.finish(ToolLifecycleWakeReason::Timeout);
-            return Err(format!(
-                "apply_patch: workspace discovery timed out after {} seconds before reaching the patch gate. {NOTHING_PATCHED}; check that the workspace filesystem is responsive before retrying.",
+            return Err(AdmissionRefusal::Busy(format!(
+                "workspace discovery timed out after {} seconds before reaching the patch gate; check that the workspace filesystem is responsive before retrying.",
                 PATCH_GATE_TIMEOUT.as_secs()
-            ));
+            )));
         }
     };
 
@@ -104,21 +134,21 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
             drop(expired);
             let detail = record.timeout_detail();
             record.finish(ToolLifecycleWakeReason::Timeout);
-            Err(format!(
-                "apply_patch: workspace gate admission timed out ({} seconds including discovery). {NOTHING_PATCHED}.{detail}",
+            Err(AdmissionRefusal::Busy(format!(
+                "workspace gate admission timed out ({} seconds including discovery).{detail}",
                 PATCH_GATE_TIMEOUT.as_secs(),
-            ))
+            )))
         }
     }
 }
 
-fn patch_identity_error(error: impl std::fmt::Display) -> String {
-    format!("apply_patch: could not identify the local workspace: {error}. {NOTHING_PATCHED}.")
+fn patch_identity_error(error: impl std::fmt::Display) -> AdmissionRefusal {
+    AdmissionRefusal::Unidentified(format!("could not identify the local workspace: {error}."))
 }
 
 /// Treating a failed marker lookup as a non-repository could open a second
 /// lock namespace for a repository with active owners.
-async fn local_repository_root(cwd: PathBuf) -> Result<Option<PathBuf>, String> {
+async fn local_repository_root(cwd: PathBuf) -> Result<Option<PathBuf>, AdmissionRefusal> {
     tokio::task::spawn_blocking(move || {
         let marker = nearest_git_marker(&cwd, |_| {})?;
         Ok(marker.map(|(root, _)| root.to_path_buf()))

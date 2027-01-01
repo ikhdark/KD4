@@ -372,6 +372,7 @@ impl ThreadRequestProcessor {
             Arc::clone(&thread),
             request_id.connection_id,
             experimental_raw_events,
+            crate::request_processors::SubscriptionKind::Requested,
         )
         .await
         {

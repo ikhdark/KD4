@@ -120,11 +120,9 @@ pub(super) async fn handle_submit_agent_receipt(
             session: &session, step: &step_context, tracker: &tracker, store: &store, task: &task,
             draft: &draft, call_id: &call_id, cancellation: &cancellation_token,
         };
-        let (lease, (uncovered, layouts)) = handoff.admit().await?;
-        draft.host_layouts = layouts;
-        if let Some(files) = uncovered {
-            draft.risks.push(files.record());
-        }
+        let (lease, check) = handoff.admit().await?;
+        draft.risks.extend(check.risks());
+        draft.host_layouts = check.layouts;
         Some(lease)
     };
     if draft.needs_report_reads(&task.assignment, task.current_attempt.amendment.as_ref()) {
@@ -351,8 +349,9 @@ impl ReceiptEvidenceRefArgs {
         let call = recorded()
             .find(|call| call.call_id == self.call_id)
             .or_else(|| {
-                let suffix = format!(":{}", self.call_id);
-                let mut calls = recorded().filter(|call| call.call_id.ends_with(&suffix));
+                // An inspection id is `<sequence>/inspection:<attempt>:<call>`.
+                let mut calls = recorded().filter(|call| call.call_id.strip_suffix(self.call_id.as_str())
+                    .is_some_and(|prefix| prefix.ends_with([':', '/'])));
                 calls.next().filter(|_| calls.next().is_none())
             });
         if let Some(call) = call {

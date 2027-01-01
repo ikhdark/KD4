@@ -9,12 +9,13 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::scan::{Index, Reader, SCAN_BYTES};
-use super::{FileSelector, MAX_SERIALIZED_RANGE_BYTES};
+use super::{FileSelector, MAX_SERIALIZED_RANGE_BYTES, SOURCE_READ_ATTEMPTS, source_settled};
 use crate::{ToolOutputSelector as Selector, ToolOutputSelectorResult as Row, ToolOutputSelectorStatus as Status};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LiveLineRead {
     pub uri: String,
+    // Provenance only. The digests decide whether the read still applies.
     revision: String,
     bytes: u64,
     scan_sha256: Option<String>,
@@ -34,18 +35,44 @@ enum Delivery {
     Bytes,
 }
 
+/// Why earlier reads do not support cited lines of the current file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadGap {
+    /// The bytes before the end of the file that was read are not the same now.
+    Changed,
+    /// The file changed during every attempt to check it.
+    Changing,
+    Uncovered,
+    Unreadable,
+}
+
+impl ReadGap {
+    fn of_read(reader: &Reader<'_>) -> Self {
+        if reader.changed { Self::Changing } else { Self::Unreadable }
+    }
+}
+
 /// A revision is a weak metadata token. The scan binds the line index to
 /// content; the later reads that populate each row must also match that content.
 #[derive(Default)]
 pub struct LineScan {
     source: Sha256,
     windows: BTreeMap<(u64, u64), Sha256>,
+    /// Digests of the first N bytes, for reads of a file that had N bytes.
+    prefixes: BTreeMap<u64, Option<String>>,
 }
 
 impl LineScan {
     pub(super) fn update(&mut self, offset: u64, chunk: &[u8]) {
-        self.source.update(chunk);
         let end = offset + chunk.len() as u64;
+        let mut hashed = 0;
+        for (&bytes, digest) in self.prefixes.range_mut(offset + 1..end + 1) {
+            let upto = (bytes - offset) as usize;
+            self.source.update(&chunk[hashed..upto]);
+            *digest = Some(hex::encode(self.source.clone().finalize()));
+            hashed = upto;
+        }
+        self.source.update(&chunk[hashed..]);
         // No delivered body can exceed its serialized page. Only windows
         // intersecting this chunk can contribute bytes to their digest.
         let first = offset.saturating_sub(MAX_SERIALIZED_RANGE_BYTES as u64);
@@ -100,53 +127,84 @@ impl LineScan {
 impl LiveLineRead {
     /// Rebuild requested line boundaries and hash all candidate bodies in
     /// one bounded, revision-checked pass. No whole-file credit or snapshot.
+    /// A file may grow after a read: its first bytes, up to the size that was
+    /// read, must still have the hash of that read. Returns the current hash.
     /// The caller passes only reads of this file; they may name it differently.
     pub async fn covered_revision(
         fs: &dyn ExecutorFileSystem, path: &PathUri, reads: &[&Self], lines: &[(usize, usize)],
-    ) -> Option<String> {
+    ) -> Result<String, ReadGap> {
+        let cancel = CancellationToken::new();
+        let mut attempt = 1;
+        loop {
+            let mut reader = Reader {
+                fs, path, cancellation_token: &cancel, revision: None, size: None, changed: false,
+            };
+            let result = Self::cover(&mut reader, reads, lines).await;
+            if result != Err(ReadGap::Changing) || attempt == SOURCE_READ_ATTEMPTS { return result; }
+            source_settled(&cancel).await;
+            attempt += 1;
+        }
+    }
+
+    async fn cover(
+        reader: &mut Reader<'_>, reads: &[&Self], lines: &[(usize, usize)],
+    ) -> Result<String, ReadGap> {
         if lines.is_empty() || lines.iter().any(|&(start, end)| start == 0 || start > end) {
-            return None;
+            return Err(ReadGap::Uncovered);
         }
         let selectors = lines.iter().map(|&(start, end)| FileSelector::Exact(
             Selector::Lines { start, end },
         )).collect::<Vec<_>>();
-        let cancel = CancellationToken::new();
-        let mut reader = Reader {
-            fs, path, cancellation_token: &cancel, revision: None, size: None,
+        let first = match reader.read(0, FILE_RANGE_MAX_BYTES).await {
+            Ok(first) => first,
+            Err(_) => return Err(ReadGap::of_read(reader)),
         };
-        let first = reader.read(0, FILE_RANGE_MAX_BYTES).await.ok()?;
-        let (size, revision) = (reader.size?, reader.revision.as_deref()?);
-        if size > SCAN_BYTES || revision.is_empty() { return None; }
-        let candidates = reads.iter().filter(|read| {
-            read.revision == revision && read.bytes == size
-        }).collect::<Vec<_>>();
-        if !candidates.iter().any(|read| read.scan_sha256.is_some()) { return None; }
+        let size = reader.size.ok_or(ReadGap::Unreadable)?;
+        if size > SCAN_BYTES || reader.revision.as_deref().is_none_or(str::is_empty) {
+            return Err(ReadGap::Unreadable);
+        }
+        if !reads.iter().any(|read| read.scan_sha256.is_some()) { return Err(ReadGap::Uncovered); }
         let mut scan = LineScan::default();
-        for read in &candidates {
+        for read in reads.iter().filter(|read| read.bytes <= size) {
+            if read.scan_sha256.is_some() { scan.prefixes.insert(read.bytes, None); }
             for &Window(lo, hi, _, _) in &read.windows {
-                if lo >= hi || hi > size || hi - lo > MAX_SERIALIZED_RANGE_BYTES as u64 { return None; }
+                if lo >= hi || hi > read.bytes || hi - lo > MAX_SERIALIZED_RANGE_BYTES as u64 {
+                    return Err(ReadGap::Uncovered);
+                }
                 scan.windows.entry((lo, hi)).or_default();
             }
         }
-        if scan.windows.is_empty() { return None; }
-        let index = Index::scan(&mut reader, &selectors, size, first, Some(&mut scan)).await.ok()?;
-        if index.refusal.is_some() { return None; }
+        if scan.prefixes.is_empty() { return Err(ReadGap::Changed); }
+        let index = match Index::scan(reader, &selectors, size, first, Some(&mut scan)).await {
+            Ok(index) if index.refusal.is_none() => index,
+            Ok(_) => return Err(ReadGap::Unreadable),
+            Err(_) => return Err(ReadGap::of_read(reader)),
+        };
         let hash = hex::encode(scan.source.finalize());
         // Byte pages can fill a line selection's suffix, never establish
         // another citation just because some unrelated line was delivered.
         let mut selected = Vec::new();
         let mut matched = Vec::new();
-        for read in candidates {
-            if read.scan_sha256.as_ref().is_some_and(|digest| digest != &hash) { continue; }
+        let mut changed = false;
+        for read in reads {
+            if read.bytes > size || read.scan_sha256.as_ref().is_some_and(|digest|
+                scan.prefixes.get(&read.bytes).and_then(Option::as_ref) != Some(digest))
+            {
+                changed = true;
+                continue;
+            }
             for Window(lo, hi, body, delivery) in &read.windows {
-                let window = scan.windows.get(&(*lo, *hi))?;
-                if hex::encode(window.clone().finalize()) != *body { continue; }
+                let window = scan.windows.get(&(*lo, *hi)).ok_or(ReadGap::Uncovered)?;
+                if hex::encode(window.clone().finalize()) != *body {
+                    changed = true;
+                    continue;
+                }
                 match delivery {
                     Delivery::Bytes => {}
                     Delivery::Lines | Delivery::Prefix { .. } if read.scan_sha256.is_none() => continue,
                     Delivery::Lines => selected.push((*lo, *hi)),
-                    Delivery::Prefix { until } if *hi < *until && *until <= size => selected.push((*lo, *until)),
-                    Delivery::Prefix { .. } => return None,
+                    Delivery::Prefix { until } if *hi < *until && *until <= read.bytes => selected.push((*lo, *until)),
+                    Delivery::Prefix { .. } => return Err(ReadGap::Uncovered),
                 }
                 matched.push((*lo, *hi));
             }
@@ -158,8 +216,14 @@ impl LiveLineRead {
                 [&selected, &covered].iter().all(|windows| windows.iter()
                     .any(|&(lo, hi)| lo <= range.start && range.end <= hi))
             }));
+        if !complete {
+            return Err(if changed { ReadGap::Changed } else { ReadGap::Uncovered });
+        }
         // A replacement while the last page's handle was open is only
         // observable on reopen. Check the same revision before accepting.
-        (complete && reader.read(0, 1).await.is_ok()).then_some(hash)
+        match reader.read(0, 1).await {
+            Ok(_) => Ok(hash),
+            Err(_) => Err(ReadGap::of_read(reader)),
+        }
     }
 }

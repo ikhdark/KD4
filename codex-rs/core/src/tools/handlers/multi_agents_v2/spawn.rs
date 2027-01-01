@@ -34,6 +34,7 @@ mod working_directory;
 
 const SPAWN_TRACE_TARGET: &str = module_path!();
 const MISSING_RETAINED_DISPATCH: &str = "missing retained dispatch";
+const SPAWN_TASK_NAME: &str = "spawn_agent_task_name";
 
 use admission::AdmissionTarget;
 use admission::AdmittedSpawn;
@@ -49,6 +50,7 @@ use arguments::SpawnAgentArgs;
 use refusals::admitted_launch_failure;
 use refusals::pre_effect_capability_refusal;
 use refusals::pre_effect_settings_refusal;
+use refusals::taken_task_name;
 use reservation::reserve_spawn;
 use rollback::roll_back_launch;
 use started::StartedWorker;
@@ -118,15 +120,19 @@ async fn spawn_agent_with_coverage(
     let dispatch_id = index.map_or_else(|| call_id.clone(), |i| format!("{call_id}:spawn:{i}"));
     // Reject the canonical lexical domain before configuration, environment
     // observation or task-store startup can run.
-    AgentPath::root()
+    let requested_path = AgentPath::root()
         .join(&args.task_name)
-        .map_err(|error| argument_refusal(error, "spawn_agent_task_name"))?;
+        .map_err(|error| argument_refusal(error, SPAWN_TASK_NAME))?;
     args.validate_generic()?;
     if turn.session_source.is_non_root_agent() {
         return Err(pre_effect_capability_refusal(
             "agent_control/spawn: only the root actor may admit a new worker",
         ));
     }
+    // The usual name conflict is known here, before a dependency wait, retained
+    // coverage or housekeeping. The reservation still decides concurrent claims.
+    session.services.agent_control.check_agent_path_free(&requested_path)
+        .map_err(taken_task_name)?;
     // Both admission stages validate the same scope-derived contract.
     let assignment_kind = args.assignment.kind();
     let session_source = turn.session_source.clone();

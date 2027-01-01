@@ -41,6 +41,7 @@ pub(crate) use phase_checkpoint::pressure_reasoning_receipts;
 pub use phase_checkpoint::pressure_retirement_checkpoint;
 pub use read_evidence::EvidenceAttribution;
 pub use read_evidence::RecordedRead;
+pub use read_evidence::SnapshotRevision;
 pub use read_evidence::compact_read_evidence;
 pub use receipts::*;
 pub use recovery::CHILD_REPORT_ORIGIN_PREFIX;

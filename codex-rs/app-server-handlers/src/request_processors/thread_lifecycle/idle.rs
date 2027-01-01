@@ -15,6 +15,7 @@ use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Mutex;
 use crate::request_processors::Result;
 use crate::request_processors::Semaphore;
+use crate::request_processors::SubscriptionKind;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadState;
 use crate::request_processors::ThreadStateManager;
@@ -126,6 +127,7 @@ impl PendingThreadUnloads {
         thread_id: ThreadId,
         connection_id: ConnectionId,
         raw_events_enabled: bool,
+        kind: SubscriptionKind,
     ) -> ThreadConnectionAdmission<Arc<Mutex<ThreadState>>> {
         let gate = self.admission_gate(thread_id);
         let Ok(_admission_permit) = gate.acquire().await else {
@@ -135,7 +137,7 @@ impl PendingThreadUnloads {
             return ThreadConnectionAdmission::ThreadClosing;
         }
         let thread_state = thread_state_manager
-            .try_ensure_connection_subscribed(thread_id, connection_id, raw_events_enabled)
+            .try_ensure_connection_subscribed(thread_id, connection_id, raw_events_enabled, kind)
             .await;
         match thread_state {
             Some(thread_state) => ThreadConnectionAdmission::Admitted(thread_state),
@@ -316,9 +318,10 @@ fn listener_generation_is_newer(candidate: u64, current: u64) -> bool {
 
 pub(super) struct UnloadingState {
     thread_id: ThreadId,
+    conversation: Arc<CodexThread>,
     authority: Arc<PendingThreadUnloads>,
-    has_subscribers_rx: watch::Receiver<bool>,
-    has_subscribers: (bool, Instant),
+    kept_loaded_rx: watch::Receiver<bool>,
+    kept_loaded: (bool, Instant),
     thread_status_rx: ThreadStatusSubscription,
     is_active: (bool, Instant),
     evict_tx: mpsc::Sender<EvictionRequest>,
@@ -335,13 +338,14 @@ impl UnloadingState {
     pub(super) async fn new(
         listener_task_context: &ListenerTaskContext,
         thread_id: ThreadId,
+        conversation: Arc<CodexThread>,
     ) -> Option<Self> {
-        let has_subscribers_rx = listener_task_context
+        let kept_loaded_rx = listener_task_context
             .thread_state_manager
-            .subscribe_to_has_connections(thread_id)
+            .subscribe_to_kept_loaded(thread_id)
             .await?;
         let thread_status_rx = listener_task_context.thread_watch_manager.subscribe(thread_id);
-        let has_subscribers = (*has_subscribers_rx.borrow(), Instant::now());
+        let kept_loaded = (*kept_loaded_rx.borrow(), Instant::now());
         let is_active = (
             matches!(*thread_status_rx.borrow(), ThreadStatus::Active { .. }),
             Instant::now(),
@@ -350,9 +354,10 @@ impl UnloadingState {
         let (evict_tx, evict_rx) = mpsc::channel(1);
         let state = Self {
             thread_id,
+            conversation,
             authority: listener_task_context.pending_thread_unloads.clone(),
-            has_subscribers_rx,
-            has_subscribers,
+            kept_loaded_rx,
+            kept_loaded,
             thread_status_rx,
             is_active,
             evict_tx,
@@ -368,18 +373,18 @@ impl UnloadingState {
     }
 
     fn unloading_target(&self) -> Option<Instant> {
-        match (self.has_subscribers, self.is_active) {
-            ((false, has_no_subscribers_since), (false, is_inactive_since)) => {
-                Some(std::cmp::max(has_no_subscribers_since, is_inactive_since) + THREAD_UNLOADING_DELAY)
+        match (self.kept_loaded, self.is_active) {
+            ((false, released_since), (false, is_inactive_since)) => {
+                Some(std::cmp::max(released_since, is_inactive_since) + THREAD_UNLOADING_DELAY)
             }
             _ => None,
         }
     }
 
     fn sync_receiver_values(&mut self) {
-        let has_subscribers = *self.has_subscribers_rx.borrow();
-        if self.has_subscribers.0 != has_subscribers {
-            self.has_subscribers = (has_subscribers, Instant::now());
+        let kept_loaded = *self.kept_loaded_rx.borrow();
+        if self.kept_loaded.0 != kept_loaded {
+            self.kept_loaded = (kept_loaded, Instant::now());
         }
 
         let is_active = matches!(*self.thread_status_rx.borrow(), ThreadStatus::Active { .. });
@@ -396,7 +401,7 @@ impl UnloadingState {
 
     pub(super) fn is_unload_eligible(&mut self) -> bool {
         self.sync_receiver_values();
-        !self.has_subscribers.0 && !self.is_active.0
+        !self.kept_loaded.0 && !self.is_active.0
     }
 
     async fn sync_eligibility(&self) {
@@ -407,7 +412,11 @@ impl UnloadingState {
             .set_eligible(
                 self.thread_id,
                 listener_generation,
-                !self.has_subscribers.0 && !self.is_active.0,
+                // The residency owner of an agent can refuse an unload, and pressure would ask
+                // it again at once. Agents leave through the idle timer instead.
+                !self.kept_loaded.0
+                    && !self.is_active.0
+                    && !self.conversation.is_resident_agent(),
                 &self.evict_tx,
             )
             .await;
@@ -452,7 +461,7 @@ impl UnloadingState {
                         request.completion,
                     )));
                 },
-                changed = self.has_subscribers_rx.changed() => {
+                changed = self.kept_loaded_rx.changed() => {
                     if changed.is_err() {
                         return None;
                     }

@@ -54,6 +54,14 @@ pub(super) fn pre_effect_settings_refusal(error: FunctionCallError) -> FunctionC
     ))
 }
 
+/// The name belongs to an existing agent. Nothing of this spawn has started.
+pub(super) fn taken_task_name(error: codex_protocol::error::CodexErr) -> FunctionCallError {
+    match collab_spawn_error(error) {
+        FunctionCallError::RespondToModel(message) => argument_refusal(message, super::SPAWN_TASK_NAME),
+        other => other,
+    }
+}
+
 const NO_ADMISSION: &str =
     "This request did not admit an assignment or start a worker. Do not duplicate existing work.";
 

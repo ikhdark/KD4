@@ -59,20 +59,25 @@ pub struct Scan {
     pub pins: Vec<Value>,
 }
 
+/// `prefix` is the size in an earlier pin. Only those bytes are read, so a
+/// recording that is still appended to keeps its pages; the caller compares the
+/// digest with that pin, which is stronger than the size and time check.
 pub fn lines(
     path: &Path,
     stop: Option<u64>,
+    prefix: Option<u64>,
     cancelled: &impl Fn() -> bool,
     mut visit: impl FnMut(u64, &str) -> Result<(), String>,
 ) -> Result<Value, String> {
     let io = |e: std::io::Error| e.to_string();
     let (file, metadata) = open_guarded_regular_file_for_read(path).map_err(io)?;
     let identity = file_identity(&file).map_err(io)?;
-    let mut input = BufReader::new(file.take(metadata.len()));
+    let size = prefix.map_or(metadata.len(), |prefix| prefix.min(metadata.len()));
+    let mut input = BufReader::new(file.take(size));
     let mut hasher = Sha256::new();
     let (mut consumed, mut line, mut tail) = (0_u64, 0_u64, 0_u64);
     let mut bytes = Vec::new();
-    while consumed < metadata.len() && stop.is_none_or(|n| line < n) {
+    while consumed < size && stop.is_none_or(|n| line < n) {
         if cancelled() {
             return Err("verification acquisition cancelled".into());
         }
@@ -99,14 +104,15 @@ pub fn lines(
     }
     let (again, current) = open_guarded_regular_file_for_read(path).map_err(io)?;
     if identity != file_identity(&again).map_err(io)?
-        || current.len() != metadata.len()
-        || current.modified().map_err(io)? != metadata.modified().map_err(io)?
+        || prefix.is_none()
+            && (current.len() != metadata.len()
+                || current.modified().map_err(io)? != metadata.modified().map_err(io)?)
     {
         return Err("recording changed during acquisition".into());
     }
     Ok(
-        json!({"path":path,"lines":line,"bytes":consumed,"size":metadata.len(),
-        "prefix_sha256":hex::encode(hasher.finalize()),"tail_bytes":tail,"complete":tail==0 && consumed==metadata.len()}),
+        json!({"path":path,"lines":line,"bytes":consumed,"size":size,
+        "prefix_sha256":hex::encode(hasher.finalize()),"tail_bytes":tail,"complete":tail==0 && consumed==size}),
     )
 }
 
@@ -191,7 +197,8 @@ impl Query {
                 Some(p) if p.get("complete") == Some(&Value::Bool(true)) => None,
                 _ => selection.map(|s| s.line),
             };
-            let mut pin = lines(path, end, &cancelled, |line, raw| {
+            let pinned_size = prior.and_then(|pin| pin.get("size")).and_then(Value::as_u64);
+            let mut pin = lines(path, end, pinned_size, &cancelled, |line, raw| {
                 if selection.is_some_and(|s| s.line != line) {
                     return Ok(());
                 }

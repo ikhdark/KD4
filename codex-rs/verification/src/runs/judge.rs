@@ -16,6 +16,7 @@ use super::command::Command;
 use super::command::Outcome;
 use super::command::Process;
 use super::command::Response;
+use super::crates::library_of;
 use super::edit::Edit;
 use super::edit::SERVED;
 use super::launch::BuiltPart;
@@ -41,6 +42,8 @@ pub(super) struct Case<'a> {
     /// Resolve each folder and package once per decision. Links and manifests can change between decisions.
     folders: BTreeMap<PathBuf, String>,
     libraries: BTreeMap<PathBuf, Option<String>>,
+    /// Whether what a build wrote at a time uses one of its libraries, by the address of that library.
+    used: BTreeMap<(usize, SystemTime), Option<bool>>,
 }
 
 impl Command {
@@ -330,7 +333,7 @@ impl Started<'_> {
             }
             Holds::Unknown => {
                 let parts = program.parts.iter().filter(|at| self.process.is_after(**at));
-                best(parts.filter_map(|&at| case.made(edit, at, program.path.parent())))
+                best(parts.filter_map(|&at| case.made(edit, at, &program.path)))
             }
         };
         contained.or_else(|| {
@@ -350,6 +353,11 @@ impl Started<'_> {
     }
 }
 
+/// What the process compiles, for a library or a program.
+fn compiled(process: &Process) -> Option<&Build> {
+    process.launch.part.as_ref().or(process.launch.build.as_ref())
+}
+
 fn up_to_date(is_fresh: bool) -> Result<(), Miss> {
     if is_fresh { Ok(()) } else { Err(Miss::Outdated) }
 }
@@ -367,6 +375,7 @@ impl<'a> Case<'a> {
         sources: &'a mut Sources,
         names: BTreeSet<String>,
     ) -> Self {
+        sources.decide_anew();
         let mut compilers = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             for process in &command.processes {
@@ -375,7 +384,7 @@ impl<'a> Case<'a> {
                 }
             }
         }
-        Self { commands, runs, compilers, sources, names, folders: BTreeMap::new(), libraries: BTreeMap::new() }
+        Self { commands, runs, compilers, sources, names, folders: BTreeMap::new(), libraries: BTreeMap::new(), used: BTreeMap::new() }
     }
 
     fn folder_key(&mut self, folder: &Path) -> &String {
@@ -390,9 +399,14 @@ impl<'a> Case<'a> {
         self.compilers.iter().map(|&(_, process)| process).filter(move |process| process.lived_at(time))
     }
 
-    /// Inputs can have been read by the outermost build before a nested compiler starts.
-    fn writer(&self, written: SystemTime) -> Option<(&'a Process, &'a Build)> {
-        self.builds().filter(|(process, _)| process.lived_at(written)).min_by_key(|(process, _)| process.details.started)
+    /// Inputs can have been read by the outermost build before a nested compiler starts. A compiler that was
+    /// told to write the program comes before the builds of other agents that ran at the same time.
+    fn writer(&mut self, written: SystemTime, program: &Path) -> Option<(&'a Process, &'a Build)> {
+        let name = program.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let key = program.parent().map(|folder| format!("{}\\{name}", self.folder_key(folder)));
+        let is_other = |build: &Build| !key.as_ref().is_some_and(|key| build.is_told_to_write(key));
+        let builds = self.builds().filter(|(process, _)| process.lived_at(written));
+        builds.min_by_key(|(process, build)| (is_other(build), process.details.started))
     }
 
     /// For a known input, an independent build cannot age the output just because it
@@ -423,18 +437,19 @@ impl<'a> Case<'a> {
         matched || !earlier
     }
 
-    /// Whether what was written at this time in the folder holds the edited file as it is now, by the
-    /// build that wrote it. None if it has nothing to do with the file.
-    fn made(&mut self, edit: &Edit, written: SystemTime, folder: Option<&Path>) -> Option<Result<(), Miss>> {
-        let contained = match self.writer(written) {
+    /// Whether what was written at this time beside the program holds the edited file as it is now, by
+    /// the build that wrote it. None if it has nothing to do with the file.
+    fn made(&mut self, edit: &Edit, written: SystemTime, program: &Path) -> Option<Result<(), Miss>> {
+        let contained = match self.writer(written, program) {
             Some((_, build)) if build.covers(edit) => Ok(()),
-            Some((_, build)) => self.linked(edit, build, written)?,
+            // The compiler read the library when it started, so only the age of that library counts.
+            Some((_, build)) => return self.linked(edit, build, written),
             None if self.lived_at(written).any(|process| process.launch.part.as_ref().is_some_and(|part| part.covers(edit))) => {
                 return None;
             }
             None if edit.is_compiled() => {
                 let empty = String::new();
-                if !edit.is_near(folder.map(|folder| self.folder_key(folder)).unwrap_or(&empty)) {
+                if !edit.is_near(program.parent().map(|folder| self.folder_key(folder)).unwrap_or(&empty)) {
                     return None;
                 }
                 Ok(())
@@ -445,14 +460,22 @@ impl<'a> Case<'a> {
     }
 
     /// The same for the libraries that a compiler linked. Each is as old as its own build.
-    fn linked(&mut self, edit: &Edit, build: &Build, written: SystemTime) -> Option<Result<(), Miss>> {
+    fn linked(&mut self, edit: &Edit, build: &'a Build, written: SystemTime) -> Option<Result<(), Miss>> {
+        // A compiler can be given hundreds of libraries. Ask what only depends on the file once for all.
+        let own = edit.package().and_then(|package| {
+            self.libraries.entry(package.to_owned()).or_insert_with(|| library_of(package)).clone()
+        });
+        let is_given = self.compilers.iter().any(|(_, process)| compiled(process).is_some_and(|build| build.is_given(edit)));
         best(build.libraries().iter().filter_map(|library| {
-            if !library.holds(edit, self.sources, &mut self.libraries).unwrap_or_else(|| self.is_made_from(library, edit)) {
+            let is_made = |case: &mut Self| (is_given || library.name.is_none()) && case.is_made_from(library, edit);
+            if !library.holds(edit, self.sources, own.as_deref()).unwrap_or_else(|| is_made(self)) {
                 return None;
             }
             let fresh = library.written.is_some_and(|at| self.fresh(edit, at));
             Some(up_to_date(fresh).and_then(|()| {
-                if build.uses(library, written) == Some(false) { Err(Miss::Unreferenced) } else { Ok(()) }
+                let key = (std::ptr::from_ref(library).addr(), written);
+                let uses = *self.used.entry(key).or_insert_with(|| build.uses(library, written));
+                if uses == Some(false) { Err(Miss::Unreferenced) } else { Ok(()) }
             }))
         }))
     }
@@ -462,8 +485,7 @@ impl<'a> Case<'a> {
     fn is_made_from(&mut self, library: &Library, edit: &Edit) -> bool {
         let Some(written) = library.written else { return false };
         {
-            let mut builds = self.lived_at(written)
-                .filter_map(|process| process.launch.part.as_ref().or(process.launch.build.as_ref())).peekable();
+            let mut builds = self.lived_at(written).filter_map(compiled).peekable();
             if builds.peek().is_some() {
                 return builds.any(|build| build.is_given(edit));
             }

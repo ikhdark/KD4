@@ -59,7 +59,7 @@ pub enum CodexErr {
     #[error("{0}")]
     IncompleteResponse(Box<IncompleteResponse>),
     /// The request may have reached the provider, but no terminal outcome was observed.
-    #[error("The model request may have been dispatched; its outcome is unknown. Automatic replay was stopped: {source}")]
+    #[error("The model request ended without a complete answer: {source}. It may have run, so it was not repeated automatically. Completed work is kept; continue the task to resume.")]
     ResponseDispatchOutcomeUnknown { source: Box<CodexErr> },
     /// Terminal provider accounting is independent of the outcome's retry class.
     #[error("{source}")]

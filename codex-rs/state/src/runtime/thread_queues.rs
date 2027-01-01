@@ -1,6 +1,7 @@
 //! Owns durable thread-queue storage and its migration from the disposable catalog.
 
 use super::StateRuntime;
+use super::connections::read_existing;
 use codex_protocol::ThreadId;
 use log::LevelFilter;
 use sqlx::ConnectOptions as _;
@@ -9,11 +10,20 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::sqlite::SqliteSynchronous;
 use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
 use uuid::Uuid;
 
-pub(in crate::runtime) const QUEUE_DATABASE: &str = "thread-queues.sqlite";
+const QUEUE_DATABASE: &str = "thread-queues.sqlite";
+// An update starts the new version while the old one may still be closing.
+const OLDER_VERSION_EXIT_WAIT: Duration = Duration::from_secs(5);
+const QUEUES_HELD_BY_OLDER_VERSION: &str = "queued prompts are unavailable: an older KD4 version is still using this home. Close it, then restart this one";
 
 impl StateRuntime {
+    fn queues(&self) -> anyhow::Result<&SqlitePool> {
+        self.queue_pool.as_ref().ok_or_else(|| anyhow::anyhow!(QUEUES_HELD_BY_OLDER_VERSION))
+    }
+
     /// The caller holds the per-thread queue lock across read/modify/write.
     /// A loaded thread may precede backfill: absence from the index must not
     /// mask its queue. Only a committed deletion witness retires custody.
@@ -23,7 +33,7 @@ impl StateRuntime {
              AND NOT EXISTS (SELECT 1 FROM catalog.deleted_thread_owners WHERE thread_id = ?1)",
         )
         .bind(thread_id.to_string())
-        .fetch_optional(&self.queue_pool)
+        .fetch_optional(self.queues()?)
         .await?)
     }
 
@@ -50,7 +60,7 @@ impl StateRuntime {
             query.push(")");
             for (id, revision) in query
                 .build_query_as::<(String, Option<String>)>()
-                .fetch_all(&self.queue_pool)
+                .fetch_all(self.queues()?)
                 .await?
             {
                 if let (Ok(id), Some(revision)) = (ThreadId::from_string(&id), revision)
@@ -72,7 +82,7 @@ impl StateRuntime {
     ) -> anyhow::Result<()> {
         // Reserve both SQLite writers through commit, but change only the
         // queue DB. Never rely on cross-database atomicity with a WAL catalog.
-        let mut tx = self.queue_pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queues()?.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE main.queue_authority SET rollout_root =
                 (SELECT rollout_root FROM catalog.backfill_state WHERE id = 1)
@@ -100,15 +110,63 @@ impl StateRuntime {
         &self,
         thread_ids_json: &str,
     ) -> anyhow::Result<()> {
+        // The later migration purges by the same witnesses.
+        let Some(queues) = &self.queue_pool else { return Ok(()) };
         sqlx::query(
             "DELETE FROM main.thread_queues
              WHERE thread_id IN (SELECT value FROM json_each(?))
                AND thread_id IN (SELECT thread_id FROM catalog.deleted_thread_owners)",
         )
         .bind(thread_ids_json)
-        .execute(&self.queue_pool)
+        .execute(queues)
         .await?;
         Ok(())
+    }
+}
+
+/// The rollout home whose prompts the queue database holds, read without changing it.
+pub(super) async fn recorded_rollout_root(home: &Path) -> anyhow::Result<Option<String>> {
+    Ok(read_existing(
+        &home.join(QUEUE_DATABASE),
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'queue_authority')",
+        "SELECT rollout_root FROM queue_authority WHERE id = 1",
+    )
+    .await?
+    .flatten())
+}
+
+/// Whether a running older version still serves its queues from the catalog, so that moving
+/// them would break it. Every version that knows the new place has already moved them, and the
+/// initialization locks, which the caller holds, keep out a process that is just starting.
+pub(super) async fn held_by_older_version(catalog: &Path, logs: &Path) -> anyhow::Result<bool> {
+    let legacy = read_existing(
+        catalog,
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'thread_queues')",
+        "SELECT thread_id FROM thread_queues LIMIT 1",
+    )
+    .await?
+    .is_some();
+    let deadline = Instant::now() + OLDER_VERSION_EXIT_WAIT;
+    while legacy && (has_open_connection(catalog)? || has_open_connection(logs)?) {
+        if Instant::now() >= deadline {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(false)
+}
+
+/// SQLite keeps a shared lock on a WAL database for as long as a connection is open.
+fn has_open_connection(path: &Path) -> std::io::Result<bool> {
+    let file = match std::fs::File::options().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock() {
+        Ok(()) => file.unlock().map(|()| false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
 }
 

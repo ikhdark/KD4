@@ -9,6 +9,7 @@ use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
 
+use crate::PackedTiming;
 use crate::ThreadHistoryChangeSet;
 use crate::ThreadHistoryItemChange;
 use crate::ThreadHistoryTurnChange;
@@ -38,7 +39,9 @@ struct ItemLocation {
 pub struct TurnItemIndex {
     order: Vec<String>,
     turn_positions: HashMap<String, usize>,
+    /// Without their timing, which `timings` keeps and a full turn view restores.
     turns: HashMap<String, Turn>,
+    timings: HashMap<String, PackedTiming>,
     item_order: Vec<ItemKey>,
     item_locations: HashMap<ItemKey, ItemLocation>,
 }
@@ -68,13 +71,17 @@ impl TurnItemIndex {
         self.turns.get(turn_id)?.items.get(location.offset)
     }
 
-    /// Lends a turn to a reducer, which may update items in place or append new
-    /// ones. Report appended items with [`Self::index_appended_items`].
+    /// Lends a turn to a reducer, which may update items in place, append new ones or
+    /// close the turn. Report the result with [`Self::index_appended_items`].
     pub fn turn_mut(&mut self, turn_id: &str) -> Option<&mut Turn> {
         self.turns.get_mut(turn_id)
     }
 
     pub fn index_appended_items(&mut self, turn_id: &str, changes: &[ThreadHistoryItemChange]) {
+        // The lent turn had no timing, so an absent one says nothing about the stored one.
+        if let Some(timing) = self.turns.get_mut(turn_id).and_then(|turn| turn.timing.take()) {
+            self.timings.insert(turn_id.to_owned(), PackedTiming::new(&timing));
+        }
         let mut first_late_turn = None;
         for change in changes {
             let key = ItemKey {
@@ -136,7 +143,12 @@ impl TurnItemIndex {
     }
 
     /// Dissolves the index into its turn order and its turns.
-    pub fn into_turns(self) -> (Vec<String>, HashMap<String, Turn>) {
+    pub fn into_turns(mut self) -> (Vec<String>, HashMap<String, Turn>) {
+        for (turn_id, timing) in self.timings {
+            if let Some(turn) = self.turns.get_mut(&turn_id) {
+                turn.timing = timing.timing();
+            }
+        }
         (self.order, self.turns)
     }
 
@@ -161,17 +173,29 @@ impl TurnItemIndex {
         } else {
             self.order.push(turn.id.clone());
         }
+        self.store_timing(&turn.id, turn.timing.take());
         self.turns.insert(turn.id.clone(), turn);
     }
 
+    fn store_timing(&mut self, turn_id: &str, timing: Option<codex_app_server_protocol_types::TurnTiming>) {
+        match timing {
+            Some(timing) => {
+                self.timings.insert(turn_id.to_owned(), PackedTiming::new(&timing));
+            }
+            None => {
+                self.timings.remove(turn_id);
+            }
+        }
+    }
+
     fn apply_turn_change(&mut self, change: ThreadHistoryTurnChange) {
+        self.store_timing(&change.turn_id, change.timing);
         let turn = self.ensure_turn(&change.turn_id);
         turn.status = change.status;
         turn.error = change.error;
         turn.started_at = change.started_at;
         turn.completed_at = change.completed_at;
         turn.duration_ms = change.duration_ms;
-        turn.timing = change.timing;
         turn.surfaced_result = change.surfaced_result;
     }
 
@@ -200,6 +224,9 @@ impl TurnItemIndex {
     fn remove_turns(&mut self, removed: Vec<String>) {
         if removed.is_empty() {
             return;
+        }
+        for turn_id in &removed {
+            self.timings.remove(turn_id);
         }
         if !self.order.ends_with(&removed) {
             for turn_id in removed {

@@ -201,10 +201,11 @@ impl Runs {
                     continue;
                 }
                 // Unknown launchers can wrap a recognized project server. Never propagate
-                // a response past that server to an unrelated parent program or a shell.
+                // a response past that server to an unrelated parent program or a shell, nor to the
+                // client itself, which can have started the server.
                 let owners = std::iter::once(index).chain(command.ancestors(index)).take_while(|&i| {
-                    let launch = &command.processes[i].launch;
-                    !launch.checks && launch.shell.is_none()
+                    let super::Process { details, launch, .. } = &command.processes[i];
+                    request.pid != Some(details.id) && !launch.checks && launch.shell.is_none()
                 });
                 let owner = owners.into_iter().find(|&i| {
                     command.processes[i].launch.runs.iter().any(|run| {

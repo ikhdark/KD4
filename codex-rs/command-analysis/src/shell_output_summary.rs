@@ -17,7 +17,7 @@ use selection::select_lines;
 use crate::shell_output_summary::ascii_case::starts_with_ascii_case;
 pub use source_output::ends_with_native_search;
 pub use source_output::is_read_only_command;
-use source_output::powershell_command_segments;
+pub(crate) use source_output::powershell_command_segments;
 use source_output::rg_file_summary;
 pub use source_output::source_read_output_budget;
 use layout::FIRST_OMITTED_GROUP_LABEL;

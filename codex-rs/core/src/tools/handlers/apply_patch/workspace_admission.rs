@@ -8,18 +8,15 @@ use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 
 use crate::FunctionCallError;
+use crate::workspace_operation_gate::AdmissionRefusal;
 
-const RESOLVE_ADMISSION_BEFORE_PATCHING: &str =
-    "Resolve the reported admission issue through the owning checkout and native guarded workflow before submitting a patch.";
 const RESPECT_PATCH_CANCELLATION: &str =
     "Respect the cancellation; do not reissue the patch automatically.";
 
-fn patch_admission_refused(message: String) -> FunctionCallError {
-    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::Failed, message, "workspace_admission");
-    failure.safe_next_actions = vec![
-        RESOLVE_ADMISSION_BEFORE_PATCHING.into(),
-    ];
-    FunctionCallError::structured(failure)
+fn patch_admission_refused(refusal: AdmissionRefusal) -> FunctionCallError {
+    FunctionCallError::structured(refusal.into_failure(|reason| {
+        format!("apply_patch: no files were changed by this attempt. {reason}")
+    }))
 }
 
 pub(super) const PATCH_WORKSPACE_CANCELLED: &str = "apply_patch cancelled while waiting for the workspace";
@@ -34,7 +31,7 @@ pub(super) fn patch_workspace_cancelled() -> ToolFailure {
 
 pub(super) enum PatchWorkspaceWaitError {
     Cancelled,
-    Admission(String),
+    Admission(AdmissionRefusal),
 }
 
 impl From<PatchWorkspaceWaitError> for FunctionCallError {

@@ -28,6 +28,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 pub(crate) use self::execution::AgentExecutionGuard;
+pub use self::residency::IdleAgentUnload;
 use self::execution::AgentExecutionLimiter;
 use self::residency::V2Residency;
 pub(crate) use communication::ANCESTOR_PROGRESS_REFUSAL;

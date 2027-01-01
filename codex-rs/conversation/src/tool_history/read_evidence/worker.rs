@@ -7,15 +7,52 @@ use codex_agent_task_store::AttemptId;
 use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use codex_utils_string::is_sha256_hex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::super::ToolHistoryState;
 
 use crate::operation_history::worker_read::{ReadSource, WorkerRead};
 
-// Ranges address the canonical text. A decoded origin also binds the original
-// source bytes, even when another encoding produces exactly the same text.
-type SnapshotRevision = (String, Option<String>);
-type WorkerSourceRanges = BTreeMap<String, BTreeMap<SnapshotRevision, Vec<(u64, u64)>>>;
+/// Ranges address the canonical text of this many bytes. A decoded origin also
+/// binds the original source bytes, even when another encoding produces exactly
+/// the same text. Revisions sort by length.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SnapshotRevision {
+    pub bytes: u64,
+    pub sha256: String,
+    pub source_sha256: Option<String>,
+}
+
+type RevisionRanges = BTreeMap<SnapshotRevision, Vec<(u64, u64)>>;
+type WorkerSourceRanges = BTreeMap<String, RevisionRanges>;
+
+impl SnapshotRevision {
+    /// The ranges that were read from bytes that the current text still has,
+    /// and whether every revision is one of those. A file may grow after a
+    /// read: its first bytes, up to the size that was read, must still have
+    /// the hash of that read. Decoded text counts only for the same source.
+    pub fn unchanged_ranges(
+        revisions: &RevisionRanges, text: &str, source_sha256: Option<&str>,
+    ) -> (Vec<(u64, u64)>, bool) {
+        let mut hasher = Sha256::new();
+        let mut hashed = 0;
+        let mut ranges = Vec::new();
+        let mut all = true;
+        // Ascending lengths let one pass over the text check every revision.
+        for (revision, read) in revisions {
+            let bytes = usize::try_from(revision.bytes).unwrap_or(usize::MAX);
+            let same = revision.source_sha256.as_deref() == source_sha256
+                && (source_sha256.is_none() || bytes == text.len())
+                && text.as_bytes().get(hashed..bytes).is_some_and(|more| {
+                    hasher.update(more);
+                    hashed = bytes;
+                    hex::encode(hasher.clone().finalize()) == revision.sha256
+                });
+            if same { ranges.extend_from_slice(read) } else { all = false }
+        }
+        (normalize_byte_ranges_with_fit(ranges, |_, _| true), all)
+    }
+}
 
 impl ToolHistoryState {
     /// Literal acquisition by one bound attempt, not currentness or semantic review.
@@ -27,7 +64,9 @@ impl ToolHistoryState {
         let mut recoveries = Vec::new();
         let mut add = |uri: &str, file: &WorkerRead, ranges: &[(u64, u64)]| {
             if !ranges.is_empty() {
-                let revision = (file.sha256.clone(), file.source_sha256.clone());
+                let revision = SnapshotRevision {
+                    bytes: file.bytes, sha256: file.sha256.clone(), source_sha256: file.source_sha256.clone(),
+                };
                 sources.entry(uri.to_owned()).or_default()
                     .entry(revision).or_default().extend_from_slice(ranges);
             }

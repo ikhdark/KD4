@@ -39,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 
+pub use crate::agent::control::IdleAgentUnload;
 pub(crate) use retirement::StoppedThreadRetirement;
 
 #[derive(Clone, Debug, PartialEq)]

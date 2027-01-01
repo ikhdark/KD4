@@ -10,6 +10,7 @@ use crate::request_processors::ListenerTaskContext;
 use crate::request_processors::Mutex;
 use crate::request_processors::Result;
 use crate::request_processors::ServerNotification;
+use crate::request_processors::SubscriptionKind;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadState;
 use crate::request_processors::ThreadUnsubscribeParams;
@@ -85,6 +86,7 @@ impl ThreadRequestProcessor {
         conversation: Arc<CodexThread>,
         connection_id: ConnectionId,
         raw_events_enabled: bool,
+        kind: SubscriptionKind,
     ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
         crate::request_processors::thread_lifecycle::ensure_conversation_listener_for_instance(
             self.listener_task_context(),
@@ -92,6 +94,7 @@ impl ThreadRequestProcessor {
             conversation,
             connection_id,
             raw_events_enabled,
+            kind,
         )
         .await
     }
@@ -240,7 +243,12 @@ impl ThreadRequestProcessor {
         self.thread_watch_manager
             .upsert_thread(&loaded_thread)
             .await;
-        if is_spawned_subagent(&loaded_thread) {
+        let kind = if is_spawned_subagent(&loaded_thread) {
+            SubscriptionKind::Automatic
+        } else {
+            SubscriptionKind::Requested
+        };
+        if kind == SubscriptionKind::Automatic {
             let subscribed = self
                 .thread_state_manager
                 .subscribed_connection_ids(thread_id)
@@ -286,6 +294,7 @@ impl ThreadRequestProcessor {
                     Arc::clone(&thread),
                     *connection_id,
                     raw_events_enabled,
+                    kind,
                 )
                 .await,
                 thread_id,

@@ -150,10 +150,14 @@ pub(crate) async fn used_by_tool(session: &Session, name: &str, arguments: &str,
     }
 }
 
+/// Dropping the future stops the work, which would keep every other judgement waiting.
 pub(crate) async fn judge(session: &Session, edits: Vec<Edit>) -> Judgement {
     let runs = runs(session).await;
     let inputs = edits.clone();
-    run_blocking_command_analysis(move || runs.judge(inputs)).await.unwrap_or_else(|_| Judgement {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stops_when_dropped = stop.clone().drop_guard();
+    let judged = run_blocking_command_analysis(move || runs.judge(inputs, &|| stop.is_cancelled())).await;
+    judged.ok().flatten().unwrap_or_else(|| Judgement {
         not_run: edits.into_iter().map(|edit| NotRun { edit, nearest: None }).collect(),
         ..Judgement::default()
     })

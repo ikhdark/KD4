@@ -43,7 +43,7 @@ pub(super) fn process_response(
         quiet_on_success: false,
         exit_code,
         process_exited,
-        search_no_match: classified_search && exit_code == Some(1),
+        search_no_match: classified_search && exit_code == Some(1) && process.search_missed(),
         process_id: None,
         session_capabilities: None,
         search_scope: None,

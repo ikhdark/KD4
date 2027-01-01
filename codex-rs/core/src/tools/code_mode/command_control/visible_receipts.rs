@@ -79,7 +79,11 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
         // A failed stage can have owner advice even when a later shell stage
         // made the script exit zero. Preserve it without reclassifying the exit.
         if let Some(repair) = state["repair"].as_str().filter(|repair| {
+            // The preview of a failed command ends with its advice.
             !visible.repairs.contains(repair)
+                && !parsed.iter().any(|shown| shown["call_id"].is_string()
+                    && shown["call_id"] == state["call_id"]
+                    && shown["result"].as_str().is_some_and(|text| text.ends_with(*repair)))
         }) {
             items.push(FunctionCallOutputContentItem::InputText {
                 text: serde_json::json!({

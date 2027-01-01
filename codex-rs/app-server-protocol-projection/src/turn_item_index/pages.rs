@@ -9,6 +9,7 @@ use super::ItemKey;
 use super::TurnItemIndex;
 use crate::HistoryItemCursor;
 use crate::HistoryTurnCursor;
+use crate::PackedTiming;
 use crate::clone_turn_with_items_view;
 use crate::history_page_indexes;
 
@@ -75,7 +76,13 @@ impl TurnItemIndex {
             turns: turns
                 .by_ref()
                 .take(page_size)
-                .map(|turn| clone_turn_with_items_view(turn, items_view))
+                .map(|turn| {
+                    let mut turn = clone_turn_with_items_view(turn, items_view);
+                    if items_view == TurnItemsView::Full {
+                        turn.timing = self.timings.get(&turn.id).and_then(PackedTiming::timing);
+                    }
+                    turn
+                })
                 .collect(),
             more_turns_available: turns.next().is_some(),
         })

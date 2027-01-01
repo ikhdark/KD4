@@ -28,6 +28,7 @@ use super::RequestId;
 use super::Result;
 use super::ServerNotification;
 use super::ServerRequestResolvedNotification;
+use super::SubscriptionKind;
 use super::ThreadId;
 use super::ThreadListState;
 use super::ThreadListenerCommand;
@@ -55,6 +56,7 @@ pub(super) use retirement::clear_retired_thread_state;
 pub(super) use retirement::finish_thread_unload;
 pub(super) use retirement::retry_owned_thread_retirement;
 pub(super) use retirement::shutdown_idle_thread_for_resume;
+use retirement::unload_resident_agent;
 pub(super) use retirement::unload_thread_without_subscribers;
 pub(super) use retirement::wait_for_thread_shutdown;
 use codex_state::thread_not_found;
@@ -129,6 +131,7 @@ pub(super) async fn ensure_conversation_listener(
         conversation,
         connection_id,
         raw_events_enabled,
+        SubscriptionKind::Requested,
     )
     .await
 }
@@ -139,6 +142,7 @@ pub(super) async fn ensure_conversation_listener_for_instance(
     conversation: Arc<CodexThread>,
     connection_id: ConnectionId,
     raw_events_enabled: bool,
+    kind: SubscriptionKind,
 ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
     let thread_state = match listener_task_context
         .pending_thread_unloads
@@ -147,6 +151,7 @@ pub(super) async fn ensure_conversation_listener_for_instance(
             conversation_id,
             connection_id,
             raw_events_enabled,
+            kind,
         )
         .await
     {
@@ -216,6 +221,7 @@ pub(super) async fn ensure_listener_task_running(
     let Some(mut unloading_state) = UnloadingState::new(
         &listener_task_context,
         conversation_id,
+        Arc::clone(&conversation),
     )
     .await
     else {
@@ -357,6 +363,17 @@ pub(super) async fn ensure_listener_task_running(
                     }
                     if !unloading_state.is_unload_eligible() {
                         pending_thread_unloads.finish(&conversation_id).await;
+                        continue;
+                    }
+                    if conversation.is_resident_agent() {
+                        // Another agent can still send it input, so only the residency owner
+                        // can exclude that. If it unloads, the event stream ends this listener.
+                        unloading_state.note_thread_activity_observed();
+                        unload_resident_agent(
+                            event_context.clone(),
+                            conversation_id,
+                            Arc::clone(&conversation),
+                        );
                         continue;
                     }
                     let eviction_completion = match unloading_trigger {

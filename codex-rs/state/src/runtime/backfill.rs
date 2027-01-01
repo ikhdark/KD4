@@ -2,6 +2,8 @@
 
 mod coverage;
 mod home_binding;
+pub(super) use home_binding::bind_rollout_root;
+pub(super) use home_binding::refuse_other_home;
 mod move_witnesses;
 mod publication_witnesses;
 

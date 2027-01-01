@@ -5,7 +5,18 @@ use std::path::Path;
 use codex_shell_command::git::GlobalOption;
 
 use crate::command_syntax::rg_argv_commands;
+use crate::shell_output_summary::powershell_command_segments;
 use super::rg_arguments::RgArgumentRoles;
+
+/// Behind a search in its pipeline they leave the exit code of the search.
+const KEEPS_EXIT: &[&str] =
+    &["out-string", "rg", "rg.exe", "select", "select-object", "select-string", "sls", "sort", "sort-object"];
+/// They can end a script before its last statement.
+const ENDS_SCRIPT: &[&str] = &["break", "continue", "exit", "return", "throw", "trap"];
+const DISCARDED_ERRORS: &str = "2>$null";
+/// Windows starts it beside a console program.
+const CONSOLE_HOST: &str = "conhost.exe";
+const SEARCH_IMAGE: &str = "rg.exe";
 
 // Admission recognizes aliases and shell shims too, but their exit codes
 // do not establish a native ripgrep outcome.
@@ -41,6 +52,69 @@ pub fn rg_search_no_match_for_launch(
         && (codex_shell_command::is_safe_command::is_known_safe_direct_argv(argv)
             || (!shell_wrapper_is_owned
                 && codex_shell_command::is_safe_command::plain_rg_status_candidate(argv)))
+}
+
+/// Whether the last statement of a PowerShell script is an rg search. PowerShell turns any failing code
+/// into 1, and something before the search can have failed too, so this alone proves no empty search: the
+/// command owner also needs the exit codes of the programs that ran.
+pub fn ends_with_rg_search(script: &str) -> bool {
+    let script = script.trim_end_matches(|char: char| char == ';' || char.is_whitespace());
+    let Some(segments) = powershell_command_segments(script) else { return false };
+    let first_word = |segment: &str| {
+        segment.split_whitespace().next().unwrap_or_default().trim_end_matches(['}', ')']).to_ascii_lowercase()
+    };
+    if segments.iter().any(|segment| ENDS_SCRIPT.contains(&first_word(segment).as_str())) {
+        return false;
+    }
+    let before = |segment: &str| script[..segment.as_ptr() as usize - script.as_ptr() as usize].chars().next_back();
+    let starts_statement = |segment: &&str| matches!(before(segment), None | Some(';' | '\n' | '\r'));
+    let Some((search, rest)) = segments.iter().rposition(starts_statement).and_then(|at| segments[at..].split_first())
+    else {
+        return false;
+    };
+    let keeps_exit = |segment: &&str| before(segment) == Some('|') && KEEPS_EXIT.contains(&first_word(segment).as_str());
+    if !rest.iter().all(keeps_exit) || closes_block(search) || rest.iter().any(|segment| closes_block(segment)) {
+        return false;
+    }
+    let search = search.trim();
+    let search = search.strip_suffix(DISCARDED_ERRORS).unwrap_or(search);
+    codex_shell_command::launch::standalone_argv(search).is_some_and(|argv| {
+        let roles = RgArgumentRoles::parse_with_input(&argv, /*stdin_may_be_readable*/ true);
+        native_rg_argv(&argv) && !roles.uses_stdin && !roles.has_path_list
+    })
+}
+
+/// Whether the programs of a script, in the order of their start, all did their work and the last one is a
+/// search that found nothing. PowerShell stops a program with -1 once its reader has enough lines.
+pub fn only_searches_missed<'a>(programs: impl IntoIterator<Item = (&'a Path, Option<i32>)>) -> bool {
+    let mut last_missed = false;
+    for (image, exit) in programs {
+        let name = image.file_name().unwrap_or_default().to_string_lossy();
+        if name.eq_ignore_ascii_case(CONSOLE_HOST) {
+            continue;
+        }
+        last_missed = exit == Some(1) && name.eq_ignore_ascii_case(SEARCH_IMAGE);
+        if !last_missed && !matches!(exit, Some(0 | -1)) {
+            return false;
+        }
+    }
+    last_missed
+}
+
+/// Whether a bracket outside quotes ends here that began in an earlier command.
+fn closes_block(segment: &str) -> bool {
+    let mut quote = None;
+    segment.chars().any(|char| match quote {
+        Some(open) => {
+            if char == open { quote = None; }
+            false
+        }
+        None if matches!(char, '\'' | '"') => {
+            quote = Some(char);
+            false
+        }
+        None => matches!(char, '}' | ')'),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

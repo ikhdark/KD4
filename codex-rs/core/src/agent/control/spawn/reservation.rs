@@ -84,6 +84,10 @@ fn typed_spawn_sources_match(prepared: &SessionSource, requested: &SessionSource
 }
 
 impl AgentControl {
+    pub(crate) fn check_agent_path_free(&self, agent_path: &AgentPath) -> CodexResult<()> {
+        self.state.check_agent_path_free(agent_path)
+    }
+
     /// Reserves all bounded logical capacity needed by a typed spawn before any durable
     /// assignment is created.
     pub(crate) async fn prepare_typed_spawn(

@@ -22,6 +22,7 @@ pub(super) fn append_nested_results(
     nested_results: Vec<CodeModeNestedResultEvidence>,
     nested_presentations: &BTreeMap<usize, (String, bool)>,
     reported_failure: Option<usize>,
+    script_error: Option<&str>,
     covered_commands: &[usize],
 ) -> RepeatedResults {
     // An uncaught nested rejection is rethrown as the script error, which
@@ -40,6 +41,9 @@ pub(super) fn append_nested_results(
         .filter(|result| result.printed_read_projection.is_some()
             || (result.failed && result.output_truncated && result.output_fingerprints.is_empty())
             || !nested_result_already_emitted(result, &emitted))
+        // A script can throw the output of a failed command as its own error.
+        .filter(|result| !result.failed || result.output_fingerprints.is_empty()
+            || !script_error.is_some_and(|error| nested_result_already_emitted(result, error)))
         .collect::<Vec<_>>();
     // Only the host's diagnostic is redundant. A script can print the same
     // JSON itself, so keep its item and remember the host position separately.

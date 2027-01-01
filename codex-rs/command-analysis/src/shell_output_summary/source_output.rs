@@ -208,7 +208,7 @@ pub fn is_read_only_command(command: &str) -> bool {
 /// `rg -n 'fn |impl '` does not start a command. Returns `None` for syntax this
 /// scanner does not model: here-strings, block comments, typographic quotes,
 /// and `$(...)` inside double quotes, which runs a command.
-pub(super) fn powershell_command_segments(script: &str) -> Option<Vec<&str>> {
+pub(crate) fn powershell_command_segments(script: &str) -> Option<Vec<&str>> {
     if script.contains("@'")
         || script.contains("@\"")
         || script.contains("<#")

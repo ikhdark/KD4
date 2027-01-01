@@ -41,23 +41,23 @@ pub(super) async fn observe(
     deadline: Instant,
     timeout_status: WaitStatus,
 ) -> Box<dyn ToolOutput> {
+    // A wait that ends early still knows that the build was busy until then.
+    let mut build = BuildStatus::Unknown;
     let observation = async {
         let step = &invocation.step_context;
         let environment = step.environments.primary()?;
         let scope = Scope::current(&invocation.session, &step.turn, environment).await?;
-        Some(scope.observe(request == Request::Wait).await)
-    };
-    let (status, build) = tokio::select! {
-        biased;
-        _ = invocation.cancellation_token.cancelled() => (WaitStatus::Cancelled, BuildStatus::Unknown),
-        _ = tokio::time::sleep_until(deadline) => (timeout_status, BuildStatus::Unknown),
-        observed = observation => {
-            if Instant::now() >= deadline {
-                (timeout_status, BuildStatus::Unknown)
-            } else {
-                (WaitStatus::Completed, observed.unwrap_or(BuildStatus::Unknown))
-            }
+        build = scope.observe(/*wait*/ false).await;
+        if request == Request::Wait && build == BuildStatus::Busy {
+            build = scope.observe(/*wait*/ true).await;
         }
+        Some(())
+    };
+    let status = tokio::select! {
+        biased;
+        _ = invocation.cancellation_token.cancelled() => WaitStatus::Cancelled,
+        _ = tokio::time::sleep_until(deadline) => timeout_status,
+        _ = observation => if Instant::now() >= deadline { timeout_status } else { WaitStatus::Completed },
     };
     boxed_tool_output(JsonToolOutput::new(json!({
         "checkout_build": build,

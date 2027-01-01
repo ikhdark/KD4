@@ -31,6 +31,9 @@ pub(super) const RESIDENCY_ACQUISITION_TIMEOUT: Duration = Duration::from_secs(6
 // turns stay bounded by the execution limiter. This fixed ceiling on the extra
 // idle residents is a chosen constant, not a measured memory budget.
 const RESIDENT_IDLE_HEADROOM_MAX: usize = 8;
+// A sender loads or touches its agent before it submits, so a recent use can still have a
+// follow-up on the way. An idle unload leaves such an agent alone.
+const RECENT_USE_WINDOW: Duration = Duration::from_secs(60);
 
 /// As many idle residents again as there are execution slots, up to the ceiling.
 fn resident_capacity(execution_capacity: usize) -> usize {
@@ -53,6 +56,7 @@ struct V2ResidencyState {
 struct ResidentGeneration {
     thread_id: ThreadId,
     thread: Weak<CodexThread>,
+    last_used: Instant,
     _registration: V2ResidencyRegistration,
 }
 
@@ -77,6 +81,22 @@ struct V2EvictionClaim {
     resident: ResidentGeneration,
     completion: Arc<watch::Sender<bool>>,
     active: bool,
+}
+
+/// What happened when the host asked to unload an idle agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdleAgentUnload {
+    /// The agent is in use, still owns work, or is already being retired by another owner.
+    Kept,
+    Unloaded,
+    /// No residency holds this runtime, so its host retires it.
+    NotResident,
+}
+
+enum IdleClaim {
+    Claimed(V2EvictionClaim),
+    InUse,
+    NotResident,
 }
 
 enum UnloadOneResult {
@@ -167,6 +187,82 @@ impl AgentControl {
         let completed = *completion.borrow_and_update();
         if !completed {
             let _ = completion.changed().await;
+        }
+        false
+    }
+
+    pub(crate) fn holds_resident(&self, thread: &Arc<CodexThread>) -> bool {
+        self.v2_residency
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .holds(thread)
+    }
+
+    /// Unload this exact agent if it is idle and owns no work. Uses the claim, input pin and
+    /// retirement of a capacity eviction, so a follow-up waits for it and then reloads the agent.
+    pub(crate) async fn unload_idle_agent(
+        &self,
+        thread_id: ThreadId,
+        thread: &Arc<CodexThread>,
+    ) -> IdleAgentUnload {
+        let Ok(manager) = self.upgrade() else {
+            return IdleAgentUnload::NotResident;
+        };
+        let claim = match self.v2_residency.claim_idle(thread_id, thread) {
+            IdleClaim::Claimed(claim) => claim,
+            IdleClaim::InUse => return IdleAgentUnload::Kept,
+            IdleClaim::NotResident => return IdleAgentUnload::NotResident,
+        };
+        // Dropping the claim restores the resident, so every early return keeps the agent.
+        let deadline = Instant::now() + RESIDENCY_ACQUISITION_TIMEOUT;
+        let preparation = timeout_at(deadline, async {
+            match self.v2_residency.prepare_eviction(&manager, &claim, deadline).await {
+                EvictionPreparation::Ready(thread, pin) => {
+                    (!self.owns_unfinished_work(thread_id, &thread).await).then_some((thread, pin))
+                }
+                EvictionPreparation::Stale | EvictionPreparation::Unavailable => None,
+            }
+        })
+        .await;
+        let Ok(Some((thread, residency_pin))) = preparation else {
+            return IdleAgentUnload::Kept;
+        };
+        match retire_claimed_resident(&manager, thread, residency_pin, claim).await {
+            // No new agent takes this slot; dropping it releases the charge.
+            Ok(CompletedUnloadResult::Reserved(slot)) => {
+                drop(slot);
+                IdleAgentUnload::Unloaded
+            }
+            Ok(CompletedUnloadResult::Retry) | Err(_) => IdleAgentUnload::Kept,
+        }
+    }
+
+    /// Work that a capacity eviction does not look for, but that must survive when nothing
+    /// needs the slot: mail, running commands, an open attempt and running children.
+    async fn owns_unfinished_work(&self, thread_id: ThreadId, thread: &CodexThread) -> bool {
+        let session = &thread.codex.session;
+        if session.input_queue.has_pending_mailbox_items().await
+            || !session.list_background_terminals().await.is_empty()
+        {
+            return true;
+        }
+        let binding = self
+            .state
+            .agent_metadata_for_thread(thread_id)
+            .and_then(|metadata| metadata.agent_path)
+            .and_then(|path| self.task_coordinator().binding_for_agent_path(&path));
+        if let Some(binding) = binding {
+            match self.task_coordinator().get_agent_task_authorization(binding.assignment_id).await {
+                Ok(task) if task.current_attempt.state.is_terminal() => {}
+                // An unreadable task is no proof that its receipt was sealed.
+                Ok(_) | Err(_) => return true,
+            }
+        }
+        for (parent, child) in self.state.known_spawn_edges() {
+            if parent == thread_id && !matches!(self.spawn_child_running(child).await, Ok(false)) {
+                return true;
+            }
         }
         false
     }
@@ -372,34 +468,11 @@ impl V2Residency {
                     continue;
                 }
             };
-            let (completion_tx, mut completion_rx) = oneshot::channel();
-            let manager = Arc::clone(manager);
             if Instant::now() >= deadline {
                 return UnloadOneResult::Retry;
             }
-            // Transfer the claim before shutdown can be accepted. Cancellation of the
-            // requester must never restore a runtime whose shutdown is underway.
-            tokio::spawn(async move {
-                let _residency_pin = residency_pin;
-                let retirement = match candidate_thread.retire_stopped_generation().await {
-                    Ok(retirement) => retirement,
-                    Err(err) => {
-                        warn!("v2 resident thread {candidate_thread_id} did not confirm retirement: {err}");
-                        claim.restore();
-                        let _ = completion_tx.send(CompletedUnloadResult::Retry);
-                        return;
-                    }
-                };
-                let result = finish_completed_unload(
-                    &manager,
-                    candidate_thread_id,
-                    &candidate_thread,
-                    &retirement,
-                    claim,
-                )
-                .await;
-                let _ = completion_tx.send(result);
-            });
+            let mut completion_rx =
+                retire_claimed_resident(manager, candidate_thread, residency_pin, claim);
             return match timeout(RESIDENCY_SHUTDOWN_TIMEOUT, &mut completion_rx).await {
                 Ok(Ok(CompletedUnloadResult::Reserved(slot))) => UnloadOneResult::Reserved(slot),
                 Ok(Ok(CompletedUnloadResult::Retry)) | Ok(Err(_)) => UnloadOneResult::Retry,
@@ -508,23 +581,53 @@ impl V2Residency {
                 state.residents.push_back(resident);
                 continue;
             }
-            let (completion, _) = watch::channel(false);
-            let completion = Arc::new(completion);
-            state.evicting.insert(
-                resident.thread_id,
-                EvictingGeneration {
-                    resident: resident.clone(),
-                    completion: Arc::clone(&completion),
-                },
-            );
-            return Some(V2EvictionClaim {
-                residency: Arc::clone(self),
-                resident,
-                completion,
-                active: true,
-            });
+            return Some(self.begin_eviction(&mut state, resident));
         }
         None
+    }
+
+    fn claim_idle(self: &Arc<Self>, thread_id: ThreadId, thread: &Arc<CodexThread>) -> IdleClaim {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.evicting.contains_key(&thread_id) {
+            return IdleClaim::InUse;
+        }
+        let Some(index) = state.residents.iter().position(|resident| resident.matches(thread))
+        else {
+            return IdleClaim::NotResident;
+        };
+        if state.residents[index].last_used.elapsed() < RECENT_USE_WINDOW {
+            return IdleClaim::InUse;
+        }
+        match state.residents.remove(index) {
+            Some(resident) => IdleClaim::Claimed(self.begin_eviction(&mut state, resident)),
+            None => IdleClaim::NotResident,
+        }
+    }
+
+    /// Move a resident that left the queue under this same lock into a claim.
+    fn begin_eviction(
+        self: &Arc<Self>,
+        state: &mut V2ResidencyState,
+        resident: ResidentGeneration,
+    ) -> V2EvictionClaim {
+        let (completion, _) = watch::channel(false);
+        let completion = Arc::new(completion);
+        state.evicting.insert(
+            resident.thread_id,
+            EvictingGeneration {
+                resident: resident.clone(),
+                completion: Arc::clone(&completion),
+            },
+        );
+        V2EvictionClaim {
+            residency: Arc::clone(self),
+            resident,
+            completion,
+            active: true,
+        }
     }
 
     fn register_generation(
@@ -537,6 +640,7 @@ impl V2Residency {
         ResidentGeneration {
             thread_id,
             thread: Arc::downgrade(thread),
+            last_used: Instant::now(),
             _registration: lease.register_v2_residency_owner(Arc::downgrade(&owner)),
         }
     }
@@ -641,6 +745,11 @@ impl V2ResidencyState {
             .saturating_add(self.evicting.len())
     }
 
+    fn holds(&self, thread: &Arc<CodexThread>) -> bool {
+        self.residents.iter().any(|resident| resident.matches(thread))
+            || self.evicting.values().any(|evicting| evicting.resident.matches(thread))
+    }
+
     fn evicting_generation(&self, resident: &ResidentGeneration) -> Option<&EvictingGeneration> {
         self.evicting
             .get(&resident.thread_id)
@@ -669,6 +778,35 @@ impl V2ResidencyOwner for V2Residency {
     fn retire_resident_generation(&self, thread_id: ThreadId, expected: &Arc<CodexThread>) {
         self.remove_matching(thread_id, |resident| resident.matches(expected));
     }
+}
+
+/// Transfer the claim before shutdown can be accepted. Cancellation of the
+/// requester must never restore a runtime whose shutdown is underway.
+fn retire_claimed_resident(
+    manager: &Arc<ThreadManagerState>,
+    thread: Arc<CodexThread>,
+    residency_pin: OwnedRwLockWriteGuard<()>,
+    claim: V2EvictionClaim,
+) -> oneshot::Receiver<CompletedUnloadResult> {
+    let (completion_tx, completion_rx) = oneshot::channel();
+    let manager = Arc::clone(manager);
+    tokio::spawn(async move {
+        let _residency_pin = residency_pin;
+        let thread_id = claim.resident.thread_id;
+        let retirement = match thread.retire_stopped_generation().await {
+            Ok(retirement) => retirement,
+            Err(err) => {
+                warn!("v2 resident thread {thread_id} did not confirm retirement: {err}");
+                claim.restore();
+                let _ = completion_tx.send(CompletedUnloadResult::Retry);
+                return;
+            }
+        };
+        let result =
+            finish_completed_unload(&manager, thread_id, &thread, &retirement, claim).await;
+        let _ = completion_tx.send(result);
+    });
+    completion_rx
 }
 
 async fn finish_completed_unload(

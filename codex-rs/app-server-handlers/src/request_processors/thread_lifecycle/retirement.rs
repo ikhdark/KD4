@@ -2,9 +2,11 @@
 
 use codex_protocol::error::CodexErr;
 
+use super::ListenerTaskContext;
 use super::idle::PendingThreadUnloads;
 use super::super::Arc;
 use super::super::CodexThread;
+use codex_core::IdleAgentUnload;
 use super::super::Duration;
 use super::super::OutgoingMessageSender;
 use super::super::Result;
@@ -192,6 +194,36 @@ pub(in crate::request_processors) async fn unload_thread_without_subscribers(
         })
         .await;
         drop(eviction_completion);
+    });
+}
+
+/// Hands an idle agent to its residency owner. The caller has published the unload marker, and
+/// its listener keeps running, because the owner may keep the agent.
+pub(super) fn unload_resident_agent(
+    context: ListenerTaskContext,
+    thread_id: ThreadId,
+    thread: Arc<CodexThread>,
+) {
+    tokio::spawn(async move {
+        if thread.unload_idle_agent().await == IdleAgentUnload::Kept {
+            context.pending_thread_unloads.finish(&thread_id).await;
+            // A listener that ended under the marker left its cleanup to this task.
+            if thread.is_running() || !context.pending_thread_unloads.begin(thread_id).await {
+                return;
+            }
+        }
+        unload_thread_without_subscribers(
+            context.thread_manager,
+            context.outgoing,
+            context.pending_thread_unloads,
+            context.thread_state_manager,
+            context.thread_watch_manager,
+            context.thread_queue_processor,
+            thread_id,
+            thread,
+            EvictionCompletion(None),
+        )
+        .await;
     });
 }
 

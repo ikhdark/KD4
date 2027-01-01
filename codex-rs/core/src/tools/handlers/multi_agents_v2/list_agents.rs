@@ -1,6 +1,7 @@
 //! Lists agents with their durable tasks.
 
 mod report_recovery;
+mod status_view;
 
 use super::*;
 use crate::agent::control::agent_matches_prefix;
@@ -150,13 +151,12 @@ impl Handler {
             task_text_recovery: None,
             completed_report_recovery: None,
         };
-        let over_report_budget = result.reports_exceed_inline_budget(args.status_only);
-        if args.status_only || over_report_budget {
-            let reports = result.report_sources(over_report_budget);
+        if args.status_only || result.reports_exceed_inline_budget() {
+            let reports = result.report_sources(args.status_only);
             if !reports.is_empty() {
                 match retain_agent_reports(&session, call_id, &reports).await {
                     Ok(recovery) => {
-                        result.omit_reports(over_report_budget);
+                        result.omit_reports(args.status_only);
                         result.completed_report_recovery = Some(recovery);
                     }
                     Err(error) => {
@@ -200,6 +200,7 @@ struct ListedAgentView {
     agent_status: ListedAgentStatus,
     #[serde(skip)]
     cold_report_revision: Option<crate::agent::status::ColdAgentReportRevision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_task_message: Option<String>,
     runtime_loaded: bool,
 }
@@ -259,6 +260,9 @@ impl ListAgentsResult {
             for agent in &mut self.agents {
                 agent.last_task_message = None;
             }
+        }
+        if args.status_only {
+            self.typed_tasks.iter_mut().for_each(status_view::reduce);
         }
         // Hash only the delivered view. Omitted report bytes have their own
         // canonical recovery identity, which is returned even on unchanged

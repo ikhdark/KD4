@@ -56,7 +56,7 @@ impl From<Packages> for Crates {
 enum Compiles {
     Packages(Crates),
     /// A compiler that is given its files.
-    Named { inputs: Inputs, libraries: Vec<Library> },
+    Named { inputs: Inputs, libraries: Vec<Library>, output: Option<String> },
     Project { languages: &'static [&'static str], folder: String },
     /// Only packages selected by the build, not every package linked into the workspace.
     Web { packages: BTreeSet<String>, incremental: bool },
@@ -118,6 +118,11 @@ impl Build {
         matches!(self.compiles, Compiles::Named { .. }) && self.covers(edit)
     }
 
+    /// Whether a compiler was told to write this file, given by its key.
+    pub(super) fn is_told_to_write(&self, key: &String) -> bool {
+        matches!(&self.compiles, Compiles::Named { output: Some(output), .. } if output == key)
+    }
+
     /// What it links beside the files that it compiles.
     pub(super) fn libraries(&self) -> &[Library] {
         match &self.compiles {
@@ -128,7 +133,7 @@ impl Build {
 
     /// Whether what it wrote at this time uses one of its libraries. None if that cannot be told.
     pub(super) fn uses(&self, library: &Library, written: SystemTime) -> Option<bool> {
-        let Compiles::Named { inputs, libraries } = &self.compiles else { return None };
+        let Compiles::Named { inputs, libraries, .. } = &self.compiles else { return None };
         let refers_to = |library: &Library| refer_to(&inputs.files, library.name.as_ref()?, written);
         if refers_to(library)? {
             return Some(true);
@@ -180,7 +185,8 @@ fn named(args: &[String], folder: &Path) -> Compiles {
         given.push(folder.join(STANDARD_INPUT));
     }
     let headers = values(&words, HEADERS).into_iter().map(|place| folder.join(place)).collect::<Vec<_>>();
-    Compiles::Named { inputs: Inputs::of(given, &headers), libraries: libraries(&words, folder) }
+    let output = values(&words, &[OUTPUT]).last().map(|file| file_key(&folder.join(file)));
+    Compiles::Named { inputs: Inputs::of(given, &headers), libraries: libraries(&words, folder), output }
 }
 
 /// What stands behind these options, in the same word or in the next one.

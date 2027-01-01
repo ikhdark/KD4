@@ -1,7 +1,6 @@
 //! Owns the libraries and object files that a compiler links: by which name Rust code refers to each,
 //! which sources it holds, and when it was written.
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -9,7 +8,6 @@ use std::time::SystemTime;
 
 use super::build::OUTPUT;
 use super::build::values;
-use super::crates::library_of;
 use super::edit::Edit;
 use super::launch::newest;
 use super::names::has_ending;
@@ -70,20 +68,14 @@ impl Library {
         self.listed.is_some()
     }
 
-    /// Whether it holds the file. None without a list, where only the build that wrote it can tell.
-    pub(super) fn holds(
-        &self,
-        edit: &Edit,
-        sources: &mut Sources,
-        libraries: &mut BTreeMap<PathBuf, Option<String>>,
-    ) -> Option<bool> {
+    /// Whether it holds the file, whose package makes a library of the name `own`. None without a list,
+    /// where only the build that wrote it can tell.
+    pub(super) fn holds(&self, edit: &Edit, sources: &mut Sources, own: Option<&str>) -> Option<bool> {
         if let Some(listed) = &self.listed {
             return Some(sources.lists((self.path.clone(), self.written), listed, edit));
         }
         self.name.as_ref()?;
-        let package = edit.package()?;
-        let name = libraries.entry(package.to_owned()).or_insert_with(|| library_of(package));
-        (name.as_ref() == Some(&self.made_as)).then_some(true)
+        (own == Some(self.made_as.as_str())).then_some(true)
     }
 }
 

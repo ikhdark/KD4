@@ -1,24 +1,46 @@
 //! Reconcile a read-only report with the worker's actual source reads before sealing it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
 use codex_agent_task_store::{AgentTask, ReceiptDraft, ReportReads};
 use codex_tool_artifacts::source::encoding::{DecodedFile, decode_for_selection};
-use codex_tool_artifacts::source::ranges::LiveLineRead;
+use codex_tool_artifacts::source::ranges::{LiveLineRead, ReadGap, SOURCE_READ_ATTEMPTS, source_settled};
 use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use codex_utils_path_uri::PathUri;
 use regex::Regex;
+use tokio_util::sync::CancellationToken;
 
 use crate::FunctionCallError;
 use crate::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnEnvironment;
+use crate::tool_history::SnapshotRevision;
 use crate::tools::handlers::read_file::{MAX_FILE_BYTES, current_source_bytes};
 
-const READ_GAP: &str =
-    "No receipt sealed. Missing, ambiguous, stale or incomplete source reads for: ";
+const READ_GAPS: &str =
+    "No receipt sealed. This attempt's source reads do not support these cited or assigned files:";
+const ASSIGNED_PATH_INVALID: &str = "the assigned path is not a valid location.";
+const NO_MATCHING_READ: &str =
+    "matches no file that this attempt read or was assigned. Cite the full path, and read the file if you have not.";
+const AMBIGUOUS_PATH: &str =
+    "exists under both the repository and the working directory. Cite the full path.";
+const INVALID_LINES: &str = "the cited line range is not valid. Lines start at 1.";
+const NOT_READ: &str = "assigned, but this attempt did not read it.";
+const CHANGED: &str =
+    "changed after this attempt read it, and not only by an append. Read the cited lines again and check the finding.";
+const LINES_NOT_READ: &str =
+    "some cited lines were not read completely, or are past the end of the file. Read those lines or correct the citation.";
+const NOT_READ_WHOLE: &str =
+    "assigned without a cited line, so all of its current content must be read. Read it, or cite the lines that support the report.";
+const ONLY_LINES_CHECKED: &str =
+    "over 8 MiB, where only cited lines can be checked. Cite the lines that support the report.";
+const PASSED_SNAPSHOT_LIMIT: &str =
+    "grew past 8 MiB after this attempt read it. Read the cited lines again.";
+const BEING_WRITTEN: &str =
+    "changed during every check. Submit again when its writer is quiet; the earlier reads may still apply.";
+const UNREADABLE: &str = "could not be read as text now.";
 const NO_OBSERVATION: &str =
     "No receipt sealed. This attempt has no successful source read, inspection or command result for the directory report.";
 const RECOVER_DIRECTORY: &str =
@@ -26,13 +48,33 @@ const RECOVER_DIRECTORY: &str =
 const RECOVER_READS: &str = concat!(
     "Use read_files or read_file for missing text snapshots or cited lines. ",
     "On oversized UTF-8 files, use native line selections and follow range_recovery for exact text continuations. ",
-    "The same revision must cover every cited line without gaps. Byte-only reads, binary pages and previews do not qualify. ",
+    "Reads must cover every cited line without gaps. They still count after an append, not after any other change. ",
+    "Byte-only reads, binary pages and previews do not qualify. ",
     "If full inspection is required but unsupported, keep the evidence and report needs_main with affected criteria not_run. ",
     "Use full paths for ambiguous references. A command, search hit or hash alone is not a source read. ",
     "If the files cannot be read, report the gap with needs_main and the affected criteria not_run.",
 );
 
 type Lines = Vec<(usize, usize)>;
+
+/// Files without sufficient reads, by reason.
+#[derive(Default)]
+struct Gaps(BTreeMap<&'static str, BTreeSet<String>>);
+
+impl Gaps {
+    fn add(&mut self, reason: &'static str, path: String) {
+        self.0.entry(reason).or_default().insert(path);
+    }
+
+    fn message(&self) -> String {
+        let mut message = READ_GAPS.to_owned();
+        for (reason, paths) in &self.0 {
+            let paths = paths.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+            message.push_str(&format!("\n- {paths}: {reason}"));
+        }
+        message
+    }
+}
 
 // Only explicit file locations are citations. Do not infer scope from prose, counts,
 // bare symbols, URLs, or the contents of a directory. Backticks allow spaces.
@@ -86,10 +128,10 @@ pub(super) async fn reconcile(
         pages.entry(names.one(uri.to_owned()).await).or_default().extend(windows);
     }
     let mut needed = BTreeMap::<String, Lines>::new();
-    let mut gaps = Vec::new();
+    let mut gaps = Gaps::default();
     for scope in &task.assignment.read_scope {
         let Ok(uri) = PathUri::from_host_native_path(root.join(&scope.path)) else {
-            gaps.push(scope.path.clone());
+            gaps.add(ASSIGNED_PATH_INVALID, scope.path.clone());
             continue;
         };
         // Recursion controls scope overlap, not the actual kind of the named input.
@@ -102,7 +144,7 @@ pub(super) async fn reconcile(
         }
         needed.entry(names.one(uri.to_string()).await).or_default();
     }
-    let mut unresolved = std::collections::BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
     let evidence = draft.criterion_results.iter().filter_map(|result| result.evidence.as_deref());
     for (path, lines) in std::iter::once(draft.summary.as_str()).chain(evidence).flat_map(citations) {
         let name = path.as_str();
@@ -129,15 +171,18 @@ pub(super) async fn reconcile(
                     }
                 {
                     unresolved.insert(name.to_owned());
+                    gaps.add(AMBIGUOUS_PATH, name.to_owned());
                     continue;
                 }
                 needed.entry(uri).or_default().extend(lines);
             }
-            _ => { unresolved.insert(name.to_owned()); }
+            (found, _) => {
+                unresolved.insert(name.to_owned());
+                gaps.add(if found.is_some() { AMBIGUOUS_PATH } else { NO_MATCHING_READ }, name.to_owned());
+            }
         }
     }
-    gaps.extend(unresolved.iter().cloned());
-    if !observed && needed.is_empty() && gaps.is_empty() {
+    if !observed && needed.is_empty() && gaps.0.is_empty() {
         return Err(super::receipt_validation_refusal(
             "receipt_directory_observation", NO_OBSERVATION.into(),
             &super::correction::offer(&step.turn, task, arguments, unresolved, RECOVER_DIRECTORY),
@@ -147,45 +192,21 @@ pub(super) async fn reconcile(
     for (uri, lines) in needed {
         let name = PathUri::parse(&uri).map(|p| p.inferred_native_path_string()).unwrap_or_else(|_| uri.clone());
         if lines.iter().any(|&(start, end)| start == 0 || start > end) {
-            gaps.push(name);
+            gaps.add(INVALID_LINES, name);
             continue;
         }
         let lines = codex_tool_artifacts::normalize_line_ranges(lines);
-        let covered = async {
-            let snapshots = reads.get(&uri);
-            let pages = pages.get(&uri);
-            if snapshots.is_none() && pages.is_none() { return None; }
-            let Some((bytes, _)) = current_source_bytes(environment, &name, &uri, false, MAX_FILE_BYTES)
-                .await.ok()? else {
-                let fs = environment?.environment.get_filesystem();
-                let path = PathUri::parse(&uri).ok()?;
-                let hash = LiveLineRead::covered_revision(fs.as_ref(), &path, pages?, &lines).await?;
-                return Some((hash, false));
-            };
-            let revisions = snapshots?;
-            let DecodedFile::Text(text, decoded) = decode_for_selection(bytes, MAX_FILE_BYTES).await.ok()? else {
-                return None;
-            };
-            let (hash, text) = tokio::task::spawn_blocking(move || (crate::tool_history::sha256(text.as_bytes()), text))
-                .await.ok()?;
-            let revision = (hash, decoded.map(|source| source.sha256));
-            let ranges = normalize_byte_ranges_with_fit(revisions.get(&revision)?.clone(), |_, _| true);
-            let whole = coverage(&text, &ranges, &lines)?;
-            Some((revision.1.unwrap_or(revision.0), whole))
-        }.await;
-        if let Some((source_sha256, whole)) = covered {
-            verified.push((uri, source_sha256, whole, lines));
-        } else {
-            gaps.push(name);
+        let pages = pages.get(&uri).map(Vec::as_slice);
+        match support(environment, &name, &uri, reads.get(&uri), pages, &lines).await {
+            Ok((source_sha256, whole)) => verified.push((uri, source_sha256, whole, lines)),
+            Err(reason) => gaps.add(reason, name),
         }
     }
-    if gaps.is_empty() {
+    if gaps.0.is_empty() {
         return Ok(ReportReads::from_verified(verified));
     }
-    gaps.sort();
-    gaps.dedup();
     Err(super::receipt_validation_refusal(
-        "receipt_source_reads", format!("{READ_GAP}{}", gaps.join(", ")),
+        "receipt_source_reads", gaps.message(),
         &super::correction::offer(&step.turn, task, arguments, unresolved, RECOVER_READS),
     ))
 }
@@ -204,6 +225,70 @@ impl<'a> FileNames<'a> {
     async fn one(&self, uri: String) -> String {
         let (Some(env), Ok(path)) = (self.0, PathUri::parse(&uri)) else { return uri };
         env.environment.get_filesystem().canonicalize(&path).await.map_or(uri, |path| path.to_string())
+    }
+}
+
+/// The hash of the current file and whether all of it was read, if the reads
+/// support the lines. Otherwise the reason why they do not.
+async fn support(
+    environment: Option<&TurnEnvironment>,
+    name: &str,
+    uri: &str,
+    snapshots: Option<&BTreeMap<SnapshotRevision, Vec<(u64, u64)>>>,
+    pages: Option<&[&LiveLineRead]>,
+    lines: &[(usize, usize)],
+) -> Result<(String, bool), &'static str> {
+    if snapshots.is_none() && pages.is_none() {
+        return Err(NOT_READ);
+    }
+    let fs = environment.ok_or(UNREADABLE)?.environment.get_filesystem();
+    let path = PathUri::parse(uri).map_err(|_| UNREADABLE)?;
+    let mut attempt = 1;
+    let bytes = loop {
+        let current = current_source_bytes(environment, name, uri, false, MAX_FILE_BYTES).await;
+        if let Some((bytes, _)) = current.map_err(|_| UNREADABLE)? {
+            break bytes;
+        }
+        // No contents means too large or changed while read. Only the size tells them apart.
+        let size = fs.get_metadata(&path).await.map_err(|_| UNREADABLE)?.size;
+        if size > MAX_FILE_BYTES as u64 {
+            if lines.is_empty() {
+                return Err(ONLY_LINES_CHECKED);
+            }
+            let pages = pages.ok_or(PASSED_SNAPSHOT_LIMIT)?;
+            return match LiveLineRead::covered_revision(fs.as_ref(), &path, pages, lines).await {
+                Ok(hash) => Ok((hash, false)),
+                Err(ReadGap::Changed) => Err(CHANGED),
+                Err(ReadGap::Changing) => Err(BEING_WRITTEN),
+                Err(ReadGap::Uncovered) => Err(LINES_NOT_READ),
+                Err(ReadGap::Unreadable) => Err(UNREADABLE),
+            };
+        }
+        if attempt == SOURCE_READ_ATTEMPTS {
+            return Err(BEING_WRITTEN);
+        }
+        source_settled(&CancellationToken::new()).await;
+        attempt += 1;
+    };
+    let revisions = snapshots.ok_or(CHANGED)?;
+    let Ok(DecodedFile::Text(text, decoded)) = decode_for_selection(bytes, MAX_FILE_BYTES).await else {
+        return Err(UNREADABLE);
+    };
+    let source = decoded.map(|source| source.sha256);
+    let revisions = revisions.clone();
+    let (text, source, ranges, all_current) = tokio::task::spawn_blocking(move || {
+        let (ranges, all) = SnapshotRevision::unchanged_ranges(&revisions, &text, source.as_deref());
+        // Reads under two names of one file can overlap.
+        let ranges = normalize_byte_ranges_with_fit(ranges, |_, _| true);
+        let source = source.unwrap_or_else(|| crate::tool_history::sha256(text.as_bytes()));
+        (text, source, ranges, all)
+    }).await.map_err(|_| UNREADABLE)?;
+    match coverage(&text, &ranges, lines) {
+        Some(whole) => Ok((source, whole)),
+        None if ranges.is_empty() => Err(CHANGED),
+        None if lines.is_empty() => Err(NOT_READ_WHOLE),
+        None if all_current => Err(LINES_NOT_READ),
+        None => Err(CHANGED),
     }
 }
 
