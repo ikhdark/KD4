@@ -86,7 +86,7 @@ fn spawn_agent_input_schema_v2(single_assignment_only: bool) -> JsonSchema {
         return single;
     }
     let batch = JsonSchema::object(
-        BTreeMap::from([("race".into(), JsonSchema::boolean(Some(SPAWN_RACE.into()))), (
+        BTreeMap::from([("race".into(), JsonSchema::switch(crate::SwitchNeed::Action, Some(SPAWN_RACE.into()))), (
             "assignments".into(),
             JsonSchema {
                 min_items: Some(1),

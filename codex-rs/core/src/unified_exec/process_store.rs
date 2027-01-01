@@ -131,7 +131,6 @@ impl ProcessStore {
             stream_chunks: None,
             truncation_policy: response.truncation_policy,
             max_output_tokens: response.max_output_tokens,
-            quiet_on_success: false,
             process_id: response.process_id,
             session_capabilities: response.session_capabilities,
             exit_code: response.exit_code,

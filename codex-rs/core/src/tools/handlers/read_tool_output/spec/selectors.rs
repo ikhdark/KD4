@@ -6,6 +6,7 @@ use codex_tool_artifacts::structured::Format;
 use codex_tool_artifacts::structured::MalformedRows;
 use codex_tool_artifacts::structured::Operator;
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use serde_json::Number;
 
 use crate::tools::command_output_artifact::ARTIFACT_REGEX_MAX_SEARCH_BYTES;
@@ -260,19 +261,19 @@ pub(super) fn selector_schema(section_help: String) -> JsonSchema {
                     ),
                     (
                         "regex".to_string(),
-                        JsonSchema::boolean(Some(search_regex_description())),
+                        JsonSchema::switch(SwitchNeed::Matching, Some(search_regex_description())),
                     ),
                     (
                         "exact_match_count".to_string(),
-                        JsonSchema::boolean(Some(SELECTOR_EXACT_MATCH_COUNT_DESCRIPTION.to_string())),
+                        JsonSchema::switch(SwitchNeed::Question, Some(SELECTOR_EXACT_MATCH_COUNT_DESCRIPTION.to_string())),
                     ),
                     (
                         "case_insensitive".to_string(),
-                        JsonSchema::boolean(Some(SELECTOR_CASE_INSENSITIVE_DESCRIPTION.to_string())),
+                        JsonSchema::switch(SwitchNeed::Matching, Some(SELECTOR_CASE_INSENSITIVE_DESCRIPTION.to_string())),
                     ),
                     (
                         "enclosing".to_string(),
-                        JsonSchema::boolean(Some(search_enclosing_description())),
+                        JsonSchema::switch(SwitchNeed::Question, Some(search_enclosing_description())),
                     ),
                     (
                         "start_byte".to_string(),

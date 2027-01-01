@@ -1,6 +1,7 @@
 //! The manage_process/interact tool schema.
 
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use codex_utils_output_truncation::adaptive_output_budget_description;
@@ -15,10 +16,9 @@ use crate::tools::handlers::shell_spec::observation_output::process_event_output
 use crate::tools::handlers::shell_spec::observation_output::process_output_cursor_schema;
 use crate::tools::handlers::shell_spec::observation_output::process_status_output_schema;
 use super::output::unified_exec_output_schema;
-use super::quiet_on_success_schema;
 
 const INTERACTION_RECOVER_STREAMS_DESCRIPTION: &str =
-    "For ordinary polling only, without input, close_stdin, terminate, quiet_on_success or observation-only modes. On a drained exit, recover exact UTF-8 stdout/stderr from the same owner's bounded snapshot, including earlier polls. Check streams_complete; unavailable for retained-history-only results, PTYs, gaps, or more than 1 MiB total. Recovery does not replay input, relaunch, or change this poll's combined display cursor.";
+    "Set by await_command when a poll needs it. For ordinary polling only, without input, close_stdin, terminate or observation-only modes. On a drained exit, recover exact UTF-8 stdout/stderr from the same owner's bounded snapshot, including earlier polls. Check streams_complete; unavailable for retained-history-only results, PTYs, gaps, or more than 1 MiB total. Recovery does not replay input, relaunch, or change this poll's combined display cursor.";
 const INTERACTION_STATUS_ONLY_DESCRIPTION: &str =
     "Read the current owner's lifecycle snapshot or retained terminal evidence without collecting output, acknowledging bytes, advancing recovery/event cursors, or retiring the handle. Requires the originating incarnation. Expired owners reuse the original durable receipt and output reference, not a dead process handle. Omit input, termination, wait, output-budget and event_filter options. Returns running, exited, uncertain or unavailable; unavailable is not evidence of exit, and exited is not success or complete output delivery. This is not a command receipt for await_command; use ordinary manage_process/interact to collect output.";
 const INTERACTION_EVENT_FILTER_DESCRIPTION: &str =
@@ -95,14 +95,13 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         crate::tools::code_mode::NESTED_DEFAULT_POLL.as_millis() as u64,
     );
     let properties = BTreeMap::from([
-        ("quiet_on_success".to_string(), quiet_on_success_schema()),
         (
             "recover_streams".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_RECOVER_STREAMS_DESCRIPTION.into())),
+            JsonSchema::switch(SwitchNeed::HostSet, Some(INTERACTION_RECOVER_STREAMS_DESCRIPTION.into())),
         ),
         (
             "status_only".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_STATUS_ONLY_DESCRIPTION.into())),
+            JsonSchema::switch(SwitchNeed::Question, Some(INTERACTION_STATUS_ONLY_DESCRIPTION.into())),
         ),
         (
             "event_filter".to_string(),
@@ -115,11 +114,11 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         ),
         (
             "terminate".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_TERMINATE_DESCRIPTION.to_string())),
+            JsonSchema::switch(SwitchNeed::Action, Some(INTERACTION_TERMINATE_DESCRIPTION.to_string())),
         ),
         (
             "close_stdin".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_CLOSE_STDIN_DESCRIPTION.into())),
+            JsonSchema::switch(SwitchNeed::Action, Some(INTERACTION_CLOSE_STDIN_DESCRIPTION.into())),
         ),
         (
             "incarnation".to_string(),
@@ -127,11 +126,11 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         ),
         (
             "acknowledge_only".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_ACKNOWLEDGE_ONLY_DESCRIPTION.to_string())),
+            JsonSchema::switch(SwitchNeed::Action, Some(INTERACTION_ACKNOWLEDGE_ONLY_DESCRIPTION.to_string())),
         ),
         (
             "wait_for_output".to_string(),
-            JsonSchema::boolean(Some(INTERACTION_WAIT_FOR_OUTPUT_DESCRIPTION.to_string())),
+            JsonSchema::switch(SwitchNeed::HostSet, Some(INTERACTION_WAIT_FOR_OUTPUT_DESCRIPTION.to_string())),
         ),
         (
             "session_id".to_string(),

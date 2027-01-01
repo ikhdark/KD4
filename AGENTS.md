@@ -10,7 +10,7 @@
 ## Repository constraints
 
 - Windows only; maintain only Windows build and run workflows.
-- KD4 and KDR features apply automatically when their conditions are met. No opt-ins; preserve explicit authorization and safety gates.
+- Opt-ins are forbidden. Behavior applies automatically when its conditions are met, never through a flag, option, setting or separate command. An argument may exist only for a choice that only the caller can make; `SwitchNeed` lists the accepted reasons. Keep explicit authorization and safety gates.
 - Do not add permanent tests to the repository, including inline Rust tests and test modules.
 - Run existing tests or other checks only when the active validation policy and task restrictions permit them.
 - Use compilation, builds, checks and existing tests as feedback, never as proof that a change works.

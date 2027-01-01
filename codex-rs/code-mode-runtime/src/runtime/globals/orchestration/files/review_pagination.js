@@ -1,7 +1,7 @@
 // Render the verified snapshot pair in native order, never the clipped preview.
 const ReviewView = Object.freeze({Context:"context", Changes:"changes"});
 const reviewRecovery = "; inspect original rows and review.readbacks";
-const moreReviewPages = "Use const {pages} = review_patch.pages(file,{remaining:true}); show these pages in order.";
+const moreReviewPages = "Use const {pages} = review_patch.pages(file); show these pages in order.";
 const missingReviewBody = "missing edit body" + reviewRecovery;
 
 function orderedReviewSections(file, view) {
@@ -163,16 +163,16 @@ function installReviewPagination(reviewBudget) {
   });
 
   Object.defineProperty(review_patch, "pages", {
-    value: function pages(file, {remaining = false} = {}) {
-      if (typeof remaining !== "boolean") throw new TypeError("review_patch.pages remaining must be boolean");
+    value: function pages(file) {
       const sections = review_patch.sections(file);
       const view = reviewPageView(file.changed);
-      if (remaining && file.next_page === undefined) return {view, pages:[]};
+      // The file itself already shows every change, so no page is outstanding.
+      if (file.next_page === undefined) return {view, pages:[], shown_in_file:true};
       // next_page is 0 or 1. Reuse the emitted prefix length without
       // creating a second page-zero string.
-      const skip = remaining && file.next_page === 1 ? file.change_page_0?.length : 0;
-      if (remaining && (file.next_page !== (skip ? 1 : 0) ||
-          (skip && typeof file.change_page_0 !== "string")))
+      const skip = file.next_page === 1 ? file.change_page_0?.length : 0;
+      if (file.next_page !== (skip ? 1 : 0) ||
+          (skip && typeof file.change_page_0 !== "string"))
         throw new Error("invalid review page continuation" + reviewRecovery);
       return {view, pages:Array.from(reviewPages(sections, reviewBudget, false, skip), part => part.page)};
     },

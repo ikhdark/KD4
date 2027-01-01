@@ -72,12 +72,12 @@ const SEARCH_FILES: &str = concat!(
     r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, result?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
     r#"Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`; match_count counts matching lines. "#,
     "A string is a regex unless fixed:true; an array of 1–64 literals shares one scan. ",
-    r#"Set one result: "files" (default), "count" (totals, no files), "lines" ({line,text} previews), "context" (source around hits), "enclosing" (also enclosing items), or "excerpts" for long lines. "#,
+    r#"Set one result for anything but {line,text} previews: "files" (paths only), "count" (totals, no files), "context" (source around hits), "enclosing" (also enclosing items), or "excerpts" for long lines. "#,
     "Previews use max_per_file (default 10), source uses context_lines (default 3). ",
     "Excerpts use match_context (1–1000 characters per side, default 80); check match_excerpts.omitted. ",
     "Never script this with a pattern like `/.{0,N}(?:a|b)/`, which retries every width at every character and can take a minute on a bundle; in a script match the terms alone and slice around `match.index`. ",
     "Check complete before treating a miss as absence. ",
-    "Paging and output flags (do not mix result with flags): `search_files` and `search_files_paging` under /workflows/source_evidence in ",
+    "Paging and every option: `search_files` and `search_files_paging` under /workflows/source_evidence in ",
 );
 const SEARCH_FILES_UNAVAILABLE: &str =
     "Native file search is unavailable. Use read_file search selectors for known files.";

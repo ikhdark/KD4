@@ -36,6 +36,22 @@ pub(super) async fn wait_for_dependencies(
     Ok(dependency_result(readiness))
 }
 
+/// Whether the caller's active attempt was given prerequisites.
+pub(super) async fn has_dependencies(
+    consumer: &WaitConsumer<'_>,
+    caller: Option<AgentTaskBinding>,
+) -> bool {
+    let Some(binding) = caller else {
+        return false;
+    };
+    consumer.coordinator.get_agent_task_authorization(binding.assignment_id).await
+        .is_ok_and(|task| {
+            task.current_attempt.attempt_id == binding.attempt_id
+                && task.current_attempt.state == AttemptState::Active
+                && !task.assignment.dependencies.is_empty()
+        })
+}
+
 /// The next change to a worker's own prerequisites, watched alongside its ordinary wait.
 /// No baseline is a change. A stale or unavailable watch drops out of the race; it cannot
 /// settle work, retarget it or fail progress.

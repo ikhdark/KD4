@@ -34,8 +34,7 @@ function installCommandCollection({
     return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
   };
   const decisionRequired = "command collection stopped; inspect error.evidence.terminal for the native error, shutdown status or pending_deferred_completions. Use the original owner's evidence; do not relaunch";
-  const misplacedCollectionOptions = "Pass expected_exit_code and recover_streams in the second argument to run_command, not in exec_command arguments";
-  const invalidStreamRecovery = "recover_streams must be a boolean";
+  const misplacedCollectionOptions = "Pass expected_exit_code in the second argument to run_command, not in exec_command arguments";
   const noStdinReplay = "Do not repeat finish_stdin, resend input or relaunch the command.";
   const resumeExisting = "Pass the matching live_operations entry's arguments unchanged to its tool; do not relaunch the command.";
   const retainWithoutReplay = "Retain the last observation and the failure; do not relaunch the command.";
@@ -137,12 +136,10 @@ function installCommandCollection({
     }
     return normalized;
   }
-  function collectionOptions({ expected_exit_code, recover_streams } = {}) {
-    if (recover_streams !== undefined && typeof recover_streams !== "boolean")
-      throw new TypeError(invalidStreamRecovery);
-    return { expectedCodes: expectedExitCodes(expected_exit_code), recover_streams };
+  function collectionOptions({ expected_exit_code } = {}) {
+    return { expectedCodes: expectedExitCodes(expected_exit_code) };
   }
-  async function collectCommand(initial, { expectedCodes, recover_streams } = {}, prior = [], launch) {
+  async function collectCommand(initial, { expectedCodes } = {}, prior = [], launch) {
       // Capture the host's steady clock for this observation chain. Wall-clock
       // corrections must not lengthen the budget or invalidate a live handle.
       const now = globalThis.__codex_monotonic_now;
@@ -153,8 +150,6 @@ function installCommandCollection({
       const observations = [];
       const streamParts = [[], []], streamEnds = [0, 0];
       let streamsExact = true;
-      const autoRecover = recover_streams === undefined && launch?.artifact_only_on_success !== true &&
-        launch?.quiet_on_success !== true;
       let observedStreamBytes = 0;
       let displayReduced = false;
       // The evidence budget counts the unique observation representation.
@@ -259,13 +254,13 @@ function installCommandCollection({
         // A resumed receipt can start beyond zero even when its delta is empty.
         // Only producer coordinates bound the missing prefix; display clipping
         // alone says nothing about the separate streams.
-        if (autoRecover && nativeIsArray(current?.stream_ranges) && current.stream_ranges.length === 2 &&
+        if (nativeIsArray(current?.stream_ranges) && current.stream_ranges.length === 2 &&
             arrayEvery(current.stream_ranges, range => Number.isSafeInteger(range?.end) && range.end >= 0))
           observedStreamBytes = current.stream_ranges[0].end + current.stream_ranges[1].end;
         if (closedCommand(current)) {
           if (current.completion_recovered === true ||
               (hasChunks && current.streams_complete === true && current.output_drained === true)) {
-            // Both live recover_streams and the retired ledger can return
+            // Both a live recovery and the retired ledger can return
             // whole streams. Replace earlier deltas only with exact ranges.
             if (current.output_drained === true && current.streams_complete === true && hasChunks &&
                 arrayEvery(["stdout", "stderr"], (field, index) =>
@@ -329,9 +324,6 @@ function installCommandCollection({
               : expectedCodes.includes(current.exit_code) && current.completion_recovered !== true &&
                 canCheckCommandExit(current);
             if (accepted) {
-              if (recover_streams && (current.status_only === true ||
-                  cancelled || current.output_drained !== true || evidence.streams_complete !== true))
-                reject("exact separate command streams are unavailable from the closed owner" + closedRecovery, evidence);
               if (retainedBytes > maxEvidenceBytes)
                 reject("command settled but its completed evidence exceeded the byte limit" + closedRecovery, evidence);
               evidence.ok = cleanCommandExit(current);
@@ -432,9 +424,9 @@ function installCommandCollection({
           // the first poll, even when the caller supplied a contiguous prefix.
           // Don't speculate for an uninterrupted launch.
           const resumed = launch === undefined && prior.length === 0 && observations.length === 1;
-          const recover = recover_streams || (autoRecover && caps.close_stdin === true &&
+          const recover = caps.close_stdin === true &&
             caps.shutdown == null && observedStreamBytes < maxEvidenceBytes - retainedBytes &&
-            ((!streamsExact && observedStreamBytes > 0) || resumed));
+            ((!streamsExact && observedStreamBytes > 0) || resumed);
           current = await processInteraction()({
             session_id: session,
             incarnation,
@@ -468,7 +460,7 @@ function installCommandCollection({
       const launch = { ...args };
       if (launch.pipe_stdin === true || launch.tty === true)
         throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
-      if (Object.hasOwn(launch, "expected_exit_code") || Object.hasOwn(launch, "recover_streams"))
+      if (Object.hasOwn(launch, "expected_exit_code"))
         throw new TypeError(misplacedCollectionOptions);
       // Validate and snapshot once, before the command can have effects.
       const collection = collectionOptions(options);
@@ -504,11 +496,11 @@ Object.defineProperty(globalThis, "run_commands", {
     // Index the bounded input, not a caller-supplied iterator. A missing
     // element is a rejected step, never a fulfilled hole.
     return Promise.allSettled(Array.from({length: count}, async (_, index) => {
-      const {expected_exit_code, recover_streams, ...launch} = steps[index] ?? {};
+      const {expected_exit_code, ...launch} = steps[index] ?? {};
       if (typeof launch.program !== "string" || !launch.program.trim() ||
           Object.hasOwn(launch, "cmd") || Object.hasOwn(launch, "script_body"))
         throw new TypeError(directStepRequired);
-      return globalThis.run_command(launch, {expected_exit_code, recover_streams});
+      return globalThis.run_command(launch, {expected_exit_code});
     }));
   },
 });

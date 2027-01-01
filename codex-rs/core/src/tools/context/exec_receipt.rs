@@ -10,7 +10,6 @@ use serde_json::Value as JsonValue;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolOutput;
-use crate::tools::context::exec_projection::QUIET_SUCCESS_SUMMARY;
 use crate::tools::context::failure_excerpt::validation_diagnostic_range;
 use crate::tools::context::windows_abnormal_exit_notice;
 
@@ -59,15 +58,12 @@ impl ExecCommandToolOutput {
                 .with_id("output_decoding_notice"),
             );
         }
-        let quiet_success = self.quiet_success_applied();
-        let displayed_output = if quiet_success { QUIET_SUCCESS_SUMMARY } else { raw_output };
         let mut output_fragment = ToolOutputProjectionFragment::new(
             ToolOutputProjectionFragmentKind::ContextualSpillableText,
-            displayed_output,
+            raw_output,
         )
         .with_id("output");
-        if !quiet_success
-            && self.process_id.is_none()
+        if self.process_id.is_none()
             && self.process_exited
             && let Some(exit_code) = self.exit_code
         {
@@ -93,7 +89,7 @@ impl ExecCommandToolOutput {
             // it applies the model budget exactly once. The process status is
             // already preserved below as essential inline metadata, and the
             // existing artifact ID lets the boundary reuse the raw artifact.
-            spillable_text: vec![displayed_output.replace("\r\n", "\n").into()],
+            spillable_text: vec![raw_output.replace("\r\n", "\n").into()],
             essential_inline: {
                 let mut metadata = serde_json::json!({
                 "chunk_id": &self.chunk_id,
@@ -122,18 +118,6 @@ impl ExecCommandToolOutput {
                 if let Some(success) = Self::reported_success(self.command_outcome(self.result_outcome())) {
                     metadata["success"] = success.into();
                 }
-                if quiet_success {
-                    metadata["quiet_success"] = true.into();
-                    metadata["retained_artifact_complete"] = true.into();
-                    metadata["output_reduced"] = raw_output_artifact_bytes.is_some_and(|bytes| bytes > 0).into();
-                    if let Some(selector) = self.missing_output_selector(
-                        raw_output, displayed_output, None, raw_output_artifact_bytes,
-                    ) {
-                        metadata["recovery"] = crate::tools::command_output_artifact::recovery_recipe(
-                            raw_output_artifact_id, [selector],
-                        );
-                    }
-                }
                 if let Some(receipt) = &self.environment_receipt {
                     metadata["environment_receipt"] = serde_json::json!(receipt);
                 }
@@ -149,7 +133,7 @@ impl ExecCommandToolOutput {
                 metadata
             },
             requested_limit: self.requested_model_output_tokens(),
-            predetermined_ranges: if deferred_summary || quiet_success {
+            predetermined_ranges: if deferred_summary {
                 Vec::new()
             } else {
                 predetermined_diagnostic_ranges(raw_output, self.diagnostic_class(raw_output))
@@ -180,10 +164,6 @@ impl ExecCommandToolOutput {
         }
         if let Some(success) = Self::reported_success(self.command_outcome(self.result_outcome())) {
             fields.insert("success".into(), success.into());
-        }
-        if self.quiet_success_applied() {
-            fields.insert("quiet_success".into(), true.into());
-            fields.insert("retained_artifact_complete".into(), true.into());
         }
         if let Some(code) = self.exit_code {
             fields.insert("exit_code".into(), code.into());

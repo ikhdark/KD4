@@ -11,9 +11,27 @@ use super::authority::HydratedAssignments;
 use super::authority::hydrate_wait_owner_assignments;
 use super::authority::wait_owner_is_settled;
 use super::consumer::WaitConsumer;
+use super::consumer::bound_attempt;
+use super::dependencies::has_dependencies;
 use super::open_wait::EndedWait;
 use super::open_wait::OpenWait;
 use super::progress::Progress;
+
+/// Whether anything but input can end this caller's wait: work it gave out, or prerequisites of its own.
+pub(super) async fn has_own_work(
+    open: &mut OpenWait<'_>,
+    consumer: &WaitConsumer<'_>,
+) -> Result<bool, EndedWait> {
+    let owners = read_owner_assignments(open, consumer, None).await?;
+    if !owners.tasks.is_empty()
+        || !owners.failures.is_empty()
+        || !consumer.coordinator.unavailable_descendants().is_empty()
+    {
+        return Ok(true);
+    }
+    let caller = bound_attempt(open.session, open.turn);
+    open.before_delivery(has_dependencies(consumer, caller), None).await
+}
 
 /// The owned assignments, once there is something in them to report, with the state revision they were read at.
 pub(super) async fn reportable_owners(

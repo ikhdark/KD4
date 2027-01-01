@@ -141,7 +141,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
         const {operation_id, outcome} = patch;
         const live = targets.filter(t => t.kind !== PatchChangeKind.Delete);
         const [reads, removals] = await Promise.allSettled([
-          live.length ? read_files(live.map(t => t.move_path ?? t.path), {full:true}) : [],
+          live.length ? read_files(live.map(t => t.move_path ?? t.path)) : [],
           absent.length ? verify_paths_absent(absent) : [],
         ]);
         evidence.observations = {reads, removals};

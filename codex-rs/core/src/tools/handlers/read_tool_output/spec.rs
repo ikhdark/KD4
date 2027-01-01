@@ -3,6 +3,7 @@
 use codex_tool_artifacts::ArtifactAccess;
 use codex_tool_artifacts::RetentionObservation;
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use std::collections::BTreeMap;
@@ -148,17 +149,13 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
         READ_TOOL_OUTPUT_SELECTORS_DESCRIPTION.to_string(),
     );
 
-    let flag = |value| JsonSchema {
-        enum_values: Some(vec![serde_json::json!(value)]),
-        ..JsonSchema::boolean(None)
-    };
     // Null has the same effect as omission for the decoder's Option fields.
-    let content = JsonSchema::object(BTreeMap::from([("audit_only".into(), flag(false))]), None, None);
+    let content = JsonSchema::object(BTreeMap::from([("audit_only".into(), JsonSchema::switch_value(false))]), None, None);
     let audit = JsonSchema::object(BTreeMap::from([
-        ("audit_only".into(), flag(true)),
+        ("audit_only".into(), JsonSchema::switch_value(true)),
         ("selectors".into(), JsonSchema::null(None)),
         ("max_bytes".into(), JsonSchema::null(None)),
-        ("cell_recovery".into(), flag(false)),
+        ("cell_recovery".into(), JsonSchema::switch_value(false)),
     ]), Some(vec!["audit_only".into()]), None);
 
     ToolSpec::Function(ResponsesApiTool {
@@ -172,13 +169,13 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
             BTreeMap::from([
                 ("artifact_id".to_string(), artifact_id),
                 ("source_thread_id".into(), JsonSchema::string(Some(READ_TOOL_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION.into())).allow_null()),
-                ("audit_only".to_string(), JsonSchema::boolean(Some(
+                ("audit_only".to_string(), JsonSchema::switch(SwitchNeed::Question, Some(
                     READ_TOOL_OUTPUT_AUDIT_ONLY_DESCRIPTION.into(),
                 ))),
                 ("selectors".to_string(), selectors.allow_null()),
                 ("max_bytes".to_string(), bounded_integer(1, usize::MAX as u64,
                     max_bytes_description()).allow_null()),
-                ("cell_recovery".to_string(), JsonSchema::boolean(Some(
+                ("cell_recovery".to_string(), JsonSchema::switch(SwitchNeed::HostSet, Some(
                     READ_TOOL_OUTPUT_CELL_RECOVERY_DESCRIPTION.to_string(),
                 ))),
             ]),

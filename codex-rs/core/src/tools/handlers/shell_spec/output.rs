@@ -16,7 +16,7 @@ const EXEC_OUTPUT_ERROR_DESCRIPTION: &str =
 const EXEC_OUTPUT_STREAM_BUDGET: &str =
     " Independent of display budget; both slices must fit 1 MiB.";
 const EXEC_OUTPUT_RETAINED_OUTPUT_DESCRIPTION: &str =
-    "Complete process-owned combined UTF-8 transcript with CRLF shown as LF. Supplied with recovered whole streams, or up to 4096 bytes when an empty terminal drain would otherwise require another read. Separate from output and per-pipe deltas; never append it to those streams. Incomplete, binary or quiet output keeps its existing recovery route.";
+    "Complete process-owned combined UTF-8 transcript with CRLF shown as LF. Supplied with recovered whole streams, or up to 4096 bytes when an empty terminal drain would otherwise require another read. Separate from output and per-pipe deltas; never append it to those streams. Incomplete or binary output keeps its existing recovery route.";
 const EXEC_OUTPUT_RETAINED_OUTPUT_COMPLETE_DESCRIPTION: &str =
     "True only with a closed, complete retained_output transcript; does not establish command success or durable artifact retention.";
 const EXEC_OUTPUT_STREAM_RANGES_DESCRIPTION: &str =
@@ -41,10 +41,6 @@ const EXEC_OUTPUT_OUTCOME_DESCRIPTION: &str =
     "Direct result with original exit code. Formatting check failures and partial paths are not successes; see mixed_search.missing_operands for identified gaps.";
 const EXEC_OUTPUT_MIXED_SEARCH_DESCRIPTION: &str =
     "Incomplete direct rg search (exit 2). first_positive_record identifies the reported path, source line if numbered, and 1-based stdout line. This is output-shape attribution, not executable verification. missing_operands binds Windows errors to zero-based effective args indexes and 1-based stderr lines. Output is partial evidence only, not success or absence.";
-const EXEC_OUTPUT_QUIET_SUCCESS_DESCRIPTION: &str =
-    "True only when explicitly requested quiet-on-success presentation was applied; terminal success and complete retained output are established.";
-const EXEC_OUTPUT_QUIET_ON_SUCCESS_APPLIED_DESCRIPTION: &str =
-    "Quiet presentation on a recovered completion receipt.";
 const EXEC_OUTPUT_DELIVERED_VIEW_BYTES_DESCRIPTION: &str =
     "Verbatim UTF-8 bytes in this receipt's output view after CRLF normalization, excluding generated notices. Not retained or cumulative bytes, or proof of model consumption. Absent when not established.";
 const EXEC_OUTPUT_RENDERED_VIEW_BYTES_DESCRIPTION: &str =
@@ -91,7 +87,7 @@ const EXEC_OUTPUT_COMPLETION_PROVENANCE_DESCRIPTION: &str =
 const EXEC_OUTPUT_DRAINED_DESCRIPTION: &str =
     "Observed reader closure, separate from process exit, complete capture, and output delivery; null when not retained.";
 const EXEC_OUTPUT_SUCCESS_DESCRIPTION: &str = concat!(
-    "Terminal command outcome when known, including ordinary, quiet and recovered receipts. ",
+    "Terminal command outcome when known, including ordinary and recovered receipts. ",
     "Absent or null means unresolved, not failure or success. ",
     "A confirmed search miss can succeed with exit 1. ",
     "Require exit_code 0 for a passing build."
@@ -252,11 +248,6 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "description": EXEC_OUTPUT_MIXED_SEARCH_DESCRIPTION,
                 "additionalProperties": true
             },
-            "quiet_success": {
-                "type": "boolean",
-                "description": EXEC_OUTPUT_QUIET_SUCCESS_DESCRIPTION
-            },
-            "quiet_on_success_applied": {"type":"boolean", "description":EXEC_OUTPUT_QUIET_ON_SUCCESS_APPLIED_DESCRIPTION},
             "output_complete": { "type": "boolean" },
             "output_reduced": { "type": "boolean" },
             "delivered_view_bytes": { "type": "integer", "minimum": 0, "description": EXEC_OUTPUT_DELIVERED_VIEW_BYTES_DESCRIPTION },
@@ -466,7 +457,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
     let source = &full["properties"];
     let mut fields = serde_json::Map::new();
     for name in [
-        "incarnation", "output_reference", "success", "quiet_success", "session_capabilities",
+        "incarnation", "output_reference", "success", "session_capabilities",
         "output", "exit_code", "stdout", "stderr", "streams_complete", "session_id",
         "continuation", "recovery", "execution_state", "process_exited", "error", "output_drained",
         "search_no_match", "outcome", "shutdown", "completion_recovered", "pending_deferred_completions",
@@ -481,7 +472,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
         }
         field["additionalProperties"] = true.into();
     }
-    for name in ["incarnation", "streams_complete", "quiet_success"] {
+    for name in ["incarnation", "streams_complete"] {
         if let Some(shape) = fields[name].as_object_mut() {
             shape.remove("description");
         }

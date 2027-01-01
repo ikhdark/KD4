@@ -14,9 +14,6 @@ use codex_utils_output_truncation::resolve_projected_output_limits;
 use super::ExecCommandToolOutput;
 use super::ToolOutput;
 
-pub(super) const QUIET_SUCCESS_SUMMARY: &str =
-    "Command completed successfully (exit code 0); output retained for recovery.";
-
 impl ExecCommandToolOutput {
     // A terminal poll can contain only the last chunk. Neither projection
     // may summarize previously delivered cumulative streams in that case.
@@ -124,23 +121,6 @@ impl ExecCommandToolOutput {
         raw_output: &str,
         limits: OutputLimitResolution,
     ) -> ProjectedModelOutput {
-        if self.quiet_success_applied() {
-            return ProjectedModelOutput {
-                displayed_source_bytes: Some(0),
-                represented_producer_bytes: Some(0),
-                text: if codex_utils_string::approx_token_count(QUIET_SUCCESS_SUMMARY) <= limits.applied_limit {
-                    QUIET_SUCCESS_SUMMARY.to_string()
-                } else {
-                    String::new()
-                },
-                reduced: self
-                    .raw_output_artifact
-                    .as_ref()
-                    .and_then(RawOutputArtifact::retained_bytes)
-                    .is_some_and(|bytes| bytes > 0),
-                omitted_lines: Vec::new(),
-            };
-        }
         let original_output = raw_output;
         let source_bytes = raw_output.len() as u64;
         // Recovery selectors address retained bytes, not normalized presentation.
@@ -277,7 +257,7 @@ impl ExecCommandToolOutput {
     /// A receipt with recovered whole streams still displays only its last
     /// chunk. It carries the transcript at any size, like the streams.
     pub(super) fn retained_terminal_output(&self, token_limit: usize) -> Option<String> {
-        if !self.process_exited || self.process_id.is_some() || self.quiet_success_applied() {
+        if !self.process_exited || self.process_id.is_some() {
             return None;
         }
         // The replay of a finished command has no display of its own.

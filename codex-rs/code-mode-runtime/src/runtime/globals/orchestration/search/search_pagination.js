@@ -301,10 +301,10 @@ const __codex_paginate_search = (search, {integer, capped, bytes}) => {
     if (options.context_lines !== undefined) integer(capped(options.context_lines, 20), 0, 20, "context_lines");
     const paged = options.page_size !== undefined || options.cursor !== undefined;
     if (result === undefined) {
-      // A limit on its own names its only applicable output. Never infer a
-      // shape for totals or a continuation, or override an explicit opt-out.
+      // A search is asked to show what matched. Never infer a shape for
+      // totals or a continuation, or override an explicit opt-out.
       if (!options.count_only && options.cursor === undefined) {
-        if (!paged && options.max_per_file !== undefined) options.lines ??= true;
+        options.lines ??= true;
         if (!options.match_context && options.lines !== false && options.context_lines !== undefined)
           options.hydrate ??= true;
       }

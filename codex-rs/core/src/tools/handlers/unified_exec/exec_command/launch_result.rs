@@ -31,7 +31,6 @@ pub(super) struct LaunchedCommand<'a> {
     pub(super) process_id: u32,
     pub(super) raw_output_artifact: RawOutputArtifact,
     pub(super) repair_notice: Option<String>,
-    pub(super) quiet_on_success: bool,
     pub(super) nested_search_window: bool,
 }
 

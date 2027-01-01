@@ -241,16 +241,7 @@
       }
       observations.push({same_as: 'terminal'});
       const display = {...item, observations};
-      // Hide only the unchanged collector aliases of a native quiet receipt.
-      // The script retains the original streams and can print them explicitly.
       const receipt = get(command.terminal);
-      if (receipt?.projected?.quiet_success === true && !receipt.root &&
-          same(command.terminal, receipt.original) && display.streams_complete === true &&
-          display.stdout === receipt.original.stdout && display.stderr === receipt.original.stderr) {
-        delete display.stdout;
-        delete display.stderr;
-        return display;
-      }
       // Only the projector renders the private retained_stdout layout. A
       // diagnostic can also be serialized directly, with a raw terminal.
       const projected = receipt?.projected;

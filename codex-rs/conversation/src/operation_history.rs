@@ -184,7 +184,7 @@ impl OperationAttempt {
         };
         let direct = args.contains_key("program");
         args.retain(|name, value| match name.as_str() {
-            "yield_time_ms" | "max_output_tokens" | "quiet_on_success" | "artifact_only_on_success" => false,
+            "yield_time_ms" | "max_output_tokens" => false,
             "tty" | "pipe_stdin" => value.as_bool() != Some(false),
             "login" if direct => value.as_bool() != Some(false),
             "env" => !value.as_object().is_some_and(serde_json::Map::is_empty),

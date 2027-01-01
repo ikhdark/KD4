@@ -12,12 +12,11 @@ use super::ListedAgentStatus;
 use super::super::*;
 
 // Bound repeated report bodies while keeping membership and structural status inline.
-const INLINE_AGENT_REPORT_BUDGET_BYTES: usize = 32 * 1024;
 
 const FULL_ERROR_LOCATION: &str = "Full error in completed_report_recovery";
 const FULL_MESSAGE_LOCATION: &str = "Full message in completed_report_recovery";
 
-/// A status check shows failure texts up to this length. Longer ones are
+/// The list shows failure texts up to this length. Longer ones are
 /// shortened to the excerpt, which names the claim and its first finding.
 const INLINE_FAILURE_CHARS: usize = 200;
 const FAILURE_EXCERPT_CHARS: usize = 150;
@@ -41,24 +40,12 @@ fn shortened_failure(status: &AgentStatus) -> Option<AgentStatus> {
 }
 
 impl ListAgentsResult {
-    pub(super) fn reports_exceed_inline_budget(&self) -> bool {
-        let mut budget = ReportBudget(INLINE_AGENT_REPORT_BUDGET_BYTES);
-        self.agents.iter().any(|agent| {
-            let status = &agent.agent_status;
-            (status.has_failure_report() || status.has_completed_report()) && !budget.charge(status)
-        })
-    }
-
-    /// The reports that `omit_reports` with the same view takes out of the list.
-    pub(super) fn report_sources(&self, status_only: bool) -> Vec<ReportSource<'_>> {
+    /// The reports that `omit_reports` takes out of the list.
+    pub(super) fn report_sources(&self) -> Vec<ReportSource<'_>> {
         self.agents.iter().filter_map(|agent| {
             let status = &agent.agent_status;
-            let failure = if status_only {
-                status.full().is_some_and(|status| shortened_failure(status).is_some())
-            } else {
-                status.has_failure_report()
-            };
-            if status.has_completed_report() || failure {
+            let long_failure = status.full().is_some_and(|status| shortened_failure(status).is_some());
+            if status.has_completed_report() || long_failure {
                 return Some(ReportSource {
                     name: agent.agent_name.as_str(),
                     status: status.full()?,
@@ -69,27 +56,18 @@ impl ListAgentsResult {
         }).collect()
     }
 
-    pub(super) fn omit_reports(&mut self, status_only: bool) {
+    pub(super) fn omit_reports(&mut self) {
         for agent in &mut self.agents {
             // Keep the exact failure/stop classification; only the report text
             // moves to immutable recovery. Never invent a surfaced value.
             agent.agent_status = match agent.agent_status.full().map(Arc::as_ref) {
                 Some(AgentStatus::Completed(_)) => ListedAgentStatus::StatusOnly(CompletedAgentStatus::Completed),
                 Some(AgentStatus::CompletedWithSurface { .. }) => ListedAgentStatus::StatusOnly(CompletedAgentStatus::CompletedWithSurface),
-                Some(status) if status_only => match shortened_failure(status) {
+                Some(status) => match shortened_failure(status) {
                     Some(short) => ListedAgentStatus::Full(Arc::new(short)),
                     None => continue,
                 },
-                Some(AgentStatus::Errored(_)) => {
-                    ListedAgentStatus::Full(Arc::new(AgentStatus::Errored(FULL_ERROR_LOCATION.into())))
-                }
-                Some(AgentStatus::Stopped { stop_cause, .. }) => {
-                    ListedAgentStatus::Full(Arc::new(AgentStatus::Stopped {
-                        last_agent_message: None,
-                        stop_cause: *stop_cause,
-                    }))
-                }
-                _ => continue,
+                None => continue,
             };
         }
     }

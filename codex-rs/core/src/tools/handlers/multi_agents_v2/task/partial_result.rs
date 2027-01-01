@@ -20,7 +20,7 @@ const PUBLISH_PARTIAL_RESULT: &str = "Publish immutable, versioned PROVISIONAL e
     For a patch that could not land, a locator is enough: your thread ID, the artifact_id and its byte range, which root can open. \
     Source declarations are not host-verified acquisition or freshness proof. \
     The full result JSON is limited to 64 KiB. \
-    Publishing alone notifies the root only while it waits without targets. If you then wait with mailbox_only and the root has not read your latest publication, \
+    Publishing alone notifies the root only while it waits without targets. If you then wait for a message and the root has not read your latest publication, \
     its next request names you, the summary and the call that reads it, once per publication. So put what you need from the root in result.summary. \
     A publication is not an accepted deliverable, a sealed receipt or terminal completion. \
     The root retrieves it through agent_task/partial_result and independently evaluates it; \

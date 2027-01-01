@@ -87,7 +87,7 @@ pub(super) async fn analyze_launch(
         issue.into_pre_launch_error(message)
     })?;
     let repair_notice = {
-        let mut notices: Vec<_> = args.argument_notices(nested).collect();
+        let mut notices: Vec<_> = args.argument_notices().collect();
         notices.extend(preflight.model_notice());
         (!notices.is_empty()).then(|| notices.join("\n"))
     };

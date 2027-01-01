@@ -49,7 +49,7 @@ pub(super) fn retained_output() -> serde_json::Value {
             "The original UUID selects mixed bytes. Append :stdout or :stderr to select just one indexed pipe; all ranges, continuations and hashes then refer to that pipe. Legacy or PTY logs may have only mixed output. ",
             "For a single search combine initial.results[0].value.hydrated_ranges with exact missing context in pages[].results by canonical byte range. Match pagination is separate: check search_exhausted and the search continuation. ",
             "r.recovery.arguments gives advertised ranges; a preview or fallback may overlap prior output or omit other gaps. ",
-            "Request artifact_only_on_success:true only to receive a retained receipt instead of consuming inline streams. An oversized cell reports result_retained:true and outcome.recovery."
+            "An oversized cell reports result_retained:true and outcome.recovery."
         ),
         "recover_output": RECOVER_OUTPUT,
         "native": {"read_tool_output": ["arguments", "structured", "selection_receipt"]},

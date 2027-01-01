@@ -16,9 +16,6 @@ fn yield_time_adjusted(yield_time_ms: impl std::fmt::Display) -> String {
     format!("Adjusted `yield_time_ms` to {yield_time_ms}.")
 }
 
-const ARTIFACT_ONLY_NEEDS_CODE_MODE: &str =
-    "Ignored `artifact_only_on_success`; it applies only to exec_command calls from Code Mode.";
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawExecCommandArgs")]
 pub(crate) struct ExecCommandArgs {
@@ -35,11 +32,8 @@ pub(crate) struct ExecCommandArgs {
     pub(super) runtime_timeout_ms: Option<std::num::NonZeroU32>,
     pub(super) stall_timeout_requested: bool,
     pub(super) max_output_tokens: Option<usize>,
-    pub(super) quiet_on_success: bool,
     pub(super) justification: Option<String>,
     pub(super) prefix_rule: Option<Vec<String>>,
-    /// The nested result projector reads this from the original payload.
-    artifact_only_requested: bool,
     argument_repairs: Vec<String>,
 }
 
@@ -69,13 +63,9 @@ struct RawExecCommandArgs {
     #[serde(default)]
     max_output_tokens: Option<usize>,
     #[serde(default)]
-    quiet_on_success: bool,
-    #[serde(default)]
     justification: Option<String>,
     #[serde(default)]
     prefix_rule: Option<Vec<String>>,
-    #[serde(default)]
-    artifact_only_on_success: Option<bool>,
     #[serde(default)]
     stall_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -179,21 +169,16 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             stall_timeout_requested: raw.stall_timeout_ms.is_some(),
             runtime_timeout_ms: raw.runtime_timeout_ms,
             max_output_tokens: raw.max_output_tokens,
-            quiet_on_success: raw.quiet_on_success,
             justification: raw.justification,
             prefix_rule: raw.prefix_rule,
-            artifact_only_requested: raw.artifact_only_on_success.is_some(),
             argument_repairs,
         })
     }
 }
 
 impl ExecCommandArgs {
-    pub(super) fn argument_notices(&self, nested: bool) -> impl Iterator<Item = String> + '_ {
-        (self.artifact_only_requested && !nested)
-            .then(|| ARTIFACT_ONLY_NEEDS_CODE_MODE.to_string())
-            .into_iter()
-            .chain(self.argument_repairs.iter().cloned())
+    pub(super) fn argument_notices(&self) -> impl Iterator<Item = String> + '_ {
+        self.argument_repairs.iter().cloned()
     }
 
     pub(crate) fn command_invocation(&self) -> &CommandInvocation {

@@ -1,4 +1,4 @@
-//! Owns command capture, recovery selectors and eligibility for quiet presentation.
+//! Owns command capture and recovery selectors.
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use codex_tools::ToolOutputOutcome;
@@ -44,28 +44,6 @@ impl ExecCommandToolOutput {
         self.stream_ranges = None;
         self.stream_chunks = None;
         self.original_token_count = Some(0);
-    }
-
-    fn quiet_success_candidate(&self) -> bool {
-        self.quiet_on_success
-            && self.collected_command_passed() == Some(true)
-            && self.process_output.as_ref().is_some_and(|snapshot| snapshot.output_closed)
-    }
-
-    pub(super) fn quiet_success_applied(&self) -> bool {
-        self.quiet_success_candidate()
-            && self.raw_output_artifact.as_ref().is_some_and(|artifact| {
-                // The command log owns the whole process. A separately saved
-                // poll is not a substitute for its closed, exact snapshot.
-                artifact.capture_finalized_complete()
-                    && !artifact.retention_limit_hit()
-                    && (artifact.is_plain_command_log()
-                        || self.process_output.as_ref().is_some_and(|snapshot| {
-                            snapshot.streams_are_exact
-                                && snapshot.aggregated_output_is_exact
-                                && artifact.retained_bytes() == Some(snapshot.aggregated_output.len() as u64)
-                        }))
-            })
     }
 
     pub(super) fn missing_output_selectors(
@@ -130,10 +108,6 @@ impl ExecCommandToolOutput {
         artifact_bytes: Option<u64>,
     ) -> Option<JsonValue> {
         let retained = artifact_bytes?;
-        if self.quiet_success_applied() {
-            return (retained > 0)
-                .then(|| serde_json::json!({"kind":"bytes", "start":0, "end":retained}));
-        }
         let source = std::str::from_utf8(&self.raw_output).ok();
         let Some(artifact) = self.raw_output_artifact.as_ref().filter(|a| a.is_plain_command_log()) else {
             let bound = self
@@ -263,7 +237,7 @@ impl ExecCommandToolOutput {
         if self.process_id.is_some() {
             self.raw_output_artifact.get_or_insert_with(|| RawOutputArtifact::pending(codex_home, thread_id));
         }
-        if (failed_terminal || self.quiet_success_candidate())
+        if failed_terminal
             && self
                 .raw_output_artifact
                 .as_ref()
@@ -274,7 +248,6 @@ impl ExecCommandToolOutput {
             // A terminal poll may have no new bytes. Retain the complete owning
             // snapshot, not just that poll's suffix, before hiding any output.
             if let Some(snapshot) = &self.process_output
-                && (failed_terminal || snapshot.streams_are_exact)
                 && snapshot.aggregated_output_is_exact
                 && snapshot.output_closed
             {

@@ -40,7 +40,6 @@ pub(super) fn process_response(
         wall_time,
         truncation_policy,
         max_output_tokens,
-        quiet_on_success: false,
         exit_code,
         process_exited,
         search_no_match: classified_search && exit_code == Some(1) && process.search_missed(),

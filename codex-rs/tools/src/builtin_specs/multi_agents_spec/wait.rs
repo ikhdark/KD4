@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use crate::JsonSchema;
+use crate::SwitchNeed;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
 use crate::builtin_specs::multi_agents_spec::AgentAcceptance;
@@ -13,7 +14,7 @@ use crate::builtin_specs::multi_agents_spec::output::report_recovery_arguments;
 use serde_json::Value;
 
 const WAIT_AGENT: &str = concat!(
-    "Wait in this turn. Without targets it returns on worker progress or new input, or at once when the owned assignments have settled. ",
+    "Wait in this turn. Without targets it returns on worker progress or new input, or at once when the owned assignments have settled; if you own no assignments, only on new input. ",
     "Process new input first; its content arrives with your next request. ",
     "Empty typed_deltas alone is no reason to wait again. ",
     "If an earlier wait result was lost, follow previous_delivery.recovery unchanged.\n",
@@ -46,8 +47,6 @@ const WAIT_CONTINUATION: &str =
     "Pass completion.continuation unchanged to wait for the remaining exact attempts in the same mode. Only timeout_ms may be set for the resumed wait.";
 const WAIT_COMPLETION_MODE: &str =
     "Requires targets. Default any returns one terminal producer; ready returns terminal producers found in the first productive scan; all waits for every selected producer.";
-const WAIT_MAILBOX_ONLY: &str =
-    "Default false. True waits only for mailbox, deferred-result or new user input; no task-state scan or maintenance nudge.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,10 +127,6 @@ fn wait_agent_tool_parameters_v2(worker: bool) -> JsonSchema {
             JsonSchema::string_enum(CompletionMode::ALL.map(|mode| json!(mode)).into(), Some(WAIT_COMPLETION_MODE.into())),
         ),
         (
-            "mailbox_only".to_string(),
-            JsonSchema::boolean(Some(WAIT_MAILBOX_ONLY.to_string())),
-        ),
-        (
             "timeout_ms".to_string(),
             JsonSchema {
                 minimum: Some(MIN_WAIT_TIMEOUT_MS.into()),
@@ -144,7 +139,7 @@ fn wait_agent_tool_parameters_v2(worker: bool) -> JsonSchema {
         properties.extend([
             (
                 "dependencies_only".to_string(),
-                JsonSchema::boolean(Some(WAIT_DEPENDENCIES.into())),
+                JsonSchema::switch(SwitchNeed::Question, Some(WAIT_DEPENDENCIES.into())),
             ),
             (
                 "dependency_cursor".to_string(),
@@ -155,10 +150,6 @@ fn wait_agent_tool_parameters_v2(worker: bool) -> JsonSchema {
 
     // The outer object owns field types and descriptions. Closed branches constrain
     // just the combinations, including explicit false flags accepted by WaitArgs.
-    let flag = |value| JsonSchema {
-        enum_values: Some(vec![json!(value)]),
-        ..JsonSchema::boolean(None)
-    };
     let mode = |required: Option<&str>, fields: &[(&str, JsonSchema)]| {
         let mut fields = fields
             .iter()
@@ -166,28 +157,24 @@ fn wait_agent_tool_parameters_v2(worker: bool) -> JsonSchema {
             .collect::<BTreeMap<_, _>>();
         fields.insert("timeout_ms".into(), JsonSchema::default());
         if worker && required != Some("dependencies_only") {
-            fields.insert("dependencies_only".into(), flag(false));
+            fields.insert("dependencies_only".into(), JsonSchema::switch_value(false));
         }
         JsonSchema::object(fields, required.map(|field| vec![field.into()]), Some(false.into()))
     };
     let mut modes = vec![
-        // Progress and mailbox-only waits have the same accepted field shape.
-        mode(None, &[("mailbox_only", JsonSchema::default())]),
+        mode(None, &[]),
         mode(Some("targets"), &[
             ("targets", JsonSchema::default()),
             ("completion_mode", JsonSchema::default()),
-            ("mailbox_only", flag(false)),
         ]),
         mode(Some("continuation"), &[
             ("continuation", JsonSchema::default()),
-            ("mailbox_only", flag(false)),
         ]),
     ];
     if worker {
         modes.push(mode(Some("dependencies_only"), &[
-            ("dependencies_only", flag(true)),
+            ("dependencies_only", JsonSchema::switch_value(true)),
             ("dependency_cursor", JsonSchema::default()),
-            ("mailbox_only", flag(false)),
         ]));
     }
     JsonSchema {

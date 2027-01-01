@@ -103,7 +103,7 @@ fn text(description: &str) -> JsonSchema {
 }
 
 fn flag(description: &str) -> JsonSchema {
-    JsonSchema::boolean(Some(description.into()))
+    JsonSchema::switch(codex_tools::SwitchNeed::Scope, Some(description.into()))
 }
 
 fn count(minimum: u64, description: &str) -> JsonSchema {

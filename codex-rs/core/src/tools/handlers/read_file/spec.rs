@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use codex_code_mode::RAW_BYTE_RANGES_OPENING;
 use codex_tool_artifacts::source::ranges::ByteEncoding;
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 
@@ -39,7 +40,7 @@ const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str = concat!(
 const READ_FILE_FULL_SNAPSHOT_DESCRIPTION: &str = concat!(
     "Code Mode only, without selectors: use the bounded script payload for the first snapshot page. ",
     "Pass recovery.arguments to tools.read_tool_output for a retained remainder when provided. ",
-    "For whole files, prefer read_files(paths, {full:true}) and check each row's file_complete.",
+    "Set by read_files(paths), which returns whole files: call that and check each row's file_complete.",
 );
 const RESUME_FILTER_PARENT_CELL_ID_DESCRIPTION: &str = "Exact originating Code Mode cell identity.";
 const RESUME_FILTER_CALL_ID_DESCRIPTION: &str =
@@ -241,7 +242,7 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
             ("revision".to_string(), JsonSchema::string(Some(READ_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_file_revision".to_string(), JsonSchema::string(Some(READ_FILE_IF_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some(READ_FILE_IF_SOURCE_HASH_DESCRIPTION.to_string())) }.allow_null()),
-            ("full_snapshot".to_string(), JsonSchema::boolean(Some(READ_FILE_FULL_SNAPSHOT_DESCRIPTION.into()))),
+            ("full_snapshot".to_string(), JsonSchema::switch(SwitchNeed::HostSet, Some(READ_FILE_FULL_SNAPSHOT_DESCRIPTION.into()))),
             ("resume_filter".to_string(), JsonSchema::object(BTreeMap::from([
                 ("parent_cell_id".into(), JsonSchema::string(Some(RESUME_FILTER_PARENT_CELL_ID_DESCRIPTION.into()))),
                 ("call_id".into(), JsonSchema::string(Some(RESUME_FILTER_CALL_ID_DESCRIPTION.into()))),
@@ -251,7 +252,7 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 ]), Some(vec!["rollout_item_index".into(), "sha256".into()]), Some(false.into()))),
                 ("artifact_id".into(), JsonSchema::string(Some(RESUME_FILTER_ARTIFACT_ID_DESCRIPTION.into()))),
                 ("session_id".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(u64::from(u32::MAX).into()), ..JsonSchema::integer(Some(RESUME_FILTER_SESSION_ID_DESCRIPTION.into())) }),
-                ("unresolved_only".into(), JsonSchema::boolean(Some(RESUME_FILTER_UNRESOLVED_ONLY_DESCRIPTION.into()))),
+                ("unresolved_only".into(), JsonSchema::switch(SwitchNeed::Scope, Some(RESUME_FILTER_UNRESOLVED_ONLY_DESCRIPTION.into()))),
             ]), None, Some(false.into())).allow_null()),
             ("selectors".to_string(), selectors.allow_null()),
         ]), Some(vec!["path".to_string()]), Some(false.into())),

@@ -152,20 +152,19 @@ impl Handler {
             task_text_recovery: None,
             completed_report_recovery: None,
         };
-        if args.status_only || result.reports_exceed_inline_budget() {
-            let reports = result.report_sources(args.status_only);
-            if !reports.is_empty() {
-                match retain_agent_reports(&session, call_id, &reports).await {
-                    Ok(recovery) => {
-                        result.omit_reports(args.status_only);
-                        result.completed_report_recovery = Some(recovery);
-                    }
-                    Err(error) => {
-                        // An unprotected or incomplete recovery must not hide
-                        // the producer's only complete report.
-                        result.task_text_recovery =
-                            Some(format!("{REPORTS_REMAIN_INLINE}: {error}"));
-                    }
+        // Finished reports were delivered as messages, so the list only names them and shortens long failures.
+        let reports = result.report_sources();
+        if !reports.is_empty() {
+            match retain_agent_reports(&session, call_id, &reports).await {
+                Ok(recovery) => {
+                    result.omit_reports();
+                    result.completed_report_recovery = Some(recovery);
+                }
+                Err(error) => {
+                    // An unprotected or incomplete recovery must not hide
+                    // the producer's only complete report.
+                    result.task_text_recovery =
+                        Some(format!("{REPORTS_REMAIN_INLINE}: {error}"));
                 }
             }
         }
@@ -188,10 +187,6 @@ impl CoreToolRuntime for Handler {
 #[serde(deny_unknown_fields)]
 struct ListAgentsArgs {
     path_prefix: Option<String>,
-    #[serde(default)]
-    compact: bool,
-    #[serde(default)]
-    status_only: bool,
     since_revision: Option<String>,
 }
 
@@ -236,10 +231,6 @@ impl ListedAgentStatus {
     fn has_completed_report(&self) -> bool {
         matches!(self.full().map(Arc::as_ref), Some(AgentStatus::Completed(_) | AgentStatus::CompletedWithSurface { .. }))
     }
-
-    fn has_failure_report(&self) -> bool {
-        matches!(self.full().map(Arc::as_ref), Some(AgentStatus::Errored(_) | AgentStatus::Stopped { .. }))
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -259,20 +250,16 @@ pub(crate) struct ListAgentsResult {
 impl ListAgentsResult {
     fn apply_view(&mut self, args: &ListAgentsArgs, root: &str) -> Result<(), FunctionCallError> {
         use sha2::Digest;
-        if args.compact || args.status_only {
-            for agent in &mut self.agents {
-                agent.last_task_message = None;
-            }
+        for agent in &mut self.agents {
+            agent.last_task_message = None;
         }
-        if args.status_only {
-            self.typed_tasks.iter_mut().for_each(status_view::reduce);
-        }
+        self.typed_tasks.iter_mut().for_each(status_view::reduce);
         // Hash only the delivered view. Omitted report bytes have their own
         // canonical recovery identity, which is returned even on unchanged
         // views. Retention failures leave full reports inline and therefore
         // still invalidate this fingerprint. This is never a freshness witness.
         let bytes = serde_json::to_vec(&json!([
-            root, args.path_prefix, args.compact, args.status_only, self.agents, self.typed_tasks,
+            root, args.path_prefix, self.agents, self.typed_tasks,
             self.unresolved_descendants, self.task_text_recovery, self.queued_workers,
         ]))
         .map_err(|error| FunctionCallError::RespondToModel(format!("agent_team/list: snapshot serialization failed: {error}")))?;

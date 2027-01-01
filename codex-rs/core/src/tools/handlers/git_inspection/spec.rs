@@ -10,6 +10,7 @@ use codex_git_utils::MAX_INSPECTION_ENTRIES;
 use codex_git_utils::MAX_PATCH_BYTES;
 use codex_git_utils::PatchEncoding;
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::json;
@@ -83,8 +84,8 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
         }),
         ("max_patch_bytes".into(), bounded(0, MAX_PATCH_BYTES, max_patch_bytes_description(DEFAULT_DIFF_PATCH_BYTES))),
         ("max_files".into(), bounded(1, MAX_INSPECTION_ENTRIES, max_files_description(DEFAULT_DIFF_FILES))),
-        ("use_merge_base".into(), JsonSchema::boolean(Some(GIT_DIFF_USE_MERGE_BASE_DESCRIPTION.into()))),
-        ("select_after_renames".into(), JsonSchema::boolean(Some(GIT_DIFF_SELECT_AFTER_RENAMES_DESCRIPTION.into()))),
+        ("use_merge_base".into(), JsonSchema::switch(SwitchNeed::Scope, Some(GIT_DIFF_USE_MERGE_BASE_DESCRIPTION.into()))),
+        ("select_after_renames".into(), JsonSchema::switch(SwitchNeed::Scope, Some(GIT_DIFF_SELECT_AFTER_RENAMES_DESCRIPTION.into()))),
         ("source_ranges".into(), JsonSchema::object(BTreeMap::from([
             ("context_lines".into(), bounded(0, 100, GIT_DIFF_CONTEXT_LINES_DESCRIPTION.into())),
             ("max_bytes".into(), bounded(0, MAX_PATCH_BYTES, GIT_DIFF_SOURCE_RANGE_MAX_BYTES_DESCRIPTION.into())),

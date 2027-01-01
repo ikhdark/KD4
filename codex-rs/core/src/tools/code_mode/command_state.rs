@@ -87,8 +87,6 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "outcome",
         "mixed_search",
         "success",
-        "quiet_success",
-        "quiet_on_success_applied",
         "pending_deferred_completions",
         "output_complete",
         "output_reduced",

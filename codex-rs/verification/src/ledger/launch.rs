@@ -33,10 +33,6 @@ struct CaseRequest {
     _wait: Option<u64>,
     #[serde(rename = "max_output_tokens")]
     _display_limit: Option<usize>,
-    #[serde(rename = "quiet_on_success")]
-    _quiet: Option<bool>,
-    #[serde(rename = "artifact_only_on_success")]
-    _artifact: Option<bool>,
 }
 
 pub(super) struct ExpectedLaunch {

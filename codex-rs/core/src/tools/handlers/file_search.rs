@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use codex_code_mode::command_outcome::ExecutionState;
-use codex_tools::{JsonSchema, JsonToolOutput, ResponsesApiTool, ToolName, ToolSpec};
+use codex_tools::{JsonSchema, JsonToolOutput, ResponsesApiTool, SwitchNeed, ToolName, ToolSpec};
 use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
 use codex_utils_pty::environment_receipt::SearchRoot;
 use serde_json::json;
@@ -118,13 +118,13 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             ("paths".into(), JsonSchema { min_items: Some(1), ..strings() }),
             ("patterns".into(), JsonSchema { max_items: Some(64), ..strings() }),
             ("globs".into(), strings()),
-            ("count_stats".into(), JsonSchema::boolean(Some(
+            ("count_stats".into(), JsonSchema::switch(SwitchNeed::HostSet, Some(
                 FILE_SEARCH_COUNT_STATS_DESCRIPTION.into(),
             ))),
-            ("project_matches".into(), JsonSchema::boolean(Some(
+            ("project_matches".into(), JsonSchema::switch(SwitchNeed::HostSet, Some(
                 FILE_SEARCH_PROJECTION_DESCRIPTION.into(),
             ))),
-            ("preview_matches".into(), JsonSchema::boolean(Some(
+            ("preview_matches".into(), JsonSchema::switch(SwitchNeed::HostSet, Some(
                 FILE_SEARCH_PREVIEW_DESCRIPTION.into(),
             ))),
             ("max_count".into(), JsonSchema {
@@ -142,7 +142,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             "inventory",
             "json",
         ] {
-            properties.insert(name.into(), JsonSchema::boolean(None));
+            properties.insert(name.into(), JsonSchema::switch(SwitchNeed::HostSet, None));
         }
         ToolSpec::Function(ResponsesApiTool {
             name: "file_search".into(),

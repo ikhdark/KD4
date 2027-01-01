@@ -60,7 +60,7 @@ const KEEP_SERVER: &str = concat!(
 );
 const RUN_COMMANDS: &str = concat!(
     "await run_commands(steps) runs 1–4 independent noninteractive programs concurrently, once per step. ",
-    "Each step takes exec_command fields (program, optional args, no cmd or script_body) plus optional expected_exit_code and recover_streams. ",
+    "Each step takes exec_command fields (program, optional args, no cmd or script_body) plus optional expected_exit_code. ",
     "Returns Promise.allSettled rows in input order. Check each value.ok and terminal outcome; a fulfilled probe need not be successful. ",
     "A rejected row retains the original reason, including any evidence and live handles. Never retry the batch. ",
     "Keep dependent steps separate and check the prerequisite before launching the next.",
@@ -103,11 +103,7 @@ const COMMAND_BOUNDARY: &str = concat!(
     "For an authorized hard limit, set runtime_timeout_ms on launch; inspect error and shutdown for confirmation, not exit code 124. ",
     "Resume the owned handle; readiness and exit observation are not collected success. ",
     "Collection requests the same owner's exact UTF-8 streams on resumption or a known gap if the observed bytes still fit. ",
-    "run_command skips this automatic request for quiet_on_success or artifact_only_on_success launches. ",
-    "quiet_on_success:true reduces only the display; quiet_success:true keeps recovery and any exact streams. ",
-    "artifact_only_on_success:true separately requests omission of inline streams. ",
-    "Check streams_complete. ",
-    "To require exact streams after a bounded stop use await_command(error.evidence.terminal, {recover_streams:true}); false keeps ordinary deltas. ",
+    "Check streams_complete; await_command(error.evidence.terminal) repeats the request after a bounded stop. ",
     "A retired owner may return exact streams from its command ledger without a fresh execution. ",
     "On indexed logs, append :stdout or :stderr to raw_output_artifact_id for read_tool_output; legacy mixed logs cannot separate streams.",
 );
@@ -123,7 +119,7 @@ pub(super) fn processes() -> serde_json::Value {
         "compare_designs": COMPARE_DESIGNS,
         "launch": "exec_command returns nonzero exits as receipts, which the host reports even when unprinted; dispatch or deadline errors can reject. success is optional: do not require success === true, but an explicit false is not success. To accept parsed output as a successful result require exit_code === 0 and complete expected records; streams_complete authenticates neither. retained_output, when present, is the whole transcript, not another delta. session_id can remain after process exit while output is unread; readiness, status and grouped waits do not collect output. For one manual observation use tools.manage_process({operation:'interact', arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:''}}).",
         "run_command": concat!(
-            "await run_command(execArgs, options?) launches one noninteractive command (no pipe_stdin or tty) and collects it; options are those of await_command. await await_command(r, {expected_exit_code?, recover_streams?}) collects a receipt from exec_command or manage_process. Pass r unchanged, not a reconstruction. A finished command returns at once. ",
+            "await run_command(execArgs, options?) launches one noninteractive command (no pipe_stdin or tty) and collects it; options are those of await_command. await await_command(r, {expected_exit_code?}) collects a receipt from exec_command or manage_process. Pass r unchanged, not a reconstruction. A finished command returns at once. ",
             "Both return {terminal,observations,exit_code,ok,success,output}, with stdout, stderr and streams_complete when exact. Unattended non-TTY commands with closed input continue across 300-second windows for up to 1 hour, or until 20 minutes pass without output; other commands get 300 seconds. ",
             "4 MiB bounds the evidence, not the display. output is the whole transcript when terminal.retained_output_complete is true, otherwise the observed display text; output_reduced:true means a part of it was reduced, so never parse it as JSON or JSONL."
         ),

@@ -189,7 +189,7 @@ impl ExecCommandHandler {
         let safety_command = resolved_command.safety_command;
         let ExecCommandArgs {
             tty, pipe_stdin, stall_timeout_ms, runtime_timeout_ms, kept_server,
-            quiet_on_success, justification, prefix_rule, ..
+            justification, prefix_rule, ..
         } = args;
         // Carry only an in-memory target through launch. The output task
         // materializes durable storage only after output exceeds the inline
@@ -330,7 +330,6 @@ impl ExecCommandHandler {
                 process_id,
                 raw_output_artifact,
                 repair_notice,
-                quiet_on_success,
                 nested_search_window,
             },
             exec_result,

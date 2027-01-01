@@ -20,27 +20,11 @@ pub(in crate::tools::handlers::unified_exec::write_stdin) fn completed_process_o
     let retained_size = result["raw_output_artifact_bytes"].as_u64();
     let artifact_id = result["raw_output_artifact_id"].as_str().map(str::to_owned);
     if let (Some(bytes), Some(artifact_id)) = (retained_size, artifact_id) {
-        let reference = &result["output_reference"];
-        let quiet = args.quiet_on_success
-            && success == Some(true)
-            && facts.validation_passed() == Some(true)
-            && facts.drained == Some(true)
-            && result["retained_artifact_complete"] == true
-            && codex_code_mode::available_capture(reference)
-            && reference["artifact_id"] == artifact_id
-            && reference["retained_bytes"] == bytes;
-        if quiet {
-            result["quiet_on_success_applied"] = true.into();
-        }
         if bytes > 0 {
-            let end = if quiet {
-                bytes
-            } else {
-                args.max_output_tokens.filter(|tokens| *tokens > 0)
-                    .map(|tokens| (tokens as u64).saturating_mul(4))
-                    .unwrap_or(4096)
-                    .min(bytes)
-            };
+            let end = args.max_output_tokens.filter(|tokens| *tokens > 0)
+                .map(|tokens| (tokens as u64).saturating_mul(4))
+                .unwrap_or(4096)
+                .min(bytes);
             let selector = serde_json::json!({"kind": "bytes", "start": 0, "end": end});
             result["recovery_selector"] = selector.clone();
             result["recovery"] = crate::tools::command_output_artifact::recovery_recipe(artifact_id, [selector]);

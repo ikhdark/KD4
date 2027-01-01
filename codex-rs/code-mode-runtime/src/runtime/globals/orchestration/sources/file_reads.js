@@ -82,7 +82,7 @@ const oversizedFullRead = "For required source content, read bounded exact selec
 // One native read takes 64 selectors; a batch has room for at least one per path.
 const selectorRoom = used => Math.min(64, readFilePathLimit - used);
 const selectorLimits = `at most 64 per path and ${readFilePathLimit} in total`;
-const readOptionNames = ["full", "line_ranges", "revision", "source_hashes"];
+const readOptionNames = ["line_ranges", "revision", "source_hashes"];
 const readOptionsExpected = `read_files takes (paths, {${readOptionNames.join(", ")}})`;
 const smallerFullReadBatch = "Keep completed rows. Inspect read_files.remainder(rows); await read_files.resume(rows) for one more bounded batch, or request only rejected paths in smaller batches.";
 
@@ -132,10 +132,14 @@ function installFileReads(common, restoreLineWindows) {
     ) {
       if (!options || typeof options !== "object" || nativeIsArray(options))
         throw new TypeError(readOptionsExpected);
-      const unknown = Reflect.ownKeys(options).filter(key => !readOptionNames.includes(key));
+      // Whole files are what a read without line_ranges returns. A script that still
+      // asks for that with full:true gets the same thing.
+      const unknown = Reflect.ownKeys(options).filter(key => !readOptionNames.includes(key) &&
+        !(key === "full" && options.full === true));
       if (unknown.length)
         throw new TypeError("unknown read option " + unknown.map(String).join(", ") + "; " + readOptionsExpected);
-      const { full = false, revision, source_hashes, line_ranges } = options;
+      const { revision, source_hashes, line_ranges } = options;
+      const full = line_ranges === undefined;
       // Repeated exact paths share one observation within this batch; paths
       // are not canonicalized across aliases.
       if (!nativeIsArray(paths)) throw new TypeError("read_files requires an array of paths");
@@ -149,12 +153,10 @@ function installFileReads(common, restoreLineWindows) {
           throw new TypeError(`read_files requires a nonempty path at index ${i}`);
         arrayPush(requested, path);
       }
-      if (typeof full !== "boolean")
-        throw new TypeError("full must be boolean");
       const unique = [...new Set(requested)];
       const selected = new Map();
       if (line_ranges !== undefined) {
-        if (full)
+        if (options.full)
           throw new TypeError("line_ranges cannot combine with full");
         if (!line_ranges || typeof line_ranges !== "object" || nativeIsArray(line_ranges))
           throw new TypeError("line_ranges must declare ranges for every requested path");
@@ -560,7 +562,7 @@ function installFileReads(common, restoreLineWindows) {
           paths.push(pin.path);
           source_hashes[pin.path] = pin.source_sha256;
         }
-        const results = await implementation(paths, {full:true, revision, source_hashes}, helper, pending);
+        const results = await implementation(paths, {revision, source_hashes}, helper, pending);
         const byPath = new Map(results.map(row => [row.path, row]));
         return batch.map(row => row.reason?.evidence?.continuation ? byPath.get(row.path) ?? row : row);
       };

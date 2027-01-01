@@ -72,7 +72,6 @@ pub(super) async fn finish_receipt(
         append_notice(&mut response.repair_notice, "\n", unconfirmed_interaction_publication());
     }
 
-    response.quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
     response
         .prepare_recovery_artifact(
             turn.config.codex_home.as_path(),

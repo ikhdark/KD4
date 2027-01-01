@@ -64,7 +64,6 @@ Compare discretionary work with doing it locally, including coordination, retrie
 # Waiting
 
 Advance independent root work first. When only worker-dependent work remains, use an event-driven wait with an advertised timeout. A timeout neither proves progress nor cancels work: look for a blocker before you wait again.
-Use mailbox_only only for a pending message.
 Do not wake finished workers. Stop only intended active descendants. Abandon a running read-only duplicate only after consuming a current sealed result that covers its whole scope.
 
 # Integration

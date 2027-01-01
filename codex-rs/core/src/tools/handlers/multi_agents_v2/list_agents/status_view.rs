@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-/// Storage identity, or a copy of agent_path. The list without status_only has them.
+/// Storage identity, or a copy of agent_path. agent_task/get has them.
 const IDENTITY_FIELDS: [&str; 2] = ["workspace_id", "task_name"];
 /// Each of these asks for a next step.
 const OPEN_FIELDS: [&str; 3] = ["pending_gates", "stale_reason", "next_required_action"];

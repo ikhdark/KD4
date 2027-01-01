@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::json;
@@ -63,10 +64,10 @@ pub(super) fn create_list_files_tool() -> ToolSpec {
             )),
             ("max_depth".into(), depth),
             ("max_entries".into(), entries),
-            ("include_hidden".into(), JsonSchema::boolean(Some(LIST_FILES_INCLUDE_HIDDEN_DESCRIPTION.into()))),
-            ("include_ignored".into(), JsonSchema::boolean(Some(LIST_FILES_INCLUDE_IGNORED_DESCRIPTION.into()))),
-            ("summary_only".into(), JsonSchema::boolean(Some(LIST_FILES_SUMMARY_ONLY_DESCRIPTION.into()))),
-            ("include_metadata".into(), JsonSchema::boolean(Some(LIST_FILES_INCLUDE_METADATA_DESCRIPTION.into()))),
+            ("include_hidden".into(), JsonSchema::switch(SwitchNeed::Scope, Some(LIST_FILES_INCLUDE_HIDDEN_DESCRIPTION.into()))),
+            ("include_ignored".into(), JsonSchema::switch(SwitchNeed::Scope, Some(LIST_FILES_INCLUDE_IGNORED_DESCRIPTION.into()))),
+            ("summary_only".into(), JsonSchema::switch(SwitchNeed::Question, Some(LIST_FILES_SUMMARY_ONLY_DESCRIPTION.into()))),
+            ("include_metadata".into(), JsonSchema::switch(SwitchNeed::Question, Some(LIST_FILES_INCLUDE_METADATA_DESCRIPTION.into()))),
             ("include".into(), JsonSchema::array(JsonSchema::string(None), Some(LIST_FILES_INCLUDE_DESCRIPTION.into()))),
             ("exclude_directories".into(), JsonSchema::array(JsonSchema::string(None), Some(LIST_FILES_EXCLUDE_DIRECTORIES_DESCRIPTION.into()))),
         ]), Some(vec!["path".into()]), Some(false.into())),

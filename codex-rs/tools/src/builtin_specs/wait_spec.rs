@@ -1,4 +1,5 @@
 use crate::JsonSchema;
+use crate::SwitchNeed;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
 use codex_utils_output_truncation::adaptive_output_budget_description;
@@ -39,7 +40,7 @@ pub fn create_wait_tool() -> ToolSpec {
         ),
         (
             "terminate".to_string(),
-            JsonSchema::boolean(Some(WAIT_TERMINATE_DESCRIPTION.to_string())),
+            JsonSchema::switch(SwitchNeed::Action, Some(WAIT_TERMINATE_DESCRIPTION.to_string())),
         ),
     ]);
 

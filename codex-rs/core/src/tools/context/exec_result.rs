@@ -76,8 +76,6 @@ pub struct ExecCommandToolOutput {
     pub(crate) stream_chunks: Option<[String; 2]>,
     pub truncation_policy: TruncationPolicy,
     pub max_output_tokens: Option<usize>,
-    /// Presentation is per call, not a setting on the running process.
-    pub(crate) quiet_on_success: bool,
     pub process_id: Option<u32>,
     pub session_capabilities: Option<ExecSessionCapabilities>,
     pub exit_code: Option<i32>,

@@ -92,7 +92,7 @@ function installDiffHistory({patchPath}, {reviewBudget, hunkHeader, sectionList}
       if (paths !== undefined && (!Array.isArray(paths) || !paths.length || !paths.every(patchPath)))
         throw new TypeError("expected nonempty workspace-relative paths or omit paths");
       const requested = paths && new Set(paths.map(path => path.replaceAll("\\", "/").replace(/^\.\//, "")));
-      const [row] = await read_files(["context:turn-diff"], {full:true});
+      const [row] = await read_files(["context:turn-diff"]);
       const snapshot = JSON.parse(full_read_text(row));
       if (snapshot.scope !== "tracked_patch_history" || snapshot.current_source_verified !== false ||
           row.value.initial.environment_id !== "host-context" || !Array.isArray(snapshot.files))

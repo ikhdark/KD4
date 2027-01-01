@@ -1,6 +1,7 @@
 //! Owns the assignment contract that a spawn or a correction advertises.
 
 use crate::JsonSchema;
+use crate::SwitchNeed;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -72,7 +73,7 @@ fn assignment_scope_constraints() -> Vec<JsonSchema> {
 pub(super) fn typed_assignment_schema() -> JsonSchema {
     let scope = JsonSchema::object(BTreeMap::from([
         ("path".into(), JsonSchema::string(Some(SCOPE_PATH.into()))),
-        ("recursive".into(), JsonSchema::boolean(Some(SCOPE_RECURSIVE.into()))),
+        ("recursive".into(), JsonSchema::switch(SwitchNeed::Scope, Some(SCOPE_RECURSIVE.into()))),
     ]), Some(vec!["path".into()]), Some(false.into()));
     let scopes = JsonSchema::array(scope, None);
     let nonempty_scopes = JsonSchema {

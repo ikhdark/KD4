@@ -1,4 +1,5 @@
 use crate::JsonSchema;
+use crate::SwitchNeed;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
 use codex_protocol::nonblank_text::nonblank_text_schema_pattern;
@@ -88,10 +89,7 @@ fn listing_parameters(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
             Some(false.into()),
         )
     };
-    let not_page_only = JsonSchema {
-        enum_values: Some(vec![json!(false)]),
-        ..JsonSchema::boolean(None)
-    };
+    let not_page_only = JsonSchema::switch_value(false);
     // The argument decoder takes null for server and cursor as omission.
     let modes = vec![
         mode(
@@ -132,7 +130,7 @@ fn listing_parameters(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
 fn page_only_property() -> (String, JsonSchema) {
     (
         "page_only".to_string(),
-        JsonSchema::boolean(Some(LIST_RESOURCES_PAGE_ONLY_DESCRIPTION.to_string())),
+        JsonSchema::switch(SwitchNeed::Scope, Some(LIST_RESOURCES_PAGE_ONLY_DESCRIPTION.to_string())),
     )
 }
 

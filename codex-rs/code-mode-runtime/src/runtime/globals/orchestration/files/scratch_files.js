@@ -56,7 +56,7 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
   // digest, endpoint and object once more when it publishes.
   const ownTexts = async (add, claims) => {
     const replace = [];
-    for (const row of await read_files([...claims.keys()], {full:true})) {
+    for (const row of await read_files([...claims.keys()])) {
       const {path} = row, claim = claims.get(path);
       // A file that is gone needs an ordinary create.
       if (row.missing) { claims.delete(path); continue; }

@@ -175,7 +175,7 @@ impl Handler {
         let observation = codex_protocol::timing::observations::Span::start_queued(
             "agent_wait", &session.thread_id.to_string(), &turn.sub_id, &call_id,
             json!({"explicit_targets":args.targets.is_some(), "selected_continuation":args.continuation.is_some(),
-                "mailbox_only":args.mailbox_only, "dependencies_only":args.dependencies_only}));
+                "dependencies_only":args.dependencies_only}));
 
         // Once admitted, finish this paired lifecycle publication. It cannot
         // be dropped safely between the rollout append and live delivery.

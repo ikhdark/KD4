@@ -1,6 +1,7 @@
 //! The exec_command tool schema.
 
 use codex_tools::JsonSchema;
+use codex_tools::SwitchNeed;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::Number;
@@ -24,12 +25,6 @@ use command_guidance::FILESYSTEM_SAFETY;
 use command_guidance::rg_search_admission_guidance;
 use command_guidance::windows_shell_guidance;
 
-const SHELL_QUIET_ON_SUCCESS_DESCRIPTION: &str = concat!(
-    "Opt in to a compact, explicit success receipt only after exit code 0, complete capture and recoverable output. ",
-    "Defaults to false. ",
-    "Failures, signals, running/unknown outcomes and retention failures keep normal diagnostics. ",
-    "Applies to this call only; request it again on manage_process/interact when collecting a long-running command.",
-);
 const SHELL_SCRIPT_BODY_DESCRIPTION: &str =
     "Explicit PowerShell 7 source that Codex encodes at runtime, for multiline scripts or nested quoting. Use `program`/`args` for executables.";
 const SHELL_ENV_DESCRIPTION: &str =
@@ -40,8 +35,6 @@ const SHELL_TTY_DESCRIPTION: &str =
     "True allocates a PTY for the command; false or omitted uses plain pipes.";
 const SHELL_PIPE_STDIN_DESCRIPTION: &str =
     "Keep piped stdin open for manage_process/interact; requires tty=false. Defaults to false (immediate EOF). Finish input with manage_process/interact close_stdin=true, not a terminal control character.";
-const SHELL_ARTIFACT_ONLY_ON_SUCCESS_DESCRIPTION: &str =
-    "Code Mode: omit inline streams only for completely retained terminal success. Otherwise return the ordinary receipt.";
 const SHELL_MAX_OUTPUT_TOKENS_DESCRIPTION: &str = concat!(
     "Display cap for this result; omit it unless deliberately shrinking a display. ",
     "Each result is bounded by the cell limit with envelope reserve, independently of earlier prints. ",
@@ -88,7 +81,7 @@ fn exec_command_description() -> String {
 }
 
 fn login_parameter(allow_login_shell: bool) -> JsonSchema {
-    JsonSchema::boolean(Some(format!(
+    JsonSchema::switch(SwitchNeed::Launch, Some(format!(
         "With program/args, false is an accepted no-op; true requires a shell script. PowerShell 7: true loads profiles; false adds -NoProfile. Defaults to {allow_login_shell}; true is allowed only when login shells are permitted. Final shell executable/startup_flags/profile_loading appear in environment_receipt."
     )))
 }
@@ -128,10 +121,6 @@ fn stall_timeout_schema() -> JsonSchema {
         0,
         u64::MAX,
     )
-}
-
-fn quiet_on_success_schema() -> JsonSchema {
-    JsonSchema::boolean(Some(SHELL_QUIET_ON_SUCCESS_DESCRIPTION.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,16 +167,14 @@ pub(crate) fn create_exec_command_tool_for_policy(
         ),
         (
             "tty".to_string(),
-            JsonSchema::boolean(Some(SHELL_TTY_DESCRIPTION.to_string())),
+            JsonSchema::switch(SwitchNeed::Launch, Some(SHELL_TTY_DESCRIPTION.to_string())),
         ),
         (
             "pipe_stdin".to_string(),
-            JsonSchema::boolean(Some(SHELL_PIPE_STDIN_DESCRIPTION.into())),
+            JsonSchema::switch(SwitchNeed::Launch, Some(SHELL_PIPE_STDIN_DESCRIPTION.into())),
         ),
         ("stall_timeout_ms".to_string(), stall_timeout_schema()),
         ("runtime_timeout_ms".to_string(), bounded_integer(RUNTIME_LIMIT.into(), 1, u64::from(u32::MAX))),
-        ("quiet_on_success".to_string(), quiet_on_success_schema()),
-        ("artifact_only_on_success".into(), JsonSchema::boolean(Some(SHELL_ARTIFACT_ONLY_ON_SUCCESS_DESCRIPTION.into()))),
         (
             "yield_time_ms".to_string(),
             bounded_integer(

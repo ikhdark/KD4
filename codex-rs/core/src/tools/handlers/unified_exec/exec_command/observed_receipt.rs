@@ -74,7 +74,6 @@ pub(super) async fn observed_receipt(
         Some(&session.services.git_workspace),
     )
     .await;
-    response.quiet_on_success = launched.quiet_on_success;
     response
         .prepare_recovery_artifact(
             turn.config.codex_home.as_path(),

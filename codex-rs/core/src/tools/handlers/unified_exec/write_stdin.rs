@@ -55,7 +55,7 @@ const TERMINATE_WITH_INPUT: &str = "terminate requires empty chars; send input s
 const WAIT_FOR_OUTPUT_WITH_INPUT: &str =
     "wait_for_output requires empty chars; send input separately";
 const RECOVER_STREAMS_CONFLICT: &str =
-    "recover_streams is for ordinary polling without input, shutdown, quiet_on_success or observation-only options";
+    "recover_streams is for ordinary polling without input, shutdown or observation-only options";
 
 const SHUTDOWN_OWNER_UNAVAILABLE: &str =
     "No shutdown was dispatched: this incarnation no longer has a live owner.";
@@ -77,8 +77,6 @@ struct WriteStdinArgs {
     yield_time_ms: Option<u64>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
-    #[serde(default)]
-    quiet_on_success: bool,
     #[serde(default)]
     wait_for_output: Option<bool>,
     #[serde(default)]
@@ -193,7 +191,7 @@ impl WriteStdinHandler {
         if args.recover_streams
             && (!args.intent().passive
                 || args.acknowledge_only || args.status_only || args.event_filter.is_some()
-                || args.record_build_wait_timeout || args.quiet_on_success)
+                || args.record_build_wait_timeout)
         {
             return Err(argument_refusal(RECOVER_STREAMS_CONFLICT));
         }

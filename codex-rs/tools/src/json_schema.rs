@@ -13,12 +13,14 @@ mod keywords;
 mod mcp_projection;
 mod nullable;
 mod references;
+mod switch;
 mod traversal;
 
 pub(crate) use input::parse_owned_tool_input_schema;
 pub use input::parse_tool_input_schema;
 pub(crate) use mcp_projection::parse_mcp_input_schema;
 pub(crate) use references::local_schema_pointer;
+pub use switch::SwitchNeed;
 pub(crate) use traversal::VOCABULARY_CHILD_KEYS;
 pub(crate) use traversal::VOCABULARY_TABLE_KEYS;
 pub(crate) use canonical::canonical_json;
@@ -178,10 +180,6 @@ impl JsonSchema {
             one_of: Some(variants),
             ..Default::default()
         }
-    }
-
-    pub fn boolean(description: Option<String>) -> Self {
-        Self::typed(JsonSchemaPrimitiveType::Boolean, description)
     }
 
     pub fn string(description: Option<String>) -> Self {
