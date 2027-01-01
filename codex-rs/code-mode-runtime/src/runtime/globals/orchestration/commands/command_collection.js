@@ -36,67 +36,64 @@ function installCommandCollection({
   const decisionRequired = "command collection stopped; inspect error.evidence.terminal for the native error, shutdown status or pending_deferred_completions. Use the original owner's evidence; do not relaunch";
   const collectionFields = ["expected_exit_code"];
   const conflictingCollectionOptions = "expected_exit_code differs between the two arguments of run_command; pass it once, in the second";
-  const noStdinReplay = "Do not repeat finish_stdin, resend input or relaunch the command.";
+  const noStdinReplay = "Do not resend the input or relaunch the command.";
   const resumeExisting = "Pass the matching live_operations entry's arguments unchanged to its tool; do not relaunch the command.";
   const retainWithoutReplay = "Retain the last observation and the failure; do not relaunch the command.";
   const launchAgain = "Nothing was launched. Start the command again after the calls that hold the workspace have finished.";
   const lookupAfterWait = "Pass details.passive_poll.arguments unchanged to manage_process to look for the outcome. This is not a confirmed live operation; do not relaunch the command.";
   // Send once, then EOF on that same pipe. On uncertainty stop with every
   // observed effect; never replay input, substitute a handle or relaunch.
-  Object.defineProperty(globalThis, "finish_stdin", {
-    value: async function finish_stdin(launch, chars) {
-      const caps = launch?.session_capabilities;
-      if (typeof chars !== "string" || !chars.isWellFormed() ||
-          launch?.execution_state !== ExecutionState.Running || launch.error != null ||
-          launch.tool_failure != null || !Number.isSafeInteger(launch.session_id) ||
-          !caps?.stdin || !caps.close_stdin || typeof caps.incarnation !== "string" || !caps.incarnation)
-        throw new TypeError("expected an owned running stdin pipe and well-formed UTF-8 text");
-      const write = processInteraction();
-      const handle = { session_id: launch.session_id, incarnation: caps.incarnation };
-      const evidence = { launch };
-      try {
-        let sent = null;
-        if (chars.length !== 0) {
-          sent = evidence.sent = await write({ ...handle, chars, acknowledge_only: true, yield_time_ms: 250 });
-          if (sent?.execution_state !== ExecutionState.Running || sent.error != null || sent.tool_failure != null ||
-              sent.session_id !== handle.session_id || sent.session_capabilities?.incarnation !== handle.incarnation ||
-              sent.session_capabilities.close_stdin !== true)
-            throw new Error("input did not return the same running, closable pipe");
-        }
-        const eof = evidence.eof = await write({ ...handle, close_stdin: true, yield_time_ms: 1000 });
-        if (eof?.session_id != null && (eof.session_id !== handle.session_id ||
-            eof.session_capabilities?.incarnation !== handle.incarnation))
-          throw new Error("EOF returned a different owner");
-        // Earlier interactions may already have drained output. Include those
-        // receipts in order without polling them again.
-        const collection = await collectCommand(eof, undefined, sent === null ? [launch] : [launch, sent]);
-        return { sent, eof, collection, terminal: collection.terminal };
-      } catch (cause) {
-        const terminal = cause.evidence?.terminal;
-        const message = closedCommand(terminal)
-          ? "command exited during stdin exchange: " + cause.message
-          : "stdin exchange incomplete: " + cause.message;
-        const next = (terminal?.exit_code !== 0 && afterRejectedExit(terminal)) || noStdinReplay;
-        const error = new Error(message + ". " + next, { cause });
-        const nativeFailure = cause.tool_failure;
-        // Even a retry-safe native write concerns only that write. This helper
-        // may already have sent input or EOF; never authorize repeating it.
-        if (nativeFailure != null) {
-          const actions = nativeFailure.retry_safe
-            ? (nativeFailure.live_operations?.length ? [resumeExisting] : [])
-            : (nativeFailure.safe_next_actions ?? []);
-          error.tool_failure = {
-            ...nativeFailure, message: error.message, retry_safe: false,
-            safe_next_actions: [...new Set([...actions, next])],
-          };
-        }
-        error.evidence = { ...evidence, failure: cause.evidence ?? nativeFailure ?? cause,
-          ...(error.tool_failure ? { tool_failure: error.tool_failure } : {}) };
-        throw error;
+  async function sendInput(launch, chars, options) {
+    const caps = launch?.session_capabilities;
+    // A command that ended or never started before it could read has its own outcome.
+    if (launch?.execution_state !== ExecutionState.Running)
+      return collectCommand(launch, options);
+    if (launch.error != null || launch.tool_failure != null || !Number.isSafeInteger(launch.session_id) ||
+        !caps?.stdin || !caps.close_stdin || typeof caps.incarnation !== "string" || !caps.incarnation)
+      throw retainInput(new TypeError("the command runs without an input pipe that can be closed"), launch);
+    const write = processInteraction();
+    const handle = { session_id: launch.session_id, incarnation: caps.incarnation };
+    const evidence = { launch };
+    try {
+      let sent = null;
+      if (chars.length !== 0) {
+        sent = evidence.sent = await write({ ...handle, chars, acknowledge_only: true, yield_time_ms: 250 });
+        if (sent?.execution_state !== ExecutionState.Running || sent.error != null || sent.tool_failure != null ||
+            sent.session_id !== handle.session_id || sent.session_capabilities?.incarnation !== handle.incarnation ||
+            sent.session_capabilities.close_stdin !== true)
+          throw new Error("input did not return the same running, closable pipe");
       }
-    },
-  });
-
+      const eof = evidence.eof = await write({ ...handle, close_stdin: true, yield_time_ms: 1000 });
+      if (eof?.session_id != null && (eof.session_id !== handle.session_id ||
+          eof.session_capabilities?.incarnation !== handle.incarnation))
+        throw new Error("EOF returned a different owner");
+      // Earlier interactions may already have drained output. Include those
+      // receipts in order without polling them again.
+      return await collectCommand(eof, options, sent === null ? [launch] : [launch, sent], launch);
+    } catch (cause) {
+      const terminal = cause.evidence?.terminal;
+      const message = closedCommand(terminal)
+        ? "command exited during stdin exchange: " + cause.message
+        : "stdin exchange incomplete: " + cause.message;
+      const next = (terminal?.exit_code !== 0 && afterRejectedExit(terminal)) || noStdinReplay;
+      const error = new Error(message + ". " + next, { cause });
+      const nativeFailure = cause.tool_failure;
+      // Even a retry-safe native write concerns only that write. This helper
+      // may already have sent input or EOF; never authorize repeating it.
+      if (nativeFailure != null) {
+        const actions = nativeFailure.retry_safe
+          ? (nativeFailure.live_operations?.length ? [resumeExisting] : [])
+          : (nativeFailure.safe_next_actions ?? []);
+        error.tool_failure = {
+          ...nativeFailure, message: error.message, retry_safe: false,
+          safe_next_actions: [...new Set([...actions, next])],
+        };
+      }
+      error.evidence = { ...evidence, failure: cause.evidence ?? nativeFailure ?? cause,
+        ...(error.tool_failure ? { tool_failure: error.tool_failure } : {}) };
+      throw error;
+    }
+  }
   const retainInput = (error, receipt) => Object.assign(error, {
     evidence: { success: false, terminal: receipt, observations: [receipt] },
   });
@@ -113,11 +110,9 @@ function installCommandCollection({
 
   const closedRecovery = "; retain these observations, do not restart the command";
   // Keep native observations short enough to renew before the cell idle
-  // handoff. Only an unattended collector owns the longer wall-clock budget.
+  // handoff. An unattended command is collected for as long as it works.
   const commandWindowMs = 300_000;
   const maxEvidenceBytes = 4 * 1024 * 1024;
-  const maxObservations = 256;
-  const unattendedCollectionMs = 60 * 60 * 1000;
   // A silent compiler is worth the whole budget, a tree that does nothing is not. Only the
   // caller can tell a hung command from one that waits for a good reason.
   const idleHandbackMs = 300_000;
@@ -151,13 +146,41 @@ function installCommandCollection({
     const label = (launch?.program ?? launch?.cmd ?? launch?.script_body ?? "a command") + "";
     return label.replace(/\s+/g, " ").slice(0, 120).toWellFormed();
   };
+  const usesStreams = /\bstd(?:out|err)\b/;
+  // The exact text of one stream from the log that the command owner kept, or undefined.
+  async function keptStream(artifact_id, stream, end) {
+    const parts = [];
+    for (let start = 0; start < end;) {
+      const page = await capability("read_tool_output")({ artifact_id: artifact_id + ":" + stream,
+        selectors: [{ kind: "bytes", start, end }], max_bytes: 1024 * 1024 });
+      const part = page.results?.find(row => typeof row.text === "string" && row.canonical_range?.start === start);
+      if (!part || part.canonical_range.end <= start || bytes(part.text) !== part.canonical_range.end - start) return;
+      parts.push(part.text);
+      start = part.canonical_range.end;
+    }
+    return parts.join("");
+  }
+  // A long output leaves no whole stream in the receipts. Fetch it for a script that reads one.
+  async function completeStreams(evidence, receipt) {
+    const ranges = receipt.stream_ranges, id = receipt.raw_output_artifact_id;
+    if (typeof id !== "string" || receipt.output_drained !== true || !nativeIsArray(ranges) || ranges.length !== 2 ||
+        !arrayEvery(ranges, range => Number.isSafeInteger(range?.end) && range.end >= 0) ||
+        ranges[0].end + ranges[1].end > maxEvidenceBytes ||
+        !usesStreams.test(globalThis.__codex_cell_source() ?? "")) return;
+    try {
+      const [stdout, stderr] = await Promise.all([keptStream(id, "stdout", ranges[0].end), keptStream(id, "stderr", ranges[1].end)]);
+      if (stdout === undefined || stderr === undefined) return;
+      Object.assign(evidence, { stdout, stderr, streams_complete: true, stream_chunks_complete: true,
+        stream_ranges: arrayMap(ranges, ({ end }) => ({ start: 0, end })) });
+    } catch { /* The receipt itself stays valid and names the log. */ }
+  }
   async function collectCommand(initial, { expectedCodes, returnsFailure } = {}, prior = [], launch) {
       // Capture the host's steady clock for this observation chain. Wall-clock
       // corrections must not lengthen the budget or invalidate a live handle.
       const now = globalThis.__codex_monotonic_now;
       const started = now();
       const deadline = started + commandWindowMs;
-      const unattendedDeadline = started + unattendedCollectionMs;
+
       let unattended = true;
       let idleLimitMs;
       const observations = [];
@@ -228,6 +251,18 @@ function installCommandCollection({
         };
         evidence.tool_failure = error.tool_failure;
         throw error;
+      };
+      // The owner keeps the whole log. Past the evidence limit the earlier receipts
+      // give up their text, so that the command can be collected to its end.
+      const dropEarlierText = () => {
+        for (let index = 0; index < observations.length - 1; ++index) {
+          const { output, stdout, stderr, ...receipt } = observations[index];
+          observations[index] = { ...receipt, text_omitted: true };
+        }
+        streamsExact = false;
+        displayReduced = true;
+        observationBytes = bytes(nativeStringify(observations, (_key, value) =>
+          typeof value === "bigint" ? bigintToString.call(value) : value));
       };
       while (true) {
         arrayPush(observations, current);
@@ -300,6 +335,8 @@ function installCommandCollection({
             typeof value === "bigint" ? bigintToString.call(value) : value);
           observationBytes += (serialized === undefined ? 4 : bytes(serialized)) +
             (observations.length > 1 ? 1 : 0);
+          if (observationBytes + evidenceFramingBytes >= maxEvidenceBytes && observations.length > 1)
+            dropEarlierText();
           retainedBytes = observationBytes + evidenceFramingBytes;
         } catch (cause) {
           reject("could not account for command evidence; retain and resume only the owner handle",
@@ -341,13 +378,14 @@ function installCommandCollection({
               ? undefined : globalThis.__codex_cell_source();
             const returned = source !== undefined && !dealsWithErrors.test(source);
             if (returned && !checksOutcome.test(source))
-              globalThis.__codex_hold_effects(commandLabel(launch), current.exit_code);
+              globalThis.__codex_hold_effects("`" + commandLabel(launch) + "` ended with exit code " + current.exit_code);
             if (accepted || returned) {
               if (retainedBytes > maxEvidenceBytes)
                 reject("command settled but its completed evidence exceeded the byte limit" + closedRecovery, evidence);
               evidence.ok = cleanCommandExit(current);
               evidence.success = current.success ?? evidence.ok;
               if (current.outcome) evidence.outcome = current.outcome;
+              if (evidence.stdout === undefined) await completeStreams(evidence, current);
               registerCommandEvidence(evidence, true);
               return evidence;
             }
@@ -403,8 +441,7 @@ function installCommandCollection({
         idleLimitMs ??= Math.max(idleHandbackMs, launch === undefined ? 2 * idleMs : 0);
         if (idleMs >= idleLimitMs)
           reject(idleCommand(idleMs), evidence, ToolFailureCode.TimedOut);
-        if (observations.length >= maxObservations)
-          reject("command observation limit reached", evidence);
+
         try {
           if (nextPrior < queued.length) {
             current = queued[nextPrior++];
@@ -413,7 +450,7 @@ function installCommandCollection({
           // Renew only the observation window. The monotonic deadline, byte
           // and observation limits, owner, and exact stream cursors span them all.
           const remaining = Math.min(commandWindowMs,
-            Math.floor((unattended ? unattendedDeadline : deadline) - now()),
+            unattended ? commandWindowMs : Math.floor(deadline - now()),
             idleMs > 0 ? Math.max(idleStepMs, idleLimitMs - idleMs) : commandWindowMs);
           if (remaining <= 0) {
             // Record the expired collection budget with the native owner.
@@ -480,8 +517,11 @@ function installCommandCollection({
       if (!args || typeof args !== "object" || nativeIsArray(args))
         throw new TypeError("run_command requires exec_command arguments");
       const launch = { ...args };
-      if (launch.pipe_stdin === true || launch.tty === true)
-        throw new TypeError("run_command requires a noninteractive command; use exec_command for stdin or a TTY");
+      const input = launch.pipe_stdin;
+      if (typeof input === "string") {
+        if (!input.isWellFormed()) throw new TypeError("pipe_stdin needs well-formed UTF-8 text");
+        launch.pipe_stdin = true;
+      }
       // Both arguments describe this one command, so these fields mean the same in either.
       let chosen = options;
       for (const field of collectionFields) {
@@ -494,7 +534,11 @@ function installCommandCollection({
       }
       // Validate and snapshot once, before the command can have effects.
       const collection = collectionOptions(chosen);
-      return collectCommand(await capability("exec_command")(launch), collection, [], launch);
+      const started = await capability("exec_command")(launch);
+      if (typeof input === "string") return sendInput(started, input, collection);
+      // An interactive command goes on with its caller, who owns the input.
+      if (launch.pipe_stdin === true || launch.tty === true) return started;
+      return collectCommand(started, collection, [], launch);
     },
   });
 
@@ -511,26 +555,3 @@ function installCommandCollection({
     },
   });
 }
-
-// Each direct command has its own launch, handle, streams and exit contract.
-// Use the ordinary allSettled shape, including the original error and evidence.
-// A rejected step must not hide, cancel or repeat its independent siblings.
-const maxCommandBatch = 4;
-const invalidCommandBatch = `run_commands requires an array of 1–${maxCommandBatch} independent commands`;
-const directStepRequired = "run_commands requires program and optional literal args per step; use run_command for a shell script";
-Object.defineProperty(globalThis, "run_commands", {
-  value: async function run_commands(steps) {
-    const count = Array.isArray(steps) ? steps.length : 0;
-    if (!Number.isSafeInteger(count) || count < 1 || count > maxCommandBatch)
-      throw new TypeError(invalidCommandBatch);
-    // Index the bounded input, not a caller-supplied iterator. A missing
-    // element is a rejected step, never a fulfilled hole.
-    return Promise.allSettled(Array.from({length: count}, async (_, index) => {
-      const {expected_exit_code, ...launch} = steps[index] ?? {};
-      if (typeof launch.program !== "string" || !launch.program.trim() ||
-          Object.hasOwn(launch, "cmd") || Object.hasOwn(launch, "script_body"))
-        throw new TypeError(directStepRequired);
-      return globalThis.run_command(launch, {expected_exit_code});
-    }));
-  },
-});
