@@ -52,8 +52,8 @@ pub enum ScriptedReply {
 /// What ends a response that does not complete.
 #[derive(Clone, Debug)]
 pub enum ScriptedInterruption {
-    /// The service closes the socket with this code.
-    Close(u16),
+    /// The service closes the socket, with this code if it gives one.
+    Close(Option<u16>),
     /// The connection is lost without a close frame.
     Dropped,
     /// The members of a wire `error` event besides its type. The socket stays open.
@@ -140,7 +140,7 @@ async fn serve(model: Arc<dyn ScriptedModel>, thread_id: ThreadId, stream: Duple
                 Message::text(Value::Object(event).to_string())
             }
             Some(ScriptedInterruption::Close(code)) => {
-                Message::Close(Some(CloseFrame { code: code.into(), reason: "scripted".into() }))
+                Message::Close(code.map(|code| CloseFrame { code: code.into(), reason: "scripted".into() }))
             }
             // Dropping the service half ends the stream after the events already sent.
             Some(ScriptedInterruption::Dropped) => return,

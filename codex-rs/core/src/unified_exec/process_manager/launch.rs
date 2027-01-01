@@ -194,7 +194,7 @@ impl UnifiedExecProcessManager {
             cargo_build: request.cargo_build,
             command_for_approval: request.command_for_safety.clone(),
             shell_wrapper_is_owned: request.shell_wrapper_is_owned,
-            ends_with_search: request.ends_with_search,
+            ends_with_search: request.ends_with_search.is_some(),
 
             normalization_cwd: request.normalization_cwd.clone(),
 

@@ -134,8 +134,8 @@ pub(crate) struct ExecCommandRequest {
     pub managed_build_wait_key: Option<ManagedBuildWaitKey>,
     pub raw_output_artifact: RawOutputArtifact,
     pub shell_wrapper_is_owned: bool,
-    /// Exit 1 of this script is the answer of its last search.
-    pub ends_with_search: bool,
+    /// Exit 1 of this script is the answer of its last search, if its programs show no failure.
+    pub ends_with_search: Option<codex_command_analysis::command_search::ScriptSearch>,
     pub hook_command: String,
     pub process_id: u32,
     pub yield_time_ms: u64,

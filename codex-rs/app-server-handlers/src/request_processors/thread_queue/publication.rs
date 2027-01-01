@@ -15,7 +15,7 @@ impl ThreadQueueRequestProcessor {
     // deliberately publishes the current revision; a concurrent edit between
     // subscribing and reading the baseline is never silently skipped.
     pub(crate) fn start_shared_revision_observer(&self) {
-        let Some(db) = self.state_db.clone() else {
+        let Ok(db) = self.db().cloned() else {
             return;
         };
         let processor = self.clone();

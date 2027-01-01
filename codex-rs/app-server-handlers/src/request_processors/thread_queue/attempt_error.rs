@@ -64,6 +64,13 @@ impl QueueAttemptError {
     }
 }
 
+/// Refuses a request that needs the queue database. The request changed nothing.
+pub(super) fn queue_unavailable(unavailable: &codex_state::QueueDbUnavailable) -> JSONRPCErrorError {
+    let mut error = queue_error(format_args!("the request was refused and changed nothing; {unavailable}"));
+    error.data = Some(serde_json::json!({ "reason": "queueUnavailable" }));
+    error
+}
+
 pub(super) fn queue_error(error: impl std::fmt::Display) -> JSONRPCErrorError {
     internal_error(format!("thread queue: {error}"))
 }

@@ -28,6 +28,11 @@ pub fn only_printed(
 }
 
 impl ProcessResources {
+    /// How many processes the launch had started when its first one ended, by Windows' own count.
+    pub fn started_processes(&self) -> Option<u32> {
+        self.tree.map(|tree| tree.processes)
+    }
+
     pub(crate) fn observe(
         process: &std::os::windows::io::OwnedHandle,
         tree: Option<TreeUsage>,

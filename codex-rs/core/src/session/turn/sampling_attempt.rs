@@ -9,6 +9,7 @@ mod usage_accounting;
 use consumed_history::acknowledge_consumed_history;
 use context_baseline::commit_accepted_context_baseline;
 use interruption_recovery::interruption_can_be_reconciled;
+pub(super) use interruption_recovery::lost_response_can_be_followed;
 use interruption_recovery::save_tool_checkpoint;
 use restored_image_notice::warn_restored_images_omitted;
 use usage_accounting::CompletedUsage;
@@ -37,6 +38,7 @@ use codex_async_utils::OrCancelExt;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SafetyBufferingEvent;
 use futures::future::BoxFuture;
@@ -86,7 +88,11 @@ pub(super) struct SamplingAttemptProgress {
     pub(super) response_id: Option<String>,
     pub(super) response_started: bool,
     pub(super) provider_action_possible: bool,
-    pub(super) continued_after_interruption: bool,
+    /// A message that may be the answer is streaming, or was received completely.
+    answer_open: bool,
+    answer_received: bool,
+    /// The loss that the turn continues from with its settled tool results.
+    pub(super) continued_after_interruption: Option<CodexErr>,
     pub(super) response_completed: bool,
     pub(super) retry_source: Option<codex_model_client::client_common::ResponseAttemptIdentity>,
 }
@@ -94,6 +100,24 @@ pub(super) struct SamplingAttemptProgress {
 impl SamplingAttemptProgress {
     pub(super) fn requires_authoritative_retry_input(&self) -> bool {
         self.accepted_output
+    }
+
+    /// Whether the user may already see part of an answer. An unknown phase can be one.
+    fn answer_begun(&self) -> bool {
+        self.answer_open || self.answer_received
+    }
+
+    fn observe_message(&mut self, event: &ResponseEvent) {
+        match event {
+            ResponseEvent::OutputItemAdded(ResponseItem::Message { phase, .. }) => {
+                self.answer_open = *phase != Some(MessagePhase::Commentary);
+            }
+            ResponseEvent::OutputItemDone(ResponseItem::Message { phase, .. }) => {
+                self.answer_open = false;
+                self.answer_received |= *phase != Some(MessagePhase::Commentary);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -380,6 +404,7 @@ pub(super) fn try_run_sampling_request<'a>(
             if !attempt_progress.output_started && event.advances_model_response() {
                 attempt_progress.output_started = true;
             }
+            attempt_progress.observe_message(&event);
             // A done item need not be preceded by an added item. Neither a
             // local checkpoint nor missing final usage settles a remote effect.
             if let ResponseEvent::OutputItemAdded(item) | ResponseEvent::OutputItemDone(item) = &event
@@ -669,12 +694,12 @@ pub(super) fn try_run_sampling_request<'a>(
             && turn_context.post_tool_stop_reason.get().is_none()
             && save_tool_checkpoint(&sess, &turn_context, client_session, &cancellation_token).await?
         {
-            attempt_progress.continued_after_interruption = true;
             // The provider did not complete this response. Don't treat its
             // streamed draft as a turn result or acknowledge consumption.
             final_message_candidate = None;
             should_emit_turn_diff = true;
-            outcome = Ok(UnsettledSamplingRequestResult::continuation(true));
+            attempt_progress.continued_after_interruption =
+                std::mem::replace(&mut outcome, Ok(UnsettledSamplingRequestResult::continuation(true))).err();
         }
 
         let settled_state = {
@@ -688,7 +713,7 @@ pub(super) fn try_run_sampling_request<'a>(
         };
         let outcome = outcome.map(|result| SamplingRequestResult {
             provider_context_observed: attempt_progress.response_completed
-                || attempt_progress.continued_after_interruption,
+                || attempt_progress.continued_after_interruption.is_some(),
             needs_follow_up: result.needs_follow_up,
             generation_cache_warm: result.generation_cache_warm,
             last_agent_message: result.last_agent_message,

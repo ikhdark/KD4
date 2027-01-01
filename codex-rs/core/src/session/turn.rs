@@ -49,6 +49,7 @@ pub(crate) use crate::session::turn::request_policy::policy_base_instructions;
 pub(super) use answer_delivery::NoProseAuthorization;
 pub(crate) use generation_budget::LogicalGenerationBudget;
 use generation_budget::report_logical_generation_budget_exhausted;
+pub(crate) use sampling_retry::StreamInterruptionRecovery;
 
 pub(super) use request_scaffold::RequestScaffoldCache;
 pub(crate) use request_scaffold::build_projected_prompt;
@@ -163,6 +164,7 @@ pub(crate) fn run_turn<'a>(
     continuing_client_session: Option<ModelClientSession>,
     final_response_client_session: &'a mut Option<ModelClientSession>,
     logical_generation_budget: &'a mut LogicalGenerationBudget,
+    stream_interruption_recovery: &'a mut StreamInterruptionRecovery,
     cancellation_token: CancellationToken,
 ) -> impl std::future::Future<Output = CodexResult<TurnTaskResult>> + 'a {
     // Return pointer-sized storage so callers do not reserve a second copy of
@@ -486,6 +488,7 @@ pub(crate) fn run_turn<'a>(
                 take_held_delivery(&mut state, &sess, &step_context, &turn_execution);
             let sampling_request_result: CodexResult<_> = Box::pin(dispatch_logical_request(
                 &mut state,
+                stream_interruption_recovery,
                 &sess,
                 &turn_context,
                 &step_context,
