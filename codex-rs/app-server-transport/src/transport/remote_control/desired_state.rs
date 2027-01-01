@@ -20,11 +20,14 @@ pub(super) enum RemoteControlDesiredState {
     // `Unknown` exists only on plain startup, and after an identity change of a durably enabled
     // session, before auth and enrollment scope resolve. Persisted
     // `1` is `Enabled { persistence_preference: Some(true) }`; `0`, `NULL`, or no row are
-    // `Disabled`. The `--remote-control` start is `Enabled { persistence_preference: None }`, so new rows
+    // `NotSaved`. The `--remote-control` start is `Enabled { persistence_preference: None }`, so new rows
     // keep `NULL`; durable RPC enable uses `Some(true)`, so new rows get `1`. Durable disable writes
     // `0` before returning success. `Disabled` carries no
     // preference because disabled sessions do not create enrollments.
     Unknown,
+    /// Off because the current account saved no consent. Another account, whose
+    /// own saved choice is then looked up, may have one. `Disabled` is final.
+    NotSaved,
     Disabled,
     Enabled {
         persistence_preference: Option<bool>,
@@ -61,7 +64,7 @@ pub(super) fn desired_state_from_persisted_enrollment(
             persistence_preference: Some(true),
         }
     } else {
-        RemoteControlDesiredState::Disabled
+        RemoteControlDesiredState::NotSaved
     }
 }
 

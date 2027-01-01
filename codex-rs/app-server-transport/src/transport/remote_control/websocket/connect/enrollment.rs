@@ -370,7 +370,8 @@ async fn enroll_and_persist_remote_control_server(
         RemoteControlDesiredState::Enabled {
             persistence_preference,
         } => persistence_preference,
-        RemoteControlDesiredState::Unknown | RemoteControlDesiredState::Disabled
+        RemoteControlDesiredState::Unknown | RemoteControlDesiredState::NotSaved
+        | RemoteControlDesiredState::Disabled
         | RemoteControlDesiredState::DeferredStartup(_) => {
             return Err(io::Error::new(
                 ErrorKind::Interrupted,

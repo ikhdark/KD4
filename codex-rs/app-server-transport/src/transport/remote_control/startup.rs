@@ -218,7 +218,7 @@ pub async fn start_remote_control(
                         // A completed account id keeps its identity's decision, held for a
                         // requirements re-check. Any other identity change stops remote
                         // control until a decision for the new identity is recorded.
-                        // Then a session that was on by a saved preference looks up
+                        // Then a session that followed a saved preference looks up
                         // what the new identity saved, exactly as at startup.
                         // Use the same auth -> lifecycle -> policy ordering as enable.
                         // A watch can coalesce disable and re-enable during backoff.
@@ -234,6 +234,7 @@ pub async fn start_remote_control(
                                 },
                                 || monitor.publish_stopped(|state| match state {
                                     RemoteControlDesiredState::Unknown
+                                    | RemoteControlDesiredState::NotSaved
                                     | RemoteControlDesiredState::Enabled {
                                         persistence_preference: Some(true),
                                     } => RemoteControlDesiredState::DeferredStartup(

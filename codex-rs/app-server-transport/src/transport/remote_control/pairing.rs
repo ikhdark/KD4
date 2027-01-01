@@ -226,7 +226,8 @@ impl RemoteControlHandle {
             RemoteControlDesiredState::Enabled {
                 persistence_preference,
             } => persistence_preference,
-            RemoteControlDesiredState::Unknown | RemoteControlDesiredState::Disabled
+            RemoteControlDesiredState::Unknown | RemoteControlDesiredState::NotSaved
+            | RemoteControlDesiredState::Disabled
             | RemoteControlDesiredState::DeferredStartup(_) => {
                 return Err(Self::pairing_disabled_error());
             }
