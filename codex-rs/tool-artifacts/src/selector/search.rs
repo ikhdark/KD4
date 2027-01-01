@@ -247,13 +247,18 @@ pub(crate) fn search_logical_artifact(
             return invalid_selector_result(selector, RECOVERY_SELECTION_CANCELLED);
         }
         let found = if let Some(compiled) = &compiled {
-            let hit = if let Some(filter) = &mut candidates {
-                match filter.find(compiled, snapshot, search_offset + cursor, cancellation) {
-                    Ok(hit) => hit,
-                    Err(message) => return invalid_selector_result(selector, message),
+            let filtered = candidates.as_mut()
+                .map(|filter| filter.find(compiled, snapshot, search_offset + cursor, cancellation));
+            let hit = match filtered {
+                Some(Ok(hit)) => hit,
+                Some(Err(message)) if message == RECOVERY_SELECTION_CANCELLED => {
+                    return invalid_selector_result(selector, message);
                 }
-            } else {
-                compiled.find_at(snapshot, search_offset + cursor).map(|m| (m.start(), m.end()))
+                // Too many places hold the literal for it to save work.
+                Some(Err(_)) | None => {
+                    candidates = None;
+                    compiled.find_at(snapshot, search_offset + cursor).map(|m| (m.start(), m.end()))
+                }
             };
             hit.map(|(start, end)| (start - search_offset, end - search_offset))
         } else {

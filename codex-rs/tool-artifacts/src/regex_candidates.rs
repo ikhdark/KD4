@@ -230,11 +230,7 @@ impl Candidates {
         mut cursor: usize,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Option<(usize, usize)>, &'static str> {
-        const LIMIT: &str = concat!(
-            "regex candidate budget exceeded; retry only with a supported regex equivalent to the original query at the same start_byte. ",
-            "Otherwise evaluate the original query using ",
-            crate::selector::search::exact_selection_hint!(),
-        );
+        const LIMIT: &str = "the literals of the regex occur too often to narrow the search";
         let origin = cursor;
         while cursor < bytes.len() {
             if selection_cancelled(cancellation) {
