@@ -135,7 +135,8 @@ pub(crate) fn index_in_background(session: &Arc<Session>, cwd: PathBuf) {
         }
         for _ in 0..BACKGROUND_ROUNDS {
             match codex_rollout::refresh_turn_history(&db, &scope, REFRESH_LIMIT).await {
-                Ok(coverage) if coverage.pending > 0 || coverage.is_busy => {}
+                Ok(coverage) if coverage.is_busy => tokio::time::sleep(BACKGROUND_DELAY).await,
+                Ok(coverage) if coverage.pending > 0 => {}
                 Ok(_) => return,
                 Err(error) => {
                     tracing::debug!(%error, "project history was not indexed in the background");
