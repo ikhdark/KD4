@@ -33,6 +33,8 @@ pub(super) const POLICY_IDENTITY_CHANGED: &str = "remote control policy identity
 pub(super) struct RemoteControlEnrollmentState {
     pub(super) enrollment: StdMutex<Option<RemoteControlEnrollment>>,
     pub(super) selection_changed: watch::Sender<()>,
+    /// Wakes a reconnect that is waiting out its backoff. A service cooldown still counts.
+    pub(super) enable_requested: tokio::sync::Notify,
     client_activity: StdMutex<Arc<client_tracker::ClientActivity>>,
     lock: Arc<Semaphore>,
     persistence_tasks: StdMutex<TaskTracker>,
@@ -97,25 +99,56 @@ impl fmt::Display for RemoteControlServiceDeferred {
 
 impl Error for RemoteControlServiceDeferred {}
 
-/// Stable wire reason and optional RFC3339 deadline; no service body or credential data.
-pub fn remote_control_retry_details(error: &io::Error) -> Option<(&'static str, Option<String>)> {
+pub(super) const TRANSIENT_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Failures that pass without anybody changing anything.
+enum TransientFailure {
+    PairingCodeExpired,
+    Service(Option<time::OffsetDateTime>),
+    AuthPending,
+}
+
+fn transient_failure(error: &io::Error) -> Option<TransientFailure> {
     if error
         .get_ref()
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<enroll::ExpiredPairingCode>)
     {
-        return Some(("remoteControlPairingCodeExpired", None));
+        return Some(TransientFailure::PairingCodeExpired);
     }
-    let service_deadline = error.get_ref()
+    error.get_ref()
         .and_then(|cause| cause.downcast_ref::<RemoteControlServiceDeferred>())
         .map(|deferred| deferred.retry_at)
-        .or_else(|| server_api::retryable_service_deadline(error));
-    if let Some(deadline) = service_deadline {
-        let retry_at = deadline.and_then(|at| at.format(&time::format_description::well_known::Rfc3339).ok());
-        return Some((if retry_at.is_some() { "remoteControlCooldown" } else { "remoteControlServiceUnavailable" }, retry_at));
-    }
-    (error.kind() == io::ErrorKind::WouldBlock).then_some(("remoteControlAuthPending", None))
+        .or_else(|| server_api::retryable_service_deadline(error))
+        .map(TransientFailure::Service)
+        .or_else(|| (error.kind() == io::ErrorKind::WouldBlock).then_some(TransientFailure::AuthPending))
 }
 
+/// How long to wait before repeating an operation after its `failures`th failure.
+pub(super) fn transient_retry_delay(error: &io::Error, failures: u32) -> Option<std::time::Duration> {
+    let backoff = TRANSIENT_RETRY_STEP * 2u32.saturating_pow(failures - 1).min(8);
+    match transient_failure(error)? {
+        // A second expired code in a row means that the clocks disagree.
+        TransientFailure::PairingCodeExpired => (failures == 1).then_some(std::time::Duration::ZERO),
+        TransientFailure::Service(Some(retry_at)) => Some(
+            std::time::Duration::try_from(retry_at - time::OffsetDateTime::now_utc())
+                .unwrap_or_default()
+                .max(TRANSIENT_RETRY_STEP),
+        ),
+        TransientFailure::Service(None) | TransientFailure::AuthPending => Some(backoff),
+    }
+}
+
+/// Stable wire reason and optional RFC3339 deadline; no service body or credential data.
+pub fn remote_control_retry_details(error: &io::Error) -> Option<(&'static str, Option<String>)> {
+    Some(match transient_failure(error)? {
+        TransientFailure::PairingCodeExpired => ("remoteControlPairingCodeExpired", None),
+        TransientFailure::Service(deadline) => {
+            let retry_at = deadline.and_then(|at| at.format(&time::format_description::well_known::Rfc3339).ok());
+            (if retry_at.is_some() { "remoteControlCooldown" } else { "remoteControlServiceUnavailable" }, retry_at)
+        }
+        TransientFailure::AuthPending => ("remoteControlAuthPending", None),
+    })
+}
 impl RemoteControlEnrollmentState {
     pub(super) fn new(
         request_policy: watch::Receiver<RemoteControlPolicyDecision>,
@@ -125,6 +158,7 @@ impl RemoteControlEnrollmentState {
         Self {
             enrollment: StdMutex::new(None),
             selection_changed: watch::Sender::new(()),
+            enable_requested: tokio::sync::Notify::new(),
             client_activity: StdMutex::default(),
             lock: Arc::new(Semaphore::new(1)),
             persistence_tasks: StdMutex::new(TaskTracker::new()),

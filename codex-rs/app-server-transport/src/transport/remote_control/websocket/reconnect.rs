@@ -49,6 +49,10 @@ impl RemoteControlWebsocket {
                 self.auth_recovery = self.auth_manager.unauthorized_recovery();
                 true
             }
+            () = self.current_enrollment.enable_requested.notified() => {
+                self.reconnect_attempt = 0;
+                true
+            }
             () = wait_for_policy_change(&mut self.policy_rx) => true,
             _ = tokio::time::sleep(reconnect_delay) => true,
         }

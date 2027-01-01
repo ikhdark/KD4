@@ -13,6 +13,7 @@ use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const UNKNOWN_PONG_REPLAY_TTL: Duration = Duration::from_secs(30);
+const MAX_UNKNOWN_NOTICES: usize = 64;
 /// One stream starts with one slot and grows only on ACKs. Keep the ordinary
 /// window for bulk traffic. A busy phone also gets a bounded small-message
 /// burst so interleaved updates don't hold RPC replies behind an RTT per eight
@@ -21,6 +22,14 @@ const UNKNOWN_PONG_REPLAY_TTL: Duration = Duration::from_secs(30);
 const REMOTE_CONTROL_STREAM_REPLAY_WINDOW: usize = 8;
 const SMALL_MESSAGE_WINDOW: usize = super::super::CHANNEL_CAPACITY / 2;
 const SMALL_MESSAGE_REPLAY_COST: u32 = 64 * 1024;
+
+/// The one "unknown stream" notice that a client may have on the way.
+pub(super) struct UnknownNotice {
+    slot: Arc<tokio::sync::Semaphore>,
+    _expiry: tokio_util::task::AbortOnDropHandle<()>,
+    /// When a lost message, not a heartbeat, caused the last notice.
+    lost_message_at: Option<tokio::time::Instant>,
+}
 
 #[derive(Clone)]
 pub(super) struct OutboundLane {
@@ -79,11 +88,39 @@ impl OutboundLane {
 }
 
 impl ClientTracker {
+    /// Tells a client at once that its message reached no stream, instead of at
+    /// its next heartbeat. A client whose new streams keep failing must not be
+    /// driven in a tight loop, so this happens once per heartbeat interval.
+    pub(in crate::transport::remote_control) fn report_undeliverable(&mut self, client_id: ClientId, stream_id: StreamId) {
+        let recent = self.unknown.get(&client_id)
+            .and_then(|notice| notice.lost_message_at)
+            .is_some_and(|at| at.elapsed() < super::REMOTE_CONTROL_IDLE_SWEEP_INTERVAL);
+        if recent {
+            return;
+        }
+        tracing::warn!(client_id = client_id.0.as_str(), "a message named a stream that is gone; telling its client");
+        self.send_unknown(client_id.clone(), stream_id);
+        if let Some(notice) = self.unknown.get_mut(&client_id) {
+            notice.lost_message_at = Some(tokio::time::Instant::now());
+        }
+    }
+
     pub(super) fn send_unknown(&mut self, client_id: ClientId, stream_id: StreamId) {
         // Unknown heartbeats are best effort. Waiting here would prevent the
         // reader from handling ACKs that free outbound capacity.
         let Some(cost) = super::super::status_replay_byte_cost(&client_id, &stream_id) else { return };
-        let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return };
+        let previous = self.unknown.get(&client_id);
+        let lost_message_at = previous.and_then(|notice| notice.lost_message_at);
+        let slot_owner = previous
+            .map_or_else(|| Arc::new(tokio::sync::Semaphore::new(1)), |notice| Arc::clone(&notice.slot));
+        let Ok(unknown) = Arc::clone(&slot_owner).try_acquire_owned() else { return };
+        if previous.is_none() && self.unknown.len() >= MAX_UNKNOWN_NOTICES {
+            // A free slot means that the notice was acknowledged or expired.
+            self.unknown.retain(|_, notice| notice.slot.available_permits() == 0);
+            if self.unknown.len() >= MAX_UNKNOWN_NOTICES {
+                return;
+            }
+        }
         let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return };
         let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return };
         let expired = self.shutdown_token.child_token();
@@ -93,18 +130,19 @@ impl ClientTracker {
             },
             prepared: None,
             observation: super::super::delivery_observation::MessageObservation::unknown_client(&client_id, &stream_id),
-            client_id,
+            client_id: client_id.clone(),
             stream_id,
             write_complete_tx: None,
             delivery_failure: Some(expired.clone()),
             replay_credit: OutboundLane::replay_credit(unknown, slot, bytes),
         }).is_ok() {
             let retired = self.replay_retired_tx.clone();
-            self.unknown_expiry = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let expiry = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 tokio::time::sleep(UNKNOWN_PONG_REPLAY_TTL).await;
                 expired.cancel();
                 retired.send_modify(|()| {});
-            })));
+            }));
+            self.unknown.insert(client_id, UnknownNotice { slot: slot_owner, _expiry: expiry, lost_message_at });
         }
     }
 

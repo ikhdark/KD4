@@ -12,7 +12,6 @@ pub(in crate::transport::remote_control) struct RemoteControlTarget {
     pub(in crate::transport::remote_control) enroll_url: String,
     pub(in crate::transport::remote_control) refresh_url: String,
     pub(in crate::transport::remote_control) pair_url: String,
-    pub(in crate::transport::remote_control) pair_status_url: String,
 }
 
 fn is_allowed_remote_control_chatgpt_host(host: &Option<Host<&str>>) -> bool {
@@ -58,9 +57,6 @@ pub(in crate::transport::remote_control) fn normalize_remote_control_url(
     let pair_url = remote_control_url
         .join("wham/remote/control/server/pair")
         .map_err(map_url_parse_error)?;
-    let pair_status_url = remote_control_url
-        .join("wham/remote/control/server/pair/status")
-        .map_err(map_url_parse_error)?;
     let mut websocket_url = remote_control_url
         .join("wham/remote/control/server")
         .map_err(map_url_parse_error)?;
@@ -82,7 +78,6 @@ pub(in crate::transport::remote_control) fn normalize_remote_control_url(
         enroll_url: enroll_url.to_string(),
         refresh_url: refresh_url.to_string(),
         pair_url: pair_url.to_string(),
-        pair_status_url: pair_status_url.to_string(),
     })
 }
 

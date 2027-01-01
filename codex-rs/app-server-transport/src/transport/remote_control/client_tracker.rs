@@ -1,6 +1,7 @@
 mod outbound;
 
 use self::outbound::OutboundLane;
+use self::outbound::UnknownNotice;
 use super::CHANNEL_CAPACITY;
 use super::TransportEvent;
 use super::next_connection_id;
@@ -45,7 +46,7 @@ pub(crate) struct Stopped;
 
 pub(super) enum RetirementReason {
     TransportRetired,
-    InitializeRejectionFailed,
+    InitializeHistoryFull,
     Reinitialized,
     PeerClosed,
     ReassemblyCapacity,
@@ -58,7 +59,7 @@ impl RetirementReason {
     fn as_str(&self) -> &'static str {
         match self {
             Self::TransportRetired => "transport_retired",
-            Self::InitializeRejectionFailed => "initialize_rejection_failed",
+            Self::InitializeHistoryFull => "initialize_history_full",
             Self::Reinitialized => "reinitialized",
             Self::PeerClosed => "peer_closed",
             Self::ReassemblyCapacity => "reassembly_capacity",
@@ -101,6 +102,8 @@ pub(super) enum IngressTrackerEvent {
 
 pub(super) enum IngressEffect {
     Ready,
+    /// The message named a stream that is gone, so nobody received it.
+    Undeliverable(ClientStreamKey),
     Closing(ClientStreamKey),
     Opening(Box<PendingClientOpen>),
 }
@@ -206,8 +209,7 @@ pub(crate) struct ClientTracker {
     closing: HashMap<Id, ClientStreamKey>,
     data_lane: OutboundLane,
     status_lane: OutboundLane,
-    unknown_replay: Arc<tokio::sync::Semaphore>,
-    unknown_expiry: Option<tokio_util::task::AbortOnDropHandle<()>>,
+    unknown: HashMap<ClientId, UnknownNotice>,
     transport_event_tx: ControlReserveSender<TransportEvent>,
     replay_retired_tx: watch::Sender<()>,
     // Unlike the child below, this is not cancelled by tracker-only shutdown.
@@ -234,8 +236,7 @@ impl ClientTracker {
             closing: HashMap::new(),
             data_lane: OutboundLane::new(server_event_tx, super::REPLAY_BYTE_BUDGET),
             status_lane: OutboundLane::new(server_status_tx, super::STATUS_REPLAY_BYTE_BUDGET),
-            unknown_replay: Arc::new(tokio::sync::Semaphore::new(1)),
-            unknown_expiry: None,
+            unknown: HashMap::new(),
             transport_event_tx,
             replay_retired_tx,
             transport_shutdown_token: shutdown_token.clone(),
@@ -391,8 +392,12 @@ impl ClientTracker {
         } = client_envelope;
         let names_no_stream = stream_id.is_none();
         let is_initialize = event.stream_change() == Some(ClientStreamChange::Initialize);
-        let unknown_client_ping = names_no_stream
-            && matches!(&event, ClientEvent::Ping)
+        let unknown_client = names_no_stream
+            && !is_initialize
+            && matches!(
+                &event,
+                ClientEvent::Ping | ClientEvent::ClientMessage { .. } | ClientEvent::InvalidMessage { .. }
+            )
             && self.assigned_stream_id(&client_id).is_none();
         let stream_id = match stream_id {
             Some(stream_id) => stream_id,
@@ -406,7 +411,7 @@ impl ClientTracker {
                 .assigned_stream_id(&client_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    if unknown_client_ping {
+                    if unknown_client {
                         self.unknown_client_stream_id.clone()
                     } else {
                         StreamId(String::new())
@@ -445,30 +450,12 @@ impl ClientTracker {
                         || bytes > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES
                             .saturating_sub(retained_bytes)
                     {
-                        // Reject the initialize without evicting admitted
-                        // identities or reconnecting unrelated streams. The
-                        // reader still commits the envelope in receive order.
-                        warn!("remote control initialize replay identity capacity reached; rejecting initialize");
-                        if let Some(client) = self.clients.get(&client_key)
-                            && let JSONRPCMessage::Request(request) = message
-                        {
-                            // The RPC owner validates the request ID. With no
-                            // live route, no application reply is possible.
-                            if crate::transport::enqueue_request_rejection(
-                                &self.transport_event_tx,
-                                client.connection_id,
-                                request.id,
-                                codex_app_server_protocol_types::JSONRPCErrorError {
-                                    code: codex_app_server_protocol_types::INTERNAL_ERROR_CODE,
-                                    message: "Remote initialize history is full; use a new stream".to_string(),
-                                    data: None,
-                                },
-                            ).is_ok() {
-                                return Ok(IngressEffect::Ready);
-                            }
-                        }
-                        // Never commit a silent rejection on a still-live route.
-                        let closed = self.close_client(&client_key, RetirementReason::InitializeRejectionFailed);
+                        // The identities only serve to recognize repeats. Retire
+                        // this stream and tell its client, which then opens a
+                        // new one; unrelated streams keep theirs. The reader
+                        // still commits the envelope in receive order.
+                        warn!("remote control initialize replay identity capacity reached; retiring the stream");
+                        let closed = self.close_client(&client_key, RetirementReason::InitializeHistoryFull);
                         self.send_unknown(client_id, stream_id);
                         return Ok(if closed { IngressEffect::Closing(client_key) } else { IngressEffect::Ready });
                     }
@@ -507,7 +494,7 @@ impl ClientTracker {
                 }
 
                 if !is_initialize {
-                    return Ok(IngressEffect::Ready);
+                    return Ok(IngressEffect::Undeliverable(client_key));
                 }
 
                 if self.clients.len() + reservations.streams >= MAX_REMOTE_CONTROL_CLIENTS {
@@ -553,9 +540,32 @@ impl ClientTracker {
                     message_bytes,
                 })))
             }
+            ClientEvent::InvalidMessage { request_id, problem } => {
+                let Some(client) = self.clients.get_mut(&client_key) else {
+                    return Ok(IngressEffect::Undeliverable(client_key));
+                };
+                client.last_activity_at = Instant::now();
+                if seq_id.is_some_and(|seq_id| client.last_inbound_seq_id.is_some_and(|last| last >= seq_id)) {
+                    return Ok(IngressEffect::Ready);
+                }
+                // The RPC owner validates the request ID.
+                let connection_id = client.connection_id;
+                crate::transport::enqueue_request_rejection(
+                    &self.transport_event_tx,
+                    connection_id,
+                    request_id,
+                    codex_app_server_protocol_types::JSONRPCErrorError {
+                        code: codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE,
+                        message: problem,
+                        data: None,
+                    },
+                ).map_err(|_| Stopped)?;
+                self.record_inbound_message_delivery(&client_key, seq_id);
+                Ok(IngressEffect::Ready)
+            }
             ClientEvent::ClientMessageChunk { .. } | ClientEvent::Ack { .. } => Ok(IngressEffect::Ready),
             ClientEvent::Ping => {
-                if !unknown_client_ping && let Some(client) = self.clients.get_mut(&client_key) {
+                if !unknown_client && let Some(client) = self.clients.get_mut(&client_key) {
                     client.last_activity_at = Instant::now();
                     let _ = client.status_tx.send(PongStatus::Active);
                     return Ok(IngressEffect::Ready);

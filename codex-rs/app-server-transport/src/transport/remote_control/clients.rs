@@ -26,6 +26,10 @@ const URL_CANNOT_BE_BASE: &str = "remote control URL cannot be a base";
 const REMOTE_CONTROL_CLIENT_MANAGEMENT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
+/// Pages are followed here so that no client has to loop.
+const CLIENT_LIST_PAGE_SIZE: u32 = 100;
+const CLIENT_LIST_MAX_PAGES: usize = 50;
+
 #[derive(Debug, Deserialize)]
 struct ListRemoteControlClientsResponse {
     items: Vec<RemoteControlClientResponse>,
@@ -55,7 +59,8 @@ struct RemoteControlClientResponse {
 enum ClientManagementRequest<'a> {
     List {
         url: &'a Url,
-        params: &'a RemoteControlClientsListParams,
+        cursor: Option<&'a str>,
+        order: Option<RemoteControlClientsListOrder>,
     },
     Revoke {
         url: &'a Url,
@@ -75,34 +80,93 @@ pub(super) async fn list_remote_control_clients_with_pool(
     request_state: &super::RemoteControlEnrollmentState,
     remote_control_url: &str,
     auth_manager: &Arc<AuthManager>,
-    params: RemoteControlClientsListParams,
+    params: &RemoteControlClientsListParams,
 ) -> io::Result<RemoteControlClientsListResponse> {
-    validate_client_list_params(&params)?;
-    let url = environment_clients_url(remote_control_url, &params.environment_id)?;
+    let environment_id = match params.environment_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(environment_id) => environment_id.to_string(),
+        None => request_state
+            .snapshot()
+            .map(|enrollment| enrollment.environment_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "remote control has no enrolled environment yet; enable remote control first",
+                )
+            })?,
+    };
+    let url = environment_clients_url(remote_control_url, &environment_id)?;
     let client = http_clients
         .client_for_url(url.as_str())
         .await
         .map_err(|error| io::Error::other(error.without_url()))?;
-    let response = send_client_management_request(
-        &client,
-        request_state,
-        auth_manager,
-        ClientManagementRequest::List {
-            url: &url,
-            params: &params,
-        },
-        "list remote control clients",
-    )
-    .await?;
+    let mut data = Vec::<RemoteControlClient>::new();
+    let mut listed_account: Option<String> = None;
+    let mut next_cursor = params.cursor.clone();
+    for _ in 0..CLIENT_LIST_MAX_PAGES {
+        let (account_id, page) = request_client_page(
+            &client,
+            request_state,
+            auth_manager,
+            &url,
+            next_cursor.as_deref(),
+            params.order,
+        )
+        .await?;
+        // A cursor belongs to one account; never mix the devices of two.
+        if listed_account.get_or_insert_with(|| account_id.clone()) != &account_id {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                super::POLICY_IDENTITY_CHANGED,
+            ));
+        }
+        data.extend(page.items.into_iter().map(RemoteControlClient::from));
+        let previous = std::mem::replace(&mut next_cursor, page.cursor);
+        if next_cursor.is_none() {
+            break;
+        }
+        if next_cursor == previous {
+            return Err(io::Error::other(
+                "remote control client list returned the same page cursor twice",
+            ));
+        }
+    }
+    // The service can lag a live connection. Only supplement matching rows
+    // for this authenticated account and environment, keeping server order.
+    let selected = request_state.enrollment.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(enrollment) = selected.as_ref()
+        && Some(&enrollment.account_id) == listed_account.as_ref()
+        && enrollment.environment_id == environment_id
+    {
+        request_state.client_activity().merge(&mut data);
+    }
+    Ok(RemoteControlClientsListResponse { data, next_cursor })
+}
+
+async fn request_client_page(
+    client: &RouteAwareClientPool,
+    request_state: &super::RemoteControlEnrollmentState,
+    auth_manager: &Arc<AuthManager>,
+    url: &Url,
+    cursor: Option<&str>,
+    order: Option<RemoteControlClientsListOrder>,
+) -> io::Result<(String, ListRemoteControlClientsResponse)> {
     let ClientManagementResponse {
         account_id,
         status,
         headers,
         body,
         retry_at,
-    } = response;
-    ensure_success_response(status, &headers, &url, body.len(), retry_at, "client list")?;
-    let response = serde_json::from_slice::<ListRemoteControlClientsResponse>(&body).map_err(
+    } = send_client_management_request(
+        client,
+        request_state,
+        auth_manager,
+        ClientManagementRequest::List { url, cursor, order },
+        "list remote control clients",
+    )
+    .await?;
+    ensure_success_response(status, &headers, url, body.len(), retry_at, "client list")?;
+    let page = serde_json::from_slice::<ListRemoteControlClientsResponse>(&body).map_err(
         |err| {
             let err = super::enroll::format_remote_control_decode_error(&err);
             io::Error::other(format!(
@@ -113,46 +177,8 @@ pub(super) async fn list_remote_control_clients_with_pool(
             ))
         },
     )?;
-    let mut data = response
-        .items
-        .into_iter()
-        .map(RemoteControlClient::try_from)
-        .collect::<io::Result<Vec<_>>>()?;
-    // The service can lag a live connection. Only supplement matching rows
-    // for this authenticated account and environment, keeping server order.
-    let selected = request_state.enrollment.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(enrollment) = selected.as_ref()
-        && enrollment.account_id == account_id
-        && enrollment.environment_id == params.environment_id
-    {
-        request_state.client_activity().merge(&mut data);
-    }
-    Ok(RemoteControlClientsListResponse {
-        data,
-        next_cursor: response.cursor,
-    })
+    Ok((account_id, page))
 }
-
-fn validate_client_list_params(params: &RemoteControlClientsListParams) -> io::Result<()> {
-    if params.environment_id.is_empty() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "remote control client list requires environmentId",
-        ));
-    }
-    if params
-        .limit
-        .is_some_and(|limit| !(1..=100).contains(&limit))
-    {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "remote control client list limit must be between 1 and 100",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn revoke_remote_control_client_with_pool(
     http_clients: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
@@ -242,15 +268,12 @@ async fn send_client_management_request_once(
     let auth_headers = auth.request_headers()?;
     let needs_success_body = matches!(request, ClientManagementRequest::List { .. });
     let request = match request {
-        ClientManagementRequest::List { url, params } => {
-            let mut query = Vec::new();
-            if let Some(cursor) = &params.cursor {
-                query.push(("cursor", cursor.clone()));
+        ClientManagementRequest::List { url, cursor, order } => {
+            let mut query = vec![("limit", CLIENT_LIST_PAGE_SIZE.to_string())];
+            if let Some(cursor) = cursor {
+                query.push(("cursor", cursor.to_string()));
             }
-            if let Some(limit) = params.limit {
-                query.push(("limit", limit.to_string()));
-            }
-            if let Some(order) = params.order {
+            if let Some(order) = order {
                 query.push((
                     "order",
                     match order {
@@ -336,11 +359,9 @@ fn environment_clients_url(remote_control_url: &str, environment_id: &str) -> io
     Ok(url)
 }
 
-impl TryFrom<RemoteControlClientResponse> for RemoteControlClient {
-    type Error = io::Error;
-
-    fn try_from(client: RemoteControlClientResponse) -> Result<Self, Self::Error> {
-        Ok(Self {
+impl From<RemoteControlClientResponse> for RemoteControlClient {
+    fn from(client: RemoteControlClientResponse) -> Self {
+        Self {
             client_id: client.client_id,
             display_name: client.display_name,
             device_type: client.device_type,
@@ -348,21 +369,12 @@ impl TryFrom<RemoteControlClientResponse> for RemoteControlClient {
             os_version: client.os_version,
             device_model: client.device_model,
             app_version: client.app_version,
+            // An unreadable date is an unknown date. It must not hide the
+            // list, the only place from which a device can be revoked.
             last_seen_at: client
                 .last_seen_at
-                .map(|last_seen_at| {
-                    OffsetDateTime::parse(&last_seen_at, &Rfc3339)
-                        .map(OffsetDateTime::unix_timestamp)
-                        .map_err(|err| {
-                            io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "failed to parse remote control client last_seen_at `{last_seen_at}`: {err}"
-                                ),
-                            )
-                        })
-                })
-                .transpose()?,
-        })
+                .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
+                .map(OffsetDateTime::unix_timestamp),
+        }
     }
 }

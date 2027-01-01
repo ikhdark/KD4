@@ -1,7 +1,7 @@
 use super::RemoteControlEnableError;
 use super::RemoteControlHandle;
 use super::RemoteControlStartupMode;
-use super::RemoteControlUnavailable;
+use super::RemoteControlLifecycle;
 use super::enroll::persist_remote_control_enrollment;
 use super::protocol::normalize_remote_control_url;
 use super::publish_current_enrollment;
@@ -17,11 +17,12 @@ use tokio::sync::Semaphore;
 pub(super) enum RemoteControlDesiredState {
     // No backend admission until managed requirements allow this startup intent.
     DeferredStartup(RemoteControlStartupMode),
-    // `Unknown` exists only on plain startup before auth and enrollment scope resolve. Persisted
+    // `Unknown` exists only on plain startup, and after an identity change of a durably enabled
+    // session, before auth and enrollment scope resolve. Persisted
     // `1` is `Enabled { persistence_preference: Some(true) }`; `0`, `NULL`, or no row are
-    // `Disabled`. Runtime-only enable is `Enabled { persistence_preference: None }`, so new rows
+    // `Disabled`. The `--remote-control` start is `Enabled { persistence_preference: None }`, so new rows
     // keep `NULL`; durable RPC enable uses `Some(true)`, so new rows get `1`. Durable disable writes
-    // `0` before returning success; runtime-only disable does not write. `Disabled` carries no
+    // `0` before returning success. `Disabled` carries no
     // preference because disabled sessions do not create enrollments.
     Unknown,
     Disabled,
@@ -81,16 +82,13 @@ impl RemoteControlHandle {
             return Ok(self.desired_state_tx.borrow().is_enabled());
         }
 
-        let state_db = self
-            .state_db
-            .as_deref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, RemoteControlUnavailable))?;
         let auth = super::auth::load_remote_control_auth(&self.auth_manager).await?;
         let remote_control_target = normalize_remote_control_url(&self.remote_control_url)?;
         let app_server_client_name =
             self.pairing_persistence_key(/*app_server_client_name*/ None)?;
         let mut current_enrollment = self.current_enrollment.lock().await;
-        let enrollment = state_db
+        let enrollment = self
+            .state_db
             .get_remote_control_enrollment(
                 &remote_control_target.websocket_url,
                 &auth.account_id,
@@ -131,25 +129,30 @@ impl RemoteControlHandle {
         // Capture the generation before waiting on the gate. If disable already
         // published a fresh generation, its persistence is ahead of us in that gate.
         let lifecycle = self.current_enrollment.lifecycle();
+        self.retry_transient(Some(&lifecycle), || self.enable_once(&lifecycle, app_server_client_name))
+            .await
+    }
+
+    async fn enable_once(
+        &self,
+        lifecycle: &Arc<RemoteControlLifecycle>,
+        app_server_client_name: Option<&str>,
+    ) -> io::Result<RemoteControlStatusChangedNotification> {
         self.run_with_policy(async {
             self.ensure_remote_control_allowed()
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
-            let transition = self.run_with_lifecycle(&lifecycle, async {
+            let transition = self.run_with_lifecycle(lifecycle, async {
                 Ok(self.desired_state_rpc_lock.clone().acquire_owned().await.unwrap_or_else(|_| unreachable!()))
             }).await?;
-            let state_db = self
-                .state_db
-                .as_deref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, RemoteControlUnavailable))?;
             let mut auth = super::auth::load_remote_control_auth(&self.auth_manager).await?;
             let remote_control_target = normalize_remote_control_url(&self.remote_control_url)?;
             let app_server_client_name = self.pairing_persistence_key(app_server_client_name)?;
             let app_server_client_name = app_server_client_name.as_deref();
             let status = self.status();
-            let mut current_enrollment = self.run_with_lifecycle(&lifecycle, async {
+            let mut current_enrollment = self.run_with_lifecycle(lifecycle, async {
                 Ok(self.current_enrollment.lock().await)
             }).await?;
-            let (enrollment, _) = self.run_with_lifecycle(&lifecycle, self
+            let (enrollment, _) = self.run_with_lifecycle(lifecycle, self
                 .load_or_enroll_server(
                     &current_enrollment,
                     &mut auth,
@@ -169,14 +172,14 @@ impl RemoteControlHandle {
             }
 
             let persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
-            let write_db = state_db.clone();
+            let write_db = self.state_db.clone();
             let websocket_url = remote_control_target.websocket_url.clone();
             let account_id = auth.account_id.clone();
             let client_name = app_server_client_name.map(str::to_string);
             let ((transition, persistence, _), updated) = self
                 .current_enrollment
                 .run_persistence(
-                    Some(&lifecycle),
+                    Some(lifecycle),
                     (transition, persistence, current_enrollment.permit.clone()),
                     async move {
                         write_db
@@ -196,7 +199,7 @@ impl RemoteControlHandle {
             let _guards = if updated == 0 {
                 persist_remote_control_enrollment(
                     &current_enrollment,
-                    state_db,
+                    &self.state_db,
                     &remote_control_target,
                     &auth.account_id,
                     app_server_client_name,
@@ -219,7 +222,7 @@ impl RemoteControlHandle {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "remote control enable superseded"));
                 }
                 publish_current_enrollment(&mut current_enrollment, &enrollment);
-                self.enable_with_preference_at_identity(identity, Some(true)).map_err(|err| {
+                self.enable_at_identity(identity).map_err(|err| {
                     let kind = match err {
                         RemoteControlEnableError::Unavailable(_) => io::ErrorKind::NotFound,
                         RemoteControlEnableError::DisabledByRequirements(_) => {

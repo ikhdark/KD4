@@ -5,6 +5,7 @@ mod endpoints;
 
 use crate::outgoing_message::OutgoingMessage;
 use codex_app_server_protocol_types::JSONRPCMessage;
+use codex_app_server_protocol_types::RequestId;
 use serde::Deserialize;
 use serde::Serialize;
 pub use advertised_version::remote_control_user_agent;
@@ -50,35 +51,6 @@ pub(super) struct StartRemoteControlPairingResponse {
     pub(super) expires_at: String,
 }
 
-#[derive(Debug, Serialize)]
-pub(super) struct RemoteControlPairingStatusRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) pairing_code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) manual_pairing_code: Option<String>,
-}
-
-#[derive(Clone)]
-pub(super) enum RemoteControlPairingStatusCode {
-    PairingCode(String),
-    ManualPairingCode(String),
-}
-
-impl From<RemoteControlPairingStatusCode> for RemoteControlPairingStatusRequest {
-    fn from(code: RemoteControlPairingStatusCode) -> Self {
-        match code {
-            RemoteControlPairingStatusCode::PairingCode(pairing_code) => Self {
-                pairing_code: Some(pairing_code),
-                manual_pairing_code: None,
-            },
-            RemoteControlPairingStatusCode::ManualPairingCode(manual_pairing_code) => Self {
-                pairing_code: None,
-                manual_pairing_code: Some(manual_pairing_code),
-            },
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ClientId(pub String);
@@ -120,6 +92,12 @@ pub enum ClientEvent {
     /// Local only: retire a route whose segmented upload could not be accepted.
     #[serde(skip)]
     ReassemblyRejected,
+    /// Local only: answer a request that arrived but cannot be used.
+    #[serde(skip)]
+    InvalidMessage {
+        request_id: RequestId,
+        problem: String,
+    },
 }
 
 /// Reader replay, ingress ordering and client tracking must agree on which
@@ -138,7 +116,7 @@ impl ClientEvent {
             } if request.method == "initialize" => Some(ClientStreamChange::Initialize),
             Self::ClientClosed | Self::ReassemblyRejected => Some(ClientStreamChange::Close),
             Self::ClientMessage { .. } | Self::ClientMessageChunk { .. } | Self::Ack { .. }
-            | Self::Ping => None,
+            | Self::Ping | Self::InvalidMessage { .. } => None,
         }
     }
 }

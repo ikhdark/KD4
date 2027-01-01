@@ -33,7 +33,6 @@ use tracing::info;
 
 pub(super) const ENROLLMENT_MISSING: &str =
     "missing remote control enrollment after enrollment step";
-const STATE_DB_REQUIRED: &str = "remote control requires sqlite state db";
 
 fn retrying_after_auth_recovery(err: &impl std::fmt::Display) -> String {
     format!("{err}; retrying after auth recovery")
@@ -41,20 +40,12 @@ fn retrying_after_auth_recovery(err: &impl std::fmt::Display) -> String {
 
 pub(super) async fn prepare_remote_control_enrollment(
     remote_control_target: &RemoteControlTarget,
-    state_db: Option<&StateRuntime>,
+    state_db: &StateRuntime,
     auth_context: &mut RemoteControlAuthContext<'_>,
     enrollment: &mut RemoteControlEnrollmentLease<'_>,
     connect_options: RemoteControlConnectOptions<'_>,
     status_publisher: &RemoteControlStatusPublisher,
 ) -> io::Result<RemoteControlConnectionAuth> {
-    let Some(state_db) = state_db else {
-        **enrollment = None;
-        return Err(io::Error::new(
-            ErrorKind::NotFound,
-            STATE_DB_REQUIRED,
-        ));
-    };
-
     let auth = match load_remote_control_auth(auth_context.auth_manager).await {
         Ok(auth) => auth,
         Err(err) => {
@@ -270,7 +261,7 @@ async fn resolve_desired_state_after_account_change(
 }
 
 pub(super) async fn replace_remote_control_enrollment_if_matches(
-    state_db: Option<&StateRuntime>,
+    state_db: &StateRuntime,
     remote_control_target: &RemoteControlTarget,
     auth_context: RemoteControlEnrollmentAuthContext<'_, '_>,
     current_enrollment: &CurrentRemoteControlEnrollment,
@@ -278,12 +269,6 @@ pub(super) async fn replace_remote_control_enrollment_if_matches(
     connect_options: RemoteControlConnectOptions<'_>,
     status_publisher: &RemoteControlStatusPublisher,
 ) -> io::Result<()> {
-    let Some(state_db) = state_db else {
-        return Err(io::Error::new(
-            ErrorKind::NotFound,
-            STATE_DB_REQUIRED,
-        ));
-    };
     let mut current_enrollment = current_enrollment.lock().await;
     if !current_enrollment
         .as_ref()

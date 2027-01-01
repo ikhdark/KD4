@@ -28,10 +28,7 @@ impl RemoteControlWebsocket {
             }
         };
         self.remote_control_target = Some(remote_control_target.clone());
-        let Some(state_db) = self.state_db.clone() else {
-            self.transition_unknown_to(RemoteControlDesiredState::Disabled);
-            return true;
-        };
+        let state_db = self.state_db.clone();
 
         let mut retry_attempt = 0;
         loop {
