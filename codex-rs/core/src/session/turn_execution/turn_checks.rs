@@ -4,8 +4,22 @@ use codex_command_analysis::checks::CommandChecks;
 use codex_command_analysis::checks::LaunchEnd;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
 use crate::tools::context::CheckEnd;
 use crate::tools::context::CheckFailure;
+
+/// The first words name the notice in recorded sessions.
+const ANSWER_DEFERRED: &str = "Final answer deferred: a check failed, and no later run of it passed.";
+const SETTLE_FAILED_CHECK: &str = concat!(
+    "If you changed anything since, run it again; if not, fix the cause first. ",
+    "If the failure is expected, older than your work or not yours to fix, say so in the answer. This holds a finished answer once.",
+);
+/// A notice names the newest failures. The finished turn keeps all of them on record.
+const MAX_NAMED_FAILURES: usize = 3;
+
+/// Present once this turn was asked about its failed checks.
+struct Asked;
 
 /// The number of a turn's first request. What an earlier turn launched has the one before it.
 pub(super) const FIRST_REQUEST: u64 = 1;
@@ -70,6 +84,34 @@ pub(super) struct StandingFailures {
     /// One sentence for each launch whose failure stands.
     pub(super) sentences: Vec<String>,
     pub(super) calls: Vec<String>,
+}
+
+impl super::TurnExecutionControl {
+    /// Asks once for the checks that failed by themselves and were not answered by a later run.
+    pub(crate) async fn failed_check_request(&self, session: &Session, turn: &TurnContext) -> Option<String> {
+        if turn.extension_data.get::<Asked>().is_some() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for failed in self.checks.failed.iter().rev() {
+            if lines.len() == MAX_NAMED_FAILURES {
+                break;
+            }
+            if matches!(failed.failure.end, CheckEnd::ExitCode(_)) && failed.open.concern_project(turn.cwd()).await {
+                let call = match &failed.launch.call_id {
+                    Some(call_id) => crate::tools::runs::same_call(session, call_id).await,
+                    None => None,
+                };
+                let call = call.map(|call| format!(" The same call again: run_command({call}).")).unwrap_or_default();
+                lines.push(format!("{}{call}", failed.sentence()));
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        turn.extension_data.insert(Asked);
+        Some(format!("{ANSWER_DEFERRED} {SETTLE_FAILED_CHECK}\n{}", lines.join("\n")))
+    }
 }
 
 #[derive(Default)]

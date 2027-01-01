@@ -49,6 +49,8 @@ pub(crate) struct PlanObserved;
 #[derive(Default)]
 struct Inherited {
     finished: Option<String>,
+    /// The last turn of this work ended without an answer, so what comes next is about it.
+    was_cut_off: bool,
     work: Arc<UnfinishedWork>,
 }
 
@@ -68,6 +70,8 @@ pub(super) fn remember_inherited(
             .cloned().collect::<BTreeSet<_>>();
         let history = &session.services.session_extension_data;
         let open_plan = plan.filter(|p| !p.obligations.unresolved.is_empty());
+        let was_cut_off = history.get::<UnfinishedWork>()
+            .is_some_and(|work| work.was_cut_off() && (open_plan.is_some() || !work.endpoints.is_empty()));
         let work = match (open_plan, history.get::<UnfinishedWork>()) {
             // A restart without a saved inventory has durable dispatches but no complete
             // root edit ledger. Do not certify just the edits observed after it.
@@ -86,6 +90,7 @@ pub(super) fn remember_inherited(
         // A settled dispatch can still own edits the root never answered for.
         let finished = plan.filter(|p| p.obligations.unresolved.is_empty() && !work.has_delegations(p));
         Inherited {
+            was_cut_off,
             work,
             finished: finished.map(|p| p.progress_revision.clone()),
         }
@@ -452,11 +457,40 @@ pub(crate) struct Candidate {
 /// leaves open what has run, and says so.
 const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How often a check starts again on the state that something else left meanwhile.
+const MAX_REPEATED_CHECKS: usize = 2;
+
 async fn within_limit<T>(check: impl Future<Output = T>) -> Option<T> {
     tokio::time::timeout(CHECK_LIMIT, check).await.ok()
 }
 
+/// Something can move while this looks, such as a worker that settles. Looking again is this check's
+/// own work. The model is asked only about a state that keeps moving, or about a new message.
 async fn observe(
+    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
+    epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery], is_beside: bool,
+) -> Candidate {
+    let mut candidate = observe_once(session, turn, tracker, epoch, lineage.clone(), closing, is_beside).await;
+    let repeats = within_limit(async {
+        for _ in 0..MAX_REPEATED_CHECKS {
+            let moved = matches!(candidate.gap, Some(RuntimeGap::CandidateChanged));
+            if !moved || session.input_queue.incorporated_user_intent_epoch() != epoch {
+                break;
+            }
+            let next = observe_once(session, turn, tracker, epoch, lineage.clone(), closing, is_beside).await;
+            if matches!(next.gap, Some(RuntimeGap::Unfinished)) {
+                break;
+            }
+            candidate = next;
+        }
+    }).await;
+    if repeats.is_none() {
+        tracing::info!(turn_id = %turn.sub_id, "the finished work kept moving until the limit of its check");
+    }
+    candidate
+}
+
+async fn observe_once(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery], is_beside: bool,
 ) -> Candidate {

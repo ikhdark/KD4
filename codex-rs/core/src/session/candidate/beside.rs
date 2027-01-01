@@ -4,6 +4,8 @@ use super::Session;
 use super::TurnContext;
 use crate::plan_store::PlanExecutionSnapshot;
 use crate::session::TurnInput;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::user_input::UserInput;
 
 /// A user message, and nothing else, started this turn, and it has neither changed a file nor run
@@ -25,7 +27,28 @@ fn resumes_work(input: &UserInput) -> bool {
         || first.eq_ignore_ascii_case("go") && words.next().is_some_and(|word| word.eq_ignore_ascii_case("on"))
 }
 
-pub(crate) fn remember_start(turn: &TurnContext, input: &[TurnInput], plan: Option<&PlanExecutionSnapshot>) {
+fn asks(text: &str) -> bool {
+    text.contains(['?', '？'])
+}
+
+/// The last answer ended with a question, which the user can answer in any words and language.
+async fn was_asked(session: &Session) -> bool {
+    let history = session.clone_history().await;
+    let last = history.raw_items().iter().rev().find_map(|item| match item {
+        ResponseItem::Message { role, content, .. } if role == "assistant" => content.iter().rev().find_map(|part| match part {
+            ContentItem::OutputText { text } => Some(text.trim_end()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    last.and_then(|text| text.lines().next_back()).is_some_and(|line| {
+        line.trim_end_matches(|end: char| !end.is_alphanumeric() && !asks(end.encode_utf8(&mut [0; 4]))).ends_with(['?', '？'])
+    })
+}
+
+pub(crate) async fn remember_start(
+    session: &Session, turn: &TurnContext, input: &[TurnInput], plan: Option<&PlanExecutionSnapshot>,
+) {
     let user_message = input.iter()
         .any(|input| matches!(input, TurnInput::UserInput { content, .. } if !content.is_empty()));
     let other_work = input.iter().any(|input| match input {
@@ -33,7 +56,12 @@ pub(crate) fn remember_start(turn: &TurnContext, input: &[TurnInput], plan: Opti
         TurnInput::ResponseItem(_) | TurnInput::InterAgentCommunication(_) => true,
         TurnInput::AdditionalContext { .. } | TurnInput::InternalResponseItem(_) => false,
     });
-    if user_message && !other_work {
+    if !user_message || other_work || turn.extension_data.get::<super::Inherited>().is_some_and(|work| work.was_cut_off) {
+        return;
+    }
+    let has_question = input.iter().any(|input| matches!(input, TurnInput::UserInput { content, .. }
+        if content.iter().any(|part| matches!(part, UserInput::Text { text, .. } if asks(text)))));
+    if has_question || !was_asked(session).await {
         turn.extension_data.insert(Untouched { plan_progress: plan.map(|plan| plan.progress_revision.clone()) });
     }
 }

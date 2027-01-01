@@ -170,6 +170,8 @@ pub struct NotRun {
     pub edit: Edit,
     /// The newest command that came close, and why it does not count.
     pub nearest: Option<(String, Miss)>,
+    /// The complete call of that command, if it passed on the code from before the last edit.
+    pub again: Option<Arc<serde_json::Value>>,
 }
 
 #[derive(Default)]
@@ -191,7 +193,7 @@ pub struct Runs {
 
 impl Surroundings {
     fn empty() -> Self {
-        Self { environment: Default::default(), edited: Vec::new(), packages: |_, _, _| None }
+        Self { environment: Default::default(), call: None, edited: Vec::new(), packages: |_, _, _| None }
     }
 }
 
@@ -302,6 +304,11 @@ impl Runs {
         }
     }
 
+    /// The complete call that started this command, where the same call can start it again.
+    pub fn same_call(&self, call: &str) -> Option<Arc<serde_json::Value>> {
+        self.commands().iter().find(|command| command.is(call))?.surroundings.call.clone()
+    }
+
     pub fn received_input(&self, call: &str) {
         if let Some(command) = self.commands().iter_mut().find(|command| command.is(call)) {
             command.got_input = true;
@@ -358,7 +365,7 @@ impl Runs {
                 }
             }
             if !found.outcomes.iter().any(Ran::covers) {
-                judgement.not_run.push(NotRun { edit, nearest: found.nearest });
+                judgement.not_run.push(NotRun { edit, nearest: found.nearest, again: found.again });
             }
             judgement.outcomes.extend(found.outcomes);
         }
@@ -396,6 +403,7 @@ fn generated(edit: &Edit, case: &Case<'_>) -> Vec<Edit> {
 struct Found {
     outcomes: Vec<Ran>,
     nearest: Option<(String, Miss)>,
+    again: Option<Arc<serde_json::Value>>,
 }
 
 /// Keep the nearest hint for a missing run separately from actual linked outcomes.
@@ -421,6 +429,9 @@ fn linked_runs(edit: &Edit, case: &mut Case<'_>, is_stopped: &dyn Fn() -> bool) 
                     Some(Err(miss)) => {
                         if found.nearest.as_ref().is_none_or(|(_, seen)| judge::hint(*seen) < judge::hint(miss)) {
                             found.nearest = Some((run.text.clone(), miss));
+                            let passed = matches!(started.command.end, Some((_, End::Passed)));
+                            found.again = started.command.surroundings.call.clone()
+                                .filter(|_| passed && miss == Miss::Outdated);
                         }
                         match miss {
                             Miss::Failed(_) | Miss::Crashed | Miss::Refused | Miss::ServerExit(_) => Some(miss),

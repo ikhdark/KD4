@@ -38,6 +38,8 @@ pub(super) struct UnfinishedWork {
     pub(super) missing_baseline: bool,
     /// The user got an answer about it, with what had not run on record.
     is_answered: AtomicBool,
+    /// The last turn beside or on it ended without any answer.
+    was_cut_off: AtomicBool,
     seen: Mutex<Seen>,
 }
 
@@ -81,6 +83,10 @@ impl UnfinishedWork {
         self.is_answered.load(Ordering::Relaxed)
     }
 
+    pub(super) fn was_cut_off(&self) -> bool {
+        self.was_cut_off.load(Ordering::Relaxed)
+    }
+
     pub(super) fn has_delegations(&self, plan: &PlanExecutionSnapshot) -> bool {
         plan.repair_lineage().candidate_delegations(&self.previous_tasks).next().is_some()
     }
@@ -113,6 +119,7 @@ impl UnfinishedWork {
             "previous_tasks": self.previous_tasks,
             "endpoints": self.endpoints.saved()?,
             "is_answered": self.is_answered(),
+            "was_cut_off": self.was_cut_off(),
             "missing_baseline": self.missing_baseline,
             "seen": serde_json::to_value(&*self.seen()).ok()?,
         }))
@@ -127,6 +134,7 @@ impl UnfinishedWork {
             endpoints: PlanEndpoints::restored(record["endpoints"].clone())?,
             missing_baseline: record["missing_baseline"].as_bool().unwrap_or(false),
             is_answered: record["is_answered"].as_bool()?.into(),
+            was_cut_off: record["was_cut_off"].as_bool().unwrap_or(false).into(),
             // Without them the model is asked for a run once more.
             seen: serde_json::from_value(record["seen"].clone()).unwrap_or_default(),
         })
@@ -153,6 +161,7 @@ pub(crate) async fn save_unfinished_work(
     let Some(work) = session.services.session_extension_data.get::<UnfinishedWork>() else {
         return;
     };
+    work.was_cut_off.store(!has_answer, Ordering::Relaxed);
     // An answer beside the work says nothing about it.
     if has_answer && !is_beside(session, turn).await {
         work.is_answered.store(true, Ordering::Relaxed);

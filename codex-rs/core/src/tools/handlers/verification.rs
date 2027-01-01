@@ -119,7 +119,8 @@ async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> 
         match gap {
             RuntimeGap::Uncovered(files) => result["uncovered"] = files.inventory(&inv.session).await,
             RuntimeGap::Unfinished => result["uncovered"] = gap.record().into(),
-            RuntimeGap::CandidateChanged | RuntimeGap::MissingBaseline | RuntimeGap::UnknownEndpoints => {}
+            RuntimeGap::CandidateChanged | RuntimeGap::MissingBaseline | RuntimeGap::UnknownEndpoints
+            | RuntimeGap::Unreadable(_) => {}
         }
     }
     Ok(result)

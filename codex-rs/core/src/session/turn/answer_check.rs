@@ -21,6 +21,8 @@ pub(super) const NEEDS_RUN: &str =
     "An answer is written, but the changed code has not been seen running. KD4 asked for that first.";
 pub(super) const NEEDS_OPEN_WORK: &str =
     "An answer is written, but steps of the plan are still open. KD4 asked to finish them first.";
+pub(super) const NEEDS_PASSING_CHECK: &str =
+    "An answer is written, but a check failed and was not run again. KD4 asked about that first.";
 pub(super) const NEEDS_CHECK_RESULT: &str =
     "An answer is written, but a check that it depends on had no result yet. KD4 asked for that first.";
 

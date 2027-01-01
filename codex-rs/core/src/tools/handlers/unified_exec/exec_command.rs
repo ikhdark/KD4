@@ -264,7 +264,7 @@ impl ExecCommandHandler {
         crate::tools::command_edits::launching(&tracker, &call_id, &contents, &hook_command, site.native_cwd.as_path()).await;
         let edited = tracker.lock().await.behavior_edits().into_keys().collect();
         crate::tools::runs::launching(
-            &session, &call_id, &effective_environment, edited, expected_case,
+            &session, &call_id, (&arguments, site.native_cwd.as_path()), &effective_environment, edited, expected_case,
         ).await;
         if exact {
             crate::tools::reruns::launching(

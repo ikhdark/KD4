@@ -177,7 +177,7 @@ async fn pending_validation_notice(session: &Session, execution: &TurnExecutionC
     format!("{notice}\n{routes}")
 }
 
-/// Whether an answer that violates the requested output schema earns its single repair.
+/// Whether an answer that violates the requested output schema earns another repair.
 async fn repair_rejected_schema(
     state: &mut TurnLoopState,
     sess: &Arc<Session>,
@@ -197,7 +197,7 @@ async fn repair_rejected_schema(
         if let Err(validation) = schema.validate_text(answer.as_deref()) {
             state.output_state.invalidate_for_repair();
             if logical_generation_budget.can_admit(true)
-                && turn_context.claim_final_response_repair()
+                && turn_context.claim_final_response_repair(&validation)
             {
                 record_developer_steering(
                     sess,
@@ -466,6 +466,15 @@ pub(super) async fn repair_after_stop_hook(
         None => false,
     };
     let open_plan = open_plan.filter(|_| asks_for_plan);
+    let asks_for_checks = ordinary_root && allows_ordinary_final_reconciliation()
+        && !state.generation_budget_error_reported
+        && turn_context.post_tool_stop_reason.get().is_none()
+        && !sess.input_queue.has_pending_input(&sess.active_turn).await;
+    let failed_checks = if asks_for_checks {
+        turn_execution.failed_check_request(sess, turn_context).await
+    } else {
+        None
+    };
     // One request names everything that is open.
     let (kind, reason, notice, disposition) = match (gap, open_plan) {
         (Some(gap), plan) => {
@@ -485,8 +494,13 @@ pub(super) async fn repair_after_stop_hook(
                 settled_state.tool_exposure_revision,
             )),
         ),
-        (None, None) => return Ok(StopHookRepair::Proceed),
+        (None, None) => match &failed_checks {
+            Some(_) => ("failed_check_repair", answer_check::NEEDS_PASSING_CHECK, String::new(), None),
+            None => return Ok(StopHookRepair::Proceed),
+        },
     };
+    let notice = [notice].into_iter().filter(|notice| !notice.is_empty()).chain(failed_checks)
+        .collect::<Vec<_>>().join("\n");
     record_developer_steering(sess, turn_context, kind, notice).await?;
     answer_check::tell_refusal(sess, turn_context, reason).await;
     state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
