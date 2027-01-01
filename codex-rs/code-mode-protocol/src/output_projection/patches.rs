@@ -15,6 +15,8 @@ const COMMITTED_SUMMARY_HEADER: &str = "Success. Updated the following files:\n"
 
 /// Starts the text of a patch refused before any write.
 pub const PATCH_VERIFICATION_FAILED: &str = "apply_patch verification failed: ";
+/// The `kind` of the diagnostic for a file that had changed since the revision that a patch names.
+pub const MERGED_WITH_LATER_CHANGE: &str = "merged_with_later_change";
 
 fn refused_without_effects(raw: &Value) -> bool {
     raw["success"] == false && super::failure_without_effects(raw)

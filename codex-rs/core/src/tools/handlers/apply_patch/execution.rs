@@ -10,6 +10,8 @@ use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::events::PatchEvents;
 use crate::tools::events::ToolEventCtx;
+use super::conflict::merged_edits;
+use super::conflict::other_writers_note;
 use super::policy::file_paths_for_action;
 use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
@@ -184,6 +186,9 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                     .map(|id| id.to_string())
                     .filter(|id| id != &owner)
             });
+        crate::tools::read_revisions::remember_written(runtime.committed_delta());
+        // Before this patch is recorded, which would make it the newest edit of its files.
+        let merged_edits = merged_edits(home, &owner, runtime.committed_delta()).await;
         match workspace::record(home, &owner, parent, &tool_ctx.turn.sub_id, runtime.committed_delta()).await {
             Ok(bridges) => workspace_bridges = bridges,
             Err(error) => tracing::warn!(target: super::APPLY_PATCH_TRACE_TARGET, %error, "workspace journal unavailable; no ownership inferred"),
@@ -221,6 +226,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                     output.diagnostics.push(note);
                 }
                 output.diagnostics.extend(reedit);
+                output.diagnostics.extend(merged_edits);
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {
@@ -251,12 +257,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                         PATCH_FAILED_INSPECT_RECEIPT,
                     ));
                 let mut text = text;
-                for path in file_paths_for_action(&req.action).iter().take(8) {
-                    if let Ok(path) = path.to_abs_path()
-                        && let Some(activity) = workspace::read_activity(home,path.as_path(),&owner).await {
-                        text.push_str(&format!("\nworkspace_activity {}: {activity}",path.as_path().display()));
-                    }
-                }
+                text.push_str(&other_writers_note(home, &owner, file_paths_for_action(&req.action)).await);
                 Ok(ApplyPatchToolOutput::from_delta(
                     text,
                     false,

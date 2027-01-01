@@ -22,6 +22,7 @@ pub use commands::SCRIPT_ONLY_COMMAND_FACTS;
 pub use commands::routine_launch_receipt;
 use routine::RoutineSuccess;
 pub use evidence_sequence::pack_evidence_sequence;
+pub use patches::MERGED_WITH_LATER_CHANGE;
 pub use patches::PATCH_VERIFICATION_FAILED;
 pub use tool_names::is_command_launch_name;
 pub use tool_names::is_command_name;

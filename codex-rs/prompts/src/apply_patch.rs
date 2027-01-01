@@ -43,7 +43,7 @@ Hash-guarded line-range replacement:
 In an Update File hunk, use `@@ codex-range START:END sha256:HASH` followed by replacement lines prefixed with `+`. START and END are 1-based inclusive line numbers in the original file. Require `1 <= START <= END <= original line count`: equal bounds replace one line; `1:N` replaces all N lines of a nonempty file. For insertion without repeating source, use `@@ codex-range after:N sha256:HASH` with only `+` lines. N is the number of original lines before the gap, from 0 (start) through the line count (append). Same-gap inserts keep their supplied order; put them before a replacement starting at N+1. Textual additions-only hunks remain valid. A trailing newline does not add a line. Use `+` alone for an empty replacement line, not an unprefixed blank separator. A header with no body is rejected; delete with an exact `-` line for every selected line or use ordinary deletion hunks. If a range includes explicit `-` or space-prefixed context lines, those old lines must match the entire selected region exactly; the patch does not search for another site.
 Read the full selected region first.
 Multiple ranges in one hunk refer to the same original file and must be ordered and nonoverlapping, including relative to preceding chunks.
-A stale hash is rejected before any write; reconcile current source before retrying.
+If the file changed after the revision that HASH names, a range or counted edit is merged with that change when the two are clearly separate, and the result says so. Otherwise it is rejected before any write; reconcile current source before retrying.
 In Code Mode, a patch can be generated and applied in the same cell as the read that feeds it.
 Example (substitute the prefix from the actual file read; this replaces original lines 2 and 3 with one line):
 ```text
@@ -65,7 +65,7 @@ Use only one Update File hunk per endpoint, including path aliases; do not mix l
 All chunks use the original file snapshot; matches from different chunks may not overlap.
 Each snapshot permits at most 1,024 counted chunks and bounded aggregate search work (256 MiB, or two complete scans for larger sources).
 Literal replacement preserves all bytes outside matches, including mixed line endings, BOM and final-newline state; replacement bytes may intentionally change them.
-All file counts, revisions and candidate prerequisites are validated before any write.
+All file counts, revisions and candidate prerequisites are validated before any write; a merge must leave the counts as the patch intends.
 Use revision guards below for read-only dependencies and move destinations too.
 
 Unique-anchor section replacement:

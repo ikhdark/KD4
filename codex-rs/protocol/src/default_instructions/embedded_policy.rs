@@ -144,7 +144,8 @@ Avoid redundant work, not required coverage.
 Apply the validation policy and all scope, permission, read-only, user and repository restrictions to direct, wrapped and delegated work.
 Inspect delegated workloads; tool admission never expands authority.
 
-Finish related edits before verification and do not change running inputs.
+Finish related edits before verification and do not change the inputs of your own running checks.
+Do not delay edits for a build or check of another session or agent: a run that misses a patch is reported to whoever started it.
 Reproduce a failure only when the evidence is insufficient.
 After a fix, repeat permitted verification for failures still relevant and results the fix invalidated.
 Never conceal failures or weaken, skip or delete checks to pass.

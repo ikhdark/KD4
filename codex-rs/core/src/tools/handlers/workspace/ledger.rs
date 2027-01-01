@@ -113,20 +113,24 @@ pub(super) struct Edit {
     pub(super) before: Option<String>,
 }
 
-/// The edits recorded after `position`, oldest first.
-pub(super) async fn edits_after(home: &Path, position: i64) -> Vec<Edit> {
-    let Some(db) = reader(home).await else { return Vec::new(); };
+/// The edits recorded after `position`, oldest first. `None` if the record cannot be read.
+pub(super) async fn edits_after(home: &Path, position: i64) -> Option<Vec<Edit>> {
+    if !tokio::fs::try_exists(location(home)).await.ok()? {
+        // Nothing was ever recorded, unless a position says that the record has been lost.
+        return (position == 0).then(Vec::new);
+    }
+    let db = reader(home).await?;
     let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
         "SELECT seq,path,endpoint,owner,pre FROM mutations WHERE seq>? AND endpoint IS NOT NULL ORDER BY seq",
     )
     .bind(position)
     .fetch_all(&db)
     .await
-    .unwrap_or_default();
-    rows.into_iter().filter_map(|(seq, key, endpoint, owner, before)| {
+    .ok()?;
+    Some(rows.into_iter().filter_map(|(seq, key, endpoint, owner, before)| {
         let path = PathUri::parse(&endpoint).ok()?.to_abs_path().ok()?.to_path_buf();
         Some(Edit { seq, key, path, owner, before })
-    }).collect()
+    }).collect())
 }
 
 /// The hash of a file's content. None where there is no file.

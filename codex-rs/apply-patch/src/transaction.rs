@@ -18,7 +18,9 @@ use tokio::task::JoinHandle;
 use crate::preflight::endpoints::MutationEndpoints;
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const CONTENTION_RETRY_BUDGET: Duration = Duration::from_millis(200);
+/// The gate orders the patches of one process. Patches of other processes meet only here, and hold an
+/// endpoint for about a second. Returning sooner costs the model a request for the same patch.
+const CONTENTION_RETRY_BUDGET: Duration = Duration::from_secs(3);
 const CONTENTION_MAX_BACKOFF: Duration = Duration::from_millis(40);
 
 pub(crate) struct PatchTransaction {

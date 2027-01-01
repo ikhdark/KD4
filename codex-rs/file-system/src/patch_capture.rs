@@ -4,6 +4,22 @@ use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
+use std::time::Instant;
+
+/// How long to outlast the other holders of a bucket, and how often to look. One file mutation or
+/// directory listing holds it for milliseconds, but there is no queue.
+#[derive(Clone, Copy)]
+struct Patience {
+    budget: Duration,
+    max_delay: Duration,
+}
+
+/// Readers that look as often as writers crowd them out: overlapping shared locks leave no gap.
+const READER: Patience = Patience { budget: Duration::from_secs(2), max_delay: Duration::from_millis(16) };
+/// A refused writer rolls back a whole patch, or leaves a recovery file behind after it was committed.
+const WRITER: Patience = Patience { budget: Duration::from_secs(4), max_delay: Duration::from_millis(2) };
+const FIRST_DELAY: Duration = Duration::from_millis(1);
 
 const CAPTURE_IN_PROGRESS: &str = "native patch capture is in progress; retry after its owner finishes";
 const READ_DURING_CAPTURE: &str = "native patch capture is in progress; this read does not establish that the file is absent";
@@ -28,10 +44,25 @@ fn lock_error(error: TryLockError, contention: &'static str) -> io::Error {
     }
 }
 
+/// Callers run on blocking filesystem workers. Contention that outlasts the budget is still refused.
+fn admit(patience: Patience, try_lock: impl Fn() -> Result<(), TryLockError>) -> Result<(), TryLockError> {
+    let deadline = Instant::now() + patience.budget;
+    let mut delay = FIRST_DELAY;
+    loop {
+        match try_lock() {
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(patience.max_delay);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The mutation owner resolves this parent through its pinned directory handle.
 pub(super) fn acquire_for_resolved_parent(parent: &Path) -> io::Result<File> {
     let file = open_capture_lock(parent)?;
-    file.try_lock().map_err(|error| lock_error(error, CAPTURE_IN_PROGRESS))?;
+    admit(WRITER, || file.try_lock()).map_err(|error| lock_error(error, CAPTURE_IN_PROGRESS))?;
     Ok(file)
 }
 
@@ -56,6 +87,6 @@ pub fn guard_patch_read(path: &Path) -> io::Result<Option<File>> {
 
 pub(super) fn guard_read_for_resolved_parent(parent: &Path) -> io::Result<File> {
     let file = open_capture_lock(parent)?;
-    file.try_lock_shared().map_err(|error| lock_error(error, READ_DURING_CAPTURE))?;
+    admit(READER, || file.try_lock_shared()).map_err(|error| lock_error(error, READ_DURING_CAPTURE))?;
     Ok(file)
 }

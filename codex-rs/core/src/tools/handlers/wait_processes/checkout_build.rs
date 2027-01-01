@@ -18,7 +18,7 @@ pub(super) const DESCRIPTION: &str =
     "Use checkout_build instead of processes and mode to observe recognized builds in the current Git checkout across sessions of this local runtime and home.";
 pub(super) const EXCLUSIVE: &str = "checkout_build cannot be combined with processes or mode.";
 const REQUEST: &str =
-    "status returns busy, released or unknown; wait subscribes until no tracked build remains busy or the budget ends. Unknown means no reliable observation. This is not build success, coverage of external processes, a lock or permission to edit.";
+    "status returns busy, released or unknown; wait subscribes until no tracked build remains busy or the budget ends. Unknown means no reliable observation. This is not build success, coverage of external processes, a reservation of the checkout or authorization to edit, and busy is no reason to delay edits.";
 
 codex_protocol::wire_status!(Request {
     Status => "status",

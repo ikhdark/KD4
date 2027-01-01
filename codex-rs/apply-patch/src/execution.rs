@@ -73,7 +73,9 @@ pub(super) async fn apply_hunks_with_verified_action(
             || "patch destination changed after verification; no files were changed".into())?;
         let prepared = preflight_hunks_interruptible(
             hunks, previous_updates, cwd, fs, is_cancelled, Some(&action.prepared),
-            PreflightConflicts::default(), bound,
+            // A verified merge is reused while its source is unchanged. After another change it would
+            // be a new text that nobody verified or approved, so the named revision is then stale.
+            PreflightConflicts::default(), bound, |_, _| None,
         ).await?;
         for (path, change) in action.changes() {
             check_patch_cancelled(is_cancelled)?;

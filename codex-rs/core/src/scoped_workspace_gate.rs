@@ -111,6 +111,33 @@ impl WorkspaceLease {
             track.phase = phase;
         }
     }
+    pub(crate) fn is_exclusive(&self) -> bool {
+        self.gate.claims.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
+            .any(|claim| Arc::ptr_eq(&claim.identity, &self.identity) && matches!(claim.access, Access::Write))
+    }
+
+    /// Claims more paths for an operation that already runs. It never waits for them, because two
+    /// operations that each hold a claim could then wait for each other. False if one is held.
+    pub(crate) fn try_extend(&self, more: &NativeFootprint) -> bool {
+        let mut claims = self.gate.claims.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = claims.iter().position(|claim| Arc::ptr_eq(&claim.identity, &self.identity)) else {
+            return false;
+        };
+        let held = match &claims[index].access {
+            Access::Write => return true,
+            Access::Read => return false,
+            Access::Additions(held) => held,
+        };
+        let access = Access::Additions(held.union(more.resources()).cloned().collect());
+        let is_held = claims.iter().enumerate()
+            .any(|(other, claim)| other != index && claim.admitted && access.conflicts(&claim.access));
+        if !is_held {
+            claims[index].access = access;
+        }
+        !is_held
+    }
+
     pub(crate) fn downgrade(self) -> Self {
         {
             let mut claims = self

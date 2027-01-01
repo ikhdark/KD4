@@ -2,6 +2,14 @@
 //! `Expect:`, `codex-range`, `codex-replace`, `codex-anchor` and `codex-json`.
 use std::fmt;
 
+use sha2::Digest;
+use sha2::Sha256;
+
+/// The whole-file hash that a reference is resolved against.
+pub(crate) fn sha256_hex(contents: &str) -> String {
+    hex::encode(Sha256::digest(contents.as_bytes()))
+}
+
 /// Shortest accepted hexadecimal prefix.
 const MIN_PREFIX_LEN: usize = 12;
 const FULL_LEN: usize = 64;

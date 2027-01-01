@@ -1,6 +1,8 @@
 //! Check what an attempt changed while others may patch, and admit the state that lies there then.
 
-use codex_agent_task_store::{AgentTask, LocalAgentTaskStore, ReceiptDraft, StoreError};
+use std::path::PathBuf;
+
+use codex_agent_task_store::{AgentTask, LocalAgentTaskStore, ReceiptDraft, StoreError, worker_scratch};
 use tokio_util::sync::CancellationToken;
 
 use crate::FunctionCallError;
@@ -9,6 +11,7 @@ use crate::session::Session;
 use crate::session::candidate::{WorkerCheck, worker_handoff};
 use crate::session::step_context::StepContext;
 use crate::tools::context::SharedTurnDiffTracker;
+use crate::workspace_operation_gate::{OperationClaim, acquire_patch_operation_with_timeout};
 
 use super::super::{refusal, task_store_error};
 use super::SUBMIT_AGENT_RECEIPT_TOOL;
@@ -32,7 +35,7 @@ fn cancelled() -> FunctionCallError {
 
 impl Handoff<'_> {
     /// The lease protects the dispatch-to-handoff comparison, so keep it until the receipt is sealed.
-    /// The check can take long, and every patch in the workspace waits for the lease, so it never
+    /// The check can take long, and every patch of the attempt's files waits for the lease, so it never
     /// holds one. What changed meanwhile is named in the receipt and not checked again.
     pub(super) async fn admit(&self) -> Result<(WorkspaceLease, WorkerCheck), FunctionCallError> {
         // Under the lease no patch is half written, or written but not yet on record.
@@ -80,9 +83,9 @@ impl Handoff<'_> {
             &self.step.environments, self.cancellation,
         ).await?.ok_or_else(|| FunctionCallError::RequiredOperationBlocked("receipt: local source environment unavailable".into()))?;
         let call = WorkspaceGateCall { tool_name: SUBMIT_AGENT_RECEIPT_TOOL.into(), call_id: self.call_id.into() };
-        let admission = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(
-            primary.native_cwd(), None, call,
-        );
+        let (root, held) = self.held_still().await?;
+        let claim = OperationClaim::Subtrees { root: &root, paths: &held };
+        let admission = acquire_patch_operation_with_timeout(primary.native_cwd(), claim, call);
         let lease = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => return Err(cancelled()),
@@ -94,6 +97,19 @@ impl Handoff<'_> {
         };
         lease.set_phase(OperationPhase::HandoffCapture);
         Ok(lease)
+    }
+
+    /// All that this attempt may patch, which is also all that the seal compares. Patches elsewhere in the
+    /// workspace do not wait for it, and one that generates edits in here has to claim them first.
+    async fn held_still(&self) -> Result<(PathBuf, Vec<PathBuf>), FunctionCallError> {
+        let assignment = &self.task.assignment;
+        let owner = self.session.services.agent_control.task_coordinator()
+            .get_agent_task_authorization(assignment.assignment_id).await
+            .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
+        let held = assignment.write_scope.iter().map(|scope| PathBuf::from(&scope.path))
+            .chain([PathBuf::from(worker_scratch(assignment.assignment_id))])
+            .collect();
+        Ok((PathBuf::from(&owner.repo_root), held))
     }
 
     /// The store validates declarations at the seal. Don't open worker-supplied paths before then:

@@ -14,6 +14,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::tools::context::SharedTurnDiffTracker;
+use crate::tools::handlers::workspace::edits_during_run;
 use crate::session::candidate::Candidate;
 use crate::session::candidate::DeliveryScope;
 use crate::session::step_context::StepContext;
@@ -39,6 +40,8 @@ const WORK_CHANGED_AFTER_ANSWER: &str =
     "The work changed after this answer was written. The answer and earlier runs may not cover its current state.";
 const RESULT_MISSES_EDITS: &str =
     "Files changed after a build, check or test run had started, so its result does not cover them.";
+const RESULT_NOT_COMPARED: &str =
+    "Whether files changed during a build, check or test run could not be established, so its result may not cover the current source.";
 
 async fn assess_completion_state(
     sess: &Session,
@@ -114,13 +117,17 @@ async fn assess_completion_state(
         assessment.verification_gaps.push(WORK_CHANGED_AFTER_ANSWER.into());
     }
     // A native final can bypass the next sampling pass and its input notice.
+    let mut not_compared = false;
     if let Some(environment) = native_delivery_environment {
-        let missed = crate::tools::handlers::workspace::edits_during_run::missed_edits(
-            sess, turn_context, Some(environment),
-        ).await;
-        if !missed.is_empty() {
+        let runs = edits_during_run::settle_ended(sess, turn_context, Some(environment)).await;
+        if !runs.missed.is_empty() {
             assessment.advisories.push(RESULT_MISSES_EDITS.into());
         }
+        not_compared = !runs.not_compared.is_empty();
+    }
+    // The next pass over a kept run comes only with the next turn.
+    if not_compared || edits_during_run::has_failed_pass(sess, turn_context.environments.primary()) {
+        assessment.advisories.push(RESULT_NOT_COMPARED.into());
     }
     assessment.advisories.extend(changed_tests.advisories());
     (assessment, runtime_gap)

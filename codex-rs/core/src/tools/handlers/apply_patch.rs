@@ -56,13 +56,16 @@ use codex_code_mode::PATCH_VERIFICATION_FAILED;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 pub(super) use preview::PatchPreview;
+use conflict::other_writers_note;
 use conflict::read_snapshot_note;
 use preview::convert_apply_patch_hunks_to_protocol;
 use workspace_admission::PATCH_WORKSPACE_CANCELLED;
 use workspace_admission::PatchWorkspaceWaitError;
 use workspace_admission::acquire_patch_workspace;
 use workspace_admission::native_addition_paths;
+use workspace_admission::patch_workspace_busy;
 use workspace_admission::patch_workspace_cancelled;
+use crate::workspace_operation_gate::AdmissionRefusal;
 
 /// Handles freeform `apply_patch` requests and applies verified patches.
 #[derive(Default)]
@@ -330,10 +333,10 @@ impl ApplyPatchHandler {
                 }
             };
             let owner = checkout.as_ref().and_then(|checkout| checkout.workspace_override());
-            // A cross-checkout edit still resolves relative headers against
-            // the original cwd. Claim the actual owner without a narrow
-            // footprint computed relative to the wrong directory.
-            let additions = owner.is_none().then(|| native_addition_paths(&args.hunks)).flatten();
+            // A cross-checkout edit still resolves relative headers against the
+            // original cwd, so name its files from there and not from the owner.
+            let additions = native_addition_paths(&args.hunks).map(|paths| paths.into_iter()
+                .map(|path| turn_environment.native_cwd().as_path().join(path)).collect::<Vec<_>>());
             let workspace_operation_permit = match acquire_patch_workspace(
                 owner.unwrap_or_else(|| turn_environment.native_cwd()),
                 additions.as_deref(),
@@ -347,6 +350,24 @@ impl ApplyPatchHandler {
             .await
             {
                 Ok(permit) => permit,
+                // Keep the text: sending it again costs the model as much as writing it did. A retry is
+                // kept as it was submitted, with its amendments, so it gets an id of its own.
+                Err(PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message)))
+                    if retry_id.is_some() || retries::can_offer_retry(&requested_hunks, false) =>
+                {
+                    let kept = match &retry_id {
+                        Some(id) => session.services.retained_patches.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .rotate(id, &retained_input).map_err(FunctionCallError::RespondToModel)?,
+                        None => session.services.retained_patches.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(&retained_input, turn_environment.cwd(), &Default::default(), None),
+                    };
+                    let failure = patch_workspace_busy(message, kept.is_some());
+                    return Ok(ApplyPatchToolOutput::from_delta(
+                        failure.message.clone(), false, &unattempted, call_id.clone(),
+                    ).with_retry(kept).with_failure(failure));
+                }
                 Err(error) => {
                     *cancelled_waiting_for_workspace = matches!(error, PatchWorkspaceWaitError::Cancelled);
                     return Err(error.into());
@@ -391,13 +412,14 @@ impl ApplyPatchHandler {
                 Some(prior) => Err(
                     codex_apply_patch::ApplyPatchError::PatchContextMismatch(prior.mismatch)),
                 None => codex_apply_patch::verify_apply_patch_args(
-                    args, turn_environment.cwd(), fs.as_ref(),
+                    args, turn_environment.cwd(), fs.as_ref(), crate::tools::read_revisions::find,
                 ).await,
             };
             match verified {
                 Ok(changes) => {
                     let (changes, reconciliation) = crate::tools::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token, checkout,
+                        &workspace_operation_permit,
                     ).await.map_err(FunctionCallError::structured)?;
                     changes.check_publications(publication_refusal).await
                         .map_err(publication::refused_publication)?;
@@ -482,8 +504,15 @@ impl ApplyPatchHandler {
                             .retain(&retained_input, turn_environment.cwd(), &Default::default(), observed_source)
                     }).flatten();
 
-                    let read_note =
+                    let mut read_note =
                         read_snapshot_note(&session, mismatches).await;
+                    if parse_error.is_revision_guard_mismatch() {
+                        let files = requested_hunks.iter()
+                            .filter_map(|hunk| hunk.resolve_path(turn_environment.cwd()).ok()).collect::<Vec<_>>();
+                        read_note.push_str(&other_writers_note(
+                            turn.config.codex_home.as_path(), &session.thread_id.to_string(), files,
+                        ).await);
+                    }
                     let rejected = codex_apply_patch::AppliedPatchDelta::rejected(
                         &requested_hunks, turn_environment.cwd(), &parse_error,
                     );

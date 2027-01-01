@@ -249,6 +249,8 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
     },
 
     async verify(patch, before, render) {
+      if (metLaterChange(patch))
+        return {review:incompleteReview(patch, mergedReviewReason), exact_postimages:false};
       let review;
       try {
         const expected = render();

@@ -9,6 +9,9 @@ use sha2::Sha256;
 
 use super::PreflightConflicts;
 use super::finish_preflight;
+use super::reconcile::Reconciled;
+use super::reconcile::earlier_revision;
+use super::reconcile::reconcile;
 use super::rust_format;
 use super::text_worker::estimated_chunk_work;
 use super::text_worker::run_patch_text_work;
@@ -20,6 +23,7 @@ use crate::IoError;
 use crate::PatchByteIdentity;
 use crate::PatchContextMismatchKind;
 use crate::PreflightEndpointFailure;
+use crate::ReadRevision;
 use crate::check_patch_cancelled;
 use crate::counted_replace;
 use crate::edit::PreparedSource;
@@ -42,6 +46,7 @@ pub(crate) async fn preflight_hunks_interruptible(
     verified: Option<&[Option<AppliedPatch>]>,
     mut failures: PreflightConflicts,
     bound: &std::collections::HashMap<PathUri, PathUri>,
+    revisions: ReadRevision,
 ) -> Result<Vec<Option<AppliedPatch>>, ApplyPatchError> {
     let mut prepared = Vec::with_capacity(hunks.len());
     let final_updates = final_update_roots(hunks, previous_updates);
@@ -83,13 +88,20 @@ pub(crate) async fn preflight_hunks_interruptible(
                 };
                 let hunk_path = hunk.path().to_path_buf();
                 let first = final_updates[ordinal];
+                // A bound endpoint restores one exact object, which a merge would not be.
+                let earlier = if previous_update.is_none() && endpoint.is_none() {
+                    earlier_revision(hunk, &path, &original_contents, revisions)
+                } else {
+                    None
+                };
                 let extra_source_bytes =
-                    prior_source(first, ordinal, &prepared).map_or(0, str::len);
+                    prior_source(first, ordinal, &prepared).map_or(0, str::len)
+                        + earlier.as_ref().map_or(0, |text| text.len());
                 // Only same-request candidates derived from byte-identical sources
                 // (including in-memory chain predecessors) can skip matching.
                 let reused = verified.and_then(|items| items.get(ordinal)?.as_ref())
                     .filter(|candidate| candidate.original_contents == original_contents)
-                    .map(|candidate| candidate.new_contents.clone());
+                    .map(|candidate| (candidate.new_contents.clone(), candidate.merged_with.clone()));
                 let rejected_source;
                 (prepared, failures, rejected_source) = run_patch_text_work(
                     &path,
@@ -100,15 +112,33 @@ pub(crate) async fn preflight_hunks_interruptible(
                     move |path, original_contents, chunks, worker_cancel| {
                         let mut rejected_source = None;
                         let source = PreparedSource::with_cancel(&original_contents, worker_cancel);
-                        let candidate = reused.map_or_else(
-                            || new_contents_from_prepared(path, &source, chunks, hunk_ordinal).map(Arc::from),
+                        let mut candidate = reused.map_or_else(
+                            || new_contents_from_prepared(path, &source, chunks, hunk_ordinal)
+                                .map(|text| (Arc::from(text), None)),
                             Ok,
                         );
+                        if let Some(earlier) = earlier
+                            && candidate.as_ref().is_err_and(ApplyPatchError::is_revision_guard_mismatch)
+                        {
+                            match reconcile(path, &earlier, &original_contents, chunks, worker_cancel)? {
+                                Some(Reconciled::Merged { text, later_change }) =>
+                                    candidate = Ok((Arc::from(text), Some(later_change))),
+                                // One answer for the file. Each chunk names the same stale revision.
+                                Some(Reconciled::Conflict(error)) => {
+                                    rejected_source = Some(observed_preimage(ordinal, None, &original_contents));
+                                    failures.push(error, false);
+                                    prepared.push(None);
+                                    return Ok((prepared, failures, rejected_source));
+                                }
+                                None => {}
+                            }
+                        }
                         match candidate {
-                            Ok(new_contents) => {
+                            Ok((new_contents, merged_with)) => {
                                 let update = AppliedPatch {
                                     original_contents,
                                     new_contents,
+                                    merged_with,
                                 };
                                 // Validate only the final result of a chain, before any write.
                                 if let Some(error) = update_regression(
@@ -210,6 +240,7 @@ pub(crate) async fn preflight_hunks_interruptible(
                 Ok(contents) => prepared.push(Some(AppliedPatch {
                     original_contents: Arc::from(contents),
                     new_contents: Arc::from(""),
+                    merged_with: None,
                 })),
                 Err(error) => {
                     failures.rejected.push(rejected_read(ordinal, &error));

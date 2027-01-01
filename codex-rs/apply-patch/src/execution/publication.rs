@@ -219,7 +219,11 @@ pub(super) async fn apply_hunks_to_files(
                 let AppliedPatch {
                     original_contents,
                     new_contents,
+                    merged_with,
                 } = update;
+                if let Some(later_change) = merged_with {
+                    delta.merged.push(crate::MergedFile { path: path_uri.clone(), later_change });
+                }
                 if let Some(dest_uri) = hunk.resolve_move_path(cwd)? {
                     if let Some(mode) = preimage_mode(&dest_uri).await {
                         delta.preimage_modes.entry(dest_uri.to_path_buf()).or_insert(mode);

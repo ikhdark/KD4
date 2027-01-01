@@ -18,5 +18,12 @@ pub(super) fn record_delivered_read(
         crate::tools::source_changes::remember(
             turn, &origin.resolved_path, uri, canonical, complete_read,
         );
+        // A selection carries the hash of the whole file, and a patch can name that.
+        if canonical.complete
+            && let Ok(path) = codex_utils_path_uri::PathUri::parse(uri)
+            && let Ok(text) = std::str::from_utf8(&canonical.bytes)
+        {
+            crate::tools::read_revisions::remember(&path, text);
+        }
     }
 }

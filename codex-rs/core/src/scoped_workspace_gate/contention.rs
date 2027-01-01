@@ -20,7 +20,7 @@ const NO_CONFLICT: &str =
 const OTHER_SESSION: &str =
     " A conflicting call that is not one of yours belongs to another session or agent using the same gate.";
 const WAIT_FOR_HOLDER: &str =
-    " Wait for a conflicting active operation to finish before retrying; do not restart it or bypass the workspace lock.";
+    " Trying again waits for it again, so do not poll for it first. Do not restart it or bypass the workspace lock.";
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -146,13 +146,11 @@ pub(super) async fn append_edits(
             .filter(|label| !label.contains(['\r', '\n']))
             .ok_or(INVALID_REPAIR_ENDPOINT)?;
         let label = label.replace('\\', "/");
-        if bind_endpoints {
-            writeln!(
-                guards,
-                "{GUARD_FILE_MARKER}{label}\n{EXPECT_MARKER}{}{}{GUARD_ENDPOINT_FIELD}{}",
-                SourceHashRef::SCHEME, edit.source_sha256, target_uri.as_str(),
-            ).map_err(|_| REPAIR_ENCODING_FAILED)?;
-        }
+        // The scan judged this exact revision. A merge with a later change could miss a new reference.
+        let endpoint = if bind_endpoints { format!("{GUARD_ENDPOINT_FIELD}{}", target_uri.as_str()) } else { String::new() };
+        writeln!(
+            guards, "{GUARD_FILE_MARKER}{label}\n{EXPECT_MARKER}{}{}{endpoint}", SourceHashRef::SCHEME, edit.source_sha256,
+        ).map_err(|_| REPAIR_ENCODING_FAILED)?;
         writeln!(suffix, "{UPDATE_FILE_MARKER}{label}").map_err(|_| REPAIR_ENCODING_FAILED)?;
         for change in edit.changes {
             if change.from.is_empty() || change.from == change.to || change.count != 1 {
@@ -198,7 +196,9 @@ pub(super) async fn append_edits(
     let args =
         codex_apply_patch::parse_patch(&combined).map_err(|_| REPAIR_ENCODING_FAILED)?;
     let verified =
-        codex_apply_patch::verify_apply_patch_args(args, &action.cwd, fs.as_ref())
+        codex_apply_patch::verify_apply_patch_args(
+            args, &action.cwd, fs.as_ref(), crate::tools::read_revisions::find,
+        )
             .await;
     let Ok(candidate) = verified else {
         return Err("repair guards or native patch verification did not match");

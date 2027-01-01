@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use codex_code_mode_protocol::MERGED_WITH_LATER_CHANGE;
 use codex_code_mode_protocol::PatchChangeKind;
 use codex_code_mode_protocol::PatchOutcome;
 use codex_code_mode_protocol::RetrievalAvailability;
@@ -76,6 +77,7 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
     );
     values["ReadFilePathLimit"] = serde_json::json!(READ_FILE_PATH_LIMIT);
     values["LastReadFact"] = serde_json::json!(super::own_edits::LAST_READ_FACT);
+    values["MergedWithLaterChange"] = serde_json::json!(MERGED_WITH_LATER_CHANGE);
     values["SourceChangesNotice"] = serde_json::json!(SOURCE_CHANGES_NOTICE);
     values["GroupWaitStatuses"] = serde_json::json!(GroupWaitStatus::ALL);
     values["StructuralExtensions"] = serde_json::json!(StructuralExtension::ALL);

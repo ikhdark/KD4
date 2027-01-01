@@ -18,6 +18,7 @@ mod rust_interfaces;
 mod transitions;
 mod checkout;
 mod repair_patch;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,6 +29,8 @@ use codex_protocol::tool_failure::ToolFailureCode;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::scoped_workspace_gate::NativeFootprint;
+use crate::scoped_workspace_gate::WorkspaceLease;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::sandboxing::ToolCtx;
@@ -245,6 +248,7 @@ pub(super) async fn prepare(
     environment: &TurnEnvironment,
     cancellation: &CancellationToken,
     checkout: Option<Checkout>,
+    lease: &WorkspaceLease,
 ) -> Result<(ApplyPatchAction, Reconciliation), ToolFailure> {
     let mut state = Reconciliation {
         gap: None,
@@ -405,7 +409,10 @@ pub(super) async fn prepare(
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err("turn cancelled before generated guards could be admitted"),
-                result = tokio::time::timeout(NATIVE_DEADLINE, append_edits(&action, ctx, environment, &checkout, edits)) => {
+                result = tokio::time::timeout(NATIVE_DEADLINE, async {
+                    claim_generated(lease, root, &edits).await?;
+                    append_edits(&action, ctx, environment, &checkout, edits).await
+                }) => {
                     result.unwrap_or(Err("generated guards could not be admitted within the deadline"))
                 }
             }
@@ -422,6 +429,25 @@ pub(super) async fn prepare(
     state.unrelated.append(&mut scan.unrelated);
     state.scan = Some((root.to_path_buf(), scan));
     Ok((candidate.unwrap_or(action), state))
+}
+
+const GENERATED_FILES_HELD: &str =
+    "another operation holds a file that a generated edit would change; only the submitted patch was applied";
+
+const GENERATED_FILES_UNNAMEABLE: &str =
+    "a generated edit would change a linked or ambiguously named file, which cannot be reserved on its own; only the submitted patch was applied";
+
+/// The patch was admitted for the files it names. Generated edits change others, which another patch or
+/// a receipt can hold at the same time.
+async fn claim_generated(
+    lease: &WorkspaceLease, root: &Path, edits: &[Edit],
+) -> Result<(), &'static str> {
+    if lease.is_exclusive() {
+        return Ok(());
+    }
+    let paths = edits.iter().map(|edit| root.join(&edit.path)).collect::<Vec<_>>();
+    let more = NativeFootprint::resolve(root, root, &paths).await.ok_or(GENERATED_FILES_UNNAMEABLE)?;
+    lease.try_extend(&more).then_some(()).ok_or(GENERATED_FILES_HELD)
 }
 
 fn has_patch_pre_hook(ctx: &ToolCtx) -> bool {

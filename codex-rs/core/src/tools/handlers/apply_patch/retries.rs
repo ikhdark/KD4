@@ -308,6 +308,18 @@ impl RetainedPatches {
         patch: &str,
         call_id: &str,
     ) -> Result<Value, String> {
+        let receipt = self.rotate(id, patch)?
+            .ok_or("hook replacement cannot be retained within the patch recovery limit")?;
+        let replacement = receipt["patch_id"].as_str().and_then(|id| self.patches.get_mut(id));
+        if let Some(replacement) = replacement {
+            replacement.hook_recovery = Some((call_id.to_string(), receipt.clone()));
+        }
+        Ok(receipt)
+    }
+
+    /// Keeps `patch` under a new id in place of `id`. Fails if another call has used that id already, whose
+    /// patch must not become submittable again. `None` if `patch` is too large to keep: `id` then stays live.
+    pub(super) fn rotate(&mut self, id: &str, patch: &str) -> Result<Option<Value>, String> {
         let saved = self.take(id)?;
         let receipt = self.retain(
             patch,
@@ -320,26 +332,10 @@ impl RetainedPatches {
             self.patches.insert(id.to_string(), saved);
             // Restored, so this id is live again and must not read as retired.
             self.retired.remove(id);
-            return Err(
-                "hook replacement cannot be retained within the patch recovery limit".into(),
-            );
+            return Ok(None);
         };
         self.mark_retired(id, RetirementCause::Consumed);
-        #[expect(
-            clippy::expect_used,
-            reason = "retain constructs patch_id as a string after inserting that exact key"
-        )]
-        let replacement_id = receipt["patch_id"].as_str().expect("retained patch id");
-        #[expect(
-            clippy::expect_used,
-            reason = "retain just inserted this key and exclusive access prevents intervening removal"
-        )]
-        let replacement = self
-            .patches
-            .get_mut(replacement_id)
-            .expect("new retained patch");
-        replacement.hook_recovery = Some((call_id.to_string(), receipt.clone()));
-        Ok(receipt)
+        Ok(Some(receipt))
     }
 
     pub(crate) fn recovery_for_call(&self, call_id: &str) -> Option<Value> {

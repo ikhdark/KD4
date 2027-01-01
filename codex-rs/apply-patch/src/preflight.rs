@@ -3,6 +3,7 @@ mod conflict_report;
 pub(super) mod endpoints;
 mod hunks;
 mod rebased_sites;
+mod reconcile;
 mod revision_guards;
 mod rust_format;
 mod text_worker;
@@ -21,6 +22,7 @@ use crate::ApplyPatchFileChange;
 use crate::ApplyPatchFileUpdate;
 use crate::Hunk;
 use crate::IoError;
+use crate::ReadRevision;
 use crate::check_patch_cancelled;
 use endpoints::MutationEndpoints;
 use endpoints::resolve_mutation_endpoints;
@@ -44,6 +46,7 @@ pub async fn verify_apply_patch_args(
     args: ApplyPatchArgs,
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
+    revisions: ReadRevision,
 ) -> Result<ApplyPatchAction, ApplyPatchError> {
     let ApplyPatchArgs {
         patch,
@@ -66,7 +69,7 @@ pub async fn verify_apply_patch_args(
     // A rejected plan can never yield a prepared action.
     let prepared = preflight_hunks_interruptible(
         &hunks, previous_updates, cwd, fs, &|| false, None, conflicts,
-        bound,
+        bound, revisions,
     ).await?;
     let destination_preimages =
         capture_destination_preimages_interruptible(&hunks, bound, cwd, fs, &|| false, Some(&prepared)).await?;
@@ -109,6 +112,7 @@ pub async fn verify_apply_patch_args(
                 let preview = AppliedPatch {
                     original_contents: source.original_contents.clone(),
                     new_contents: candidate.new_contents.clone(),
+                    merged_with: None,
                 };
                 updates.insert(path, (preview, hunk.resolve_move_path(cwd)?));
                 continue;

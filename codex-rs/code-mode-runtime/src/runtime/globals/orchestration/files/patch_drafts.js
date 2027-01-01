@@ -94,7 +94,9 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
       const {publication, verify} = await prepareReview(options, before, automatic);
       const patch = await publish(publication);
       if (automatic) {
-        const result = verify && patch.success === true
+        const result = metLaterChange(patch)
+          ? {status:Comparison.Skipped, review:incompleteReview(patch, mergedReviewReason), exact_postimages:false}
+          : verify && patch.success === true
           ? {status:Comparison.Compared, ...await verify(patch)}
           : {status:Comparison.Skipped};
         automaticReviews.set(patch, result);

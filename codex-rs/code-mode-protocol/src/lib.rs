@@ -41,6 +41,7 @@ pub use description::is_code_mode_nested_tool;
 pub use description::normalize_code_mode_identifier;
 pub use description::parse_exec_source;
 pub use description::render_code_mode_tool_bundle;
+pub use output_projection::MERGED_WITH_LATER_CHANGE;
 pub use output_projection::PATCH_VERIFICATION_FAILED;
 pub use output_projection::available_capture;
 pub use output_projection::is_command_launch_name;

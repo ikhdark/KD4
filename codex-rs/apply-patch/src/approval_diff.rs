@@ -10,6 +10,8 @@ use super::error::ApplyPatchError;
 pub(super) struct AppliedPatch {
     pub(crate) original_contents: Arc<str>,
     pub(crate) new_contents: Arc<str>,
+    /// What had changed since the revision that the patch names, if the two were merged.
+    pub(crate) merged_with: Option<Arc<str>>,
 }
 
 /// Intended result of a file update for apply_patch.

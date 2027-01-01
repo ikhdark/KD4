@@ -1,9 +1,16 @@
 // Verify committed endpoints and select a bounded review from their actual snapshots.
-// The documented review shape for a publication that did not happen as planned. It covers
-// nothing, so every coverage flag is false; the receipt stays the authority on effects.
+const mergedReviewReason = "A file had changed after the revision in the plan, so it cannot equal the planned text. The patch succeeded: read note and later_change in patch.diagnostics, and do not repeat it.";
+function metLaterChange(patch) {
+  return patch.success === true && Array.isArray(patch.diagnostics) &&
+    patch.diagnostics.some(d => d?.kind === statuses.MergedWithLaterChange);
+}
 function refusedReview(patch) {
   const detail = patch.text ?? patch.tool_failure?.message ?? "apply_patch gave no reason";
-  const reason = String(detail).split("\n", 1)[0];
+  return incompleteReview(patch, String(detail).split("\n", 1)[0]);
+}
+// The documented review shape for a publication that did not happen as planned. It covers
+// nothing, so every coverage flag is false; the receipt stays the authority on effects.
+function incompleteReview(patch, reason) {
   return registerCommandEvidence.reviewView({
     operation_id:patch.operation_id, outcome:patch.outcome,
     reason:reason.length > 600 ? reason.slice(0, 600).toWellFormed() + "…" : reason,

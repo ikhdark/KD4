@@ -1,5 +1,6 @@
 //! Discover the patch workspace and admit patch and handoff operations against one deadline.
 use std::collections::HashMap;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -66,9 +67,19 @@ static PATCH_GATES: OnceLock<Mutex<PatchGateRegistry>> = OnceLock::new();
 /// Time budget shared by discovery and ownership admission.
 const PATCH_GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What must hold still while an operation runs. Operations whose claims are disjoint run together.
+pub(crate) enum OperationClaim<'a> {
+    /// The files that a patch adds or updates, relative to the operation's folder.
+    Endpoints(&'a [PathBuf]),
+    /// Files or folders below `root`, with everything in them.
+    Subtrees { root: &'a Path, paths: &'a [PathBuf] },
+    /// Everything, where the affected paths cannot be named in advance.
+    Workspace,
+}
+
 pub(crate) async fn acquire_patch_operation_with_timeout(
     native_cwd: &AbsolutePathBuf,
-    additions: Option<&[PathBuf]>,
+    claim: OperationClaim<'_>,
     call: WorkspaceGateCall,
 ) -> Result<WorkspaceLease, AdmissionRefusal> {
     let deadline = tokio::time::Instant::now() + PATCH_GATE_TIMEOUT;
@@ -78,14 +89,16 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
             .await
             .map_err(patch_identity_error)?;
         let repo = local_repository_root(canonical_cwd.clone()).await?;
-        let footprint = match additions {
-            Some(paths) => NativeFootprint::resolve(
-                repo.as_deref().unwrap_or(&canonical_cwd),
-                native_cwd.as_path(),
-                paths,
-            )
-            .await,
-            None => None,
+        let root = repo.as_deref().unwrap_or(&canonical_cwd);
+        let footprint = match claim {
+            OperationClaim::Endpoints(paths) =>
+                NativeFootprint::resolve(root, native_cwd.as_path(), paths).await,
+            OperationClaim::Subtrees { root: owner, paths } => {
+                // A folder outside this gate's repository is not claimed by name: everything is.
+                let paths = paths.iter().map(|path| owner.join(path)).collect::<Vec<_>>();
+                NativeFootprint::resolve_subtrees(root, &paths).await
+            }
+            OperationClaim::Workspace => None,
         };
         // Two cwd values in a non-Git tree need not have anything in common
         // below the filesystem root. Use one namespace, with proven disjoint

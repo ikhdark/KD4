@@ -9,14 +9,32 @@ use codex_protocol::tool_failure::ToolFailureCode;
 
 use crate::FunctionCallError;
 use crate::workspace_operation_gate::AdmissionRefusal;
+use crate::workspace_operation_gate::OperationClaim;
 
 const RESPECT_PATCH_CANCELLATION: &str =
     "Respect the cancellation; do not reissue the patch automatically.";
+const RESUBMIT_KEPT_PATCH: &str = concat!(
+    "The patch was kept as submitted, with any amendments. Submit its Retry Patch header without amendments; do not send the patch again or reread its files first. ",
+    "It is verified against the files as they are then. Other edits need not wait for it.",
+);
+const RESUBMIT_UNCHANGED_PATCH: &str =
+    "Submit the same patch again, under a new Operation ID if it declared one. Nothing was verified, so its files need not be reread first.";
 
 fn patch_admission_refused(refusal: AdmissionRefusal) -> FunctionCallError {
-    FunctionCallError::structured(refusal.into_failure(|reason| {
-        format!("apply_patch: no files were changed by this attempt. {reason}")
-    }))
+    FunctionCallError::structured(refusal.into_failure(not_patched))
+}
+
+fn not_patched(reason: &str) -> String {
+    format!("apply_patch: no files were changed by this attempt. {reason}")
+}
+
+/// Others held the claimed files until the deadline, and nothing is wrong with the patch itself.
+pub(super) fn patch_workspace_busy(message: String, kept: bool) -> ToolFailure {
+    let mut failure = ToolFailure::no_effects(ToolFailureCode::RetryableFailure, not_patched(&message));
+    failure.safe_next_actions = vec![
+        if kept { RESUBMIT_KEPT_PATCH } else { RESUBMIT_UNCHANGED_PATCH }.into(),
+    ];
+    failure
 }
 
 pub(super) const PATCH_WORKSPACE_CANCELLED: &str = "apply_patch cancelled while waiting for the workspace";
@@ -38,9 +56,9 @@ impl From<PatchWorkspaceWaitError> for FunctionCallError {
     fn from(error: PatchWorkspaceWaitError) -> Self {
         match error {
             PatchWorkspaceWaitError::Cancelled => Self::structured(patch_workspace_cancelled()),
-            PatchWorkspaceWaitError::Admission(error) => {
-                patch_admission_refused(error)
-            }
+            PatchWorkspaceWaitError::Admission(AdmissionRefusal::Busy(message)) =>
+                Self::structured(patch_workspace_busy(message, /*kept*/ false)),
+            PatchWorkspaceWaitError::Admission(refusal) => patch_admission_refused(refusal),
         }
     }
 }
@@ -58,8 +76,9 @@ pub(super) async fn acquire_patch_workspace(
     let _phase = crate::tools::tool_dispatch_trace::begin_tool_phase("patch_gate_wait");
     // The admitted lease names this call, so a patch that times out behind it
     // in any session of this process can attribute its wait.
+    let claim = additions.map_or(OperationClaim::Workspace, OperationClaim::Endpoints);
     let acquisition = crate::workspace_operation_gate::acquire_patch_operation_with_timeout(
-        cwd, additions, holder,
+        cwd, claim, holder,
     );
     tokio::select! {
         biased;

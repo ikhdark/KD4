@@ -24,6 +24,15 @@ pub struct AppliedPatchDelta {
     pub(crate) endpoint_identities: HashMap<PathBuf, String>,
     pub(crate) preimage_modes: HashMap<PathBuf, String>,
     pub(crate) manifest: manifest::PatchManifest,
+    pub(crate) merged: Vec<MergedFile>,
+}
+
+/// A file that had changed since the revision that the patch names. Its text holds both edits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergedFile {
+    pub path: PathUri,
+    /// The change that the patch did not know of, as a bounded diff.
+    pub later_change: std::sync::Arc<str>,
 }
 
 const FAILED_AFTER_CHANGES: &str = "Patch failed after applying these changes:\n";
@@ -35,7 +44,12 @@ const INSPECT_BEFORE_RETRY: &str =
 
 impl AppliedPatchDelta {
     pub(super) fn empty() -> Self {
-        Self { changes: Vec::new(), exact: true, endpoint_identities: HashMap::new(), preimage_modes: HashMap::new(), manifest: Default::default() }
+        Self { changes: Vec::new(), exact: true, endpoint_identities: HashMap::new(), preimage_modes: HashMap::new(), manifest: Default::default(), merged: Vec::new() }
+    }
+
+    /// The files that hold a change which the patch did not know of, beside its own.
+    pub fn merged(&self) -> &[MergedFile] {
+        &self.merged
     }
 
     pub fn changes(&self) -> &[AppliedPatchChange] {
@@ -161,6 +175,7 @@ impl AppliedPatchDelta {
         }
         self.changes.extend(other.changes);
         self.manifest.append(other.manifest);
+        self.merged.extend(other.merged);
         self.exact &= other.exact;
     }
 }

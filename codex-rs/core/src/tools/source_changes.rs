@@ -1,5 +1,6 @@
-//! Advisory notices about files that changed after shell work or during a run. Never
-//! attribute a change to a process or turn a prior read into current verification.
+//! Advisory notices about files that changed after shell work or during a run, and about runs
+//! for which that could not be established. Never attribute a change to a process or turn a
+//! prior read into current verification.
 use crate::context::AdditionalContextUserFragment;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::{TurnContext, TurnEnvironment};
@@ -17,6 +18,8 @@ use tokio::time::Instant;
 
 const RESULT_MISSES_EDITS: &str =
     "Each listed file changed after the listed command had started, so the result of that command does not cover the change. Run it again on the final source if you still need its result.";
+const RESULT_NOT_COMPARED: &str =
+    "Whether files changed after each listed command had started could not be established. Do not take its result as covering the current source. Run it again on the final source if you still need its result.";
 
 #[derive(Clone)]
 struct Observation {
@@ -105,17 +108,17 @@ pub(crate) async fn reconcile(
     session: &crate::session::session::Session,
     step: &StepContext,
 ) -> Vec<ResponseItem> {
-    use crate::tools::handlers::workspace::edits_during_run::missed_edits;
+    use crate::tools::handlers::workspace::edits_during_run::settle_ended;
     // Any optional excerpt work shares the original sweep deadline.
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut samples = Vec::new();
-    let (missed, mut shell) = tokio::join!(
-        missed_edits(session, &step.turn, step.environments.primary()),
+    let (runs, mut shell) = tokio::join!(
+        settle_ended(session, &step.turn, step.environments.primary()),
         shell_changes(&step.turn, deadline, &mut samples),
     );
     let mut notices = Vec::new();
-    if !missed.is_empty() {
-        let (notice, delivered) = pack(missed, Origin::DuringRun(step), deadline, &mut samples).await;
+    if !runs.missed.is_empty() {
+        let (notice, delivered) = pack(runs.missed, Origin::DuringRun(step), deadline, &mut samples).await;
         // Don't discard shell observations for omitted entries, or confuse
         // an unavailable shell checksum with a confirmed missing input.
         shell.retain(|row| !delivered.iter().any(|other|
@@ -125,6 +128,9 @@ pub(crate) async fn reconcile(
                 && row["path"].as_str().zip(other["path"].as_str()).is_some_and(|(a,b)|
                     source_path_key(a.as_ref()) == source_path_key(b.as_ref()))));
         notices.push(notice);
+    }
+    if !runs.not_compared.is_empty() {
+        notices.push(pack(runs.not_compared, Origin::NotCompared, deadline, &mut samples).await.0);
     }
     if !shell.is_empty() {
         notices.push(pack(shell, Origin::Shell, deadline, &mut samples).await.0);
@@ -228,6 +234,7 @@ async fn shell_changes(turn: &TurnContext, deadline: Instant, samples: &mut Vec<
 enum Origin<'a> {
     Shell,
     DuringRun(&'a StepContext),
+    NotCompared,
 }
 
 #[derive(PartialEq, Eq)]
@@ -280,8 +287,10 @@ async fn pack(
         if rows.iter().any(|row| row.get("changed_lines").is_some()) {
             value["excerpt_note"] = CHANGED_LINES.into();
         }
-        if matches!(origin, Origin::DuringRun(_)) {
-            value["outdated_results"] = RESULT_MISSES_EDITS.into();
+        match origin {
+            Origin::Shell => {}
+            Origin::DuringRun(_) => value["outdated_results"] = RESULT_MISSES_EDITS.into(),
+            Origin::NotCompared => value["unconfirmed_results"] = RESULT_NOT_COMPARED.into(),
         }
         value.to_string()
     };

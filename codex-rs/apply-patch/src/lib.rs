@@ -78,6 +78,7 @@ pub use committed_delta::AppliedPatchEndpoint;
 pub use committed_delta::AppliedPatchEndpoints;
 pub use committed_delta::AppliedPatchFileChange;
 pub use committed_delta::AppliedPatchWriteReceipt;
+pub use committed_delta::MergedFile;
 pub use verified_action::ApplyPatchAction;
 pub use verified_action::ApplyPatchFileChange;
 use approval_diff::AppliedPatch;
@@ -95,6 +96,10 @@ pub struct ApplyPatchArgs {
     pub hunks: Vec<Hunk>,
     pub revision_guards: Vec<FileRevisionGuard>,
 }
+
+/// Finds the text of an earlier revision of a file by the hash that a patch names. A patch whose
+/// revision is known can be merged with what changed since.
+pub type ReadRevision = fn(&PathUri, &SourceHashRef) -> Option<std::sync::Arc<str>>;
 
 /// One file with its text before and after a whole patch; `None` where it does not exist.
 pub struct PublishedFile<'a> {
