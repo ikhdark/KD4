@@ -12,24 +12,31 @@ pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 /// Facts only. Whoever waits for the command decides how much idleness is too much.
 #[derive(Debug, Default)]
 pub(super) struct IdleSpell {
-    last: Option<(Instant, TreeActivity)>,
-    /// What the last two samples say: since when it is idle, or that it worked. None for too few.
-    compared: Option<Option<Instant>>,
+    /// Where the spell began, or the last sample of a tree that worked.
+    from: Option<(Instant, TreeActivity)>,
+    idle_for: Option<Duration>,
 }
 
 impl IdleSpell {
-    /// Without a measurement nothing is known, and the spell ends.
+    /// Judges the spell as a whole. Windows tidies up in every waiting program some five minutes
+    /// after its start. That looks like work in a single sample, but not over a longer time,
+    /// while steady work shows in both. Without a measurement nothing is known, and the spell ends.
     pub(super) fn sample(&mut self, now: Instant, activity: Option<TreeActivity>) {
-        self.compared = self.last.zip(activity).map(|((at, last), activity)| {
-            let is_idle = activity.is_idle_since(&last, now.saturating_duration_since(at));
-            is_idle.then(|| self.compared.flatten().unwrap_or(at))
+        let Some(activity) = activity else {
+            *self = Self::default();
+            return;
+        };
+        self.idle_for = self.from.map(|(at, from)| {
+            let elapsed = now.saturating_duration_since(at);
+            if activity.is_idle_since(&from, elapsed) { elapsed } else { Duration::ZERO }
         });
-        self.last = activity.map(|activity| (now, activity));
+        if self.idle_for.is_none_or(|idle| idle.is_zero()) {
+            self.from = Some((now, activity));
+        }
     }
 
     /// Up to the last sample. Zero for a tree that works, None for one that was not measured twice.
     pub(super) fn idle_for(&self) -> Option<Duration> {
-        let (at, _) = self.last?;
-        Some(self.compared?.map_or(Duration::ZERO, |since| at.saturating_duration_since(since)))
+        self.idle_for
     }
 }
