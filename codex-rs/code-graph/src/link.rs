@@ -1,13 +1,16 @@
 //! Turns the references of all files into edges between symbols.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use crate::facts::NameId;
 use crate::facts::Reference;
 use crate::facts::ReferenceKind;
 use crate::facts::SymbolKind;
+use crate::focus::Focus;
 use crate::graph::Confidence;
 use crate::graph::Edge;
 use crate::graph::Family;
@@ -57,19 +60,22 @@ struct Names {
     powershell: HashMap<String, Vec<Sym>>,
 }
 
-/// `None` when the call was cancelled.
-pub(crate) fn link(mut files: Vec<File>, packages: Vec<Package>, cancelled: &AtomicBool) -> Option<Graph> {
+/// With `names`, only references and imports that can mean one of them become edges; symbols
+/// and their relations are complete either way. `None` when the call was cancelled.
+pub(crate) fn link(
+    mut files: Vec<File>,
+    packages: Vec<Package>,
+    names: Option<&HashSet<String>>,
+    cancelled: &AtomicBool,
+) -> Option<Graph> {
+    let focus = names.map(|names| Focus::new(names, &files));
     let mut file_of = Vec::new();
     for (index, file) in files.iter_mut().enumerate() {
         file.first_symbol = file_of.len() as Sym;
         file_of.resize(file_of.len() + file.facts.symbols.len(), index as u32);
     }
     let (scopes, modules) = Scopes::build(&files, &packages);
-    for (file, module) in files.iter_mut().zip(modules) {
-        file.module = module.name.into();
-        file.test |= module.test;
-    }
-    let names = Names::new(&files);
+    let names = Names::new(&files, focus.as_ref());
     let members = Members::build(&files, &file_of, &scopes);
     let next = AtomicUsize::new(0);
     let workers = crate::workers();
@@ -87,7 +93,7 @@ pub(crate) fn link(mut files: Vec<File>, packages: Vec<Package>, cancelled: &Ato
                                 break;
                             }
                             for file in start..files.len().min(start + FILES_PER_STEP) {
-                                linker.file(file as u32);
+                                linker.file(file as u32, focus.as_ref());
                             }
                         }
                         linker.out
@@ -104,6 +110,10 @@ pub(crate) fn link(mut files: Vec<File>, packages: Vec<Package>, cancelled: &Ato
     let owner_type = members.owner_type;
     let by_owner = members.by_owner;
 
+    for (file, module) in files.iter_mut().zip(modules) {
+        file.module = module.name.into();
+        file.test |= module.test;
+    }
     let mut totals = LinkTotals::default();
     let mut edges = Vec::new();
     let mut unlinked: HashMap<Box<str>, Vec<(u32, u32)>> = HashMap::new();
@@ -180,13 +190,16 @@ fn starts(count: usize, keys: impl Iterator<Item = Sym>) -> Vec<u32> {
 }
 
 impl Names {
-    fn new(files: &[File]) -> Self {
+    fn new(files: &[File], focus: Option<&Focus>) -> Self {
         let mut by_name: HashMap<Box<str>, Vec<Sym>> = HashMap::new();
         let mut powershell: HashMap<String, Vec<Sym>> = HashMap::new();
         for file in files {
             for (local, symbol) in file.facts.symbols.iter().enumerate() {
                 let sym = file.first_symbol + local as Sym;
                 let name = file.facts.name(symbol.name);
+                if focus.is_some_and(|focus| !focus.has(name, file.family)) {
+                    continue;
+                }
                 by_name.entry(name.into()).or_default().push(sym);
                 if file.family == Family::PowerShell && symbol.owner.is_none() {
                     powershell.entry(name.to_lowercase()).or_default().push(sym);
@@ -232,11 +245,22 @@ fn fits(reference: ReferenceKind, symbol: SymbolKind, member: bool) -> bool {
 }
 
 impl<'g> Linker<'g, '_> {
-    fn file(&mut self, index: u32) {
+    fn file(&mut self, index: u32, focus: Option<&Focus>) {
         self.types.start_file();
         let file = &self.members.files[index as usize];
+        let wanted = match focus {
+            Some(focus) => match focus.of_file(file) {
+                Some(wanted) => Some(wanted),
+                None => return,
+            },
+            None => None,
+        };
+        let skipped = |name: NameId| wanted.as_ref().is_some_and(|wanted| !wanted.has(name));
         for position in 0..file.facts.imports.len() {
             let import = &file.facts.imports[position];
+            if skipped(import.alias) && skipped(import.source) && import.item.is_none_or(skipped) {
+                continue;
+            }
             let scope = self.types.lookup.scopes.scope_of(index, file.facts.name(import.module));
             for target in self.types.lookup.import_targets(scope, index, position as u32, self.members) {
                 if let Target::Symbol(sym) = target {
@@ -245,6 +269,9 @@ impl<'g> Linker<'g, '_> {
             }
         }
         for (position, reference) in file.facts.references.iter().enumerate() {
+            if skipped(reference.name) && reference.qualifier.is_none_or(skipped) {
+                continue;
+            }
             let position = position as u32;
             let place = self.place(index, file, reference);
             match self.reference(file, index, reference, place) {

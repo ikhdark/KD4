@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::extract::extract;
@@ -10,6 +11,7 @@ use crate::facts::FileFacts;
 use crate::facts::Symbol;
 use crate::facts::SymbolKind;
 use crate::facts::one_line;
+use crate::focus::last_segment;
 use crate::graph::Graph;
 use crate::graph::Sym;
 
@@ -42,6 +44,8 @@ pub(super) struct Change {
     pub(super) kind: ChangeKind,
     pub(super) symbol_kind: SymbolKind,
     pub(super) name: String,
+    /// The type it is a member of, without its path; empty otherwise.
+    pub(super) owner: String,
     /// Index into the symbols of the version that has it: the old one only when removed.
     pub(super) local: u32,
     pub(super) before: Option<Shape>,
@@ -56,7 +60,7 @@ pub(super) struct Shape {
 }
 
 pub(super) struct Compared {
-    pub(super) old: Option<FileFacts>,
+    pub(super) old: Option<Arc<FileFacts>>,
     new_fingerprint: Option<u64>,
     pub(super) changes: Vec<Change>,
     /// Names that the old version used and the new one does not.
@@ -135,10 +139,10 @@ pub(super) fn compare(file: &FileVersions, deadline: Instant) -> Option<Compared
         Some(text) => extract(&file.path, text, deadline).map(Some),
         None => Some(None),
     };
-    let old = parse(&file.before)?;
+    let old = parse(&file.before)?.map(Arc::new);
     let new = parse(&file.after)?;
     let empty = FileFacts::default();
-    let (old_facts, new_facts) = (old.as_ref().unwrap_or(&empty), new.as_ref().unwrap_or(&empty));
+    let (old_facts, new_facts) = (old.as_deref().unwrap_or(&empty), new.as_ref().unwrap_or(&empty));
     let (old_text, new_text) =
         (file.before.as_deref().unwrap_or_default(), file.after.as_deref().unwrap_or_default());
     let before = indexed(old_facts);
@@ -155,6 +159,7 @@ pub(super) fn compare(file: &FileVersions, deadline: Instant) -> Option<Compared
                     kind: ChangeKind::Removed,
                     symbol_kind: symbol.kind,
                     name: key.0.to_owned(),
+                    owner: last_segment(key.1).to_owned(),
                     local,
                     before: Some(was),
                     after: None,
@@ -174,6 +179,7 @@ pub(super) fn compare(file: &FileVersions, deadline: Instant) -> Option<Compared
                 kind,
                 symbol_kind: now_symbol.kind,
                 name: key.0.to_owned(),
+                    owner: last_segment(key.1).to_owned(),
                 local: matching,
                 before: Some(was),
                 after: Some(now),
@@ -188,6 +194,7 @@ pub(super) fn compare(file: &FileVersions, deadline: Instant) -> Option<Compared
                 kind: ChangeKind::Added,
                 symbol_kind: symbol.kind,
                 name: key.0.to_owned(),
+                    owner: last_segment(key.1).to_owned(),
                 local,
                 before: None,
                 after: Some(shape(new_facts, new_text, symbol)),

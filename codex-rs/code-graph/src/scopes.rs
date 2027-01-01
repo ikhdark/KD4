@@ -35,17 +35,17 @@ enum Entry {
 }
 
 /// One module: a whole file, or an inline Rust module inside one.
-struct Scope {
+struct Scope<'f> {
     file: u32,
     parent: Option<ScopeId>,
     /// Root of the crate the module belongs to. A file-based module is its own root.
     root: ScopeId,
-    names: HashMap<Box<str>, Vec<Entry>>,
+    names: HashMap<&'f str, Vec<Entry>>,
     globs: Vec<u32>,
 }
 
-pub(crate) struct Scopes {
-    scopes: Vec<Scope>,
+pub(crate) struct Scopes<'f> {
+    scopes: Vec<Scope<'f>>,
     /// Scope of each file, then of each inline module path inside it.
     of_file: Vec<HashMap<Box<str>, ScopeId>>,
     /// Library crates by the identifier that paths start with.
@@ -59,8 +59,8 @@ pub(crate) struct FileModule {
     pub(crate) test: bool,
 }
 
-impl Scopes {
-    pub(crate) fn build(files: &[File], packages: &[Package]) -> (Self, Vec<FileModule>) {
+impl<'f> Scopes<'f> {
+    pub(crate) fn build(files: &'f [File], packages: &[Package]) -> (Self, Vec<FileModule>) {
         let mut scopes = Self {
             scopes: Vec::new(),
             of_file: files.iter().map(|_| HashMap::new()).collect(),
@@ -96,12 +96,12 @@ impl Scopes {
         id
     }
 
-    fn add(&mut self, scope: ScopeId, name: &str, entry: Entry) {
-        self.scopes[scope as usize].names.entry(name.into()).or_default().push(entry);
+    fn add(&mut self, scope: ScopeId, name: &'f str, entry: Entry) {
+        self.scopes[scope as usize].names.entry(name).or_default().push(entry);
     }
 
     /// Put the symbols and imports of a file into the scopes that hold them.
-    fn fill(&mut self, index: u32, file: &File) {
+    fn fill(&mut self, index: u32, file: &'f File) {
         let facts = &file.facts;
         for (local, symbol) in facts.symbols.iter().enumerate() {
             let at_module_level = symbol
@@ -132,7 +132,7 @@ impl Scopes {
 
 /// Lookups over finished scopes. Each linking thread owns one, so its memo needs no lock.
 pub(crate) struct Lookup<'g> {
-    pub(crate) scopes: &'g Scopes,
+    pub(crate) scopes: &'g Scopes<'g>,
     pub(crate) files: &'g [File],
     memo: HashMap<(ScopeId, Box<str>), Vec<Target>>,
     active: HashSet<(ScopeId, Box<str>)>,
@@ -152,7 +152,7 @@ pub(crate) fn segments(path: &str) -> Vec<&str> {
 }
 
 impl<'g> Lookup<'g> {
-    pub(crate) fn new(scopes: &'g Scopes, files: &'g [File]) -> Self {
+    pub(crate) fn new(scopes: &'g Scopes<'g>, files: &'g [File]) -> Self {
         Self { scopes, files, memo: HashMap::new(), active: HashSet::new(), steps: 0 }
     }
 

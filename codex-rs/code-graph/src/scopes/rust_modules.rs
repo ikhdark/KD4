@@ -31,7 +31,7 @@ struct Opened {
     test: bool,
 }
 
-pub(super) fn link(scopes: &mut Scopes, files: &[File], packages: &[Package]) -> Vec<FileModule> {
+pub(super) fn link<'f>(scopes: &mut Scopes<'f>, files: &'f [File], packages: &[Package]) -> Vec<FileModule> {
     let by_path: HashMap<&str, u32> =
         files.iter().enumerate().map(|(index, file)| (&*file.path, index as u32)).collect();
     let mut modules: Vec<FileModule> =
@@ -120,7 +120,7 @@ pub(super) fn link(scopes: &mut Scopes, files: &[File], packages: &[Package]) ->
 }
 
 /// Give every inline module of a file its own scope, outermost first.
-fn open_inline(scopes: &mut Scopes, files: &[File], opened: &Opened) {
+fn open_inline<'f>(scopes: &mut Scopes<'f>, files: &'f [File], opened: &Opened) {
     let facts = &files[opened.file as usize].facts;
     let root = scopes.scopes[opened.scope as usize].root;
     for symbol in &facts.symbols {

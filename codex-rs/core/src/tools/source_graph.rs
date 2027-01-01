@@ -4,6 +4,7 @@
 //! answer back: when the time is not enough, nothing is said. What it reports is open work that stays
 //! true for every session in the checkout until somebody declares the name or stops using it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -12,11 +13,14 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
+use codex_apply_patch::AppliedPatchDelta;
 use codex_protocol::models::ResponseItem;
 use codex_source_graph::Cause;
 use codex_source_graph::SourceGraph;
 use codex_source_graph::Unavailable;
 use codex_source_graph::causes;
+use codex_source_graph::has_read;
+use codex_source_graph::names_alike;
 use codex_utils_path_uri::PathUri;
 use serde_json::Value;
 use serde_json::json;
@@ -101,7 +105,11 @@ async fn missing(directory: PathBuf, budget: Duration) -> Option<Missing> {
 
 fn is_rust_input(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
-        || path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(MANIFEST))
+        || is_manifest(path)
+}
+
+fn is_manifest(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(MANIFEST))
 }
 
 /// The edited files that can change which names are declared.
@@ -114,13 +122,39 @@ fn folder(path: &Path) -> PathBuf {
     path.parent().unwrap_or(path).to_path_buf()
 }
 
-/// Read the sources while the patch is still being applied, so that the check after it is short.
+/// The text of each Rust input before and after a patch. None is a file that does not exist.
+pub(crate) type RustEdits = BTreeMap<PathBuf, (Option<String>, Option<String>)>;
+
+pub(crate) fn rust_edits(delta: &AppliedPatchDelta) -> RustEdits {
+    let mut edits = RustEdits::new();
+    for endpoint in delta.changes().iter().flat_map(|change| change.endpoints().source_first()) {
+        if is_rust_input(endpoint.path) {
+            // Later hunks of one patch continue from the earlier ones.
+            let edit = edits.entry(endpoint.path.to_path_buf()).or_insert_with(|| (endpoint.before.map(str::to_owned), None));
+            edit.1 = endpoint.after.map(str::to_owned);
+        }
+    }
+    edits
+}
+
+/// Whether the edits can change which names are declared or used. A manifest can, and so can a file that
+/// came or went. Parses the texts, so call it on a blocking thread.
+fn changes_names(edits: &RustEdits) -> bool {
+    edits.iter().any(|(path, texts)| match texts {
+        (Some(before), Some(after)) if !is_manifest(path) => !names_alike(before, after),
+        _ => true,
+    })
+}
+
+/// Read the sources while the first patch to a workspace is still being applied. Only that read is long enough for the
+/// check after the patch to run out of time. Later ones are short, and most patches need none.
 pub(crate) fn prepare(edited: &[PathUri]) {
-    if let Some(path) = rust_inputs(edited).first() {
-        warm(folder(path));
+    if let Some(directory) = rust_inputs(edited).first().map(|path| folder(path)).filter(|directory| !has_read(directory)) {
+        warm(directory);
     }
 }
 
+/// Read the sources ahead of a question that follows.
 fn warm(directory: PathBuf) {
     // A reader that is at work already leaves the same behind. Another one would only make the next check wait.
     if READER.available_permits() > 0 {
@@ -130,8 +164,19 @@ fn warm(directory: PathBuf) {
 
 /// What the edited files use without a declaration, or no longer declare for others. Call it after the patch has
 /// released its workspace lease: other sessions wait for that.
-pub(crate) async fn after_patch(session: &Session, edited: &[PathUri], cancellation: &CancellationToken) -> Option<Value> {
+/// Without a change of names it can only repeat itself, which it does until the last answer was that nothing is missing.
+pub(crate) async fn after_patch(session: &Session, edited: &[PathUri], edits: RustEdits, cancellation: &CancellationToken) -> Option<Value> {
     let edited = rust_inputs(edited);
+    let builds = session.session_extension_data().get_or_init(Builds::default);
+    if edited.is_empty() {
+        return None;
+    }
+    let is_unsettled = builds.lock().is_unsettled;
+    if !is_unsettled && !tokio::task::spawn_blocking(move || changes_names(&edits)).await.unwrap_or(true) {
+        return None;
+    }
+    // Until there is an answer, which a cancellation or too little time can prevent.
+    builds.lock().is_unsettled = true;
     let missing = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return None,
@@ -143,6 +188,7 @@ pub(crate) async fn after_patch(session: &Session, edited: &[PathUri], cancellat
     };
     let (own, others): (Vec<_>, Vec<_>) = missing.causes.iter()
         .partition(|cause| cause.declares.iter().chain(&cause.files).any(is_edited));
+    builds.lock().is_unsettled = !own.is_empty();
     if own.is_empty() {
         return None;
     }
@@ -152,7 +198,6 @@ pub(crate) async fn after_patch(session: &Session, edited: &[PathUri], cancellat
     });
     let fits = |count: &usize| row(&own[..*count]).to_string().len() <= MAX_PATCH_BYTES;
     let count = (1..=own.len().min(MAX_PATCH_CAUSES)).rev().find(fits).unwrap_or(1);
-    let builds = session.session_extension_data().get_or_init(Builds::default);
     builds.lock().reported = (count == missing.causes.len()).then(|| json!(missing.causes));
     Some(row(&own[..count]))
 }
@@ -168,6 +213,8 @@ struct State {
     failed: Option<Failed>,
     /// The causes that the last patch or notice listed in full. The same list again would add nothing.
     reported: Option<Value>,
+    /// The last check after a patch found names undeclared in the edited files, or gave no answer.
+    is_unsettled: bool,
 }
 
 struct Failed {

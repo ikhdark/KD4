@@ -22,6 +22,7 @@ use crate::graph::Confidence;
 use crate::graph::Edge;
 use crate::graph::Graph;
 use crate::graph::Sym;
+use crate::index::Former;
 
 /// Short enough for a patch receipt; `omitted` counts the rest.
 const SITES: usize = 10;
@@ -62,6 +63,20 @@ pub(super) fn can_break(change: &Change) -> bool {
         ChangeKind::Added => change.symbol_kind == SymbolKind::Field,
         ChangeKind::Body => false,
     }
+}
+
+/// The names whose uses decide the answer. Literals of a struct are found by its own name.
+pub(super) fn names_to_follow(compared: &[(&FileVersions, Compared)]) -> HashSet<String> {
+    compared
+        .iter()
+        .flat_map(|(_, compared)| &compared.changes)
+        .filter(|change| can_break(change))
+        .map(|change| if change.kind == ChangeKind::Added { change.owner.clone() } else { change.name.clone() })
+        .collect()
+}
+
+pub(super) fn former<'f>(compared: &'f [(&FileVersions, Compared)]) -> Vec<Former<'f>> {
+    compared.iter().map(|(file, compared)| (file.path.as_str(), compared.old.clone())).collect()
 }
 
 pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Compared)]) -> Vec<StaleUses> {

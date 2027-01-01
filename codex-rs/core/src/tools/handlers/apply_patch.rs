@@ -477,7 +477,7 @@ impl ApplyPatchHandler {
                     crate::tools::source_graph::prepare(&edited);
                     let mut output = run_owned_patch(req, refusal_ctx, Some(tracker), events, reconciliation, preview).await?;
                     if output.success {
-                        output.diagnostics.extend(crate::tools::source_graph::after_patch(session.as_ref(), &edited, &cancellation).await);
+                        output.diagnostics.extend(crate::tools::source_graph::after_patch(session.as_ref(), &edited, std::mem::take(&mut output.rust_edits), &cancellation).await);
                         crate::tools::handlers::code_graph::drop_rows_reported_as_undeclared(&mut output.diagnostics);
                     }
                     Ok(output)

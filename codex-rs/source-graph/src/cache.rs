@@ -14,13 +14,13 @@ use std::time::SystemTime;
 
 use crate::facts::Facts;
 
-const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 /// More than the sources of the largest checkout in use. Beyond it, the facts are read again.
 const MAX_ENTRIES: usize = 20_000;
 /// Leaves most of the machine to the builds that run beside it.
 const MAX_READERS: usize = 8;
 /// The reader follows the syntax tree on its stack, down to its depth limit.
-const READER_STACK: usize = 16 * 1024 * 1024;
+pub(crate) const READER_STACK: usize = 16 * 1024 * 1024;
 
 /// The place of a path in the question, and what was found there.
 type Read = (usize, Option<Arc<Facts>>);
@@ -70,6 +70,11 @@ pub(crate) fn facts(paths: &[PathBuf], deadline: Instant) -> (Vec<Option<Arc<Fac
         }
     });
     (found, is_complete)
+}
+
+/// Whether sources below a folder were read before, which makes reading their workspace again short.
+pub fn has_read(folder: &Path) -> bool {
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).keys().any(|path| path.starts_with(folder))
 }
 
 fn one(path: &Path) -> Option<Arc<Facts>> {

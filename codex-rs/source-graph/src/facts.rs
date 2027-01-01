@@ -13,7 +13,7 @@ pub(crate) type Path = Box<[Name]>;
 /// The scope of the whole file.
 pub(crate) const FILE_SCOPE: u32 = 0;
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Facts {
     /// The scope at index 0 is that of the file.
     pub(crate) scopes: Vec<Scope>,
@@ -30,7 +30,7 @@ pub(crate) struct Facts {
     pub(crate) macros: Macros,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Macros {
     /// Those that stand at the root of the crate, wherever they are written.
     pub(crate) exported: Vec<Name>,
@@ -41,6 +41,7 @@ pub(crate) struct Macros {
     pub(crate) types: HashSet<Name>,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct DefinedMacro {
     pub(crate) name: Name,
     /// Its text defines macros at the root of the crate.
@@ -53,6 +54,7 @@ pub(crate) struct DefinedMacro {
     pub(crate) calls: Vec<Name>,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct MacroCall {
     pub(crate) name: Name,
     /// The words that it is given. None are kept for one that usually stands for a value.
@@ -62,7 +64,7 @@ pub(crate) struct MacroCall {
 }
 
 /// A module, or a block or generic item whose names only the code inside sees.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Scope {
     /// The scope around it in this file.
     pub(crate) parent: Option<u32>,
@@ -80,7 +82,7 @@ pub(crate) struct Scope {
     pub(crate) self_type: Option<SelfType>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct SelfType {
     pub(crate) path: Path,
     /// The scope that the path was written in.
@@ -105,6 +107,7 @@ pub(crate) struct Presence {
     pub(crate) is_certain: bool,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Item {
     pub(crate) name: Name,
     pub(crate) shape: Shape,
@@ -117,6 +120,7 @@ pub(crate) struct Item {
     pub(crate) mentions: Vec<Name>,
 }
 
+#[derive(PartialEq)]
 pub(crate) enum Shape {
     Fields(Vec<Field>),
     Enum(Vec<Variant>),
@@ -128,13 +132,14 @@ pub(crate) enum Shape {
 }
 
 /// The type of a value, as far as its fields are concerned.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Held {
     pub(crate) path: Path,
     /// It is inside a pointer of the standard library, by the name of that.
     pub(crate) is_wrapped: bool,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Field {
     pub(crate) name: Name,
     /// Only some builds have it.
@@ -142,6 +147,7 @@ pub(crate) struct Field {
     pub(crate) held: Option<Held>,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Variant {
     pub(crate) name: Name,
     pub(crate) is_conditional: bool,
@@ -150,6 +156,7 @@ pub(crate) struct Variant {
     pub(crate) fields: Option<Vec<Field>>,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Import {
     pub(crate) path: Path,
     /// None for a glob, and for an import that only brings in a trait's methods.
@@ -158,6 +165,7 @@ pub(crate) struct Import {
     pub(crate) presence: Presence,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct ModuleDeclaration {
     pub(crate) name: Name,
     pub(crate) line: u32,
@@ -170,6 +178,7 @@ pub(crate) struct ModuleDeclaration {
     pub(crate) is_test: bool,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Reference {
     pub(crate) scope: u32,
     pub(crate) line: u32,
@@ -181,6 +190,7 @@ pub(crate) struct Reference {
 }
 
 /// A struct expression, or a pattern that takes a struct apart.
+#[derive(PartialEq)]
 pub(crate) struct Literal {
     pub(crate) scope: u32,
     pub(crate) line: u32,
@@ -192,6 +202,7 @@ pub(crate) struct Literal {
     pub(crate) is_test: bool,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct FieldUse {
     /// The scope that the type was written in.
     pub(crate) scope: u32,
@@ -205,6 +216,7 @@ pub(crate) struct FieldUse {
 }
 
 /// A `match` in which every arm names a variant and nothing stands for the others.
+#[derive(PartialEq)]
 pub(crate) struct Match {
     pub(crate) scope: u32,
     pub(crate) line: u32,
@@ -220,6 +232,16 @@ impl Facts {
 
     pub(crate) fn scope(&self, index: u32) -> &Scope {
         &self.scopes[index as usize]
+    }
+
+    /// The same facts wherever they stand in the file.
+    pub(crate) fn without_lines(mut self) -> Self {
+        self.references.iter_mut().for_each(|reference| reference.line = 0);
+        self.literals.iter_mut().for_each(|literal| literal.line = 0);
+        self.field_uses.iter_mut().for_each(|field_use| field_use.line = 0);
+        self.matches.iter_mut().for_each(|each| each.line = 0);
+        self.scopes.iter_mut().flat_map(|scope| &mut scope.modules).for_each(|module| module.line = 0);
+        self
     }
 }
 

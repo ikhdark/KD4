@@ -17,6 +17,8 @@ use super::sites::sites;
 use super::stale_uses::StaleUses;
 use super::stale_uses::can_break;
 use super::stale_uses::find;
+use super::stale_uses::former;
+use super::stale_uses::names_to_follow;
 use super::unused::reportable;
 use crate::facts::Visibility;
 use crate::graph::Graph;
@@ -64,13 +66,15 @@ pub fn after_patch(
     {
         return Ok(found);
     }
-    let after = index.refresh(cancelled)?;
-    if breaks {
-        let before = index.with_versions(files.iter().map(|file| (file.path.as_str(), file.before.as_deref())), cancelled)?;
-        found.stale = find(&before, &after.graph, &compared);
-    }
-    found.changed = changed_declarations(&after.graph, &compared, &found.stale);
-    found.without_uses = without_uses(&after.graph, &compared);
+    // The graph has only the edges of these names: what a new question follows has to be added here.
+    let mut names = names_to_follow(&compared);
+    names.extend(all().filter(|change| change.kind == ChangeKind::Declaration).map(|change| change.name.clone()));
+    names.extend(compared.iter().flat_map(|(_, compared)| compared.dropped_names.iter().cloned()));
+    let former = former(&compared);
+    let (after, before) = index.around(&names, breaks.then_some(former.as_slice()), cancelled)?;
+    found.stale = before.map_or_else(Vec::new, |before| find(&before, &after, &compared));
+    found.changed = changed_declarations(&after, &compared, &found.stale);
+    found.without_uses = without_uses(&after, &compared);
     Ok(found)
 }
 

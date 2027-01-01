@@ -11,6 +11,7 @@ pub mod queries;
 pub mod runtime;
 
 mod extract;
+mod focus;
 mod link;
 mod members;
 mod scopes;
