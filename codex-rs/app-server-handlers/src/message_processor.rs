@@ -144,7 +144,10 @@ pub struct MessageProcessorArgs {
     pub environment_manager: Arc<EnvironmentManager>,
     pub log_db: Option<LogDbLayer>,
     pub state_db: Option<StateDbHandle>,
+    /// What loading the configuration found at startup.
     pub config_warnings: Vec<ConfigWarningNotification>,
+    /// What happened at startup and stays true for every client that connects later.
+    pub startup_notices: Vec<ConfigWarningNotification>,
     pub session_source: SessionSource,
     pub auth_manager: Arc<AuthManager>,
     pub installation_id: String,
@@ -196,7 +199,7 @@ impl MessageProcessor {
             .await;
     }
 
-    /// Tell a remote client's new stream how the turns end that its old one followed.
+    /// Tell a client's new stream how the turns end that its old one followed.
     pub fn connection_replaced(&self, predecessor: ConnectionId, successor: ConnectionId) {
         let threads = self.thread_processor.thread_state_manager.clone();
         // A busy thread must not hold up the new stream's own requests.
@@ -229,6 +232,7 @@ impl MessageProcessor {
             log_db,
             state_db,
             config_warnings,
+            startup_notices,
             session_source,
             auth_manager,
             installation_id,
@@ -348,7 +352,7 @@ impl MessageProcessor {
             analytics_events_client.clone(),
             Arc::clone(&config),
             config_manager.clone(),
-            config_warnings.clone(),
+            startup_notices,
             state_db.clone(),
             rpc_transport,
         );
@@ -535,7 +539,14 @@ impl MessageProcessor {
         // Retained RPCs can be waiting on a server request addressed to this
         // peer (for example, required MCP startup). Retire that authority
         // before waiting for those RPCs to settle.
-        self.outgoing.retire_connection_callbacks(connection_id).await;
+        let opened_threads = self
+            .thread_processor
+            .thread_state_manager
+            .opened_thread_ids(connection_id)
+            .await;
+        self.outgoing
+            .retire_connection_callbacks(connection_id, opened_threads)
+            .await;
         self.request_serialization_queues
             .cancel_for_gate(&session_state.rpc_gate)
             .await;

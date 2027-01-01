@@ -1,4 +1,4 @@
-//! Keeps streamed text from filling a backed-up remote connection's staging.
+//! Keeps streamed text from filling a backed-up connection's staging.
 
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ThreadItem;

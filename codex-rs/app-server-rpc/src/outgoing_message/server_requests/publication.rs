@@ -174,12 +174,7 @@ impl OutgoingMessageSender {
         thread_id: Option<ThreadId>,
         resolution: RequestResolution,
     ) -> std::result::Result<(RequestId, PendingClientRequest), JSONRPCErrorError> {
-        if let ServerRequestPayload::ToolRequestUserInput(params) = &request {
-            let mut ids = HashSet::with_capacity(params.questions.len());
-            if params.questions.iter().any(|question| !ids.insert(question.id.as_str())) {
-                return Err(internal_error("user input question IDs must be unique"));
-            }
-        }
+
         let id = self.next_request_id()?;
         let outgoing_message_id = id.clone();
         if self.request_publication_stopped.is_cancelled() {
@@ -239,7 +234,16 @@ impl OutgoingMessageSender {
         }).collect::<Vec<_>>();
 
         let (tx_approve, rx_approve) = oneshot::channel();
-        if target_connection_ids.is_empty() {
+        let waits_for_client = target_connection_ids.is_empty()
+            && super::request_can_wait_for_client(&request, resolution)
+            && thread_id.is_some_and(|thread_id| {
+                self.request_id_to_callback
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .awaited_threads
+                    .contains(&thread_id)
+            });
+        if target_connection_ids.is_empty() && !waits_for_client {
             let message = if explicit_recipients {
                 NO_ACTIVE_AUTHORIZED_CONNECTIONS_ERROR
             } else {
@@ -269,6 +273,7 @@ impl OutgoingMessageSender {
                     connection_ids: authorized_connection_ids,
                     delivered_connection_ids: HashSet::new(),
                     publication_fences: Default::default(),
+                    waits_for_client,
                 },
             );
         }
@@ -370,8 +375,8 @@ impl OutgoingMessageSender {
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            request_id_to_callback
-                .retain_published_recipients(&outgoing_message_id)
+            (!request_id_to_callback.is_waiting_for_client(&outgoing_message_id)
+                && request_id_to_callback.retain_published_recipients(&outgoing_message_id))
                 .then(|| request_id_to_callback.remove(&outgoing_message_id))
                 .flatten()
         };
@@ -489,10 +494,11 @@ impl OutgoingMessageSender {
                 observation.finish("route_closed", serde_json::Value::Null);
                 return false;
             };
-            let callbacks = self
+            let mut callbacks = self
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            callbacks.awaited_threads.remove(&thread_id);
             let requests = callbacks.requests_by_thread.get(&thread_id).into_iter().flatten()
                 .filter_map(|request_id| {
                 let entry = callbacks.get(request_id)?;

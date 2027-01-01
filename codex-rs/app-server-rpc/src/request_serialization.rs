@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -15,7 +14,6 @@ use tracing::Instrument;
 use crate::connection_rpc_gate::ConnectionRpcGate;
 use crate::outgoing_message::ConnectionId;
 
-pub const THREAD_PATH_ADMISSION_TIMED_OUT: &str = "thread path preparation admission timed out";
 pub const THREAD_PATH_PREPARATION_TIMED_OUT: &str =
     "thread path preparation timed out; request not dispatched";
 
@@ -50,9 +48,7 @@ pub enum RequestSerializationQueueKey {
     Thread {
         thread_id: String,
     },
-    ThreadPath {
-        path: PathBuf,
-    },
+
     CommandExecProcess {
         connection_id: ConnectionId,
         process_id: String,
@@ -86,13 +82,13 @@ pub enum RequestSerializationAccess {
 }
 
 impl RequestSerializationQueueKey {
-    /// Production preparation is fallible and bounds the OS work even after a
-    /// caller times out. The permit lives in the blocking closure, not its waiter.
-    pub async fn try_from_scope(
+    /// `None` for a path: only the thread it belongs to names a queue, and finding that thread
+    /// reads the disk.
+    pub fn from_scope(
         connection_id: ConnectionId,
         scope: ClientRequestSerializationScope,
-    ) -> std::io::Result<(Self, RequestSerializationAccess)> {
-        Ok(match scope {
+    ) -> Option<(Self, RequestSerializationAccess)> {
+        Some(match scope {
             ClientRequestSerializationScope::Global(name) => {
                 (Self::Global(name), RequestSerializationAccess::Exclusive)
             }
@@ -113,45 +109,7 @@ impl RequestSerializationQueueKey {
                 },
                 RequestSerializationAccess::Control,
             ),
-            ClientRequestSerializationScope::ThreadPath { path } => {
-                static RESOLVERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-                    std::sync::OnceLock::new();
-                let admission = RESOLVERS
-                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
-                    .clone()
-                    .acquire_owned();
-                let permit = tokio::time::timeout(std::time::Duration::from_secs(1), admission)
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            THREAD_PATH_ADMISSION_TIMED_OUT,
-                        )
-                    })?
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "thread path preparation capacity exhausted",
-                        )
-                    })?;
-                let resolution = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    std::fs::canonicalize(path)
-                });
-                let path = tokio::time::timeout(std::time::Duration::from_secs(1), resolution)
-                    .await
-                    .map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            THREAD_PATH_PREPARATION_TIMED_OUT,
-                        )
-                    })?
-                    .map_err(std::io::Error::other)??;
-                (
-                    Self::ThreadPath { path },
-                    RequestSerializationAccess::Exclusive,
-                )
-            }
+            ClientRequestSerializationScope::ThreadPath { .. } => return None,
             ClientRequestSerializationScope::CommandExecProcess { process_id } => (
                 Self::CommandExecProcess {
                     connection_id,

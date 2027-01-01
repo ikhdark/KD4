@@ -35,6 +35,9 @@ struct StdioStagedMessage {
     message: QueuedOutgoingMessage,
     credit: tokio::sync::OwnedSemaphorePermit,
     single_frame: bool,
+    /// The credit only holds the place of a second oversized frame. The consumer
+    /// exchanges it once the first one is written.
+    waits_for_frame_reserve: bool,
 }
 
 /// Emptied by the consumer, or by staging when the message became unnecessary.
@@ -45,6 +48,8 @@ pub(super) struct StdioDelivery {
     tail: Weak<Mutex<Option<StdioStagedMessage>>>,
     bytes: Arc<tokio::sync::Semaphore>,
     frame_reserve: Arc<tokio::sync::Semaphore>,
+    /// One oversized frame may wait for the reserve of a local connection.
+    waiting_frame: Arc<tokio::sync::Semaphore>,
     shown: ShownState,
     snapshots: QueuedSnapshots,
     text: QueuedText,
@@ -52,9 +57,9 @@ pub(super) struct StdioDelivery {
 
 const STDIO_DELIVERY_BYTES: usize = 16 * 1024 * 1024;
 const STDIO_COALESCED_TEXT_BYTES: usize = 64 * 1024;
-// Live assistant text stops using the last part of a remote connection's
-// staging, so turn ends, questions and completed items still fit.
-const REMOTE_TEXT_HEADROOM_BYTES: usize = STDIO_DELIVERY_BYTES / 4;
+// Live assistant text stops using the last part of a connection's staging,
+// so turn ends, questions and completed items still fit.
+const TEXT_HEADROOM_BYTES: usize = STDIO_DELIVERY_BYTES / 4;
 // Account for each handoff node as well as its payload. A small-message burst
 // must not retire the entire stdio session at 128 frames while bytes are free.
 const STDIO_STAGED_MESSAGE_BYTES: usize = 1024;
@@ -82,6 +87,8 @@ impl StdioDelivery {
         let frame_reserve = Arc::new(tokio::sync::Semaphore::new(reserve_limit));
         let drained_bytes = Arc::clone(&bytes);
         let drained_reserve = Arc::clone(&frame_reserve);
+        let waiting_frame = Arc::new(tokio::sync::Semaphore::new(1));
+        let drained_waiting = Arc::clone(&waiting_frame);
         let shutdown = shutdown.clone();
         let encode_limit = if remote {
             REMOTE_PREPARED_JSON_BYTES
@@ -94,6 +101,7 @@ impl StdioDelivery {
             let idle = || {
                 drained_bytes.available_permits() == STDIO_DELIVERY_BYTES
                     && drained_reserve.available_permits() == reserve_limit
+                    && drained_waiting.available_permits() == 1
             };
             let mut pacer = OutputPacer::default();
             let mut ready = VecDeque::new();
@@ -134,7 +142,17 @@ impl StdioDelivery {
                     }
                     staged
                 };
-                let StdioStagedMessage { mut message, credit, .. } = staged;
+                let StdioStagedMessage { mut message, mut credit, waits_for_frame_reserve, .. } = staged;
+                if waits_for_frame_reserve {
+                    credit = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break false,
+                        reserve = Arc::clone(&drained_reserve).acquire_owned() => match reserve {
+                            Ok(reserve) => reserve,
+                            Err(_) => { shutdown.cancel(); break false; }
+                        },
+                    };
+                }
                 if remote {
                     codex_app_server_transport::observe_remote_response(
                         "mobile_response_staging_dequeued", connection_id.0, &message.message,
@@ -211,6 +229,7 @@ impl StdioDelivery {
             tail: Weak::new(),
             bytes,
             frame_reserve,
+            waiting_frame,
             shown: ShownState::default(),
             snapshots: QueuedSnapshots::default(),
             text: QueuedText::default(),
@@ -248,25 +267,20 @@ impl StdioDelivery {
         if remote_preview && self.shown.is_repeat(&message) {
             return true;
         }
-        let mut snapshot = None;
-        let mut text = None;
-        let mut join = None;
-        if remote_preview {
-            match self.text.admit(&message.message) {
-                TextAdmission::Queue { join: open } => join = open,
-                TextAdmission::LeaveToCompletion => return true,
-                TextAdmission::Unrecoverable => {
-                    warn!(
-                        target: super::TRANSPORT_TARGET,
-                        ?connection_id,
-                        "turn ended without completing a message that was cut short"
-                    );
-                    return false;
-                }
+        let join = match self.text.admit(&message.message) {
+            TextAdmission::Queue { join } => join,
+            TextAdmission::LeaveToCompletion => return true,
+            TextAdmission::Unrecoverable => {
+                warn!(
+                    target: super::TRANSPORT_TARGET,
+                    ?connection_id,
+                    "turn ended without completing a message that was cut short"
+                );
+                return false;
             }
-            snapshot = self.snapshots.withdraw_older(&message);
-            text = queued_item(&message.message);
-        }
+        };
+        let snapshot = self.snapshots.withdraw_older(&message);
+        let text = queued_item(&message.message);
         // Size remote frames up to the actual wire limit so concurrent
         // replies can share the reserve without undercharging large values.
         let probe_limit = if remote_preview {
@@ -278,17 +292,16 @@ impl StdioDelivery {
             &message.message,
             probe_limit,
         );
-        if remote_preview {
-            let short = |bytes: &tokio::sync::Semaphore| {
-                bytes.available_permits() < size.saturating_add(REMOTE_TEXT_HEADROOM_BYTES)
-            };
-            if short(&self.bytes) {
-                self.text.withdraw_repeated();
-            }
-            if short(&self.bytes) && self.text.cut_short(&message.message) {
-                return true;
-            }
+        let short = |bytes: &tokio::sync::Semaphore| {
+            bytes.available_permits() < size.saturating_add(TEXT_HEADROOM_BYTES)
+        };
+        if short(&self.bytes) {
+            self.text.withdraw_repeated();
         }
+        if short(&self.bytes) && self.text.cut_short(&message.message) {
+            return true;
+        }
+        let mut waits_for_frame_reserve = false;
         let oversized_credit = if size > STDIO_DELIVERY_BYTES {
             let charge = if remote_preview {
                 if size > probe_limit {
@@ -299,7 +312,22 @@ impl StdioDelivery {
             } else {
                 1
             };
-            match Arc::clone(&self.frame_reserve).try_acquire_many_owned(charge) {
+            // A frame behind the waiting one must not take the reserve first:
+            // the consumer would wait for a frame that it has not reached.
+            let reserve = if self.waiting_frame.available_permits() == 0 {
+                Err(tokio::sync::TryAcquireError::NoPermits)
+            } else {
+                Arc::clone(&self.frame_reserve).try_acquire_many_owned(charge)
+            };
+            let reserve = match reserve {
+                Err(error) if !remote_preview => {
+                    let place = Arc::clone(&self.waiting_frame).try_acquire_owned();
+                    waits_for_frame_reserve = place.is_ok();
+                    place.map_err(|_| error)
+                }
+                reserve => reserve,
+            };
+            match reserve {
                 Ok(credit) => Some(credit),
                 Err(error) => {
                     warn_stdio_rejected_frame(
@@ -426,6 +454,7 @@ impl StdioDelivery {
             message,
             credit,
             single_frame,
+            waits_for_frame_reserve,
         })));
         slot.send(Arc::clone(&queued));
         if let Some(key) = snapshot {

@@ -18,7 +18,6 @@ pub(super) struct ActiveConnection {
     pub(super) initialized: Arc<AtomicBool>,
     pub(super) supports_openai_form_elicitation: bool,
     experimental_api_enabled: bool,
-    pub(super) file_change_effects: bool,
     remote_control: bool,
     accepts_raw_results: bool,
     pub(super) delivery_failure: Arc<CancellationToken>,
@@ -83,7 +82,6 @@ impl OutgoingMessageSender {
                 initialized,
                 supports_openai_form_elicitation: false,
                 experimental_api_enabled: false,
-                file_change_effects: false,
                 remote_control: matches!(
                     origin,
                     codex_app_server_transport::ConnectionOrigin::RemoteControl
@@ -103,12 +101,10 @@ impl OutgoingMessageSender {
         connection_id: ConnectionId,
         experimental_api_enabled: bool,
         supports_openai_form_elicitation: bool,
-        file_change_effects: bool,
     ) {
         if let Some(connection) = self.active_connections.lock().await.get_mut(&connection_id) {
             connection.experimental_api_enabled = experimental_api_enabled;
             connection.supports_openai_form_elicitation = supports_openai_form_elicitation;
-            connection.file_change_effects = file_change_effects;
         }
     }
 

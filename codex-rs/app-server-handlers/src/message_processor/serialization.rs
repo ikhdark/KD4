@@ -32,7 +32,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 const SERIALIZED_REQUEST_QUEUE_FULL_MESSAGE: &str = "Serialized request queue is full";
-const THREAD_PATH_PREPARATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// For a stuck disk, not a slow one. Requests for other threads wait behind a path that is not
+/// resolved yet, because it can name any of them.
+const THREAD_PATH_PREPARATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+const THREAD_PATH_NOT_RESOLVED: &str = "thread path was not resolved before queueing";
 
 fn serialized_request_queue_overloaded() -> JSONRPCErrorError {
     overloaded_error(
@@ -356,9 +359,8 @@ impl MessageProcessor {
                 && !steering
                 && matches!(&scope, ClientRequestSerializationScope::Thread { .. })
             {
-                let (key, access) = RequestSerializationQueueKey::try_from_scope(connection_id, scope)
-                    .await
-                    .map_err(|error| invalid_request(thread_preparation_failed(&error)))?;
+                let (key, access) = RequestSerializationQueueKey::from_scope(connection_id, scope)
+                    .ok_or_else(|| internal_error(THREAD_PATH_NOT_RESOLVED))?;
                 let processor = Arc::clone(self);
                 let deferred_key = key.clone();
                 let deferred_error_id = admission_error_request_id.clone();
@@ -422,9 +424,7 @@ impl MessageProcessor {
                         }).await;
                         let resolution = match resolution {
                             Ok(result) if tokio::time::Instant::now() < deadline => result,
-                            _ => Err(invalid_request(
-                                THREAD_PATH_PREPARATION_TIMED_OUT,
-                            )),
+                            _ => Err(internal_error(THREAD_PATH_PREPARATION_TIMED_OUT)),
                         };
                         identity.settle(resolution.as_ref().ok().map(ToString::to_string));
                         resolution
@@ -441,10 +441,9 @@ impl MessageProcessor {
                     })
                 }
                 scope => futures::future::Either::Right(async move {
-                    RequestSerializationQueueKey::try_from_scope(connection_id, scope)
-                        .await
+                    RequestSerializationQueueKey::from_scope(connection_id, scope)
                         .map(|(key, access)| (key, access, None))
-                        .map_err(|error| invalid_request(thread_preparation_failed(&error)))
+                        .ok_or_else(|| internal_error(THREAD_PATH_NOT_RESOLVED))
                 }),
             };
             let prepare = async move {

@@ -2,7 +2,6 @@ use super::ActiveConnection;
 use super::NotificationEnqueue;
 use super::OutgoingMessageSender;
 use super::OutgoingWriteReceipt;
-use super::RESOURCE_DELIVERY_TIMEOUT;
 use super::ThreadScopedOutgoingMessageSender;
 use super::clone_or_take_last;
 use std::time::Duration;
@@ -144,7 +143,7 @@ impl OutgoingMessageSender {
             %thread_id, %turn_id, phase = "server_notification_dispatch_started",
             at_unix_ms = chrono::Utc::now().timestamp_millis(), clock = "unix_wall_ms",
             "task boundary observation");
-        let delivery_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let delivery_deadline = self.delivery_deadline();
         let receipt_deadline = tokio::time::Instant::now() + TURN_DELIVERY_RECEIPT_TIMEOUT;
         let targets = {
             let active = self.active_connections.lock().await;

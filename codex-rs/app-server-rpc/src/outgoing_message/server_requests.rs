@@ -30,6 +30,8 @@ pub(super) struct PendingCallbackRegistry {
     entries: HashMap<RequestId, PendingCallbackEntry>,
     requests_by_connection: HashMap<ConnectionId, HashSet<RequestId>>,
     requests_by_thread: HashMap<ThreadId, HashSet<RequestId>>,
+    /// Threads whose client is away and expected back, until it opens them again.
+    awaited_threads: HashSet<ThreadId>,
 }
 
 impl PendingCallbackRegistry {
@@ -62,6 +64,8 @@ impl PendingCallbackRegistry {
         self.remove_entry(id).map(|(_, entry)| entry)
     }
 
+    /// Returns the requests that nobody can answer any more. Those of an awaited thread stay, so
+    /// that its next `thread/resume` shows them again.
     fn remove_connection(&mut self, connection_id: ConnectionId) -> Vec<PendingCallbackEntry> {
         let mut orphaned = Vec::new();
         if let Some(ids) = self.requests_by_connection.remove(&connection_id) {
@@ -70,14 +74,23 @@ impl PendingCallbackRegistry {
                 entry.delivered_connection_ids.remove(&connection_id);
                 entry.publication_fences.remove(&connection_id);
                 entry.connection_ids.remove(&connection_id);
-                if entry.connection_ids.is_empty()
-                    && let Some(entry) = self.remove(&id)
+                if !entry.connection_ids.is_empty() {
+                    continue;
+                }
+                if entry.can_wait_for_client()
+                    && entry.thread_id.is_some_and(|id| self.awaited_threads.contains(&id))
                 {
+                    entry.waits_for_client = true;
+                } else if let Some(entry) = self.remove(&id) {
                     orphaned.push(entry);
                 }
             }
         }
         orphaned
+    }
+
+    fn is_waiting_for_client(&self, id: &RequestId) -> bool {
+        self.entries.get(id).is_some_and(|entry| entry.waits_for_client)
     }
 
     fn remove_thread(&mut self, thread_id: ThreadId) -> Vec<PendingCallbackEntry> {
@@ -104,6 +117,7 @@ impl PendingCallbackRegistry {
                 self.requests_by_connection.entry(connection_id).or_default().insert(id.clone());
             }
             entry.delivered_connection_ids.insert(connection_id);
+            entry.waits_for_client = false;
         }
     }
 }
@@ -128,6 +142,27 @@ struct PendingCallbackEntry {
     delivered_connection_ids: HashSet<ConnectionId>,
     // On split lanes the resolution must follow the latest replay to this route.
     publication_fences: HashMap<ConnectionId, Arc<StdMutex<Option<super::RoutePublicationFence>>>>,
+    /// No client shows the request at the moment, and the next one to open the thread will.
+    waits_for_client: bool,
+}
+
+impl PendingCallbackEntry {
+    fn can_wait_for_client(&self) -> bool {
+        request_can_wait_for_client(&self.request, self.resolution)
+    }
+}
+
+/// A decision of the user within a running turn. A dynamic tool may already have had effects, and a
+/// form during startup blocks the very `thread/resume` that would show it again.
+fn request_can_wait_for_client(request: &ServerRequest, resolution: RequestResolution) -> bool {
+    matches!(resolution, RequestResolution::Caller)
+        && matches!(
+            request,
+            ServerRequest::CommandExecutionRequestApproval { .. }
+                | ServerRequest::FileChangeRequestApproval { .. }
+                | ServerRequest::ToolRequestUserInput { .. }
+                | ServerRequest::McpServerElicitationRequest { .. }
+        )
 }
 
 pub(super) struct PendingCallbackRegistration {
@@ -184,7 +219,13 @@ fn callback_missing(id: &impl std::fmt::Debug) -> String {
 }
 
 impl OutgoingMessageSender {
-    pub async fn retire_connection_callbacks(&self, connection_id: ConnectionId) {
+    /// `opened_threads` are the threads that this client had asked for. A question to the user of
+    /// one of them waits for the client to open the thread again: it is neither answered nor denied.
+    pub async fn retire_connection_callbacks(
+        &self,
+        connection_id: ConnectionId,
+        opened_threads: HashSet<ThreadId>,
+    ) {
         let orphaned_entries = {
             // Registration and replay use the same active -> callbacks lock order.
             // Removing the connection while holding the active lock prevents a
@@ -197,10 +238,14 @@ impl OutgoingMessageSender {
                 .lock()
                 .await
                 .remove_connection(connection_id);
-            self.request_id_to_callback
+            let mut callbacks = self
+                .request_id_to_callback
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove_connection(connection_id)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.request_publication_stopped.is_cancelled() {
+                callbacks.awaited_threads.extend(opened_threads);
+            }
+            callbacks.remove_connection(connection_id)
         };
         for entry in orphaned_entries {
             let request_id = entry.request.id().clone();
@@ -366,6 +411,10 @@ impl OutgoingMessageSender {
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if error.is_none() {
+                // The thread is unloaded, not between two turns.
+                request_id_to_callback.awaited_threads.remove(&thread_id);
+            }
             request_id_to_callback.remove_thread(thread_id)
         };
 

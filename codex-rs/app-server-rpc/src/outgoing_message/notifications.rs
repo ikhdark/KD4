@@ -5,7 +5,6 @@ use super::OutgoingEnvelope;
 use super::OutgoingMessage;
 use super::OutgoingMessageSender;
 use super::OutgoingWriteReceipt;
-use super::RESOURCE_DELIVERY_TIMEOUT;
 use super::RoutePublicationFence;
 use super::ServerNotificationPermit;
 use super::TerminalBroadcastOutcome;
@@ -81,55 +80,20 @@ impl ThreadScopedOutgoingMessageSender {
 }
 
 impl OutgoingMessageSender {
-    /// Delivers a thread notification, keeping settled file bodies for the
-    /// connections that requested them. Every completed file change otherwise
-    /// repeats whole files to clients that only render the diff.
+    /// Delivers a thread notification. Only the embedded client gets the settled file bodies of a
+    /// completed change; any other would receive whole files over its connection and render the diff.
     pub(super) async fn send_thread_notification(
         &self,
         connection_ids: &[ConnectionId],
         mut notification: ServerNotification,
     ) {
-        if completed_file_change_effects(&mut notification).is_none() {
-            self.send_server_notification_to_connections(connection_ids, notification)
-                .await;
-            return;
+        if !self.has_separate_notification_lane()
+            && let Some(effects) = completed_file_change_effects(&mut notification)
+        {
+            *effects = None;
         }
-
-        let (requested, remaining) = {
-            let active = self.active_connections.lock().await;
-            let mut requested = Vec::new();
-            let mut remaining = Vec::new();
-            for &id in connection_ids {
-                if let Some(connection) = active.get(&id)
-                    && !connection.delivery_failure.is_cancelled()
-                {
-                    if connection.file_change_effects {
-                        requested.push(id);
-                    } else {
-                        remaining.push(id);
-                    }
-                }
-            }
-            (requested, remaining)
-        };
-
-        // An empty target list means broadcast; never widen delivery here.
-        if !requested.is_empty() {
-            if remaining.is_empty() {
-                self.send_server_notification_to_connections(&requested, notification)
-                    .await;
-                return;
-            }
-            self.send_server_notification_to_connections(&requested, notification.clone())
-                .await;
-        }
-        if !remaining.is_empty() {
-            if let Some(effects) = completed_file_change_effects(&mut notification) {
-                *effects = None;
-            }
-            self.send_server_notification_to_connections(&remaining, notification)
-                .await;
-        }
+        self.send_server_notification_to_connections(connection_ids, notification)
+            .await;
     }
 
     async fn broadcast_failure_targets(&self) -> Vec<(ConnectionId, DeliveryRoute)> {
@@ -156,7 +120,7 @@ impl OutgoingMessageSender {
     }
 
     pub async fn reserve_server_notification(&self) -> Option<ServerNotificationPermit> {
-        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let deadline = self.delivery_deadline();
         let targets = self.broadcast_failure_targets().await;
         let permit = tokio::select! {
             biased;
@@ -264,7 +228,7 @@ impl OutgoingMessageSender {
             );
             let observation = notification_route_observation(connection_ids, &notification);
             let outgoing_message = OutgoingMessage::AppServerNotification(notification);
-            let delivery_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+            let delivery_deadline = self.delivery_deadline();
             if connection_ids.is_empty() {
                 let targets = self.broadcast_failure_targets().await;
                 let permit = tokio::select! {
@@ -351,7 +315,7 @@ impl OutgoingMessageSender {
         receipt: Option<OutgoingWriteReceipt>,
     ) -> bool {
         tracing::trace!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "app-server bounded event: {notification}");
-        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let deadline = self.delivery_deadline();
         let Some(route) = self.delivery_route(connection_id).await else {
             return false;
         };

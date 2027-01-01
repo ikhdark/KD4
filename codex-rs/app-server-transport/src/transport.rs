@@ -87,7 +87,7 @@ pub enum TransportEvent {
         origin: ConnectionOrigin,
         writer: mpsc::Sender<QueuedOutgoingMessage>,
         disconnect_sender: Option<CancellationToken>,
-        /// The latest stream that the same remote client still had open.
+        /// The stream of the same client that this one follows, when the transport knows it.
         replaces: Option<ConnectionId>,
     },
     ConnectionClosed {

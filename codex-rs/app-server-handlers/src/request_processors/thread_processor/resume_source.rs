@@ -33,8 +33,6 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::path_utils;
 use crate::request_processors::thread_lifecycle::history_task_failed;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
-use crate::request_serialization::THREAD_PATH_ADMISSION_TIMED_OUT;
-use crate::request_serialization::THREAD_PATH_PREPARATION_TIMED_OUT;
 use codex_core::missing_persisted_history;
 
 pub(super) enum ResumeResponseHistory {
@@ -125,6 +123,7 @@ impl ThreadRequestProcessor {
     /// Resolve the selected rollout through the store, not the server process's
     /// current directory or physical file spelling. This is only a queue key:
     /// the handler still performs its normal authoritative reads and checks.
+    /// The caller limits the time.
     pub(crate) async fn prepare_thread_path_identity(
         &self,
         path: PathBuf,
@@ -132,15 +131,10 @@ impl ThreadRequestProcessor {
     ) -> Result<ThreadId, JSONRPCErrorError> {
         static RESOLVERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-        let permit = tokio::time::timeout(
-            TIMEOUT,
-            Arc::clone(RESOLVERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))))
-                .acquire_owned(),
-        )
-        .await
-        .map_err(|_| invalid_request(THREAD_PATH_ADMISSION_TIMED_OUT))?
-        .map_err(|_| internal_error("thread path preparation capacity closed"))?;
+        let permit = Arc::clone(RESOLVERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))))
+            .acquire_owned()
+            .await
+            .map_err(|_| internal_error("thread path preparation capacity closed"))?;
         let thread_manager = Arc::clone(&self.thread_manager);
         let thread_store = Arc::clone(&self.thread_store);
         let resolution = tokio::spawn(async move {
@@ -157,9 +151,8 @@ impl ThreadRequestProcessor {
                 .await
                 .map_err(thread_store_resume_read_error)
         });
-        tokio::time::timeout(TIMEOUT, resolution)
+        resolution
             .await
-            .map_err(|_| invalid_request(THREAD_PATH_PREPARATION_TIMED_OUT))?
             .map_err(|error| internal_error(format!("thread path preparation failed: {error}")))?
     }
 
