@@ -100,6 +100,7 @@ impl LineScan {
 impl LiveLineRead {
     /// Rebuild requested line boundaries and hash all candidate bodies in
     /// one bounded, revision-checked pass. No whole-file credit or snapshot.
+    /// The caller passes only reads of this file; they may name it differently.
     pub async fn covered_revision(
         fs: &dyn ExecutorFileSystem, path: &PathUri, reads: &[&Self], lines: &[(usize, usize)],
     ) -> Option<String> {
@@ -116,9 +117,8 @@ impl LiveLineRead {
         let first = reader.read(0, FILE_RANGE_MAX_BYTES).await.ok()?;
         let (size, revision) = (reader.size?, reader.revision.as_deref()?);
         if size > SCAN_BYTES || revision.is_empty() { return None; }
-        let uri = path.to_string();
         let candidates = reads.iter().filter(|read| {
-            read.uri == uri && read.revision == revision && read.bytes == size
+            read.revision == revision && read.bytes == size
         }).collect::<Vec<_>>();
         if !candidates.iter().any(|read| read.scan_sha256.is_some()) { return None; }
         let mut scan = LineScan::default();

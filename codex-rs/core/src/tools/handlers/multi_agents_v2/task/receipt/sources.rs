@@ -7,12 +7,14 @@ use std::sync::LazyLock;
 use codex_agent_task_store::{AgentTask, ReceiptDraft, ReportReads};
 use codex_tool_artifacts::source::encoding::{DecodedFile, decode_for_selection};
 use codex_tool_artifacts::source::ranges::LiveLineRead;
+use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use codex_utils_path_uri::PathUri;
 use regex::Regex;
 
 use crate::FunctionCallError;
 use crate::session::Session;
 use crate::session::step_context::StepContext;
+use crate::session::turn_context::TurnEnvironment;
 use crate::tools::handlers::read_file::{MAX_FILE_BYTES, current_source_bytes};
 
 const READ_GAP: &str =
@@ -69,9 +71,20 @@ pub(super) async fn reconcile(
     let observation = history.tool_history_state_ref().worker_source_ranges(&thread, attempt);
     let live = history.tool_history_state_ref().worker_line_reads(&thread, attempt);
     let observed = observation.is_some();
-    let reads = observation.unwrap_or_default();
     let environment = step.environments.primary();
     let root = dunce::simplified(Path::new(repo_root));
+    let names = FileNames::new(environment, root);
+    let mut reads = BTreeMap::<String, BTreeMap<_, Vec<_>>>::new();
+    for (uri, revisions) in observation.unwrap_or_default() {
+        let file = reads.entry(names.one(uri).await).or_default();
+        for (revision, ranges) in revisions {
+            file.entry(revision).or_default().extend(ranges);
+        }
+    }
+    let mut pages = BTreeMap::<String, Vec<_>>::new();
+    for (uri, windows) in live {
+        pages.entry(names.one(uri.to_owned()).await).or_default().extend(windows);
+    }
     let mut needed = BTreeMap::<String, Lines>::new();
     let mut gaps = Vec::new();
     for scope in &task.assignment.read_scope {
@@ -87,7 +100,7 @@ pub(super) async fn reconcile(
                 _ => {}
             }
         }
-        needed.entry(uri.to_string()).or_default();
+        needed.entry(names.one(uri.to_string()).await).or_default();
     }
     let mut unresolved = std::collections::BTreeSet::new();
     let evidence = draft.criterion_results.iter().filter_map(|result| result.evidence.as_deref());
@@ -97,16 +110,23 @@ pub(super) async fn reconcile(
         // if unique among the reads, says nothing about the file at this location.
         let repo = PathUri::from_host_native_path(root.join(name)).ok();
         let local = environment.and_then(|env| env.cwd().join(name).ok());
-        let mut matches = [repo.as_ref(), local.as_ref()].into_iter().flatten().map(|uri| uri.to_string())
-            .filter(|uri| reads.contains_key(uri) || live.contains_key(uri.as_str()) || needed.contains_key(uri));
-        match (matches.next(), matches.next()) {
-            (Some(uri), other) if other.as_ref().is_none_or(|other| other == &uri) => {
+        let mut places = Vec::new();
+        for place in [repo, local].into_iter().flatten() {
+            places.push(names.one(place.to_string()).await);
+        }
+        let mut matches = places.iter()
+            .filter(|uri| reads.contains_key(*uri) || pages.contains_key(*uri) || needed.contains_key(*uri));
+        match (matches.next().cloned(), matches.next()) {
+            (Some(uri), other) if other.is_none_or(|other| other == &uri) => {
                 // A second file at the other advertised base is ambiguous
                 // even if the worker read only one of the two.
-                if let Some(alternate) = [repo.as_ref(), local.as_ref()].into_iter().flatten()
-                    .find(|path| path.to_string() != uri)
+                if let Some(alternate) = places.iter().find(|place| **place != uri)
+                    && let Ok(alternate) = PathUri::parse(alternate)
                     && let Some(env) = environment
-                    && names_another_file(env.environment.get_filesystem().as_ref(), &uri, alternate).await
+                    && match env.environment.get_filesystem().get_metadata(&alternate).await {
+                        Ok(metadata) => !metadata.is_directory,
+                        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+                    }
                 {
                     unresolved.insert(name.to_owned());
                     continue;
@@ -133,7 +153,7 @@ pub(super) async fn reconcile(
         let lines = codex_tool_artifacts::normalize_line_ranges(lines);
         let covered = async {
             let snapshots = reads.get(&uri);
-            let pages = live.get(uri.as_str());
+            let pages = pages.get(&uri);
             if snapshots.is_none() && pages.is_none() { return None; }
             let Some((bytes, _)) = current_source_bytes(environment, &name, &uri, false, MAX_FILE_BYTES)
                 .await.ok()? else {
@@ -149,7 +169,8 @@ pub(super) async fn reconcile(
             let (hash, text) = tokio::task::spawn_blocking(move || (crate::tool_history::sha256(text.as_bytes()), text))
                 .await.ok()?;
             let revision = (hash, decoded.map(|source| source.sha256));
-            let whole = coverage(&text, revisions.get(&revision)?, &lines)?;
+            let ranges = normalize_byte_ranges_with_fit(revisions.get(&revision)?.clone(), |_, _| true);
+            let whole = coverage(&text, &ranges, &lines)?;
             Some((revision.1.unwrap_or(revision.0), whole))
         }.await;
         if let Some((source_sha256, whole)) = covered {
@@ -169,18 +190,20 @@ pub(super) async fn reconcile(
     ))
 }
 
-// A session can name the folder of its repository by a junction or in another case. Both
-// bases then lead to one file under two names.
-async fn names_another_file(fs: &dyn codex_exec_server::ExecutorFileSystem, chosen: &str, alternate: &PathUri) -> bool {
-    match fs.get_metadata(alternate).await {
-        Ok(metadata) if metadata.is_directory => return false,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-        _ => {}
+/// A session can name the folder of its repository by a junction or in another case. Reads, scopes
+/// and citations of one file then have two names, and only the file system can tell that it is one.
+struct FileNames<'a>(Option<&'a TurnEnvironment>);
+
+impl<'a> FileNames<'a> {
+    fn new(environment: Option<&'a TurnEnvironment>, root: &Path) -> Self {
+        let root = PathUri::from_host_native_path(root).ok();
+        Self(environment.filter(|env| root.is_none_or(|root| !env.cwd().starts_with(&root))))
     }
-    let Ok(chosen) = PathUri::parse(chosen) else { return true };
-    match (fs.canonicalize(&chosen).await, fs.canonicalize(alternate).await) {
-        (Ok(chosen), Ok(alternate)) => chosen != alternate,
-        _ => true,
+
+    /// The same name for every spelling, or the given one if nothing is there.
+    async fn one(&self, uri: String) -> String {
+        let (Some(env), Ok(path)) = (self.0, PathUri::parse(&uri)) else { return uri };
+        env.environment.get_filesystem().canonicalize(&path).await.map_or(uri, |path| path.to_string())
     }
 }
 
