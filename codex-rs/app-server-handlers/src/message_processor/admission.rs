@@ -2,7 +2,6 @@ use super::MAX_CONTROL_REQUEST_BYTES;
 use super::MAX_ORDINARY_REQUEST_BYTES;
 use super::MessageProcessor;
 use codex_app_server_protocol_types::ClientRequest;
-use codex_app_server_protocol_types::FsReadFileParams;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
@@ -21,6 +20,11 @@ use std::sync::atomic::AtomicBool;
 const CONTROL_ENVELOPE_TOO_LARGE: &str =
     "control envelope exceeds the 64 KiB limit; request not admitted";
 pub(super) const REQUEST_TOO_LARGE: &str = "request exceeds the 16 MiB limit";
+
+/// The answer to a request that no idle moment could admit.
+pub fn request_too_large() -> JSONRPCErrorError {
+    invalid_request(REQUEST_TOO_LARGE)
+}
 
 // Match the transport's ID bound for rejections. Rejected requests never
 // retain a large caller-supplied method or trace in the reserved error lane.
@@ -306,14 +310,7 @@ impl MessageProcessor {
                     None => deserialize_client_request(request),
                 };
                 let result = match decoded {
-                    Ok(mut codex_request) => {
-                        // Remote file links use a single read for preview and download.
-                        // Respect explicit client limits, including zero.
-                        if remote
-                            && let ClientRequest::FsReadFile { params, .. } = &mut codex_request
-                        {
-                            params.max_bytes.get_or_insert(FsReadFileParams::MAX_BYTES);
-                        }
+                    Ok(codex_request) => {
                         // Websocket callers finalize outbound readiness in lib.rs after mirroring
                         // session state into outbound state and sending initialize notifications to
                         // this specific connection. Passing `None` avoids marking the connection

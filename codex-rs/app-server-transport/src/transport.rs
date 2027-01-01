@@ -29,7 +29,6 @@ mod listen_url;
 
 pub use remote_control::REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS;
 pub use remote_control::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
-pub use remote_control::REMOTE_CONTROL_WITHOUT_STATE_DB;
 pub use remote_control::REMOTE_PREVIEW_FIELD_BYTES;
 pub use remote_control::RemoteControlDisabledByRequirements;
 pub use remote_control::RemoteControlEnableError;
@@ -65,6 +64,7 @@ pub use ingress::serialized_request_bytes_up_to;
 pub use listen_url::AppServerTransport;
 pub use listen_url::AppServerTransportParseError;
 use ingress::INGRESS_BYTE_BUDGET;
+use ingress::INVALID_REQUEST_ENVELOPE;
 use ingress::IngressFailure;
 use ingress::MalformedRpc;
 use ingress::count_ingress_message_bytes;
@@ -76,6 +76,7 @@ use ingress::ingress_message_is_control;
 use ingress::inspect_malformed_rpc;
 use ingress::prepare_incoming_rpc;
 use ingress::reject_malformed_rpc;
+use ingress::request_id_from_start;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();

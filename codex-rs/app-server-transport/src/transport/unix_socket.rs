@@ -159,6 +159,15 @@ async fn run_control_socket_acceptor(
     let connection_tasks = TaskTracker::new();
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
     loop {
+        // Bound both unfinished handshakes and established idle connections.
+        // Further clients wait in the listener's backlog instead of being dropped.
+        let permit = tokio::select! {
+            _ = shutdown_token.cancelled() => break,
+            permit = connections.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         let stream = tokio::select! {
             _ = shutdown_token.cancelled() => {
                 break;
@@ -186,11 +195,6 @@ async fn run_control_socket_acceptor(
             }
         };
 
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
-            // Bound both unfinished handshakes and established idle connections.
-            drop(stream);
-            continue;
-        };
         let transport_event_tx = transport_event_tx.clone();
         let connection_shutdown = shutdown_token.clone();
         connection_tasks.spawn(async move {
