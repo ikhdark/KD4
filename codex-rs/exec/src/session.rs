@@ -63,6 +63,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
         cloud_config_bundle,
         mode,
         mut config,
+        state_db,
         exec_span,
         initial_operation,
         prompt_summary,
@@ -103,7 +104,6 @@ pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bo
         })
         .transpose()?;
 
-    let state_db = codex_core::init_state_db(&config).await;
     let environment_manager = EnvironmentManager::local();
     // Unlike shared in-process handles, this command owns one runtime home.
     codex_protocol::timing::observations::configure_process(config.codex_home.as_path());

@@ -28,6 +28,7 @@ use codex_config::CloudConfigBundleLoader;
 use codex_config::DEFAULT_CHATGPT_BASE_URL;
 use codex_config::LoaderOverrides;
 use codex_config::canonicalize_chatgpt_base_url;
+use codex_core::StateDbHandle;
 use codex_core::check_execpolicy_for_warnings;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
@@ -41,6 +42,7 @@ use codex_login::enforce_login_restrictions;
 use codex_otel::set_parent_from_context;
 use codex_otel::traceparent_context_from_env;
 use codex_protocol::protocol::AskForApproval;
+use codex_state::log_db;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_existing_preserving_symlinks;
 use codex_utils_cli::SharedCliOptions;
@@ -116,6 +118,7 @@ struct ExecRunArgs<'a> {
     cloud_config_bundle: CloudConfigBundleLoader,
     mode: SessionMode<'a>,
     config: Config,
+    state_db: Option<StateDbHandle>,
     exec_span: tracing::Span,
     initial_operation: InitialOperation,
     prompt_summary: String,
@@ -273,6 +276,11 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
             .build()
     };
     let config = build_config(overrides).await?;
+    // The session reports the settings of the files itself.
+    #[allow(clippy::print_stderr)]
+    if let Some(warning) = config.config_layer_stack.unknown_command_line_settings_warning() {
+        eprintln!("warning: {warning}");
+    }
 
     #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -302,6 +310,12 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
 
     let otel_tracing_layer = otel.as_ref().and_then(|o| o.tracing_layer());
 
+    // Opened before tracing starts, because the log database is one of its layers. Until then a
+    // failure is printed.
+    let state_db = codex_core::init_state_db(&config).await;
+    let log_db = state_db.clone().map(log_db::start);
+    let log_db_layer = log_db.clone().map(|layer| layer.with_filter(log_db::default_filter()));
+
     let (trace_writer, trace_stop) = output::TraceWriter::start();
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_ansi(stderr_with_ansi)
@@ -309,6 +323,7 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
         .with_filter(exec_stderr_env_filter());
     if let Err(error) = tracing_subscriber::registry()
         .with(fmt_layer)
+        .with(log_db_layer)
         .with(otel_tracing_layer)
         .with(otel_logger_layer)
         .try_init()
@@ -328,6 +343,7 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
         cloud_config_bundle: run_cloud_config_bundle,
         mode,
         config,
+        state_db,
         exec_span: exec_span.clone(),
         initial_operation,
         prompt_summary,
@@ -344,6 +360,11 @@ pub async fn run_main(cli: Cli) -> anyhow::Result<()> {
         // wait. The runtime still owns any native I/O already admitted.
         let _ = trace_stop.send(());
         return turn_result.map(|_| ());
+    }
+    if let Some(log_db) = log_db
+        && let Err(error) = log_db.flush_within(log_db::REQUEST_FLUSH_TIMEOUT).await
+    {
+        warn!(%error, "the log database may lack the last events of this run");
     }
     // Drain the last attempt and root span before returning or exiting.
     if let Some(otel) = otel {
