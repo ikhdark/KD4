@@ -1,6 +1,5 @@
 //! Reclaim consumed outputs under measured or projected context pressure.
 
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -223,12 +222,8 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         observation.outcome = RetirementOutcome::BelowTarget;
         return PressureTrim::NotEnough;
     }
-    let scope_has_baseline = match turn_context.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => true,
-        AutoCompactTokenLimitScope::BodyAfterPrefix => {
-            status.auto_compact_window_prefill_tokens.is_some()
-        }
-    };
+    let scope_has_baseline = status.auto_compact_window_prefill_tokens.is_some();
+
     // Without a prefill, the pending body is measured relative to the
     // current history. Shrinking that history shrinks its baseline equally.
     if !scope_has_baseline && status.auto_compact_scope_tokens >= limit {

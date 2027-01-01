@@ -244,7 +244,6 @@ impl Session {
         let mut timing = archive_terminal_timing(&turn_context, self.thread_id, &timing_snapshot, |timing| {
             turn_context.attach_provider_interruption(timing);
             if let TurnTerminalOutcome::Completed { result } = &finalization.outcome {
-                timing.stop_cause = result.stop_cause;
                 timing.completion_assessment = result.completion_assessment.clone();
                 timing.final_answer = Some(codex_protocol::protocol::TurnFinalAnswer {
                     tail: if error.is_none() && abort_reason.is_none() {

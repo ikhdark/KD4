@@ -18,7 +18,6 @@ use crate::types::PluginConfig;
 use crate::types::ShellEnvironmentPolicyToml;
 use crate::types::WindowsToml;
 use codex_features::FeaturesToml;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::TrustLevel;
@@ -144,9 +143,11 @@ pub struct ConfigToml {
     /// Optional override of model selection.
     pub model: Option<String>,
 
-    /// Controls whether the model's auto-compaction limit applies to the full
-    /// context or only to tokens after the carried prefix in the current window.
-    pub model_auto_compact_token_limit_scope: Option<AutoCompactTokenLimitScope>,
+    /// Was a choice of what the auto-compaction limit counts. Any value is accepted
+    /// and has no effect, so that an older config.toml still loads.
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    pub model_auto_compact_token_limit_scope: Option<TomlValue>,
 
     /// Default approval policy for executing commands.
     pub approval_policy: Option<AskForApproval>,

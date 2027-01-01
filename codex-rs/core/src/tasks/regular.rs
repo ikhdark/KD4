@@ -10,10 +10,14 @@ use crate::session::turn::remember_returned_shares;
 use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
+use crate::compact::inline::COMPACTION_FAILED;
 use codex_protocol::ResponseItemId;
+use codex_protocol::error::CodexErr;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::WarningEvent;
 use tracing::Instrument;
 use tracing::trace_span;
 
@@ -147,34 +151,46 @@ impl SessionTask for RegularTask {
                     // No further generation is owed. Compact the published final
                     // in this same turn, without manufacturing a follow-up request.
                     let compact_final = compaction.close();
-                    // A native final is a local suffix, not part of the provider's
-                    // completed response. The next request must still prove the exact
-                    // preceding provider prefix before sending that suffix as a delta.
-                    // An authorized NoProse success carries the final client
-                    // session but deliberately has no publishable message.
-                    if published
-                        && (has_canonical_final || (compact_final && turn_result.surfaced_result.is_none()))
-                        && let Some(client_session) = final_response_client_session.as_mut()
-                        && !cancellation_token.is_cancelled()
-                        && ctx.terminal_error.lock().await.is_none()
-                    {
-                        if compact_final {
-                            Box::pin(crate::compact::inline::compact_at_boundary(
-                                &sess,
-                                &ctx,
-                                client_session,
-                                &cancellation_token,
-                            ))
-                            .await?;
-                        } else {
-                            client_session.mark_accepted_websocket_ancestry();
+                    let answered = published
+                        && has_canonical_final
+                        && ctx.terminal_error.lock().await.is_none();
+                    let stopped = cancellation_token.is_cancelled();
+                    if compact_final && !stopped {
+                        // A turn without an answer left no connection to go on with.
+                        let client_session = final_response_client_session
+                            .as_mut()
+                            .filter(|_| answered);
+                        let mut own_client_session = None;
+                        let client_session = match client_session {
+                            Some(client_session) => client_session,
+                            None => own_client_session.insert(sess.services.model_client.new_session()),
+                        };
+                        let compacted = Box::pin(crate::compact::inline::compact_at_boundary(
+                            &sess,
+                            &ctx,
+                            client_session,
+                            &cancellation_token,
+                        ))
+                        .await;
+                        match compacted {
+                            Ok(_) => {}
+                            // The turn keeps the cause that it ended with.
+                            Err(error) if !answered
+                                && !matches!(error, CodexErr::TurnAborted | CodexErr::Interrupted) =>
+                            {
+                                sess.send_event(&ctx, EventMsg::Warning(WarningEvent {
+                                    message: format!("{COMPACTION_FAILED}: {error}"),
+                                })).await;
+                            }
+                            Err(error) => return Err(error),
                         }
-                    } else if compact_final && !cancellation_token.is_cancelled() {
-                        sess.send_event(&ctx, codex_protocol::protocol::EventMsg::Warning(
-                            codex_protocol::protocol::WarningEvent {
-                                message: "Manual compaction was not performed: this turn ended without an eligible checkpoint boundary.".into(),
-                            },
-                        )).await;
+                    } else if answered && !stopped
+                        && let Some(client_session) = final_response_client_session.as_mut()
+                    {
+                        // A native final is a local suffix, not part of the provider's
+                        // completed response. The next request must still prove the exact
+                        // preceding provider prefix before sending that suffix as a delta.
+                        client_session.mark_accepted_websocket_ancestry();
                     }
                     return Ok(turn_result);
                 }

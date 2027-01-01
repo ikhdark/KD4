@@ -48,35 +48,6 @@ fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<Analyti
                 TurnSteerRequestError::ExpectedTurnMismatch,
             )),
         ),
-        SteerInputError::ActiveTurnNotSteerable { turn_kind } => {
-            let turn_steer_error = match turn_kind {
-                codex_protocol::protocol::NonSteerableTurnKind::Compact => {
-                    TurnSteerRequestError::NonSteerableCompact
-                }
-            };
-            let error = TurnError {
-                message: message.clone(),
-                replay_disposition: None,
-                codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
-                    turn_kind: turn_kind.into(),
-                }),
-                additional_details: None,
-            };
-            let data = match serde_json::to_value(error) {
-                Ok(data) => Some(data),
-                Err(error) => {
-                    tracing::error!(
-                        target: super::LOG_TARGET, ?error,
-                        "failed to serialize active-turn-not-steerable turn error"
-                    );
-                    None
-                }
-            };
-            (
-                data,
-                Some(AnalyticsJsonRpcError::TurnSteer(turn_steer_error)),
-            )
-        }
         SteerInputError::EmptyInput => (
             Some(serde_json::json!({"reason": "emptyInput"})),
             Some(AnalyticsJsonRpcError::Input(InputError::Empty)),

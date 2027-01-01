@@ -21,42 +21,20 @@ use codex_protocol::protocol::SurfacedToolResult;
 use tokio_util::sync::CancellationToken;
 
 use super::LOG_TARGET;
-use super::generation_budget::CompletionPendingInputDisposition;
-use super::generation_budget::LogicalGenerationBudget;
-use super::generation_budget::completion_pending_input_disposition;
 use super::loop_state::TurnLoopState;
 
-/// Host-only, turn-scoped opt-in; schema absence and model text cannot grant it.
-pub(in crate::session) struct NoProseAuthorization;
-
-const MISSING_ANSWER_REPAIR_DIRECTIVE: &str = concat!(
+pub(super) const MISSING_ANSWER_REPAIR_DIRECTIVE: &str = concat!(
     "The response ended without a completed final answer. ",
     "For this delivery-only attempt, provide the final answer; commentary and tool output are not a final answer. ",
     "Report any unfinished work as unfinished. ",
+    "Send a nonempty final_answer.",
 );
-
-const REQUIRED_FINAL_ANSWER: &str = "Send a nonempty final_answer.";
-// Only the current request policy grants this option. A repair notice
-// retained after new input must not appear to grant it independently.
-const AUTHORIZED_EMPTY_FINAL_ANSWER: &str =
-    "For completion without prose, follow the current <answer_delivery> instructions.";
-
-pub(super) fn missing_answer_repair_directive(turn: &TurnContext) -> String {
-    let final_answer = if super::request_policy::no_prose_authorized(turn) {
-        AUTHORIZED_EMPTY_FINAL_ANSWER
-    } else {
-        REQUIRED_FINAL_ANSWER
-    };
-    format!("{MISSING_ANSWER_REPAIR_DIRECTIVE}{final_answer}")
-}
 
 #[derive(Debug, Default)]
 pub(super) enum AnswerDelivery {
     #[default]
     Missing,
     Message(codex_protocol::protocol::AcceptedFinalMessage),
-    /// An explicit completed final item, not a reasoning-only/empty response.
-    NoProse,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -112,7 +90,6 @@ impl TurnOutputState {
         candidate: Option<codex_protocol::protocol::AcceptedFinalMessage>,
         revision: String,
         allow_answer: bool,
-        allow_no_prose: bool,
     ) -> VisibleOutputNovelty {
         use sha2::Digest;
         self.reconcile_revision(&revision);
@@ -121,13 +98,8 @@ impl TurnOutputState {
             self.invalidate_answer();
         } else if let Some(candidate) = candidate {
             self.answer = AnswerDelivery::Message(candidate);
-        } else if allow_no_prose
-            && output.as_ref().is_some_and(|output| {
-                output.phase == Some(MessagePhase::FinalAnswer) && output.text.is_empty()
-            })
-        {
-            self.answer = AnswerDelivery::NoProse;
         }
+
         let Some(output) = output else {
             // Necessary silent inference has no observable novelty verdict.
             return VisibleOutputNovelty::Unobserved;
@@ -159,7 +131,7 @@ impl TurnOutputState {
     pub(super) fn answer_message(&self) -> Option<&codex_protocol::protocol::AcceptedFinalMessage> {
         match &self.answer {
             AnswerDelivery::Message(message) => Some(message),
-            _ => None,
+            AnswerDelivery::Missing => None,
         }
     }
 
@@ -170,7 +142,7 @@ impl TurnOutputState {
     pub(super) fn take_answer(&mut self) -> Option<codex_protocol::protocol::AcceptedFinalMessage> {
         match std::mem::take(&mut self.answer) {
             AnswerDelivery::Message(message) => Some(message),
-            _ => None,
+            AnswerDelivery::Missing => None,
         }
     }
 }
@@ -232,21 +204,11 @@ pub(super) async fn accept_completion(
     gate_plan_final: bool,
     hold_final_at_dispatch: bool,
     turn_execution: &TurnExecutionControl,
-    logical_generation_budget: &LogicalGenerationBudget,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<CompletionAcceptance> {
-    match completion_pending_input_disposition(
-        *logical_generation_budget,
-        sess.input_queue.has_pending_input(&sess.active_turn).await,
-    ) {
-        CompletionPendingInputDisposition::Continue => {
-            state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
-            return Ok(CompletionAcceptance::ReopenForInput);
-        }
-        CompletionPendingInputDisposition::Defer => {
-            state.defer_pending_input = true;
-        }
-        CompletionPendingInputDisposition::None => {}
+    if sess.input_queue.has_pending_input(&sess.active_turn).await {
+        state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
+        return Ok(CompletionAcceptance::ReopenForInput);
     }
     // Close what the managed-patch ledger can prove. Evidence it cannot
     // reconcile is information, never a reason to withhold the answer.
@@ -273,7 +235,6 @@ pub(super) async fn accept_completion(
     }
     state.accepted_final_message = if state.surfaced_result.is_none() {
         state.last_agent_message = state.output_state.answer_text();
-        state.accepted_no_prose = matches!(state.output_state.answer, AnswerDelivery::NoProse);
         state.output_state.take_answer()
     } else {
         None

@@ -1,6 +1,5 @@
 //! Owns projecting a history rewrite caused by retirement and measuring what it changes.
 
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::models::ResponseItem;
 
 use crate::context_manager::ContextManager;
@@ -43,12 +42,8 @@ pub(super) fn rewritten_history_reclaim(
     status: &context_window::ContextWindowTokenStatus,
     tokens: i64,
 ) -> u64 {
-    let scope_tokens = match turn.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => tokens,
-        AutoCompactTokenLimitScope::BodyAfterPrefix => {
-            tokens.saturating_sub(status.auto_compact_window_prefill_tokens.unwrap_or(tokens))
-        }
-    };
+    let scope_tokens = tokens.saturating_sub(status.auto_compact_window_prefill_tokens.unwrap_or(tokens));
+
     let required = |used: i64, limit: Option<i64>| {
         limit
             .filter(|limit| used >= *limit)

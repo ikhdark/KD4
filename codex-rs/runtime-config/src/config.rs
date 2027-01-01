@@ -8,7 +8,6 @@ use codex_config::types::McpServerConfig;
 use codex_core_plugins::PluginsConfigInput;
 use codex_login::AuthManagerConfig;
 use codex_models_manager::ModelsManagerConfig;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::Verbosity;
@@ -96,10 +95,6 @@ pub struct Config {
     /// capability gates are applied at turn/request time, with rejection warnings.
     /// `default` means the user explicitly selected standard routing.
     pub service_tier: Option<String>,
-
-    /// Controls whether the model's auto-compaction limit applies to the full
-    /// active context or only tokens after the carried compaction-window prefix.
-    pub model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope,
 
     /// Optionally specify the personality of the model
     pub personality: Option<Personality>,

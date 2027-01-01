@@ -3,7 +3,6 @@
 mod prompt_form;
 mod read_offers;
 
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use tracing::info;
@@ -66,27 +65,15 @@ pub(super) async fn prepared_prompt_admission(
         local_tokens,
         calibrated_tokens: total,
     } = prompt_token_estimates(sess, turn, prompt).await;
-    let (scope, local_scope, prefill) = match turn.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => (total, local_tokens, None),
-        // The window's first server-observed request input is its prefix. Until one is
-        // observed, the admitted request establishes it: an estimated baseline covers
-        // history only, so subtracting it from this full prepared request would charge
-        // tool schemas, notices and pending input as body growth. Pre-sampling planning
-        // checks pending input against that estimate, and the total-window ceiling below
-        // still applies.
-        AutoCompactTokenLimitScope::BodyAfterPrefix => {
-            let server_prefill = sess
-                .state
-                .lock()
-                .await
-                .auto_compact_window_server_observed_prefill();
-            (
-                server_prefill.map_or(0, |prefill| total.saturating_sub(prefill)),
-                server_prefill.map_or(0, |prefill| local_tokens.saturating_sub(prefill)),
-                server_prefill,
-            )
-        }
-    };
+    // The window's first server-observed request input is its prefix. Until one is
+    // observed, the admitted request establishes it: an estimated baseline covers
+    // history only, so subtracting it from this full prepared request would charge
+    // tool schemas, notices and pending input as body growth. Pre-sampling planning
+    // checks pending input against that estimate, and the total-window ceiling below
+    // still applies.
+    let prefill = sess.state.lock().await.auto_compact_window_server_observed_prefill();
+    let scope = prefill.map_or(0, |prefill| total.saturating_sub(prefill));
+    let local_scope = prefill.map_or(0, |prefill| local_tokens.saturating_sub(prefill));
     let (full_context_window_limit_reached, token_limit_reached) =
         context_window::prepared_context_window_limits_reached(turn, total, scope, prefill);
     // A selected one-request waiver preserves normal tool capability. Recheck

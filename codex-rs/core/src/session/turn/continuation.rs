@@ -271,9 +271,9 @@ pub(super) fn decide_follow_up(
     match admission {
         LogicalGenerationAdmission::Regular => model_needs_follow_up || has_pending_input,
         LogicalGenerationAdmission::Terminal => has_pending_input,
-        LogicalGenerationAdmission::WorkerHandoff | LogicalGenerationAdmission::Exhausted => {
-            // Leave queued input for the next turn. A turn error here would
-            // replace the worker's handback for its parent.
+        LogicalGenerationAdmission::Exhausted => {
+            // Leave queued input for the next turn.
+
             state.defer_pending_input = true;
             false
         }

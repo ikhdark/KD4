@@ -7,7 +7,6 @@ mod write;
 
 use super::AskForApproval;
 use codex_experimental_api_macros::ExperimentalApi;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchToolConfig;
@@ -139,7 +138,6 @@ pub enum ForcedChatgptWorkspaceIds {
 #[ts(export_to = "v2/")]
 pub struct Config {
     pub model: Option<String>,
-    pub model_auto_compact_token_limit_scope: Option<AutoCompactTokenLimitScope>,
     #[experimental(nested)]
     pub approval_policy: Option<AskForApproval>,
     /// Configured default named permission profile.

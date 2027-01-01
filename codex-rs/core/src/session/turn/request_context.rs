@@ -1,14 +1,11 @@
 //! Compose the effective request policy and deliver changes to sampling notices.
 
-use super::generation_budget::LogicalGenerationAdmission;
-use super::generation_budget::LogicalGenerationBudget;
-use super::generation_budget::MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS;
-use super::generation_budget::WORKER_HANDOFF_DIRECTIVE;
-
 use codex_context_fragments::RenderedContextFragment;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 
 use crate::context::ContextualUserFragment;
 use crate::context::mcp_catalog_notice::MCP_DISCOVERY_COMPLETE_NOTICE;
@@ -148,14 +145,11 @@ const WORKER_SCOPE: &str = concat!(
     "Follow relevant evidence beyond the named inputs within existing authority. ",
     "At handback, list unread ranges and unfinished work exactly so the parent retains the remainder.",
 );
-const HANDOFF_TURN: &str = "Applies only to the final synthesis in turn";
-const LATER_INPUT: &str = "Later user input may resume work.";
 /// Rough text capacity illustration, not a measured token or timing model.
 const SCOPE_ESTIMATE_BYTES_PER_TOKEN: i64 = 4;
 
-/// Spawned agents always need their host-enforced budget, regardless of wording.
-/// The runtime ends the turn at the limit; the count appears once there is one.
-fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> String {
+/// What a spawned agent should know about its window to plan its reads.
+fn spawned_agent_context_notice(turn: &TurnContext) -> String {
     // Three quarters of the limit: instructions, history and output need the rest.
     let capacity = turn
         .model_info
@@ -164,13 +158,11 @@ fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> Strin
         .filter(|limit| *limit > 0)
         .map(|limit| {
             let bytes = i128::from(limit) * 3 / 4 * i128::from(SCOPE_ESTIMATE_BYTES_PER_TOKEN);
-            format!("about {:.1} MB of text per context window; ", bytes as f64 / 1_000_000.0)
+            format!("Context: about {:.1} MB of text per window; a full one is compacted and the work goes on. ", bytes as f64 / 1_000_000.0)
         })
         .unwrap_or_default();
-    let used = if events == 0 { String::new() } else { format!(" Compactions so far: {events}.") };
-    format!(
-        "Context budget: {capacity}at {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions this turn you must hand back.{used} {WORKER_SCOPE}"
-    )
+    format!("{capacity}{WORKER_SCOPE}")
+
 }
 
 /// Append only at the sampling tail, after late commands settle. Keep advice
@@ -241,8 +233,6 @@ pub(super) async fn record_sampling_notices(
     sess: &Session,
     turn: &TurnContext,
     mcp_snapshot: &McpToolSnapshot,
-    admission: LogicalGenerationAdmission,
-    budget: LogicalGenerationBudget,
 ) -> CodexResult<()> {
     // Pending discovery is distinct from a failed or cancelled attempt.
     // A timed-out capture cannot supersede an earlier incomplete notice.
@@ -262,12 +252,15 @@ pub(super) async fn record_sampling_notices(
     }
     // Root scope comes from the actual request and configured instructions, not
     // keyword matches in quotations, prohibitions, reports or rejected input.
-    if let Some((events, _)) = budget.subagent_context_pressure(turn) {
+    if matches!(
+        &turn.session_source,
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+    ) {
         record_context_notice_if_changed(
             sess,
             turn,
             EXHAUSTIVE_SCOPE_FEASIBILITY,
-            ContextNoticeUpdate::Upsert(&spawned_agent_context_budget_notice(turn, events)),
+            ContextNoticeUpdate::Upsert(&spawned_agent_context_notice(turn)),
         )
         .await?;
     }
@@ -279,16 +272,6 @@ pub(super) async fn record_sampling_notices(
             ContextNoticeUpdate::Upsert(MCP_CATALOG_UNAVAILABLE),
         )
         .await?;
-    }
-    if admission == LogicalGenerationAdmission::WorkerHandoff {
-        record_context_notice_if_changed(
-            sess,
-            turn,
-            "forced_terminal_notice",
-            ContextNoticeUpdate::Upsert(&format!(
-                "{HANDOFF_TURN} {}. {LATER_INPUT}\n{WORKER_HANDOFF_DIRECTIVE}", turn.sub_id,
-            )),
-        ).await?;
     }
     Ok(())
 }

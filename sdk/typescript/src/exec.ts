@@ -24,8 +24,6 @@ export type CodexExecArgs = {
   skipGitRepoCheck?: boolean;
   // --output-schema
   outputSchemaFile?: string;
-  // --allow-no-prose (turn-scoped; does not waive work, schemas, or hooks)
-  allowNoProse?: boolean;
   // --config model_reasoning_effort
   modelReasoningEffort?: ModelReasoningEffort;
   // AbortSignal to cancel the execution
@@ -128,9 +126,6 @@ export class CodexExec {
 
     if (args.outputSchemaFile !== undefined) {
       appendCliValue(commandArgs, "--output-schema", args.outputSchemaFile);
-    }
-    if (args.allowNoProse === true) {
-      commandArgs.push("--allow-no-prose");
     }
 
     if (args.modelReasoningEffort !== undefined) {

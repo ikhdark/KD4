@@ -19,9 +19,6 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn::LOG_TARGET;
 use crate::session::turn::continuation::record_convergence_decision;
-use crate::session::turn::generation_budget;
-use crate::session::turn::generation_budget::LogicalGenerationBudget;
-use crate::session::turn::generation_budget::observe_context_pressure_event;
 use crate::session::turn::held_delivery::BlockedNativeDelivery;
 use crate::session::turn::loop_state::TurnLoopState;
 use crate::session::turn::prepared_prompt::ProviderReadOffers;
@@ -35,8 +32,11 @@ use crate::turn_timing::ContinuationCause;
 use super::ConsumedOutputRetirement;
 use super::ContextPressureRelief;
 use super::EarlyCheckpoint;
+use super::PressureTrim;
+use super::SummaryProspect;
 use super::can_defer_compaction_once;
 use super::retire_consumed_tool_outputs_before_limit;
+use super::retire_consumed_tool_outputs_for_context_pressure;
 use super::run_auto_compact;
 
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
@@ -63,7 +63,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     client_session: &mut ModelClientSession,
     turn_execution: &mut TurnExecutionControl,
     turn_diff_tracker: &SharedTurnDiffTracker,
-    logical_generation_budget: &mut LogicalGenerationBudget,
     provider_read_offers: &ProviderReadOffers,
     request_signals: &SamplingRequestSignalCollector,
     authored_receipt_sealed: impl Fn() -> bool,
@@ -85,16 +84,12 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     // further tool loop to amortize a proactive prefix rewrite.
     // Mandatory pressure relief and prepared-prompt admission
     // below still apply, including to the terminal request.
-    // Admission also fences tools after a typed receipt is sealed
-    // or when the regular-generation budget is exhausted. These
-    // continuations need not already carry the terminal flag.
+    // Admission also fences tools after a typed receipt is sealed.
+    // Such a continuation need not already carry the terminal flag.
     let terminal_request_next = state.pending_generation_request
         .as_ref()
-        .is_some_and(|request| request.terminal_completion_only)
-        // Admission will force the next request to report the
-        // budget boundary, even without a completed checklist.
-        || (!has_pending_input
-            && !logical_generation_budget.has_regular_generation_capacity());
+        .is_some_and(|request| request.terminal_completion_only);
+
     let next_request_is_tool_free = terminal_request_next || authored_receipt_sealed();
     if token_status.is_none() && (needs_follow_up || tracing::enabled!(target: LOG_TARGET, tracing::Level::TRACE)) {
         token_status = Some(context_window_token_status(
@@ -141,12 +136,26 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     // the next provider view. Let prepared-prompt admission own the
     // compaction decision for this continuation; it sees all siblings,
     // notices, and fallback representations before dispatch.
-    let pressure = token_status.as_ref().is_some_and(|status| status.token_limit_reached);
-    let check_prepared_delivery = pressure
+    let mut pressure = token_status.as_ref().is_some_and(|status| status.token_limit_reached);
+    let mut check_prepared_delivery = pressure
         && needs_follow_up
         && !has_pending_input
         && provider_read_offers.has_entries()
         && provider_read_offers.applies_to(sess.clone_history().await.raw_items());
+    // That admission can only make room by taking back what was just read. Results that
+    // were already used go first, which costs no request. A summary would archive the
+    // fresh read as well, so it gets no preference here.
+    if check_prepared_delivery
+        && retire_consumed_tool_outputs_for_context_pressure(
+            sess, turn_context, None, SummaryProspect::Impossible, cancellation_token,
+        ).await == PressureTrim::Relieved
+    {
+        ahead.abandon();
+        let status = context_window_token_status(sess.as_ref(), turn_context.as_ref()).await;
+        pressure = status.token_limit_reached;
+        check_prepared_delivery &= pressure;
+        token_status = Some(status);
+    }
     let token_limit_reached = pressure && !check_prepared_delivery;
 
     if let Some(token_status) = token_status.as_ref() {
@@ -156,7 +165,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             total_usage_tokens = token_status.active_context_tokens,
             auto_compact_scope_tokens = token_status.auto_compact_scope_tokens,
             auto_compact_scope_limit = ?token_status.auto_compact_scope_limit,
-            auto_compact_limit_scope = ?turn_context.config.model_auto_compact_token_limit_scope,
             auto_compact_window_prefill_tokens = ?token_status.auto_compact_window_prefill_tokens,
             full_context_window_limit = ?token_status.full_context_window_limit,
             full_context_window_limit_reached = token_status.full_context_window_limit_reached,
@@ -239,7 +247,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             Some(Arc::clone(world_state)),
             CompactionReason::ContextLimit,
             CompactionPhase::MidTurn,
-            !state.subagent_context_budget_reached,
             ConsumedOutputRetirement::Eligible {
                 projected_pressure: None,
             },
@@ -248,13 +255,6 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
         )
         .await
         {
-            Ok(ContextPressureRelief::BudgetExhausted) => {
-                state.defer_pending_input = true;
-                state.last_agent_message = Some(
-                    generation_budget::HANDOFF_DID_NOT_FIT.to_string(),
-                );
-                return Ok(PostSamplingRelief::EndTurn);
-            }
             Ok(relief) => relief,
             Err(err) => {
                 if matches!(err, CodexErr::TurnAborted) {
@@ -273,12 +273,8 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
         // Only a summary invalidates a held delivery. Routine
         // exact retirement falls through to ordinary handoff,
         // with all plan, scope and epoch checks still required.
-        if relief.counts_as_context_pressure_event() {
+        if relief.is_summary() {
             state.pending_continuation_cause = Some(ContinuationCause::Compaction);
-            state.subagent_context_budget_reached |= observe_context_pressure_event(
-                turn_context,
-                logical_generation_budget,
-            );
             return Ok(PostSamplingRelief::NextRequest);
         }
         if relief == ContextPressureRelief::RoutineRetirement {

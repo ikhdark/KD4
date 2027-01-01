@@ -2,7 +2,6 @@
 
 use super::*;
 use super::input_receipts::ReceiptKind;
-use codex_protocol::protocol::NonSteerableTurnKind;
 
 pub(crate) const THREAD_SHUTTING_DOWN: &str = "the thread is shutting down";
 
@@ -10,7 +9,6 @@ pub(crate) const THREAD_SHUTTING_DOWN: &str = "the thread is shutting down";
 pub enum SteerInputError {
     NoActiveTurn(Vec<UserInput>),
     ExpectedTurnMismatch { expected: String, actual: String },
-    ActiveTurnNotSteerable { turn_kind: NonSteerableTurnKind },
     EmptyInput,
     IdempotencyConflict,
     ReceiptUnavailable { message: String },
@@ -30,12 +28,6 @@ impl SteerInputError {
             Self::NoActiveTurn(_) => "no active turn to steer".into(),
             Self::ExpectedTurnMismatch { expected, actual } => {
                 format!("expected active turn id `{expected}` but found `{actual}`")
-            }
-            Self::ActiveTurnNotSteerable { turn_kind } => {
-                let turn_kind_label = match turn_kind {
-                    NonSteerableTurnKind::Compact => "compact",
-                };
-                format!("cannot steer a {turn_kind_label} turn")
             }
             Self::EmptyInput => "input must not be empty".into(),
             Self::PendingInputLimitExceeded { max_items, max_bytes } => format!(
@@ -72,15 +64,6 @@ impl SteerInputError {
                 replay_disposition: None,
                 codex_error_info: Some(CodexErrorInfo::BadRequest),
             },
-            Self::ActiveTurnNotSteerable { turn_kind } => {
-                ErrorEvent {
-                    message,
-                    replay_disposition: None,
-                    codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
-                        turn_kind: *turn_kind,
-                    }),
-                }
-            }
             Self::EmptyInput => ErrorEvent {
                 message,
                 replay_disposition: None,
@@ -253,14 +236,8 @@ impl Session {
                 });
             }
 
-            match active_task.kind {
-                crate::state::TaskKind::Regular => {}
-                crate::state::TaskKind::Compact => {
-                    return Err(SteerInputError::ActiveTurnNotSteerable {
-                        turn_kind: NonSteerableTurnKind::Compact,
-                    });
-                }
-            }
+            // A compaction has no request to steer. The input waits in its turn and starts
+            // the next one when the compaction ends.
             if input.is_empty() {
                 return Err(SteerInputError::EmptyInput);
             }

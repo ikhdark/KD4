@@ -10,7 +10,6 @@ use codex_config::config_toml::DEFAULT_SHOW_RAW_AGENT_REASONING;
 use codex_config::validate_openai_base_url;
 use codex_exec_server::ExecutorFileSystem;
 use codex_features::Feature;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
@@ -276,9 +275,6 @@ impl Config {
         let config = Self {
             model,
             service_tier,
-            model_auto_compact_token_limit_scope: cfg
-                .model_auto_compact_token_limit_scope
-                .unwrap_or(AutoCompactTokenLimitScope::BodyAfterPrefix),
             cwd: resolved_cwd,
             workspace_roots,
             startup_warnings,

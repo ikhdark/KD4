@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
-use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
@@ -123,21 +122,8 @@ async fn maybe_run_model_transition_compact(
             return Ok(false);
         };
         let active_context_tokens = sess.get_context_tokens_for_turn(turn_context).await;
-        let downshift_limit_reached = match turn_context
-            .config
-            .model_auto_compact_token_limit_scope
-        {
-            AutoCompactTokenLimitScope::Total => {
-                let new_auto_compact_limit = turn_context
-                    .model_info
-                    .auto_compact_token_limit()
-                    .unwrap_or(i64::MAX);
-                active_context_tokens >= new_auto_compact_limit
-                    || active_context_tokens >= new_context_window
-            }
-            AutoCompactTokenLimitScope::BodyAfterPrefix => active_context_tokens >= new_context_window,
-        };
-        if !downshift_limit_reached {
+        if active_context_tokens < new_context_window {
+
             return Ok(false);
         }
         (CompactionReason::ModelDownshift, "model_downshift")
@@ -161,7 +147,6 @@ async fn maybe_run_model_transition_compact(
         /*prefetched_world_state*/ None,
         reason,
         CompactionPhase::PreTurn,
-        /*allow_remote*/ true,
         // Exact retirement cannot restore compatibility or produce a
         // summary sized for a smaller model window.
         ConsumedOutputRetirement::Unavailable,
@@ -208,14 +193,10 @@ impl Session {
                 &turn.base_instructions,
             )
             .ok_or(CodexErr::ContextWindowExceeded)?;
-        // Recomputing usage after installation establishes a new prefill
-        // only for BodyAfterPrefix. The physical window always counts it.
-        let (growth, prefill) = match turn.config.model_auto_compact_token_limit_scope {
-            AutoCompactTokenLimitScope::Total => (tokens, None),
-            AutoCompactTokenLimitScope::BodyAfterPrefix => (0, Some(tokens)),
-        };
+        // Recomputing usage after installation establishes a new prefill.
+        // The physical window always counts it.
         let (_, exceeded) =
-            context_window::prepared_context_window_limits_reached(turn, tokens, growth, prefill);
+            context_window::prepared_context_window_limits_reached(turn, tokens, 0, Some(tokens));
         if exceeded {
             return Err(CodexErr::ContextWindowExceeded);
         }

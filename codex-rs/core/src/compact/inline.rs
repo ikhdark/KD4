@@ -15,6 +15,8 @@ use crate::client::ModelClientSession;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
+pub(crate) const COMPACTION_FAILED: &str = "Manual compaction failed; keeping the current context";
+
 #[derive(Default)]
 enum State {
     #[default]
@@ -101,7 +103,7 @@ pub(crate) async fn compact_at_boundary(
             sess.send_event(
                 ctx,
                 EventMsg::Warning(WarningEvent {
-                    message: format!("Manual compaction failed; keeping the current context: {err}"),
+                    message: format!("{COMPACTION_FAILED}: {err}"),
                 }),
             )
             .await;

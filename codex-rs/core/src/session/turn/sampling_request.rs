@@ -30,14 +30,11 @@ use crate::turn_timing::TurnTimingGuard;
 
 use super::LOG_TARGET;
 use super::background_completions::collect_ready_commands_before_history;
-use super::generation_budget::LogicalGenerationAdmission;
-use super::generation_budget::LogicalGenerationBudget;
 use super::input::RecordedInputOutcome;
 use super::loop_state::TurnLoopState;
-use super::policy_audit::audit_effective_policy;
 use super::request_context;
 use super::request_context::record_sampling_notices;
-use super::request_policy::request_policy;
+use super::request_policy::policy_base_instructions;
 use super::sampling_attempt::SamplingRequestResult;
 use super::sampling_retry::run_sampling_request;
 
@@ -57,8 +54,6 @@ pub(super) async fn dispatch_logical_request(
     recorded_input: &RecordedInputOutcome,
     generation_id: ModelGenerationId,
     generation_request: &GenerationRequestDisposition,
-    admission: LogicalGenerationAdmission,
-    logical_generation_budget: &LogicalGenerationBudget,
     window_id: String,
     turn_execution: &mut TurnExecutionControl,
     turn_diff_tracker: &SharedTurnDiffTracker,
@@ -69,19 +64,7 @@ pub(super) async fn dispatch_logical_request(
     preparation_timing_guard: &mut Option<TurnTimingGuard>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Arc<[ResponseItem]>)> {
-    let (base_instructions, embedded_policy_source) = request_policy(turn_context);
-    if generation_id.ordinal == 0 {
-        if let Some(policy) = embedded_policy_source {
-            // The compiled reference table is immutable across all
-            // turns. Authored overrides may change between turns.
-            static EMBEDDED_POLICY_AUDIT: std::sync::Once = std::sync::Once::new();
-            EMBEDDED_POLICY_AUDIT.call_once(|| {
-                audit_effective_policy(policy);
-            });
-        } else {
-            audit_effective_policy(&base_instructions.text);
-        }
-    }
+    let base_instructions = policy_base_instructions(turn_context);
     // The partial/unavailable turn-diff warning tells the model not to claim
     // unchanged files; deliver it once, at this request boundary, not only to the UI.
     let diff_warning = turn_diff_tracker.lock().await.take_pending_model_warning();
@@ -113,8 +96,6 @@ pub(super) async fn dispatch_logical_request(
         sess.as_ref(),
         turn_context.as_ref(),
         step_context.mcp_tool_snapshot().await,
-        admission,
-        *logical_generation_budget,
     )
     .await?;
     sess.record_reasoning_effort_override(turn_context).await?;

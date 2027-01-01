@@ -1,4 +1,4 @@
-// Single source for the provider instructions and the host-only checkpoint view.
+// Single source for the provider instructions.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! compiled_base_policy {
@@ -229,8 +229,4 @@ Use absolute local file links.
     };
     (@text $text:literal) => { $text };
     (@text $heading:literal, $body:literal, $id:literal) => { concat!($heading, $body) };
-    (@references $text:literal) => { "" };
-    (@references $heading:literal, $body:literal, $id:literal) => {
-        concat!("<!-- policy:", $id, " -->\n", $heading, $body, "<!-- /policy:", $id, " -->\n")
-    };
 }

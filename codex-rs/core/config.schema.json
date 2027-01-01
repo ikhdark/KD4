@@ -176,25 +176,6 @@
         }
       ]
     },
-    "AutoCompactTokenLimitScope": {
-      "description": "Selects which part of the active context is charged against the model's auto-compaction limit.",
-      "oneOf": [
-        {
-          "description": "Count the full active context against the limit.",
-          "enum": [
-            "total"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Count sampled output and later growth after the carried window prefix.",
-          "enum": [
-            "body_after_prefix"
-          ],
-          "type": "string"
-        }
-      ]
-    },
     "ForcedChatgptWorkspaceIds": {
       "anyOf": [
         {
@@ -1246,14 +1227,6 @@
     "model": {
       "description": "Optional override of model selection.",
       "type": "string"
-    },
-    "model_auto_compact_token_limit_scope": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/AutoCompactTokenLimitScope"
-        }
-      ],
-      "description": "Controls whether the model's auto-compaction limit applies to the full context or only to tokens after the carried prefix in the current window."
     },
     "model_reasoning_effort": {
       "$ref": "#/definitions/ReasoningEffort"

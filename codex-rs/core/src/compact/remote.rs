@@ -175,7 +175,6 @@ async fn run_remote_compact_task_inner(
     tracing::info!(target: "codex_core::compact",
         turn_id = %turn_context.sub_id,
         branch = if client_session.is_some() { "inline_remote" } else { "manual_remote" },
-        soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
         completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
         ?trigger, ?reason, ?phase, "selected remote compaction"
     );

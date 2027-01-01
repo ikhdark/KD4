@@ -23,7 +23,6 @@ use super::context_maintenance::SoftLimitWaiver;
 use super::held_delivery::BlockedNativeDelivery;
 use super::completion_repair::OpenWorkRepair;
 use super::sampling_retry::StreamInterruptionRecovery;
-use super::answer_delivery::NoProseAuthorization;
 use super::generation_budget::LogicalGenerationBudget;
 use super::input::RecordedInputOutcome;
 
@@ -48,7 +47,6 @@ pub(super) struct TurnLoopState {
     // Keep each proof only for the immediately following admitted sample.
     pub(super) blocked_delivery: Option<BlockedNativeDelivery>,
     pub(super) accepted_final_message: Option<AcceptedFinalMessage>,
-    pub(super) accepted_no_prose: bool,
     pub(super) completion_assessment: Option<TurnCompletionAssessment>,
     pub(super) runtime_gap: Option<RuntimeGap>,
     pub(super) stop_hook_active: bool,
@@ -56,7 +54,6 @@ pub(super) struct TurnLoopState {
     pub(super) pending_generation_request: Option<GenerationRequestDisposition>,
     pub(super) missing_answer_terminal_repair_revision: Option<String>,
     pub(super) generation_budget_error_reported: bool,
-    pub(super) subagent_context_budget_reached: bool,
     pub(super) defer_pending_input: bool,
     pub(super) next_step_context: Option<Arc<StepContext>>,
     pub(super) first_router: Option<Arc<ToolRouter>>,
@@ -67,7 +64,6 @@ impl TurnLoopState {
         first_step_context: Arc<StepContext>,
         first_router: Arc<ToolRouter>,
         pending_soft_limit_waiver: bool,
-        subagent_context_budget_reached: bool,
     ) -> Self {
         Self {
             seen_stop_repairs: Vec::new(),
@@ -85,7 +81,6 @@ impl TurnLoopState {
             output_state: TurnOutputState::default(),
             blocked_delivery: None,
             accepted_final_message: None,
-            accepted_no_prose: false,
             completion_assessment: None,
             runtime_gap: None,
             stop_hook_active: false,
@@ -93,7 +88,6 @@ impl TurnLoopState {
             pending_generation_request: None,
             missing_answer_terminal_repair_revision: None,
             generation_budget_error_reported: false,
-            subagent_context_budget_reached,
             defer_pending_input: false,
             next_step_context: Some(first_step_context),
             first_router: Some(first_router),
@@ -142,10 +136,6 @@ pub(super) async fn apply_accepted_input(
         if recorded_input.instructions_changed {
             turn_diff_tracker.lock().await.reset_edit_audit();
         }
-        // Only incorporated input revokes this turn's answer-delivery grant.
-        // Request composition (including compaction) and output acceptance
-        // read the same grant; rejected or deferred input leaves it alone.
-        turn_context.extension_data.remove::<NoProseAuthorization>();
         state.output_state = TurnOutputState::default();
         state.blocked_delivery = None;
         turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);

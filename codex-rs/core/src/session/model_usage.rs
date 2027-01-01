@@ -403,11 +403,8 @@ impl Session {
 
             state.set_token_info(Some(info));
         }
-        self.set_auto_compact_window_estimated_prefill_for_scope(
-            turn_context,
-            estimated_total_tokens,
-        )
-        .await;
+        self.set_auto_compact_window_estimated_prefill(estimated_total_tokens).await;
+
         let info = self.state.lock().await.published_token_info();
         Some(TokenCountEvent {
             usage_source: Some(UsageSource::LocalEstimate.as_str().to_owned()),
