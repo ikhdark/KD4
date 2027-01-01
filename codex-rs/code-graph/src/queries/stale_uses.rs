@@ -17,6 +17,7 @@ use super::changed_symbols::FileVersions;
 use super::changed_symbols::compare;
 use super::is_zero;
 use crate::facts::FileFacts;
+use crate::facts::Import;
 use crate::facts::Reference;
 use crate::facts::ReferenceKind;
 use crate::facts::SymbolKind;
@@ -87,12 +88,6 @@ pub fn stale_uses(
     Ok(find(&before, &after.graph, &compared))
 }
 
-/// A patch receipt also lists the Rust names that nothing declares any more. That check does not know
-/// types, so the uses of a removed method or field are only found here.
-fn is_reported_as_undeclared(path: &str, kind: SymbolKind) -> bool {
-    path.ends_with(".rs") && !matches!(kind, SymbolKind::Method | SymbolKind::Field)
-}
-
 pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Compared)]) -> Vec<StaleUses> {
     let linked = Linked::new(after);
     let touched: HashSet<&str> = compared.iter().map(|(file, _)| file.path.as_str()).collect();
@@ -100,7 +95,6 @@ pub(super) fn find(before: &Graph, after: &Graph, compared: &[(&FileVersions, Co
     for (file, compared) in compared {
         for change in compared.changes.iter().filter(|change| can_break(change)) {
             let stale = match change.kind {
-                ChangeKind::Removed if is_reported_as_undeclared(&file.path, change.symbol_kind) => None,
                 ChangeKind::Removed => compared
                     .former(before, &file.path, change.local)
                     .and_then(|sym| removed(before, after, sym, change, &linked)),
@@ -161,6 +155,7 @@ fn removed(
         let Ok(index) = after.files.binary_search_by(|file| file.path.cmp(&old_file.path)) else { continue };
         let file = &after.files[index];
         let untouched = file.facts.fingerprint == old_file.facts.fingerprint;
+        let replaced = !untouched && has_new_origin(&old_file.facts, &file.facts, &change.name);
         let stands_for_one_of_them = |reference: &Reference| {
             uses.iter().any(|old| {
                 let same_shape =
@@ -176,6 +171,7 @@ fn removed(
         for (position, reference) in file.facts.references.iter().enumerate() {
             if file.facts.name(reference.name) == change.name
                 && !linked.uses.contains(&(index as u32, position as u32))
+                && (reference.receiver.is_some() || !replaced)
                 && stands_for_one_of_them(reference)
             {
                 sites.insert((index as u32, reference.line), reference.scope.map(|scope| file.first_symbol + scope));
@@ -187,6 +183,9 @@ fn removed(
         let Ok(index) = after.files.binary_search_by(|file| file.path.cmp(&old_file.path)) else { continue };
         let still_resolves = linked.imports.contains(&(index as u32, line, change.name.as_str()));
         let file = &after.files[index];
+        if has_new_origin(&old_file.facts, &file.facts, &change.name) {
+            continue;
+        }
         let still_there = file.facts.imports.iter().any(|import| {
             import.line == line
                 && (file.facts.name(import.source).rsplit(['.', ':']).next() == Some(change.name.as_str())
@@ -197,6 +196,21 @@ fn removed(
         }
     }
     report(after, before.qualified_name(sym), StaleReason::Removed, None, sites)
+}
+
+/// Whether an edit now imports the name from somewhere else, such as a library in place of
+/// a declaration of this tree. A new glob import can bring in any name.
+fn has_new_origin(old: &FileFacts, new: &FileFacts, name: &str) -> bool {
+    let origins = |facts: &FileFacts| -> HashSet<(bool, String)> {
+        let brings = |import: &&Import| import.glob || facts.name(import.alias) == name;
+        facts
+            .imports
+            .iter()
+            .filter(brings)
+            .map(|import| (import.glob, facts.name(import.source).to_owned()))
+            .collect()
+    };
+    !origins(new).is_subset(&origins(old))
 }
 
 /// What stands in front of the name, as far as the file tells. `None` when a part is unknown.
