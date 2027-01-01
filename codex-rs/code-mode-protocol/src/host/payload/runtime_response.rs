@@ -110,6 +110,8 @@ pub enum WireRuntimeResponse {
         content_items: Vec<WireContentItem>,
         error_text: Option<String>,
         output_loss: Option<crate::OutputLoss>,
+        #[serde(default)]
+        stored_keys: Option<crate::StoredKeys>,
     },
 }
 
@@ -142,11 +144,13 @@ impl From<RuntimeResponse> for WireRuntimeResponse {
                 content_items,
                 error_text,
                 output_loss,
+                stored_keys,
             } => Self::Result {
                 cell_id: cell_id.into(),
                 content_items: content_items.into_iter().map(Into::into).collect(),
                 error_text,
                 output_loss,
+                stored_keys,
             },
         }
     }
@@ -181,11 +185,13 @@ impl From<WireRuntimeResponse> for RuntimeResponse {
                 content_items,
                 error_text,
                 output_loss,
+                stored_keys,
             } => Self::Result {
                 cell_id: cell_id.into(),
                 content_items: content_items.into_iter().map(Into::into).collect(),
                 error_text,
                 output_loss,
+                stored_keys,
             },
         }
     }

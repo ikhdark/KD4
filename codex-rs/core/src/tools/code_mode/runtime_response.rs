@@ -135,6 +135,9 @@ pub(super) async fn handle_runtime_response(
         omitted_nested_result_count = packet.omitted_nested_result_count,
         "code-mode packet admission receipt"
     );
+    if let RuntimeResponse::Result { stored_keys: Some(keys), .. } = &response {
+        crate::compact::stored_keys::remember(&exec.session, keys);
+    }
     let completed_cleanly = matches!(&response, RuntimeResponse::Result {
         error_text: None, output_loss: None, ..
     });

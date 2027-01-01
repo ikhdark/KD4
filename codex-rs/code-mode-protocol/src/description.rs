@@ -29,6 +29,7 @@ pub use exec_prompt::SCRIPT_RUNNING;
 pub use exec_prompt::build_exec_tool_description;
 pub use exec_prompt::build_wait_tool_description;
 pub use exec_prompt::exec_helper_index;
+pub use exec_prompt::OFFLINE_TURN;
 pub use exec_prompt::evidence_helper_guidance;
 pub use crate::description::tool_definition::CodeModeToolKind;
 pub use crate::description::tool_definition::EnabledToolMetadata;

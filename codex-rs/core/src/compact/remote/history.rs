@@ -25,6 +25,7 @@ pub(crate) async fn process_compacted_history_with_retained_input(
     if let Some(plan) = crate::compact::recovery::retained_plan_context(sess).await? {
         retained_input.push(plan);
     }
+    retained_input.extend(crate::compact::stored_keys::context(sess));
 
     retained_input.push(checkpoint);
     let history = sess.clone_history().await;

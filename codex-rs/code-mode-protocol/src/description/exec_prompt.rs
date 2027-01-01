@@ -36,6 +36,7 @@ mod tools;
 
 pub(super) use output::RECOVER_OUTPUT;
 pub(super) use processes::FINISH_STDIN;
+pub use prototypes::OFFLINE_TURN;
 pub use prototypes::evidence_helper_guidance;
 
 /// Locator of the index of executable helpers and native contracts.

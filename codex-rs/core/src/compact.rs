@@ -7,6 +7,7 @@ pub(crate) mod inline;
 pub(crate) mod provenance;
 mod recovery;
 pub(crate) mod remote;
+pub(crate) mod stored_keys;
 
 pub use history::content_items_to_text;
 pub(crate) use recovery::UNREAD_TOOL_OUTPUT_KIND;
