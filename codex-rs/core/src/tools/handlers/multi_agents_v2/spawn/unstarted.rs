@@ -168,6 +168,17 @@ impl UnstartedSpawns {
     }
 }
 
+const NOT_STARTED: &str = "Queued worker ";
+
+pub(super) fn not_started_mail(path: &str, reason: &str) -> String {
+    format!("{NOT_STARTED}{path} was not started and did no work: {reason}.")
+}
+
+/// Whether this message says that nobody will do the work of a queued worker.
+pub(crate) fn says_not_started(mail: &str) -> bool {
+    mail.starts_with(NOT_STARTED)
+}
+
 /// The one owner of an unstarted worker. Dropping it reports that the worker did not start.
 pub(super) struct SpawnTicket {
     spawns: Arc<UnstartedSpawns>,

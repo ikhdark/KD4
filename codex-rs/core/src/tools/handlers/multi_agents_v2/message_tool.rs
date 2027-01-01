@@ -624,7 +624,8 @@ async fn handle_message_string_tool(
         failure.details = Some(details);
         return Err(FunctionCallError::structured(failure).into());
     }
-    if typed_followup.is_some() {
+    if let Some(attempt) = typed_followup {
+        control.task_coordinator().forget_halted(attempt.attempt_id);
         control.start_upkeep(&session, &turn);
     }
     if mode == MessageDeliveryMode::QueueOnly {

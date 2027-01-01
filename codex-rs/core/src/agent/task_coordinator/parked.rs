@@ -1,6 +1,7 @@
-//! Owns what workers tell the root while they work: the publications it has not received, and which workers wait for its answer.
+//! Owns what the root knows of its unfinished workers: the publications it has not received, which workers wait for its answer, and which halted ones it has heard of.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -94,6 +95,8 @@ impl ParkedWorker {
 pub(super) struct ParkedWorkers {
     parked: HashMap<AttemptId, ParkedWorker>,
     published: HashMap<AttemptId, Published>,
+    /// Stopped or never started, as the root knows.
+    known_halted: HashSet<AttemptId>,
 }
 
 /// One worker that needs the root's attention.
@@ -233,6 +236,28 @@ impl AgentTaskCoordinator {
         }
     }
 
+    /// Those of these workers that the root has read are waiting for it, although no wait has ended
+    /// for that yet. Names each to one caller only.
+    pub(crate) fn claim_reminder(&self, threads: &[ThreadId]) -> Vec<String> {
+        let mut paths = self.parked_workers().parked.values_mut()
+            .filter(|parked| parked.told && threads.contains(&parked.thread_id))
+            .filter_map(|parked| (!std::mem::replace(&mut parked.ended_wait, true))
+                .then(|| parked.binding.agent_path.clone()))
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths
+    }
+
+    /// True for the first caller. The root hears once that an attempt does not go on by itself.
+    pub(crate) fn claim_halted(&self, attempt: AttemptId) -> bool {
+        self.parked_workers().known_halted.insert(attempt)
+    }
+
+    /// The root has sent it a message that starts it, so a later stop is news again.
+    pub(crate) fn forget_halted(&self, attempt: AttemptId) {
+        self.parked_workers().known_halted.remove(&attempt);
+    }
+
     /// The parked ones among these. A parked worker never works, whatever the root has read.
     pub(crate) fn parked_among(&self, threads: &[ThreadId]) -> Vec<ThreadId> {
         self.parked_workers().parked.values()
@@ -267,7 +292,7 @@ impl AgentTaskCoordinator {
     pub(crate) fn claim_news(&self, threads: &[ThreadId]) -> Vec<String> {
         let names = threads.iter().map(ToString::to_string).collect::<Vec<_>>();
         let mut workers = self.parked_workers();
-        let ParkedWorkers { parked, published } = &mut *workers;
+        let ParkedWorkers { parked, published, .. } = &mut *workers;
         let mut paths = Vec::new();
         for (attempt_id, published) in published.iter_mut() {
             if !published.thread_id.as_ref().is_some_and(|thread| names.contains(thread)) {

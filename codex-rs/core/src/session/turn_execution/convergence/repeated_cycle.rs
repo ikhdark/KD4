@@ -130,7 +130,6 @@ impl TurnExecutionControl {
             continuation: ContinuationDisposition::ModelRequired,
             directive: Some(directive),
             proven_loop_activated: true,
-            answer_now: false,
             authoritative_wait: None,
         }
     }

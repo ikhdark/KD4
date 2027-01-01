@@ -41,6 +41,7 @@ use super::result_mail::results_in_history;
 use super::result_mail::results_in_messages;
 use super::stall::Found;
 use super::stall::StallCheck;
+use super::stall::any_worker_works;
 
 const TARGET_RESOLUTIONS: usize = 8;
 
@@ -50,6 +51,11 @@ fn news_from_workers(paths: &[String]) -> String {
         crate::session::turn_execution::bounded_path_list(paths),
     )
 }
+
+const HAD_BEFORE: &str =
+    "You had these results before, so this wait ended at once. Other workers still work: a wait without targets covers them.";
+const NOT_STARTED: &str =
+    "Wait ended because a queued worker was not started, so nobody does its work: not_started says why. The others work on.";
 
 /// Attempts that an earlier wait of this session returned.
 #[derive(Default)]
@@ -143,9 +149,12 @@ pub(super) async fn wait_for_workers(
         ).await;
     }
     returned.0.lock().unwrap_or_else(PoisonError::into_inner).extend(attempts.into_values());
+    let others_work = !has_news && cause == Cause::NothingWorks && any_worker_works(open.session).await;
+    // Without a message nothing is left of what the wait covered.
+    let message = message.or_else(|| others_work.then(|| HAD_BEFORE.to_string()));
     let mut result = WaitAgentResult::selected(completion, recovery);
-    // Nothing that was waited for works, and the root had all of this before.
-    result.idle = !has_news && cause == Cause::NothingWorks;
+    // The root had all of this before, and no worker at all works, so nothing changes by itself.
+    result.idle = !has_news && cause == Cause::NothingWorks && !others_work;
     result.mailbox_wake = cause == Cause::Mail;
     if let Some(message) = message {
         result.message = message;
@@ -217,6 +226,10 @@ async fn follow(
         if awaited.nothing_left() {
             return Ok(Ended(CompletionReason::Completed, None, Cause::NothingWorks));
         }
+        // Whatever the root waits for, it has to know that nobody does this work.
+        if scope.mode != CompletionMode::Ready && !awaited.not_started.is_empty() {
+            return Ok(Ended(CompletionReason::Cancelled, Some(NOT_STARTED.to_string()), Cause::Other));
+        }
         // What the root already has would end every later wait at once.
         let fresh = !awaited.not_started.is_empty()
             || awaited.watch.outcomes.iter().any(|outcome| !outcome.returned_before);
@@ -226,7 +239,8 @@ async fn follow(
         let threads = awaited.watch.pending_threads();
         let Awaited { watch, queued, queued_paths, not_started } = &mut *awaited;
         // What the queued ones wait for can have been stopped. Then nothing here ever ends.
-        let holding = || holding_threads(session, &spawns, queued_paths, &threads);
+        let holders = || holding_threads(session, &spawns, queued_paths);
+        let results_by_mail = scope.any_worker && scope.mode == CompletionMode::Ready;
         tokio::select! {
             biased;
             _ = open.cancellation_token.cancelled() => return Ok(cancelled()),
@@ -249,12 +263,13 @@ async fn follow(
                 }
             }
             changed = watch.next_change() => changed.map_err(store_error)?,
-            _ = news_by_mail(session, &returned), if scope.any_worker && scope.mode == CompletionMode::Ready => {
+            _ = news_by_mail(session, &returned, results_by_mail) => {
                 return Ok(Ended(CompletionReason::Cancelled, Some(MAILBOX_WAKE_MESSAGE.to_string()), Cause::Mail));
             }
-            found = stall.watch(session, holding, || coordinator.claim_news(&threads)) => {
+            found = stall.watch(session, &threads, holders, || coordinator.claim_news(&threads)) => {
                 let (message, cause) = match found {
                     Found::News(workers) => (news_from_workers(&workers), Cause::Other),
+                    Found::Halted(message) => (message, Cause::Other),
                     Found::Stalled(message) => (message, Cause::NothingWorks),
                 };
                 return Ok(Ended(CompletionReason::Cancelled, Some(message), cause));
@@ -275,16 +290,15 @@ fn store_error(error: codex_agent_task_store::StoreError) -> FunctionCallError {
     task_store_context_error("wait_agent", "the wait could not read the task store", error)
 }
 
-/// The started workers on which the end of this wait depends. `None` when a queued worker can
-/// still start without any of them.
+/// The started workers on which the queued ones depend. `None` when a queued worker can still start
+/// without any of them.
 fn holding_threads(
     session: &Session,
     spawns: &UnstartedSpawns,
     queued: &[String],
-    started: &[ThreadId],
 ) -> Option<Vec<ThreadId>> {
     let coordinator = session.services.agent_control.task_coordinator();
-    let mut threads = started.to_vec();
+    let mut threads = Vec::new();
     for path in spawns.held_up_by(queued)? {
         let Some(binding) = AgentPath::try_from(path.as_str()).ok()
             .and_then(|path| coordinator.binding_for_agent_path(&path))

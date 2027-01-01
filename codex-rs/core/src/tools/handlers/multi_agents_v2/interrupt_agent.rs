@@ -82,6 +82,12 @@ async fn handle_interrupt_agent(
         Err(err) => Err(collab_agent_error(agent_id, err)),
     };
     result?;
+    if !turn.session_source.is_non_root_agent() {
+        let coordinator = session.services.agent_control.task_coordinator();
+        if let Some(binding) = coordinator.binding_for_agent_path(&receiver_agent_path) {
+            coordinator.claim_halted(binding.attempt_id);
+        }
+    }
     emit_sub_agent_activity(
         &session,
         &turn,

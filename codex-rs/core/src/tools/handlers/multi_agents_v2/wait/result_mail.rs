@@ -19,6 +19,7 @@ use crate::agent_communication::completion::CarriedAttempt;
 use crate::agent_communication::completion::carried_attempt;
 use crate::session::session::Session;
 
+use super::super::spawn::unstarted::says_not_started;
 use super::open_wait::OpenWait;
 use super::open_wait::earliest_deadline;
 use super::open_wait::wait_until_deadline;
@@ -91,16 +92,17 @@ pub(super) async fn results_in_messages(
 #[derive(Default)]
 struct NamedMail(Mutex<HashSet<String>>);
 
-/// Ends when a message is here that carries none of the `returned` results: that of a worker which
-/// ended before this wait looked, or word of a queued one that was not started.
-pub(super) async fn news_by_mail(session: &Session, returned: &HashSet<AttemptId>) {
+/// Ends when a message is here that carries none of the `returned` results: word of a queued worker
+/// that was not started or, with `results`, that of a worker which ended before this wait looked.
+pub(super) async fn news_by_mail(session: &Session, returned: &HashSet<AttemptId>, results: bool) {
     let named = session.services.session_extension_data.get_or_init(NamedMail::default);
     let (mut arrivals, _) = session.input_queue.subscribe_agent_activity(None).await;
     loop {
         arrivals.borrow_and_update();
         for mail in session.input_queue.pending_passive_mail().await {
             let Some(id) = mail.id.as_ref() else { continue };
-            if returned.iter().all(|attempt| carried_attempt(&mail.content, *attempt).is_none())
+            if (results || says_not_started(&mail.content))
+                && returned.iter().all(|attempt| carried_attempt(&mail.content, *attempt).is_none())
                 && named.0.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string())
             {
                 return;

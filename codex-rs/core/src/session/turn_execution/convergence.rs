@@ -23,8 +23,6 @@ pub(crate) struct SamplingConvergenceDecision {
     pub(crate) continuation: ContinuationDisposition,
     pub(crate) directive: Option<String>,
     pub(crate) proven_loop_activated: bool,
-    /// The next response has no tools and must be the answer.
-    pub(crate) answer_now: bool,
     pub(crate) authoritative_wait: Option<AuthoritativeWaitResolution>,
 }
 

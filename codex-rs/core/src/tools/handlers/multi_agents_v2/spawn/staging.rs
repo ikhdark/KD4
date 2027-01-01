@@ -29,6 +29,7 @@ use super::repeated::remember;
 use super::refusals::coverage_not_retained;
 use super::unstarted::SpawnStage;
 use super::unstarted::SpawnTicket;
+use super::unstarted::not_started_mail;
 
 const AFTER_NOT_STARTED: &str =
     "If it is still needed, spawn it again once the cause is gone; takes_over continues a prerequisite that ended unfinished.";
@@ -38,10 +39,6 @@ const WITHDRAWN: &str = "it was withdrawn";
 
 fn cycle_refusal(cycle: &[String]) -> String {
     format!("These workers would wait for each other forever: {}. Nothing was started for this one.", cycle.join(" -> "))
-}
-
-fn not_started_mail(path: &str, reason: &str) -> String {
-    format!("Queued worker {path} was not started and did no work: {reason}.")
 }
 
 /// One spawn of a call, between its admission to the ledger and its outcome.
