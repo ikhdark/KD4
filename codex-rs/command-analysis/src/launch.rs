@@ -7,6 +7,9 @@ use codex_shell_command::launch::argv_contents;
 use codex_shell_command::launch::powershell_contents;
 
 use crate::command_shape::CommandInvocation;
+pub use crate::managed_cargo_lane::CARGO_BUILD_JOBS;
+pub use crate::managed_cargo_lane::CargoBuild;
+pub use crate::managed_cargo_lane::cargo_build;
 use crate::test_creation::TEST_CREATION_REFUSAL;
 use crate::test_creation::command_creates_tests;
 

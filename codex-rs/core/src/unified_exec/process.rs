@@ -314,7 +314,7 @@ impl UnifiedExecProcess {
         state
     }
 
-    pub(super) fn has_exited(&self) -> bool {
+    pub(crate) fn has_exited(&self) -> bool {
         let (exited, observed) = {
             let state = self.state_rx.borrow();
             (state.has_exited, state.exit_observed_at.is_some())

@@ -1,6 +1,7 @@
 //! Launching an approved command.
 
 mod approval;
+mod build_memory;
 mod launch_receipt;
 
 /*
@@ -23,6 +24,7 @@ use crate::unified_exec::UnifiedExecProcessManager;
 use codex_utils_path_uri::PathUri;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use build_memory::claim_build;
 use launch_receipt::describe_launch;
 
 /// Request payload used by the unified-exec runtime after approvals have been
@@ -30,6 +32,7 @@ use launch_receipt::describe_launch;
 #[derive(Clone, Debug)]
 pub struct UnifiedExecRequest {
     pub command: Vec<String>,
+    pub cargo_build: Option<codex_command_analysis::launch::CargoBuild>,
     /// Semantically equivalent, inspectable command used for approvals and
     /// approval caching when `command` contains an encoded runtime payload.
     pub command_for_approval: Vec<String>,
@@ -85,7 +88,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
             .begin_local_phase(crate::turn_timing::TurnLocalPhase::ExecutorReadinessWait);
         let setup_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("command_setup");
 
-        let env = req.env.clone();
+        let mut env = req.env.clone();
         let command = if req.shell_wrapper_is_owned {
             prepare_shell_command(ShellCommandPreparation {
                 command: &req.command,
@@ -131,6 +134,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
         if command.is_empty() {
             return Err(ToolError::Rejected("missing command line for PTY".to_string()));
         }
+        let build_claim = req.cargo_build.map(|build| claim_build(build, &mut env));
         drop(setup_phase);
         drop(setup_timing);
         let environment_receipt = describe_launch(req, &env, &command);
@@ -150,6 +154,9 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
             ),
         )
         .await?;
+        if let Some(claim) = build_claim {
+            claim.follow(&launched.0);
+        }
         if let Some(programs) = launched.0.programs() {
             crate::tools::runs::watch(&ctx.session, &ctx.call_id, programs).await;
         }

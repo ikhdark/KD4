@@ -99,6 +99,8 @@ mod resources;
 pub use resources::ProcessResources;
 pub use resources::only_printed;
 pub(crate) use resources::TreeUsage;
+mod system_memory;
+pub use system_memory::SystemMemory;
 
 /// Producer EOF receipts. Channel closure alone is not proof of capture: a
 /// failed or aborted reader leaves its receipt false. Only the producer sets it.

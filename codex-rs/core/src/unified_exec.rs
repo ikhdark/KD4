@@ -127,6 +127,7 @@ impl UnifiedExecContext {
 pub(crate) struct ExecCommandRequest {
     pub effective_environment: HashMap<String, String>,
     pub checks: Option<CommandChecks>,
+    pub cargo_build: Option<codex_command_analysis::launch::CargoBuild>,
     pub command: Vec<String>,
     pub command_for_safety: Vec<String>,
     pub attempt_key: CommandAttemptKey,

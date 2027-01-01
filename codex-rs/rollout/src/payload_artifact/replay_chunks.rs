@@ -58,6 +58,8 @@ const fn gear() -> [u64; 256] {
     table
 }
 const GEAR: [u64; 256] = gear();
+/// A byte leaves the hash after this many shifts.
+const HASH_REACH: usize = u64::BITS as usize;
 
 pub(super) fn store(
     path: &Path,
@@ -74,6 +76,8 @@ pub(super) fn store(
         blocks: Vec::new(),
         emitted: 0,
         rolling: 0,
+        lowest: u64::MAX,
+        cut: 0,
     };
     let (bytes, sha) = {
         let mut guard = PayloadWriter::new(io::BufWriter::new(&mut sink));
@@ -99,8 +103,7 @@ pub(super) fn store(
         )
         .map(Some);
     }
-    sink.emit()?;
-    sink.publish()?;
+    sink.finish()?;
     let mut line = serde_json::to_vec(&serde_json::json!({
         "timestamp": timestamp, "format_version": format, "type": KIND,
         "payload": {"item_type":kind, "bytes":bytes, "sha256":sha,
@@ -129,11 +132,49 @@ struct Sink<'a> {
     blocks: Vec<Block>,
     emitted: usize,
     rolling: u64,
+    /// The lowest hash seen where `raw` may be cut, and the length up to it.
+    lowest: u64,
+    cut: usize,
 }
 
 impl Sink<'_> {
-    fn emit(&mut self) -> io::Result<()> {
-        if self.raw.is_empty() {
+    /// Increasing minima keep even a 256 MiB body's complete manifest
+    /// within the existing index-line bound, without a second pass.
+    fn minimum(&self) -> usize {
+        match self.emitted {
+            n if n < SMALL_BLOCK_REGION => 128 * KIB,
+            n if n < 32 * MIB => MIB,
+            _ => 8 * MIB,
+        }
+    }
+
+    /// Cut where the hash is lowest between the minimum and twice that, not at
+    /// the first hash below a bound. Each request repeats most of the last one
+    /// at other offsets: windows that overlap agree on the lowest hash, so the
+    /// blocks line up again soon after a change and are stored only once.
+    fn scan(&mut self, added: usize) {
+        let minimum = self.minimum();
+        let start = added.max(minimum - HASH_REACH);
+        let (mut rolling, mut lowest, mut cut) = (self.rolling, self.lowest, self.cut);
+        for (index, &byte) in self.raw.iter().enumerate().skip(start) {
+            rolling = (rolling << 1).wrapping_add(GEAR[byte as usize]);
+            if rolling < lowest && index >= minimum {
+                (lowest, cut) = (rolling, index + 1);
+            }
+        }
+        (self.rolling, self.lowest, self.cut) = (rolling, lowest, cut);
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        // What precedes the cut is likely to return in the next request; the end is not.
+        self.emit(self.cut)?;
+        self.emit(self.raw.len())?;
+        self.publish()
+    }
+
+    /// Store the first `length` bytes as one block and keep the others for the next.
+    fn emit(&mut self, length: usize) -> io::Result<()> {
+        if length == 0 {
             return Ok(());
         }
         // Reuse the context, not the frame: each block must decode independently.
@@ -141,17 +182,18 @@ impl Sink<'_> {
             Some(compressor) => compressor,
             None => self.compressor.insert(zstd::bulk::Compressor::new(1)?),
         };
-        let encoded = compressor.compress(&self.raw)?;
+        let encoded = compressor.compress(&self.raw[..length])?;
         let hash = digest(&encoded);
         // Only batch the initial small blocks. Larger blocks stay streaming;
         // identical content addresses must not race within a batch.
         if self.pending.iter().any(|((key, ..), _)| *key == hash) {
             self.publish()?;
         }
-        self.pending.push(((hash, encoded.len(), self.raw.len()), encoded));
-        self.emitted += self.raw.len();
-        self.raw.clear();
-        self.rolling = 0;
+        self.pending.push(((hash, encoded.len(), length), encoded));
+        self.emitted += length;
+        self.raw.drain(..length);
+        (self.rolling, self.lowest, self.cut) = (0, u64::MAX, 0);
+        self.scan(0);
         if self.pending.len() == durability::MAX_CONCURRENT_PAYLOAD_SYNCS
             || self.emitted >= SMALL_BLOCK_REGION
         {
@@ -179,30 +221,14 @@ impl Write for Sink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut rest = buf;
         while !rest.is_empty() {
-            // Increasing minima keep even a 256 MiB body's complete manifest
-            // within the existing index-line bound, without a second pass.
-            let min = match self.emitted {
-                n if n < SMALL_BLOCK_REGION => 128 * KIB,
-                n if n < 32 * MIB => MIB,
-                _ => 8 * MIB,
-            };
-            if self.raw.len() < min {
-                let n = (min - self.raw.len()).min(rest.len());
-                self.raw.extend_from_slice(&rest[..n]);
-                rest = &rest[n..];
-                continue;
+            let (held, limit) = (self.raw.len(), 2 * self.minimum());
+            let (taken, later) = rest.split_at(rest.len().min(limit - held));
+            self.raw.extend_from_slice(taken);
+            self.scan(held);
+            if self.raw.len() == limit {
+                self.emit(self.cut)?;
             }
-            let n = rest.len().min(2 * min - self.raw.len());
-            let split = rest[..n].iter().position(|&b| {
-                self.rolling = self.rolling.wrapping_shl(1).wrapping_add(GEAR[b as usize]);
-                self.rolling & 0x1ffff == 0
-            });
-            let take = split.map_or(n, |i| i + 1);
-            self.raw.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
-            if split.is_some() || self.raw.len() == 2 * min {
-                self.emit()?
-            }
+            rest = later;
         }
         Ok(buf.len())
     }

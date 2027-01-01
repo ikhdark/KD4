@@ -273,6 +273,9 @@ impl ExecCommandHandler {
         let build = crate::unified_exec::process_manager::checkout_build::Launch::of(
             &context, &site.turn_environment, site.native_cwd.as_path(), &contents, &hook_command,
         ).await;
+        let cargo_build = codex_command_analysis::launch::cargo_build(
+            &contents, site.native_cwd.as_path(), &effective_environment,
+        ).await;
         let cargo_commands = crate::unified_exec::process_manager::build_seeding::CargoCommands::of(
             &contents, site.native_cwd.as_path(), &hook_command,
         );
@@ -302,6 +305,7 @@ impl ExecCommandHandler {
                 ExecCommandRequest {
                     effective_environment,
                     checks,
+                    cargo_build,
                     command,
                     command_for_safety: safety_command,
                     attempt_key: attempt.key,

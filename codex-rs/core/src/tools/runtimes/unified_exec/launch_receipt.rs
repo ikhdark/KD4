@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use codex_command_analysis::launch::CARGO_BUILD_JOBS;
 use codex_utils_pty::environment_receipt::LaunchEnvironment;
 use codex_utils_pty::environment_receipt::LauncherKind;
 
@@ -12,12 +13,15 @@ pub(super) fn describe_launch(
     env: &HashMap<String, String>,
     command: &[String],
 ) -> LaunchEnvironment {
+    // The one variable that the host may add to a launch.
+    let host_selected = (env.get(CARGO_BUILD_JOBS) != req.env.get(CARGO_BUILD_JOBS))
+        .then(|| CARGO_BUILD_JOBS.to_owned());
     let mut environment_receipt = LaunchEnvironment::new(
         req.cwd.to_string(),
         if req.shell_wrapper_is_owned && req.command.first().zip(command.first()).is_some_and(|(requested, program)| {
             std::path::Path::new(requested) == std::path::Path::new(program)
         }) { LauncherKind::ShellLauncher } else { LauncherKind::DirectExecutable },
-        req.explicit_env_overrides.keys().map(|name| {
+        req.explicit_env_overrides.keys().chain(&host_selected).map(|name| {
             let value = codex_utils_pty::environment_receipt::prepared_environment_value(env, name)
                 .map(str::to_owned);
             (name.clone(), value)

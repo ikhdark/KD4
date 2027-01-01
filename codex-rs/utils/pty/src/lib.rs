@@ -48,6 +48,7 @@ pub use process::ProcessHandle;
 pub use process::SpawnedProcess;
 pub use process::StdinCloseReceipt;
 pub use process::StdinCloseResult;
+pub use process::SystemMemory;
 pub use process::TERMINAL_HALF_CLOSE_REFUSED;
 /// Terminal size in character cells used for PTY spawn and resize operations.
 pub use process::TerminalSize;

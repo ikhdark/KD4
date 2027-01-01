@@ -191,6 +191,7 @@ impl UnifiedExecProcessManager {
             .seed(&env, &exec_approval_requirement, context).await;
         let req = UnifiedExecToolRequest {
             command: request.command.clone(),
+            cargo_build: request.cargo_build,
             command_for_approval: request.command_for_safety.clone(),
             shell_wrapper_is_owned: request.shell_wrapper_is_owned,
 

@@ -25,6 +25,7 @@ pub(super) fn env_value<'a>(env: &'a HashMap<String, String>, key: &str) -> Opti
 pub(super) struct CargoDirectories {
     pub(super) target: Option<ConfigDirectory>,
     pub(super) build: Option<ConfigDirectory>,
+    pub(super) jobs: Option<toml::Value>,
     pub(super) aliases: HashMap<String, toml::Value>,
 }
 
@@ -35,6 +36,9 @@ impl CargoDirectories {
         }
         if layer.build.is_some() {
             self.build = layer.build;
+        }
+        if layer.jobs.is_some() {
+            self.jobs = layer.jobs;
         }
         for (name, value) in layer.aliases {
             match (self.aliases.get_mut(&name), value) {
@@ -450,6 +454,9 @@ fn config_values(
                 .ok_or_else(|| format!("Cargo build.{key} is not a string."))?;
             *destination = Some(ConfigDirectory::new(value, base));
         }
+    }
+    if let Some(jobs) = config.get("build").and_then(|build| build.get("jobs")) {
+        result.jobs = Some(jobs.clone());
     }
     Ok(result)
 }

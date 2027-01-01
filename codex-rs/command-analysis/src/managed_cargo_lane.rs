@@ -9,6 +9,7 @@ use crate::command_syntax::program_name;
 use codex_shell_command::launch::is_execution_wrapper;
 
 mod alias_expansion;
+mod build_jobs;
 mod cargo_command;
 mod cargo_inputs;
 mod configuration;
@@ -23,6 +24,9 @@ mod wrapped_launch;
 
 use alias_expansion::AliasExpansion;
 pub(crate) use alias_expansion::cargo_alias;
+pub use build_jobs::CARGO_BUILD_JOBS;
+pub use build_jobs::CargoBuild;
+pub use build_jobs::cargo_build;
 use alias_expansion::expand_alias;
 use configuration::CargoDirectories;
 use configuration::ConfigReadBudget;
