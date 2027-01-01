@@ -256,6 +256,10 @@ pub(super) fn expand_in_script(
     let mut rewritten = script.clone();
     let mut expanded = Vec::new();
     for issue in issues.iter().filter(|issue| issue.code == CommandPreflightIssueCode::RgLiteralGlobPath) {
+        // The value of an option behind `--` was never meant as a path.
+        if lints::rg_glob_option_after_separator(&issue.rejected).is_some() {
+            return None;
+        }
         for index in rg_search_path_indices(&issue.rejected)? {
             let operand = &issue.rejected[index];
             if !operand.contains('*') {
