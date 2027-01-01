@@ -1,7 +1,9 @@
-//! Owns how long a wait expects the message that carries a finished child's result, and which attempts such messages carry.
+//! Owns what messages mean for a wait: how long it expects the one with a finished child's result, which attempts they carry, and which of them is news.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use codex_agent_task_store::AssignmentId;
@@ -82,6 +84,31 @@ pub(super) async fn results_in_messages(
         return carried.into_iter()
             .filter_map(|(attempt, carried)| (carried == CarriedAttempt::Complete).then_some(attempt))
             .collect();
+    }
+}
+
+/// Messages that already ended a wait, by ID. Unread ones would end every wait of the same cell.
+#[derive(Default)]
+struct NamedMail(Mutex<HashSet<String>>);
+
+/// Ends when a message is here that carries none of the `returned` results: that of a worker which
+/// ended before this wait looked, or word of a queued one that was not started.
+pub(super) async fn news_by_mail(session: &Session, returned: &HashSet<AttemptId>) {
+    let named = session.services.session_extension_data.get_or_init(NamedMail::default);
+    let (mut arrivals, _) = session.input_queue.subscribe_agent_activity(None).await;
+    loop {
+        arrivals.borrow_and_update();
+        for mail in session.input_queue.pending_passive_mail().await {
+            let Some(id) = mail.id.as_ref() else { continue };
+            if returned.iter().all(|attempt| carried_attempt(&mail.content, *attempt).is_none())
+                && named.0.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string())
+            {
+                return;
+            }
+        }
+        if arrivals.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

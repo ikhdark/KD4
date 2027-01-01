@@ -5,7 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::PoisonError;
-use std::time::Duration;
 
 use codex_agent_task_store::AttemptId;
 use codex_protocol::AgentPath;
@@ -33,16 +32,17 @@ use super::open_wait::OpenWait;
 use super::open_wait::wait_until_deadline;
 use super::receipt_batch::ReceiptBatch;
 use super::receivers::observe_wait_enrichment;
+use super::result::MAILBOX_WAKE_MESSAGE;
 use super::result::STEERED_WAKE;
 use super::result::WaitAgentResult;
 use super::result::wait_cancelled;
+use super::result_mail::news_by_mail;
 use super::result_mail::results_in_history;
 use super::result_mail::results_in_messages;
+use super::stall::Found;
 use super::stall::StallCheck;
 
 const TARGET_RESOLUTIONS: usize = 8;
-/// A worker that begins to wait writes no event, so the wait looks for one itself.
-const NEWS_INTERVAL: Duration = Duration::from_secs(2);
 
 fn news_from_workers(paths: &[String]) -> String {
     format!(
@@ -79,7 +79,22 @@ impl Awaited {
 }
 
 /// How a wait ended, with the sentence for it unless it simply completed.
-struct Ended(CompletionReason, Option<String>);
+struct Ended(CompletionReason, Option<String>, Cause);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Cause {
+    /// No worker of the wait is left, or none of them works.
+    NothingWorks,
+    Mail,
+    Other,
+}
+
+/// What a wait covers, and when that is enough.
+struct Scope {
+    mode: CompletionMode,
+    /// It names no worker, so news about any of them ends it.
+    any_worker: bool,
+}
 
 pub(super) async fn wait_for_workers(
     open: &mut OpenWait<'_>,
@@ -98,7 +113,10 @@ pub(super) async fn wait_for_workers(
         return nothing_open(open.session, &caller).await;
     }
     let returned = open.session.services.session_extension_data.get_or_init(ReturnedAttempts::default);
-    let Ended(reason, message) = follow(open, &mut awaited, args.mode(), &returned).await?;
+    let scope = Scope { mode: args.mode(), any_worker: targets.is_empty() };
+    let Ended(reason, message, cause) = follow(open, &mut awaited, scope, &returned).await?;
+    let has_news = !awaited.not_started.is_empty()
+        || awaited.watch.outcomes.iter().any(|outcome| !outcome.returned_before);
 
     let mut pending = awaited.watch.pending_children();
     pending.extend(awaited.queued_paths.into_iter().map(|task_name| PendingChild { task_name, thread_id: None }));
@@ -126,6 +144,9 @@ pub(super) async fn wait_for_workers(
     }
     returned.0.lock().unwrap_or_else(PoisonError::into_inner).extend(attempts.into_values());
     let mut result = WaitAgentResult::selected(completion, recovery);
+    // Nothing that was waited for works, and the root had all of this before.
+    result.idle = !has_news && cause == Cause::NothingWorks;
+    result.mailbox_wake = cause == Cause::Mail;
     if let Some(message) = message {
         result.message = message;
     }
@@ -168,7 +189,7 @@ async fn select_workers(
 async fn follow(
     open: &mut OpenWait<'_>,
     awaited: &mut Awaited,
-    mode: CompletionMode,
+    scope: Scope,
     returned: &ReturnedAttempts,
 ) -> Result<Ended, FunctionCallError> {
     let session = open.session;
@@ -180,7 +201,7 @@ async fn follow(
     loop {
         tokio::select! {
             biased;
-            _ = open.cancellation_token.cancelled() => return Ok(Ended(CompletionReason::Cancelled, None)),
+            _ = open.cancellation_token.cancelled() => return Ok(cancelled()),
             _ = open.input.steered() => return Ok(steered()),
             _ = awaited.watch.read_changed() => {}
         }
@@ -194,27 +215,25 @@ async fn follow(
             }
         }
         if awaited.nothing_left() {
-            return Ok(Ended(CompletionReason::Completed, None));
+            return Ok(Ended(CompletionReason::Completed, None, Cause::NothingWorks));
         }
         // What the root already has would end every later wait at once.
         let fresh = !awaited.not_started.is_empty()
             || awaited.watch.outcomes.iter().any(|outcome| !outcome.returned_before);
-        if mode == CompletionMode::Ready && fresh {
-            return Ok(Ended(CompletionReason::Completed, None));
+        if scope.mode == CompletionMode::Ready && fresh {
+            return Ok(Ended(CompletionReason::Completed, None, Cause::Other));
         }
         let threads = awaited.watch.pending_threads();
-        let news = coordinator.claim_news(&threads);
-        if !news.is_empty() {
-            return Ok(Ended(CompletionReason::Cancelled, Some(news_from_workers(&news))));
-        }
         let Awaited { watch, queued, queued_paths, not_started } = &mut *awaited;
         // What the queued ones wait for can have been stopped. Then nothing here ever ends.
         let holding = || holding_threads(session, &spawns, queued_paths, &threads);
         tokio::select! {
             biased;
-            _ = open.cancellation_token.cancelled() => return Ok(Ended(CompletionReason::Cancelled, None)),
+            _ = open.cancellation_token.cancelled() => return Ok(cancelled()),
             _ = open.input.steered() => return Ok(steered()),
-            _ = wait_until_deadline(open.deadline) => return Ok(Ended(CompletionReason::TimedOut, None)),
+            _ = wait_until_deadline(open.deadline) => {
+                return Ok(Ended(CompletionReason::TimedOut, None, Cause::Other));
+            }
             Some((path, stage)) = queued.next() => {
                 queued_paths.retain(|queued| *queued != path);
                 let joined = match stage {
@@ -230,16 +249,26 @@ async fn follow(
                 }
             }
             changed = watch.next_change() => changed.map_err(store_error)?,
-            stalled = stall.stalled(session, holding) => {
-                return Ok(Ended(CompletionReason::Cancelled, Some(stalled)));
+            _ = news_by_mail(session, &returned), if scope.any_worker && scope.mode == CompletionMode::Ready => {
+                return Ok(Ended(CompletionReason::Cancelled, Some(MAILBOX_WAKE_MESSAGE.to_string()), Cause::Mail));
             }
-            _ = tokio::time::sleep(NEWS_INTERVAL) => {}
+            found = stall.watch(session, holding, || coordinator.claim_news(&threads)) => {
+                let (message, cause) = match found {
+                    Found::News(workers) => (news_from_workers(&workers), Cause::Other),
+                    Found::Stalled(message) => (message, Cause::NothingWorks),
+                };
+                return Ok(Ended(CompletionReason::Cancelled, Some(message), cause));
+            }
         }
     }
 }
 
+fn cancelled() -> Ended {
+    Ended(CompletionReason::Cancelled, None, Cause::Other)
+}
+
 fn steered() -> Ended {
-    Ended(CompletionReason::Cancelled, Some(STEERED_WAKE.to_string()))
+    Ended(CompletionReason::Cancelled, Some(STEERED_WAKE.to_string()), Cause::Other)
 }
 
 fn store_error(error: codex_agent_task_store::StoreError) -> FunctionCallError {

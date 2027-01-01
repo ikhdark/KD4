@@ -234,6 +234,12 @@ impl InputQueue {
         ).await
     }
 
+    /// Whether the message with this ID is still to be read.
+    pub(crate) async fn has_unread_message(&self, id: &str) -> bool {
+        self.pending_passive_mail().await.iter()
+            .any(|mail| mail.id.as_ref().is_some_and(|known| known.as_str() == id))
+    }
+
     /// The author of every message that no turn has taken yet.
     pub(in crate::session) async fn waiting_mail_authors(&self) -> Vec<String> {
         let mailbox = self.mailbox.lock().await;

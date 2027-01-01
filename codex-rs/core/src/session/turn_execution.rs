@@ -20,6 +20,7 @@ mod wait_owner;
 use tool_outcomes::serialized_evidence_identity;
 use tool_outcomes::value_evidence_identity;
 
+pub(crate) use convergence::IDLE_WAIT_SIGNAL;
 pub(crate) use convergence::SamplingConvergenceDecision;
 
 use convergence::DeliveredSourceCoverage;
@@ -79,6 +80,8 @@ struct SamplingRequestSignalState {
     wait_call_count: usize,
     process_monitor_ordinals: BTreeSet<u64>,
     dependency_wait_ordinals: BTreeSet<u64>,
+    /// Waits that say of themselves that nobody works on what they covered.
+    idle_wait_count: usize,
     saw_artifact_read: bool,
     cell_output_starved: bool,
     saw_canonical_artifact_requirement: bool,
@@ -307,6 +310,8 @@ pub(crate) struct TurnExecutionControl {
     recent_cycles: VecDeque<String>,
     last_state_revision: Option<String>,
     directive_issued: bool,
+    /// Requests in a row that only waited, each time for nothing.
+    idle_waits: u32,
     budget_progress_evidence: BTreeSet<String>,
     delivered_coverage: BTreeMap<String, DeliveredSourceCoverage>,
     /// Latest native snapshot per locator; avoid scanning every file on each read.

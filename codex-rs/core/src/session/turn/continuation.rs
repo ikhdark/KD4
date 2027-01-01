@@ -103,12 +103,17 @@ fn settle_continuation(
         needs_follow_up = false;
     }
     let next_generation_request = needs_follow_up.then(|| {
-        turn_execution.continuation_generation_request_with_analysis(
+        let request = turn_execution.continuation_generation_request_with_analysis(
             request_baselines,
             &request_analysis,
             settled_state,
             has_pending_input,
-        )
+        );
+        if convergence_decision.as_ref().is_some_and(|decision| decision.answer_now) {
+            request.require_terminal_completion()
+        } else {
+            request
+        }
     });
     SettledContinuation {
         needs_follow_up,

@@ -8,6 +8,7 @@ use serde_json::Value as JsonValue;
 use crate::FunctionCallError;
 use crate::agent::control::completion::ChildCompletionWait;
 use crate::agent::control::completion::CompletionReason;
+use crate::session::turn_execution::IDLE_WAIT_SIGNAL;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::multi_agents_v2::json_output::tool_output_code_mode_result;
@@ -40,6 +41,9 @@ pub(crate) struct WaitAgentResult {
     /// Mail ended this wait; the handler names its authors before returning.
     #[serde(skip)]
     pub(super) mailbox_wake: bool,
+    /// Nobody works on what this wait covered, and the caller had all of its result before.
+    #[serde(skip)]
+    pub(super) idle: bool,
 }
 
 pub(super) fn wait_cancelled() -> FunctionCallError {
@@ -77,7 +81,11 @@ impl ToolOutput for WaitAgentResult {
     json_output_methods!("wait_agent", None);
 
     fn sampling_request_signal(&self) -> Option<JsonValue> {
-        self.authoritative_wait_signal.clone()
+        let mut signal = self.authoritative_wait_signal.clone();
+        if self.idle {
+            signal.get_or_insert_with(|| serde_json::json!({}))[IDLE_WAIT_SIGNAL] = true.into();
+        }
+        signal
     }
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {

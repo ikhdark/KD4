@@ -44,6 +44,7 @@ impl TurnExecutionControl {
             recent_cycles: VecDeque::new(),
             last_state_revision: None,
             directive_issued: false,
+            idle_waits: 0,
             budget_progress_evidence: BTreeSet::new(),
             delivered_coverage: BTreeMap::new(),
             evidence_fingerprint: OnceLock::new(),
@@ -149,6 +150,7 @@ impl TurnExecutionControl {
         self.issued_directives.clear();
 
         self.input_revision = self.input_revision.saturating_add(1);
+        self.idle_waits = 0;
         self.tool_free_exec_streak = 0;
         // A report from a child or peer is new information, not a new instruction.
         // New instructions reset passive cycle identity, not durable recovery debt.

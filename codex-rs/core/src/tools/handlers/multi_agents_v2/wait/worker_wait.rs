@@ -42,10 +42,12 @@ pub(super) async fn wait_for_root(open: &mut OpenWait<'_>) -> Result<WaitAgentRe
     if open.session.input_queue.pending_agent_activity(open.input.turn_state).await.is_none()
         && let Some(binding) = &binding
     {
-        let _parked = coordinator.park_worker(binding.clone(), open.session.thread_id);
+        let parked = coordinator.park_worker(binding.clone(), open.session.thread_id);
         // Queued workers can use the slot meanwhile.
         let released = open.session.release_execution_slot(&open.turn.sub_id).await;
         let result = next_event(open, Some(binding)).await;
+        // It has its answer. What it may wait for now is a slot, which the root cannot give.
+        drop(parked);
         if released {
             tokio::select! {
                 biased;

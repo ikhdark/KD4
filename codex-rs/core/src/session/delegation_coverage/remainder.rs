@@ -28,11 +28,20 @@ const ASK: &str = concat!(
     "Otherwise say in the answer what stays open and why. You are asked only once:",
 );
 
-/// By assignment, so that a correction replaces what its first attempt left.
 #[derive(Default)]
-struct Remainders(Mutex<BTreeMap<AssignmentId, Remainder>>);
+struct Remainders(Mutex<Owed>);
+
+#[derive(Default)]
+struct Owed {
+    /// By assignment, so that a correction replaces what its first attempt left.
+    rows: BTreeMap<AssignmentId, Remainder>,
+    /// Attempts that an answer was already checked against. Closing a delivery row can fail and
+    /// run again, which must not ask a second time.
+    settled: BTreeSet<AttemptId>,
+}
 
 struct Remainder {
+    attempt: AttemptId,
     worker: String,
     open: Value,
 }
@@ -88,21 +97,29 @@ impl Session {
             "{DELIVERED_UNFINISHED} {}",
             codex_utils_string::truncate_middle_chars(&open.to_string(), MAX_CHARS),
         );
-        self.remainders().0.lock().unwrap_or_else(PoisonError::into_inner)
-            .insert(task.assignment.assignment_id, Remainder { worker, open });
+        let remainders = self.remainders();
+        let mut owed = remainders.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let attempt = task.current_attempt.attempt_id;
+        if !owed.settled.contains(&attempt) {
+            owed.rows.insert(task.assignment.assignment_id, Remainder { attempt, worker, open });
+        }
         evidence
     }
 
     /// Another worker or attempt has the work now, or the root gave it up.
     pub(crate) fn drop_remainder(&self, assignment: AssignmentId) {
-        self.remainders().0.lock().unwrap_or_else(PoisonError::into_inner).remove(&assignment);
+        self.remainders().0.lock().unwrap_or_else(PoisonError::into_inner).rows.remove(&assignment);
     }
 
     /// What to ask instead of accepting this answer. It is asked once, so the caller owes the
     /// request a generation. An answer that names a worker accounts for what it left.
     pub(crate) fn unanswered_remainders(&self, answer: &str) -> Option<String> {
-        let owed = std::mem::take(&mut *self.remainders().0.lock().unwrap_or_else(PoisonError::into_inner));
-        let rows = owed.into_values()
+        let remainders = self.remainders();
+        let mut owed = remainders.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows = std::mem::take(&mut owed.rows);
+        owed.settled.extend(rows.values().map(|row| row.attempt));
+        drop(owed);
+        let rows = rows.into_values()
             .filter(|row| !names(answer, &row.worker))
             .map(|row| json!({"worker": row.worker, "left_open": row.open}))
             .collect::<Vec<_>>();

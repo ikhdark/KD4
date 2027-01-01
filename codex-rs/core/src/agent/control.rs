@@ -286,6 +286,15 @@ impl AgentControl {
             .unwrap_or(AgentStatus::NotFound)
     }
 
+    /// Whether a turn of this loaded agent runs, or something it has received will start one.
+    pub(crate) async fn has_turn_or_start(&self, agent_id: ThreadId) -> bool {
+        let Ok(state) = self.upgrade() else { return false };
+        let Ok(thread) = state.get_thread(agent_id).await else { return false };
+        let session = &thread.codex.session;
+        let runs = session.active_turn.lock().await.is_some();
+        runs || session.input_queue.has_pending_turn_start_work().await
+    }
+
     async fn cold_agent_task(
         &self,
         path: &AgentPath,

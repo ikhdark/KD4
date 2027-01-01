@@ -7,8 +7,7 @@ use crate::FunctionCallError;
 use crate::agent::control::THREAD_MANAGER_DROPPED;
 
 const AGENT_CAPACITY_RECOVERY: &str =
-    "Nothing was started, and the target's task and result are unaffected. \
-     Try once more after a worker has ended.";
+    "Nothing was started. Try once more after a worker has ended.";
 
 fn collab_failure(operation: &str, err: CodexErr) -> String {
     format!("collab {operation} failed: {err}")

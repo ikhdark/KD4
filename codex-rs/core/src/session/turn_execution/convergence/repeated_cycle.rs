@@ -78,6 +78,12 @@ impl TurnExecutionControl {
         {
             self.reset_convergence();
         }
+        if let Some(decision) = self.observe_idle_wait(collector) {
+            self.recent_cycles.clear();
+            self.directive_issued = false;
+            self.last_state_revision = Some(settled_revision);
+            return decision;
+        }
         if collector.authoritative_wait_observation().is_some() {
             // Monitoring polls report owner/process state; they are not failed
             // attempts and must not advance the failure/no-progress breaker.
@@ -124,6 +130,7 @@ impl TurnExecutionControl {
             continuation: ContinuationDisposition::ModelRequired,
             directive: Some(directive),
             proven_loop_activated: true,
+            answer_now: false,
             authoritative_wait: None,
         }
     }

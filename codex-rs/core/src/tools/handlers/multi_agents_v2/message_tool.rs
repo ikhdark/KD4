@@ -47,6 +47,20 @@ const FOLLOWUP_RECOVERY: &str =
 const CORRECTION_REASON: &str =
     "The root asks for a correction. Its message says what to change; the original assignment still applies.";
 
+const CORRECTION_NOT_DELIVERED: &str =
+    "The correction itself is open now, but your message never reached the worker, so nothing works on it. Once the cause is gone, call followup_task again with the same target and message. agent_control/abandon ends the assignment instead.";
+
+/// The correction was opened before its message failed, and only the root can send that again.
+fn undelivered_correction(failure: MessageDeliveryFailure) -> FunctionCallError {
+    // An uncertain delivery says itself that it must not be repeated.
+    if failure.admission == FailedAdmission::Uncertain {
+        return failure.error;
+    }
+    let mut failure = failure.error.failure();
+    failure.safe_next_actions.push(CORRECTION_NOT_DELIVERED.into());
+    FunctionCallError::structured(failure)
+}
+
 /// Where a finished worker cannot take a correction, another one continues its work.
 fn no_correction(target: &str, reason: &str) -> FunctionCallError {
     message_refusal(ToolFailureCode::InvalidInput, format!(
@@ -283,9 +297,12 @@ impl FollowupTaskHandler {
             (current, false)
         };
         // Pin a concrete ID, never a path that could resolve to a successor.
+        let failed = |failure: MessageDeliveryFailure| {
+            if correction { undelivered_correction(failure) } else { failure.error }
+        };
         let thread = coordinator.get_agent_task_binding(assignment_id).await.ok().flatten()
             .and_then(|binding| binding.thread_id)
-            .ok_or_else(|| followup_refusal(attempt, FOLLOWUP_UNBOUND))?;
+            .ok_or_else(|| failed(followup_refusal(attempt, FOLLOWUP_UNBOUND).into()))?;
         handle_message_string_tool(
             invocation,
             MessageDeliveryMode::Followup(attempt),
@@ -295,7 +312,7 @@ impl FollowupTaskHandler {
         )
         .await
         .map(|acknowledgment| single_message_output(Acknowledgment { correction, ..acknowledgment }))
-        .map_err(|failure| failure.error)
+        .map_err(failed)
     }
 }
 
@@ -369,7 +386,8 @@ impl From<FunctionCallError> for MessageDeliveryFailure {
     }
 }
 
-const ALREADY_QUEUED: &str = "You already sent this recipient the same text in this turn. It was not queued again.";
+const ALREADY_QUEUED: &str =
+    "You already sent this recipient the same text and it has not read it yet. It was not queued again.";
 
 /// The messages of one turn by recipient and content, with their message IDs.
 #[derive(Default)]
@@ -507,9 +525,13 @@ async fn handle_message_string_tool(
         None
     };
     let sent = turn.extension_data.get_or_init(SentMessages::default);
+    let earlier = sent.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(receiver_thread_id, content_hash.clone())).cloned();
+    // Once it was read, the same words can answer another question.
     if mode == MessageDeliveryMode::QueueOnly
-        && let Some(message_id) = sent.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(receiver_thread_id, content_hash.clone())).cloned()
+        && let Some(message_id) = earlier
+        && let Some(queue) = control.retained_input_queue(receiver_thread_id)
+        && queue.has_unread_message(&message_id).await
     {
         return Ok(Acknowledgment {
             message_id, status: batch_outcome::RecipientStatus::Queued, coverage_id: None, ended: None,

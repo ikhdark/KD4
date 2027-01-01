@@ -55,7 +55,7 @@ pub(super) async fn nothing_open(
             })
         })
         .collect::<Vec<_>>();
-    let mut result = WaitAgentResult { message: NOTHING_OPEN.into(), ..Default::default() };
+    let mut result = WaitAgentResult { message: NOTHING_OPEN.into(), idle: true, ..Default::default() };
     if !blocked.is_empty() {
         result.message.push_str(BLOCKED_WORKERS);
     }

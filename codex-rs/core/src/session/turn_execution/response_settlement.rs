@@ -39,6 +39,9 @@ impl SamplingRequestSignalState {
                 self.evidence_items.insert(ordinal, identity);
             }
         }
+        if signal.is_some_and(|signal| signal[super::IDLE_WAIT_SIGNAL] == true) {
+            self.idle_wait_count = self.idle_wait_count.saturating_add(1);
+        }
         self.outcomes.push(outcome);
     }
 }

@@ -11,8 +11,10 @@ use super::SamplingToolOutcomeKind;
 use super::TurnExecutionControl;
 use super::value_evidence_identity;
 pub(super) use source_coverage::DeliveredSourceCoverage;
+pub(crate) use idle_wait::IDLE_WAIT_SIGNAL;
 use source_coverage::SourceDelivery;
 
+mod idle_wait;
 mod repeated_cycle;
 mod source_coverage;
 
@@ -21,6 +23,8 @@ pub(crate) struct SamplingConvergenceDecision {
     pub(crate) continuation: ContinuationDisposition,
     pub(crate) directive: Option<String>,
     pub(crate) proven_loop_activated: bool,
+    /// The next response has no tools and must be the answer.
+    pub(crate) answer_now: bool,
     pub(crate) authoritative_wait: Option<AuthoritativeWaitResolution>,
 }
 
@@ -193,6 +197,7 @@ impl TurnExecutionControl {
         self.recent_cycles.clear();
         self.last_state_revision = None;
         self.directive_issued = false;
+        self.idle_waits = 0;
         self.issued_directives.clear();
     }
 }
