@@ -35,7 +35,7 @@ mod staging;
 mod started;
 pub(in crate::tools::handlers) mod startup_preflight;
 pub(crate) mod unstarted;
-mod worker_instructions;
+pub(super) mod worker_instructions;
 mod working_directory;
 
 const SPAWN_TRACE_TARGET: &str = module_path!();

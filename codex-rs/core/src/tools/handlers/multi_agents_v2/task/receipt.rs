@@ -1,7 +1,10 @@
 //! Seal the bound attempt's receipt with its owned evidence and any unexercised changes.
-mod correction;
 mod handoff;
+mod kept;
+mod owed;
 mod sources;
+
+pub(crate) use owed::settle_owed_report;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -26,7 +29,6 @@ use super::SUBMIT_AGENT_RECEIPT_TOOL;
 use super::ToolInvocation;
 use super::ToolOutput;
 use super::boxed_tool_output;
-use super::function_arguments;
 use super::require_typed_store;
 use super::task_store_error;
 use codex_agent_task_store::AgentReceipt;
@@ -53,6 +55,27 @@ const NOTHING_TO_CITE: &str = concat!(
     "If its evidence policy is source_inspection, read that file completely. Then omit evidence_ref.",
 );
 
+/// A kept report whose reads were never completed. Root gets it with its results, as needs_main.
+const UNCONFIRMED_SOURCES: &str = "The report claimed completion, but these sources do not support it yet:";
+const CHECK_SOURCES: &str = "Check the sources listed in risks before relying on the findings that cite them.";
+
+enum SourceCheck<'a> {
+    Required,
+    /// Seal without it and say which reads are missing.
+    Unconfirmed(&'a str),
+}
+
+/// A typed worker that hands in, and the call it does that with.
+struct Submitter<'a> {
+    session: &'a Arc<crate::session::Session>,
+    step: &'a crate::session::step_context::StepContext,
+    tracker: &'a crate::tools::context::SharedTurnDiffTracker,
+    call_id: &'a str,
+    cancellation: &'a tokio_util::sync::CancellationToken,
+    /// The refusal reaches the model whole, so lines shown in it have been seen.
+    shows_lines: bool,
+}
+
 pub(super) async fn handle_submit_agent_receipt(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
@@ -63,11 +86,26 @@ pub(super) async fn handle_submit_agent_receipt(
         call_id,
         payload,
         cancellation_token,
+        source,
         ..
     } = invocation;
+    let parsed = crate::tools::handlers::ParsedFunctionArguments::from_payload(&payload)
+        .ok_or_else(super::super::schema::unsupported_payload)?;
+    let input = parsed.checked_value().map_err(|error| FunctionCallError::structured(error.clone()))?;
+    let args = crate::tools::handlers::deserialize_argument_value(input)?;
+    let submitter = Submitter {
+        session: &session, step: &step_context, tracker: &tracker, call_id: &call_id,
+        cancellation: &cancellation_token,
+        shows_lines: matches!(source, crate::tools::context::ToolCallSource::Direct),
+    };
+    let receipt = submitter.seal(args, SourceCheck::Required).await?;
+    Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
+}
+
+impl Submitter<'_> {
+async fn seal(&self, args: SubmitAgentReceiptArgs, check: SourceCheck<'_>) -> Result<AgentReceipt, FunctionCallError> {
+    let &Self { session, step: step_context, tracker, call_id, cancellation: cancellation_token, shows_lines } = self;
     let turn = Arc::clone(&step_context.turn);
-    let submission = correction::decode(&payload)?;
-    let mut arguments = function_arguments(payload)?;
     let coordinator = session.services.agent_control.task_coordinator();
     let binding = coordinator.binding_for_turn(&turn).ok_or_else(|| {
         FunctionCallError::RespondToModel(super::refusal(
@@ -88,8 +126,13 @@ pub(super) async fn handle_submit_agent_receipt(
         ))));
     }
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
-    let args = correction::resolve(submission, &turn, &task, &mut arguments)?;
-    let mut draft = args.into_receipt_draft(&task)?;
+    kept::withdraw(&turn);
+    let mut draft = args.clone().into_receipt_draft(&task)?;
+    if let SourceCheck::Unconfirmed(gaps) = check {
+        draft.status = AgentStatusClaim::NeedsMain;
+        draft.risks.push(format!("{UNCONFIRMED_SOURCES}{gaps}"));
+        draft.next_action.get_or_insert_with(|| CHECK_SOURCES.into());
+    }
     // Plan publication is session-local and can run outside workspace admission.
     // Order completed admission with that owner through the durable seal; a
     // durable plan update in flight must not be mistaken for an empty plan.
@@ -105,7 +148,7 @@ pub(super) async fn handle_submit_agent_receipt(
         };
         if let Some(plan) = plan_store.execution_snapshot().await {
             // Persisted debt can refuse before waiting for workspace admission.
-            cancellation_token.run_until_cancelled(require_resolved_receipt_plan(&session, &plan))
+            cancellation_token.run_until_cancelled(require_resolved_receipt_plan(session, &plan))
                 .await.ok_or_else(admission_cancelled)??;
         }
         Some(publication)
@@ -117,8 +160,8 @@ pub(super) async fn handle_submit_agent_receipt(
         None
     } else {
         let handoff = handoff::Handoff {
-            session: &session, step: &step_context, tracker: &tracker, store: &store, task: &task,
-            draft: &draft, call_id: &call_id, cancellation: &cancellation_token,
+            session, step: step_context, tracker, store: &store, task: &task,
+            draft: &draft, call_id, cancellation: cancellation_token,
         };
         let (lease, check) = handoff.admit().await?;
         draft.risks.extend(check.risks());
@@ -128,9 +171,14 @@ pub(super) async fn handle_submit_agent_receipt(
     if draft.needs_report_reads(&task.assignment, task.current_attempt.amendment.as_ref()) {
         let owner = coordinator.get_agent_task_authorization(binding.assignment_id).await
             .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
-        draft.report_reads = Some(cancellation_token.run_until_cancelled(sources::reconcile(
-            &session, &step_context, &task, &owner.repo_root, &draft, &arguments,
-        )).await.ok_or_else(admission_cancelled)??);
+        let seen = kept::shown(&turn, binding.attempt_id);
+        let reads = cancellation_token.run_until_cancelled(sources::reconcile(
+            session, step_context, &task, &owner.repo_root, &draft, &seen, shows_lines,
+        )).await.ok_or_else(admission_cancelled)?;
+        draft.report_reads = Some(reads.map_err(|refusal| {
+            kept::keep(&turn, binding.attempt_id, args, &refusal);
+            receipt_validation_refusal(refusal.kind, refusal.message, refusal.next_action)
+        })?);
     }
     if let Some(lease) = &handoff_lease {
         lease.set_phase(crate::scoped_workspace_gate::OperationPhase::HandoffSeal);
@@ -139,7 +187,7 @@ pub(super) async fn handle_submit_agent_receipt(
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
         .map_err(|error| receipt_store_error(error, binding.assignment_id, binding.attempt_id))?;
-    turn.extension_data.remove::<correction::Pending>();
+    kept::clear(&turn);
     turn.extension_data
         .insert(crate::agent::task_coordinator::AuthoredReceiptSealed {
             handoff: receipt_handoff(&receipt),
@@ -149,7 +197,8 @@ pub(super) async fn handle_submit_agent_receipt(
     coordinator
         .maybe_emit_terminal_metrics(binding.assignment_id, &turn.session_telemetry)
         .await;
-    Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
+    Ok(receipt)
+}
 }
 
 const UNRESOLVED_RECEIPT_PLAN: &str =
@@ -228,7 +277,7 @@ fn receipt_store_error(
     receipt_validation_refusal(reason, error.to_string(), correction)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitAgentReceiptArgs {
     status: AgentStatusClaim,
@@ -303,7 +352,7 @@ fn citable_read<'a>(task: &'a AgentTask, criterion_id: &str) -> Option<&'a Valid
         .filter(|call| call.is_intact_inspection())
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReceiptCriterionArgs {
     criterion_id: String,
@@ -326,7 +375,7 @@ impl ReceiptCriterionArgs {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReceiptEvidenceRefArgs {
     call_id: String,
@@ -375,7 +424,7 @@ impl ReceiptEvidenceRefArgs {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeclaredChangeArgs {
     path: String,

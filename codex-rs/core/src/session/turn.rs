@@ -755,6 +755,8 @@ pub(crate) fn run_turn<'a>(
                             &sess,
                             &turn_context,
                             completion_stop_report,
+                            &step_context,
+                            &cancellation_token,
                             &turn_execution,
                             &turn_diff_tracker,
                             logical_generation_budget,
