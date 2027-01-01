@@ -11,12 +11,13 @@ use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::handlers::with_parsed_function_arguments;
+use crate::tools::registry::output_projection::call_sources;
 use crate::tools::registry::phase_timing::LifecyclePhase;
 use crate::tools::registry::phase_timing::record_lifecycle_phase;
 use crate::tools::registry::result::AnyToolResult;
 use crate::tools::registry::runtime::CoreToolRuntime;
 
-/// Returns the hook's verdict, if one ran, and whether it may have changed the workspace.
+/// Returns the hook's verdict, if one ran, and whether it may have changed what the call had read.
 pub(super) async fn run_post_tool_hook(
     tool: &dyn CoreToolRuntime,
     invocation: &ToolInvocation,
@@ -71,11 +72,13 @@ pub(super) async fn run_post_tool_hook(
         if let Some((plan, post_tool_use_payload, tool_cwd)) = post_tool_use_payload {
             let phase_started = Instant::now();
             let hook_invocation = invocation.clone();
+            let own_sources = call_sources(invocation, parsed_function_arguments.as_ref());
             let (outcome, workspace_mutated) = crate::tools::parallel::run_workspace_hook_with_receipt(
                 Arc::clone(&invocation.session),
                 Arc::clone(&invocation.step_context.turn),
                 Arc::clone(&invocation.tracker),
                 invocation.cancellation_token.clone(),
+                own_sources,
                 async move {
                     run_post_tool_use_hooks(
                         &hook_invocation.session,
@@ -91,7 +94,7 @@ pub(super) async fn run_post_tool_hook(
                 },
             )
             .await
-            .map(|(outcome, receipt)| (outcome, receipt.is_some()))
+            .map(|(outcome, receipt)| (outcome, receipt.is_some_and(|receipt| receipt.own_sources_changed)))
             .unwrap_or_else(|error| (PostToolUseOutcome {
                 hook_events: Vec::new(),
                 should_block: true,
