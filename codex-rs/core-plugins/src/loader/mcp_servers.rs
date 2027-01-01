@@ -5,6 +5,7 @@ use std::path::Path;
 
 use codex_config::types::McpServerConfig;
 use codex_config::types::PluginMcpServerConfig;
+use codex_mcp::PluginFolders;
 use codex_mcp::parse_plugin_mcp_config;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tracing::warn;
@@ -48,10 +49,11 @@ fn plugin_mcp_config_paths(
 }
 
 pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
-    plugin_root: &Path,
+    folders: PluginFolders<'_>,
     manifest_paths: &PluginManifestPaths,
     plugin_policy: Option<&HashMap<String, PluginMcpServerConfig>>,
 ) -> PluginMcpDiscovery {
+    let plugin_root = folders.root;
     let mut discovery = PluginMcpDiscovery {
         warnings: manifest_paths.warnings.mcp_servers.clone(),
         ..Default::default()
@@ -59,7 +61,7 @@ pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
     let mcp_servers = &mut discovery.mcp_servers;
     match &manifest_paths.mcp_servers {
         Some(PluginManifestMcpServers::Object(object_servers)) => {
-            let plugin_mcp = load_mcp_servers_from_manifest_object(plugin_root, object_servers);
+            let plugin_mcp = load_mcp_servers_from_manifest_object(folders, object_servers);
             discovery.warnings.extend(plugin_mcp.warnings);
             for (name, mut config) in plugin_mcp.mcp_servers {
                 if let Some(policy) = plugin_policy.and_then(|policy| policy.get(&name)) {
@@ -96,7 +98,7 @@ pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
                 Vec::new()
             });
             for mcp_config_path in paths {
-                let plugin_mcp = load_mcp_servers_from_file(plugin_root, &mcp_config_path).await;
+                let plugin_mcp = load_mcp_servers_from_file(folders, &mcp_config_path).await;
                 discovery.retryable_failure |= plugin_mcp.retryable_failure;
                 discovery.warnings.extend(plugin_mcp.warnings);
                 for (name, mut config) in plugin_mcp.mcp_servers {
@@ -121,9 +123,10 @@ pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
 }
 
 async fn load_mcp_servers_from_file(
-    plugin_root: &Path,
+    folders: PluginFolders<'_>,
     mcp_config_path: &AbsolutePathBuf,
 ) -> PluginMcpDiscovery {
+    let plugin_root = folders.root;
     let contents = match tokio::fs::read_to_string(mcp_config_path.as_path()).await {
         Ok(contents) => contents,
         Err(err) => {
@@ -138,7 +141,7 @@ async fn load_mcp_servers_from_file(
             };
         }
     };
-    let parsed = match parse_plugin_mcp_config(plugin_root, &contents) {
+    let parsed = match parse_plugin_mcp_config(folders, &contents) {
         Ok(parsed) => parsed,
         Err(err) => {
             warn!(
@@ -182,10 +185,11 @@ async fn load_mcp_servers_from_file(
 }
 
 fn load_mcp_servers_from_manifest_object(
-    plugin_root: &Path,
+    folders: PluginFolders<'_>,
     object_config: &str,
 ) -> PluginMcpDiscovery {
-    let parsed = match parse_plugin_mcp_config(plugin_root, object_config) {
+    let plugin_root = folders.root;
+    let parsed = match parse_plugin_mcp_config(folders, object_config) {
         Ok(parsed) => parsed,
         Err(err) => {
             warn!(

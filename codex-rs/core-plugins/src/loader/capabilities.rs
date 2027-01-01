@@ -1,6 +1,7 @@
 //! Summarizing what a plugin directory provides, and finding a component's default file.
 
 use crate::manifest::load_plugin_manifest;
+use codex_mcp::PluginFolders;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
 use codex_plugin::app_connector_ids_from_declarations;
@@ -47,7 +48,7 @@ pub async fn plugin_capability_summary_from_root(
 
     let (mcp_discovery, app_declarations) = tokio::join!(
         discover_plugin_mcp_servers_from_manifest(
-            plugin_root.as_path(),
+            PluginFolders { root: plugin_root.as_path(), data: None },
             &manifest.paths,
             /*plugin_policy*/ None,
         ),

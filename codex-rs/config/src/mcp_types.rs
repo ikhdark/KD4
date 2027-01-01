@@ -18,8 +18,9 @@ use crate::RequirementSource;
 pub enum AppToolApproval {
     #[default]
     Auto,
+    /// Older configurations also name it `writes`, which always asked before every call too.
+    #[serde(alias = "writes")]
     Prompt,
-    Writes,
     Approve,
 }
 
@@ -28,7 +29,6 @@ impl AppToolApproval {
         match self {
             Self::Auto => "auto",
             Self::Prompt => "prompt",
-            Self::Writes => "writes",
             Self::Approve => "approve",
         }
     }
@@ -195,6 +195,10 @@ pub struct McpServerConfig {
 #[derive(Deserialize, Clone, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawMcpServerConfig {
+    /// Other clients write the transport. Only `stdio` runs here, so it is checked and not kept.
+    #[serde(default, rename = "type")]
+    #[schemars(skip)]
+    pub transport: Option<String>,
     pub command: Option<String>,
     #[serde(default)]
     pub args: Option<Vec<String>>,
@@ -207,6 +211,10 @@ pub struct RawMcpServerConfig {
     #[serde(default)]
     #[schemars(range(min = 0))]
     pub startup_timeout_sec: Option<f64>,
+    /// The spelling of other clients. `startup_timeout_sec` wins.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub startup_timeout_ms: Option<u64>,
     #[serde(default, with = "option_duration_secs")]
     #[schemars(with = "Option<f64>", range(min = 0))]
     pub tool_timeout_sec: Option<Duration>,
@@ -234,7 +242,15 @@ impl RawMcpServerConfig {
         if let Some(sec) = self.startup_timeout_sec {
             Duration::try_from_secs_f64(sec).map_err(|err| err.to_string())?;
         }
+        self.validate_transport()?;
         self.validate_env_var_sources()
+    }
+
+    fn validate_transport(&self) -> Result<(), String> {
+        match self.transport.as_deref() {
+            None | Some("stdio") => Ok(()),
+            Some(_) => Err("unsupported `type` of MCP server; only `stdio` servers run here".to_string()),
+        }
     }
 
     fn validate_env_var_sources(&self) -> Result<(), String> {
@@ -268,7 +284,9 @@ impl McpServerConfig {
                 "env" => "`env` must map names to strings",
                 "env_vars" => "`env_vars` must be an array of names or name/source objects",
                 "cwd" => "`cwd` must be a valid path string",
+                "type" => "`type` must be a string",
                 "startup_timeout_sec" => "`startup_timeout_sec` must be a number",
+                "startup_timeout_ms" => "`startup_timeout_ms` must be a whole number",
                 "tool_timeout_sec" => "`tool_timeout_sec` must be a nonnegative duration",
                 "enabled" => "`enabled` must be a boolean",
                 "required" => "`required` must be a boolean",
@@ -280,7 +298,7 @@ impl McpServerConfig {
                 "tools" => "invalid `tools` configuration",
                 // Name the common fields of other clients and transports. An
                 // arbitrary unknown key must not appear in a warning.
-                "url" | "type" | "startup_timeout_ms" | "http_headers" | "env_http_headers"
+                "url" | "http_headers" | "env_http_headers"
                 | "auth" | "bearer_token" | "bearer_token_env_var" => {
                     return format!("unsupported `{field}` in stdio MCP server configuration");
                 }
@@ -297,14 +315,17 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
     type Error = String;
 
     fn try_from(raw: RawMcpServerConfig) -> Result<Self, Self::Error> {
+        raw.validate_transport()?;
         raw.validate_env_var_sources()?;
         let RawMcpServerConfig {
+            transport: _,
             command,
             args,
             env,
             env_vars,
             cwd,
             startup_timeout_sec,
+            startup_timeout_ms,
             tool_timeout_sec,
             enabled,
             required,
@@ -319,7 +340,8 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
         let startup_timeout_sec = startup_timeout_sec
             .map(Duration::try_from_secs_f64)
             .transpose()
-            .map_err(|err| format!("invalid `startup_timeout_sec`: {err}"))?;
+            .map_err(|err| format!("invalid `startup_timeout_sec`: {err}"))?
+            .or(startup_timeout_ms.map(Duration::from_millis));
 
         let command = command.ok_or_else(|| "MCP server requires `command`".to_string())?;
         let env_vars = env_vars.unwrap_or_default();

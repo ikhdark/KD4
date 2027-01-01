@@ -83,7 +83,6 @@ pub use fingerprint::version_for_toml;
 pub use fingerprint::version_for_json;
 pub use hook_config::HookEventsToml;
 pub use hook_config::HookHandlerConfig;
-pub use hook_config::HookRunScope;
 pub use hook_config::HookStateToml;
 pub use hook_config::HooksFile;
 pub use hook_config::HooksToml;

@@ -305,9 +305,13 @@ async fn load_plugin(
     };
     loaded_plugin.manifest_name = Some(manifest.display_name().to_string());
     loaded_plugin.manifest_description = manifest.description.clone();
+    let plugin_data_root = store.plugin_data_root(&loaded_plugin_id);
     let mcp = async {
         discover_plugin_mcp_servers_from_manifest(
-            plugin_root.as_path(),
+            codex_mcp::PluginFolders {
+                root: plugin_root.as_path(),
+                data: Some(plugin_data_root.as_path()),
+            },
             manifest_paths,
             Some(&plugin.mcp_servers),
         )

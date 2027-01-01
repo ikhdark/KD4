@@ -319,7 +319,7 @@ impl PluginsManager {
                     hooks_task,
                     discover_plugin_apps_from_manifest(source_path.as_path(), &manifest_paths),
                     discover_plugin_mcp_servers_from_manifest(
-                        source_path.as_path(),
+                        codex_mcp::PluginFolders { root: source_path.as_path(), data: None },
                         &manifest_paths,
                         /*plugin_policy*/ None,
                     ),
