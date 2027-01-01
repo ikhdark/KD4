@@ -216,7 +216,7 @@ pub(crate) fn consolidate_native_tools(
             let cells = direct_only
                 .then(|| CELL_OPERATIONS.iter().find(|(group, ..)| *group == name))
                 .flatten();
-            let in_cells_only = cells.map_or(&[][..], |(.., operations)| operations);
+            let in_cells_only = cells.map_or(&[][..], |(.., operations)| *operations);
             let group = NativeToolGroup::new(identity.clone(), description, &selected, in_cells_only)
                 .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))?;
             let in_cells = cells
