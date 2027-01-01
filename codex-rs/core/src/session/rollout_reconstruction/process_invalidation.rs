@@ -8,7 +8,7 @@ const UNIFIED_EXEC_RESUME_INVALIDATION_END: &str = "</unified_exec_resume_invali
 const PROCESSES_NOT_CARRIED_OVER: &str = concat!(
     "Processes and cells from before this resume or fork cannot be controlled here; do not poll their session IDs. ",
     "Whether they finished is not established beyond their results: they may have taken effect, so check before repeating one. ",
-    "Read a saved result with manage_process/wait (session_id, incarnation), saved output by raw_output_artifact_id. ",
+    "Read a saved result with manage_process/interact (session_id, incarnation), saved output by raw_output_artifact_id. ",
     "Newly returned session IDs are valid. Recorded handles:",
 );
 

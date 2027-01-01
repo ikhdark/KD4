@@ -10,8 +10,6 @@ use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use codex_code_mode::command_outcome::CommandExit;
-
 use super::super::UnifiedExecProcessManager;
 use super::super::head_tail_buffer::RetainedStream;
 use super::UnifiedExecProcess;
@@ -92,15 +90,6 @@ impl ProcessEventFilter {
     pub(crate) const MAX_LITERAL_BYTES: usize = 256;
     // One match per literal, one gap per pipe, one failure and one exit.
     pub(crate) const MAX_EVENTS: usize = Self::MAX_FILTERS + 4;
-
-    pub(crate) fn exit_only(timeout_ms: u64) -> Self {
-        Self {
-            contains: Vec::new(),
-            stream: EventStream::Any,
-            timeout_ms,
-            after: None,
-        }
-    }
 
     pub(crate) fn validate(&self, max_timeout_ms: u64) -> Result<(), String> {
         if self.contains.len() > Self::MAX_FILTERS
@@ -434,29 +423,6 @@ impl UnifiedExecProcess {
 }
 
 impl UnifiedExecProcessManager {
-    /// The verdict of an exited process, without consuming the owner's streams.
-    pub(crate) async fn exit_success(&self, id: u32, incarnation: uuid::Uuid) -> Option<bool> {
-        let store = self.process_store.lock().await;
-        if store.issued_process_incarnation(id) != Some(incarnation) {
-            return None;
-        }
-        if let Some(finished) = store.finished.iter().find(|finished| finished.id == id) {
-            return finished.response.terminal_success();
-        }
-        let entry = store.processes.get(&id)?;
-        let state = entry.process.observed_state();
-        if state.failure_message.is_some() {
-            return Some(false);
-        }
-        // Only the output tells exit 1 of a search or comparison from a failure.
-        let output_decides = state.exit_code == Some(1)
-            && (entry.search_exit_one_is_no_match || entry.search_scope.is_some());
-        if !state.has_exited || state.shutdown.is_some() || output_decides {
-            return None;
-        }
-        CommandExit::classify(state.exit_code.map(i64::from), false, None).success()
-    }
-
     /// `bound` is the latest instant a nested caller can still receive a result.
     pub(crate) async fn filtered_process_events(
         &self,

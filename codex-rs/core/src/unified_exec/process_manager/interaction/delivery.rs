@@ -54,16 +54,20 @@ impl UnifiedExecProcessManager {
         // Prevent first dispatch after cancellation, but keep the existing bounded
         // delivery path once an operation has been polled.
         let mut started = false;
+        let mut input_sent = false;
         let write = poll_stdin_before(Some(deadline), None, async {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return None;
             }
             started = true;
-            Some(if request.close_stdin {
-                process.close_stdin().await
-            } else {
-                process.write(request.input.as_bytes()).await
-            })
+            if !request.input.is_empty() || !request.close_stdin {
+                let written = process.write(request.input.as_bytes()).await;
+                if written.is_err() || !request.close_stdin {
+                    return Some(written);
+                }
+                input_sent = true;
+            }
+            Some(process.close_stdin().await)
         })
         .await
         .flatten();
@@ -75,7 +79,11 @@ impl UnifiedExecProcessManager {
         }
         if request.close_stdin {
             write.ok_or_else(|| UnifiedExecError::CloseStdin {
-                message: PIPE_DRAIN_TIMED_OUT.into(),
+                message: if input_sent || request.input.is_empty() {
+                    PIPE_DRAIN_TIMED_OUT.into()
+                } else {
+                    STDIN_UNCONFIRMED.into()
+                },
             })??;
         } else {
             let write = match write {

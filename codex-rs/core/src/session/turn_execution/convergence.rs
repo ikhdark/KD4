@@ -80,13 +80,6 @@ impl TurnExecutionControl {
             {
                 continue;
             }
-            // Reordering a group or changing its pending siblings isn't progress.
-            for identity in &outcome.settled_process_wait {
-                if self.budget_progress_evidence.insert(format!("process_wait:{identity}")) {
-                    process_progress = true;
-                    self.evidence_fingerprint.take();
-                }
-            }
             if let Some(view) = nested_views.get(&outcome.ordinal) {
                 // A display proves only the visible observation, not that the
                 // acquired file ranges were delivered through this wrapper.
@@ -208,11 +201,9 @@ impl TurnExecutionControl {
                 .iter()
                 .filter(|outcome| !wrappers.contains(&outcome.ordinal))
         };
-        // Keep wait telemetry, but don't exempt settled observations or
-        // failures from the continuation budget.
+        // Keep wait telemetry, but don't exempt failures from the continuation budget.
         let wait_only = wait_calls_only && unwrapped().all(|outcome| {
-            outcome.settled_process_wait.is_empty()
-                && !outcome.is_failure_evidence()
+            !outcome.is_failure_evidence()
                 && (!state.dependency_wait_ordinals.contains(&outcome.ordinal)
                     || (!outcome.owner_wait_terminal && matches!(
                         outcome.kind, SamplingToolOutcomeKind::Success | SamplingToolOutcomeKind::Yielded

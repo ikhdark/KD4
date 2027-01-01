@@ -14,14 +14,6 @@ const RETAINED_RECEIPT_NOTICE: &str =
     "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. End publication is separate from process outcome and output capture. Output is not replayed; use the retained output reference. Do not restart the command.";
 
 impl CommandExecutionLedger {
-    pub(crate) async fn completed_process_result(
-        &self,
-        process_id: u32,
-        incarnation: uuid::Uuid,
-    ) -> Option<serde_json::Value> {
-        self.completed_process_result_with_streams(process_id, incarnation, false).await
-    }
-
     pub(crate) async fn completed_process_result_with_streams(
         &self,
         process_id: u32,

@@ -91,8 +91,7 @@ const EXEC_OUTPUT_DRAINED_DESCRIPTION: &str =
 const EXEC_OUTPUT_SUCCESS_DESCRIPTION: &str = concat!(
     "Terminal command outcome when known, including ordinary and recovered receipts. ",
     "Absent or null means unresolved, not failure or success. ",
-    "A confirmed search miss can succeed with exit 1. ",
-    "Require exit_code 0 for a passing build."
+    "A confirmed search miss can succeed with exit 1, a build or check only with exit 0."
 );
 const EXEC_OUTPUT_TERMINAL_FACTS_AVAILABLE_DESCRIPTION: &str =
     "Whether a recovered terminal receipt retains outcome details beyond its exit code.";

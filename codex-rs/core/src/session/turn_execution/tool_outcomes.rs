@@ -14,7 +14,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::tools::context::CheckFailure;
-use crate::unified_exec::process_inventory::ProcessWaitStatus;
 
 use super::AuthoritativeWaitDisposition;
 use codex_tools::ToolName;
@@ -79,17 +78,6 @@ impl SamplingToolOutcome {
                 .is_some_and(|signal| signal["command_log_capture_incomplete"] == true),
             process_observation_progress: signal
                 .is_some_and(|signal| signal["process_observation_progress"] == true),
-            settled_process_wait: signal
-                .and_then(|signal| signal.get("settled_process_wait"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|row| {
-                    row["status"].as_str().and_then(ProcessWaitStatus::from_wire)
-                        .is_some_and(ProcessWaitStatus::is_settled)
-                })
-                .filter_map(serialized_evidence_identity)
-                .collect(),
             background_process_id: signal
                 .and_then(|signal| signal["background_process_id"].as_u64()),
             observed_process_id: signal.and_then(|signal| signal["observed_process_id"].as_u64()),
@@ -112,13 +100,7 @@ impl SamplingToolOutcome {
     }
 
     pub(super) fn observation_identity(&self) -> Option<String> {
-        if self.settled_process_wait.is_empty() {
-            self.source_evidence.as_ref().and_then(value_evidence_identity)
-        } else {
-            // The action binds the requested handles. Only actual observations
-            // contribute evidence; neither elapsed time nor pending siblings do.
-            serialized_evidence_identity(&self.settled_process_wait)
-        }
+        self.source_evidence.as_ref().and_then(value_evidence_identity)
     }
 
     pub(super) fn is_failure_evidence(&self) -> bool {
@@ -401,8 +383,6 @@ pub(super) struct SamplingToolOutcome {
     pub(super) check_failure: Option<CheckFailure>,
     pub(super) command_log_capture_incomplete: bool,
     pub(super) process_observation_progress: bool,
-    /// Per-handle observations from a settled group, never proof of collection.
-    pub(super) settled_process_wait: Vec<String>,
     pub(super) background_process_id: Option<u64>,
     pub(super) observed_process_id: Option<u64>,
     pub(super) collected_command_passed: Option<bool>,

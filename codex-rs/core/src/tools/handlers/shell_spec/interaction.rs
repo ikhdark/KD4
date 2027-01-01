@@ -31,7 +31,7 @@ const INTERACTION_EVENT_AFTER_DESCRIPTION: &str =
 const INTERACTION_TERMINATE_DESCRIPTION: &str =
     "True requests cancellation through the owner before collecting final output. Requires empty chars and session_capabilities.cancellation=true. Report owner shutdown, root exit and descendant cleanup separately. Neither shutdown_confirmed nor root exit alone proves descendant cleanup. A matched requested root's environment_receipt.roots[].descendant_cleanup_observation=contained_windows_job_empty confirms that no processes remained in its contained job; if absent, report descendant cleanup as unknown. Uncertain shutdown retains the original handle and diagnostics for recovery, not a replacement launch.";
 const INTERACTION_CLOSE_STDIN_DESCRIPTION: &str =
-    "True closes piped stdin after previously accepted input, delivering real EOF. Idempotent; later writes fail. Requires empty chars and session_capabilities.close_stdin=true. Cannot combine with terminate, status_only, event_filter or wait_for_output=true. Terminal Ctrl-D is not pipe EOF.";
+    "True closes piped stdin after previously accepted input, delivering real EOF. Idempotent; later writes fail. With chars, they are written first. Cannot combine with terminate, status_only, event_filter or wait_for_output=true. Terminal Ctrl-D is not pipe EOF.";
 const INTERACTION_INCARNATION_DESCRIPTION: &str =
     "Exact creation identity from the originating session_capabilities.incarnation. Required with session_id for polling, input, and termination; a session_id alone is rejected.";
 const INTERACTION_ACKNOWLEDGE_ONLY_DESCRIPTION: &str =
@@ -81,9 +81,8 @@ fn write_stdin_description() -> String {
     format!(
         "Writes characters to an existing unified exec session and returns recent output. \
          Use only a session_id returned by exec_command. \
-         Inspect session_capabilities first: send characters only with stdin=true, Ctrl-C by sending `chars: \"\\u0003\"` only when session_capabilities.interrupt=true, and empty input to poll with polling=true. \
-         `interrupt` is a returned capability, not an input parameter. \
-         Use terminate=true with empty chars to stop a process when session_capabilities.cancellation=true, including non-PTY Windows sessions. \
+         `chars: \"\\u0003\"` is Ctrl-C for a terminal, and empty chars poll. What the session cannot take is refused and changes nothing. \
+         terminate=true with empty chars stops a process, including non-PTY Windows sessions. \
          Stop when no session_id is returned. \
          Poll again only for an identified pending transition; {DO_NOT_RESTART}"
     )
@@ -101,7 +100,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         ),
         (
             "status_only".to_string(),
-            JsonSchema::switch(SwitchNeed::Question, Some(INTERACTION_STATUS_ONLY_DESCRIPTION.into())),
+            JsonSchema::switch(SwitchNeed::HostSet, Some(INTERACTION_STATUS_ONLY_DESCRIPTION.into())),
         ),
         (
             "event_filter".to_string(),
