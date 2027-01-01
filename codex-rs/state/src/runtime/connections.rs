@@ -1,12 +1,18 @@
 //! Owns opening a SQLite pool with its settings, startup retry, migration.
 
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context as _;
 use log::LevelFilter;
 use sqlx::ConnectOptions;
+use sqlx::SqliteConnection;
 use sqlx::SqlitePool;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -68,6 +74,81 @@ async fn wait_for_sqlite_startup_retry(started: Instant) -> bool {
     Instant::now() < deadline
 }
 
+/// Prepares a new connection before the pool uses it.
+pub(super) type ConnectionSetup<'c> = Pin<Box<dyn Future<Output = sqlx::Result<()>> + Send + 'c>>;
+
+/// How long the pool looks for write access while another program holds the file. Enough for a
+/// virus scanner. Startup opens several pools within one time limit, so it cannot wait for a backup.
+const WRITE_ACCESS_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether SQLite opened one of the files of this connection for reading only.
+async fn is_read_only(connection: &mut SqliteConnection) -> sqlx::Result<bool> {
+    let mut locked = connection.lock_handle().await?;
+    let handle = locked.as_raw_handle().as_ptr();
+    for index in 0.. {
+        // SAFETY: the guard keeps its worker from using or closing the handle, and SQLite
+        // owns the name, which stays valid while no database is attached or detached.
+        let read_only = unsafe {
+            let name = libsqlite3_sys::sqlite3_db_name(handle, index);
+            if name.is_null() {
+                break;
+            }
+            libsqlite3_sys::sqlite3_db_readonly(handle, name) == 1
+        };
+        if read_only {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Options for the pool of a database that this process writes. `setup` prepares each connection.
+///
+/// While another program shares the file for reading only, SQLite on Windows opens it read-only
+/// and reports no error. That connection refuses every write for as long as it lives, also once
+/// the file is free. So it counts as busy, and the pool opens another one. If write access does
+/// not come, the connection is lent once: reading works, a write reports SQLite's own reason,
+/// and the next use tries again.
+pub(super) fn writer_pool_options_with<F>(setup: F) -> SqlitePoolOptions
+where
+    F: for<'c> Fn(&'c mut SqliteConnection) -> ConnectionSetup<'c> + Send + Sync + 'static,
+{
+    let setup = Arc::new(setup);
+    let refused_since = Arc::new(Mutex::new(None::<Instant>));
+    let lent_read_only = Arc::new(AtomicBool::new(false));
+    let lent = Arc::clone(&lent_read_only);
+    SqlitePoolOptions::new()
+        .after_connect(move |connection, _| {
+            let setup = Arc::clone(&setup);
+            let refused_since = Arc::clone(&refused_since);
+            let lent_read_only = Arc::clone(&lent_read_only);
+            Box::pin(async move {
+                setup(&mut *connection).await?;
+                let read_only = is_read_only(connection).await?;
+                let mut since = refused_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !read_only {
+                    *since = None;
+                    return Ok(());
+                }
+                if since.get_or_insert_with(Instant::now).elapsed() < WRITE_ACCESS_WAIT {
+                    let busy = std::io::Error::new(std::io::ErrorKind::ResourceBusy, "no write access to the database");
+                    return Err(sqlx::Error::Io(busy));
+                }
+                lent_read_only.store(true, Ordering::Release);
+                Ok(())
+            })
+        })
+        .after_release(move |connection, _| {
+            let lent = lent.load(Ordering::Acquire);
+            // Asking costs a round trip to the connection's thread, so ask only when it can matter.
+            Box::pin(async move { Ok(!lent || !is_read_only(connection).await?) })
+        })
+}
+
+pub(super) fn writer_pool_options() -> SqlitePoolOptions {
+    writer_pool_options_with(|_| Box::pin(async { Ok(()) }))
+}
+
 /// Connect a SQLite pool using the shared bounded retry for startup PRAGMA contention.
 pub async fn connect_sqlite_pool_with_retry(
     options: SqliteConnectOptions,
@@ -77,7 +158,7 @@ pub async fn connect_sqlite_pool_with_retry(
     // Initial WAL/auto-vacuum pragmas can report SQLITE_BUSY before SQLite's
     // busy handler takes effect when another process creates the same database.
     loop {
-        let result = SqlitePoolOptions::new()
+        let result = writer_pool_options()
             .max_connections(max_connections)
             // An idle connection's worker is an in-process thread that the
             // on-release ping already found alive with an empty command queue,

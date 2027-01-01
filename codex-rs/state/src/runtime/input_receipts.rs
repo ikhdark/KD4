@@ -53,7 +53,7 @@ impl StateRuntime {
             // mode. Use it only on the dedicated writer for this same database.
             let options = self.pool.connect_options().as_ref().clone()
                 .synchronous(sqlx::sqlite::SqliteSynchronous::Extra);
-            let connected = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            let connected = super::connections::writer_pool_options().max_connections(1)
                 .connect_with(options).await?;
             Ok::<_, anyhow::Error>(Some(connected))
         }).await?;
