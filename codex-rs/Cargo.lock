@@ -1174,6 +1174,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-code-graph"
+version = "0.0.0"
+dependencies = [
+ "codex-tool-artifacts",
+ "dunce",
+ "ignore",
+ "memchr",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "toml",
+ "tree-sitter",
+]
+
+[[package]]
 name = "codex-code-mode"
 version = "0.0.0"
 dependencies = [
@@ -1386,6 +1401,7 @@ dependencies = [
  "codex-app-server-protocol-types",
  "codex-apply-patch",
  "codex-async-utils",
+ "codex-code-graph",
  "codex-code-mode",
  "codex-command-analysis",
  "codex-config",

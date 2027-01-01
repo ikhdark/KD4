@@ -16,8 +16,12 @@ mod private_index;
 mod revision;
 mod snapshots;
 mod status;
+mod working_changes;
 mod working_file;
 mod workspace_metadata;
+pub use working_changes::ChangedFile;
+pub use working_changes::WorkingChanges;
+pub use working_changes::working_changes;
 pub use workspace_metadata::GitWorkspaceMetadata;
 
 /// Platform null device used to keep internal Git commands from invoking hooks.

@@ -18,6 +18,7 @@ members = [
     "features",
     "install-context",
     "codex-backend-openapi-models",
+    "code-graph",
     "code-mode",
     "code-mode-host",
     "code-mode-protocol",
@@ -118,6 +119,7 @@ codex-backend-client = { path = "backend-client" }
 codex-backend-openapi-models = { path = "codex-backend-openapi-models" }
 codex-chatgpt = { path = "chatgpt" }
 codex-cloud-config = { path = "cloud-config" }
+codex-code-graph = { path = "code-graph" }
 codex-code-mode = { path = "code-mode" }
 codex-command-analysis = { path = "command-analysis" }
 codex-code-mode-protocol = { path = "code-mode-protocol" }

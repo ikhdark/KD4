@@ -62,6 +62,21 @@ const GROUPS: &[Group] = &[
         ],
     ),
     (
+        "inspect_code",
+        "Ask about symbols of the checkout: declarations and uses, outlines, call paths, change impact, value flow, dependencies, unused code and what a run executed.",
+        TypedToolClass::ReadSearch,
+        &[
+            ("usages", "code_usages"),
+            ("outline", "code_outline"),
+            ("paths", "code_paths"),
+            ("impact", "code_impact"),
+            ("flow", "code_flow"),
+            ("dependencies", "code_dependencies"),
+            ("unused", "code_unused"),
+            ("runs", "code_runs"),
+        ],
+    ),
+    (
         "inspect_git",
         "Inspect Git line history and compare tracked changes in the index, working tree or revisions.",
         TypedToolClass::ReadSearch,

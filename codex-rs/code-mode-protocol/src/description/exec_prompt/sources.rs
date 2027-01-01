@@ -13,7 +13,7 @@ pub(super) const READS: &str = concat!(
     "Use [file,start,end] or [file,pattern] by index or row path. ",
     "Store full rows for later decisions; a store key can replace rows. Do not reprint spans already shown. ",
     "For literal hits with context use `source_batch(rows).find(literals,context)` on full rows. ",
-    "For lexical change-impact candidates use `source_batch(rows).impact(identifier)`; check unexamined paths and omitted sites. ",
+    "Where the code graph does not reach (other languages, old revisions), `source_batch(rows).impact(identifier)` gives lexical change-impact candidates; check unexamined paths and omitted sites. ",
     "More: `/workflows/source_evidence`.",
 );
 

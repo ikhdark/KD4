@@ -28,6 +28,7 @@ codex-app-server-protocol-projection = { workspace = true }
 codex-app-server-protocol-types = { workspace = true }
 codex-apply-patch = { workspace = true }
 codex-async-utils = { workspace = true }
+codex-code-graph = { workspace = true }
 codex-code-mode = { workspace = true }
 codex-command-analysis = { workspace = true }
 codex-context-fragments = { workspace = true }

@@ -180,6 +180,21 @@ pub struct DiffRequest {
 }
 
 impl DiffRequest {
+    /// Only the changed paths, as many as one capture holds. `base` is compared with `HEAD`.
+    pub(crate) fn listing(comparison: DiffComparison, base: Option<String>) -> Self {
+        Self {
+            comparison,
+            use_merge_base: false,
+            select_after_renames: false,
+            head: base.is_some().then(|| "HEAD".to_owned()),
+            base,
+            paths: Vec::new(),
+            max_patch_bytes: Some(0),
+            max_files: Some(MAX_INSPECTION_ENTRIES),
+            source_ranges: None,
+        }
+    }
+
     pub fn patch_limit(&self) -> usize {
         self.max_patch_bytes.unwrap_or(if self.source_ranges.is_some() {
             0

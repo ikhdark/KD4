@@ -22,6 +22,7 @@ use crate::tools::sandboxing::ToolError;
 
 use crate::tools::handlers::workspace;
 use crate::tools::handlers::apply_patch::literal_review::javascript_literal_note;
+use crate::tools::handlers::code_graph::stale_use_diagnostics;
 
 const PATCH_CANCELLATION_IS_NOT_ROLLBACK: &str =
     "Patch operation was cancelled; cancellation is not rollback.";
@@ -227,6 +228,14 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 }
                 output.diagnostics.extend(reedit);
                 output.diagnostics.extend(merged_edits);
+                // Every effect is settled, so other patches need not wait for a hint.
+                drop(req.workspace_lease);
+                let stale = tokio::select! {
+                    biased;
+                    () = req.cancellation_token.cancelled() => Vec::new(),
+                    stale = stale_use_diagnostics(receipt_delta) => stale,
+                };
+                output.diagnostics.extend(stale);
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {

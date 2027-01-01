@@ -4,6 +4,8 @@ use crate::agent::task_capabilities::TypedToolClass;
 use crate::session::turn_context::TurnContext;
 use crate::tools::handlers::ApplyPatchHandler;
 use crate::tools::handlers::ChecksumFileHandler;
+use crate::tools::handlers::CodeGraphHandler;
+use crate::tools::handlers::code_graph::Operation;
 use crate::tools::handlers::DynamicToolHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
@@ -172,6 +174,13 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         if crate::tools::handlers::FileSearchHandler::bundled_rg().is_ok() {
             planned_tools.add_with_authorization_class(
                 crate::tools::handlers::FileSearchHandler,
+                TypedToolClass::ReadSearch,
+            );
+        }
+        for operation in Operation::ALL {
+            planned_tools.add_with_exposure_and_authorization_class(
+                CodeGraphHandler(operation),
+                searchable,
                 TypedToolClass::ReadSearch,
             );
         }

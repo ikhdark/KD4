@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::language::source_language;
 
-pub(super) fn parse_source(path: &str, source: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
+pub fn parse_source(path: &str, source: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
     parse_observed(path, source, deadline, None)
 }
 

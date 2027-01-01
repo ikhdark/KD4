@@ -9,8 +9,8 @@ pub(super) fn has_extension(path: &str, extension: &str) -> bool {
         .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceKind {
     Rust,
     Python,
     PowerShell,
@@ -20,16 +20,16 @@ pub(super) enum SourceKind {
 }
 
 impl SourceKind {
-    pub(super) fn is_typescript(self) -> bool {
+    pub fn is_typescript(self) -> bool {
         matches!(self, Self::TypeScript | Self::Tsx)
     }
 
-    pub(super) fn is_javascript(self) -> bool {
+    pub fn is_javascript(self) -> bool {
         self.is_typescript() || self == Self::JavaScript
     }
 }
 
-pub(super) fn source_kind(path: &str) -> Option<SourceKind> {
+pub fn source_kind(path: &str) -> Option<SourceKind> {
     use StructuralExtension as Ext;
 
     let (_, suffix) = path.rsplit_once('.')?;

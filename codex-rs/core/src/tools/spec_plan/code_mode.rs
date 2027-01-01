@@ -30,6 +30,19 @@ const NATIVE_GIT_DIFF: &str = concat!(
     "- For tracked changes use `inspect_git` operation `diff` with `comparison`: `unstaged`, `staged` or `revisions` (base and head). ",
     "Optional paths are repository-relative. Check files_truncated and patch_truncated on the result, not on file records.",
 );
+/// Most recorded searches look for one identifier, so this stands where the model picks a search.
+const NATIVE_CODE_GRAPH: &str = concat!(
+    "- For an identifier, ask the code graph before searching text: ",
+    r#"`await tools.inspect_code({operation:"usages", arguments:{symbols:["Store::open","retry_limit"], callers_depth:3}})`. "#,
+    "One call returns each declaration with its members, every use by file, role and enclosing symbol, implementations, and the callers above them, from the live working tree (Rust, TypeScript, JavaScript, Python, PowerShell). ",
+    "Check not_found, the omitted counts and scope.complete. Other operations: ",
+    "`outline` {paths} lists what files or folders declare, {query} finds code by what it does; ",
+    "`impact` {} shows what your current change reaches and uses it broke, {symbols} what a planned one would; ",
+    "`paths` {to, from?} how execution gets there; ",
+    "`flow` {path, line, variable?, direction} where a value comes from or goes, across calls; ",
+    "`dependencies`, `unused`, and `runs` for coverage and stack traces. ",
+    r#"Contracts: resolve_tool("inspect_code",{operation}). Use search_files for text, strings, comments and other languages."#,
+);
 const COMMAND_LINE_HISTORY: &str = concat!(
     "- For line history, use `git log -L <start>,<end>:<path>`. ",
     "Use line numbers at the starting commit, not local edits; repeat -L for additional ranges.",
@@ -80,6 +93,7 @@ fn build_code_mode_executors(
     let mut has_nested_file_search = false;
     let mut has_line_history = false;
     let mut has_git_diff = false;
+    let mut has_code_graph = false;
     let mut lazy_builtin_tool_names = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
@@ -117,6 +131,9 @@ fn build_code_mode_executors(
             let routes = executor.runtime().operation_routes();
             has_nested_list_files |= routes.contains_key("list");
             has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
+        }
+        if native_name == Some("inspect_code") {
+            has_code_graph |= executor.runtime().operation_routes().contains_key("usages");
         }
         if native_name == Some("inspect_git") {
             let routes = executor.runtime().operation_routes();
@@ -181,6 +198,9 @@ fn build_code_mode_executors(
         } else {
             LIST_FILES.to_owned()
         });
+    }
+    if has_code_graph {
+        eager_nested_tool_descriptions.push(NATIVE_CODE_GRAPH.to_owned());
     }
     // Derive availability from the same admitted group used by resolve_tool,
     // not installation layout, PATH or a sibling inspect_files operation.

@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
+use crate::tools::handlers::code_graph::STALE_USES;
 use crate::turn_diff_tracker::ProposedEndpoint;
 
 // A cell can print only selected fields of a successful patch. Keep structural
@@ -14,7 +15,7 @@ pub(super) fn patch_review_notice(result: &JsonValue) -> Option<String> {
     let mut remaining = 2048;
     for row in diagnostics {
         let forwarded = match row["kind"].as_str() {
-            Some("syntax_regression" | "javascript_fragment_syntax" | "conflict_marker") => true,
+            Some("syntax_regression" | "javascript_fragment_syntax" | "conflict_marker" | STALE_USES) => true,
             // A bounded scan needs no action; an endpoint that failed its readback does.
             Some(crate::tools::source_path_repair::COVERAGE_INCOMPLETE) => row.get("after_commit").is_some(),
             _ => false,
