@@ -1,10 +1,19 @@
 //! Owns when exit code one means a normal negative answer.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 
 use codex_shell_command::git::GlobalOption;
 use codex_shell_command::launch::CommandClass;
+use codex_shell_command::launch::Declarations;
 use codex_shell_command::launch::FoundCommand;
+use codex_shell_command::launch::argv_contents;
+use codex_shell_command::launch::is_shell;
+use codex_shell_command::launch::powershell_commands;
+use codex_shell_command::launch::program_name;
+use codex_shell_command::powershell::unshadowed_native_executable;
+use codex_utils_pty::StartedProgram;
 
 use crate::command_mutation::git_argv_only_observes;
 use crate::command_syntax::rg_argv_commands;
@@ -57,24 +66,29 @@ const ROW_CMDLETS: &[&str] = &[
     "where-object", "where", "?", "foreach-object", "%", "select-string", "sls", "out-string",
 ];
 
-/// Commands that only read, shape, print or move data, and say on stderr when they cannot. None
-/// starts a program that its arguments name, and none gives a verdict through its exit code alone.
-const DATA_COMMANDS: &[&str] = &[
-    "add-content", "compare-object", "convertfrom-csv", "convertfrom-json", "convertto-csv", "convertto-json",
-    "copy-item", "export-csv", "format-hex", "format-list", "format-table", "format-wide", "get-acl", "get-childitem",
+/// Commands that only read, shape or print data, and say on stderr when they cannot. None starts a
+/// program that its arguments name, and none gives a verdict through its exit code alone.
+const READERS: &[&str] = &[
+    "compare-object", "convertfrom-csv", "convertfrom-json", "convertto-csv", "convertto-json",
+    "format-hex", "format-list", "format-table", "format-wide", "get-acl", "get-childitem",
     "get-ciminstance", "get-command", "get-content", "get-date", "get-filehash", "get-item", "get-itemproperty",
     "get-location", "get-member", "get-nettcpconnection", "get-process", "get-psdrive", "get-service", "get-unique",
-    "get-variable", "get-winevent", "group-object", "import-csv", "join-path", "move-item", "new-item", "out-file",
-    "out-host", "out-null", "remove-item", "rename-item", "resolve-path", "set-content",
-    "split-path", "start-sleep", "tee-object", "test-path", "write-host", "write-output",
-    "cat", "copy", "cp", "del", "dir", "echo", "findstr", "fl", "foreach", "ft", "gc", "gci", "gi", "gp", "gps",
-    "grep", "group", "head", "ls", "md", "mkdir", "move", "mv", "ps", "pwd", "rg", "ri", "rm", "sleep", "tail",
-    "tee", "type", "wc", "write",
+    "get-variable", "get-winevent", "group-object", "import-csv", "join-path",
+    "out-host", "out-null", "resolve-path", "split-path", "start-sleep", "test-path", "write-host", "write-output",
+    "cat", "dir", "echo", "findstr", "fl", "foreach", "ft", "gc", "gci", "gi", "gp", "gps",
+    "grep", "group", "head", "ls", "ps", "pwd", "rg", "sleep", "tail", "type", "wc", "write",
 ];
 
-/// Whether nothing of a command is left open when a later search decides the exit code. Anything
-/// that is not known to work on data alone may be a check or a build, whose failure would be lost.
-fn leaves_no_verdict(found: &FoundCommand) -> bool {
+/// The same for commands that write, move or remove data. What they could not do is a failure, so
+/// they must not hide it.
+const WRITERS: &[&str] = &[
+    "add-content", "copy-item", "export-csv", "move-item", "new-item", "out-file", "remove-item", "rename-item",
+    "set-content", "tee-object", "copy", "cp", "del", "md", "mkdir", "move", "mv", "ri", "rm", "tee",
+];
+
+/// Whether the text alone shows that nothing of a command is left open when a later search decides the
+/// exit code. Anything that is not known to work on data alone may be a check or a build.
+fn only_reads(found: &FoundCommand) -> bool {
     const GIT_VERDICTS: &[&str] = &["--exit-code", "--no-index", "--quiet"];
     let Some(program) = found.argv.first().map(|program| program.to_ascii_lowercase()) else { return false };
     // A name with a path can be a program of the project.
@@ -83,21 +97,49 @@ fn leaves_no_verdict(found: &FoundCommand) -> bool {
         && match name {
             "git" => git_argv_only_observes(&found.argv)
                 && !found.argv.iter().any(|arg| GIT_VERDICTS.contains(&arg.as_str())),
-            _ => DATA_COMMANDS.contains(&name) || ROW_CMDLETS.contains(&name),
+            _ => READERS.contains(&name) || ROW_CMDLETS.contains(&name),
         }
 }
 
-/// Whether exit code 1 of an owned PowerShell script is the answer of the search that ends it, and
-/// `contents`, all that the script starts, leaves no other verdict open. That holds only for a
-/// launch that reports the code of its last native command, with empty stderr and closed stdin.
-pub fn script_ends_with_rg_search(command: &[String], contents: &[FoundCommand]) -> bool {
-    if !contents.iter().all(leaves_no_verdict) {
+fn is_writer(name: &str) -> bool {
+    WRITERS.iter().any(|writer| name.eq_ignore_ascii_case(writer))
+}
+
+/// Whether the exit code of this program can hide a failure of what it was told to run. That of a
+/// shell is the code of its last command, so the others in its text must only read.
+fn hides_a_verdict(found: &FoundCommand) -> bool {
+    /// They pass their text to a shell that nobody observes.
+    const OUTSIDE: &[&str] = &["ssh", "wsl"];
+    let Some((program, args)) = found.argv.split_first() else { return true };
+    if !found.argv.iter().any(|word| is_shell(word)) && !OUTSIDE.contains(&program_name(program).as_str()) {
         return false;
     }
-    let Some(pipeline) = codex_shell_command::powershell::exit_deciding_powershell_pipeline(command) else {
-        return false;
-    };
-    pipeline.into_iter().enumerate().all(|(index, words)| {
+    // A word that the outer script computes stands here in its source form.
+    let is_computed = args.iter().any(|word| word.contains(['$', '`', '(', '@', '{', ',']));
+    let commands = argv_contents(&found.argv, &Declarations::default).commands;
+    let is_exit = |inner: &FoundCommand| inner.argv.first().is_some_and(|name| name.eq_ignore_ascii_case("exit"));
+    is_computed || commands.is_empty() || !commands.iter().all(|inner| is_exit(inner) || only_reads(inner))
+}
+
+/// A PowerShell script that a search ends. Its exit code 1 is the answer of that search once the
+/// programs of the script have shown that nothing before it failed.
+#[derive(Clone, Debug)]
+pub struct ScriptSearch {
+    /// The program of each command whose failure only its own exit code can show.
+    unproven: Vec<PathBuf>,
+}
+
+/// The script of an owned launch in `cwd`, if a search ends it and everything else in it can show
+/// whether it failed. That holds only for a launch that reports the code of its last native command,
+/// with empty stderr and closed stdin.
+pub fn script_ending_with_rg_search(
+    command: &[String], cwd: &Path, environment: &HashMap<String, String>,
+) -> Option<ScriptSearch> {
+    let last = codex_shell_command::powershell::exit_deciding_powershell_pipeline(command)?;
+    if last.silenced.iter().any(|name| is_writer(name)) {
+        return None;
+    }
+    let is_search = last.commands.into_iter().enumerate().all(|(index, words)| {
         let is_row_cmdlet = words.first().and_then(Option::as_deref).is_some_and(|name| {
             ROW_CMDLETS.iter().any(|cmdlet| name.eq_ignore_ascii_case(cmdlet))
         });
@@ -112,24 +154,58 @@ pub fn script_ends_with_rg_search(command: &[String], contents: &[FoundCommand])
             && !roles.hides_errors
             && !roles.has_path_list
             && (index > 0 || !roles.uses_stdin)
-    })
+    });
+    let (_, script) = codex_shell_command::powershell::extract_powershell_command(command).filter(|_| is_search)?;
+    // As they stand in the script: what a wrapper or a recipe starts says nothing about itself.
+    let commands = powershell_commands(script);
+    let is_harmless = |found: &FoundCommand| {
+        only_reads(found) || found.class == CommandClass::Utility && found.argv.first().is_some_and(|name| is_writer(name))
+    };
+    let unproven = commands.iter().filter(|found| !is_harmless(found))
+        .map(|found| {
+            let name = found.argv.first().filter(|_| !hides_a_verdict(found))?;
+            unshadowed_native_executable(name, &found.place.directory(cwd), environment)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if commands.is_empty() || !unproven.is_empty() && changes_program_search(script) {
+        return None;
+    }
+    Some(ScriptSearch { unproven })
 }
 
-/// Whether the programs of a script, in the order of their start, all did their work and the last one is a
-/// search that found nothing. PowerShell stops a program with -1 once its reader has enough lines.
-pub fn only_searches_missed<'a>(programs: impl IntoIterator<Item = (&'a Path, Option<i32>)>) -> bool {
-    let mut last_missed = false;
-    for (image, exit) in programs {
-        let name = image.file_name().unwrap_or_default().to_string_lossy();
-        if name.eq_ignore_ascii_case(CONSOLE_HOST) {
-            continue;
+/// After that a name can stand for another program, or for a script.
+fn changes_program_search(script: &str) -> bool {
+    script.to_ascii_lowercase().replace(['\\', '/'], "").contains("env:path")
+}
+
+impl ScriptSearch {
+    /// Whether all programs of the script did their work and the last one is a search that found nothing.
+    /// `programs` is everything that the launch started, in that order.
+    pub fn found_nothing(&self, programs: &[StartedProgram]) -> bool {
+        let Some((shell, programs)) = programs.split_first() else { return false };
+        let mut last_missed = false;
+        for program in programs {
+            let name = program.details.image.file_name().unwrap_or_default().to_string_lossy();
+            if name.eq_ignore_ascii_case(CONSOLE_HOST) {
+                continue;
+            }
+            let exit = program.end.map(|(_, code)| code);
+            last_missed = exit == Some(1) && name.eq_ignore_ascii_case(SEARCH_IMAGE);
+            // PowerShell stops a program that it started with -1 once its reader has enough lines.
+            let was_stopped = exit == Some(-1) && program.details.parent == shell.details.id;
+            if !last_missed && !was_stopped && exit != Some(0) {
+                return false;
+            }
         }
-        last_missed = exit == Some(1) && name.eq_ignore_ascii_case(SEARCH_IMAGE);
-        if !last_missed && !matches!(exit, Some(0 | -1)) {
-            return false;
-        }
+        last_missed && self.unproven.iter().all(|file| {
+            let starts = programs.iter().filter(|program| {
+                program.details.image.as_os_str().eq_ignore_ascii_case(dunce::simplified(file).as_os_str())
+            });
+            let commands = self.unproven.iter().filter(|other| *other == file).count();
+            starts.clone().all(|program| program.end.is_some_and(|(_, code)| code == 0))
+                && starts.filter(|program| program.details.parent == shell.details.id).count() >= commands
+        })
     }
-    last_missed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

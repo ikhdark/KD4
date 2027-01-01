@@ -38,6 +38,10 @@ impl CommandSearchSnapshot {
         Self { bytes, metadata, checkpoints: OnceLock::new() }
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub(crate) fn select_cancellable(
         &self,
         selector: ToolOutputSelector,

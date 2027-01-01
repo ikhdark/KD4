@@ -17,6 +17,7 @@ use crate::AppliedPatchFileChange;
 use crate::AppliedPatchWriteReceipt;
 use crate::manifest;
 use crate::preflight::endpoints;
+use crate::preflight::endpoints::Target;
 
 fn retained_original_object(path: impl std::fmt::Display, retained_path: impl std::fmt::Display) -> String {
     format!("original object for {path} retained at {retained_path}; do not overwrite competing edits")
@@ -161,11 +162,14 @@ pub(super) async fn rollback_committed_changes(
             errors.push(format!("rollback publication identity unavailable for {path}"));
             continue;
         }
+        // Keep the requested spelling for the manifest, but restore the exact
+        // opened name, even for a deleted leaf or a retargeted final symlink.
+        let target = Target { path, on_disk: &endpoint };
         let retained = retained_deletions.get(path).and_then(|files| files.last());
         let restored = if retained.is_some() || matches!(applied.change, AppliedPatchFileChange::Delete { .. }) {
             if let Some((file, _)) = retained {
                 conditional_mutation_with_retention(
-                    fs, path, expected, original.map(|content| content.as_bytes().to_vec()),
+                    fs, target, expected, original.map(|content| content.as_bytes().to_vec()),
                     FileMutationRetention::GuardedRollback { endpoint: endpoint.clone(), object, original: Some(file.clone()) },
                     &mut delta.exact, &mut delta.manifest,
                 ).await.map(|(receipt, _)| receipt)
@@ -176,7 +180,7 @@ pub(super) async fn rollback_committed_changes(
             }
         } else {
             conditional_mutation_with_retention(
-                fs, path, expected, original.map(|content| content.as_bytes().to_vec()),
+                fs, target, expected, original.map(|content| content.as_bytes().to_vec()),
                 FileMutationRetention::GuardedRollback { endpoint: endpoint.clone(), object, original: None },
                 &mut delta.exact, &mut delta.manifest,
             ).await.map(|(receipt, _)| receipt)
@@ -218,14 +222,15 @@ pub(super) async fn rollback_committed_changes(
 
 pub(super) async fn retain_deletion(
     fs: &dyn ExecutorFileSystem,
-    path: &PathUri,
+    target: Target<'_>,
     content: &str,
     retention: FileMutationRetention,
     delta: &mut AppliedPatchDelta,
     retained_deletions: &mut RetainedDeletions,
 ) -> anyhow::Result<()> {
+    let path = target.path;
     let (_, file) = conditional_mutation_with_retention(
-        fs, path, Some(content), None, retention, &mut delta.exact, &mut delta.manifest,
+        fs, target, Some(content), None, retention, &mut delta.exact, &mut delta.manifest,
     ).await?;
     let Some(file) = file else {
         delta.exact = false;
@@ -285,16 +290,17 @@ pub(super) fn write_context(path: &PathUri) -> String {
 
 pub(super) async fn write_file_with_missing_parent_retry(
     fs: &dyn ExecutorFileSystem,
-    path: &PathUri,
+    target: Target<'_>,
     expected: Option<&str>,
     contents: Vec<u8>,
     retention: codex_exec_server::FileMutationRetention,
     state: PatchWriteState<'_>,
 ) -> anyhow::Result<Option<AppliedPatchWriteReceipt>> {
+    let path = target.path;
     let PatchWriteState { delta, retained_deletions, created_parents } = state;
     let AppliedPatchDelta { exact, manifest, .. } = delta;
     let first = conditional_mutation_with_retention(
-        fs, path, expected, Some(contents.clone()), retention.clone(), exact, manifest,
+        fs, target, expected, Some(contents.clone()), retention.clone(), exact, manifest,
     ).await;
     let result = match first {
         Err(err)
@@ -302,7 +308,7 @@ pub(super) async fn write_file_with_missing_parent_retry(
                 .downcast_ref::<io::Error>()
                 .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
         {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = target.on_disk.parent() {
                 let lease = fs.create_patch_parents(&parent).await.map_err(|error| {
                     if matches!(retention, codex_exec_server::FileMutationRetention::GuardedPublish(_))
                         && codex_exec_server::is_guarded_path_mismatch(&error)
@@ -323,7 +329,7 @@ pub(super) async fn write_file_with_missing_parent_retry(
                     created_parents.leases.push((parent, lease));
                 }
             }
-            conditional_mutation_with_retention(fs, path, expected, Some(contents), retention, exact, manifest)
+            conditional_mutation_with_retention(fs, target, expected, Some(contents), retention, exact, manifest)
                 .await
         }
         result => result,
@@ -353,7 +359,7 @@ pub(super) struct PatchNoWriteConflict {
 
 pub(super) async fn conditional_mutation_with_retention(
     fs: &dyn ExecutorFileSystem,
-    path: &PathUri,
+    target: Target<'_>,
     expected: Option<&str>,
     replacement: Option<Vec<u8>>,
     retention: codex_exec_server::FileMutationRetention,
@@ -361,6 +367,7 @@ pub(super) async fn conditional_mutation_with_retention(
     manifest: &mut manifest::PatchManifest,
 ) -> anyhow::Result<(Option<AppliedPatchWriteReceipt>, Option<codex_exec_server::RetainedFile>)> {
     use codex_exec_server::FileMutationOutcome;
+    let path = target.path;
     // Hash the actual raw write buffer, including BOM/encoding and terminators.
     // Publish it only on Committed; no subsequent path read can certify this write.
     let receipt = replacement.as_ref().map(|bytes| AppliedPatchWriteReceipt {
@@ -370,15 +377,9 @@ pub(super) async fn conditional_mutation_with_retention(
     });
     let guarded = matches!(retention, FileMutationRetention::GuardedPublish(_) | FileMutationRetention::GuardedObject { .. });
     let no_change_requested = expected.map(str::as_bytes) == replacement.as_deref();
-    // Keep the requested spelling for the manifest, but restore the exact
-    // opened name, even for a deleted leaf or a retargeted final symlink.
-    let rollback_endpoint = match &retention {
-        FileMutationRetention::GuardedRollback { endpoint, .. } => Some(endpoint.clone()),
-        _ => None,
-    };
     let outcome = match fs
         .mutate_file_if_matches_with_retention(
-            rollback_endpoint.as_ref().unwrap_or(path),
+            target.on_disk,
             expected.map(|text| text.as_bytes().to_vec()),
             replacement,
             retention,

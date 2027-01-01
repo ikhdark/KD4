@@ -176,10 +176,11 @@ fn parse_close(close: &Value) -> anyhow::Result<ScriptedInterruption> {
     if close == LOST_CONNECTION {
         return Ok(ScriptedInterruption::Dropped);
     }
-    // The codes that RFC 6455 and its registry allow in a close frame.
+    // The codes that RFC 6455 and its registry allow in a close frame, and its name for none.
     match close.as_u64().and_then(|code| u16::try_from(code).ok()) {
+        Some(1005) => Ok(ScriptedInterruption::Close(None)),
         Some(code @ (1000..=1003 | 1007..=1013 | 3000..=4999)) => {
-            Ok(ScriptedInterruption::Close(code))
+            Ok(ScriptedInterruption::Close(Some(code)))
         }
         _ => anyhow::bail!("\"close\" is {close}, but must be a code that a close frame can carry, or \"{LOST_CONNECTION}\""),
     }

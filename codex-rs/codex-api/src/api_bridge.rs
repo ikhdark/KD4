@@ -56,7 +56,9 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             token_usage,
         },
         ApiError::ProviderFailure { code, message } => {
-            let unknown_outcome = code.as_deref() == Some(ApiError::DISPATCH_OUTCOME_UNKNOWN_CODE);
+            let unknown_outcome = code.as_deref().is_some_and(|code| {
+                [ApiError::DISPATCH_OUTCOME_UNKNOWN_CODE, ApiError::DISPATCH_CONNECTION_LOST_CODE].contains(&code)
+            });
             let source = CodexErr::ProviderFailure { code, message };
             if unknown_outcome {
                 CodexErr::ResponseDispatchOutcomeUnknown { source: Box::new(source) }
@@ -79,12 +81,12 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     message,
                 }
             } else {
-                let reconnectable_close = matches!(code, Some(1000 | 1001 | 1012 | 1013));
+                let connection_interrupted = ApiError::close_loses_connection(code);
                 CodexErr::ResponseStreamFailed(ResponseStreamFailed {
                     message,
                     idle_timeout: false,
-                    reconnectable_close,
-                    connection_interrupted: reconnectable_close,
+                    reconnectable_close: connection_interrupted && code.is_some(),
+                    connection_interrupted,
                     // RFC 6455 7.1.5: a close frame without a code is 1005.
                     close_code: Some(code.unwrap_or(1005)),
                 })

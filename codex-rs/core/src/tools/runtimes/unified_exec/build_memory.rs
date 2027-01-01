@@ -27,6 +27,9 @@ const MIB: u64 = 1024 * 1024;
 const BUILD_BYTES: u64 = 2048 * MIB;
 const JOB_BYTES: u64 = 256 * MIB;
 const RESERVE_BYTES: u64 = 2048 * MIB;
+/// Claims are estimates, and far too high for a small build. They alone never push another build
+/// below this.
+const FEWEST_JOBS: u64 = 4;
 /// After this time a build has allocated nearly all that it will, so the system's numbers show it.
 const RAMP: Duration = Duration::from_secs(180);
 
@@ -93,7 +96,10 @@ pub(super) fn claim_build(build: CargoBuild, env: &mut HashMap<String, String>) 
     let claimed = claims.iter().fold(0u64, |sum, claim| sum.saturating_add(unallocated(claim, now)));
     let limit = SystemMemory::read()
         .zip(build.adjustable)
-        .map(|(memory, jobs)| (fitting_jobs(memory, claimed).max(1), jobs.fewest as u64))
+        .map(|(memory, jobs)| {
+            let without_claims = fitting_jobs(memory, 0).clamp(1, FEWEST_JOBS);
+            (fitting_jobs(memory, claimed).max(without_claims), jobs.fewest as u64)
+        })
         .filter(|(fitting, fewest)| fitting < fewest)
         .map(|(fitting, _)| fitting);
     if let Some(jobs) = limit {

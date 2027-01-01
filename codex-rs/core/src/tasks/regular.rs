@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session::TurnInput;
 use crate::session::turn::LogicalGenerationBudget;
+use crate::session::turn::StreamInterruptionRecovery;
 use crate::session::turn::remember_returned_shares;
 use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
@@ -61,6 +62,8 @@ impl SessionTask for RegularTask {
             let _quiet_turn = crate::session::turn::quiet_turn::watch(&sess, &ctx);
             let mut next_input = input;
             let mut logical_generation_budget = LogicalGenerationBudget::default();
+            // Re-entry is still this turn, which may continue by itself only once.
+            let mut stream_interruption_recovery = StreamInterruptionRecovery::default();
             // Re-entry handles late input in this same turn. Keep its sticky
             // routing state; dispatch still checks the exact inherited prefix.
             let mut continuing_client_session = None;
@@ -73,6 +76,7 @@ impl SessionTask for RegularTask {
                     continuing_client_session.take(),
                     &mut final_response_client_session,
                     &mut logical_generation_budget,
+                    &mut stream_interruption_recovery,
                     cancellation_token.child_token(),
                 ))
                 .instrument(run_turn_span.clone())

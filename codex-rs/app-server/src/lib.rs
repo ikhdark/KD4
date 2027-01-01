@@ -40,6 +40,7 @@ use crate::startup::local_listener::LocalListener;
 use crate::startup::local_listener::prepare_control_socket;
 use crate::startup::local_listener::resolve_websocket_auth;
 use crate::startup::local_listener::start_local_listener;
+use crate::startup::queue_unavailable_notice;
 use crate::startup::remote_admission::RemoteControlAdmission;
 use crate::startup::tracing_layers::install_tracing;
 use crate::transport::CHANNEL_CAPACITY;
@@ -274,6 +275,7 @@ async fn run_main_owned(
         });
     }
 
+    config_warnings.extend(queue_unavailable_notice(&state_db));
     collect_config_warnings(&config, &mut startup, &mut config_warnings).await?;
 
     let log_db = install_tracing(&state_db, otel.as_ref());

@@ -25,7 +25,7 @@ pub(crate) fn unfinished_turn_history_marker(without_result: &[&str]) -> Respons
     turn_boundary_history_marker(&guidance)
 }
 
-pub(super) fn turn_boundary_history_marker(developer_guidance: &str) -> ResponseItem {
+pub(crate) fn turn_boundary_history_marker(developer_guidance: &str) -> ResponseItem {
     ResponseItem::Message {
         id: None,
         role: "developer".to_string(),

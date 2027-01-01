@@ -10,5 +10,6 @@ pub(crate) use codex_conversation::plan_store::{
     PlanScopeInputs,
     PlanStore,
     PlanToolArgs,
+    STEPS_THAT_CANNOT_GO_ON,
     plan_revision_with_lineage,
 };

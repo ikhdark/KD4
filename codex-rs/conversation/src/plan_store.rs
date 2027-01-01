@@ -38,6 +38,7 @@ use tokio::sync::Mutex;
 pub use coverage::PlanDelegationObservations;
 pub use coverage::PlanSpawnBinding;
 pub use execution_snapshot::PlanExecutionSnapshot;
+pub use execution_snapshot::STEPS_THAT_CANNOT_GO_ON;
 pub use inventory::InventoryUpdate;
 pub use lineage::PlanLineage;
 pub use lineage::PlanObligationSummary;

@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use codex_command_analysis::checks::CommandChecks;
-use codex_command_analysis::command_search::only_searches_missed;
+use codex_command_analysis::command_search::ScriptSearch;
 use codex_utils_pty::ProcessHandle;
 use codex_utils_pty::SpawnedProcess;
 
@@ -51,8 +51,10 @@ pub(crate) struct UnifiedExecProcess {
     pub(super) launch_observed_at: std::time::Instant,
     incarnation: std::sync::OnceLock<uuid::Uuid>,
     pub(super) result_scope: std::sync::OnceLock<Arc<crate::tools::context::BoundSearch>>,
-    /// Other commands ran before the search whose exit code this is.
-    pub(super) is_search_chain: AtomicBool,
+    /// Other commands can run before the search whose exit code this is.
+    pub(super) script_search: std::sync::OnceLock<ScriptSearch>,
+    /// What its programs say about exit 1 of that search. Settled before the completion is recorded.
+    script_search_missed: std::sync::OnceLock<bool>,
     checks: std::sync::OnceLock<CommandChecks>,
     process_handle: Arc<ProcessHandle>,
     owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
@@ -146,7 +148,8 @@ impl UnifiedExecProcess {
             checks: std::sync::OnceLock::new(),
             incarnation: std::sync::OnceLock::new(),
             result_scope: std::sync::OnceLock::new(),
-            is_search_chain: AtomicBool::new(false),
+            script_search: std::sync::OnceLock::new(),
+            script_search_missed: std::sync::OnceLock::new(),
             process_handle,
             owner_runtime: std::sync::OnceLock::new(),
             published_owner: std::sync::OnceLock::new(),
@@ -228,17 +231,31 @@ impl UnifiedExecProcess {
         self.process_handle.programs()
     }
 
-    /// Whether exit 1 of a classified search means that it found nothing. After other commands only the
-    /// exit codes of all programs tell that. This reads Windows' job reports, so ask only for exit 1.
+    /// Whether exit 1 of a classified search means that it found nothing. After other commands only
+    /// `settle_search` can tell that, and until then it does not.
     pub(super) fn search_missed(&self) -> bool {
-        !self.is_search_chain.load(Ordering::Acquire)
-            || self.programs().is_some_and(|programs| {
+        self.script_search.get().is_none() || self.script_search_missed.get() == Some(&true)
+    }
+
+    /// Whether `settle_search` still has something to find out.
+    pub(super) fn search_is_open(&self) -> bool {
+        self.exit_code() == Some(1) && self.script_search.get().is_some() && self.script_search_missed.get().is_none()
+    }
+
+    /// Finds out from the programs of an ended script whether its last search found nothing. The first
+    /// answer stays. Windows' job reports can take a moment, so this waits for them off the async threads.
+    pub(super) async fn settle_search(&self) {
+        let Some(search) = self.script_search.get().filter(|_| self.search_is_open()).cloned() else { return };
+        let started = self.process_handle.exit_resources().and_then(|used| used.started_processes());
+        let missed = match self.programs().zip(started) {
+            Some((programs, started)) => tokio::task::spawn_blocking(move || {
                 let programs = programs.all();
-                // The first one is the shell itself.
-                only_searches_missed(programs.iter().skip(1).map(|program| {
-                    (program.details.image.as_path(), program.end.map(|(_, code)| code))
-                }))
-            })
+                // One that Windows counted and that is not listed here can have failed.
+                u32::try_from(programs.len()) == Ok(started) && search.found_nothing(&programs)
+            }).await.unwrap_or(false),
+            None => false,
+        };
+        let _ = self.script_search_missed.set(missed);
     }
 
     pub(super) fn set_stdin_enabled(&self, enabled: bool) {

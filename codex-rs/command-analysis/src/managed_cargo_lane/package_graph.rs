@@ -157,6 +157,8 @@ pub(super) fn local_overrides(doc: &toml::Value) -> impl Iterator<Item = (&str, 
 pub(super) struct LockedPackages<'a> {
     dependencies: BTreeMap<&'a str, Vec<&'a str>>,
     reached: BTreeSet<&'a str>,
+    /// Overrides that Cargo resolved without using them.
+    unused: BTreeSet<&'a str>,
 }
 
 impl<'a> LockedPackages<'a> {
@@ -183,12 +185,19 @@ impl<'a> LockedPackages<'a> {
                 pending.extend(dependencies.get(name).into_iter().flatten().copied());
             }
         }
-        Some(Self { dependencies, reached })
+        // A dependency written after the lock file can put such an override to use.
+        let unused = lock.get("patch").and_then(|patch| patch.get("unused")?.as_array())
+            .into_iter().flatten()
+            .filter_map(|package| package.get("name")?.as_str())
+            .filter(|name| !declared.contains(*name))
+            .collect();
+        Some(Self { dependencies, reached, unused })
     }
 
     /// False only for a package that the lock file records and the roots do not use.
     pub(super) fn can_reach(&self, name: &str) -> bool {
-        self.reached.contains(name) || !self.dependencies.contains_key(name)
+        self.reached.contains(name)
+            || !self.dependencies.contains_key(name) && !self.unused.contains(name)
     }
 }
 

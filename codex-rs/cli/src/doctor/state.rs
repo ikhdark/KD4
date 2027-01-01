@@ -24,7 +24,8 @@ pub(super) const ROLLOUT_FILES_UNIT: &str = " files, ";
 pub(super) const ROLLOUT_TOTAL_UNIT: &str = " total bytes, ";
 pub(super) const ROLLOUT_AVERAGE_UNIT: &str = " average bytes";
 
-const QUEUE_REMEDY: &str = "Keep this file and its SQLite sidecars: unsent queued prompts are stored only there, and restart never rebuilds it. Codex does not start until the file is usable again, also if it is deleted. Restore it from a verified backup made together with the state DB.";
+const QUEUE_REMEDY: &str = "Keep this file and its SQLite sidecars: unsent queued prompts are stored only there, and KD4 never rebuilds or replaces it. Until it is usable again conversations open, but no prompt can be queued; deleting the file does not help. Restore it from a verified backup made together with the state DB, then restart KD4. Prompts sent since that backup can show up as unsent again.";
+const QUEUE_NOT_MOVED_REMEDY: &str = "Unsent queued prompts are still in the state DB; KD4 could not move them into this file. Move the file to another folder, then restart KD4.";
 
 pub(super) async fn state_check(config: &Config) -> DoctorCheck {
     let mut details = Vec::new();
@@ -113,7 +114,7 @@ enum DbIntegrity {
     Unverified,
 }
 
-/// The queue database stops startup when it is damaged, missing or not the catalog's own.
+/// A queue database that is damaged, missing or not the catalog's own switches queued prompts off.
 /// Returns whether it is usable, and what to do if its contents or presence are the problem.
 async fn queue_db_details(
     details: &mut Vec<String>,
@@ -121,23 +122,21 @@ async fn queue_db_details(
     sqlite_home: &Path,
 ) -> (bool, Option<String>) {
     let db = codex_state::queue_db_path(sqlite_home);
-    let startup = format!("{} startup", db.label);
+    let queued_prompts = format!("{} queued prompts", db.label);
     let integrity = sqlite_integrity_detail(details, failures, db.label, &db.path).await;
     let problem = match (integrity, codex_state::queue_db_is_required(sqlite_home).await) {
         (DbIntegrity::Corrupt, _) => true,
         (DbIntegrity::Unverified, _) => return (false, None),
         (DbIntegrity::Missing | DbIntegrity::Healthy, Ok(false)) => false,
         (DbIntegrity::Missing, Ok(true)) => {
-            failures.push(format!("{startup}: refused; the state DB is bound to this missing file"));
+            failures.push(format!("{queued_prompts}: off; the state DB is bound to this missing file"));
             true
         }
         (DbIntegrity::Healthy, Ok(true)) => match codex_state::check_queue_db_authority(sqlite_home).await {
             Ok(()) => false,
             Err(err) => {
-                let detail = err.to_string();
-                let locked = codex_state::sqlite_error_detail_is_lock(&detail);
-                failures.push(format!("{startup}: {detail}"));
-                if locked {
+                failures.push(format!("{queued_prompts}: off; {err}"));
+                if codex_state::queue_db_fault(&err) == codex_state::QueueDbFault::Access {
                     return (false, None);
                 }
                 true
@@ -145,12 +144,18 @@ async fn queue_db_details(
         },
         // The state DB's own check reports why it cannot be read.
         (_, Err(err)) => {
-            details.push(format!("{startup}: unknown, the state DB cannot be read ({err})"));
+            details.push(format!("{queued_prompts}: unknown, the state DB cannot be read ({err})"));
             return (false, None);
         }
     };
-    let remedy = problem.then(|| format!("{} ({}): {QUEUE_REMEDY}", db.label, db.path.display()));
-    (!problem, remedy)
+    if !problem {
+        return (true, None);
+    }
+    let remedy = match codex_state::queued_prompts_in_state_db(sqlite_home).await {
+        Ok(true) => QUEUE_NOT_MOVED_REMEDY,
+        Ok(false) | Err(_) => QUEUE_REMEDY,
+    };
+    (false, Some(format!("{} ({}): {remedy}", db.label, db.path.display())))
 }
 
 pub(super) fn integrity_label(database: &str) -> String {
