@@ -59,6 +59,10 @@ pub(super) struct ReadToolOutputArgs {
     pub(super) cell_recovery: bool,
 }
 
+pub(crate) fn validate_read_tool_output_arguments(arguments: &str) -> Result<(), codex_protocol::tool_failure::ToolFailure> {
+    parse_read_tool_output_args(arguments).map(|_| ()).map_err(|error| error.failure())
+}
+
 pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, FunctionCallError> {
     if audit_with_content(arguments) {
         return Err(FunctionCallError::RespondToModel(AUDIT_EXCLUDES_CONTENT.into()));

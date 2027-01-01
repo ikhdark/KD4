@@ -21,16 +21,22 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolOutputSelector {
+    // Each alias is a name that models wrote for this field and that has no other meaning here.
+    // With both names present the call is still refused.
     Bytes {
+        #[serde(alias = "start_byte")]
         start: u64,
+        #[serde(alias = "end_byte")]
         end: u64,
     },
     Lines {
+        #[serde(alias = "start_line")]
         start: usize,
+        #[serde(alias = "end_line")]
         end: usize,
     },
     Tail {
-        #[serde(default = "artifact_tail_default_lines")]
+        #[serde(default = "artifact_tail_default_lines", alias = "count")]
         lines: usize,
         #[serde(default = "artifact_tail_default_bytes")]
         max_bytes: usize,
@@ -47,11 +53,11 @@ pub enum ToolOutputSelector {
         fields: Vec<String>,
         #[serde(default)]
         filters: Vec<structured::Filter>,
-        #[serde(default = "structured::default_start_row")]
+        #[serde(default = "structured::default_start_row", alias = "start_line")]
         start_row: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "end_line")]
         end_row: Option<usize>,
-        #[serde(default = "structured::default_max_rows")]
+        #[serde(default = "structured::default_max_rows", alias = "limit", alias = "max_records")]
         max_rows: usize,
         #[serde(default = "structured::default_malformed_rows")]
         malformed_rows: structured::MalformedRows,

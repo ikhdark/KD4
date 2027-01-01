@@ -66,6 +66,7 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
 use codex_tool_artifacts::recovery::recovery_call_succeeded;
 pub(crate) use arguments::argument_hint;
+pub(crate) use arguments::validate_read_tool_output_arguments;
 pub(super) use crate::tools::handlers::refusals::settled_recovery_failure;
 use arguments::ReadToolOutputArgs;
 use arguments::parse_read_tool_output_args;

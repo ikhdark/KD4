@@ -122,7 +122,10 @@ pub(crate) fn validate_read_file_arguments(arguments: &str) -> Result<(), codex_
 /// The handler's parser, shared with code-mode preflight. A rejected selector
 /// also names the accepted forms; a bare serde mismatch was retried blind.
 pub(super) fn parse_read_file_arguments(arguments: &str) -> Result<ReadFileArgs, FunctionCallError> {
-    parse_arguments(arguments).map_err(|error| match error {
+    parse_arguments(arguments).or_else(|error| {
+        // The cached form of this call's arguments answers only for the original text.
+        relocated_arguments(arguments).and_then(|moved| serde_json::from_value(moved).ok()).ok_or(error)
+    }).map_err(|error| match error {
         FunctionCallError::Structured(mut failure) => {
             if let Some(forms) = accepted_selector_forms(arguments) {
                 failure.message = format!("{}. {forms}", failure.message);
@@ -131,6 +134,48 @@ pub(super) fn parse_read_file_arguments(arguments: &str) -> Result<ReadFileArgs,
         }
         error => error,
     })
+}
+
+/// A rejected read with each part where the tool takes it from: `format` from the file name,
+/// `encoding` and `resume_filter` beside `path`. A caller uses it only if it then decodes.
+fn relocated_arguments(arguments: &str) -> Option<serde_json::Value> {
+    let mut value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    let path = value.get("path")?.as_str()?.to_owned();
+    let format = std::path::Path::new(&path).extension().and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|extension| matches!(extension.as_str(), "json" | "jsonl"));
+    let arguments = value.as_object_mut()?;
+    let selectors = arguments.get_mut("selectors")?.as_array_mut()?;
+    if path == crate::session::resume_inventory::LOCATOR
+        && let [selector] = selectors.as_slice()
+        && selector["kind"] == "structured"
+        && selector.as_object()?.len() == 2
+        && let Some(filter) = selector.get("resume_filter").cloned()
+    {
+        arguments.remove("selectors");
+        arguments.insert("resume_filter".into(), filter);
+        return Some(value);
+    }
+    let count = selectors.len();
+    let mut encodings = Vec::new();
+    for selector in selectors {
+        let fields = selector.as_object_mut()?;
+        match fields.get("kind").and_then(serde_json::Value::as_str)? {
+            "structured" if !fields.contains_key("format") => {
+                fields.insert("format".into(), format.clone()?.into());
+            }
+            "bytes" => encodings.extend(fields.remove("encoding")),
+            _ => {}
+        }
+    }
+    // One encoding applies to the whole read.
+    if let Some(encoding) = encodings.first().cloned() {
+        if encodings.len() != count || encodings.iter().any(|other| *other != encoding) || arguments.contains_key("encoding") {
+            return None;
+        }
+        arguments.insert("encoding".into(), encoding);
+    }
+    Some(value)
 }
 
 /// Selector forms derived from the advertised schema when `selectors` holds a
@@ -194,7 +239,7 @@ fn accepted_selector_forms(arguments: &str) -> Option<String> {
 /// its defaults. Path spelling and selector order remain exact;
 /// filesystem identity and authorization still belong to the replay guard.
 pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_json::Value> {
-    let args = parse_arguments::<ReadFileArgs>(arguments).ok()?;
+    let args = parse_read_file_arguments(arguments).ok()?;
     // Mutable revisions must resolve again; workspace replay guards cannot
     // establish Git ref/object identity (nor may they credit current source).
     if args.path == crate::session::resume_inventory::LOCATOR
