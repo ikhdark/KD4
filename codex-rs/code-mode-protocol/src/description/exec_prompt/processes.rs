@@ -107,7 +107,7 @@ const COMMAND_BOUNDARY: &str = concat!(
     "Resume the owned handle; readiness and exit observation are not collected success. ",
     "Collection requests the same owner's exact UTF-8 streams on resumption or a known gap if the observed bytes still fit. ",
     "Check streams_complete; await_command(error.evidence.terminal) repeats the request after a bounded stop. ",
-    "A retired owner may return exact streams from its command ledger without a fresh execution. ",
+    "Polling a finished command returns what it printed, without a fresh execution. ",
     "On indexed logs, append :stdout or :stderr to raw_output_artifact_id for read_tool_output; legacy mixed logs cannot separate streams.",
 );
 

@@ -22,7 +22,7 @@ const EXEC_OUTPUT_RETAINED_OUTPUT_COMPLETE_DESCRIPTION: &str =
 const EXEC_OUTPUT_STREAM_RANGES_DESCRIPTION: &str =
     "Independent zero-based half-open producer byte ranges, stdout then stderr. Normally consumed deltas; recover_streams may project the whole closed snapshot. Coordinates count bytes, not text equality; gaps/reduced display remain recoverable from the complete retained log. Absent when attribution is unknown.";
 const EXEC_OUTPUT_STREAM_CHUNKS_COMPLETE_DESCRIPTION: &str =
-    "Both exact slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are not replayed unless recover_streams is requested. False for unavailable, merged, oversized or undecodable streams.";
+    "Both exact slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are replayed only with recover_streams or when the command had already ended. False for unavailable, merged, oversized or undecodable streams.";
 const EXEC_OUTPUT_STREAMS_COMPLETE_DESCRIPTION: &str =
     "True only when both entire streams are available separately without loss. False means merged (for example PTY), partial, oversized, or undecodable streams; never parse output as a substitute for exact stdout.";
 const EXEC_OUTPUT_LIVE_SHUTDOWN_DESCRIPTION: &str =
@@ -122,7 +122,7 @@ fn stream_description(
 ) -> String {
     format!(
         "Exact UTF-8 {name} for this receipt's stream_ranges[{index}] when stream_chunks_complete is true. \
-         Earlier ranges are not repeated unless recover_streams is requested. \
+         Earlier ranges are repeated only with recover_streams or when the command had already ended. \
          Whole-command data only when streams_complete is true.{budget}"
     )
 }

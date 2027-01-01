@@ -179,11 +179,19 @@ impl ProcessStore {
                 process_id: request.process_id,
             }));
         }
-        // Keep the closed owner snapshot for lifecycle facts and opt-in stream
-        // recovery. remember_finished already removed the consumed ranges.
         let mut response = response.clone();
         response.truncation_policy = request.truncation_policy;
         response.max_output_tokens = request.max_output_tokens;
+        // Somebody asks for a command that has already ended. Its whole output answers that; an
+        // empty one would look like a command that printed nothing.
+        if let Some(snapshot) = response.process_output.clone().filter(|snapshot| snapshot.output_closed) {
+            response.raw_output = snapshot.aggregated_output.clone();
+            response.collector_complete = Some(snapshot.aggregated_output_is_exact);
+            response.original_token_count = Some(codex_utils_output_truncation::approx_token_count(
+                &String::from_utf8_lossy(&response.raw_output),
+            ));
+            response.recover_terminal_streams();
+        }
         Some(Ok(response))
     }
 

@@ -161,11 +161,13 @@ pub(super) async fn settle_outcome(
         {
             match bounded_failure_read(
                 failure_bound,
-                session.retained_process_result_with_streams(process_id, incarnation, args.recover_streams),
+                session.retained_process_result_with_streams(process_id, incarnation),
             )
             .await
             {
-                Ok(Ok(Some(result))) => return Ok(InteractionOutcome::Finished(completed_process_output(result, args))),
+                Ok(Ok(Some(result))) => return Ok(InteractionOutcome::Finished(
+                    completed_process_output(session, result, args, failure_bound).await,
+                )),
                 Ok(Ok(None)) => {}
                 Ok(Err(cause)) => unreadable_history = Some(cause),
                 Err(_) => unreadable_history = Some("nested handback deadline; receipt availability is unknown".into()),

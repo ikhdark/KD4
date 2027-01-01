@@ -79,7 +79,7 @@ pub(in crate::tools::code_mode) fn collected_delivery_streams(
         && result["incarnation"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(handle.1)
         && result["output_drained"] == true
         && result["stream_chunks_complete"] == true;
-    if args["recover_streams"] != true
+    if (args["recover_streams"] != true && !ledger_streams)
         || !CommandOutcome::from_receipt(result).settled_success()
         || result["exit_code"] != 0
         || (result["output_reduced"] == true && !ledger_streams)

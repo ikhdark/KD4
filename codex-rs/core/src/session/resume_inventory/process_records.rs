@@ -10,7 +10,7 @@ use std::sync::Arc;
 const HISTORICAL_EXIT_MEANING: &str =
     "Historical exit/output-drain evidence does not establish complete retained capture or current artifact availability.";
 const REUSED_TERMINAL_EVIDENCE: &str =
-    "Durable terminal evidence reused; no live handle was queried. Recover output through the original artifact owner; exit does not prove complete capture or delivery.";
+    "From the recording; no live handle was queried. output is not filled in here: read output_reference.";
 
 #[derive(Clone, Copy)]
 pub(super) enum DurableOrigin {
@@ -329,19 +329,29 @@ impl Session {
         process_id: u32,
         incarnation: uuid::Uuid,
     ) -> Result<Option<Value>, String> {
-        self.retained_process_result_with_streams(process_id, incarnation, false).await
+        let observed = self.services.command_execution
+            .completed_process_result(process_id, incarnation).await;
+        self.or_recorded_result(observed, process_id, incarnation).await
     }
 
     pub(crate) async fn retained_process_result_with_streams(
         &self,
         process_id: u32,
         incarnation: uuid::Uuid,
-        recover_streams: bool,
     ) -> Result<Option<Value>, String> {
-        if let Some(result) = self.services.command_execution
-            .completed_process_result_with_streams(process_id, incarnation, recover_streams).await
-        {
-            return Ok(Some(result));
+        let observed = self.services.command_execution
+            .completed_process_result_with_streams(process_id, incarnation).await;
+        self.or_recorded_result(observed, process_id, incarnation).await
+    }
+
+    async fn or_recorded_result(
+        &self,
+        observed: Option<Value>,
+        process_id: u32,
+        incarnation: uuid::Uuid,
+    ) -> Result<Option<Value>, String> {
+        if observed.is_some() {
+            return Ok(observed);
         }
         let handles = ProcessHandles::from([(process_id, incarnation)]);
         let Some(records) = self.durable_process_records(&handles).await? else {
