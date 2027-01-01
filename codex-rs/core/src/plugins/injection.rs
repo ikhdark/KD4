@@ -76,24 +76,23 @@ pub(crate) async fn build_plugin_injections(
         .collect()
 }
 
-/// The addresses on the first page of resources and templates of one server.
+/// The first addresses of the resources and templates of one server.
 async fn resource_preview(step: &StepContext, server: &str) -> Vec<String> {
     let manager = step.mcp.manager();
     let listing = tokio::time::timeout(RESOURCE_PREVIEW_WAIT, async {
         tokio::join!(
-            manager.list_resources(server, None),
-            manager.list_resource_templates(server, None),
+            manager.list_resources_for_server(server, None),
+            manager.list_resource_templates_for_server(server, None),
         )
     });
     let Ok((resources, templates)) = listing.await else {
         return Vec::new();
     };
-    let resources = resources.map(|page| page.resources).unwrap_or_default();
-    let templates = templates.map(|page| page.resource_templates).unwrap_or_default();
+    let resources = resources.results.values().flat_map(|page| &page.resources);
+    let templates = templates.results.values().flat_map(|page| &page.resource_templates);
     resources
-        .iter()
         .map(|resource| resource.uri.as_str())
-        .chain(templates.iter().map(|template| template.uri_template.as_str()))
+        .chain(templates.map(|template| template.uri_template.as_str()))
         .filter(|uri| uri.len() <= MAX_PREVIEWED_RESOURCE_CHARS && !breaks_inline_code(uri))
         .take(MAX_PREVIEWED_RESOURCES)
         .map(str::to_string)

@@ -44,6 +44,11 @@ impl McpOutputContractError {
         answer.content.insert(0, note);
         answer
     }
+
+    /// The answer alone, for a caller that reports the problem itself.
+    pub fn into_unvalidated_response(self) -> CallToolResult {
+        self.unvalidated_response
+    }
 }
 
 impl std::fmt::Debug for McpOutputContractError {
