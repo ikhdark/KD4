@@ -17,16 +17,6 @@ impl Session {
         plan.can_only_report(&observed)
     }
 
-    /// Whether another request could finish nothing that is open: all steps are completed, and each
-    /// dispatch that is left can only be reported. The assessment still names them.
-    pub(crate) async fn can_only_report(&self, plan: &PlanExecutionSnapshot) -> bool {
-        if plan.has_unfinished_steps() {
-            return false;
-        }
-        let observed = self.observe_plan_delegations(plan.repair_lineage(), &plan.obligations.unresolved).await;
-        plan.can_only_report(&observed)
-    }
-
     pub(crate) async fn observe_plan_delegations(
         &self,
         lineage: &PlanLineage,

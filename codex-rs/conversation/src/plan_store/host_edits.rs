@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use codex_protocol::plan_tool::UpdatePlanArgs;
-use crate::plan_store::PlanLineage;
 use crate::plan_store::PlanState;
 use crate::plan_store::PlanStoreUpdate;
 use crate::plan_store::PlanUpdateEffect;
@@ -68,10 +67,6 @@ impl PlanStore {
         }
         let mut next = current.clone();
         for input in inputs.turn_inputs {
-            let id = PlanLineage::input_id(&input.text, &input.source)?;
-            if !next.lineage.requirements.contains_key(&id) {
-                next.later_messages.add(&input.text);
-            }
             Arc::make_mut(&mut next.lineage).retain_input(input.text, input.source)?;
         }
         Ok(StagedPlanUpdate::host(current, next, HostEdit::Steering))
