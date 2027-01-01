@@ -3,6 +3,7 @@
 use super::RuntimeDbPath;
 use super::StateRuntime;
 use super::connections::read_existing;
+use super::connections::writer_pool_options_with;
 use super::open_read_only_state_pool;
 use super::recovery::sqlite_content_error;
 use super::recovery::sqlite_primary_code;
@@ -18,7 +19,6 @@ use sqlx::ConnectOptions as _;
 use sqlx::SqliteConnection;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::sqlite::SqliteSynchronous;
 use std::path::Path;
 use std::path::PathBuf;
@@ -448,21 +448,20 @@ async fn open_authority(
         .synchronous(SqliteSynchronous::Extra)
         .pragma("secure_delete", "ON")
         .log_statements(LevelFilter::Off);
-    let queues = SqlitePoolOptions::new()
-        .max_connections(5)
-        .after_connect(move |connection, _| {
-            let path = catalog_path.clone();
-            Box::pin(async move {
-                sqlx::query("ATTACH DATABASE ? AS catalog")
-                    .bind(path)
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::query("PRAGMA catalog.synchronous = EXTRA")
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
+    let queues = writer_pool_options_with(move |connection| {
+        let path = catalog_path.clone();
+        Box::pin(async move {
+            sqlx::query("ATTACH DATABASE ? AS catalog")
+                .bind(path)
+                .execute(&mut *connection)
+                .await?;
+            sqlx::query("PRAGMA catalog.synchronous = EXTRA")
+                .execute(connection)
+                .await?;
+            Ok(())
         })
+    })
+        .max_connections(5)
         .connect_with(options.clone().create_if_missing(!bound))
         .await?;
     queues.set_connect_options(options);
