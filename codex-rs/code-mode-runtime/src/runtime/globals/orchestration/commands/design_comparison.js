@@ -121,7 +121,7 @@
       ({ ...command, workdir: [root, prefix, workdir].filter(Boolean).join("/").replace(/\/+/g, "/") });
     const run = async (command, root) => {
       const started = now();
-      const done = await run_command(inCopy(command, root));
+      const done = await run_command(inCopy(command, root), { expected_exit_code: 0 });
       return { done, ms: Math.round(now() - started) };
     };
 

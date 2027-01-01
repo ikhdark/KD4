@@ -5,6 +5,8 @@ use std::sync::Arc;
 pub(in crate::session::turn) mod open_work;
 pub(super) use open_work::OpenWorkRepair;
 
+use codex_async_utils::OrCancelExt;
+use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::SurfacedToolResult;
 use codex_protocol::tool_failure::ToolOperationHandle;
@@ -17,8 +19,11 @@ use crate::session::turn_execution::GenerationRequestDisposition;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::session::turn_failure::emit_status_affecting_turn_error;
+use crate::session::step_context::StepContext;
 use crate::tools::context::SharedTurnDiffTracker;
+use crate::tools::handlers::multi_agents_v2::settle_owed_report;
 use crate::turn_timing::ContinuationCause;
+use tokio_util::sync::CancellationToken;
 
 use super::answer_check;
 use super::answer_delivery::missing_answer_repair_directive;
@@ -323,6 +328,8 @@ pub(super) async fn repair_after_stop_hook(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     completion_stop_report: CompletionStopHookReport,
+    step_context: &Arc<StepContext>,
+    cancellation_token: &CancellationToken,
     turn_execution: &TurnExecutionControl,
     turn_diff_tracker: &SharedTurnDiffTracker,
     logical_generation_budget: &LogicalGenerationBudget,
@@ -423,6 +430,22 @@ pub(super) async fn repair_after_stop_hook(
         )
         .await;
         return Ok(StopHookRepair::EndTurn);
+    }
+    // A worker's answer closes nothing for its root. New input reopens the turn instead.
+    if !ordinary_root && !authored_receipt_sealed() && !sess.input_queue.has_pending_input(&sess.active_turn).await {
+        let may_ask = logical_generation_budget.has_regular_generation_capacity()
+            && !state.generation_budget_error_reported
+            && turn_context.post_tool_stop_reason.get().is_none();
+        let request = Box::pin(settle_owed_report(
+            sess, step_context, turn_diff_tracker, cancellation_token, may_ask,
+        )).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+        if let Some(request) = request {
+            record_developer_steering(sess, turn_context, "worker_report", request).await?;
+            state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
+            state.surfaced_result = None;
+            request_repair_generation(state, None);
+            return Ok(StopHookRepair::Repair);
+        }
     }
     if authored_receipt_sealed() || !logical_generation_budget.has_regular_generation_capacity() {
         return Ok(StopHookRepair::Proceed);

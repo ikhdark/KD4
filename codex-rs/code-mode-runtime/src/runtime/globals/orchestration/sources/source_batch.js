@@ -66,7 +66,7 @@ const ImpactRole = Object.freeze({
   Definition: "definition", Import: "import", Consumer: "consumer", Reference: "reference",
 });
 const IMPACT_IDENTIFIER = "expected a single identifier of up to 256 UTF-16 units";
-const IMPACT_SOURCE_LIMIT = "impact exceeds 8 MiB of snapshots; split the original batch";
+const IMPACT_SOURCE_LIMIT = "impact exceeds 32 MiB of snapshots; split the original batch";
 const IMPACT_ORIGINAL = "snapshot text does not match original source bytes";
 
 // Bounded line-local hints only. In particular, don't join equal spellings

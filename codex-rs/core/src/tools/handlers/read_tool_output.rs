@@ -43,6 +43,7 @@ use delivery::snapshot_envelope;
 
 use ownership::audit_evidence_handle;
 use ownership::missing_artifact_error;
+use ownership::readable_owner;
 pub(crate) use ownership::route_audit_to_readable_owner;
 
 const COMMAND_LOG_DISAPPEARED: &str =
@@ -65,6 +66,7 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
 use codex_tool_artifacts::recovery::recovery_call_succeeded;
 pub(crate) use arguments::argument_hint;
+pub(crate) use arguments::validate_read_tool_output_arguments;
 pub(super) use crate::tools::handlers::refusals::settled_recovery_failure;
 use arguments::ReadToolOutputArgs;
 use arguments::parse_read_tool_output_args;
@@ -152,6 +154,33 @@ async fn select_and_deliver(
     };
     let args = parse_read_tool_output_args(arguments)?;
     attempt.audit_only = args.audit_only;
+    deliver_from_owner(invocation, attempt, args, /*redirected*/ false).await
+}
+
+/// The thread that was asked does not keep the artifact. Read it where the caller or one of its
+/// workers does; the result names that thread for later pages.
+async fn deliver_from_actual_owner(
+    invocation: &ToolInvocation,
+    attempt: &mut RecoveryAttemptObservation<'_>,
+    mut args: ReadToolOutputArgs,
+    missed: codex_protocol::ThreadId,
+    redirected: bool,
+) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
+    if !redirected && let Some(owner) = readable_owner(invocation, &args.artifact_id, missed).await {
+        args.source_thread_id = (owner != invocation.session.thread_id).then_some(owner);
+        return Box::pin(deliver_from_owner(invocation, attempt, args, /*redirected*/ true)).await;
+    }
+    Err(FunctionCallError::RespondToModel(
+        missing_artifact_error(invocation, &args.artifact_id, missed).await,
+    ))
+}
+
+async fn deliver_from_owner(
+    invocation: &ToolInvocation,
+    attempt: &mut RecoveryAttemptObservation<'_>,
+    args: ReadToolOutputArgs,
+    redirected: bool,
+) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
     let source_thread_id = args.source_thread_id.unwrap_or(invocation.session.thread_id);
     attempt.source_thread_id = source_thread_id;
     // Do not put arbitrary malformed argument text into diagnostic logs.
@@ -213,8 +242,7 @@ async fn select_and_deliver(
         let Some((mut output, origin)) = (match selected {
             Ok(result) => result,
             Err(ReadToolOutputError::Expired) => {
-                let message = missing_artifact_error(invocation, &args.artifact_id, source_thread_id).await;
-                return Err(FunctionCallError::RespondToModel(message));
+                return deliver_from_actual_owner(invocation, attempt, args, source_thread_id, redirected).await;
             }
             Err(error) => return Err(FunctionCallError::RespondToModel(error.for_model())),
         }) else {
@@ -400,9 +428,7 @@ async fn select_and_deliver(
     {
         Ok(snapshot) => snapshot,
         Err(ReadToolOutputError::Expired) => {
-            let message =
-                missing_artifact_error(invocation, &args.artifact_id, source_thread_id).await;
-            return Err(FunctionCallError::RespondToModel(message));
+            return deliver_from_actual_owner(invocation, attempt, args, source_thread_id, redirected).await;
         }
         Err(err) => return Err(FunctionCallError::RespondToModel(err.for_model())),
     };

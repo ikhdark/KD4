@@ -13,18 +13,11 @@ use super::schema_diagnostics::argument_schema_diagnostic_with_focus;
 use super::schema_diagnostics::bounded_preflight_diagnostic;
 use super::schema_diagnostics::is_validator_indeterminate;
 use selector_rejection::SELECTOR_DIAGNOSTIC;
-use selector_rejection::misplaced_read_file_encoding;
-use selector_rejection::misplaced_resume_filter;
 
 const PARSED_ARGUMENTS_UNAVAILABLE: &str =
     "Parsed argument representation is unavailable; inspect the original call receipt.";
 const SUPPLY_JSON_OBJECT: &str = "Supply named arguments as a JSON object, not an array or scalar.";
 const TAIL_SELECTOR_SHAPE: &str = "tail with only optional bounded lines and max_bytes";
-const ENCODING_PLACE: &str = "encoding at the top level of read_file arguments";
-const MOVE_ENCODING: &str =
-    "Move encoding to /encoding; keep kind, start and end inside the bytes selector.";
-const RESUME_FILTER_PLACE: &str = "a top-level resume_filter on context:resume-state";
-const MOVE_RESUME_FILTER: &str = "Move the filter to /resume_filter and omit the selector wrapper.";
 const WORKFLOW_INDEX_IS_JSON: &str =
     r#"The workflow index is JSON, not a Markdown section document. For a named workflow use {kind:"json_pointer",pointer:"/workflows/<name>"}."#;
 const CORRECT_POINTER_LOCATIONS: &str = "Correct the listed JSON Pointer locations.";
@@ -103,6 +96,7 @@ impl CodeModeArgumentPreflight {
             match tool_name.name.as_str() {
                 "exec_command" => Some(crate::tools::handlers::validate_exec_command_arguments(arguments)),
                 "read_file" => Some(crate::tools::handlers::validate_read_file_arguments(arguments)),
+                "read_tool_output" => Some(crate::tools::handlers::validate_read_tool_output_arguments(arguments)),
                 _ => None,
             }
         } else {
@@ -219,33 +213,6 @@ impl CodeModeArgumentPreflight {
                             correction: format!("Use the advertised {} selector and its required fields.", tool_name.name),
                         })
                         .collect();
-                    failure.details = Some(serde_json::json!({"selector_branches": details}));
-                } else if focus_read_file_selectors
-                    && let Some(path) = misplaced_read_file_encoding(&value)
-                {
-                    let details = selector_branches(&failure);
-                    failure.message = format!(
-                        "Bytes selectors do not accept encoding; pass it beside path and selectors. \
-                        The {SELECTOR_DIAGNOSTIC}"
-                    );
-                    failure.field_errors = vec![ToolFieldError {
-                        path,
-                        expected: ENCODING_PLACE.into(),
-                        correction: MOVE_ENCODING.into(),
-                    }];
-                    failure.details = Some(serde_json::json!({"selector_branches": details}));
-                } else if focus_read_file_selectors && misplaced_resume_filter(&value)
-                {
-                    let details = selector_branches(&failure);
-                    failure.message = format!(
-                        "For context:resume-state, pass resume_filter beside path, not inside selectors. \
-                        The {SELECTOR_DIAGNOSTIC}"
-                    );
-                    failure.field_errors = vec![ToolFieldError {
-                        path: "/selectors/0/resume_filter".into(),
-                        expected: RESUME_FILTER_PLACE.into(),
-                        correction: MOVE_RESUME_FILTER.into(),
-                    }];
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
                 } else if let Some(focused) = focused {
                     let details = selector_branches(&failure);

@@ -6,9 +6,10 @@ const NESTED_COMMANDS: &str = concat!(
 );
 const COMMAND_RESULTS: &str = concat!(
     "- Require successful completion before dependent work. Check done.ok and terminal outcome. ",
-    "Unexpected exits reject with error.evidence. Use done.output for display, done.stdout and done.stderr for exact data only when done.streams_complete is true.\n",
+    "A command that ran to its end returns done.ok false and its exit_code, without stopping the script; after that KD4 starts no further command or patch of a script that does not check it. ",
+    "A command that did not run, or whose result is unknown, rejects with error.evidence. A script with its own error handling (catch, allSettled) gets every failure as a rejection. Use done.output for display, done.stdout and done.stderr for exact data only when done.streams_complete is true.\n",
     "- For independent programs use `await run_commands([{program,args}, ...])` (1–4) instead of a shell chain that can mask failures. ",
-    "Inspect each ordered allSettled row: value is a run_command result; on rejection keep reason.evidence and reason.tool_failure. Never repeat successful siblings.\n",
+    "Each ordered row is {status,value}: value is a run_command result; on rejection keep reason.evidence and reason.tool_failure. Never repeat successful siblings.\n",
 );
 const NO_NESTED_COMMANDS: &str = "No native `exec_command` is registered.";
 
@@ -32,7 +33,7 @@ pub(super) const COLLECTION: &str = concat!(
     "Use `await await_command(load(\"build\"))` only when nothing else can proceed without it.\n",
     "- For interactive input, readiness, broad rg or inspecting failure, use `const r = await tools.exec_command(args)`. ",
     "It waits but returns nonzero exits as receipts (r.output, r.exit_code); r.session_id can mean running or unread output. ",
-    "Collect with `await await_command(r)` before treating it as final; when a nonzero exit is an answer, pass {expected_exit_code: 1 or [0,1]} as second argument to it or run_command. ",
+    "Collect with `await await_command(r)` before treating it as final. ",
     "If collection hits a limit and error.evidence.terminal still has an owned polling handle, resume with await_command(error.evidence.terminal); keep error.evidence.observations. Limits, result fields and stdin: `/workflows/processes`. ",
     "For a dev server or fixture that several cells use: `await keep_server(name, execArgs, {ready:[\"text it prints when up\"], inputs:[...files it reads only at start]})`; it reuses the running one while nothing changed.\n",
     "- To choose between designs by evidence, `await compare_designs({name: async root => {...}}, {prepare, measure, read})` tries each on its own copy of the current checkout. Contract: `/workflows/processes/compare_designs`.",
@@ -60,8 +61,8 @@ const KEEP_SERVER: &str = concat!(
 );
 const RUN_COMMANDS: &str = concat!(
     "await run_commands(steps) runs 1–4 independent noninteractive programs concurrently, once per step. ",
-    "Each step takes exec_command fields (program, optional args, no cmd or script_body) plus optional expected_exit_code. ",
-    "Returns Promise.allSettled rows in input order. Check each value.ok and terminal outcome; a fulfilled probe need not be successful. ",
+    "Each step takes exec_command fields (program, optional args, no cmd or script_body). ",
+    "Returns Promise.allSettled rows in input order. Check each value.ok and terminal outcome; a fulfilled row need not be successful. ",
     "A rejected row retains the original reason, including any evidence and live handles. Never retry the batch. ",
     "Keep dependent steps separate and check the prerequisite before launching the next.",
 );
@@ -127,7 +128,7 @@ pub(super) fn processes() -> serde_json::Value {
         ),
         "outcomes": concat!(
             "ok requires a clean drained zero exit; success mirrors the terminal outcome when known. Collection also settles a native no-match, a direct comparison reporting differences_found and a confirmed shutdown. Partial paths and formatting failures are not passes; use the terminal outcome to establish task success. ",
-            "expected_exit_code, one code or up to 16, collects a matching drained terminal receipt instead of rejecting, so a probe does not sink its Promise.all; the native exit code and failure status are unchanged. ",
+            "expected_exit_code, one code or up to 16, makes every other exit code reject; the native exit code and failure status are unchanged. ",
             "After closing stdin, use the final .terminal receipt from collecting that close result, not an earlier live receipt. A collection limit is not process failure."
         ),
         "collection": "Collection stops after 256 observations. That does not stop the process: inspect error.evidence for the current handle.",

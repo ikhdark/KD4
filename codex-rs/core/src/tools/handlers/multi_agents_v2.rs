@@ -51,6 +51,7 @@ pub(crate) use task::GetAgentTaskHandler;
 pub(crate) use task::PublishAgentPartialResultHandler;
 pub(crate) use task::SetAgentGateHandler;
 pub(crate) use task::SubmitAgentReceiptHandler;
+pub(crate) use task::settle_owed_report;
 pub(crate) use task::WaiveAgentGateHandler;
 pub(crate) use wait::Handler as WaitAgentHandler;
 

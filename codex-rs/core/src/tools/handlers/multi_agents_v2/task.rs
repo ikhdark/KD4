@@ -17,6 +17,7 @@ mod receipt;
 mod spec;
 
 use receipt::handle_submit_agent_receipt;
+pub(crate) use receipt::settle_owed_report;
 use super::schema::function_spec;
 use super::schema::object_schema;
 use spec::abandon_agent_task_spec;

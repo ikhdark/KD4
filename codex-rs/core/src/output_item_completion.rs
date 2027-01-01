@@ -38,6 +38,8 @@ pub(crate) use client_publication::last_visible_text;
 pub(crate) use client_publication::note_visible_text;
 pub(crate) use client_publication::publish_deferred_final_output;
 pub(crate) use client_publication::publish_interrupted_final_output;
+pub(crate) use client_publication::publish_sent_back_answer;
+pub(crate) use client_publication::send_back_held_answer;
 pub(crate) use turn_items::FinalizedAssistantOutput;
 pub(crate) use turn_items::FinalizedTurnItemFacts;
 pub(crate) use turn_items::finalize_non_tool_response_item;

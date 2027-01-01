@@ -225,8 +225,10 @@ impl ApplyPatchHandler {
             tool_name,
             payload,
             cancellation_token,
+            source,
             ..
         } = invocation;
+        let nested_deadline = source.nested_deadline();
         let turn = Arc::clone(&step_context.turn);
 
         let ToolPayload::Custom { input: patch_input } = payload else {
@@ -363,6 +365,7 @@ impl ApplyPatchHandler {
                     tool_name: tool_name.to_string(),
                     call_id: call_id.clone(),
                 },
+                nested_deadline,
             )
             .await
             {

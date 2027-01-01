@@ -68,6 +68,7 @@ pub(crate) use read_file::canonical_read_file_arguments;
 pub(crate) use read_file::validate_read_file_arguments;
 pub use read_tool_output::ReadToolOutputHandler;
 pub(crate) use read_tool_output::argument_hint as read_tool_output_argument_hint;
+pub(crate) use read_tool_output::validate_read_tool_output_arguments;
 pub(crate) use read_tool_output::route_audit_to_readable_owner;
 pub use request_user_input::RequestUserInputHandler;
 

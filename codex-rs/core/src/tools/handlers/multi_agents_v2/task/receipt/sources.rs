@@ -12,22 +12,22 @@ use codex_utils_path_uri::PathUri;
 use regex::Regex;
 use tokio_util::sync::CancellationToken;
 
-use crate::FunctionCallError;
 use crate::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tool_history::SnapshotRevision;
 use crate::tools::handlers::read_file::{MAX_FILE_BYTES, current_source_bytes};
 
+const NOT_SEALED: &str = "No receipt sealed.";
 const READ_GAPS: &str =
-    "No receipt sealed. This attempt's source reads do not support these cited or assigned files:";
+    "This attempt's source reads do not support these cited or assigned files:";
 const ASSIGNED_PATH_INVALID: &str = "the assigned path is not a valid location.";
 const NO_MATCHING_READ: &str =
     "matches no file that this attempt read or was assigned. Cite the full path, and read the file if you have not.";
 const AMBIGUOUS_PATH: &str =
     "exists under both the repository and the working directory. Cite the full path.";
 const INVALID_LINES: &str = "the cited line range is not valid. Lines start at 1.";
-const NOT_READ: &str = "assigned, but this attempt did not read it.";
+const NOT_READ: &str = "this attempt did not read it.";
 const CHANGED: &str =
     "changed after this attempt read it, and not only by an append. Read the cited lines again and check the finding.";
 const LINES_NOT_READ: &str =
@@ -40,7 +40,7 @@ const BEING_WRITTEN: &str =
     "changed during every check. Submit again when its writer is quiet; the earlier reads may still apply.";
 const UNREADABLE: &str = "could not be read as text now.";
 const NO_OBSERVATION: &str =
-    "No receipt sealed. This attempt has no successful source read, inspection or command result for the directory report.";
+    "This attempt has no successful source read, inspection or command result for the directory report.";
 const RECOVER_DIRECTORY: &str =
     "Investigate the assigned inputs first. If access is blocked, report needs_main with the missing evidence.";
 const RECOVER_READS: &str = concat!(
@@ -52,6 +52,15 @@ const RECOVER_READS: &str = concat!(
     "Use full paths for ambiguous references. A command, search hit or hash alone is not a source read. ",
     "If the files cannot be read, report the gap with needs_main and the affected criteria not_run.",
 );
+const LINES_SHOWN: &str = "KD4 read these lines for you just now:";
+/// Every gap was closed by the lines above it.
+const CONFIRM_SHOWN: &str = concat!(
+    "Check the report against the lines above. It is kept: if they support it as written, give your final answer now and KD4 seals it then. ",
+    "If a finding changes, submit the corrected report.",
+);
+/// A refusal reaches the model whole up to 12 KiB and 200 lines. Only lines that it has seen may count as read.
+const SHOWN_BYTES: usize = 8 * 1024;
+const SHOWN_LINES: usize = 120;
 
 type Lines = Vec<(usize, usize)>;
 
@@ -65,13 +74,35 @@ impl Gaps {
     }
 
     fn message(&self) -> String {
-        let mut message = READ_GAPS.to_owned();
+        let mut message = format!("{NOT_SEALED} {READ_GAPS}");
+        message.push_str(&self.list());
+        message
+    }
+
+    fn list(&self) -> String {
+        let mut message = String::new();
         for (reason, paths) in &self.0 {
             let paths = paths.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
             message.push_str(&format!("\n- {paths}: {reason}"));
         }
         message
     }
+}
+
+/// Current lines of one file that a refusal showed to the worker, by line number.
+#[derive(Clone)]
+pub(super) struct ShownLines {
+    uri: String,
+    rows: BTreeMap<usize, String>,
+}
+
+pub(super) struct SourceRefusal {
+    pub(super) kind: &'static str,
+    /// Which reads are missing, without the lines.
+    pub(super) gaps: String,
+    pub(super) shown: Vec<ShownLines>,
+    pub(super) message: String,
+    pub(super) next_action: &'static str,
 }
 
 // Only explicit file locations are citations. Do not infer scope from prose, counts,
@@ -104,8 +135,9 @@ pub(super) async fn reconcile(
     task: &AgentTask,
     repo_root: &str,
     draft: &ReceiptDraft,
-    arguments: &str,
-) -> Result<ReportReads, FunctionCallError> {
+    shown: &[ShownLines],
+    shows_lines: bool,
+) -> Result<ReportReads, SourceRefusal> {
     let history = session.clone_history().await;
     let thread = session.thread_id.to_string();
     let attempt = task.current_attempt.attempt_id;
@@ -143,12 +175,11 @@ pub(super) async fn reconcile(
         }
         needed.entry(names.one(uri.to_string()).await).or_default();
     }
-    let mut unresolved = BTreeSet::new();
     let evidence = draft.criterion_results.iter().filter_map(|result| result.evidence.as_deref());
     for (path, lines) in std::iter::once(draft.summary.as_str()).chain(evidence).flat_map(citations) {
         let name = path.as_str();
-        // Resolve only against the two advertised bases. A matching suffix, even
-        // if unique among the reads, says nothing about the file at this location.
+        // Resolve against the two advertised bases first. A matching suffix, even
+        // if unique among the reads, says nothing about a file at this location.
         let repo = PathUri::from_host_native_path(root.join(name)).ok();
         let local = environment.and_then(|env| env.cwd().join(name).ok());
         let mut places = Vec::new();
@@ -169,45 +200,131 @@ pub(super) async fn reconcile(
                         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
                     }
                 {
-                    unresolved.insert(name.to_owned());
                     gaps.add(AMBIGUOUS_PATH, name.to_owned());
                     continue;
                 }
                 needed.entry(uri).or_default().extend(lines);
             }
-            (found, _) => {
-                unresolved.insert(name.to_owned());
-                gaps.add(if found.is_some() { AMBIGUOUS_PATH } else { NO_MATCHING_READ }, name.to_owned());
-            }
+            (Some(_), _) => gaps.add(AMBIGUOUS_PATH, name.to_owned()),
+            (None, _) => match files_at(environment, &places).await.as_slice() {
+                // The file exists and was not read: its lines can still be shown.
+                [uri] => needed.entry(uri.clone()).or_default().extend(lines),
+                [] => {
+                    let known = reads.keys().chain(pages.keys()).chain(needed.keys());
+                    match only_file_ending_in(known, name) {
+                        Some(uri) => needed.entry(uri).or_default().extend(lines),
+                        None => gaps.add(NO_MATCHING_READ, name.to_owned()),
+                    }
+                }
+                _ => gaps.add(AMBIGUOUS_PATH, name.to_owned()),
+            },
         }
     }
     if !observed && needed.is_empty() && gaps.0.is_empty() {
-        return Err(super::receipt_validation_refusal(
-            "receipt_directory_observation", NO_OBSERVATION.into(),
-            &super::correction::offer(&step.turn, task, arguments, unresolved, RECOVER_DIRECTORY),
-        ));
+        return Err(SourceRefusal {
+            kind: "receipt_directory_observation", gaps: format!("\n- {NO_OBSERVATION}"), shown: Vec::new(),
+            message: format!("{NOT_SEALED} {NO_OBSERVATION}"), next_action: RECOVER_DIRECTORY,
+        });
     }
     let mut verified = Vec::new();
+    let mut now_shown = Vec::new();
+    let mut text = String::new();
+    let mut open = !gaps.0.is_empty();
     for (uri, lines) in needed {
         let name = PathUri::parse(&uri).map(|p| p.inferred_native_path_string()).unwrap_or_else(|_| uri.clone());
         if lines.iter().any(|&(start, end)| start == 0 || start > end) {
             gaps.add(INVALID_LINES, name);
+            open = true;
             continue;
         }
         let lines = codex_tool_artifacts::normalize_line_ranges(lines);
         let pages = pages.get(&uri).map(Vec::as_slice);
         match support(environment, &name, &uri, reads.get(&uri), pages, &lines).await {
             Ok((source_sha256, whole)) => verified.push((uri, source_sha256, whole, lines)),
-            Err(reason) => gaps.add(reason, name),
+            Err(reason) => {
+                let current = match reason {
+                    NOT_READ | CHANGED | LINES_NOT_READ | NOT_READ_WHOLE => current_rows(environment, &name, &uri, &lines).await,
+                    _ => None,
+                };
+                let Some((source_sha256, whole, rows)) = current else {
+                    gaps.add(reason, name);
+                    open = true;
+                    continue;
+                };
+                // The worker has seen these very lines in an earlier refusal and kept its report.
+                if shown.iter().any(|file| file.uri == uri && rows.iter().all(|(line, text)| file.rows.get(line) == Some(text))) {
+                    verified.push((uri, source_sha256, whole, lines));
+                    continue;
+                }
+                let page = rows.iter().fold(format!("\n{name}"), |page, (line, text)| format!("{page}\n{line}: {}", text.trim_end()));
+                let used = now_shown.iter().map(|file: &ShownLines| file.rows.len()).sum::<usize>();
+                if shows_lines && text.len() + page.len() <= SHOWN_BYTES && used + rows.len() <= SHOWN_LINES {
+                    text.push_str(&page);
+                    now_shown.push(ShownLines { uri, rows });
+                } else {
+                    open = true;
+                }
+                gaps.add(reason, name);
+            }
         }
     }
     if gaps.0.is_empty() {
         return Ok(ReportReads::from_verified(verified));
     }
-    Err(super::receipt_validation_refusal(
-        "receipt_source_reads", gaps.message(),
-        &super::correction::offer(&step.turn, task, arguments, unresolved, RECOVER_READS),
-    ))
+    let mut message = gaps.message();
+    if !text.is_empty() {
+        message = format!("{message}\n{LINES_SHOWN}{text}");
+    }
+    Err(SourceRefusal {
+        kind: "receipt_source_reads", gaps: gaps.list(), shown: now_shown, message,
+        next_action: if open { RECOVER_READS } else { CONFIRM_SHOWN },
+    })
+}
+
+/// The files among these places, each once.
+async fn files_at(environment: Option<&TurnEnvironment>, places: &[String]) -> Vec<String> {
+    let Some(env) = environment else { return Vec::new() };
+    let mut files = Vec::new();
+    for place in places {
+        if let Ok(path) = PathUri::parse(place)
+            && !files.contains(place)
+            && env.environment.get_filesystem().get_metadata(&path).await.is_ok_and(|found| !found.is_directory)
+        {
+            files.push(place.clone());
+        }
+    }
+    files
+}
+
+/// For a citation that names no existing file from either base, the one file of this attempt that it
+/// can mean. The checked receipt names that file in full.
+fn only_file_ending_in<'a>(known: impl Iterator<Item = &'a String>, name: &str) -> Option<String> {
+    let plain = |path: &str| path.replace('\\', "/").to_lowercase();
+    let ending = format!("/{}", plain(name).trim_start_matches("./"));
+    let mut matches = known.filter(|uri| PathUri::parse(uri.as_str())
+        .is_ok_and(|path| plain(&path.inferred_native_path_string()).ends_with(&ending)))
+        .collect::<BTreeSet<_>>().into_iter();
+    matches.next().filter(|_| matches.next().is_none()).cloned()
+}
+
+/// The cited lines of the current file, or all of it without any, with the hash of the file and whether
+/// that is the whole file. None if it is no readable text of snapshot size or a line does not exist.
+async fn current_rows(
+    environment: Option<&TurnEnvironment>, name: &str, uri: &str, lines: &[(usize, usize)],
+) -> Option<(String, bool, BTreeMap<usize, String>)> {
+    let (bytes, _) = current_source_bytes(environment, name, uri, false, MAX_FILE_BYTES).await.ok()??;
+    let DecodedFile::Text(text, decoded) = decode_for_selection(bytes, MAX_FILE_BYTES).await.ok()? else {
+        return None;
+    };
+    let all = text.split_inclusive('\n').collect::<Vec<_>>();
+    let whole = [(1, all.len())];
+    let mut rows = BTreeMap::new();
+    for &(start, end) in if lines.is_empty() { &whole } else { lines } {
+        let cited = all.get(start.checked_sub(1)?..end)?;
+        rows.extend((start..).zip(cited.iter().map(|line| (*line).to_owned())));
+    }
+    let sha256 = decoded.map_or_else(|| crate::tool_history::sha256(text.as_bytes()), |source| source.sha256);
+    Some((sha256, rows.len() == all.len(), rows))
 }
 
 /// A session can name the folder of its repository by a junction or in another case. Reads, scopes

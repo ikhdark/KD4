@@ -22,7 +22,9 @@ function numberedSourceLines({ start, text, offsets }) {
   return rows;
 }
 
-const maxSourceBatchBytes = 8 * 1024 * 1024;
+// Whole files of one read_files call, and what the lexical impact scan covers of them. Ordinary batches stay
+// far below it; a script that runs out of memory would lose all its work.
+const maxSourceBatchBytes = 32 * 1024 * 1024;
 const maxLiveLineRecoveryPages = 64;
 
 function exactSourceLineSpan(text, start, end) {

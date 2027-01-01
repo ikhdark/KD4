@@ -1,4 +1,4 @@
-//! Discover the patch workspace and admit patch and handoff operations against one deadline.
+//! Discover the patch workspace and let patch and handoff operations wait for their turn in it.
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -72,8 +72,23 @@ struct PatchGateRegistry {
 
 static PATCH_GATES: OnceLock<Mutex<PatchGateRegistry>> = OnceLock::new();
 
-/// Time budget shared by discovery and ownership admission.
-const PATCH_GATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A responsive filesystem names the workspace well within this.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait for a turn. The guards of the operation are checked after it, so nothing stale is
+/// written, and cancelling the call withdraws the wait.
+const TURN_TIMEOUT: Duration = Duration::from_millis(codex_code_mode::WORKSPACE_WRITE_WAIT_MS);
+/// What a nested call keeps of its own deadline for the work after the wait.
+const WORK_RESERVE: Duration = Duration::from_secs(45);
+
+fn turn_deadline(nested_deadline: Option<std::time::Instant>) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    let limit = now + TURN_TIMEOUT;
+    nested_deadline.map_or(limit, |outer| {
+        tokio::time::Instant::from_std(outer).checked_sub(WORK_RESERVE).unwrap_or(now)
+            .max(now + DISCOVERY_TIMEOUT)
+            .min(limit)
+    })
+}
 
 /// What must hold still while an operation runs. Operations whose claims are disjoint run together.
 pub(crate) enum OperationClaim<'a> {
@@ -89,9 +104,10 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
     native_cwd: &AbsolutePathBuf,
     claim: OperationClaim<'_>,
     call: WorkspaceGateCall,
+    nested_deadline: Option<std::time::Instant>,
 ) -> Result<WorkspaceLease, AdmissionRefusal> {
-    let deadline = tokio::time::Instant::now() + PATCH_GATE_TIMEOUT;
-    let mut record = OperationWait::begin(call.clone(), PATCH_GATE_TIMEOUT);
+    let deadline = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
+    let mut record = OperationWait::begin(call.clone(), DISCOVERY_TIMEOUT);
     let discovered = tokio::time::timeout_at(deadline, async {
         let canonical_cwd = tokio::fs::canonicalize(native_cwd.as_path())
             .await
@@ -131,11 +147,13 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
             record.finish(ToolLifecycleWakeReason::Timeout);
             return Err(AdmissionRefusal::Unanswered(format!(
                 "workspace discovery timed out after {} seconds before reaching the patch gate; check that the workspace filesystem is responsive before retrying.",
-                PATCH_GATE_TIMEOUT.as_secs()
+                DISCOVERY_TIMEOUT.as_secs()
             )));
         }
     };
 
+    let waiting = tokio::time::Instant::now();
+    let deadline = turn_deadline(nested_deadline);
     record.admission(footprint.is_some(), deadline);
     let gate = patch_gate(identity);
     let admission = crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(call, async {
@@ -156,8 +174,8 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
             let detail = record.timeout_detail();
             record.finish(ToolLifecycleWakeReason::Timeout);
             Err(AdmissionRefusal::Busy(format!(
-                "workspace gate admission timed out ({} seconds including discovery).{detail}",
-                PATCH_GATE_TIMEOUT.as_secs(),
+                "workspace gate admission timed out after {} seconds.{detail}",
+                waiting.elapsed().as_secs(),
             )))
         }
     }

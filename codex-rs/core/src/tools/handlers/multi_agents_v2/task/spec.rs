@@ -60,10 +60,6 @@ const CHANGE_SUMMARY: &str = "Concise description of the change.";
 const SUBMIT_RECEIPT: &str = "Seal the calling typed agent's receipt against its bound assignment and current attempt. \
     The caller cannot select an assignment or attempt, and a sealed receipt is immutable. \
     An abandoned receipt can only report not_run criteria; it does not resolve requirements.";
-const RECEIPT_RECHECK: &str = concat!(
-    "Only after a source refusal: recheck and seal that draft this turn. ",
-    "Map exact unresolved citation paths to replacements or use {} after acquiring missing reads.",
-);
 const RECEIPT_STATUS: &str = "Agent's terminal status claim.";
 const RECEIPT_SUMMARY: &str = "Concise final task summary.";
 const RECEIPT_CRITERIA: &str = "One result for every effective acceptance criterion.";
@@ -192,7 +188,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
     function_spec(
         SUBMIT_AGENT_RECEIPT_TOOL,
         SUBMIT_RECEIPT,
-        with_receipt_correction(object_schema(
+        object_schema(
             [
                 (
                     "status",
@@ -233,25 +229,8 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                 ),
             ],
             &["status", "summary", "criterion_results"],
-        )),
+        ),
     )
-}
-
-fn with_receipt_correction(full: JsonSchema) -> JsonSchema {
-    let correction = object_schema(
-        [
-            ("draft_id", JsonSchema::string(None)),
-            ("citation_paths", JsonSchema {
-                description: Some(RECEIPT_RECHECK.into()),
-                ..JsonSchema::object(Default::default(), None, Some(JsonSchema::string(None).into()))
-            }),
-        ],
-        &["draft_id", "citation_paths"],
-    );
-    JsonSchema {
-        one_of: Some(vec![full, correction]),
-        ..JsonSchema::object(Default::default(), None, None)
-    }
 }
 
 fn gate_attempt_schema() -> JsonSchema {

@@ -61,17 +61,25 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
 
     // Every typed worker submits a receipt. State the shape once to avoid a
     // separate schema lookup.
+    let arguments = receipt_arguments([RECEIPT_CRITERION_PLACEHOLDER]);
+    instructions.push_str(&format!("\n\n{RECEIPT_ARGUMENTS}\n{arguments}"));
+}
+
+/// The arguments of a report with one row for each of these criteria.
+pub(in crate::tools::handlers::multi_agents_v2) fn receipt_arguments<'a>(
+    criteria: impl IntoIterator<Item = &'a str>,
+) -> serde_json::Value {
     let criterion_status = CriterionStatus::ALL.iter().map(|status| status.as_str()).collect::<Vec<_>>().join("|");
-    let arguments = serde_json::json!({
+    let rows = criteria.into_iter().map(|id| serde_json::json!({
+        "criterion_id": id,
+        "status": criterion_status,
+        "evidence": RECEIPT_EVIDENCE_PLACEHOLDER,
+    })).collect::<Vec<_>>();
+    serde_json::json!({
         "status": RECEIPT_TEMPLATE_STATUSES.map(AgentStatusClaim::as_str).join("|"),
         "summary": "<outcome>",
-        "criterion_results": [{
-            "criterion_id": RECEIPT_CRITERION_PLACEHOLDER,
-            "status": criterion_status,
-            "evidence": RECEIPT_EVIDENCE_PLACEHOLDER,
-        }],
-    });
-    instructions.push_str(&format!("\n\n{RECEIPT_ARGUMENTS}\n{arguments}"));
+        "criterion_results": rows,
+    })
 }
 
 fn is_json_file(scope: &RepoScope) -> bool {

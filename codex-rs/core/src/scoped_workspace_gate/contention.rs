@@ -16,7 +16,7 @@ use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
 const BLOCKER_LIMIT: usize = 4;
 const WAIT_THRESHOLD: Duration = Duration::from_millis(100);
 const NO_CONFLICT: &str =
-    " No conflicting claim was observed. The deadline also includes discovery and footprint revalidation.";
+    " No conflicting claim was observed. The deadline also includes footprint revalidation.";
 const OTHER_SESSION: &str =
     " A conflicting call that is not one of yours belongs to another session or agent using the same gate.";
 const WAIT_FOR_HOLDER: &str =

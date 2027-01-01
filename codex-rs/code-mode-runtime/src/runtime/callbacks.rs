@@ -1,10 +1,14 @@
 //! The small callbacks that control the running cell.
 
 mod admission;
+mod command_exits;
 mod tool_call;
 
 use super::RuntimeState;
 pub(super) use admission::callback_capacity_available;
+pub(super) use command_exits::CommandExits;
+pub(super) use command_exits::cell_source_callback;
+pub(super) use command_exits::hold_effects_callback;
 pub(super) use tool_call::tool_callback;
 
 pub(super) fn is_proxy_callback(

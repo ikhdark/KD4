@@ -140,9 +140,18 @@ function installCommandCollection({
     return normalized;
   }
   function collectionOptions({ expected_exit_code } = {}) {
-    return { expectedCodes: expectedExitCodes(expected_exit_code) };
+    return { expectedCodes: expectedExitCodes(expected_exit_code), returnsFailure: true };
   }
-  async function collectCommand(initial, { expectedCodes } = {}, prior = [], launch) {
+  // A script that deals with errors gets a failed command as one. In any other script that error
+  // would only take the results of all its other calls along.
+  const dealsWithErrors = /\bcatch\b|\ballSettled\b|\brejected\b|\breason\b|\.then\s*\(/;
+  // The outcome decides something: a condition, a negation or a comparison, not just a print.
+  const checksOutcome = /\b(?:if|while)\s*\([^;{]*\.(?:ok|success|exit_code|terminal|outcome)\b|!\s*[\w$.[\]]+\.(?:ok|success)\b|\.(?:ok|success|exit_code)\b\s*(?:\?|&&|\|\||[!=]==?|[<>])/;
+  const commandLabel = launch => {
+    const label = (launch?.program ?? launch?.cmd ?? launch?.script_body ?? "a command") + "";
+    return label.replace(/\s+/g, " ").slice(0, 120).toWellFormed();
+  };
+  async function collectCommand(initial, { expectedCodes, returnsFailure } = {}, prior = [], launch) {
       // Capture the host's steady clock for this observation chain. Wall-clock
       // corrections must not lengthen the budget or invalidate a live handle.
       const now = globalThis.__codex_monotonic_now;
@@ -327,7 +336,13 @@ function installCommandCollection({
                 (expectedNonzeroExit(current) && (current.search_no_match === true || current.output_drained === true))
               : expectedCodes.includes(current.exit_code) && current.completion_recovered !== true &&
                 canCheckCommandExit(current);
-            if (accepted) {
+            const source = accepted || !returnsFailure || expectedCodes !== undefined ||
+              current.completion_recovered === true || afterRejectedExit(current) === undefined
+              ? undefined : globalThis.__codex_cell_source();
+            const returned = source !== undefined && !dealsWithErrors.test(source);
+            if (returned && !checksOutcome.test(source))
+              globalThis.__codex_hold_effects(commandLabel(launch), current.exit_code);
+            if (accepted || returned) {
               if (retainedBytes > maxEvidenceBytes)
                 reject("command settled but its completed evidence exceeded the byte limit" + closedRecovery, evidence);
               evidence.ok = cleanCommandExit(current);

@@ -1,8 +1,7 @@
 //! Owns re-observing the identity of a source that was read earlier.
 
-use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::read_file::MAX_FILE_BYTES;
-use crate::tools::handlers::read_file::ReadFileArgs;
+use crate::tools::handlers::read_file::parse_read_file_arguments;
 
 /// Recheck the URI before reading. An absent opened identity cannot certify
 /// the underlying object for disclosure.
@@ -35,7 +34,7 @@ pub(crate) async fn current_file_fingerprint(
     arguments: &str,
     expected_source: Option<&std::path::Path>,
 ) -> Option<(String, u64)> {
-    let Ok(args) = parse_arguments::<ReadFileArgs>(arguments) else {
+    let Ok(args) = parse_read_file_arguments(arguments) else {
         return None;
     };
     if crate::tools::handlers::read_file::is_host_locator(&args.path) || args.encoding.is_some() {
