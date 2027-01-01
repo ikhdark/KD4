@@ -2,14 +2,20 @@
 
 use crate::outgoing_message::OutgoingMessage;
 use codex_app_server_protocol_types::DynamicToolCallOutputContentItem;
+use codex_app_server_protocol_types::DynamicToolCallStatus;
 use codex_app_server_protocol_types::PatchChangeKind;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::ThreadStatus;
 use serde_json::Value;
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
 
 pub const REMOTE_PREVIEW_FIELD_BYTES: usize = 8 * 1024;
+/// Room for the omission marker, which also replaces a longer receipt outright.
+const FIELD_MARKER_RESERVE: usize = 128;
+const INTERNAL_NAMESPACE: &str = "codex.internal";
+const NESTED_CALL_RECEIPT_TOOL: &str = "code_mode_tool_call";
 const RESPONSE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const NOTICE_TEXT_BYTES: usize = 64 * 1024;
 const FIELD_MARKER_PREFIX: &str = "\n[Phone preview: ";
@@ -22,6 +28,31 @@ const AGGREGATE_MARKER: &str =
 enum TextKind {
     Plain,
     UnifiedDiff,
+    /// The raw request and result envelope of a nested call that succeeded.
+    /// Evidence for export, not conversation content; Desktop hides it too.
+    Receipt,
+}
+
+impl TextKind {
+    fn limit(self) -> usize {
+        match self {
+            Self::Plain | Self::UnifiedDiff => REMOTE_PREVIEW_FIELD_BYTES,
+            Self::Receipt => FIELD_MARKER_RESERVE,
+        }
+    }
+
+    /// Decides for live notices and history pages alike. A receipt that did not
+    /// plainly succeed keeps its text, so its reason stays readable.
+    fn of_tool_output(namespace: Option<&str>, tool: Option<&str>, succeeded: bool) -> Self {
+        if namespace == Some(INTERNAL_NAMESPACE)
+            && tool == Some(NESTED_CALL_RECEIPT_TOOL)
+            && succeeded
+        {
+            Self::Receipt
+        } else {
+            Self::Plain
+        }
+    }
 }
 
 type TextVisitor<'a> = dyn FnMut(&mut String, TextKind) + 'a;
@@ -79,7 +110,7 @@ fn complete_diff_prefix(value: &str, limit: usize) -> usize {
 
 /// Return the retained source bytes and total preview bytes, including any marker.
 fn field_size(value: &str, remaining: usize, kind: TextKind) -> (usize, usize) {
-    let limit = REMOTE_PREVIEW_FIELD_BYTES.min(remaining);
+    let limit = kind.limit().min(remaining);
     if value.len() <= limit {
         return (value.len(), value.len());
     }
@@ -88,7 +119,7 @@ fn field_size(value: &str, remaining: usize, kind: TextKind) -> (usize, usize) {
         return (end, end);
     }
     // Keep the established per-field prefix and count when that preview fits.
-    let end = value.floor_char_boundary(limit.saturating_sub(128));
+    let end = value.floor_char_boundary(limit.saturating_sub(FIELD_MARKER_RESERVE));
     let digits = (value.len() - end).ilog10() as usize + 1;
     (
         end,
@@ -121,7 +152,7 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
             let omitted = value.len() - end;
             if omitted != 0 {
                 value.truncate(end);
-                if kind == TextKind::Plain {
+                if kind != TextKind::UnifiedDiff {
                     value.push_str(&format!(
                         "{FIELD_MARKER_PREFIX}{omitted}{FIELD_MARKER_SUFFIX}"
                     ));
@@ -143,19 +174,19 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
     });
 }
 
-fn field(value: &mut Value, name: &str, visit: &mut TextVisitor<'_>) {
+fn field(value: &mut Value, name: &str, kind: TextKind, visit: &mut TextVisitor<'_>) {
     if let Some(Value::String(value)) = value.get_mut(name) {
-        visit(value, TextKind::Plain);
+        visit(value, kind);
     }
 }
 
-fn content(parts: &mut [Value], visit: &mut TextVisitor<'_>) {
+fn content(parts: &mut [Value], kind: TextKind, visit: &mut TextVisitor<'_>) {
     for part in parts {
         match part.get("type").and_then(Value::as_str) {
-            Some("text" | "inputText") => field(part, "text", visit),
+            Some("text" | "inputText") => field(part, "text", kind, visit),
             Some("resource") => {
                 if let Some(resource) = part.get_mut("resource") {
-                    field(resource, "text", visit);
+                    field(resource, "text", kind, visit);
                 }
             }
             // Keep image data, resource identities and other typed blocks valid.
@@ -167,8 +198,15 @@ fn content(parts: &mut [Value], visit: &mut TextVisitor<'_>) {
 fn item(value: &mut Value, visit: &mut TextVisitor<'_>) {
     match value.get("type").and_then(Value::as_str) {
         Some("commandExecution") => {
+            // The aggregated output already carries this exact text.
+            if value.get("stdout").is_some_and(|stdout| {
+                stdout.is_string() && value.get("aggregatedOutput") == Some(stdout)
+            }) && let Some(fields) = value.as_object_mut()
+            {
+                fields.remove("stdout");
+            }
             for name in ["aggregatedOutput", "stdout", "stderr"] {
-                field(value, name, visit);
+                field(value, name, TextKind::Plain, visit);
             }
         }
         Some("fileChange") => {
@@ -188,8 +226,15 @@ fn item(value: &mut Value, visit: &mut TextVisitor<'_>) {
             }
         }
         Some("dynamicToolCall") => {
+            let kind = TextKind::of_tool_output(
+                value.get("namespace").and_then(Value::as_str),
+                value.get("tool").and_then(Value::as_str),
+                value.get("status").and_then(Value::as_str) == Some("completed")
+                    && value.get("success").and_then(Value::as_bool) != Some(false)
+                    && value.get("error").is_none_or(Value::is_null),
+            );
             if let Some(parts) = value.get_mut("contentItems").and_then(Value::as_array_mut) {
-                content(parts, visit);
+                content(parts, kind, visit);
             }
         }
         Some("mcpToolCall") => {
@@ -197,7 +242,7 @@ fn item(value: &mut Value, visit: &mut TextVisitor<'_>) {
                 .pointer_mut("/result/content")
                 .and_then(Value::as_array_mut)
             {
-                content(parts, visit);
+                content(parts, TextKind::Plain, visit);
             }
         }
         // User/assistant text, identities, arguments, statuses and errors are exact.
@@ -241,6 +286,10 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
             stderr,
             ..
         } => {
+            // The aggregated output already carries this exact text.
+            if stdout.is_some() && stdout == aggregated_output {
+                *stdout = None;
+            }
             for value in [aggregated_output, stdout, stderr].into_iter().flatten() {
                 visit(value, TextKind::Plain);
             }
@@ -252,19 +301,31 @@ fn typed_item(value: &mut ThreadItem, visit: &mut TextVisitor<'_>) {
             }
         }
         ThreadItem::DynamicToolCall {
+            namespace,
+            tool,
+            status,
+            success,
+            error,
             content_items: Some(parts),
             ..
         } => {
+            let kind = TextKind::of_tool_output(
+                namespace.as_deref(),
+                Some(tool),
+                *status == DynamicToolCallStatus::Completed
+                    && *success != Some(false)
+                    && error.is_none(),
+            );
             for part in parts {
                 if let DynamicToolCallOutputContentItem::InputText { text } = part {
-                    visit(text, TextKind::Plain);
+                    visit(text, kind);
                 }
             }
         }
         ThreadItem::McpToolCall {
             result: Some(result),
             ..
-        } => content(&mut result.content, visit),
+        } => content(&mut result.content, TextKind::Plain, visit),
         _ => {}
     }
 }
@@ -308,6 +369,19 @@ pub fn preview_remote_notification(message: &mut OutgoingMessage) {
                 developer_instructions: None,
             },
         });
+    }
+    // No phone view reads harness phases, and they change many times a second.
+    // Without them, notices that only changed the phase are exact repeats,
+    // which the connection's delivery owner does not send again.
+    if let ServerNotification::ThreadStatusChanged(notice) = notification
+        && let ThreadStatus::Active { harness_phases, .. } = &mut notice.status
+    {
+        *harness_phases = None;
+    }
+    // A journal identity names one emission and would keep each from being
+    // merged with the next. The route observation already recorded it.
+    if let ServerNotification::AgentMessageDelta(notice) = notification {
+        notice.source_occurrence = None;
     }
     preview(NOTICE_TEXT_BYTES, |visit| match notification {
         ServerNotification::ItemStarted(notice) => typed_item(&mut notice.item, visit),

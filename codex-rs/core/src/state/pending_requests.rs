@@ -63,6 +63,13 @@ impl TurnState {
         let _ = self.remove_pending_approval_if(key, PendingApproval::is_closed);
     }
 
+    /// Dynamic tools are answered by the client itself, not by its user.
+    pub(crate) fn awaits_user(&self) -> bool {
+        !(self.pending_approvals.is_empty()
+            && self.pending_user_input.is_empty()
+            && self.pending_elicitations.is_empty())
+    }
+
     pub(crate) fn clear_pending_waiters(&mut self) {
         self.pending_approvals.clear();
         self.pending_user_input.clear();

@@ -204,6 +204,7 @@ impl ThreadRequestProcessor {
             initial_turns_page,
         } = params;
         let include_turns = !exclude_turns;
+        let applied_overrides = request_overrides.clone();
 
         let history_load = request_phase_observation(diagnostic_operation, "thread_resume_history_load");
         let resume_result = if let Some(history) = history {
@@ -265,6 +266,9 @@ impl ThreadRequestProcessor {
                 diagnostic_operation,
             )
             .await?;
+
+        let applied_config = applied_overrides
+            .map(|overrides| (overrides, Arc::clone(&config.config_layer_stack)));
 
         let response_history_build = request_phase_observation(diagnostic_operation, "thread_resume_history_projection");
         let (thread_history, view) =
@@ -393,6 +397,7 @@ impl ThreadRequestProcessor {
                     session_configured,
                     resume_source_thread,
                     view,
+                    applied_config,
                     app_server_client: (app_server_client_name, app_server_client_version),
                     dynamic_tool_executor,
                     thread_list_state_permit: _thread_list_state_permit,

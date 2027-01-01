@@ -156,11 +156,15 @@ impl TurnOutputState {
         !matches!(self.answer, AnswerDelivery::Missing)
     }
 
-    pub(super) fn answer_text(&self) -> Option<String> {
+    pub(super) fn answer_message(&self) -> Option<&codex_protocol::protocol::AcceptedFinalMessage> {
         match &self.answer {
-            AnswerDelivery::Message(message) => Some(message.text.clone()),
+            AnswerDelivery::Message(message) => Some(message),
             _ => None,
         }
+    }
+
+    pub(super) fn answer_text(&self) -> Option<String> {
+        self.answer_message().map(|message| message.text.clone())
     }
 
     pub(super) fn take_answer(&mut self) -> Option<codex_protocol::protocol::AcceptedFinalMessage> {

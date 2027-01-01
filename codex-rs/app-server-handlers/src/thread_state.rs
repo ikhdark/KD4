@@ -1,6 +1,7 @@
 //! A thread's live turn history with its listener binding, settings, state manager.
 
 mod active_stream_replay;
+mod applied_config;
 mod command_output_replay;
 mod listener_command;
 mod pending_replies;
@@ -63,6 +64,9 @@ pub(crate) struct TurnSummary {
     pub(crate) started_at: Option<i64>,
     pub(crate) last_error: Option<TurnError>,
     pub(crate) origin_connection_id: Option<ConnectionId>,
+    /// Streams that replaced a subscriber while this turn ran. They are owed
+    /// its end and nothing else of the thread.
+    pub(crate) end_inheritors: Vec<ConnectionId>,
 }
 
 pub(crate) struct PreparedTurnIndex(ThreadTurnIndex);
@@ -97,6 +101,7 @@ pub(crate) struct ThreadState {
     turn_index_rollback_generation: u64,
     turn_origin_tracker: TurnOriginTracker,
     listener_thread: Option<Weak<CodexThread>>,
+    applied_config: Option<applied_config::AppliedConfig>,
 }
 
 impl ThreadState {
@@ -141,6 +146,7 @@ impl ThreadState {
         self.turn_summary_id = None;
         self.pending_turn_summaries.clear();
         self.listener_thread = None;
+        self.applied_config = None;
     }
 
     pub(crate) fn listener_command_tx(&self) -> Option<mpsc::Sender<ThreadListenerCommand>> {
@@ -350,6 +356,31 @@ impl ThreadState {
         } else {
             self.pending_turn_summaries.get_mut(turn_id)
         }
+    }
+
+    /// Owes `successor` the end of every unfinished turn, or only of those
+    /// already owed to `inherited_from`. Returns whether there was one.
+    fn inherit_turn_ends(
+        &mut self,
+        inherited_from: Option<ConnectionId>,
+        successor: ConnectionId,
+    ) -> bool {
+        let current_runs = self.turn_summary_id.is_some() || self.open_turn_id().is_some();
+        let mut owed = false;
+        for summary in current_runs
+            .then_some(&mut self.turn_summary)
+            .into_iter()
+            .chain(self.pending_turn_summaries.values_mut())
+        {
+            if inherited_from.is_some_and(|from| !summary.end_inheritors.contains(&from)) {
+                continue;
+            }
+            owed = true;
+            if !summary.end_inheritors.contains(&successor) {
+                summary.end_inheritors.push(successor);
+            }
+        }
+        owed
     }
 
     pub(crate) fn take_turn_summary(&mut self, turn_id: &str) -> TurnSummary {
@@ -640,6 +671,9 @@ struct ThreadStateManagerInner {
     live_connections: HashMap<ConnectionId, ConnectionCapabilities>,
     threads: HashMap<ThreadId, ThreadEntry>,
     thread_ids_by_connection: HashMap<ConnectionId, HashSet<ThreadId>>,
+    /// Threads whose running turn's end a connection inherited, so that the
+    /// stream that replaces it in turn inherits the same.
+    inherited_turn_ends: HashMap<ConnectionId, HashSet<ThreadId>>,
     in_flight_tasks: HashMap<String, InFlightTaskReference>,
     in_flight_turn_starts: HashMap<ThreadId, String>,
     in_flight_client_submissions: HashMap<ThreadId, (String, String, String)>,

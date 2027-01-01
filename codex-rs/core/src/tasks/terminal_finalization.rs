@@ -29,6 +29,9 @@ use super::terminal_timing::archive_terminal_timing;
 use super::terminal_timing::terminal_event;
 use super::unsaved_turn_record_warning;
 
+/// Reading large worker folders took over a minute, and the user who pressed Stop waited for it.
+const STOPPED_TURN_COVERAGE_LIMIT: Duration = Duration::from_secs(2);
+
 impl Session {
     pub(super) async fn finalize_turn_terminal(self: &Arc<Self>, finalization: &mut TerminalFinalization) {
         let turn_context = Arc::clone(&finalization.task.turn_context);
@@ -36,6 +39,10 @@ impl Session {
             .turn_metadata_state
             .cancel_git_enrichment_task();
 
+        // Stopping the worker can take half a minute, and a finished answer need not wait for it.
+        if finalization.abort_reason == Some(TurnAbortReason::Interrupted) {
+            crate::output_item_completion::publish_interrupted_final_output(self, &turn_context).await;
+        }
         let (requires_abort_cleanup, known_fatal_error, stopped_agents) = self
             .stop_worker_with_owned_agents(finalization, &turn_context)
             .await;
@@ -73,7 +80,9 @@ impl Session {
         let has_answer = finalization.abort_reason.is_none()
             && matches!(&finalization.outcome, TurnTerminalOutcome::Completed { result }
                 if result.accepted_final_message.is_some() || result.surfaced_result.is_some());
-        crate::session::candidate::save_unfinished_work(self, &turn_context, has_answer).await;
+        let coverage_limit = (finalization.abort_reason == Some(TurnAbortReason::Interrupted))
+            .then_some(STOPPED_TURN_COVERAGE_LIMIT);
+        crate::session::candidate::save_unfinished_work(self, &turn_context, has_answer, coverage_limit).await;
         turn_context.turn_timing_state.begin_finalization();
 
         let abort_reason = finalization.abort_reason.clone();

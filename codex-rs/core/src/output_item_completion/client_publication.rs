@@ -1,22 +1,70 @@
 //! Owns when an unstreamed item becomes visible to clients.
 
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::PoisonError;
 
+use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::ImageGenerationItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::MessagePhase;
+use codex_protocol::protocol::AcceptedFinalMessage;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use super::turn_items::assistant_message_text;
+
+const STOPPED_WHILE_CHECKED: &str =
+    "_This turn was stopped before KD4 finished checking this answer._";
 
 /// Turn-local client publication only. Authored history and finalized facts
 /// retain their existing owner; rejected candidates never become completed UI items.
 #[derive(Default)]
 pub(crate) struct DeferredFinalOutput {
     pub(super) items: Mutex<Vec<TurnItem>>,
+    /// The finished answer of the newest request, while its checks decide about it.
+    held: StdMutex<Option<AcceptedFinalMessage>>,
+}
+
+impl DeferredFinalOutput {
+    pub(crate) fn hold(&self, answer: Option<AcceptedFinalMessage>) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// A repair may reuse the rejected candidate's provider ID. Only the
+    /// accepted text and phase may reach the UI, and only once.
+    async fn take(&self, accepted: &AcceptedFinalMessage) -> Option<TurnItem> {
+        let items = std::mem::take(&mut *self.items.lock().await);
+        items.into_iter().rev().find(|item| {
+            let TurnItem::AgentMessage(message) = item else { return false };
+            message.id == accepted.item_id
+                && (message.phase == Some(MessagePhase::FinalAnswer))
+                    == (accepted.origin == codex_protocol::protocol::AcceptedFinalMessageOrigin::AssistantFinal)
+                && assistant_message_text(message) == accepted.text
+        })
+    }
+}
+
+/// When the user last got new text in this turn, or when the turn began.
+struct LastVisibleText(StdMutex<Instant>);
+
+fn last_visible(turn: &TurnContext) -> Arc<LastVisibleText> {
+    turn.extension_data.get_or_init(|| LastVisibleText(StdMutex::new(Instant::now())))
+}
+
+pub(crate) fn note_visible_text(turn: &TurnContext) {
+    *last_visible(turn).0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+}
+
+pub(crate) fn last_visible_text(turn: &TurnContext) -> Instant {
+    *last_visible(turn).0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn deferred_final_output(
@@ -36,22 +84,37 @@ pub(crate) fn deferred_final_output(
 pub(crate) async fn publish_deferred_final_output(
     sess: &Session,
     turn: &TurnContext,
-    accepted: &codex_protocol::protocol::AcceptedFinalMessage,
+    accepted: &AcceptedFinalMessage,
 ) {
     let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
         return;
     };
     // Never hold the buffer lock while acquiring session/event locks.
-    let items = std::mem::take(&mut *buffer.items.lock().await);
-    // A repair may reuse the rejected candidate's provider ID. Only the
-    // accepted text and phase may reach the UI, and only once.
-    if let Some(item) = items.into_iter().rev().find(|item| {
-        let TurnItem::AgentMessage(message) = item else { return false };
-        message.id == accepted.item_id
-            && (message.phase == Some(MessagePhase::FinalAnswer))
-                == (accepted.origin == codex_protocol::protocol::AcceptedFinalMessageOrigin::AssistantFinal)
-            && assistant_message_text(message) == accepted.text
-    }) {
+    if let Some(item) = buffer.take(accepted).await {
+        emit_synthetic_item_start(sess, turn, &item).await;
+        sess.emit_turn_item_completed(turn, item).await;
+    }
+}
+
+/// An answer that was finished when the user stopped the turn is still worth reading,
+/// so it is shown and says that it was not checked. The worker may still be running:
+/// whoever takes the buffer publishes, so the answer appears once. History keeps it as
+/// the model wrote it.
+pub(crate) async fn publish_interrupted_final_output(sess: &Session, turn: &TurnContext) {
+    let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
+        return;
+    };
+    let held = buffer.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+    // A caller that asked for a schema cannot read an answer with a remark.
+    if turn.final_output_json_schema.is_some() {
+        return;
+    }
+    let Some(answer) = held else { return };
+    if let Some(TurnItem::AgentMessage(mut message)) = buffer.take(&answer).await {
+        message.content = vec![AgentMessageContent::Text {
+            text: format!("{}\n\n{STOPPED_WHILE_CHECKED}", answer.text.trim_end()),
+        }];
+        let item = TurnItem::AgentMessage(message);
         emit_synthetic_item_start(sess, turn, &item).await;
         sess.emit_turn_item_completed(turn, item).await;
     }
@@ -99,6 +162,7 @@ pub(crate) async fn emit_synthetic_item_start(
     if text.is_empty() {
         return;
     }
+    note_visible_text(turn_context);
     sess.send_event(
         turn_context,
         codex_protocol::protocol::EventMsg::AgentMessageContentDelta(

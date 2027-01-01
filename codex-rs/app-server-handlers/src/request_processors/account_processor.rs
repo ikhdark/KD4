@@ -62,6 +62,7 @@ pub(crate) struct AccountRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
     backend_client: Arc<std::sync::Mutex<(String, BackendClient)>>,
+    discovered_account: Arc<std::sync::Mutex<Option<workspace_routing::DiscoveredAccount>>>,
     active_login: Arc<LoginRegistry>,
 }
 
@@ -85,6 +86,7 @@ impl AccountRequestProcessor {
                 config.chatgpt_base_url.clone(),
                 backend_client,
             ))),
+            discovered_account: Default::default(),
             active_login: Arc::new(LoginRegistry {
                 turn: Arc::new(tokio::sync::Semaphore::new(1)),
                 active: Default::default(),
@@ -245,7 +247,7 @@ impl AccountRequestProcessor {
         };
         let account = account_state.map(Account::from);
         let workspace_routing = if account.is_some() {
-            self.workspace_routing(&config).await
+            self.workspace_routing(&config, auth_epoch, do_refresh).await
         } else {
             None
         };

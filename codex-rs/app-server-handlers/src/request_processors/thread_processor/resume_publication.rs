@@ -4,11 +4,13 @@ use super::ThreadRequestProcessor;
 use super::pages::omit_initial_turn_timing;
 use super::request_phase_observation;
 use super::resume_view::ResumeView;
+use codex_config::ConfigLayerStack;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::EnsureConversationListenerResult;
+use crate::request_processors::HashMap;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Result;
 use crate::request_processors::SessionConfiguredEvent;
@@ -33,6 +35,8 @@ pub(super) struct ResumedThread<'a> {
     pub(super) session_configured: SessionConfiguredEvent,
     pub(super) resume_source_thread: Option<StoredThread>,
     pub(super) view: ResumeView,
+    /// The raw config overrides of this load and the layers it resolved with them.
+    pub(super) applied_config: Option<(HashMap<String, serde_json::Value>, Arc<ConfigLayerStack>)>,
     pub(super) app_server_client: (Option<String>, Option<String>),
     pub(super) dynamic_tool_executor: bool,
     pub(super) thread_list_state_permit: ThreadResumePermit,
@@ -51,6 +55,7 @@ impl ThreadRequestProcessor {
             session_configured,
             resume_source_thread,
             mut view,
+            applied_config,
             app_server_client: (app_server_client_name, app_server_client_version),
             dynamic_tool_executor,
             thread_list_state_permit: mut _thread_list_state_permit,
@@ -78,7 +83,17 @@ impl ThreadRequestProcessor {
             .ensure_conversation_listener(thread_id, request_id.connection_id, false)
             .await
         {
-            Ok(EnsureConversationListenerResult::Attached) => {}
+            Ok(EnsureConversationListenerResult::Attached) => {
+                if let Some((config, layers)) = applied_config {
+                    let settings = codex_thread.config_snapshot().await;
+                    self.thread_state_manager
+                        .thread_state(thread_id)
+                        .await
+                        .lock()
+                        .await
+                        .note_applied_config(&codex_thread, config, layers, settings);
+                }
+            }
             Ok(EnsureConversationListenerResult::ConnectionClosed) => {
                 crate::request_processors::thread_lifecycle::supervise_unsubscribed_thread(
                     self.listener_task_context(), thread_id, Arc::clone(&codex_thread),

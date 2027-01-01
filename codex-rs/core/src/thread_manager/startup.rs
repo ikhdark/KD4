@@ -1,6 +1,15 @@
 use super::*;
 use tracing::instrument;
 
+/// What startup recovery did to the history that the thread was opened with.
+pub enum RecoveredHistory {
+    Unchanged,
+    /// Records this writer added behind the opened history, which is otherwise unchanged.
+    Appended(Vec<codex_protocol::protocol::RolloutItem>),
+    /// The whole history, when the added records cannot be told apart.
+    Reloaded(codex_thread_store::StoredThreadHistory),
+}
+
 impl CodexThread {
     /// Reattachment requires both a readable prefix and its indexed metadata.
     pub async fn persist_for_reattachment(&self) -> codex_thread_store::ThreadStoreResult<()> {
@@ -8,13 +17,16 @@ impl CodexThread {
     }
 
     /// Reuse the checked pre-open snapshot unless recovery published visible history.
-    pub async fn history_after_startup_recovery(&self) -> codex_thread_store::ThreadStoreResult<Option<codex_thread_store::StoredThreadHistory>> {
+    pub async fn history_after_startup_recovery(&self) -> codex_thread_store::ThreadStoreResult<RecoveredHistory> {
         let live = self.codex.session.live_thread();
         if !live.history_changed_since_open().await {
-            return Ok(None);
+            return Ok(RecoveredHistory::Unchanged);
         }
         live.flush().await?;
-        live.load_history(/*include_archived*/ true).await.map(Some)
+        if let Some(items) = live.history_appended_since_open().await? {
+            return Ok(RecoveredHistory::Appended(items));
+        }
+        live.load_history(/*include_archived*/ true).await.map(RecoveredHistory::Reloaded)
     }
 }
 

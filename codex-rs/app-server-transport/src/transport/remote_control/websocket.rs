@@ -49,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 pub(super) use status::RemoteControlStatusPublisher;
-use observation::journal_ns;
+pub(super) use observation::journal_ns;
 use observation::observe_socket;
 use observation::socket_failure_facts;
 use observation::websocket_error_class;
@@ -69,7 +69,6 @@ struct WebsocketState {
     outbound_buffer: BoundedOutboundBuffer,
     subscribe_cursor: Option<String>,
     next_seq_id_by_stream: HashMap<(ClientId, StreamId), u64>,
-    last_ack_activity_by_stream: HashMap<(ClientId, StreamId), tokio::time::Instant>,
     client_segment_reassembler: ClientSegmentReassembler,
     inbound_decode: Arc<InboundDecodeOwner>,
     encoding_admission: [Arc<Semaphore>; 2],
@@ -78,7 +77,6 @@ struct WebsocketState {
 impl WebsocketState {
     fn invalidate_client_message_stream(&mut self, client_id: &ClientId, stream_id: &StreamId) {
         self.client_segment_reassembler.invalidate_stream(client_id, stream_id);
-        self.last_ack_activity_by_stream.remove(&(client_id.clone(), stream_id.clone()));
     }
 
 }
@@ -210,7 +208,6 @@ impl RemoteControlWebsocket {
                 outbound_buffer,
                 subscribe_cursor: None,
                 next_seq_id_by_stream: HashMap::new(),
-                last_ack_activity_by_stream: HashMap::new(),
                 client_segment_reassembler: ClientSegmentReassembler::default(),
                 inbound_decode: Arc::default(),
                 encoding_admission: std::array::from_fn(|_| Arc::new(Semaphore::new(1))),
@@ -548,7 +545,6 @@ impl RemoteControlWebsocket {
                 state.outbound_buffer.sequence_floor = state.outbound_buffer.sequence_floor.max(next);
             }
             state.next_seq_id_by_stream.clear();
-            state.last_ack_activity_by_stream.clear();
             if capacity_rollover {
                 // Resubscribe to the same enrollment at its committed frontier.
                 // Don't let an already admitted initialize reopen a retired route.

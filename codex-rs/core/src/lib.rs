@@ -96,6 +96,7 @@ pub(crate) use codex_conversation::event_mapping;
 pub mod offline_driver;
 mod thread_manager;
 pub use thread_manager::NewThread;
+pub use thread_manager::RecoveredHistory;
 pub use thread_manager::StartThreadOptions;
 pub use thread_manager::ThreadCreatedThreadGuard;
 pub use thread_manager::ThreadManager;

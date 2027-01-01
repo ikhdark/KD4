@@ -34,6 +34,9 @@ const EVENT_RECEIVER_DROPPED: &str = "remote control transport event receiver dr
 
 const MAX_REMOTE_CONTROL_CLIENTS: usize = 4096;
 const REMOTE_CONTROL_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Clients ping every 30 seconds at most. One that opened a newer stream and
+/// let two pings of the old one pass has moved on and will not return to it.
+const REMOTE_CONTROL_SUPERSEDED_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 pub(crate) const REMOTE_CONTROL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -48,7 +51,7 @@ pub(super) enum RetirementReason {
     ReassemblyCapacity,
     InitializeForwardFailed,
     OutboundStopped,
-    IdleExpired,
+    IdleExpired { superseded: bool },
 }
 
 impl RetirementReason {
@@ -61,7 +64,7 @@ impl RetirementReason {
             Self::ReassemblyCapacity => "reassembly_capacity",
             Self::InitializeForwardFailed => "initialize_forward_failed",
             Self::OutboundStopped => "outbound_stopped",
-            Self::IdleExpired => "idle_expired",
+            Self::IdleExpired { .. } => "idle_expired",
         }
     }
 }
@@ -70,6 +73,7 @@ struct ClientState {
     connection_id: ConnectionId,
     writer: mpsc::Sender<QueuedOutgoingMessage>,
     disconnect_token: CancellationToken,
+    opened_at: Instant,
     last_activity_at: Instant,
     last_inbound_seq_id: Option<u64>,
     // Keep accepted identities across same-stream replacement until retirement.
@@ -116,6 +120,7 @@ pub(super) struct PendingClientOpen {
     writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
     status_rx: watch::Receiver<PongStatus>,
     names_no_stream: bool,
+    replaces: Option<ConnectionId>,
     seq_id: Option<u64>,
     admitted_initialize: Option<AdmittedInitialize>,
     message: JSONRPCMessage,
@@ -131,6 +136,7 @@ impl PendingClientOpen {
             origin: ConnectionOrigin::RemoteControl,
             writer: self.client.writer.clone(),
             disconnect_sender: Some(self.client.disconnect_token.clone()),
+            replaces: self.replaces,
         };
         match timeout(
             REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,
@@ -518,6 +524,10 @@ impl ClientTracker {
                     bytes: admitted_initializes.iter().map(|admitted| admitted.bytes).sum::<usize>()
                         + admitted_initialize.as_ref().map_or(0, |admitted| admitted.bytes),
                 };
+                let replaces = self.clients.iter()
+                    .filter(|((client, _), _)| client == &client_key.0)
+                    .max_by_key(|(_, client)| client.opened_at)
+                    .map(|(_, client)| client.connection_id);
                 let (status_tx, status_rx) = watch::channel(PongStatus::Active);
                 Ok(IngressEffect::Opening(Box::new(PendingClientOpen {
                     key: client_key,
@@ -527,6 +537,7 @@ impl ClientTracker {
                         connection_id,
                         writer: writer_tx,
                         disconnect_token,
+                        opened_at: Instant::now(),
                         last_activity_at: Instant::now(),
                         last_inbound_seq_id: None,
                         admitted_initializes,
@@ -535,6 +546,7 @@ impl ClientTracker {
                     writer_rx,
                     status_rx,
                     names_no_stream,
+                    replaces,
                     seq_id,
                     admitted_initialize,
                     message,
@@ -609,18 +621,31 @@ impl ClientTracker {
         Ok(())
     }
 
-    pub(super) fn expired_client_keys(&self) -> Vec<(ClientId, StreamId)> {
+    /// Streams to retire, and whether a newer stream of their client ended them early.
+    pub(super) fn expired_client_keys(&self) -> Vec<(ClientStreamKey, bool)> {
         let now = Instant::now();
+        let mut newest = HashMap::<&ClientId, Instant>::new();
+        for ((client_id, _), client) in &self.clients {
+            let opened_at = newest.entry(client_id).or_insert(client.opened_at);
+            *opened_at = (*opened_at).max(client.opened_at);
+        }
         self
             .clients
             .iter()
             .filter_map(|(client_key, client)| {
-                (!remote_control_client_is_alive(client, now)).then_some(client_key.clone())
+                let superseded = newest[&client_key.0] > client.last_activity_at;
+                let limit = if superseded {
+                    REMOTE_CONTROL_SUPERSEDED_IDLE_TIMEOUT
+                } else {
+                    REMOTE_CONTROL_CLIENT_IDLE_TIMEOUT
+                };
+                (now.duration_since(client.last_activity_at) >= limit)
+                    .then(|| (client_key.clone(), superseded))
             })
             .collect()
     }
 
-    pub(super) fn record_ack_activity(
+    pub(super) fn record_activity(
         &mut self,
         client_key: &(ClientId, StreamId),
         activity_at: Instant,
@@ -643,6 +668,17 @@ impl ClientTracker {
         self.replay_retired_tx.send_replace(());
         self.spawn_connection_closed(client_key.clone(), client.connection_id);
         true
+    }
+
+    /// Retires a stream whose output stopped and tells its client at once,
+    /// rather than leaving a stale screen until the client's next ping.
+    pub(super) fn close_stopped_client(&mut self, client_key: &ClientStreamKey) {
+        // A stream refused right after it opened must not invite another.
+        let established = self.clients.get(client_key)
+            .is_some_and(|client| client.opened_at.elapsed() >= REMOTE_CONTROL_IDLE_SWEEP_INTERVAL);
+        if self.close_client(client_key, RetirementReason::OutboundStopped) && established {
+            self.send_unknown(client_key.0.clone(), client_key.1.clone());
+        }
     }
 
     fn remove_client(&mut self, client_key: &(ClientId, StreamId)) -> Option<ClientState> {
@@ -712,17 +748,15 @@ impl ClientTracker {
 
 fn observe_retirement(connection_id: ConnectionId, reason: RetirementReason) {
     let retirement_reason = reason.as_str();
-    info!(?connection_id, retirement_reason, "retiring remote control client");
+    let superseded = matches!(reason, RetirementReason::IdleExpired { superseded: true });
+    info!(?connection_id, retirement_reason, superseded, "retiring remote control client");
     if codex_protocol::timing::observations::enabled() {
         let _ = codex_protocol::timing::observations::record(
             "mobile_connection_retired", "", "", &format!("connection-{}", connection_id.0),
             serde_json::json!({"schema_version":1, "connection_id":connection_id.0,
-                "reason":retirement_reason, "boundary":"server_retirement_not_phone_cause"}),
+                "reason":retirement_reason, "superseded":superseded, "boundary":"server_retirement_not_phone_cause"}),
         );
     }
 }
 
-fn remote_control_client_is_alive(client: &ClientState, now: Instant) -> bool {
-    now.duration_since(client.last_activity_at) < REMOTE_CONTROL_CLIENT_IDLE_TIMEOUT
-}
 

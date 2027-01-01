@@ -185,6 +185,14 @@ impl LocalThreadStore {
         Box::pin(self.load_history_with_payload_versions(params, None))
     }
 
+    /// What a live writer appended to the history it opened, or `None` if only a full read can tell.
+    pub fn history_appended_since_open(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Option<Vec<RolloutItem>>> {
+        Box::pin(async move { projection::appended_since_open(self, thread_id).await })
+    }
+
     /// Read a closed writer's history for custody reconciliation. A live owner
     /// in another process may have unflushed appends; do not infer absence then.
     pub fn load_history_without_live_writer(

@@ -25,6 +25,7 @@ use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 const RECORD_KIND: &str = "unfinished_work";
 const RECORD_VERSION: u64 = 1;
@@ -138,7 +139,11 @@ pub(crate) fn record_worker_edits(root: &Session, edits: &[CommandEdit]) {
 
 /// Called when a turn has ended and its tools have settled. Without this record a
 /// restarted session cannot tell which files the open work already changed or ran.
-pub(crate) async fn save_unfinished_work(session: &Session, turn: &TurnContext, has_answer: bool) {
+/// `coverage_limit` bounds only the look at what earlier runs cover. Without that the record
+/// is still complete about the edits, and the next turn may ask for a run once more.
+pub(crate) async fn save_unfinished_work(
+    session: &Session, turn: &TurnContext, has_answer: bool, coverage_limit: Option<Duration>,
+) {
     if turn.session_source.is_non_root_agent() {
         return;
     }
@@ -158,13 +163,21 @@ pub(crate) async fn save_unfinished_work(session: &Session, turn: &TurnContext, 
     // An interruption can bypass the normal assessment even after a successful run.
     // Save its coverage while the session's command history is still available.
     if !has_answer && pending && turn.extension_data.get::<super::Inherited>().is_some() {
-        let mut required = super::behavior::Required::of_edits(work.endpoints.behavior_edits());
-        if let Some(plan) = delegated {
-            let (mut paths, _) = super::delivered_paths(session, turn, plan.repair_lineage(), &[]).await;
-            required.include_workers(&mut paths);
+        let coverage = async {
+            let mut required = super::behavior::Required::of_edits(work.endpoints.behavior_edits());
+            if let Some(plan) = delegated {
+                let (mut paths, _) = super::delivered_paths(session, turn, plan.repair_lineage(), &[]).await;
+                required.include_workers(&mut paths);
+            }
+            let super::behavior::Assessed { gap, ran, .. } = required.assess(session, turn, true).await;
+            super::record_runs(session, turn, &ran, gap.as_ref()).await;
+        };
+        match coverage_limit {
+            None => coverage.await,
+            Some(limit) => if tokio::time::timeout(limit, coverage).await.is_err() {
+                tracing::info!(turn_id = %turn.sub_id, "the coverage of earlier runs was not saved in time for a stopped turn");
+            },
         }
-        let super::behavior::Assessed { gap, ran, .. } = required.assess(session, turn, true).await;
-        super::record_runs(session, turn, &ran, gap.as_ref()).await;
     }
     if let Some(record) = work.saved() {
         session.record_diagnostic(RECORD_KIND, record).await;

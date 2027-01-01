@@ -71,7 +71,7 @@ async fn retire_ingress_stream(
 ) {
     let mut state = state.lock().await;
     state.invalidate_client_message_stream(&key.0, &key.1);
-    tracker.close_client(key, RetirementReason::OutboundStopped);
+    tracker.close_stopped_client(key);
 }
 
 #[expect(clippy::await_holding_invalid_type, reason = "one ingress owner serializes client lifecycle; transport waits are polled independently")]
@@ -256,25 +256,21 @@ pub(super) async fn run_client_ingress(
                 }
             }
             _ = idle_sweep.tick() => {
-                // Linearize ACK publication and expiry without asking the
-                // reader to wait for backpressured stream lifecycle work.
                 let mut state = state.lock().await;
-                for (key, activity_at) in std::mem::take(&mut state.last_ack_activity_by_stream) {
-                    tracker.record_ack_activity(&key, activity_at);
-                }
-                for key in tracker.expired_client_keys() {
+                // An upload in progress is presence, though no message is complete.
+                for (key, _) in tracker.expired_client_keys() {
                     if let Some(activity) = state.client_segment_reassembler.chunk_activity(&key) {
-                        tracker.record_ack_activity(&key, activity);
+                        tracker.record_activity(&key, activity);
                     }
                 }
-                for (client, stream) in tracker.expired_client_keys() {
+                for ((client, stream), superseded) in tracker.expired_client_keys() {
                     let key = (client.clone(), Some(stream.clone()));
                     if uncommitted.keys().any(|other| ingress_keys_conflict(&key, other)) {
                         continue;
                     }
                     state.invalidate_client_message_stream(&client, &stream);
                     state.client_segment_reassembler.replay.retire_route(&client, Some(&stream));
-                    tracker.close_client(&(client, stream), RetirementReason::IdleExpired);
+                    tracker.close_client(&(client, stream), RetirementReason::IdleExpired { superseded });
                 }
             }
         }

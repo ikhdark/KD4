@@ -19,7 +19,6 @@ pub(super) async fn thread_title_from_thread_store(live_thread: &LiveThread) -> 
 struct ColdRecoveryNotices(Vec<ResponseItem>);
 
 pub(super) struct StartupRolloutFacts {
-    pub(super) initial_messages: Option<Vec<EventMsg>>,
     pub(super) mailbox_communication_ids: Vec<codex_protocol::ResponseItemId>,
     has_prior_user_turns: bool,
     last_token_info: Option<TokenUsageInfo>,
@@ -27,8 +26,8 @@ pub(super) struct StartupRolloutFacts {
 
 impl StartupRolloutFacts {
     pub(super) fn prepare(history: &mut InitialHistory) -> Self {
-        // Normalize the child's copied observations before either the initial
-        // UI events or the live usage snapshot can inherit the parent's costs.
+        // Normalize the child's copied observations before the live usage
+        // snapshot can inherit the parent's costs.
         // Keep the original attempt for recovery, including receipt-only rows.
         if let InitialHistory::Forked(items) = history {
             for item in items {
@@ -41,8 +40,6 @@ impl StartupRolloutFacts {
             }
         }
         let items = history.get_rollout_items();
-        let mut initial_messages =
-            (!matches!(history, InitialHistory::New | InitialHistory::Cleared)).then(Vec::new);
         let mut mailbox_communication_ids = Vec::new();
         let mut prior_user_turns = PriorUserTurnTracker::default();
         let mut last_token_info = None;
@@ -50,13 +47,8 @@ impl StartupRolloutFacts {
         for (idx, item) in items.iter().enumerate() {
             prior_user_turns.observe(items, idx, item);
             match item {
-                RolloutItem::EventMsg(event) => {
-                    if let Some(initial_messages) = initial_messages.as_mut() {
-                        initial_messages.push(event.clone());
-                    }
-                    if let EventMsg::TokenCount(event) = event
-                        && let Some(info) = event.info.as_ref()
-                    {
+                RolloutItem::EventMsg(EventMsg::TokenCount(event)) => {
+                    if let Some(info) = event.info.as_ref() {
                         last_token_info = Some(info);
                     }
                 }
@@ -68,7 +60,6 @@ impl StartupRolloutFacts {
         }
 
         Self {
-            initial_messages,
             mailbox_communication_ids,
             has_prior_user_turns: prior_user_turns.has_prior_user_turns(),
             last_token_info: last_token_info.cloned(),

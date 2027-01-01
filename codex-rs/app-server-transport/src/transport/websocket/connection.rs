@@ -67,6 +67,7 @@ pub(crate) async fn run_websocket_connection<M, SinkError, StreamError>(
             origin: ConnectionOrigin::WebSocket,
             writer: writer_tx,
             disconnect_sender: Some(disconnect_token.clone()),
+            replaces: None,
         })
         => result,
     };

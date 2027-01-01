@@ -67,6 +67,7 @@ pub(crate) struct TurnRequestProcessor {
     config_manager: ConfigManager,
     thread_state_manager: ThreadStateManager,
     background_tasks: TaskTracker,
+    held_turn_starts: start::HeldTurnStarts,
 }
 
 impl TurnRequestProcessor {
@@ -95,6 +96,7 @@ impl TurnRequestProcessor {
             config_manager,
             thread_state_manager,
             background_tasks,
+            held_turn_starts: Default::default(),
         }
     }
 

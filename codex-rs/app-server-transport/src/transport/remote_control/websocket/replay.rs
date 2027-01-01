@@ -26,9 +26,8 @@ pub(super) struct BufferedServerEnvelope {
 impl BufferedServerEnvelope {
 
 
-    pub(super) fn from_payload(encoded: EncodedServerPayload, completion: Option<WriteCompletion>, delivery_failure: Option<CancellationToken>, replay_credit: Arc<super::super::ReplayCredit>, message_id: Option<uuid::Uuid>) -> Self {
-        let observation = super::super::delivery_observation::DeliveryObservation::new(&encoded.client_id, &encoded.stream_id, encoded.seq_id, encoded.segment_id)
-            .map(|observation| observation.with_message_id(message_id));
+    pub(super) fn from_payload(encoded: EncodedServerPayload, completion: Option<WriteCompletion>, delivery_failure: Option<CancellationToken>, replay_credit: Arc<super::super::ReplayCredit>, message: Option<&super::super::delivery_observation::MessageObservation>) -> Self {
+        let observation = message.map(|message| message.frame(encoded.seq_id, encoded.segment_id));
         Self {
             client_id: encoded.client_id,
             stream_id: encoded.stream_id,
@@ -138,20 +137,23 @@ impl Drop for RemoteWriteCompletion {
 // transition. The reader emits in removal order before handling another delivery.
 pub(super) struct AckObservation {
     delivery: super::super::delivery_observation::DeliveryObservation,
+    since_buffered: std::time::Duration,
     receive_boundary: Option<(uuid::Uuid, u128, u128)>,
 }
 
 impl AckObservation {
     pub(super) fn record_all(observations: Vec<Self>) {
-        for Self { delivery, receive_boundary } in observations {
-            let mut facts = serde_json::json!({"boundary":"relay_ack_not_phone_rendering"});
-            if let Some((generation, received_ns, accepted_ns)) = receive_boundary {
-                facts["socket_generation"] = serde_json::json!(generation);
-                facts["ack_reader_received_ns"] = serde_json::json!(u64::try_from(received_ns).ok());
-                facts["ack_reader_to_buffer_ns"] =
-                    serde_json::json!(u64::try_from(accepted_ns.saturating_sub(received_ns)).ok());
-            }
-            delivery.record("mobile_transport_acknowledged", facts);
+        for Self { delivery, since_buffered, receive_boundary } in observations {
+            delivery.acknowledged(since_buffered, || {
+                let mut facts = serde_json::json!({"boundary":"relay_ack_not_phone_rendering"});
+                if let Some((generation, received_ns, accepted_ns)) = receive_boundary {
+                    facts["socket_generation"] = serde_json::json!(generation);
+                    facts["ack_reader_received_ns"] = serde_json::json!(u64::try_from(received_ns).ok());
+                    facts["ack_reader_to_buffer_ns"] =
+                        serde_json::json!(u64::try_from(accepted_ns.saturating_sub(received_ns)).ok());
+                }
+                facts
+            });
         }
     }
 }
@@ -214,10 +216,10 @@ impl BoundedOutboundBuffer {
         acked_segment_id: Option<usize>,
         receive_boundary: Option<(uuid::Uuid, u128, u128)>,
         observations: &mut Vec<AckObservation>,
-    ) -> bool {
+    ) {
         let key = (client_id.clone(), stream_id.clone());
         let Some(buffer) = self.buffer_by_stream.get_mut(&key) else {
-            return false;
+            return;
         };
         let acked_cursor = (acked_seq_id, acked_segment_id.unwrap_or(usize::MAX));
         // The single writer stages and attempts frames in each stream in order.
@@ -233,7 +235,9 @@ impl BoundedOutboundBuffer {
                     completion.record_relay_ack();
                 }
                 if let Some(delivery) = envelope.observation {
-                    observations.push(AckObservation { delivery, receive_boundary });
+                    observations.push(AckObservation {
+                        delivery, since_buffered: envelope.buffered_at.elapsed(), receive_boundary,
+                    });
                 }
             }
             removed += 1;
@@ -244,7 +248,6 @@ impl BoundedOutboundBuffer {
         if buffer.is_empty() {
             self.buffer_by_stream.remove(&key);
         }
-        removed != 0
     }
 }
 
@@ -260,12 +263,8 @@ impl WebsocketState {
     ) {
         let boundary = received.map(|(generation, received_ns)|
             (generation, received_ns, codex_protocol::timing::process_monotonic_ns()));
-        if self.outbound_buffer.ack(client_id, stream_id, seq_id, segment_id, boundary, observations) {
-            // Confirmed consumption is activity; merely generating or buffering
-            // output is not proof that this virtual subscriber is alive.
-            self.last_ack_activity_by_stream.insert(
-                (client_id.clone(), stream_id.clone()), tokio::time::Instant::now(),
-            );
-        }
+        // The relay acknowledges on its own, also for a client that is long
+        // gone. An ACK frees replay custody and says nothing about presence.
+        self.outbound_buffer.ack(client_id, stream_id, seq_id, segment_id, boundary, observations);
     }
 }

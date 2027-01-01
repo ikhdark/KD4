@@ -53,6 +53,8 @@ pub(crate) struct ConnectionState {
     pub(crate) session: Arc<ConnectionSessionState>,
     pub(crate) request_ingress: Option<ConnectionRequestIngress>,
     pub(crate) disconnect: CancellationToken,
+    /// The older stream of the same remote client, if it still had one.
+    pub(crate) replaces: Option<ConnectionId>,
 }
 
 impl ConnectionState {
@@ -68,6 +70,7 @@ impl ConnectionState {
             session: Arc::new(ConnectionSessionState::new()),
             request_ingress: None,
             disconnect: CancellationToken::new(),
+            replaces: None,
         }
     }
 }

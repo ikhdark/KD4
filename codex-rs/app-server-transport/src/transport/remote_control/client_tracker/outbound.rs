@@ -16,9 +16,10 @@ const UNKNOWN_PONG_REPLAY_TTL: Duration = Duration::from_secs(30);
 /// One stream starts with one slot and grows only on ACKs. Keep the ordinary
 /// window for bulk traffic. A busy phone also gets a bounded small-message
 /// burst so interleaved updates don't hold RPC replies behind an RTT per eight
-/// messages. Even at full speed one stream uses at most a quarter of the lane.
+/// messages. Even at full speed one stream uses at most half of the lane, which
+/// as a whole keeps the unacknowledged frames the relay has always been sent.
 const REMOTE_CONTROL_STREAM_REPLAY_WINDOW: usize = 8;
-const SMALL_MESSAGE_WINDOW: usize = super::super::CHANNEL_CAPACITY / 4;
+const SMALL_MESSAGE_WINDOW: usize = super::super::CHANNEL_CAPACITY / 2;
 const SMALL_MESSAGE_REPLAY_COST: u32 = 64 * 1024;
 
 #[derive(Clone)]
@@ -91,7 +92,7 @@ impl ClientTracker {
                 status: PongStatus::Unknown,
             },
             prepared: None,
-            message_observation_id: None,
+            observation: super::super::delivery_observation::MessageObservation::unknown_client(&client_id, &stream_id),
             client_id,
             stream_id,
             write_complete_tx: None,
@@ -116,6 +117,9 @@ impl ClientTracker {
         mut status_rx: watch::Receiver<PongStatus>,
         (disconnect_token, replay_retired_tx): (CancellationToken, watch::Sender<()>),
     ) -> (ClientId, StreamId, ConnectionId) {
+        let observation = super::super::delivery_observation::StreamObservation::new(
+            &client_id, &stream_id, connection_id.0,
+        );
         // Preserve a bounded replay window per stream. A data envelope
         // waiting for global capacity must not prevent polling the status slot.
         let data = async {
@@ -157,14 +161,8 @@ impl ClientTracker {
                 // Upstream staging retains its separate delivery credit until
                 // this transfer to replay custody is complete.
                 let _delivery_credit = encoded.delivery_credit;
-                let message_observation_id = queued_message.remote_observation_id;
-                if let Some(observation) = super::super::delivery_observation::DeliveryObservation::new(&client_id, &stream_id, 0, None) {
-                    let mut facts = super::super::delivery_observation::response_observation(&queued_message.message);
-                    facts["connection_id"] = connection_id.0.into();
-                    facts["message_observation_id"] = serde_json::json!(message_observation_id);
-                    facts["bytes"] = serde_json::json!(bytes);
-                    observation.record("mobile_response_dequeued", facts);
-                }
+                let message_observation = observation.as_ref()
+                    .map(|stream| stream.dequeued(&queued_message, connection_id.0, bytes));
                 let Some(cost) = super::super::replay_byte_cost(bytes, &client_id, &stream_id) else {
                     disconnect_token.cancel();
                     break;
@@ -186,7 +184,7 @@ impl ClientTracker {
                 if data_lane.sender.send(QueuedServerEnvelope {
                     event: ServerEvent::ServerMessage { message: Box::new(queued_message.message) },
                     prepared: Some(prepared),
-                    message_observation_id,
+                    observation: message_observation,
                     client_id: client_id.clone(),
                     stream_id: stream_id.clone(),
                     write_complete_tx: queued_message.write_complete_tx,
@@ -202,12 +200,13 @@ impl ClientTracker {
             while let Ok(permit) = Arc::clone(&stream_slot).acquire_owned().await {
                 if status_rx.changed().await.is_err() { break; }
                 let status = status_rx.borrow_and_update().clone();
+                if let Some(stream) = &observation { stream.client_ping(); }
                 let Some(cost) = super::super::status_replay_byte_cost(&client_id, &stream_id) else { continue };
                 let Some(replay_credit) = status_lane.acquire_credit(permit, cost).await else { break };
                 if status_lane.sender.send(QueuedServerEnvelope {
                     event: ServerEvent::Pong { status },
                     prepared: None,
-                    message_observation_id: None,
+                    observation: None,
                     client_id: client_id.clone(),
                     stream_id: stream_id.clone(),
                     write_complete_tx: None,

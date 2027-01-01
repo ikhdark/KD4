@@ -582,6 +582,7 @@ impl ThreadQueueRequestProcessor {
 
     pub(in crate::request_processors) fn shutdown_automatic_starts(&self) {
         self.kick_shutdown.cancel();
+        self.turn_processor.refuse_held_turn_starts();
     }
 
     pub(in crate::request_processors) fn kick(&self, id: ThreadId) {

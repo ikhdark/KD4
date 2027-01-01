@@ -284,6 +284,7 @@ async fn emit_streamed_assistant_text_delta(
     if delta.is_empty() {
         return None;
     }
+    crate::output_item_completion::note_visible_text(turn_context);
     let event = AgentMessageContentDeltaEvent {
         thread_id: sess.thread_id.to_string(),
         turn_id: turn_context.sub_id.clone(),

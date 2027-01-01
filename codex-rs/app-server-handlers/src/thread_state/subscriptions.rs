@@ -110,6 +110,48 @@ impl ThreadStateManager {
         });
     }
 
+    /// A remote client that opens a new stream does not subscribe again to the
+    /// turns its old stream was following, so it would never learn that they
+    /// ended. Carry over that one notice, not the subscription.
+    pub(crate) async fn inherit_running_turn_ends(
+        &self,
+        predecessor: ConnectionId,
+        successor: ConnectionId,
+    ) {
+        let candidates = {
+            let state = self.state.lock().await;
+            let subscribed = state.thread_ids_by_connection.get(&predecessor).into_iter().flatten();
+            let inherited = state.inherited_turn_ends.get(&predecessor).into_iter().flatten();
+            subscribed
+                .map(|thread_id| (*thread_id, None))
+                .chain(inherited.map(|thread_id| (*thread_id, Some(predecessor))))
+                .filter_map(|(thread_id, inherited_from)| {
+                    let thread = state.threads.get(&thread_id)?;
+                    Some((thread_id, inherited_from, Arc::clone(&thread.state)))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Resume takes the manager lock while it holds a thread's state. Never
+        // wait for a thread's state while holding the manager lock.
+        let mut owed = HashSet::new();
+        for (thread_id, inherited_from, thread_state) in candidates {
+            if thread_state.lock().await.inherit_turn_ends(inherited_from, successor) {
+                owed.insert(thread_id);
+            }
+        }
+        if owed.is_empty() {
+            return;
+        }
+        tracing::info!(target: "codex_app_server_handlers::thread_state",
+            ?predecessor, ?successor, threads = owed.len(),
+            "replacement stream inherits the end of running turns"
+        );
+        let mut state = self.state.lock().await;
+        if state.live_connections.contains_key(&successor) {
+            state.inherited_turn_ends.entry(successor).or_default().extend(owed);
+        }
+    }
+
     fn track_attestation_capable_connection(&self, was_capable: bool, is_capable: bool) {
         match (was_capable, is_capable) {
             (false, true) => {
@@ -407,6 +449,7 @@ impl ThreadStateManager {
             if let Some(capabilities) = state.live_connections.remove(&connection_id) {
                 self.track_attestation_capable_connection(capabilities.request_attestation, false);
             }
+            state.inherited_turn_ends.remove(&connection_id);
             let thread_ids = state
                 .thread_ids_by_connection
                 .remove(&connection_id)

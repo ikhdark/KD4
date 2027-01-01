@@ -1,14 +1,29 @@
 //! Bounded staging and writer handoff shared by all external transports.
 
+mod output_pacing;
+mod queued_text;
+mod shown_state;
+mod superseded;
+mod text_order;
+
+use self::output_pacing::OutputPacer;
+use self::queued_text::QueuedText;
+use self::queued_text::TextAdmission;
+use self::queued_text::queued_item;
+use self::shown_state::ShownState;
+use self::superseded::QueuedSnapshots;
+use self::text_order::streamed_text;
 use super::ConnectionId;
 use super::OutgoingMessage;
 use super::QueuedOutgoingMessage;
 use super::StdioOutboundDrain;
 use codex_app_server_protocol_types::OverloadReason;
 use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::overloaded_error;
 use codex_app_server_transport::OutgoingError;
 use codex_app_server_transport::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
@@ -22,15 +37,24 @@ struct StdioStagedMessage {
     single_frame: bool,
 }
 
+/// Emptied by the consumer, or by staging when the message became unnecessary.
+type QueuedNode = Mutex<Option<StdioStagedMessage>>;
+
 pub(super) struct StdioDelivery {
     sender: mpsc::Sender<Arc<Mutex<Option<StdioStagedMessage>>>>,
     tail: Weak<Mutex<Option<StdioStagedMessage>>>,
     bytes: Arc<tokio::sync::Semaphore>,
     frame_reserve: Arc<tokio::sync::Semaphore>,
+    shown: ShownState,
+    snapshots: QueuedSnapshots,
+    text: QueuedText,
 }
 
 const STDIO_DELIVERY_BYTES: usize = 16 * 1024 * 1024;
 const STDIO_COALESCED_TEXT_BYTES: usize = 64 * 1024;
+// Live assistant text stops using the last part of a remote connection's
+// staging, so turn ends, questions and completed items still fit.
+const REMOTE_TEXT_HEADROOM_BYTES: usize = STDIO_DELIVERY_BYTES / 4;
 // Account for each handoff node as well as its payload. A small-message burst
 // must not retire the entire stdio session at 128 frames while bytes are free.
 const STDIO_STAGED_MESSAGE_BYTES: usize = 1024;
@@ -46,7 +70,9 @@ impl StdioDelivery {
         delivery_tasks: &mut tokio::task::JoinSet<()>,
     ) -> Self {
         let (sender, mut receiver) = mpsc::channel::<Arc<Mutex<Option<StdioStagedMessage>>>>(
-            STDIO_DELIVERY_BYTES / STDIO_STAGED_MESSAGE_BYTES + 1,
+            // A withdrawn snapshot returns its credit but keeps its slot until
+            // the consumer passes it, so slots must outnumber credited nodes.
+            2 * STDIO_DELIVERY_BYTES / STDIO_STAGED_MESSAGE_BYTES + 1,
         );
         let bytes = Arc::new(tokio::sync::Semaphore::new(STDIO_DELIVERY_BYTES));
         // Native transports retain one indivisible oversized-frame slot.
@@ -69,28 +95,46 @@ impl StdioDelivery {
                 drained_bytes.available_permits() == STDIO_DELIVERY_BYTES
                     && drained_reserve.available_permits() == reserve_limit
             };
+            let mut pacer = OutputPacer::default();
+            let mut ready = VecDeque::new();
             let complete = loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => {
-                        if drain.is_some() {
-                            receiver.close();
+                let staged = if let Some(staged) = ready.pop_front() {
+                    staged
+                } else {
+                    let next = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => {
+                            if drain.is_some() {
+                                receiver.close();
+                            }
+                            break idle();
                         }
-                        break idle();
+                        _ = pacer.due() => {
+                            pacer.release_due(tokio::time::Instant::now(), &mut ready);
+                            continue;
+                        }
+                        next = receiver.recv() => next,
+                    };
+                    let Some(queued) = next else {
+                        pacer.release_all(tokio::time::Instant::now(), &mut ready);
+                        if ready.is_empty() {
+                            break true;
+                        }
+                        continue;
+                    };
+                    let staged = match queued.lock() {
+                        Ok(mut queued) => queued.take(),
+                        Err(_) => { shutdown.cancel(); break false; }
+                    };
+                    // Withdrawn in favor of a newer snapshot further back.
+                    let Some(staged) = staged else { continue };
+                    if remote {
+                        pacer.push(staged, tokio::time::Instant::now(), &mut ready);
+                        continue;
                     }
-                    next = receiver.recv() => next,
+                    staged
                 };
-                let Some(queued) = next else {
-                    break true;
-                };
-                let message = match queued.lock() {
-                    Ok(mut queued) => queued.take(),
-                    Err(_) => { shutdown.cancel(); break false; }
-                };
-                let Some(StdioStagedMessage { mut message, credit, .. }) = message else {
-                    shutdown.cancel();
-                    break false;
-                };
+                let StdioStagedMessage { mut message, credit, .. } = staged;
                 if remote {
                     codex_app_server_transport::observe_remote_response(
                         "mobile_response_staging_dequeued", connection_id.0, &message.message,
@@ -167,10 +211,13 @@ impl StdioDelivery {
             tail: Weak::new(),
             bytes,
             frame_reserve,
+            shown: ShownState::default(),
+            snapshots: QueuedSnapshots::default(),
+            text: QueuedText::default(),
         }
     }
 
-    fn try_reserve_remote_response(
+    fn try_reserve_remote_essential(
         &self,
         remote_preview: bool,
         message: &OutgoingMessage,
@@ -179,7 +226,7 @@ impl StdioDelivery {
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         if remote_preview
             && matches!(error, tokio::sync::TryAcquireError::NoPermits)
-            && matches!(message, OutgoingMessage::Response(_))
+            && is_essential(message)
         {
             // Charge the whole node, including when the primary budget
             // covered its payload but not the bookkeeping minimum.
@@ -198,6 +245,28 @@ impl StdioDelivery {
         remote_preview: bool,
         mut message: QueuedOutgoingMessage,
     ) -> bool {
+        if remote_preview && self.shown.is_repeat(&message) {
+            return true;
+        }
+        let mut snapshot = None;
+        let mut text = None;
+        let mut join = None;
+        if remote_preview {
+            match self.text.admit(&message.message) {
+                TextAdmission::Queue { join: open } => join = open,
+                TextAdmission::LeaveToCompletion => return true,
+                TextAdmission::Unrecoverable => {
+                    warn!(
+                        target: super::TRANSPORT_TARGET,
+                        ?connection_id,
+                        "turn ended without completing a message that was cut short"
+                    );
+                    return false;
+                }
+            }
+            snapshot = self.snapshots.withdraw_older(&message);
+            text = queued_item(&message.message);
+        }
         // Size remote frames up to the actual wire limit so concurrent
         // replies can share the reserve without undercharging large values.
         let probe_limit = if remote_preview {
@@ -209,22 +278,14 @@ impl StdioDelivery {
             &message.message,
             probe_limit,
         );
-        // Harness phases are current state, not a log. Only supersede an
-        // adjacent, still-queued Remote snapshot with the same active flags.
-        // Its node already holds at least this much credit, even at saturation.
-        if remote_preview
-            && size <= STDIO_STAGED_MESSAGE_BYTES
-            && let Some(key) = active_snapshot_key(&message)
-            && let Some(tail) = self.tail.upgrade()
-        {
-            let Ok(mut queued) = tail.lock() else {
-                return false;
+        if remote_preview {
+            let short = |bytes: &tokio::sync::Semaphore| {
+                bytes.available_permits() < size.saturating_add(REMOTE_TEXT_HEADROOM_BYTES)
             };
-            if let Some(queued) = queued.as_mut()
-                && !queued.single_frame
-                && active_snapshot_key(&queued.message) == Some(key)
-            {
-                queued.message = message;
+            if short(&self.bytes) {
+                self.text.withdraw_repeated();
+            }
+            if short(&self.bytes) && self.text.cut_short(&message.message) {
                 return true;
             }
         }
@@ -289,7 +350,7 @@ impl StdioDelivery {
                 Ok(credit) => (credit, false),
                 Err(error) => {
                     let Some(credit) =
-                        self.try_reserve_remote_response(remote_preview, &message.message, size, error)
+                        self.try_reserve_remote_essential(remote_preview, &message.message, size, error)
                     else {
                         warn_stdio_rejected_frame(
                             connection_id,
@@ -307,8 +368,9 @@ impl StdioDelivery {
         // mpsc does not expose a mutable queued tail. The handoff node permits
         // adjacent text to append only until the existing consumer takes it.
         // No lock survives encoding, a capacity wait or a physical write.
-        if let Some(tail) = self.tail.upgrade() {
-            let Ok(mut queued) = tail.lock() else {
+        // Remote text also joins its own item behind other threads' messages.
+        if let Some(open) = if remote_preview { join } else { self.tail.upgrade() } {
+            let Ok(mut queued) = open.lock() else {
                 return false;
             };
             if let Some(queued) = queued.as_mut()
@@ -316,6 +378,11 @@ impl StdioDelivery {
                 && !queued.single_frame
                 && coalesce_stdio_text(&mut queued.message, &message, remote_preview)
             {
+                // The joined text shares one envelope. Escaping expands a byte
+                // of it to six at most.
+                let appended = streamed_text(&message.message)
+                    .map_or(size, |(_, delta)| delta.len().saturating_mul(6).min(size));
+                drop(credit.split(size.saturating_sub(appended)));
                 queued.credit.merge(credit);
                 return true;
             }
@@ -329,7 +396,7 @@ impl StdioDelivery {
                 Ok(overhead) => credit.merge(overhead),
                 Err(error) => {
                     let Some(reserve) =
-                        self.try_reserve_remote_response(remote_preview, &message.message, size, error)
+                        self.try_reserve_remote_essential(remote_preview, &message.message, size, error)
                     else {
                         warn_stdio_rejected_frame(
                             connection_id,
@@ -361,8 +428,33 @@ impl StdioDelivery {
             single_frame,
         })));
         slot.send(Arc::clone(&queued));
+        if let Some(key) = snapshot {
+            self.snapshots.note_queued(key, &queued);
+        }
+        if let Some((item, message_piece)) = text {
+            self.text.note_queued(item, message_piece, &queued);
+        }
         self.tail = Arc::downgrade(&queued);
         true
+    }
+}
+
+/// What a client cannot recover from a later message, or is waiting for.
+fn is_essential(message: &OutgoingMessage) -> bool {
+    use codex_app_server_protocol_types::ServerNotification;
+
+    match message {
+        OutgoingMessage::Response(_) | OutgoingMessage::Error(_) | OutgoingMessage::Request(_) => true,
+        OutgoingMessage::AppServerNotification(notification) => match notification {
+            ServerNotification::TurnCompleted(_)
+            | ServerNotification::ThreadStatusChanged(_)
+            | ServerNotification::Error(_) => true,
+            // The full text of a reply whose live text may have been cut short.
+            ServerNotification::ItemCompleted(notice) => {
+                matches!(notice.item, ThreadItem::AgentMessage { .. })
+            }
+            _ => false,
+        },
     }
 }
 
@@ -416,26 +508,6 @@ fn warn_stdio_rejected_frame(
         reason = reason.as_str(),
         "stdio staging credit refused outgoing frame"
     );
-}
-
-fn active_snapshot_key(
-    message: &QueuedOutgoingMessage,
-) -> Option<(&str, &[codex_app_server_protocol_types::ThreadActiveFlag])> {
-    use codex_app_server_protocol_types::ServerNotification;
-    use codex_app_server_protocol_types::ThreadStatus;
-
-    if message.write_complete_tx.is_some() || message.encoded_json.is_some() {
-        return None;
-    }
-    let OutgoingMessage::AppServerNotification(ServerNotification::ThreadStatusChanged(notice)) =
-        &message.message
-    else {
-        return None;
-    };
-    let ThreadStatus::Active { active_flags, .. } = &notice.status else {
-        return None;
-    };
-    Some((&notice.thread_id, active_flags))
 }
 
 fn coalesce_stdio_text(

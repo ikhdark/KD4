@@ -32,6 +32,7 @@ struct TurnCompletionMetadata {
     timing: Option<Arc<TurnTiming>>,
     surfaced_result: Option<codex_protocol::protocol::SurfacedToolResult>,
     origin_connection_id: Option<crate::outgoing_message::ConnectionId>,
+    end_inheritors: Vec<crate::outgoing_message::ConnectionId>,
 }
 
 async fn emit_turn_completed_with_status(
@@ -65,6 +66,7 @@ async fn emit_turn_completed_with_status(
         .send_server_notification_with_receipts(
             ServerNotification::TurnCompleted(notification),
             origin_connection_id,
+            &turn_completion_metadata.end_inheritors,
         )
         .await;
 }
@@ -103,6 +105,7 @@ async fn handle_turn_complete(
             timing: turn_complete_event.timing,
             surfaced_result: turn_complete_event.surfaced_result,
             origin_connection_id: turn_summary.origin_connection_id,
+            end_inheritors: turn_summary.end_inheritors,
         },
         outgoing,
     )
@@ -136,6 +139,7 @@ async fn handle_turn_interrupted(
             timing: turn_aborted_event.timing,
             surfaced_result: None,
             origin_connection_id: turn_summary.origin_connection_id,
+            end_inheritors: turn_summary.end_inheritors,
         },
         outgoing,
     )

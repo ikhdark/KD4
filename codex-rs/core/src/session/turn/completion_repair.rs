@@ -20,6 +20,7 @@ use crate::session::turn_failure::emit_status_affecting_turn_error;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::turn_timing::ContinuationCause;
 
+use super::answer_check;
 use super::answer_delivery::missing_answer_repair_directive;
 use super::completion::CompletionStopHookReport;
 use super::generation_budget::LogicalGenerationBudget;
@@ -132,6 +133,7 @@ pub(super) async fn recover_pending_validation(
             notices.push(pending_validation_notice(sess, turn_execution).await);
         }
         record_developer_steering(sess, turn_context, "final_answer_deferred", notices.join("\n")).await?;
+        answer_check::tell_refusal(sess, turn_context, answer_check::NEEDS_CHECK_RESULT).await;
         state.nudged_checks.extend(running);
         state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
         request_repair_generation(state, Some(GenerationRequestDisposition::repair(
@@ -442,16 +444,17 @@ pub(super) async fn repair_after_stop_hook(
     };
     let open_plan = open_plan.filter(|_| asks_for_plan);
     // One request names everything that is open.
-    let (kind, notice, disposition) = match (gap, open_plan) {
+    let (kind, reason, notice, disposition) = match (gap, open_plan) {
         (Some(gap), plan) => {
             let mut request = gap.ask(sess, turn_context).await;
             if let Some(plan) = plan {
                 request = format!("{request}\n{}", open_work::notice(sess, plan, OPEN_WORK_AS_WELL).await);
             }
-            ("runtime_verification", request, None)
+            ("runtime_verification", answer_check::NEEDS_RUN, request, None)
         }
         (None, Some(plan)) => (
             "open_work_repair",
+            answer_check::NEEDS_OPEN_WORK,
             open_work::notice(sess, plan, DEFERRED_ANSWER_OPEN_WORK).await,
             Some(GenerationRequestDisposition::repair(
                 turn_execution,
@@ -462,6 +465,7 @@ pub(super) async fn repair_after_stop_hook(
         (None, None) => return Ok(StopHookRepair::Proceed),
     };
     record_developer_steering(sess, turn_context, kind, notice).await?;
+    answer_check::tell_refusal(sess, turn_context, reason).await;
     state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
     state.surfaced_result = None;
     request_repair_generation(state, disposition);

@@ -6,6 +6,7 @@ use super::pages::normalize_thread_turns_status;
 use super::resume_source::ResumeResponseHistory;
 use super::resume_source::prepare_resume_response_history;
 use codex_app_server_protocol_types::TurnsPage;
+use codex_core::RecoveredHistory;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
 use crate::request_processors::InitialHistory;
@@ -16,6 +17,7 @@ use crate::request_processors::StoredThread;
 use crate::request_processors::Thread;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadResumeInitialTurnsPageParams;
+use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 use tokio::task::JoinHandle;
@@ -84,6 +86,38 @@ impl ResumeView {
         ))
     }
 
+    /// The history including what startup recovery appended, or `None` if it appended nothing.
+    async fn recovered_history(
+        &mut self,
+        thread_id: ThreadId,
+        codex_thread: &CodexThread,
+        rollout_path: Option<&Path>,
+    ) -> Result<Option<InitialHistory>, ThreadStoreError> {
+        let (items, diagnostic_origins) = match codex_thread.history_after_startup_recovery().await? {
+            RecoveredHistory::Unchanged => return Ok(None),
+            RecoveredHistory::Reloaded(history) => (history.items, history.diagnostic_origins),
+            RecoveredHistory::Appended(appended) => {
+                // The opened history was compared with this prepared one before activation.
+                let ResumeResponseHistory::Resumed(InitialHistory::Resumed(prepared)) =
+                    &mut self.response_history
+                else {
+                    return Err(ThreadStoreError::Internal {
+                        message: "recovered records have no opened history to follow".to_string(),
+                    });
+                };
+                let mut items = Arc::unwrap_or_clone(std::mem::take(&mut prepared.history));
+                items.extend(appended);
+                (items, std::mem::take(&mut prepared.diagnostic_origins))
+            }
+        };
+        Ok(Some(InitialHistory::Resumed(crate::request_processors::ResumedHistory {
+            conversation_id: thread_id,
+            history: Arc::new(items),
+            rollout_path: rollout_path.map(Path::to_path_buf),
+            diagnostic_origins,
+        })))
+    }
+
     pub(super) async fn load_thread(
         &mut self,
         processor: &ThreadRequestProcessor,
@@ -97,15 +131,9 @@ impl ResumeView {
         // events. Refresh the page, its cursor and usage together.
         if resume_source_thread.is_some()
             && (self.include_turns || self.initial_turns_page.is_some())
-            && let Some(history) = codex_thread.history_after_startup_recovery()
+            && let Some(recovered) = self.recovered_history(thread_id, codex_thread, rollout_path)
                 .await.map_err(|error| format!("could not read recovered history: {error}"))?
         {
-            let recovered = InitialHistory::Resumed(crate::request_processors::ResumedHistory {
-                conversation_id: thread_id,
-                history: Arc::new(history.items),
-                rollout_path: rollout_path.map(Path::to_path_buf),
-                diagnostic_origins: history.diagnostic_origins,
-            });
             let ((_, response, page), usage) = project_history(
                 recovered,
                 self.include_turns,

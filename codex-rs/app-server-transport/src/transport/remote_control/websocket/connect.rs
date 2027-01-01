@@ -91,8 +91,12 @@ fn state_repaired_error(message: String) -> io::Error {
     io::Error::other(RemoteControlStateRepaired(message))
 }
 
+fn state_was_repaired(err: &io::Error) -> bool {
+    matches!(err.get_ref(), Some(err) if err.is::<RemoteControlStateRepaired>())
+}
+
 fn take_repaired_retry(err: &io::Error, available: &mut bool) -> bool {
-    if *available && matches!(err.get_ref(), Some(err) if err.is::<RemoteControlStateRepaired>()) {
+    if *available && state_was_repaired(err) {
         *available = false;
         return true;
     }
@@ -303,7 +307,8 @@ impl RemoteControlWebsocket {
                         }
                         _ = tokio::time::sleep(reconnect_delay) => {}
                     }
-                    repaired_retry_available = true;
+                    // A rejection that outlived its repair only earns the backoff.
+                    repaired_retry_available = !state_was_repaired(&err);
                 }
             }
         }
@@ -544,7 +549,7 @@ async fn connect_remote_control_websocket(
                 {
                     clear_remote_control_server_token_if_matches(current_enrollment, &enrollment)
                         .await?;
-                    return Err(io::Error::other(format!(
+                    return Err(state_repaired_error(format!(
                         "remote control websocket auth failed with HTTP {}; refreshing server token before reconnect",
                         response.status()
                     )));

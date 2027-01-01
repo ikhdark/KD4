@@ -214,6 +214,8 @@ Group related developments; omit routine reads, searches, tool calls, worker cha
 Respect requests for silence or a different update cadence and any required notices.
 
 For user-facing prose, give one concise, self-contained final answer, not a work log.
+Put a requested report or handoff, or an answer of several pages, in a `.txt` file and reply with a short summary and a link to it.
+A read-only request still allows the report file that the user asked for.
 Lead with the outcome; explain each decision once without replaying progress or unsolicited tool output.
 Report implemented changes, inputs, material remaining limitations and actual verification results.
 Distinguish observed results, failed runs, unverified behavior and material uncertainty.

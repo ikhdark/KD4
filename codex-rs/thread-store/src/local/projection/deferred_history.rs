@@ -12,12 +12,16 @@ use std::io::Write;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use super::LocalThreadProjection;
+use super::LocalThreadStore;
 use super::SharedLocalThreadProjection;
 
 /// A private, delete-on-close replay log for a writer that has not yet been
@@ -59,6 +63,14 @@ impl DeferredHistory {
         Ok(())
     }
 
+    /// The batches acknowledged since the seed, or `None` if the log has no complete record of them.
+    pub(super) fn committed_since_seed(&mut self) -> io::Result<Option<Vec<RolloutItem>>> {
+        let Some(spill) = &mut self.spill else {
+            return Ok(None);
+        };
+        read_projection_spill(&mut spill.file, spill.seed_end, spill.committed_end).map(Some)
+    }
+
     pub(super) fn materialize(&mut self) -> ThreadStoreResult<LocalThreadProjection> {
         let mut replacement = LocalThreadProjection::default();
         if let Some(spill) = &mut self.spill {
@@ -76,17 +88,106 @@ impl DeferredHistory {
     }
 }
 
-fn write_projection_spill(file: &mut File, start: u64, items: &[RolloutItem]) -> io::Result<u64> {
-    file.seek(SeekFrom::Start(start))?;
-    let mut writer = BufWriter::new(file);
+/// Encoding a seed costs about as much as decoding its rollout, and the client that opened the
+/// thread waits for it. The limit is for the process: a client can open many threads at once, and
+/// then each open gets what is left and always encodes on its own thread too.
+static FREE_SPILL_WORKERS: AtomicUsize = AtomicUsize::new(8);
+const SPILL_WINDOW_ITEMS: usize = 512;
+/// Smaller batches, such as one turn's appends, are not worth a worker.
+const SPILL_MIN_ITEMS_PER_WORKER: usize = 64;
+/// The stack of the runtime's own threads, where this decoding otherwise runs.
+const SPILL_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+struct SpillWorkers(usize);
+
+impl SpillWorkers {
+    fn take(wanted: usize) -> Self {
+        let mut taken = 0;
+        let _ = FREE_SPILL_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+            taken = wanted.min(free);
+            Some(free - taken)
+        });
+        Self(taken)
+    }
+}
+
+impl Drop for SpillWorkers {
+    fn drop(&mut self) {
+        FREE_SPILL_WORKERS.fetch_add(self.0, Ordering::AcqRel);
+    }
+}
+
+fn encode_spill_records(items: &[RolloutItem]) -> io::Result<Vec<u8>> {
+    let mut records = Vec::new();
     for item in items {
-        let record = serde_json::to_vec(item)?;
+        let start = records.len();
+        serde_json::to_writer(&mut records, item)?;
         // The live item may be representable in memory but not readable with
         // the canonical decoder (for example, nested JSON over its limit).
         // Keep such items on the in-memory projection path.
-        let _: RolloutItem = serde_json::from_slice(&record)?;
-        writer.write_all(&record)?;
-        writer.write_all(b"\n")?;
+        let _: RolloutItem = serde_json::from_slice(&records[start..])?;
+        records.push(b'\n');
+    }
+    Ok(records)
+}
+
+/// Encodes one window in item order.
+fn encode_spill_window(items: &[RolloutItem]) -> Vec<io::Result<Vec<u8>>> {
+    let workers = SpillWorkers::take((items.len() / SPILL_MIN_ITEMS_PER_WORKER).saturating_sub(1));
+    let mut parts = items.chunks(items.len().div_ceil(workers.0 + 1).max(1));
+    let own = parts.next().unwrap_or_default();
+    std::thread::scope(|scope| {
+        let others = parts
+            .map(|part| {
+                std::thread::Builder::new()
+                    .stack_size(SPILL_WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || encode_spill_records(part))
+            })
+            .collect::<Vec<_>>();
+        let mut encoded = vec![encode_spill_records(own)];
+        encoded.extend(others.into_iter().map(|worker| {
+            worker?.join().unwrap_or_else(|_| {
+                Err(io::Error::other("projection spill encoder panicked"))
+            })
+        }));
+        encoded
+    })
+}
+
+/// What this writer appended to the history it opened. `None` once somebody paged the thread, or
+/// while an append is not settled yet: only a full read answers then.
+pub(in crate::local) async fn appended_since_open(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> ThreadStoreResult<Option<Vec<RolloutItem>>> {
+    let (_recorder, projection, operation) = super::live_entry(store, thread_id).await?;
+    let mut state = Arc::clone(&projection.state).lock_owned().await;
+    if state.source_error.is_some() || !state.pending_items.is_empty() {
+        return Ok(None);
+    }
+    tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        match state.deferred.as_mut().map(DeferredHistory::committed_since_seed) {
+            Some(Ok(items)) => items,
+            Some(Err(error)) => {
+                tracing::debug!(target: super::LOG_TARGET, %error, "deferred projection log is unreadable");
+                None
+            }
+            None => None,
+        }
+    })
+    .await
+    .map_err(initialization_failed)
+}
+
+fn write_projection_spill(file: &mut File, start: u64, items: &[RolloutItem]) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut writer = BufWriter::new(file);
+    // Only one window of encoded records is in memory at a time.
+    for window in items.chunks(SPILL_WINDOW_ITEMS) {
+        for records in encode_spill_window(window) {
+            writer.write_all(&records?)?;
+        }
     }
     writer.flush()?;
     writer.get_mut().stream_position()

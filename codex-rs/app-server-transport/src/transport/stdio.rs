@@ -147,6 +147,7 @@ async fn open_stdio_connection<T>(
         origin: ConnectionOrigin::Stdio,
         writer: writer_tx,
         disconnect_sender: Some(cancellation.clone()),
+        replaces: None,
     });
     Ok((
         OpenStdioConnection {

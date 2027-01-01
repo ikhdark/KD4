@@ -2,7 +2,7 @@
 
 use tokio_tungstenite::tungstenite;
 
-pub(super) fn journal_ns(at: std::time::Instant) -> Option<u64> {
+pub(in crate::transport::remote_control) fn journal_ns(at: std::time::Instant) -> Option<u64> {
     u64::try_from(codex_protocol::timing::process_monotonic_ns_at(at)?).ok()
 }
 

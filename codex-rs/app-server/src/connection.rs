@@ -238,6 +238,9 @@ pub(super) async fn process_connection_request(
         connection
             .outbound_initialized
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(predecessor) = connection.replaces {
+            processor.connection_replaced(predecessor, connection_id);
+        }
     }
 }
 

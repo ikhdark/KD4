@@ -500,7 +500,6 @@ impl Session {
             }
             sess.schedule_startup_transport_preconnect().await;
             // Dispatch the SessionConfiguredEvent first and then report any errors.
-            // If resuming, include converted initial messages in the payload so UIs can render them immediately.
             let mut startup_rollout_facts = StartupRolloutFacts::prepare(&mut initial_history);
             sess.input_queue
                 .attach_mailbox_storage(
@@ -517,13 +516,11 @@ impl Session {
                     &mut startup_rollout_facts.mailbox_communication_ids,
                 ))
                 .await;
-            let initial_messages = startup_rollout_facts.initial_messages.take();
             let session_configured = session_configured_event(
                 session_id,
                 &lineage,
                 &session_configuration,
                 session_reasoning_effort,
-                initial_messages,
                 rollout_path,
             );
             // Startup metadata must be visible immediately without turning an otherwise

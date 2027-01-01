@@ -6,7 +6,9 @@ use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
 use crate::request_processors::AskForApproval;
+use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionRequestId;
+use crate::request_processors::HashMap;
 use crate::request_processors::IdleThreadShutdownResult;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Result;
@@ -91,6 +93,7 @@ fn collect_resume_ignored_overrides(
     request: &ThreadResumeParams,
     config_snapshot: &ThreadConfigSnapshot,
     base_instructions_match: bool,
+    config_already_applied: bool,
 ) -> Vec<&'static str> {
     let mut ignored = Vec::new();
     // Desktop can resend approval defaults when attaching to a live
@@ -105,6 +108,7 @@ fn collect_resume_ignored_overrides(
         .config
         .as_ref()
         .is_some_and(|config| !config.is_empty())
+        && !config_already_applied
     {
         ignored.push("config");
     }
@@ -130,6 +134,32 @@ pub(super) enum RunningThreadResumeResult {
 }
 
 impl ThreadRequestProcessor {
+    /// Whether a cold resume with these config overrides would load what is loaded already.
+    async fn runs_with_config(
+        &self,
+        thread: &Arc<CodexThread>,
+        thread_id: ThreadId,
+        overrides: &HashMap<String, serde_json::Value>,
+        settings: &ThreadConfigSnapshot,
+    ) -> bool {
+        let Some(state) = self.thread_state_manager.existing_thread_state(thread_id).await else {
+            return false;
+        };
+        let Some(applied) = state.lock().await.applied_config_layers(thread, overrides, settings)
+        else {
+            return false;
+        };
+        // The files can have changed on disk without any event, so read them again.
+        self.config_manager
+            .load_for_cwd(
+                Some(overrides.clone()),
+                Default::default(),
+                Some(settings.cwd.to_path_buf()),
+            )
+            .await
+            .is_ok_and(|config| config.config_layer_stack == applied)
+    }
+
     #[tracing::instrument(target = "codex_app_server_handlers::request_processors::thread_processor", level = "trace", skip_all)]
     pub(super) async fn resume_running_thread(
         &self,
@@ -226,8 +256,13 @@ impl ThreadRequestProcessor {
                 Some(requested) => existing_thread.base_instructions_match(requested).await,
                 None => false,
             };
-            let ignored_overrides =
-                collect_resume_ignored_overrides(params, &config_snapshot, base_instructions_match);
+            let config_already_applied = match params.config.as_ref() {
+                Some(config) => self.runs_with_config(&existing_thread, existing_thread_id, config, &config_snapshot).await,
+                None => false,
+            };
+            let ignored_overrides = collect_resume_ignored_overrides(
+                params, &config_snapshot, base_instructions_match, config_already_applied,
+            );
             if !mismatch_details.is_empty() || !ignored_overrides.is_empty() {
                 let has_subscribers = !self
                     .thread_state_manager

@@ -72,6 +72,23 @@ impl ResponseBody {
     }
 }
 
+impl OutgoingMessage {
+    /// Whether the delivery journal follows this message frame by frame. A
+    /// diagnosis joins these to one request or turn; other notifications are
+    /// only ever counted, so their stream reports them per window instead.
+    pub(crate) fn delivery_is_recorded_per_frame(&self) -> bool {
+        match self {
+            Self::Request(_) | Self::Response(_) | Self::Error(_) => true,
+            Self::AppServerNotification(notification) => matches!(
+                notification,
+                ServerNotification::TurnStarted(_)
+                    | ServerNotification::TurnCompleted(_)
+                    | ServerNotification::ThreadNameUpdated(_)
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OutgoingResponse {
     pub id: RequestId,
@@ -102,6 +119,8 @@ pub struct QueuedOutgoingMessage {
     pub message: OutgoingMessage,
     /// Private per-connection identity assigned before the remote writer queue.
     pub remote_observation_id: Option<uuid::Uuid>,
+    /// When an observed message entered the remote writer queue.
+    pub remote_offered_at: Option<std::time::Instant>,
     /// Buffered JSON or a validated streaming plan, without a trailing newline.
     /// The message must not be modified after this representation is prepared.
     pub encoded_json: Option<EncodedJson>,
@@ -116,6 +135,7 @@ impl QueuedOutgoingMessage {
         Self {
             message,
             remote_observation_id: None,
+            remote_offered_at: None,
             encoded_json: None,
             write_complete_tx: None,
         }
@@ -125,6 +145,10 @@ impl QueuedOutgoingMessage {
     pub fn mark_remote_observation(&mut self, connection_id: u64) {
         use codex_protocol::timing::observations;
         if observations::enabled() {
+            self.remote_offered_at = Some(std::time::Instant::now());
+            if !self.message.delivery_is_recorded_per_frame() {
+                return;
+            }
             let id = uuid::Uuid::now_v7();
             self.remote_observation_id = Some(id);
             let _ = observations::record("mobile_message_writer_queue_offered", "", "", "",

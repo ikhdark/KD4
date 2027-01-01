@@ -1,9 +1,11 @@
 //! Coordinate turn startup, sampling, pressure recovery and final publication.
 //! A candidate from continuation still has to pass completion hooks and input admission.
 
+mod answer_check;
 mod answer_delivery;
 mod assistant_stream;
 mod background_completions;
+mod client_notice;
 mod client_session;
 mod completion;
 mod completion_repair;
@@ -16,6 +18,7 @@ mod loop_state;
 mod opened_project;
 mod ordered_tool_delivery;
 mod pending_plan;
+pub(crate) mod quiet_turn;
 mod required_tool_stop;
 mod policy_audit;
 mod prepared_prompt;
@@ -467,9 +470,10 @@ pub(crate) fn run_turn<'a>(
                 .has_handler_for(completion_stop_hook_event(&turn_context.session_source));
             let hold_final_at_dispatch = ordinary_root || hold_stop_final;
             if hold_final_at_dispatch {
-                let _ = turn_context.extension_data.get_or_init(
+                // The work goes on, so an earlier answer is no longer the turn's result.
+                turn_context.extension_data.get_or_init(
                     crate::output_item_completion::DeferredFinalOutput::default,
-                );
+                ).hold(None);
             }
 
             let generation_id = ModelGenerationId {
@@ -688,6 +692,7 @@ pub(crate) fn run_turn<'a>(
                     };
 
                     if !needs_follow_up {
+                        let _answer_check = answer_check::begin(&sess, &turn_context, &state.output_state);
                         match Box::pin(recover_pending_validation(
                             &mut state,
                             &sess,

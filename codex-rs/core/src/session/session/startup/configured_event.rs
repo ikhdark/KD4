@@ -18,7 +18,6 @@ pub(super) fn session_configured_event(
     lineage: &ThreadLineage,
     session_configuration: &SessionConfiguration,
     session_reasoning_effort: Option<ReasoningEffortConfig>,
-    initial_messages: Option<Vec<EventMsg>>,
     rollout_path: PathBuf,
 ) -> Event {
     let ThreadLineage {
@@ -42,7 +41,8 @@ pub(super) fn session_configured_event(
             approval_policy: session_configuration.approval_policy.value(),
             cwd: session_configuration.cwd().clone(),
             reasoning_effort: session_reasoning_effort,
-            initial_messages,
+            // Clients read the history of a resumed thread from its pages, not from this event.
+            initial_messages: None,
             rollout_path: Some(rollout_path),
         }),
     }

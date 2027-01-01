@@ -45,6 +45,7 @@ impl LiveConnections {
         origin: ConnectionOrigin,
         writer: mpsc::Sender<QueuedOutgoingMessage>,
         disconnect_sender: Option<CancellationToken>,
+        replaces: Option<ConnectionId>,
     ) -> Result<(), OutboundRouterClosed> {
         // Each live connection reserves room for its eventual
         // close cleanup. Saturation rejects only new opens;
@@ -67,6 +68,7 @@ impl LiveConnections {
             disconnect_sender.clone(),
             self.transport_shutdown_token.clone(),
         );
+        connection.replaces = replaces;
         if matches!(origin, ConnectionOrigin::WebSocket)
             && let Some(disconnect) = disconnect_sender.as_ref()
         {

@@ -1,6 +1,7 @@
 //! Starting a turn, including what an uncertain submission means.
 
 mod admission;
+mod closing_turn;
 mod fingerprint;
 mod replay;
 
@@ -35,6 +36,8 @@ use crate::request_processors::resolve_request_cwd;
 use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::PendingDirectTurnStart;
+use closing_turn::CloseWait;
+pub(super) use closing_turn::HeldTurnStarts;
 use indexmap::IndexMap;
 use tracing::Instrument;
 use admission::TurnStartAdmission;
@@ -45,9 +48,6 @@ use codex_core::TURN_START_ID_REUSED;
 
 const TURN_START_CANCELLED: &str = "turn start was cancelled by startup interrupt";
 
-// Bound only the start request's observation, never the original terminal owner.
-const TURN_START_FINALIZATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 enum TurnStartReason {
@@ -56,6 +56,16 @@ enum TurnStartReason {
     TurnStartCancelled,
     SubmissionOutcomeUnknown,
     TurnFinalizationPending,
+}
+
+/// A turn/start that a client sent directly, with everything its admission needs.
+struct DirectStart {
+    request_id: ConnectionRequestId,
+    params: TurnStartParams,
+    client_info: (Option<String>, Option<String>),
+    supports_openai_form_elicitation: bool,
+    cancellation: Option<CancellationToken>,
+    direct_start: DirectTurnStartRegistration,
 }
 
 pub(in crate::request_processors) enum QueuedTurnStartError {
@@ -119,12 +129,39 @@ impl TurnRequestProcessor {
     pub(crate) async fn turn_start(
         &self,
         request_id: ConnectionRequestId,
-        mut params: TurnStartParams,
-        (app_server_client_name, app_server_client_version): (Option<String>, Option<String>),
+        params: TurnStartParams,
+        client_info: (Option<String>, Option<String>),
         supports_openai_form_elicitation: bool,
         cancellation: Option<CancellationToken>,
         direct_start: DirectTurnStartRegistration,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let start = DirectStart {
+            request_id,
+            params,
+            client_info,
+            supports_openai_form_elicitation,
+            cancellation,
+            direct_start,
+        };
+        match self.close_gate(&start.params.thread_id).await {
+            Some(gate) => self.start_after_close(gate, start).await,
+            None => self.run_direct_start(start, CloseWait::in_order()).await,
+        }
+    }
+
+    async fn run_direct_start(
+        &self,
+        start: DirectStart,
+        close_wait: CloseWait,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let DirectStart {
+            request_id,
+            mut params,
+            client_info,
+            supports_openai_form_elicitation,
+            cancellation,
+            direct_start,
+        } = start;
         // The original queue/handler retains the registration. Only a winning
         // exact cancellation can wake this branch; it cannot win after claim.
         let result = tokio::select! {
@@ -140,11 +177,12 @@ impl TurnRequestProcessor {
                     request_id,
                     params,
                     additional_context,
-                    (app_server_client_name, app_server_client_version),
+                    client_info,
                     supports_openai_form_elicitation,
                     /*reserved_turn_id*/ None,
                     cancellation,
                     Some(Arc::clone(&direct_start.pending)),
+                    close_wait,
                 )
                 .await
                 .map(|response| Some(response.into()))
@@ -177,6 +215,7 @@ impl TurnRequestProcessor {
             Some(turn_id),
             cancellation,
             /*pending_direct*/ None,
+            CloseWait::in_order(),
         )
         .await
     }
@@ -192,6 +231,7 @@ impl TurnRequestProcessor {
         reserved_turn_id: Option<String>,
         cancellation: Option<CancellationToken>,
         pending_direct: Option<Arc<PendingDirectTurnStart>>,
+        close_wait: CloseWait,
     ) -> Result<TurnStartResponse, QueuedTurnStartError> {
         let cancellation = match cancellation {
             Some(token) => token,
@@ -282,6 +322,7 @@ impl TurnRequestProcessor {
             thread_id,
             &thread,
             queued,
+            &close_wait,
         )
         .await?;
         let turn_id = reserved_turn_id.unwrap_or_else(|| thread.reserve_turn_id());

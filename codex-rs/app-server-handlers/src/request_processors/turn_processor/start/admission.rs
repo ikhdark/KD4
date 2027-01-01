@@ -10,6 +10,8 @@ use crate::request_processors::ThreadStateManager;
 use crate::request_processors::invalid_request;
 use crate::thread_state::PendingDirectTurnStart;
 use super::TurnStartReason;
+use super::closing_turn::CloseWait;
+use super::closing_turn::turn_still_closing;
 use crate::request_processors::Arc;
 use crate::request_processors::CancellationToken;
 use crate::request_processors::ConnectionRequestId;
@@ -17,7 +19,6 @@ use crate::request_processors::TurnStartParams;
 use crate::request_processors::internal_error;
 use super::QueuedTurnStartError;
 use super::TURN_START_CANCELLED;
-use super::TURN_START_FINALIZATION_WAIT_TIMEOUT;
 use super::super::TurnRequestProcessor;
 use codex_core::TURN_START_ID_REUSED;
 
@@ -153,6 +154,7 @@ pub(super) fn direct_turn_start_cancelled_error() -> JSONRPCErrorError {
 }
 
 impl TurnRequestProcessor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn settle_previous_turn(
         &self,
         request_id: &ConnectionRequestId,
@@ -161,25 +163,22 @@ impl TurnRequestProcessor {
         thread_id: ThreadId,
         thread: &Arc<codex_core::CodexThread>,
         queued: bool,
+        close_wait: &CloseWait,
     ) -> Result<(), QueuedTurnStartError> {
         let finalized_turn_id = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
                 return Err(invalid_request(TURN_START_CANCELLED).into());
             }
-            result = thread.wait_for_turn_finalization(TURN_START_FINALIZATION_WAIT_TIMEOUT) => result,
+            error = close_wait.refused() => return Err(error.into()),
+            result = thread.wait_for_turn_finalization(close_wait.limit) => result,
         }
         .map_err(|pending| {
             self.track_error_response(request_id, /*error_type*/ None);
-            let mut error = internal_error(format!(
-                "timed out waiting for turn {}; terminal persistence is not confirmed. No new turn was started; retry after the turn settles",
-                pending.turn_id,
-            ));
-            error.data = Some(serde_json::json!({
-                "reason": TurnStartReason::TurnFinalizationPending,
-                "turnId": pending.turn_id,
-            }));
-            error
+            tracing::warn!(target: "codex_task_observation", %thread_id, turn_id = %pending.turn_id, queued,
+                waited_ms = close_wait.limit.as_millis() as u64,
+                "turn/start refused: the previous turn's terminal persistence is not confirmed");
+            turn_still_closing(&pending.turn_id)
         })?;
         let active_turn_id = thread.active_turn_id().await;
         validate_turn_start_target(active_turn_id.as_deref()).inspect_err(|_| {

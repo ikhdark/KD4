@@ -53,6 +53,7 @@ impl SessionTask for RegularTask {
             let compaction = ctx.extension_data
                 .get_or_init(crate::compact::inline::InlineCompaction::default);
             sess.emit_turn_started(&ctx).await;
+            let _quiet_turn = crate::session::turn::quiet_turn::watch(&sess, &ctx);
             let mut next_input = input;
             let mut logical_generation_budget = LogicalGenerationBudget::default();
             // Re-entry handles late input in this same turn. Keep its sticky

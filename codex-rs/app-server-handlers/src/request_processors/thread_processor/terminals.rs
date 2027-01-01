@@ -75,7 +75,21 @@ impl ThreadRequestProcessor {
             limit,
         } = params;
 
-        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
+        let thread = match load_thread(&self.thread_manager, &thread_id).await {
+            Ok((_, thread)) => thread,
+            Err(error) => {
+                // A client asks before it resumes. A stored thread without a runtime has no
+                // terminals; its own index row tells that without searching the disk.
+                let stored = parse_thread_id_for_request(&thread_id)?;
+                if self.thread_store.preflight_archived_status(stored).await.is_none() {
+                    return Err(error);
+                }
+                return Ok(ThreadBackgroundTerminalsListResponse {
+                    data: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+        };
         let terminals = thread
             .list_background_terminals()
             .await

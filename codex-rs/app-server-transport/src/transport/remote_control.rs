@@ -7,6 +7,7 @@ mod delivery_observation;
 mod desired_state;
 mod enroll;
 mod enrollment_state;
+mod notification_window;
 mod pairing;
 mod preview;
 pub use preview::REMOTE_PREVIEW_FIELD_BYTES;

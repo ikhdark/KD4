@@ -180,9 +180,10 @@ impl ProcessorTask<'_> {
                                 origin,
                                 writer,
                                 disconnect_sender,
+                                replaces,
                             } => {
                                 if let Err(OutboundRouterClosed) = live
-                                    .open(connection_id, origin, writer, disconnect_sender)
+                                    .open(connection_id, origin, writer, disconnect_sender, replaces)
                                     .await
                                 {
                                     break ProcessorExit::OutboundRouterClosed;

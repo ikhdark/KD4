@@ -284,6 +284,11 @@ impl LiveThread {
         self.thread_store.discard_thread(self.thread_id).await
     }
 
+    /// See [`LocalThreadStore::history_appended_since_open`].
+    pub async fn history_appended_since_open(&self) -> ThreadStoreResult<Option<Vec<RolloutItem>>> {
+        self.thread_store.history_appended_since_open(self.thread_id).await
+    }
+
     pub async fn load_history(
         &self,
         include_archived: bool,

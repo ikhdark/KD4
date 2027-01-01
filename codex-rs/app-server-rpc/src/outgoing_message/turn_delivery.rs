@@ -62,6 +62,7 @@ impl ThreadScopedOutgoingMessageSender {
         &self,
         notification: ServerNotification,
         origin_connection_id: Option<ConnectionId>,
+        end_inheritors: &[ConnectionId],
     ) {
         self.outgoing
             .analytics_events_client
@@ -85,6 +86,10 @@ impl ThreadScopedOutgoingMessageSender {
         // that latency unknown; writer-relative elapsed remains observable.
 
         let mut target_connection_ids = self.connection_ids.as_ref().clone();
+        if !end_inheritors.is_empty() {
+            let active = self.outgoing.active_connections.lock().await;
+            target_connection_ids.extend(end_inheritors.iter().filter(|id| active.contains_key(id)));
+        }
         target_connection_ids.sort_unstable_by_key(|connection_id| connection_id.0);
         target_connection_ids.dedup();
         self.outgoing

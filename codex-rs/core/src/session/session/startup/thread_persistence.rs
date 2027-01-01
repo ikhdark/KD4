@@ -92,7 +92,17 @@ pub(super) async fn adopt_opened_history(
         let history = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             const CHANGED: &str = "history changed while opening the resumed thread; retry resume";
             anyhow::ensure!(prepared.len() == history.len(), "{CHANGED}");
+            let (mut before_record, mut opened_record) = (Vec::new(), Vec::new());
             for (before, opened) in prepared.iter().zip(history.iter()) {
+                // Equal records have equal values. Unequal ones may only order a map
+                // differently, so those are compared as values.
+                before_record.clear();
+                opened_record.clear();
+                serde_json::to_writer(&mut before_record, before)?;
+                serde_json::to_writer(&mut opened_record, opened)?;
+                if before_record == opened_record {
+                    continue;
+                }
                 // Loader-generated gap notices have a fresh ID on every read.
                 // Their contents, including payload integrity, still have to match.
                 if let (

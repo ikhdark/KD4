@@ -196,6 +196,15 @@ impl MessageProcessor {
             .await;
     }
 
+    /// Tell a remote client's new stream how the turns end that its old one followed.
+    pub fn connection_replaced(&self, predecessor: ConnectionId, successor: ConnectionId) {
+        let threads = self.thread_processor.thread_state_manager.clone();
+        // A busy thread must not hold up the new stream's own requests.
+        tokio::spawn(async move {
+            threads.inherit_running_turn_ends(predecessor, successor).await;
+        });
+    }
+
     pub async fn cancel_active_login(&self) {
         self.account_processor.cancel_active_login().await;
     }
@@ -444,6 +453,7 @@ impl MessageProcessor {
     pub fn begin_drain(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
+        self.turn_processor.refuse_held_turn_starts();
     }
 
     /// Freeze server-request issuance while standalone cleanup receives replies.

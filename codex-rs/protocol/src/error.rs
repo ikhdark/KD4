@@ -41,6 +41,9 @@ fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
     )
 }
 
+/// A dropped connection proves nothing about the request, so the user decides about the next one.
+const REPLY_DROPPED: &str = "The connection to the model dropped in the middle of a reply. Nothing was sent again, because the request may already have run. Send “Continue” to go on.";
+
 #[derive(Error, Debug)]
 pub enum CodexErr {
     #[error("turn aborted")]
@@ -376,7 +379,7 @@ impl CodexErr {
     }
 
     pub fn to_error_event(&self, message_prefix: Option<String>) -> ErrorEvent {
-        let error_message = self.to_string();
+        let error_message = self.client_message();
         let message: String = match message_prefix {
             Some(prefix) => format!("{prefix}: {error_message}"),
             None => error_message,
@@ -385,6 +388,15 @@ impl CodexErr {
             message,
             codex_error_info: Some(self.to_codex_protocol_error()),
             replay_disposition: self.replay_disposition(),
+        }
+    }
+
+    /// What a person reads. Logs keep the transport detail of the error itself.
+    fn client_message(&self) -> String {
+        match self {
+            Self::ResponseDispatchOutcomeUnknown { .. } => REPLY_DROPPED.to_owned(),
+            Self::TerminalResponse { source, .. } => source.client_message(),
+            _ => self.to_string(),
         }
     }
 

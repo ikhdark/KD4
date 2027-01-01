@@ -147,16 +147,10 @@ impl ServerEventReceiver {
         true
     }
 }
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EncodeOutcome {
-    Ok,
-    EncodeError,
-}
 
 
 pub(super) struct PendingServerEncoding {
-    message_observation_id: Option<uuid::Uuid>,
+    observation: Option<super::super::delivery_observation::MessageObservation>,
     encoding_attempt_id: Option<uuid::Uuid>,
     key: (ClientId, StreamId),
     seq_id: u64,
@@ -180,27 +174,25 @@ impl PendingServerEncoding {
         let envelope = ServerEnvelope {
             event: queued.event, client_id: queued.client_id, stream_id: queued.stream_id, seq_id,
         };
-        let observation = super::super::delivery_observation::DeliveryObservation::new(
-            &envelope.client_id, &envelope.stream_id, seq_id, None,
-        ).map(|observation| observation.with_message_id(queued.message_observation_id));
+        let observation = queued.observation.as_ref().map(|message| message.frame(seq_id, /*segment_id*/ None));
         let encoding_attempt_id = observation.as_ref().map(|_| uuid::Uuid::now_v7());
         if let Some(observation) = &observation {
-            let mut facts = match &envelope.event {
-                super::super::protocol::ServerEvent::ServerMessage { message } => super::super::delivery_observation::response_observation(message),
-                super::super::protocol::ServerEvent::Pong { .. } => serde_json::json!({"message_kind":"transport_control","message_category":"pong"}),
-                _ => serde_json::json!({"message_kind":"transport_control"}),
-            };
-            facts["message_observation_id"] = serde_json::json!(queued.message_observation_id);
-            facts["encoding_attempt_id"] = serde_json::json!(encoding_attempt_id);
-            facts["socket_generation"] = serde_json::json!(socket_generation);
-            observation.record("mobile_transport_encoding", facts);
+            observation.record("mobile_transport_encoding", || {
+                let mut facts = match &envelope.event {
+                    super::super::protocol::ServerEvent::ServerMessage { message } => super::super::delivery_observation::response_observation(message),
+                    super::super::protocol::ServerEvent::Pong { status } => serde_json::json!({"message_kind":"transport_control","message_category":"pong","pong_status":status}),
+                    _ => serde_json::json!({"message_kind":"transport_control"}),
+                };
+                facts["encoding_attempt_id"] = serde_json::json!(encoding_attempt_id);
+                facts["socket_generation"] = serde_json::json!(socket_generation);
+                facts
+            });
         }
         let (sender, frames) = mpsc::channel(ENCODED_FRAME_CHANNEL_CAPACITY);
         let prepared = queued.prepared;
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let Ok(permit) = encoding_admission.acquire_owned().await else { return };
             let _ = tokio::task::spawn_blocking(move || {
-                let started_at = observation.as_ref().map(|_| std::time::Instant::now());
                 let mut final_frame = None;
                 let result = encode_server_payloads_for_transport(envelope, prepared, |frame, frame_count| {
                     if is_final_encoded_frame(&frame, frame_count) {
@@ -211,19 +203,13 @@ impl PendingServerEncoding {
                             io::Error::new(ErrorKind::BrokenPipe, "remote-control encoder output closed"))
                     }
                 });
-                let returned_at = started_at.map(|_| std::time::Instant::now());
                 drop(permit);
-                if let (Some(observation), Some(started_at), Some(returned_at)) = (observation, started_at, returned_at) {
-                    observation.record("mobile_transport_encode_started", serde_json::json!({
+                // A frame that reaches the buffer already shows a good encoding.
+                if result.is_err() && let Some(observation) = observation {
+                    observation.record("mobile_transport_encode_returned", || serde_json::json!({
                         "encoding_attempt_id": encoding_attempt_id,
                         "socket_generation": socket_generation,
-                        "encode_started_ns": journal_ns(started_at),
-                    }));
-                    observation.record("mobile_transport_encode_returned", serde_json::json!({
-                        "encoding_attempt_id": encoding_attempt_id,
-                        "socket_generation": socket_generation,
-                        "encode_returned_ns": journal_ns(returned_at),
-                        "outcome": if result.is_ok() { EncodeOutcome::Ok } else { EncodeOutcome::EncodeError },
+                        "outcome": "encode_error",
                     }));
                 }
                 let terminal = result.and_then(|()| final_frame.ok_or_else(Self::closed_error));
@@ -231,7 +217,7 @@ impl PendingServerEncoding {
             }).await;
         }));
         Self {
-            message_observation_id: queued.message_observation_id,
+            observation: queued.observation,
             encoding_attempt_id,
             key,
             seq_id,
@@ -312,9 +298,9 @@ impl PendingServerEncoding {
             self.sequence_published = true;
         }
         let buffered = BufferedServerEnvelope::from_payload(frame, completion, self.delivery_failure.clone(),
-            Arc::clone(&self.replay_credit), self.message_observation_id);
+            Arc::clone(&self.replay_credit), self.observation.as_ref());
         if let Some(observation) = &buffered.observation {
-            observation.record("mobile_transport_buffered", serde_json::json!({
+            observation.record("mobile_transport_buffered", || serde_json::json!({
                 "frame_count": frame_count, "encoding_attempt_id": self.encoding_attempt_id,
             }));
         }
@@ -422,7 +408,8 @@ impl FlushAttemptObservation<'_> {
                     u64::try_from(end.checked_duration_since(start)?.as_nanos()).ok()
                 };
                 for frame in self.frames {
-                    frame.delivery.record("mobile_transport_flushed", serde_json::json!({
+                    let buffer_age = returned_at.saturating_duration_since(frame.buffered_at);
+                    frame.delivery.flushed(buffer_age, || serde_json::json!({
                         "boundary": "relay_socket_flush_not_phone_receipt",
                         "socket_generation": self.socket_generation,
                         "flush_attempt_id": self.id,
@@ -463,7 +450,7 @@ impl FlushAttemptObservation<'_> {
         let started_ns = self.started_at.and_then(journal_ns);
         let ended_ns = journal_ns(ended_at);
         for frame in self.frames {
-            frame.delivery.record("mobile_transport_flush_not_completed", serde_json::json!({
+            frame.delivery.not_flushed(|| serde_json::json!({
                 "socket_generation": self.socket_generation,
                 "flush_attempt_id": self.id,
                 "flush_started_ns": started_ns,

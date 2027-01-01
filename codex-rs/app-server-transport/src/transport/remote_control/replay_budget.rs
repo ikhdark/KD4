@@ -13,7 +13,7 @@ use super::segment;
 pub(in crate::transport) struct QueuedServerEnvelope {
     pub(in crate::transport) event: ServerEvent,
     pub(super) prepared: Option<segment::PreparedServerMessage>,
-    pub(in crate::transport) message_observation_id: Option<uuid::Uuid>,
+    pub(super) observation: Option<super::delivery_observation::MessageObservation>,
     pub(in crate::transport) client_id: ClientId,
     pub(in crate::transport) stream_id: StreamId,
     pub(in crate::transport) write_complete_tx: Option<oneshot::Sender<std::time::Instant>>,
