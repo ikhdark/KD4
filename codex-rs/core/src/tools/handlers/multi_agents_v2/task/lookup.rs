@@ -74,7 +74,6 @@ pub(super) async fn handle_get_agent_task(
         step_context,
         payload,
         call_id,
-        source,
         ..
     } = &invocation;
     let turn = Arc::clone(&step_context.turn);
@@ -123,7 +122,6 @@ pub(super) async fn handle_get_agent_task(
     }
     if args.assignment_id.is_none()
         && let Some(binding) = &caller_binding
-        && matches!(source, crate::tools::context::ToolCallSource::Direct)
         && capsule_in_context(session, binding).await
     {
         return Ok(boxed_tool_output(OwnActiveTask {

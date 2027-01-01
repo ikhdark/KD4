@@ -61,11 +61,9 @@ const LIST_FILES: &str =
     r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include and exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For other options, resolve_tool("inspect_files") gives the full contract."#;
 const LAZY_TOOLS_HEADING: &str =
     "Other built-in nested tools (lazy contracts; resolve_tool(name) and call in the same cell):";
-const CELL_COORDINATION_HEADING: &str = "Agent coordination that a cell runs as well, with the same arguments as at top level:";
+const CELL_COORDINATION_HEADING: &str = "Agent coordination in cells:";
 const CELL_COORDINATION_USE: &str = concat!(
-    "A top-level call uses a whole model request. ",
-    "Put a lookup, publication or message in the cell that does your next work, and read several tasks in one cell. ",
-    "Call the top-level form only when nothing else is ready.",
+    "Put a lookup, publication or message in the cell that does your next work, and read several tasks in one cell.",
 );
 const WORKER_CAPABILITIES: &str =
     "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n";

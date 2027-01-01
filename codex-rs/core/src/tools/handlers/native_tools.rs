@@ -40,7 +40,7 @@ const SPAWN: &str = "spawn";
 const PUBLISH: &str = "publish";
 const ROOT_TASK_DESCRIPTION: &str = "Read tasks and their evidence.";
 const WORKER_TASK_DESCRIPTION: &str =
-    "Read tasks and evidence, publish results and submit receipts.";
+    "Hand in your result.";
 const ROOT_CONTROL_DESCRIPTION: &str =
     "Spawn or interrupt agents, or abandon tasks.";
 const CONTROL_WITHOUT_SPAWN: &str =
@@ -115,7 +115,7 @@ const GROUPS: &[Group] = &[
     ),
     (
         AGENT_TEAM,
-        "List or wait for agents.",
+        "Wait for agents.",
         TypedToolClass::AgentCommunication,
         &[
             ("list", "list_agents"),
@@ -145,10 +145,10 @@ const GROUPS: &[Group] = &[
     ),
 ];
 
-/// Top-level agent operations that a cell runs as well, under the same name without the
-/// namespace. Each one reads or records shared state and returns at once. A top-level call is the
-/// only call of its response, so without this every lookup or publication costs a whole
-/// model request. Operations that wait, start a turn or end the worker's turn stay top-level.
+/// Agent operations that are offered in cells only, under the name without the namespace. Each one
+/// reads or records shared state and returns at once, and a top-level call would be the only call
+/// of its response. Operations that wait, start a turn or end the worker's turn are top-level. A
+/// resumed session still shows earlier top-level calls, so those keep working.
 const CELL_OPERATIONS: &[(&str, &str, &[&str])] = &[
     (AGENT_TEAM, "List agents and their tasks.", &["list"]),
     (AGENT_TASK, "Read tasks and evidence, and record results.", &["get", "partial_result", PUBLISH]),
@@ -213,18 +213,20 @@ pub(crate) fn consolidate_native_tools(
                 TypedToolClass::RootTaskControl if !offers(SPAWN) => CONTROL_WITHOUT_SPAWN,
                 _ => description,
             };
-            let group = NativeToolGroup::new(identity.clone(), description, &selected)
-                .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))?;
-            let in_cells = direct_only
+            let cells = direct_only
                 .then(|| CELL_OPERATIONS.iter().find(|(group, ..)| *group == name))
-                .flatten()
+                .flatten();
+            let in_cells_only = cells.map_or(&[][..], |(.., operations)| operations);
+            let group = NativeToolGroup::new(identity.clone(), description, &selected, in_cells_only)
+                .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))?;
+            let in_cells = cells
                 .map(|(_, description, offered)| (description, selected.iter().copied()
                     .filter(|(operation, _)| offered.contains(operation))
                     .collect::<Vec<_>>()))
                 .filter(|(_, members)| !members.is_empty())
                 .map(|(description, members)| {
                     let identity = ToolName::plain(name);
-                    NativeToolGroup::new(identity.clone(), description, &members)
+                    NativeToolGroup::new(identity.clone(), description, &members, &[])
                         .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))
                 })
                 .transpose()?;
@@ -263,6 +265,8 @@ struct NativeToolGroup {
     results: BTreeMap<String, Value>,
     operations: BTreeMap<String, (ToolName, Arc<dyn CoreToolRuntime>)>,
     parallel: bool,
+    /// Every operation is offered in cells. The top-level form only serves earlier habits.
+    only_in_cells: bool,
 }
 
 #[derive(Deserialize)]
@@ -273,7 +277,13 @@ struct Arguments {
 }
 
 impl NativeToolGroup {
-    fn new(name: ToolName, description: &str, members: &[(&str, &RegisteredTool)]) -> Option<Self> {
+    fn new(
+        name: ToolName,
+        description: &str,
+        members: &[(&str, &RegisteredTool)],
+        in_cells_only: &[&str],
+    ) -> Option<Self> {
+        let offered = members.iter().filter(|(operation, _)| !in_cells_only.contains(operation)).count();
         let mut direct = Vec::new();
         let mut nested = Vec::new();
         let mut outputs = Vec::new();
@@ -309,11 +319,15 @@ impl NativeToolGroup {
                 return None;
             }
             parallel &= tool.runtime().supports_parallel_tool_calls();
-            direct.push((
-                operation,
-                function.description.as_str(),
-                serde_json::to_value(&function.parameters).ok()?,
-            ));
+            // A group without any offered operation is never shown, so its contract stays whole.
+            let is_offered = offered == 0 || !in_cells_only.contains(&operation);
+            if is_offered {
+                direct.push((
+                    operation,
+                    function.description.as_str(),
+                    serde_json::to_value(&function.parameters).ok()?,
+                ));
+            }
             nested.push((
                 operation,
                 function.description.as_str(),
@@ -322,9 +336,12 @@ impl NativeToolGroup {
             if let Some(schema) = &function.output_schema {
                 let schema = schema.to_value();
                 results.insert(operation.to_string(), schema.clone());
-                outputs.push(schema);
+                if is_offered {
+                    outputs.push(schema);
+                }
             }
         }
+        let shown = direct.len();
         let function = ResponsesApiTool {
             name: name.name.clone(),
             description: description.to_string(),
@@ -334,7 +351,7 @@ impl NativeToolGroup {
             // No new result envelope: retain the union of declared original
             // shapes, or unknown when any operation has no output contract.
             // Use anyOf, not oneOf: valid operation outputs may overlap.
-            output_schema: if outputs.len() == members.len() {
+            output_schema: if outputs.len() == shown {
                 Some(merge_output_schemas(outputs)?.into())
             } else {
                 None
@@ -356,6 +373,7 @@ impl NativeToolGroup {
             results,
             operations,
             parallel,
+            only_in_cells: offered == 0,
         })
     }
 }
@@ -389,6 +407,10 @@ impl CoreToolRuntime for NativeToolGroup {
 
     fn code_mode_input_schema(&self) -> Option<Value> {
         Some(self.code_mode_schema.clone())
+    }
+
+    fn hidden_from_model(&self) -> bool {
+        self.only_in_cells
     }
 
     fn operation_results(&self) -> BTreeMap<String, Value> {

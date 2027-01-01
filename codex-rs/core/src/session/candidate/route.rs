@@ -28,6 +28,11 @@ const CONTAINED_ONCE_BUILT: &str = "The installed KD4 is older than these change
 /// Present once this turn was told.
 struct Told;
 
+/// The notice came early in this same turn, so a held answer need not repeat it.
+pub(super) fn told(turn: &TurnContext) -> bool {
+    turn.extension_data.get::<Told>().is_some()
+}
+
 /// The routes, at the first request after this turn itself changed KD4 program code.
 pub(crate) async fn first_run_route(turn: &TurnContext, tracker: &SharedTurnDiffTracker) -> Option<String> {
     let project = super::project(turn);

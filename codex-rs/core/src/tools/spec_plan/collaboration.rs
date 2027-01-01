@@ -39,7 +39,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
     if agent_surface_stage != AgentSurfaceStage::Prohibited {
         // Agent coordination is a core-owned top-level control: the model
         // spawns, wakes and waits for agents directly, never from a cell.
-        // Messages, and the grouped operations in `CELL_OPERATIONS`, run in cells as well.
+        // Messages, and the grouped operations in `CELL_OPERATIONS`, are offered in cells only.
         let exposure = ToolExposure::DirectModelOnly;
         if can_spawn {
             planned_tools.add_arc_with_exposure_and_authorization_class(
@@ -49,7 +49,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             );
         }
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(SendMessageHandlerV2),
+            Arc::new(AgentsNamespace { handler: Arc::new(SendMessageHandlerV2), in_cells_only: true }),
             exposure,
             TypedToolClass::AgentCommunication,
         );
@@ -115,11 +115,13 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
 fn multi_agent_v2_handler(
     handler: impl CoreToolRuntime + 'static,
 ) -> Arc<dyn CoreToolRuntime> {
-    Arc::new(AgentsNamespace { handler: Arc::new(handler) })
+    Arc::new(AgentsNamespace { handler: Arc::new(handler), in_cells_only: false })
 }
 
 struct AgentsNamespace {
     handler: Arc<dyn CoreToolRuntime>,
+    /// Offered in cells. The top-level form only serves calls that an earlier session taught.
+    in_cells_only: bool,
 }
 
 impl ToolExecutor<ToolInvocation> for AgentsNamespace {
@@ -195,6 +197,10 @@ impl CoreToolRuntime for AgentsNamespace {
 
     fn only_observes(&self, payload: &crate::tools::context::ToolPayload) -> bool {
         self.handler.only_observes(payload)
+    }
+
+    fn hidden_from_model(&self) -> bool {
+        self.in_cells_only
     }
 
     fn waits_for_runtime_cancellation(&self) -> bool {

@@ -308,6 +308,11 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         })
     }
 
+    /// Registered as a top-level control, but not offered as one any more.
+    fn hidden_from_model(&self) -> bool {
+        false
+    }
+
     /// Local execution cwd reported as `PreToolUse` hook `cwd` for tools with a
     /// per-call working directory. `None` keeps the host cwd (remote commands,
     /// other tools). This never moves the hook process.

@@ -160,24 +160,25 @@ pub(crate) async fn acquire_patch_operation_with_timeout(
     record.admission(footprint.is_some(), deadline);
     let gate = patch_gate(identity);
     let behind_patches = record.behind_patches();
-    let admission = crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(call, async {
-        match footprint {
-            Some(footprint) => footprint.acquire_tracked(gate, Some(&mut record)).await,
-            None => gate.write_tracked(&mut record).await,
-        }
-    });
-    let mut admission = std::pin::pin!(admission);
     let mut deadline = deadline;
-    let acquired = loop {
-        let acquired = tokio::time::timeout_at(deadline, admission.as_mut()).await;
-        // Patches ahead end by themselves, so keep the place instead of asking for the call again.
-        // A nested call has a deadline of its own.
-        if acquired.is_ok() || nested_deadline.is_some() || !behind_patches.load(Ordering::Relaxed)
-            || waiting.elapsed() >= LONGEST_QUEUE
-        {
-            break acquired;
+    let acquired = {
+        let mut admission = std::pin::pin!(crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(call, async {
+            match footprint {
+                Some(footprint) => footprint.acquire_tracked(gate, Some(&mut record)).await,
+                None => gate.write_tracked(&mut record).await,
+            }
+        }));
+        loop {
+            let acquired = tokio::time::timeout_at(deadline, admission.as_mut()).await;
+            // Patches ahead end by themselves, so keep the place instead of asking for the call
+            // again. A nested call has a deadline of its own.
+            if acquired.is_ok() || nested_deadline.is_some() || !behind_patches.load(Ordering::Relaxed)
+                || waiting.elapsed() >= LONGEST_QUEUE
+            {
+                break acquired;
+            }
+            deadline += TURN_TIMEOUT;
         }
-        deadline += TURN_TIMEOUT;
     };
     match acquired {
         Ok(lease) if tokio::time::Instant::now() < deadline => {
