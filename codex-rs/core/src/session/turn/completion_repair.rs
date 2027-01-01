@@ -464,6 +464,7 @@ pub(super) async fn repair_after_stop_hook(
     let asks_for_plan = match open_plan {
         Some(plan) => !crate::session::candidate::is_beside(sess, turn_context).await
             && !sess.input_queue.has_pending_input(&sess.active_turn).await
+            && !sess.can_only_report(plan).await
             && state.open_work_repair.admit(plan),
         None => false,
     };

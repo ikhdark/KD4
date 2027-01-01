@@ -5,6 +5,7 @@ use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
 use serde_json::json;
 
 use crate::plan_store::PlanDelegationObservations;
+use crate::plan_store::PlanExecutionSnapshot;
 use crate::plan_store::PlanLineage;
 use crate::session::Session;
 
@@ -40,6 +41,16 @@ impl Session {
             "required_evidence": row["required_evidence"],
             "read_assignment": row["owner_recovery"]["read_assignment"],
         }))
+    }
+
+    /// Whether another request could finish nothing that is open: all steps are completed, and each
+    /// dispatch that is left can only be reported. The assessment still names them.
+    pub(crate) async fn can_only_report(&self, plan: &PlanExecutionSnapshot) -> bool {
+        if plan.has_unfinished_steps() {
+            return false;
+        }
+        let observed = self.observe_plan_delegations(plan.repair_lineage(), &plan.obligations.unresolved).await;
+        plan.can_only_report(&observed)
     }
 
     pub(crate) async fn observe_plan_delegations(
