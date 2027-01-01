@@ -173,7 +173,7 @@ pub(super) async fn reconcile_held_delivery(
         && !has_pending_input
         && let Some(result) = request_signals.explicit_completion(turn_execution, request_baselines)
     {
-        match (turn_execution.unresolved_plan(), delivery_scope.as_ref()) {
+        match (turn_execution.actionable_plan(), delivery_scope.as_ref()) {
             (None, _) => Some(NativeDelivery::Current(result)),
             (Some(plan), Some(scope)) if draft_reconciliation_eligible => {
                 // As for an assistant answer, inherited work stays on record but

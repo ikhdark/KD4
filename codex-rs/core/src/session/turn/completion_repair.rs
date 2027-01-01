@@ -433,7 +433,7 @@ pub(super) async fn repair_after_stop_hook(
         .filter(|gap| gap.holds_answer(turn_context) && turn_context.post_tool_stop_reason.get().is_none());
     // An unrelated question does not wait for the open plan. The assessment keeps that
     // work on record, and the turn that continues it is asked.
-    let open_plan = turn_execution.unresolved_plan().filter(|_| {
+    let open_plan = turn_execution.actionable_plan().filter(|_| {
         ordinary_root && allows_ordinary_final_reconciliation() && !state.generation_budget_error_reported
     });
     let asks_for_plan = match open_plan {

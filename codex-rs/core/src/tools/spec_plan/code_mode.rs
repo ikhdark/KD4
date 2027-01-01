@@ -64,7 +64,8 @@ const LAZY_MANAGE_PROCESS: &str =
     "manage_process (interact with one owned process, wait for a group or observe checkout builds)";
 const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
 const LAZY_UPDATE_PLAN: &str = concat!(
-    "update_plan (checklist: create it with {plan:[{step,status},...]}, change it with set_plan_status or advance_plan_step; ",
+    "update_plan (checklist: create it with {plan:[{step,status,under?},...]}, where under is the index of the phase that a part belongs to; change it with set_plan_status or advance_plan_step; ",
+    "break a step down or add found work with {expected_revision,add:[{step,under?},...]}; set a step that cannot go on [index,\"blocked\",reason]; ",
     r#"before replacing it or for anything else read resolve_tool("update_plan").description)"#,
 );
 

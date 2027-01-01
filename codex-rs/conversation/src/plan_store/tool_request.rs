@@ -1,5 +1,6 @@
 //! Owns the update_plan arguments: their shape plus the checks that need no mutation.
 
+use codex_protocol::plan_tool::StepBlock;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use serde::Deserialize;
@@ -10,6 +11,8 @@ use sha2::Sha256;
 use super::PlanSamplingRevision;
 use super::inventory::InventoryUpdate;
 use super::scope::PlanScopeInputs;
+use super::step_graph::AddedStep;
+use super::step_graph::StepRef;
 use super::withdrawal::WithdrawnWork;
 use crate::plan_store::PlanState;
 use crate::plan_store::same_steps;
@@ -20,10 +23,14 @@ const INVENTORY_SEPARATE_FROM_RESOLVE: &str =
     "inventory reconciliation is separate from checklist resolve; no changes were made";
 const RESOLVE_ONLY_FIELDS: &str =
     "resolve-only cannot edit the explanation; no changes were made";
+const ADDED_SEPARATE_FROM_WITHDRAWAL: &str =
+    "send add and withdrawn in separate calls; no changes were made";
+const BLOCK_NEEDS_REASON: &str =
+    "status blocked needs a reason that names what is missing (nonblank, up to 2048 bytes); no changes were made";
 const DIFFERENT_STEP_IDS: &str =
     "step_id and id name different steps in one set entry; send one of them; no changes were made";
 const ONE_PLAN_FORM: &str =
-    "provide exactly one of plan, set or inventory, or without them withdrawn, or resolve with the current expected_revision; no changes were made";
+    "provide exactly one of plan, add, set or inventory, or without them withdrawn, or resolve with the current expected_revision; no changes were made";
 
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "SubmittedStatusUpdate")]
@@ -31,6 +38,8 @@ pub struct PlanStatusUpdate {
     pub(super) index: Option<usize>,
     pub(super) step_id: Option<String>,
     pub(super) status: StepStatus,
+    /// Why the step cannot go on. Its row stays pending.
+    pub(super) blocked: Option<String>,
 }
 
 /// One `set` row as sent. `id`, the name that `dispositions` uses, means `step_id`.
@@ -40,18 +49,32 @@ struct SubmittedStatusUpdate {
     index: Option<usize>,
     step_id: Option<String>,
     id: Option<String>,
-    status: StepStatus,
+    status: SubmittedStatus,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SubmittedStatus {
+    Step(StepStatus),
+    Blocked(StepBlock),
 }
 
 impl TryFrom<SubmittedStatusUpdate> for PlanStatusUpdate {
     type Error = &'static str;
 
     fn try_from(row: SubmittedStatusUpdate) -> Result<Self, Self::Error> {
-        let SubmittedStatusUpdate { index, step_id, id, status } = row;
+        let SubmittedStatusUpdate { index, step_id, id, status, reason } = row;
         if step_id.is_some() && id.is_some() && step_id != id {
             return Err(DIFFERENT_STEP_IDS);
         }
-        Ok(Self { index, step_id: step_id.or(id), status })
+        let (status, blocked) = match (status, reason) {
+            (SubmittedStatus::Step(status), _) => (status, None),
+            (SubmittedStatus::Blocked(StepBlock::Blocked), Some(reason))
+                if !reason.trim().is_empty() && reason.len() <= 2048 => (StepStatus::Pending, Some(reason)),
+            (SubmittedStatus::Blocked(StepBlock::Blocked), _) => return Err(BLOCK_NEEDS_REASON),
+        };
+        Ok(Self { index, step_id: step_id.or(id), status, blocked })
     }
 }
 
@@ -66,6 +89,7 @@ pub struct PlanToolArgs {
     #[serde(skip)]
     pub(super) closure_scope: Option<(String, u64, u64)>,
     pub plan: Option<Vec<PlanStepArg>>,
+    pub add: Option<Vec<AddedStep>>,
     pub set: Option<Vec<PlanStatusUpdate>>,
     pub inventory: Option<InventoryUpdate>,
     pub withdrawn: Option<WithdrawnWork>,
@@ -86,6 +110,19 @@ pub struct PlanStepArg {
     pub status: StepStatus,
     #[serde(default)]
     pub(super) continues: Vec<String>,
+    /// The row that this one is a part of. A kept row that names none keeps its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) under: Option<StepRef>,
+    /// The rows that must be completed first. Empty drops them; a kept row without the field keeps them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) needs: Option<Vec<StepRef>>,
+}
+
+impl PlanStepArg {
+    /// A row that says nothing beyond its text and status.
+    pub(super) fn kept(step: &str, status: StepStatus) -> Self {
+        Self { step: step.to_owned(), status, continues: Vec::new(), under: None, needs: None }
+    }
 }
 
 impl PlanToolArgs {
@@ -95,6 +132,7 @@ impl PlanToolArgs {
 
     pub(in crate::plan_store) fn primary_action_count(&self) -> usize {
         usize::from(self.plan.is_some())
+            + usize::from(self.add.is_some())
             + usize::from(self.set.is_some())
             + usize::from(self.inventory.is_some())
     }
@@ -107,6 +145,7 @@ impl PlanToolArgs {
             1 if self.withdrawn.is_some() && self.inventory.as_ref().is_some_and(|i| i.proposal.is_some()) => {
                 Err(PROPOSAL_SEPARATE_FROM_WITHDRAWAL.into())
             }
+            1 if self.withdrawn.is_some() && self.add.is_some() => Err(ADDED_SEPARATE_FROM_WITHDRAWAL.into()),
             1 => Ok(()),
             0 if self.withdrawn.is_some() => Ok(()),
             0 if !self.resolve.is_empty() => {
@@ -164,14 +203,15 @@ impl PlanToolArgs {
 
     pub(in crate::plan_store) fn needs_scope_inputs(&self, current: &PlanState) -> bool {
         let previous = current.plan.as_ref();
-        ((self.plan.is_some() || self.inventory.is_some()) && previous.is_none())
+        ((self.plan.is_some() || self.add.is_some() || self.inventory.is_some()) && previous.is_none())
             || self.anchors_new_work(current)
             || self.withdrawn.is_some()
     }
 
     pub(in crate::plan_store) fn anchors_new_work(&self, current: &PlanState) -> bool {
         self.anchor_work_input
-            && (self.inventory.as_ref().is_some_and(InventoryUpdate::adds_requirements)
+            && (self.add.is_some()
+                || self.inventory.as_ref().is_some_and(InventoryUpdate::adds_requirements)
                 || self.plan.as_ref().zip(current.plan.as_ref()).is_some_and(|(plan, old)| {
                     !same_steps(&old.plan, plan.iter().map(|item| &item.step))
                         || old.plan.iter().zip(plan).any(|(old, new)| {

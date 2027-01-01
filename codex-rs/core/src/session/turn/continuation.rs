@@ -198,21 +198,27 @@ pub(super) async fn record_convergence_decision(
             None => "owner_notice",
         };
         super::record_developer_steering(sess, turn_context, kind, text).await?;
+        if let Some(guard) = guard {
+            turn_execution.guard_notice_delivered(guard);
+        }
+        let counted = match guard {
+            // The turn does progress; its steering record counts this notice.
+            Some(ConvergenceGuardKind::StepReview) => return Ok(()),
+            Some(ConvergenceGuardKind::ProgressAssessment) => {
+                Some(codex_turn_timing::ConvergenceGuardNotice::ProgressAssessment)
+            }
+            Some(ConvergenceGuardKind::WaitAdvice) => {
+                Some(codex_turn_timing::ConvergenceGuardNotice::WaitAdvice)
+            }
+            None => None,
+        };
         turn_context
             .turn_timing_state
             .record_no_progress_directive();
-        if let Some(guard) = guard {
-            turn_execution.guard_notice_delivered(guard);
+        if let Some(notice) = counted {
             turn_context
                 .turn_timing_state
-                .record_convergence_guard_notice(match guard {
-                    ConvergenceGuardKind::ProgressAssessment => {
-                        codex_turn_timing::ConvergenceGuardNotice::ProgressAssessment
-                    }
-                    ConvergenceGuardKind::WaitAdvice => {
-                        codex_turn_timing::ConvergenceGuardNotice::WaitAdvice
-                    }
-                });
+                .record_convergence_guard_notice(notice);
         }
     }
     Ok(())

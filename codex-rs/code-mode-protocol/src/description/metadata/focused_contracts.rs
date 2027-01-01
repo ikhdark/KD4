@@ -130,6 +130,7 @@ pub(super) fn add_focused_contracts<'a>(
                 return;
             };
             for (label, keys) in [
+                ("breakdown", &["add", "expected_revision"][..]),
                 ("inventory", &["inventory", "expected_revision"][..]),
                 ("withdrawal", &["withdrawn", "expected_revision"][..]),
             ] {

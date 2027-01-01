@@ -4,6 +4,7 @@ use super::PlanLineage;
 use super::PlanRequirement;
 use super::RestoredPlanLineage;
 use super::StagedPlanUpdate;
+use super::StepDetails;
 use super::Withdrawal;
 use super::WithdrawalOrder;
 use super::scope::native_input;
@@ -181,6 +182,7 @@ plan_lineage_maps! {
     step_requirements: Vec<String>,
     step_identities: String,
     step_revisions: u64,
+    step_details: StepDetails,
     withdrawn: Withdrawal,
 }
 

@@ -30,8 +30,10 @@ pub(super) const STATE: &str = concat!(
 
 const PLAN_WORKFLOW: &str = concat!(
     "await set_plan_status(prior,[[index,status],...],resolveIds?) changes and closes steps; prior is the latest update_plan result. ",
+    "[index,'blocked',reason] reports a step that cannot go on. ",
     "await advance_plan_step(prior,completedIndex,nextIndex) completes one step and starts the next. ",
     "Both send the revision and return the new result; keep it as the next prior. ",
+    "To break a step down or add found work, see update_plan section('breakdown'). ",
     "To drop steps that the user withdrew, see update_plan section('withdrawal').",
 );
 
@@ -64,7 +66,7 @@ pub(super) fn declared_workflows() -> serde_json::Value {
     serde_json::json!({
         "plan": PLAN_WORKFLOW,
         "helpers": ["advance_plan_step", "set_plan_status", "require_checks", "final_answer"],
-        "native": {"update_plan": ["inventory", "withdrawal"]},
+        "native": {"update_plan": ["breakdown", "inventory", "withdrawal"]},
         "inventory": PLAN_INVENTORY,
         "delivery": DELIVERY_WORKFLOW,
         "require_checks": REQUIRE_CHECKS,

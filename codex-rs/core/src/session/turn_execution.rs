@@ -340,6 +340,12 @@ pub(crate) struct TurnExecutionControl {
     /// Consecutive wait-only continuations that returned no new information.
     unproductive_wait_streak: u32,
     wait_advice_issued: bool,
+    /// Steps that were blocked when the current instructions arrived, each with its revision then.
+    inherited_blocks: BTreeSet<(String, u64)>,
+    /// Tool rounds since the plan last changed.
+    step_rounds: u32,
+    /// Steps that a review notice already named.
+    reviewed_steps: BTreeSet<String>,
     /// A delivered guard notice whose next tool continuation has not settled.
     guard_notice_pending: Option<ConvergenceGuardKind>,
     /// Whether that continuation changed as the notice asked, until recorded.

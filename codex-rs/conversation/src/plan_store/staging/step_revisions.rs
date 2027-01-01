@@ -6,6 +6,7 @@ use std::sync::Arc;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 
 use super::super::PlanLineage;
+use crate::plan_store::checklist::STEP_REVISIONS_EXHAUSTED;
 
 pub(super) fn advance_step_revisions(
     guard: &tokio::sync::MutexGuard<'_, super::super::PlanState>,
@@ -25,6 +26,7 @@ pub(super) fn advance_step_revisions(
                 *old != step
                     || guard.lineage.step_requirements.get(&id)
                         != lineage.step_requirements.get(&id)
+                    || guard.lineage.step_details.get(&id) != lineage.step_details.get(&id)
             }) {
                 let version = guard
                     .lineage
@@ -36,7 +38,7 @@ pub(super) fn advance_step_revisions(
                     id,
                     version
                         .checked_add(1)
-                        .ok_or("plan step revision exhausted")?,
+                        .ok_or(STEP_REVISIONS_EXHAUSTED)?,
                 );
             }
         }

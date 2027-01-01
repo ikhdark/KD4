@@ -126,6 +126,9 @@ impl WorkGraph {
                 "revision": plan.revision, "unresolved": open.len(),
                 "open_ids": open.iter().take(8).collect::<Vec<_>>(),
             });
+            if let Some(states) = &plan.step_states {
+                summary["plan"]["step_states"] = json!(states);
+            }
         }
         (graph, summary)
     }

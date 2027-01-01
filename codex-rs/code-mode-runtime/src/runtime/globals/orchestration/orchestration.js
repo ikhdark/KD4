@@ -60,10 +60,11 @@ function reparsedJson(value) {
           !Array.isArray(updates) || !Array.isArray(resolve) || (!updates.length && !resolve.length))
         throw new TypeError("expected a prior plan result and status pairs or explicit resolution IDs");
       const set = updates.map(pair => {
-        if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) ||
-            pair[0] < 0 || !stepStatuses.includes(pair[1]))
-          throw new TypeError("expected [index,status] pairs");
-        return {index: pair[0], status: pair[1]};
+        const blocks = Array.isArray(pair) && pair[1] === StepBlock.Blocked;
+        if (!Array.isArray(pair) || pair.length !== (blocks ? 3 : 2) || !Number.isSafeInteger(pair[0]) ||
+            pair[0] < 0 || !(blocks ? typeof pair[2] === "string" : stepStatuses.includes(pair[1])))
+          throw new TypeError("expected [index,status] pairs, or [index,\"blocked\",reason]");
+        return {index: pair[0], status: pair[1], ...(blocks && {reason: pair[2]})};
       });
       return capability("update_plan")({expected_revision: prior.revision,
         ...(set.length && {set}),

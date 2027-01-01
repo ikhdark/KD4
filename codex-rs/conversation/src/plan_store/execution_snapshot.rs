@@ -15,9 +15,13 @@ use super::APPROVED_PLAN_ID_PREFIX;
 use super::lineage::PlanLineage;
 use super::lineage::PlanObligationSummary;
 use super::scope::PlanInputReference;
+use super::step_graph::StepStates;
+use crate::plan_store::repair_rows::quoted_step;
 
 const STATUS_AND_RESOLUTION: &str = concat!(
     "Finish unfinished_steps, then set them completed: set[].step_id with plan_revision as expected_revision. ",
+    "A step that cannot go on without something you cannot get: set it blocked, with what is missing as reason. ",
+    "Rows with blocked or waits_for (row indexes) cannot go on yet; the others can, so do those first. ",
     "open_obligations are what completed steps alone do not close; next_operation says how. ",
     "resolve: name the ID in update_plan.resolve, at the earliest in the call that completes its unfinished_step_ids. ",
     "plan.continues: carry the exact ID in a new or replacement step; do not resolve it. ",
@@ -29,11 +33,23 @@ const STATUS_AND_RESOLUTION: &str = concat!(
 const LINEAGE_GAP: &str = "Part of the plan's history is missing, so its open work is not fully known.";
 const MAX_SHOWN_CHARS: usize = 320;
 
+/// The obligations that the open steps carry.
+fn carried_by_open_steps<'a>(
+    lineage: &'a PlanLineage,
+    plan: &codex_protocol::plan_tool::UpdatePlanArgs,
+) -> BTreeSet<&'a String> {
+    plan.plan.iter().filter(|step| step.status != StepStatus::Completed)
+        .flat_map(|step| lineage.step_requirements.get(&lineage.step_id(&step.step)).into_iter().flatten())
+        .collect()
+}
+
 /// One plain sentence for the user about each open step, and about each open
 /// obligation that no open step carries.
 fn open_work_sentences(
     lineage: &PlanLineage,
     plan: &codex_protocol::plan_tool::UpdatePlanArgs,
+    states: Option<&StepStates>,
+    carried: &BTreeSet<&String>,
     unresolved: &[String],
 ) -> Vec<String> {
     let named = |kind: &str, text: &str| {
@@ -41,11 +57,15 @@ fn open_work_sentences(
         let suffix = if end == text.len() { "" } else { " (excerpt)" };
         format!("{kind}: {:?}{suffix}.", &text[..end])
     };
-    let steps = plan.plan.iter().filter(|step| step.status != StepStatus::Completed);
-    let mut sentences = steps.clone().map(|step| named("Open plan step", &step.step)).collect::<Vec<_>>();
-    let carried = steps
-        .flat_map(|step| lineage.step_requirements.get(&lineage.step_id(&step.step)).into_iter().flatten())
-        .collect::<BTreeSet<_>>();
+    let mut sentences = Vec::new();
+    for (index, step) in plan.plan.iter().enumerate().filter(|(_, step)| step.status != StepStatus::Completed) {
+        if let Some(reason) = states.and_then(|states| states.block(index)) {
+            sentences.push(format!("{} {}", named("Blocked plan step", &step.step), named("Reason", reason)));
+        } else if !states.is_some_and(|states| states.is_parent(index)) {
+            // The open parts of a step say what is left of it.
+            sentences.push(named("Open plan step", &step.step));
+        }
+    }
     let mut delegations = 0;
     for id in unresolved.iter().filter(|id| !carried.contains(id)) {
         if lineage.is_delegation_row(id) {
@@ -78,6 +98,12 @@ pub struct PlanExecutionSnapshot {
     pub completed_requirement_ids: Arc<BTreeSet<String>>,
     pub withdrawn_requirement_ids: Arc<BTreeSet<String>>,
     pub has_steps: bool,
+    /// What the open steps can do now. Absent for a flat checklist.
+    pub step_states: Option<Arc<StepStates>>,
+    /// Open obligations that no open step carries, such as delegated work.
+    open_beside_steps: bool,
+    /// The step in progress: its position, ID and shortened text.
+    pub active_step: Option<(usize, String, String)>,
     repair_lineage: Arc<PlanLineage>,
     repair_steps: Arc<[(String, StepStatus)]>,
 }
@@ -85,6 +111,22 @@ pub struct PlanExecutionSnapshot {
 impl PlanExecutionSnapshot {
     pub fn repair_lineage(&self) -> &PlanLineage {
         &self.repair_lineage
+    }
+
+    /// The steps that were reported as unable to go on, each with the revision of that report.
+    pub fn blocked_steps(&self) -> BTreeSet<(String, u64)> {
+        self.step_states.iter().flat_map(|states| &states.blocked)
+            .filter_map(|row| {
+                let (id, _) = self.repair_steps.get(row.index())?;
+                Some((id.clone(), self.repair_lineage.step_revisions.get(id).copied().unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    /// Whether nothing open can go on: each open step is blocked or waits for a blocked one.
+    pub fn only_blocked_work(&self) -> bool {
+        !self.open_beside_steps
+            && self.step_states.as_ref().is_some_and(|states| states.ready.is_empty() && !states.blocked.is_empty())
     }
 
     /// Complete current inventory for a refused answer or seal: the unfinished
@@ -101,7 +143,7 @@ impl PlanExecutionSnapshot {
         );
         let unfinished_steps = self.repair_steps.iter().enumerate()
             .filter(|(_, (_, status))| *status != StepStatus::Completed)
-            .map(|(index, (id, status))| {
+            .filter_map(|(index, (id, status))| {
                 for requirement in self.repair_lineage.step_requirements.get(id).into_iter().flatten() {
                     if self.repair_lineage.requirements.get(requirement)
                         .is_some_and(|own| self.repair_lineage.step_id(&own.text) == *id)
@@ -116,7 +158,19 @@ impl PlanExecutionSnapshot {
                         }
                     }
                 }
-                json!({"index": index, "step_id": id, "status": status})
+                let states = self.step_states.as_deref();
+                let block = states.and_then(|states| states.block(index));
+                if block.is_none() && states.is_some_and(|states| states.is_parent(index)) {
+                    return None;
+                }
+                let mut row = json!({"index": index, "step_id": id, "status": status});
+                if let Some(reason) = block {
+                    row["blocked"] = json!(reason);
+                }
+                if let Some(rows) = states.and_then(|states| states.waits_for(index)) {
+                    row["waits_for"] = json!(rows);
+                }
+                Some(row)
             })
             .collect::<Vec<_>>();
         for row in rows.values_mut().filter_map(serde_json::Value::as_object_mut) {
@@ -152,7 +206,12 @@ impl PlanStore {
                     current.lineage.as_ref()
                 };
                 let obligations = lineage.obligation_summary(plan);
-                let open_work = open_work_sentences(lineage, plan, &obligations.unresolved).into();
+                let states = lineage.step_states(plan);
+                let carried = carried_by_open_steps(lineage, plan);
+                let open_work = open_work_sentences(
+                    lineage, plan, states.as_ref(), &carried, &obligations.unresolved,
+                ).into();
+                let open_beside_steps = obligations.unresolved.iter().any(|id| !carried.contains(id));
                 let progress_revision = digest_plan_wire(&(
                     "codex_plan_progress_v2", &plan.plan, current.lineage_digest.0, !lineage.lineage_gap,
                 ));
@@ -174,6 +233,11 @@ impl PlanStore {
                         .map(|(id, _)| id.clone()).collect()),
                     withdrawn_requirement_ids: Arc::new(lineage.withdrawn.keys().cloned().collect()),
                     has_steps: !plan.plan.is_empty(),
+                    step_states: states.map(Arc::new),
+                    open_beside_steps,
+                    active_step: plan.plan.iter().enumerate()
+                        .find(|(_, step)| step.status == StepStatus::InProgress)
+                        .map(|(index, step)| (index, lineage.step_id(&step.step), quoted_step(&step.step))),
                     repair_lineage: if std::ptr::eq(lineage, current.lineage.as_ref()) {
                         Arc::clone(&current.lineage)
                     } else {

@@ -49,8 +49,11 @@ impl PlanStore {
                 || (activates && row.status == StepStatus::InProgress);
             if is_requested || replacement.is_some() {
                 let mut view = serde_json::json!({
-                    "index": index, "step_id": id, "status": row.status,
+                    "index": index, "step_id": &id, "status": row.status,
                 });
+                if let Some(reason) = state.lineage.step_details.get(&id).and_then(|details| details.blocked.as_ref()) {
+                    view["blocked"] = serde_json::json!(reason);
+                }
                 if row.step.len() <= 160 {
                     view["step"] = serde_json::json!(row.step);
                 } else {

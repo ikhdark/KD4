@@ -20,6 +20,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use accepted_inputs::retain_accepted_inputs;
 use step_revisions::advance_step_revisions;
+use crate::plan_store::checklist::one_step_in_progress;
+use crate::plan_store::step_graph::settle_steps;
+use crate::plan_store::step_graph::with_added_steps;
 
 const RESOLVE_NEEDS_REVISION: &str = "resolve-only requires the exact current expected_revision";
 const REQUIREMENT_NEEDS_REVISION: &str =
@@ -44,6 +47,10 @@ impl PlanStore {
         args.validate_operation()?;
         let resolve_only = args.primary_action_count() == 0 && args.withdrawn.is_none();
         let guard = self.current.lock().await;
+        // In a flat checklist the rows alone decide it, whatever else is wrong with the call.
+        if let Some(plan) = args.plan.as_ref().filter(|plan| !guard.lineage.relates_steps(plan)) {
+            one_step_in_progress(plan.iter().map(|row| (&row.step, row.status)))?;
+        }
         // The rest of the update is unambiguous without them; the receipt names them as still open.
         if args.resolve.iter().any(|id| !guard.lineage.is_delegation_row(id)) || !resolve_only {
             args.resolve.retain(|id| !guard.lineage.is_delegation_row(id));
@@ -74,15 +81,15 @@ impl PlanStore {
             expected_revision,
             sampling_revision,
             closure_scope: _,
-            plan,
+            mut plan,
+            add,
             set: statuses,
             inventory,
-            withdrawn,
+            mut withdrawn,
             resolve,
             mut scope_inputs,
             anchor_work_input: _,
         } = args;
-        let withdrawn_ids = withdrawn.as_ref().map_or(&[][..], |work| &work.step_ids);
         let revision = guard.revision().to_string();
         let unchanged_since_sampling = sampling_revision
             .as_ref()
@@ -99,7 +106,7 @@ impl PlanStore {
             .zip(guard.sampling_owner.as_ref())
             .is_some_and(|(sampled, owner)| std::sync::Arc::ptr_eq(&sampled.step, owner));
         let missing_revision =
-            (plan.is_some() || inventory.is_some())
+            (plan.is_some() || add.is_some() || inventory.is_some())
                 && guard.plan.is_some()
                 && expected_revision.is_none()
                 && !unchanged_since_sampling;
@@ -107,6 +114,7 @@ impl PlanStore {
         // address disjoint inventory, but not overwrite a later settlement.
         // Structural replacements keep the strict fence.
         let delegation_only_since_expected = plan.is_none()
+            && add.is_none()
             && expected_revision.as_ref().is_some_and(|expected| {
                 let Some(index) = guard.delegation_predecessors.iter().position(|id| id == expected)
                     else { return false };
@@ -146,8 +154,8 @@ impl PlanStore {
                 return Ok(StagedPlanUpdate::new(guard, None, update));
             }
             let reconciliation = Self::conflict_view(
-                &guard, &revision, plan.as_deref(), statuses.as_deref(),
-                inventory.as_ref(), &resolve, withdrawn_ids,
+                &guard, &revision, plan.as_deref().or(add.is_some().then_some(&[])), statuses.as_deref(),
+                inventory.as_ref(), &resolve, withdrawn.as_ref().map_or(&[], |work| &work.step_ids),
             );
             let reason = if resolve_only && missing_resolve_revision {
                 RESOLVE_NEEDS_REVISION
@@ -167,7 +175,7 @@ impl PlanStore {
         if resolve_only && guard.plan.is_none() {
             return Err("resolve-only requires a stored plan; no changes were made".into());
         }
-        let status_next = if let Some(statuses) = statuses {
+        let (status_next, related) = if let Some(statuses) = statuses {
             Some(Self::status_plan(
                 &guard.plan,
                 &guard.lineage,
@@ -182,11 +190,12 @@ impl PlanStore {
             )?)
         } else {
             None
-        };
+        }.unzip();
         if plan.is_none() && resolve.is_empty() && withdrawn.is_none()
             && status_next
                 .as_ref()
                 .is_some_and(|next| guard.plan.as_ref() == Some(next))
+            && related.as_ref().is_some_and(|related| *related == guard.lineage)
         {
             let update = PlanStoreUpdate {
                 current: status_next.ok_or("missing unchanged status update")?,
@@ -197,6 +206,20 @@ impl PlanStore {
         }
         let mut current = guard.clone();
         let mut lineage = std::mem::take(&mut current.lineage);
+        if let Some(related) = related {
+            lineage = related;
+        }
+        if let Some(add) = add {
+            plan = Some(with_added_steps(guard.plan.as_ref(), &lineage, add)?);
+        }
+        if let Some(work) = &mut withdrawn
+            && let Some(rows) = status_next.as_ref().or(current.plan.as_ref())
+        {
+            work.step_ids.extend(lineage.open_sub_steps(
+                &work.step_ids, &rows.plan, plan.as_deref().unwrap_or_default(),
+            ));
+        }
+        let withdrawn_ids = withdrawn.as_ref().map_or(&[][..], |work| &work.step_ids);
         // Anchor a checklist to the authentic request, not to its summary.
         // A replacement can start new work after a plan persisted across turns;
         // what the old steps left open still has to be carried or withdrawn.
@@ -221,7 +244,7 @@ impl PlanStore {
             let rows = status_next.as_ref().or(current.plan.as_ref()).ok_or(NOTHING_TO_WITHDRAW)?;
             Some(rows.plan.iter()
                 .filter(|row| !withdrawn_ids.contains(&lineage.step_id(&row.step)))
-                .map(|row| PlanStepArg { step: row.step.clone(), status: row.status, continues: Vec::new() })
+                .map(|row| PlanStepArg::kept(&row.step, row.status))
                 .collect::<Vec<_>>())
         } else {
             plan
@@ -236,7 +259,6 @@ impl PlanStore {
                     "plan steps must have distinct text so their stable IDs are unambiguous".into(),
                 );
             }
-            PlanToolArgs::validate_full_plan_in_progress(&plan)?;
             let structural = replaces_steps(current.plan.as_ref(), &plan) || withdrawn.is_some();
             let explanation = if structural {
                 let mapped = if plan.iter().all(|step| step.continues.is_empty()) {
@@ -258,12 +280,19 @@ impl PlanStore {
             } else {
                 explanation
             };
-            UpdatePlanArgs {
+            let previous = guard.plan.as_ref().map(|plan| (guard.lineage.as_ref(), plan));
+            if lineage.relates_steps(&plan) {
+                Arc::make_mut(&mut lineage).relate_steps(previous, &plan)?;
+            }
+            let mut next = UpdatePlanArgs {
                 explanation,
                 plan: plan.into_iter().map(|item| PlanItemArg {
                     step: item.step, status: item.status,
                 }).collect(),
-            }
+            };
+            settle_steps(previous, &mut lineage, &mut next)?;
+            one_step_in_progress(next.plan.iter().map(|row| (&row.step, row.status)))?;
+            next
         } else if let Some(next) = status_next {
             next
         } else {
@@ -335,8 +364,13 @@ impl PlanStore {
         current.lineage = lineage;
         let mut update = Self::commit(&mut current, next);
         // Inventory is a separate action and cannot change checklist statuses.
+        // A block changes what a step can do, not which steps there are.
         if lineage_changed && update.effect.is_no_progress() {
-            update.effect = PlanUpdateEffect::StructuralRevision;
+            update.effect = if status_only && withdrawn.is_none() {
+                PlanUpdateEffect::StatusOnly
+            } else {
+                PlanUpdateEffect::StructuralRevision
+            };
         }
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {
             // Earlier revisions no longer describe this checklist.

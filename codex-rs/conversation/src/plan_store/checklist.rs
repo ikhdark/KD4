@@ -2,18 +2,19 @@
 
 use super::PlanLineage;
 use super::PlanStatusUpdate;
-use super::PlanStepArg;
 use super::PlanStore;
-use super::PlanToolArgs;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use std::collections::HashSet;
+use std::sync::Arc;
+use crate::plan_store::step_graph::settle_steps;
 use crate::plan_store::repair_rows::quoted_step;
 use crate::plan_store::repair_rows::PlanRepairRows;
 
 const ONE_STEP_IN_PROGRESS: &str =
     "Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows:";
+pub(super) const STEP_REVISIONS_EXHAUSTED: &str = "plan step revision exhausted";
 const REVISION_NEEDED: &str =
     "Send the current revision as expected_revision. No changes were made.";
 const STEP_ID_HELP: &str = "use a full ID or a unique prefix of at least 8 characters.";
@@ -23,35 +24,34 @@ const ONE_STEP_IN_PROGRESS_UPDATE: &str =
 const IN_PROGRESS_CONFLICT: &str =
     "update_plan permits at most one in_progress step at a time; no changes were made.";
 
-impl PlanToolArgs {
-    /// Keep the handler's early preflight and the owner's validation identical.
-    pub fn validate_full_plan_in_progress(plan: &[PlanStepArg]) -> Result<(), String> {
-        let active = || plan.iter().enumerate()
-            .filter(|(_, item)| item.status == StepStatus::InProgress);
-        if active().take(2).count() < 2 {
-            return Ok(());
-        }
-        let mut repair = PlanRepairRows::default();
-        for (index, item) in active() {
-            repair.push_lazy(|| serde_json::json!({"index": index, "step_preview": quoted_step(&item.step)}));
-        }
-        Err(format!(
-            "{IN_PROGRESS_CONFLICT} {ONE_STEP_IN_PROGRESS} {}",
-            serde_json::json!(repair)
-        ))
+/// For related steps only after they were settled: a step with sub-steps is never in progress itself.
+pub(super) fn one_step_in_progress<'a>(
+    rows: impl Iterator<Item = (&'a String, StepStatus)> + Clone,
+) -> Result<(), String> {
+    let active = || rows.clone().enumerate().filter(|(_, (_, status))| *status == StepStatus::InProgress);
+    if active().take(2).count() < 2 {
+        return Ok(());
     }
-
+    let mut repair = PlanRepairRows::default();
+    for (index, (step, _)) in active() {
+        repair.push_lazy(|| serde_json::json!({"index": index, "step_preview": quoted_step(step)}));
+    }
+    Err(format!(
+        "{IN_PROGRESS_CONFLICT} {ONE_STEP_IN_PROGRESS} {}",
+        serde_json::json!(repair)
+    ))
 }
 
 impl PlanStore {
     pub(super) fn status_plan(
         current: &Option<UpdatePlanArgs>,
-        lineage: &PlanLineage,
+        lineage: &Arc<PlanLineage>,
         updates: Vec<PlanStatusUpdate>,
         explanation: Option<String>,
         revision_checked: bool,
         revision: &str,
-    ) -> Result<UpdatePlanArgs, String> {
+    ) -> Result<(UpdatePlanArgs, Arc<PlanLineage>), String> {
+        let mut related = Arc::clone(lineage);
         let current = current.as_ref().ok_or("create a plan before updating statuses")?;
         let mut next = current.clone();
         if updates.is_empty() {
@@ -134,7 +134,18 @@ impl PlanStore {
                 activated.insert(index);
             }
             item.status = update.status;
+            if update.blocked.is_some() {
+                // A block that is reported again is news: it still stands.
+                let version = lineage.step_revisions.get(&id).copied().unwrap_or_default();
+                Arc::make_mut(&mut related).step_revisions
+                    .insert(id.clone(), version.checked_add(1).ok_or(STEP_REVISIONS_EXHAUSTED)?);
+            }
+            if update.blocked.is_some() || !related.step_details.is_empty() {
+                Arc::make_mut(&mut related)
+                    .set_block(&id, update.blocked, update.status == StepStatus::InProgress);
+            }
         }
+        settle_steps(Some((lineage, current)), &mut related, &mut next)?;
         if next.plan.iter().filter(|item| item.status == StepStatus::InProgress).take(2).count() > 1 {
             // Never infer that the earlier step finished: completion is the
             // caller's claim. Name the conflict and how to repair it instead.
@@ -143,7 +154,7 @@ impl PlanStore {
         if explanation.is_some() {
             next.explanation = explanation;
         }
-        Ok(next)
+        Ok((next, related))
     }
 }
 

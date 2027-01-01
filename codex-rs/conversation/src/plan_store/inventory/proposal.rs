@@ -56,6 +56,14 @@ impl PlanLineage {
     pub fn proposal_source(&self, id: &str) -> Option<&impl Serialize> {
         self.requirements.get(id)?.inventory.as_ref()?.proposal.as_ref()
     }
+
+    /// Whether items of this answer were registered before.
+    pub fn has_proposal_from(&self, answer: &str) -> bool {
+        let hash = hex::encode(Sha256::digest(answer.as_bytes()));
+        self.requirements.values()
+            .filter_map(|row| row.inventory.as_ref()?.proposal.as_ref())
+            .any(|source| source.answer_sha256 == hash)
+    }
 }
 
 impl PlanToolArgs {

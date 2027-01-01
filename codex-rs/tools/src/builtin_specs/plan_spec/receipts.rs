@@ -29,6 +29,12 @@ const PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION: &str =
     "Only the original native follow-up can settle this row. Do not submit a closing disposition.";
 const PLAN_RECEIPT_RESOLVE_SKIPPED_DESCRIPTION: &str =
     "Delegation rows named in resolve; not settled by it. The rest of the update was applied.";
+const PLAN_RECEIPT_STEP_STATES_DESCRIPTION: &str = concat!(
+    "Once steps have sub-steps, needs or a block: what each open row can do, by index. ready can go on now, blocked has a reason, ",
+    "waiting needs the rows in for, and sub_steps lists the parts of a row.",
+);
+const PLAN_RECEIPT_PREVIOUS_ANSWER_DESCRIPTION: &str =
+    "Items of your previous answer that this plan does not track one by one, with the text that names each group in inventory.proposal.item.";
 const PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION: &str =
     "Runtime evidence that is still missing.";
 const PLAN_RECEIPT_REMAINING_REQUIREMENTS_DESCRIPTION: &str =
@@ -98,6 +104,26 @@ pub(super) fn update_plan_output_schema() -> Value {
             },"required":["status","evidence"],"additionalProperties":false}
         },"required":["requirement"],"additionalProperties":false}
     });
+    let indexes = || json!({"type":"array","items":{"type":"integer","minimum":0}});
+    let step_states = json!({"type":"object","description":PLAN_RECEIPT_STEP_STATES_DESCRIPTION,"properties":{
+        "ready":indexes(),
+        "blocked":{"type":"array","items":{"type":"object","properties":{
+            "index":{"type":"integer","minimum":0},"reason":{"type":"string"}
+        },"required":["index","reason"],"additionalProperties":false}},
+        "waiting":{"type":"array","items":{"type":"object","properties":{
+            "index":{"type":"integer","minimum":0},"for":indexes()
+        },"required":["index","for"],"additionalProperties":false}},
+        "sub_steps":{"type":"array","items":{"type":"object","properties":{
+            "index":{"type":"integer","minimum":0},"steps":indexes()
+        },"required":["index","steps"],"additionalProperties":false}}
+    },"required":["ready"],"additionalProperties":false});
+    let previous_answer = json!({"type":"object","description":PLAN_RECEIPT_PREVIOUS_ANSWER_DESCRIPTION,"properties":{
+        "items":{"type":"integer","minimum":0},
+        "groups":{"type":"array","items":{"type":"object","properties":{
+            "items":{"type":"integer","minimum":0},"item":{"type":"string"}
+        },"required":["items","item"],"additionalProperties":false}},
+        "next":{"type":"string"}
+    },"required":["items","groups","next"],"additionalProperties":false});
     json!({
         "type":"object",
         "properties":{
@@ -120,6 +146,8 @@ pub(super) fn update_plan_output_schema() -> Value {
             "resolve_skipped":{"type":"object","description":PLAN_RECEIPT_RESOLVE_SKIPPED_DESCRIPTION,"properties":{
                 "ids":ids(),"reason":{"type":"string"}
             },"required":["ids","reason"],"additionalProperties":false},
+            "step_states":step_states,
+            "previous_answer":previous_answer,
             "verification_gap":{"type":"string","description":PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION}
         },
         "required":["effect","revision","current_plan","step_ids","changed","unresolved","obligations"],

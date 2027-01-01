@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 use std::sync::Arc;
 use super::inventory::InventoryItem;
+use super::step_graph::StepDetails;
 use super::withdrawal::Withdrawal;
 use super::WithdrawalOrder;
 
@@ -369,11 +370,7 @@ impl PlanLineage {
     }
 
     fn restored_steps(plan: &UpdatePlanArgs) -> Vec<PlanStepArg> {
-        plan.plan.iter().map(|step| PlanStepArg {
-            step: step.step.clone(),
-            status: step.status,
-            continues: Vec::new(),
-        }).collect()
+        plan.plan.iter().map(|step| PlanStepArg::kept(&step.step, step.status)).collect()
     }
 
     pub(super) fn from_plan(plan: Option<&UpdatePlanArgs>) -> Self {
@@ -414,6 +411,9 @@ pub struct PlanLineage {
     pub(super) resolved_requirements: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) step_revisions: BTreeMap<String, u64>,
+    /// Sub-steps, prerequisites and blocks, by step ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) step_details: BTreeMap<String, StepDetails>,
     /// What the user took back, by obligation ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) withdrawn: BTreeMap<String, Withdrawal>,

@@ -77,7 +77,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         "((registerSearchProjection, registerCommandEvidence, observeHelper, canAdmitCallback, expiredSearchKeys, snapshotBytes, sessionFact, undoubledRegex, resolveNativeTool, commandFacts, statuses, emitAnswer, scratchDir, previewSyntax, utf8Length) => {\n",
         "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
         "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
-        "const {ExecObservationReason, VerificationChecks} = statuses;\n",
+        "const {ExecObservationReason, StepBlock, VerificationChecks} = statuses;\n",
         include_str!("../selection.js"), "\n",
         include_str!("orchestration/search/search_pagination.js"), "\n",
         include_str!("orchestration/output/output_recovery.js"), "\n",

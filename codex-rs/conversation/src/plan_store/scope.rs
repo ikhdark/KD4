@@ -45,7 +45,7 @@ impl PlanScopeInputs {
         let mut previous = None;
         for item in items {
             let Some((id, input)) = native_input(item) else {
-                if quote.is_some() && !matches!(item, ResponseItem::Message { role, .. }
+                if !matches!(item, ResponseItem::Message { role, .. }
                     if role == "developer" || role == "user")
                 {
                     previous = Some(item);
@@ -68,6 +68,9 @@ impl PlanScopeInputs {
             };
             let mut parts = Vec::new();
             let this_turn = item.turn_id() == Some(turn_id);
+            if this_turn && inputs.turn_inputs.is_empty() && inputs.preceding_answer.is_none() {
+                inputs.preceding_answer = prior.and_then(|answer| final_answer(answer, turn_id));
+            }
             for (index, part) in content.iter().enumerate() {
                 let ContentItem::InputText { text } = part else { continue };
                 if text.trim().is_empty() || crate::event_mapping::is_image_presentation_wrapper(content, index) {
@@ -85,22 +88,17 @@ impl PlanScopeInputs {
             if let Some(words) = &quote {
                 inputs.look_for(words, id, &parts.join("\n"));
                 if this_turn && matches!(&inputs.quoted, Quoted::Whole(source) if source.input_id == id.as_str())
-                    && let Some(answer) = prior
-                    && let ResponseItem::Message {
-                        role, content, phase: Some(MessagePhase::FinalAnswer), ..
-                    } = answer
-                    && role == "assistant"
-                    && let Some(previous_turn) = answer.turn_id().filter(|turn| *turn != turn_id)
-                    && let Some(answer_id) = answer.id()
-                    && let [ContentItem::OutputText { text }] = content.as_slice()
                 {
-                    inputs.prior_answer = Some(PriorAnswer {
-                        id: answer_id.to_string(), turn: previous_turn.to_owned(), text: text.clone(),
-                    });
+                    inputs.prior_answer = prior.and_then(|answer| final_answer(answer, turn_id));
                 }
             }
         }
         inputs
+    }
+
+    /// The text of the answer that the message which started this turn replies to.
+    pub fn preceding_answer(&self) -> Option<&str> {
+        self.preceding_answer.as_ref().map(|answer| answer.text.as_str())
     }
 
     fn look_for(&mut self, words: &str, id: &ResponseItemId, text: &str) {
@@ -141,6 +139,22 @@ pub struct PlanScopeInputs {
     pub(super) input_ids: Vec<String>,
     pub(super) quoted: Quoted,
     pub(super) prior_answer: Option<PriorAnswer>,
+    /// The answer that the message which started this turn replies to.
+    preceding_answer: Option<PriorAnswer>,
+}
+
+/// The item as the final answer of an earlier turn.
+fn final_answer(item: &ResponseItem, turn_id: &str) -> Option<PriorAnswer> {
+    let ResponseItem::Message { role, content, phase: Some(MessagePhase::FinalAnswer), .. } = item else {
+        return None;
+    };
+    let [ContentItem::OutputText { text }] = content.as_slice() else { return None };
+    (role == "assistant").then_some(())?;
+    Some(PriorAnswer {
+        id: item.id()?.to_string(),
+        turn: item.turn_id().filter(|turn| *turn != turn_id)?.to_owned(),
+        text: text.clone(),
+    })
 }
 
 /// Only the terminal answer immediately preceding the quoted current request.

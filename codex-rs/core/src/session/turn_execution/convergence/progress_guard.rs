@@ -18,16 +18,27 @@ const SOURCE_ACTIONS_WITHOUT_PROGRESS_BUDGET: u32 = 24;
 /// Consecutive wait-only continuations without new information before wait advice.
 const UNPRODUCTIVE_WAIT_THRESHOLD: u32 = 2;
 
+/// Tool rounds on one step without any plan change before its review. In recorded sessions steps
+/// finish in a median of 16; the few that pass 40 hold half of all rounds.
+const STEP_REVIEW_ROUNDS: u32 = 40;
+
 // The first words name the notice in recorded sessions.
 const WAIT_ADVICE: &str = "Wait advice:";
 const WAIT_ADVICE_CALLS: &str = "Use a longer wait: await_command collects the end; manage_process/interact with empty chars and wait_for_output:true returns on the next output or exit.";
 const PROGRESS_ASSESSMENT: &str = "Progress assessment:";
 const PROGRESS_ASSESSMENT_STEP: &str = "Use evidence already established. If material evidence is missing, take a concrete authorized action to recover it and continue independent work. Report a gap as blocked only when no authorized route remains. This is not a limit.";
+const STEP_REVIEW: &str = "Plan review:";
+const STEP_REVIEW_CHOICES: &str = concat!(
+    "If it covers several pieces of work, break it down along with your next tool call: update_plan add, with this index as under, finished parts as completed and what is left as pending. ",
+    "If it cannot go on, set it blocked with the reason and take a step that can. ",
+    "If neither is the case, continue; this is not a limit.",
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConvergenceGuardKind {
     ProgressAssessment,
     WaitAdvice,
+    StepReview,
 }
 
 impl ConvergenceGuardKind {
@@ -36,6 +47,7 @@ impl ConvergenceGuardKind {
         match self {
             Self::ProgressAssessment => "progress_assessment",
             Self::WaitAdvice => "wait_advice",
+            Self::StepReview => "step_review",
         }
     }
 }
@@ -66,8 +78,13 @@ impl TurnExecutionControl {
             let changed = match kind {
                 ConvergenceGuardKind::ProgressAssessment => observation.progressed,
                 ConvergenceGuardKind::WaitAdvice => !observation.quiet_process_wait,
+                // The settlement before this one restarted the count if the plan changed.
+                ConvergenceGuardKind::StepReview => self.step_rounds == 0,
             };
             self.guard_notice_outcome = Some((kind, changed));
+        }
+        if observation.calls != 0 {
+            self.step_rounds = self.step_rounds.saturating_add(1);
         }
         if observation.progressed {
             self.reset_assessment(NO_PROGRESS_ASSESSMENT_THRESHOLD);
@@ -148,6 +165,18 @@ impl TurnExecutionControl {
                 ),
             ));
         }
-        None
+        self.take_step_review()
+    }
+
+    /// Ask once per step whether a long one should be broken down or reported as blocked.
+    fn take_step_review(&mut self) -> Option<(ConvergenceGuardKind, String)> {
+        let rounds = self.step_rounds;
+        let (index, id, text) = self.plan.as_ref()
+            .filter(|_| rounds >= STEP_REVIEW_ROUNDS)?
+            .active_step.as_ref()?;
+        self.reviewed_steps.insert(id.clone()).then(|| (
+            ConvergenceGuardKind::StepReview,
+            format!("{STEP_REVIEW} step {index} {text} has been in progress for {rounds} tool rounds without a plan change. {STEP_REVIEW_CHOICES}"),
+        ))
     }
 }

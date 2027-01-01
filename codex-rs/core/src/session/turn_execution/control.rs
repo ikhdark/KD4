@@ -65,6 +65,9 @@ impl TurnExecutionControl {
             tool_free_exec_streak: 0,
             unproductive_wait_streak: 0,
             wait_advice_issued: false,
+            inherited_blocks: BTreeSet::new(),
+            step_rounds: 0,
+            reviewed_steps: BTreeSet::new(),
             guard_notice_pending: None,
             guard_notice_outcome: None,
         }
@@ -172,6 +175,8 @@ impl TurnExecutionControl {
         // New instructions reset passive cycle identity, not durable recovery debt.
         if instructions_changed {
             self.wait_advice_issued = false;
+            self.step_rounds = 0;
+            self.inherit_blocks();
             self.instruction_revision = self.instruction_revision.saturating_add(1);
             self.reset_convergence();
         }

@@ -140,6 +140,9 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
     if !remaining.operations.is_empty() {
         retained["obligations"]["remaining_operations"] = serde_json::json!(remaining.operations);
     }
+    if let Some(states) = lineage.step_states(&plan) {
+        retained["step_states"] = serde_json::json!(states);
+    }
     let inventory = lineage.inventory();
     if !inventory.is_empty() {
         retained["inventory"] = serde_json::json!(inventory);
@@ -159,6 +162,9 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
             "completed_count": counts.completed,
             "withdrawn_count": counts.withdrawn,
         });
+        if let Some(states) = retained.get("step_states") {
+            shown["step_states"] = states.clone();
+        }
         // Inputs and inventory grow with the task; the steps rarely do. Withhold
         // the steps only when they are too long themselves.
         let elsewhere = if approx_token_count(&shown.to_string()) <= COMPACT_TASK_STATE_MAX_TOKENS {
@@ -167,6 +173,7 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
             if let Some(fields) = shown.as_object_mut() {
                 fields.remove("current_plan");
                 fields.remove("step_ids");
+                fields.remove("step_states");
             }
             CHECKLIST_ELSEWHERE
         };

@@ -44,6 +44,14 @@ impl StepStatus {
     pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
 }
 
+/// What a status update can report beside the row statuses: the step cannot go on.
+/// The row itself stays pending, so clients need no further status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepBlock {
+    Blocked,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum InventoryStatus {

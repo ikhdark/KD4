@@ -86,9 +86,6 @@ impl PlanHandler {
         requested_args.sampling_revision = step_context.plan_sampling_revision.clone();
         requested_args.anchor_work_input = true;
         requested_args.validate_operation().map_err(no_effects)?;
-        if let Some(plan) = &requested_args.plan {
-            PlanToolArgs::validate_full_plan_in_progress(plan).map_err(no_effects)?;
-        }
         if cancellation_token.is_cancelled() {
             return Err(no_effects(CANCELLED_BEFORE_UPDATE.into()));
         }
@@ -139,6 +136,7 @@ impl PlanHandler {
             let needs_scope_inputs = cancellation_token.run_until_cancelled(
                 session.services.plan_store.tool_needs_scope_inputs(&requested_args),
             ).await.ok_or_else(cancelled)?;
+            let mut previous_items = None;
             let scope_guard = if needs_scope_inputs {
                 let (guard, inputs) = tokio::select! {
                     result = session.plan_scope_inputs(&turn.sub_id, requested_args.quoted_words()) => result.map_err(|error|
@@ -147,6 +145,11 @@ impl PlanHandler {
                 };
                 if !turn.session_source.is_non_root_agent() {
                     requested_args.bind_proposal(&inputs, proposal::group).map_err(no_effects)?;
+                }
+                if !turn.session_source.is_non_root_agent() && let Some(plan) = &requested_args.plan {
+                    previous_items = inputs.preceding_answer().and_then(|answer| {
+                        Some((answer.to_owned(), proposal::untracked_items(answer, plan.len())?))
+                    });
                 }
                 requested_args.scope_inputs = Some(inputs);
                 Some(guard)
@@ -190,6 +193,19 @@ impl PlanHandler {
                     .filter(|id| staged.update.lineage.is_delegation_row(id))
                     .collect(),
                 delegations: Default::default(),
+                previous_answer: previous_items
+                    .filter(|(answer, _)| {
+                        !staged.update.effect.keeps_steps() && !staged.update.lineage.has_proposal_from(answer)
+                    })
+                    .filter(|_| {
+                        let mut first = false;
+                        turn.extension_data.get_or_init(|| {
+                            first = true;
+                            proposal::PreviousAnswerShown
+                        });
+                        first
+                    })
+                    .map(|(_, items)| items),
                 verification_gap: None,
                 gap_holds_answer: false,
             };
