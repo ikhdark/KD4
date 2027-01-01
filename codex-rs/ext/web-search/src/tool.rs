@@ -35,6 +35,7 @@ use http::HeaderMap;
 
 use self::commands::command_action;
 use self::commands::parse_commands;
+use self::commands::requests;
 use self::commands::validate_commands;
 use self::errors::cancelled_error;
 use self::errors::http_setup_error;
@@ -60,8 +61,6 @@ Batch independent queries/commands in one call. Examples:
 - Images: `{"image_query":[{"q":"waterfalls"}]}`.
 - PDF screenshot: `{"screenshot":[{"ref_id":"turn1view0","pageno":0}]}`.
 - Data: `finance` accepts ticker/type/market; `weather` location; `sports` league/fn/team; `time` utc_offset. Use their schemas.
-
-Omit the default `response_length: "short"`, other equivalent defaults, empty lists, and nulls. Send at most four `search_query` entries per call. With four entries set `response_length: "medium"` by default; `"long"` is also accepted.
 
 ## When to browse
 
@@ -195,7 +194,7 @@ impl WebSearchTool {
             return Err(cancelled_error());
         };
         let client = client.map_err(|_| search_deadline_error())??;
-        let request = SearchRequest {
+        let requests = requests(commands).into_iter().map(|commands| SearchRequest {
             id: self.session_id.clone(),
             model: call.model.clone(),
             input: recent_input(call.conversation_history.items()),
@@ -204,7 +203,7 @@ impl WebSearchTool {
             max_output_tokens: Some(
                 u64::try_from(call.truncation_policy.token_budget()).unwrap_or(u64::MAX),
             ),
-        };
+        }).collect::<Vec<_>>();
         let mut start = call.turn_item_emitter.emit_started(ExtensionItem::WebSearch(
             WebSearchItem {
                 id: call.call_id.clone(),
@@ -254,7 +253,21 @@ impl WebSearchTool {
 
         let search_result = call
             .cancellation_token
-            .run_until_cancelled(client.search_with_deadline(&request, HeaderMap::new(), deadline))
+            .run_until_cancelled(async {
+                let mut outputs: Vec<String> = Vec::new();
+                for (index, request) in requests.iter().enumerate() {
+                    match client.search_with_deadline(request, HeaderMap::new(), deadline).await {
+                        Ok(response) => outputs.push(response.output),
+                        Err(error) if index == 0 => return Err(error),
+                        // The answers that arrived stay usable, and the call says which are missing.
+                        Err(error) => {
+                            outputs.push(unanswered(&requests[index..], &search_error(&error)));
+                            break;
+                        }
+                    }
+                }
+                Ok(outputs.join("\n\n"))
+            })
             .await;
         // Settlement is separate from the absolute search deadline and must
         // still run on cancellation. A slow emitter cannot change the result
@@ -274,9 +287,8 @@ impl WebSearchTool {
                     .map_or(error, |advice| temporary_search_error(Some(advice)));
                 Err(with_settlement_status(error, settled))
             }
-            Some(Ok(response)) => {
+            Some(Ok(mut output)) => {
                 let settled = publish_terminal(&call, command_action, SearchTerminal::Completed, None, settle_by).await;
-                let mut output = response.output;
                 if !settled {
                     output.push_str(WEB_SETTLEMENT_UNCONFIRMED);
                 }
@@ -284,6 +296,15 @@ impl WebSearchTool {
             }
         }
     }
+}
+
+fn unanswered(requests: &[SearchRequest], error: &FunctionCallError) -> String {
+    let queries = requests.iter()
+        .filter_map(|request| request.commands.as_ref()?.search_query.as_ref())
+        .flatten()
+        .map(|query| format!("- {}", query.q))
+        .collect::<Vec<_>>();
+    format!("These queries were not answered: {error}\n{}", queries.join("\n"))
 }
 
 async fn publish_terminal(

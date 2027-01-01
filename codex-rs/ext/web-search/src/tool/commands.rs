@@ -1,5 +1,6 @@
 use codex_api::SearchCommands;
 use codex_api::SearchQuery;
+use codex_api::SearchResponseLength;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ToolCall;
 use codex_extension_items::web_search::WebSearchAction;
@@ -11,16 +12,57 @@ pub(super) fn parse_commands(call: &ToolCall) -> Result<SearchCommands, Function
         return Ok(SearchCommands::default());
     }
 
-    serde_json::from_str(arguments)
-        .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
+    let mut commands: SearchCommands = serde_json::from_str(arguments)
+        .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
+    drop_empty(&mut commands);
+    let many_queries = commands.search_query.as_ref().is_some_and(|queries| queries.len() >= QUERIES_PER_REQUEST);
+    if commands.response_length.is_none()
+        || (many_queries && commands.response_length == Some(SearchResponseLength::Short))
+    {
+        commands.response_length = Some(SearchResponseLength::Medium);
+    }
+    Ok(commands)
+}
+
+/// The provider takes at most this many, and only with a longer response.
+const QUERIES_PER_REQUEST: usize = 4;
+
+fn drop_empty(commands: &mut SearchCommands) {
+    fn empty<T>(operations: &mut Option<Vec<T>>) {
+        if operations.as_ref().is_some_and(Vec::is_empty) {
+            *operations = None;
+        }
+    }
+    let SearchCommands {
+        search_query, image_query, open, click, find, screenshot, finance, weather, sports, time, response_length: _,
+    } = commands;
+    empty(search_query);
+    empty(image_query);
+    empty(open);
+    empty(click);
+    empty(find);
+    empty(screenshot);
+    empty(finance);
+    empty(weather);
+    empty(sports);
+    empty(time);
+}
+
+/// One request holds everything but the queries beyond the first four, which follow in further ones.
+pub(super) fn requests(mut commands: SearchCommands) -> Vec<SearchCommands> {
+    let mut queries = commands.search_query.take().unwrap_or_default();
+    let later = queries.split_off(queries.len().min(QUERIES_PER_REQUEST));
+    let further = later.chunks(QUERIES_PER_REQUEST).map(|queries| SearchCommands {
+        search_query: Some(queries.to_vec()),
+        response_length: commands.response_length.clone(),
+        ..SearchCommands::default()
+    }).collect::<Vec<_>>();
+    commands.search_query = (!queries.is_empty()).then_some(queries);
+    std::iter::once(commands).chain(further).collect()
 }
 
 const OPERATION_REQUIRED: &str =
     "web.run requires at least one operation; response_length alone is not an operation";
-const TOO_MANY_SEARCH_QUERIES: &str =
-    "No search ran. Split the original search_query list into calls of at most four entries without dropping any query. In each four-entry call set response_length to \"medium\" unless it is already \"long\".";
-const FOUR_QUERIES_NEED_LONGER_RESPONSE: &str =
-    "No search ran. Retry the same four queries with response_length set to \"medium\".";
 const PAGE_REFERENCE_REQUIRED: &str =
     "page operations require a nonblank ref_id (a returned reference or URL)";
 
@@ -41,19 +83,6 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
     if counts.iter().all(|count| *count == 0) {
         return Err(invalid(
             OPERATION_REQUIRED,
-        ));
-    }
-    if counts[0] > 4 {
-        return Err(invalid(TOO_MANY_SEARCH_QUERIES));
-    }
-    if counts[0] == 4
-        && !matches!(
-            commands.response_length,
-            Some(codex_api::SearchResponseLength::Medium | codex_api::SearchResponseLength::Long)
-        )
-    {
-        return Err(invalid(
-            FOUR_QUERIES_NEED_LONGER_RESPONSE,
         ));
     }
     // Empty query text is accepted. Page references may be opaque but not blank.
