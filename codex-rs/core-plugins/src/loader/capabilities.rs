@@ -1,7 +1,6 @@
 //! Summarizing what a plugin directory provides, and finding a component's default file.
 
 use crate::manifest::load_plugin_manifest;
-use codex_plugin::AppDeclaration;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
 use codex_plugin::app_connector_ids_from_declarations;
@@ -12,6 +11,7 @@ use std::path::Path;
 use tracing::warn;
 use crate::loader::apps::load_plugin_apps_from_manifest;
 use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
+use codex_plugin::AppDeclaration;
 
 const NOTHING_USABLE: &str = "it provides no MCP server or hook, so nothing of it works here";
 
