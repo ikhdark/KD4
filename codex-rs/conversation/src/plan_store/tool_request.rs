@@ -134,16 +134,6 @@ impl PlanToolArgs {
         if changes { Ok(()) } else { Err(NOTHING_TO_CHANGE.into()) }
     }
 
-    /// Completes one step for the host, which has its result.
-    pub fn completing(step_id: &str) -> Self {
-        Self {
-            set: Some(vec![PlanStatusUpdate {
-                index: None, step_id: Some(step_id.to_owned()), status: StepStatus::Completed, blocked: None,
-            }]),
-            ..Self::default()
-        }
-    }
-
     /// Adds rows to a new checklist for work that the caller's own rows do not cover.
     pub fn append_steps(&mut self, steps: Vec<String>) {
         if let Some(plan) = &mut self.plan {

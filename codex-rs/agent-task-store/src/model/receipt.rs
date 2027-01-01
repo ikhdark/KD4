@@ -170,6 +170,7 @@ impl ReceiptDraft {
     }
 }
 
+impl AgentReceipt {
     /// The caller supplies the current attempt of the assignment.
     pub fn supports_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
         self.assignment_id == assignment.assignment_id

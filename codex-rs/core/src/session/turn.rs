@@ -14,7 +14,6 @@ mod continuation;
 mod generation_budget;
 mod held_delivery;
 mod input;
-mod last_step;
 mod loop_state;
 mod opened_project;
 mod ordered_tool_delivery;
@@ -581,14 +580,6 @@ pub(crate) fn run_turn<'a>(
                         )
                         .await;
                         break 'sampling_loop;
-                    }
-                    if ordinary_root && allows_ordinary_final_reconciliation()
-                        && (request_signals.explicit_completion(&turn_execution, &request_baselines).is_some()
-                            || (!model_needs_follow_up && !tool_result_continuation && final_message_candidate.is_some()))
-                    {
-                        Box::pin(last_step::complete_with_answer(
-                            &sess, &turn_context, &mut turn_execution, &turn_diff_tracker,
-                        )).await;
                     }
                     let SampledOutput {
                         sampled_assistant_output,
