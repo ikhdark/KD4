@@ -7,16 +7,7 @@ use crate::context_manager::ContextManager;
 use crate::session::context_window;
 use crate::session::turn_context::TurnContext;
 
-/// Less is not worth a rewritten prefix, whatever the prices say.
-const MIN_SAVED_TOKENS: i64 = 16_384;
-const MIN_SAVED_DIVISOR: i64 = 5;
-
-/// Whether an optional retirement saves enough, in itself and of its context.
-pub(super) fn saves_enough(saved: i64, context: i64) -> bool {
-    saved >= MIN_SAVED_TOKENS && saved.saturating_mul(MIN_SAVED_DIVISOR) >= context
-}
-
-// The steady state that retirement at the limit aims for.
+// Both retirement paths aim for the same two-thirds steady state.
 // Multiply before dividing without saturating valid large model windows.
 pub(super) fn retirement_target(limit: i64) -> i64 {
     (i128::from(limit) * 2 / 3) as i64

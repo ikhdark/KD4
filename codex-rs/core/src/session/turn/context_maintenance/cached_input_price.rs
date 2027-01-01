@@ -12,7 +12,7 @@ const CACHED_INPUT_COST_NUMERATOR: u128 = 1;
 
 const CACHED_INPUT_COST_DENOMINATOR: u128 = 10;
 
-/// The price for a comparison that weighs it against other prices.
+/// The same ratio for a comparison that weighs it against other prices.
 pub(super) fn cached_input_price(turn_context: &TurnContext) -> f64 {
     let (numerator, denominator) = cached_input_cost_ratio(turn_context);
     numerator as f64 / denominator as f64
@@ -25,7 +25,7 @@ pub(super) fn cached_input_price(turn_context: &TurnContext) -> f64 {
 /// at a tenth for the other text models it lists. A cheaper cached token makes
 /// keeping outputs cheaper and the rewrite relatively dearer, so those models
 /// retire later. Models the card does not name keep the tenth.
-fn cached_input_cost_ratio(turn_context: &TurnContext) -> (u128, u128) {
+pub(super) fn cached_input_cost_ratio(turn_context: &TurnContext) -> (u128, u128) {
     let model_slug = turn_context.model_info.slug.as_str();
     let astra = model_slug == "gpt-6.3-astra"
         && matches!(

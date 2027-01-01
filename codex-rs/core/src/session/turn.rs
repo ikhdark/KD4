@@ -114,7 +114,6 @@ use context_maintenance::overflow_relief::relieve_refused_request;
 use context_maintenance::post_sampling_relief::PostSamplingRelief;
 use context_maintenance::post_sampling_relief::relieve_before_continuation;
 pub(crate) use context_maintenance::ReliefLedger;
-pub(crate) use context_maintenance::remember_returned_shares;
 use context_maintenance::summary_is_coming;
 use continuation::SettledFollowUp;
 use continuation::choose_generation_request;
@@ -331,7 +330,6 @@ pub(crate) fn run_turn<'a>(
             let explicit_compaction = compaction.as_ref().is_some_and(|queue| queue.pending());
             if explicit_compaction {
                 ahead.abandon();
-                remember_returned_shares(&sess, &turn_context).await;
             }
             if explicit_compaction
                 && Box::pin(crate::compact::inline::compact_at_boundary(
