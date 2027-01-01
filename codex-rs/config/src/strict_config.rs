@@ -8,6 +8,7 @@ use crate::diagnostics::default_range;
 use crate::diagnostics::span_for_toml_key_path;
 use crate::diagnostics::text_range_from_span;
 use crate::types::RawMcpServerConfig;
+use crate::unknown_settings::remove_ignored_top_level;
 use codex_features::feature_for_key;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -46,6 +47,7 @@ pub fn validate_user_config_fragment(
             return Err(error.message);
         }
     }
+    remove_ignored_top_level(&mut value);
     if let Some(servers) = value.as_table_mut().and_then(|table| table.remove("mcp_servers")) {
         servers.try_into::<BTreeMap<String, LayerMcpServer>>().map_err(|err| err.to_string())?;
     }
@@ -115,11 +117,13 @@ fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
     contents: &str,
     value: TomlValue,
 ) -> Option<ConfigError> {
-    let unknown_feature_path = unknown_feature_toml_value_path(&value);
-    let unknown_flattened_path = unknown_flattened_config_path(&value, &|_| true);
+    let unknown_feature_path = unknown_feature_paths(&value).into_iter().next();
+    let unknown_flattened_path = unknown_flattened_config_paths(&value).into_iter().next();
     let mut first_ignored_path = None;
     let mut ignored_callback = |ignored_path: serde_ignored::Path<'_>| {
-        record_first_ignored_path(&mut first_ignored_path, &ignored_path, &|_| true);
+        if first_ignored_path.is_none() {
+            first_ignored_path = Some(ignored_path_segments(&ignored_path)).filter(|path| !path.is_empty());
+        }
     };
     let deserializer = serde_ignored::Deserializer::new(strict_input::<T>(value), &mut ignored_callback);
     let result: Result<T, _> = serde_path_to_error::deserialize(deserializer);
@@ -137,87 +141,70 @@ pub(crate) fn ignored_config_toml_value_field(
     value: TomlValue,
     matches: impl Fn(&[String]) -> bool,
 ) -> Result<Option<String>, ()> {
-    let flattened_path = unknown_flattened_config_path(&value, &matches);
-    let ignored_path =
-        first_ignored_toml_value_path::<crate::config_toml::ConfigToml>(value, &matches)?;
-    Ok(ignored_path.or(flattened_path).map(|path| path.join(".")))
+    let flattened = unknown_flattened_config_paths(&value);
+    let ignored = ignored_toml_value_paths::<ConfigToml>(value)?;
+    Ok(ignored
+        .into_iter()
+        .chain(flattened)
+        .find(|path| matches(path))
+        .map(|path| path.join(".")))
 }
 
-fn first_ignored_toml_value_path<T: DeserializeOwned>(
-    value: TomlValue,
-    matches: &impl Fn(&[String]) -> bool,
-) -> Result<Option<Vec<String>>, ()> {
-    let mut first_ignored_path = None;
-    let result: Result<T, _> = serde_ignored::deserialize(strict_input::<T>(value), |ignored_path| {
-        record_first_ignored_path(&mut first_ignored_path, &ignored_path, matches);
+/// Every setting below the top level that decoding ignores. A part with a wrong
+/// type names none of its settings; loading reports that error itself.
+pub(crate) fn ignored_nested_settings(mut value: TomlValue) -> Vec<Vec<String>> {
+    let mut ignored = unknown_feature_paths(&value);
+    ignored.extend(unknown_flattened_config_paths(&value));
+    // An MCP server refuses unknown settings by itself, and a layer may leave out its command.
+    if let Some(table) = value.as_table_mut() {
+        table.remove("mcp_servers");
+    }
+    ignored.extend(ignored_toml_value_paths::<ConfigToml>(value).unwrap_or_default());
+    ignored
+}
+
+fn ignored_toml_value_paths<T: DeserializeOwned>(value: TomlValue) -> Result<Vec<Vec<String>>, ()> {
+    let mut ignored = Vec::new();
+    let result: Result<T, _> = serde_ignored::deserialize(strict_input::<T>(value), |path| {
+        ignored.push(ignored_path_segments(&path));
     });
     if result.is_err() {
         return Err(());
     }
-
-    Ok(first_ignored_path)
+    ignored.retain(|path| !path.is_empty());
+    Ok(ignored)
 }
 
 // Serde replays flattened fields outside serde_ignored's wrapper. Validate
 // those boundaries separately, using the owning types rather than duplicating
 // their fixed field lists. Ordinary config deserialization remains permissive.
-fn unknown_flattened_config_path(
-    value: &TomlValue,
-    matches: &impl Fn(&[String]) -> bool,
-) -> Option<Vec<String>> {
-    if let Some(apps) = value.get("apps").and_then(TomlValue::as_table) {
-        for (app_id, app) in apps {
-            if app_id == "_default" {
-                continue;
-            }
-            let prefix = ["apps".to_string(), app_id.clone()];
-            if let Some(path) = ignored_under::<crate::types::AppConfig>(app, &prefix, matches) {
-                return Some(path);
-            }
-            if let Some(tools) = app.get("tools").and_then(TomlValue::as_table) {
-                for (tool_name, tool) in tools {
-                    let prefix = [&prefix[..], &["tools".to_string(), tool_name.clone()]].concat();
-                    if let Some(path) =
-                        ignored_under::<crate::types::AppToolConfig>(tool, &prefix, matches)
-                    {
-                        return Some(path);
-                    }
-                }
-            }
+fn unknown_flattened_config_paths(value: &TomlValue) -> Vec<Vec<String>> {
+    let mut unknown = Vec::new();
+    for (app_id, app) in value.get("apps").and_then(TomlValue::as_table).into_iter().flatten() {
+        if app_id == "_default" {
+            continue;
+        }
+        let prefix = ["apps".to_string(), app_id.clone()];
+        unknown.extend(ignored_under::<crate::types::AppConfig>(app, &prefix));
+        for (tool_name, tool) in app.get("tools").and_then(TomlValue::as_table).into_iter().flatten() {
+            let prefix = [&prefix[..], &["tools".to_string(), tool_name.clone()]].concat();
+            unknown.extend(ignored_under::<crate::types::AppToolConfig>(tool, &prefix));
         }
     }
-    None
+    unknown
 }
 
-fn ignored_under<T: DeserializeOwned>(
-    value: &TomlValue,
-    prefix: &[String],
-    matches: &impl Fn(&[String]) -> bool,
-) -> Option<Vec<String>> {
-    let qualify = |path: &[String]| [prefix, path].concat();
-    first_ignored_toml_value_path::<T>(value.clone(), &|path| matches(&qualify(path)))
-        .ok()
-        .flatten()
-        .map(|path| qualify(&path))
+fn ignored_under<T: DeserializeOwned>(value: &TomlValue, prefix: &[String]) -> Vec<Vec<String>> {
+    ignored_toml_value_paths::<T>(value.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| [prefix, &path].concat())
+        .collect()
 }
 
 pub(crate) fn unknown_feature_toml_value_field(value: &TomlValue) -> Option<String> {
-    unknown_feature_toml_value_path(value).map(|path_segments| path_segments.join("."))
+    unknown_feature_paths(value).into_iter().next().map(|path_segments| path_segments.join("."))
 }
-
-fn record_first_ignored_path(
-    first: &mut Option<Vec<String>>,
-    path: &serde_ignored::Path<'_>,
-    matches: &impl Fn(&[String]) -> bool,
-) {
-    if first.is_none() {
-        let segments = ignored_path_segments(path);
-        if !segments.is_empty() && matches(&segments) {
-            *first = Some(segments);
-        }
-    }
-}
-
 fn unknown_field_error_from_path(
     source: ConfigDiagnosticSource<'_>,
     contents: &str,
@@ -238,14 +225,18 @@ fn unknown_field_error_from_path(
     )
 }
 
-fn unknown_feature_toml_value_path(value: &TomlValue) -> Option<Vec<String>> {
-    let features = value.get("features").and_then(TomlValue::as_table)?;
-    let feature_key = features.keys().find(|key| {
-        key.as_str() != codex_features::MULTI_AGENT_V2_CONFIG_KEY && feature_for_key(key).is_none()
-    })?;
-    Some(vec!["features".to_string(), feature_key.clone()])
+fn unknown_feature_paths(value: &TomlValue) -> Vec<Vec<String>> {
+    value
+        .get("features")
+        .and_then(TomlValue::as_table)
+        .into_iter()
+        .flat_map(toml::map::Map::keys)
+        .filter(|key| {
+            key.as_str() != codex_features::MULTI_AGENT_V2_CONFIG_KEY && feature_for_key(key).is_none()
+        })
+        .map(|key| vec!["features".to_string(), key.clone()])
+        .collect()
 }
-
 fn ignored_path_segments(path: &serde_ignored::Path<'_>) -> Vec<String> {
     let mut segments = Vec::new();
     push_ignored_path_segments(path, &mut segments);

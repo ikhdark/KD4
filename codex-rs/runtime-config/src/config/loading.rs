@@ -265,12 +265,13 @@ pub async fn load_bootstrap_config_toml(
 }
 
 pub fn deserialize_config_toml_with_base(
-    root_value: TomlValue,
+    mut root_value: TomlValue,
     config_base_dir: &Path,
 ) -> std::io::Result<ConfigToml> {
     // This guard ensures that any relative paths that is deserialized into an
     // [AbsolutePathBuf] is resolved against `config_base_dir`.
     let _guard = AbsolutePathBufGuard::new(config_base_dir);
+    codex_config::remove_ignored_top_level(&mut root_value);
     root_value
         .try_into()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))

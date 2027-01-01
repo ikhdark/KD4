@@ -10,11 +10,15 @@ use crate::ConfigLayerSource;
 use crate::state::ConfigLayerStack;
 use crate::strict_config::ignored_config_toml_value_field;
 use crate::strict_config::unknown_feature_toml_value_field;
+use crate::unknown_settings::unknown_top_level_setting;
 
 pub(crate) fn cli_overrides_need_merged_validation(
     cli_overrides_layer: &TomlValue,
     base_dir: &Path,
 ) -> io::Result<bool> {
+    if let Some(name) = unknown_top_level_setting(cli_overrides_layer) {
+        return Err(unknown_cli_override_field(name));
+    }
     let _guard = AbsolutePathBufGuard::new(base_dir);
     let ignored = ignored_config_toml_value_field(cli_overrides_layer.clone(), |_| true);
     let needs_merged_validation = ignored.is_err();
