@@ -92,14 +92,10 @@ impl Source {
     }
 }
 
-const ROW_OUTPUT_OVER_BUDGET: &str = concat!(
-    "Returned rows exceed the output budget. ",
-    "Use a smaller limit only to match a smaller row count specified by the original request. ",
-    "Use limit:0 only when the request requires no ordinary returned rows. ",
-    "For required rows, acquire the original population in bounded batches and preserve the requested rows, filters and order. Report rows that cannot be recovered.",
-);
+const ROW_OUTPUT_OVER_BUDGET: &str =
+    "One row alone exceeds the output budget. Select fewer aliases, or {op:'prefix',pointer,n:160} of the long ones.";
 const QUERY_OUTPUT_OVER_BUDGET: &str =
-    "Separate only independent outputs. For results that depend on the full population, process bounded batches only if the original filters, order, groups and top rows can be preserved across batches. Report any result that cannot be recovered.";
+    "Group by fewer values or ask for fewer top rows.";
 
 impl Query {
     pub const DEFAULT_ROW_LIMIT: usize = 20;
@@ -121,6 +117,7 @@ impl Query {
     ) -> Result<Value> {
         let QueryPlan { paths, patterns, by, limit } = self.plan()?;
         let mut references = ReferenceReader::new(&self, &paths)?;
+        let exact = by.iter().chain(self.top_k.iter().map(|top| &top.field)).map(String::as_str).collect::<Vec<_>>();
         let paths: Vec<_> = paths.iter().map(String::as_str).collect();
         let mut groups = Groups::default();
         let mut pins = json!({});
@@ -192,7 +189,7 @@ impl Query {
                 {
                     continue;
                 }
-                let fields = project_fields(&self.select, &row, first)?;
+                let fields = project_fields(&self.select, &row, first, &exact)?;
                 if prior.is_none() {
                     totals.matched += 1;
                     groups.add(by, &fields)?;

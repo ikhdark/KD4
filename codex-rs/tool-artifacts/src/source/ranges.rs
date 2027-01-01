@@ -82,7 +82,7 @@ impl RangeReadOptions<'_> {
 }
 
 const LIVE_RANGES_NOTE: &str =
-    "Live ranges, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations or missing_context; it is not a content hash.";
+    "Live ranges, not a snapshot. A later read of this path says when the file has changed since.";
 
 fn live_output(path: &PathUri, revision: &str, size: u64) -> Value {
     json!({
@@ -163,16 +163,15 @@ fn source_kept_being_rewritten(cause: &str, attempts: usize) -> String {
 }
 const READ_A_GROWING_FILE: &str =
     "Repeat the read when the writer is quiet, or use tail or bytes selectors: they do not scan the whole file. Byte offsets and line numbers of an append-only file stay valid.";
-const RESTART_WITHOUT_REVISION: &str =
-    "Repeat the remaining selectors without if_file_revision. Byte offsets and line numbers of an append-only file stay valid; otherwise discard the earlier pages.";
 const READ_THE_NEW_VERSION: &str =
     "Discard earlier pages of this file, then repeat the read for its new content.";
 
 /// A read without a caller revision accepts a file that only grows under it: the
 /// reader keeps to the size it started with. After any other change the read starts
 /// over on the new version, a limited number of times. Nothing of an abandoned attempt
-/// remains, so no page or read evidence mixes two versions. A caller revision names one
-/// version, possibly of earlier pages, so that read never starts over.
+/// remains, so no page or read evidence mixes two versions. A caller revision names the
+/// version of earlier pages: if it is gone, the read starts over on the present one, whose
+/// `file_revision` tells the caller that it is another.
 pub async fn read_ranges(
     mut args: RangeReadOptions<'_>,
     cancellation_token: &CancellationToken,
@@ -186,9 +185,13 @@ pub async fn read_ranges(
         let result = select_ranges(&mut args, &mut reader).await;
         let Some(change) = reader.change else { return result };
         let Err(FunctionCallError::Structured(mut failure)) = result else { return result };
-        let next_action = if args.if_file_revision.is_some() {
-            RESTART_WITHOUT_REVISION
-        } else if change == scan::Change::Busy {
+        if args.if_file_revision.take().is_some() {
+            if let Some(scan) = args.line_scan.as_deref_mut() {
+                *scan = LineScan::default();
+            }
+            continue;
+        }
+        let next_action = if change == scan::Change::Busy {
             failure.message = source_kept_changing(&failure.message, reader.waits);
             READ_A_GROWING_FILE
         } else if attempt < SOURCE_READ_ATTEMPTS && started.elapsed() < SOURCE_RESTART_BUDGET {

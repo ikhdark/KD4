@@ -146,6 +146,7 @@ impl RecoverySource<'_> {
                 "artifact ID is not a canonical UUID".to_owned(),
             ),
             ReadToolOutputError::InvalidRange(detail) => (RecoveryCause::InvalidSelection, detail),
+            error @ ReadToolOutputError::SelectorsOverBudget => (RecoveryCause::DeliveryBudgetExceeded, error.for_model()),
         };
         self.failure(cause, detail)
     }

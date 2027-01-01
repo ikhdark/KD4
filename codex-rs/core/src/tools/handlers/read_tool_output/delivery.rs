@@ -10,8 +10,6 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use codex_tool_artifacts::recovery::{drain_recovery_snapshot_with_byte_limit, recovery_envelope};
 
-const RECOVERY_METADATA_OVER_BUDGET: &str =
-    "Recovery metadata cannot fit the current delivery budget. If recovery is still needed, call read_tool_output with the same artifact_id and source_thread_id (if supplied), splitting the original selectors into smaller batches.";
 const MAX_AUTOMATIC_CONTINUATION_PAGES: u32 = 64;
 
 // Fit and deliver exactly the same snapshot envelope. Authenticity and the
@@ -29,7 +27,38 @@ pub(super) fn snapshot_envelope(
     Ok(envelope)
 }
 
+/// As many of the selectors, in order, as fit together. The others stay in the page's
+/// `remaining_selectors`.
 pub(super) async fn drain_recovery_snapshot_for_delivery(
+    snapshot: &std::sync::Arc<ToolOutputSnapshot>,
+    mut selectors: Vec<ToolOutputSelector>,
+    token_ceiling: usize,
+    max_bytes: usize,
+    cancellation_token: &CancellationToken,
+    policy: Option<codex_protocol::protocol::TruncationPolicy>,
+    source_thread_id: Option<codex_protocol::ThreadId>,
+) -> Result<DrainedRecoveryTransaction, ReadToolOutputError> {
+    let mut left_out = Vec::new();
+    loop {
+        let drained = drain_fitting(
+            snapshot, selectors.clone(), token_ceiling, max_bytes, cancellation_token, policy, source_thread_id,
+        ).await;
+        match drained {
+            Err(ReadToolOutputError::SelectorsOverBudget) if selectors.len() > 1 && !cancellation_token.is_cancelled() => {
+                let mut rest = selectors.split_off(selectors.len() / 2);
+                rest.append(&mut left_out);
+                left_out = rest;
+            }
+            Ok(mut transaction) if !left_out.is_empty() => {
+                transaction.leave_out(left_out);
+                return Ok(transaction);
+            }
+            drained => return drained,
+        }
+    }
+}
+
+async fn drain_fitting(
     snapshot: &std::sync::Arc<ToolOutputSnapshot>,
     selectors: Vec<ToolOutputSelector>,
     mut token_ceiling: usize,
@@ -75,7 +104,7 @@ pub(super) async fn drain_recovery_snapshot_for_delivery(
             .saturating_sub(margin)
             .min(token_ceiling - token_ceiling.div_ceil(4));
         if smaller == 0 || cancellation_token.is_cancelled() {
-            return Err(ReadToolOutputError::InvalidRange(RECOVERY_METADATA_OVER_BUDGET.into()));
+            return Err(ReadToolOutputError::SelectorsOverBudget);
         }
         token_ceiling = smaller;
     }

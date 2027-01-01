@@ -23,7 +23,7 @@ const READ_FILE_OUTPUT_ENVIRONMENT_ID_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_CANONICAL_URI_DESCRIPTION: &str =
     "Canonical path URI, or the host-owned locator.";
 const READ_FILE_OUTPUT_MODULE_RESOLUTION_DESCRIPTION: &str =
-    "Verified Rust module declaration file and line, optional re-export site, and existing file. Navigation only; not proof of acquisition at requested_path.";
+    "Why path is not requested_path, which does not exist: the verified Rust module declaration, or the only file found with the same name. Navigation only.";
 const READ_FILE_OUTPUT_SOURCE_ENCODING_DESCRIPTION: &str =
     "Original encoding of a decoded snapshot; omitted for UTF-8. UTF-16 requires a BOM, which is omitted from the decoded snapshot; decoding is strict, not lossy.";
 const READ_FILE_OUTPUT_SOURCE_BYTES_DESCRIPTION: &str =
@@ -55,7 +55,7 @@ const READ_FILE_OUTPUT_READBACK_SHA256_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_CLASSIFICATION_SCOPE_DESCRIPTION: &str =
     "Bytes inspected for a non-display classification, not a format guarantee. Per-result live-page classification covers only canonical_range.";
 const READ_FILE_OUTPUT_FILE_REVISION_DESCRIPTION: &str =
-    "Opaque opened-file identity/size/timestamps/change-time revision, not a content hash or retained snapshot. Pass as if_file_revision on later live pages.";
+    "Opaque opened-file identity/size/timestamps/change-time revision, not a content hash or retained snapshot.";
 const READ_FILE_OUTPUT_GROWN_TO_BYTES_DESCRIPTION: &str =
     "Present only if the file grew while it was read: its length at file_revision. The result covers the first file_bytes bytes, which read the same again; total_lines and EOF refer to them, the last line may be unfinished, and file_complete is false.";
 const READ_FILE_OUTPUT_RANGE_RECOVERY_DESCRIPTION: &str =

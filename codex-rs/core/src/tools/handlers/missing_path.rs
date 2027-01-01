@@ -24,6 +24,27 @@ pub(in crate::tools::handlers) async fn nearest_existing_paths(missing: PathBuf,
     .unwrap_or_default()
 }
 
+/// Names that many folders have, so that another file with the name proves nothing.
+const COMMON_NAMES: [&str; 14] = [
+    "mod.rs", "lib.rs", "main.rs", "build.rs", "cargo.toml", "package.json", "tsconfig.json", "index.js",
+    "index.ts", "index.tsx", "index.html", "index.css", "types.ts", "__init__.py",
+];
+
+/// The file below the working directory that has the name of the missing one, if the search
+/// near the missing path finds exactly one.
+pub(in crate::tools::handlers) async fn only_file_with_same_name(missing: &Path, cwd: &Path) -> Option<PathBuf> {
+    let name = missing.file_name()?.to_str()?.to_ascii_lowercase();
+    if COMMON_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    let found = nearest_existing_paths(missing.to_owned(), cwd.to_owned()).await;
+    let mut same = found.into_iter().filter(|path| {
+        path.starts_with(cwd) && path.is_file()
+            && path.file_name().and_then(|found| found.to_str()).is_some_and(|found| found.eq_ignore_ascii_case(&name))
+    });
+    same.next().filter(|_| same.next().is_none())
+}
+
 /// The line that offers these paths under a failure, or nothing without any.
 pub(in crate::tools::handlers) fn suggestion_note(suggestions: &[PathBuf]) -> Option<String> {
     (!suggestions.is_empty()).then(|| {

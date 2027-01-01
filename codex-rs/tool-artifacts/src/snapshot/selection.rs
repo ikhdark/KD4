@@ -328,9 +328,6 @@ fn materialize_deferred_sections(
     Some(enriched)
 }
 
-const SELECTOR_MANIFEST_TOO_LARGE: &str =
-    "normalized selector manifest exceeds the response budget; split the original selectors into smaller batches on the same artifact and owner";
-
 pub(crate) fn select_tool_output_snapshot_indexed(
     (metadata, snapshot): (&LogicalArtifactMetadata, &[u8]),
     selectors: Vec<ToolOutputSelector>,
@@ -502,17 +499,12 @@ pub(crate) fn select_tool_output_snapshot_indexed(
             }
         }
         if cost.size(false).tokens() > token_ceiling {
-            return Err(ReadToolOutputError::InvalidRange(
-                SELECTOR_MANIFEST_TOO_LARGE
-                    .to_string(),
-            ));
+            return Err(ReadToolOutputError::SelectorsOverBudget);
         }
     }
     response.complete = response.results.iter().all(ToolOutputSelectorResult::is_complete);
     if !response_fits_recovery_retry_avoidance_ceiling(&response, token_ceiling) {
-        return Err(ReadToolOutputError::InvalidRange(
-            "selector response exceeds its final recovery ceiling".to_string(),
-        ));
+        return Err(ReadToolOutputError::SelectorsOverBudget);
     }
     Ok(response)
 }

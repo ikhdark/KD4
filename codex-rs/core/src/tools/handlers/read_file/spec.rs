@@ -29,7 +29,7 @@ const READ_FILE_ENCODING_DESCRIPTION: &str =
 const READ_FILE_REVISION_DESCRIPTION: &str =
     "Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. No fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.";
 const READ_FILE_IF_FILE_REVISION_DESCRIPTION: &str =
-    "Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail or non-enclosing literal search) and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.";
+    "Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail or non-enclosing literal search). If the file has changed, changed_since_earlier_pages says so; without this field it compares with the last live page of the path. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.";
 const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str = concat!(
     "Previous source_sha256 (12–64 hex digits): only a hash match and complete selector resolution return unchanged:true without content or retention. ",
     "The same authorized owner reacquires and compares the whole selected representation, not just requested ranges. ",
@@ -52,8 +52,8 @@ const RESUME_FILTER_UNRESOLVED_ONLY_DESCRIPTION: &str =
     "Exclude durable terminal receipts and observed exits; defaults false.";
 
 const MODULE_BROWSE_HELP: &str = concat!(
-    "intent:exact reads only the named path; otherwise symbol, outline and zero-offset searches ",
-    "may read another file for a missing .rs when it resolves to one declared owner. ",
+    "intent:exact reads only the named path; otherwise whole-file, symbol, outline and zero-offset search reads ",
+    "of a missing file read the declared owner of a .rs module, or the only file found with the same name. ",
     "path and resolved_path identify the source; ",
     "requested_path and module_resolution explain the substitution. ",
     "Never use a substituted snapshot as edit or proof input.",
@@ -141,10 +141,9 @@ fn read_file_description() -> String {
             "file_complete can be true only when delivered original-byte ranges cover the whole file; ",
             "retained_artifact_complete stays false. ",
             "An oversized displayable path preview or live line window can return an incomplete UTF-8 prefix. ",
-            "Use range_recovery.arguments with read_file for the exact remaining bytes, or pass if_file_revision with a result continuation or missing_context bytes for other pages. ",
+            "Use range_recovery.arguments with read_file for the exact remaining bytes, or a result continuation or missing_context bytes for other pages. ",
             "An omitted search at the aggregate scan limit has its own continuation; request it separately. ",
-            "With if_file_revision, changed identity/metadata refuses the page. ",
-            "Without it, a file that another process is appending to is read up to its length when the read started, and grown_to_bytes is present. After any other change the read starts over on the new version; if that keeps changing, the read is refused. ",
+            "A file that another process is appending to is read up to its length when the read started, and grown_to_bytes is present. After any other change the read starts over on the new version; if that keeps changing, the read is refused. ",
             "This is not an immutable snapshot. ",
             "Regex, enclosing and structural selectors, host locators and Git revision reads retain the snapshot limit. ",
             file_help!(structure),
@@ -173,8 +172,7 @@ fn read_file_description() -> String {
             "\n\n",
             "{RAW_BYTE_RANGES_OPENING}of any current file size, set top-level encoding:hex or encoding:base64 with explicit zero-based half-open bytes selectors (each selector has kind, start and end). ",
             "This uses read_mode:byte_ranges, returning data_hex or data_base64 and exact canonical_range offsets, never decoded text. ",
-            "Use file_revision as if_file_revision for later raw pages; ",
-            "it is not a content digest or a way to bind a prefix to a text or structured snapshot. ",
+            "file_revision is not a content digest or a way to bind a prefix to a text or structured snapshot. ",
             "These receipts do not have source_sha256. ",
             "A single encoded range covering the entire file also returns readback_sha256 over its original bytes; ",
             "partial ranges do not. ",
@@ -212,7 +210,7 @@ pub(crate) fn eager_read_file_description() -> String {
             "A print without complete or status is a complete selection; file_complete tells a whole file from a part. ",
             file_help!(recovery),
             "For live pages, pass range_recovery.arguments to read_file when provided; ",
-            "otherwise use the returned live continuation as a selector with the same path and file_revision as if_file_revision. ",
+            "otherwise use the returned live continuation as a selector with the same path. ",
             "Text snapshots end at {MAX_FILE_MIB} MiB; larger files take bytes, lines, tail and literal search. ",
             "A missing file can return read_mode:not_found instead of throwing. ",
             "If requested_path differs from path, another file was read in its place: never edit or verify from it. ",

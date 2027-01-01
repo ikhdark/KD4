@@ -310,15 +310,15 @@ fn source_dependencies_from_arguments(
             .and_then(|cwd| cwd.join(path).ok())
             .and_then(|path| path.to_abs_path().ok())
             .map(|path| {
-                // A missing exploratory Rust path may consult declarations
-                // and a sibling crate. Reserve their scope before dispatch;
-                // ordinary reads keep their single-file dependency.
+                // A missing exploratory path may consult Rust declarations, a
+                // sibling crate or the only file with the same name. Reserve
+                // their scope before dispatch; ordinary reads keep their
+                // single-file dependency.
                 if tool_identity == "read_file"
-                    && path.as_path().extension().is_some_and(|ext| ext == "rs")
                     && path.as_path().starts_with(cwd)
                     && ["intent", "if_source_hash", "if_file_revision", "revision", "encoding"].iter()
                         .all(|key| arguments.get(*key).is_none_or(serde_json::Value::is_null))
-                    && arguments.get("selectors").and_then(|v| v.as_array()).is_some_and(|items| {
+                    && arguments.get("selectors").and_then(|v| v.as_array()).is_none_or(|items| {
                         !items.is_empty() && items.iter().all(|item| {
                             match item.get("kind").and_then(|kind| kind.as_str()) {
                                 Some("symbol") => true,

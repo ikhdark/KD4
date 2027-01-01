@@ -14,7 +14,7 @@ fn bytes(range: CanonicalByteRange) -> Selector {
     Selector::Bytes { start: range.start, end: range.end }
 }
 
-const READ_BYTE_CONTINUATION: &str = "Read the byte continuation with if_file_revision for the exact lines.";
+const READ_BYTE_CONTINUATION: &str = "Read the byte continuation for the exact lines.";
 
 fn too_large(selector: &Selector, range: CanonicalByteRange) -> Row {
     let mut row = Row::state(selector.clone(), Status::SelectorTooLarge);
@@ -110,7 +110,7 @@ async fn with_excerpts(reader: &mut Reader<'_>, output: &Value, remaining: usize
 
 fn search_not_scanned() -> String {
     format!(
-        "Search not scanned within the {} MiB aggregate limit. Pass this row's continuation alone to read_file with the returned path and file_revision as if_file_revision.",
+        "Search not scanned within the {} MiB aggregate limit. Pass this row's continuation alone to read_file with the returned path.",
         super::scan::SCAN_BYTES / (1024 * 1024),
     )
 }
@@ -127,11 +127,33 @@ fn refused(selector: &FileSelector, message: &str) -> Value {
 
 const LIVE_BYTE_RANGE_FORM: &str = "byte ranges require start within file and end > start";
 const LIVE_SELECTION_OVER_BUDGET: &str =
-    "Live selection exceeds delivery capacity. Pass range_recovery.arguments to read_file for byte extents; for other omitted rows, pass continuation alone with the returned path and file_revision as if_file_revision. If a search still does not fit alone, page the same query with a smaller max_results.";
+    "Live selection exceeds delivery capacity. Pass range_recovery.arguments to read_file for byte extents; for other omitted rows, pass continuation alone with the returned path. If a search still does not fit alone, page the same query with a smaller max_results.";
 const LIVE_METADATA_OVER_BUDGET: &str = "live selector metadata exceeds delivery capacity; split the batch";
 
 const SELECTOR_NEEDS_SNAPSHOT: &str =
-    "This selector needs a snapshot (at most 8 MiB). Live bytes, lines and tail deliver exact source ranges; ordinary literal search delivers matches without enclosing items. For a large record set, query_structured can supply results for an equivalent query over the same population. These reads do not prove unsupported structure.";
+    "This selector needs a snapshot (at most 8 MiB). A larger file takes bytes, lines, tail, structured and literal search without enclosing items.";
+
+const STRUCTURED_OVER_SCAN: &str = "structured rows are read from files of at most 512 MiB; use query_structured with a filter";
+
+/// The same rows that a snapshot would give, read in one pass.
+async fn structured_rows(reader: &mut Reader<'_>, selector: &Selector, size: u64, budget: usize) -> Result<Value, String> {
+    if size > super::scan::SCAN_BYTES {
+        return Ok(json!(Row { message: Some(STRUCTURED_OVER_SCAN.into()), ..Row::state(selector.clone(), Status::Invalid) }));
+    }
+    let path = reader.path.to_abs_path().map_err(|error| error.to_string())?;
+    let (wanted, token) = (selector.clone(), reader.cancellation_token.clone());
+    let (row, prefix) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path.as_path()).map_err(|error| format!("unable to read rows: {error}"))?;
+        let mut source = super::scan::Hashed::new(std::io::Read::take(file, size));
+        let row = crate::structured::select_cancellable(
+            std::io::BufReader::new(&mut source), wanted, true, Some(&token),
+            |widest| budget.saturating_sub(json!(widest).to_string().len()),
+        );
+        Ok::<_, String>((row, source.finish()))
+    }).await.map_err(|error| error.to_string())??;
+    reader.settle_prefix(size, prefix).await?;
+    Ok(json!(row))
+}
 
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &mut RangeReadOptions<'_>,
@@ -195,6 +217,11 @@ pub(super) async fn select(
                         value
                     }
                 }
+            }
+            FileSelector::Exact(s @ Selector::Structured { .. }) => {
+                let row = structured_rows(reader, s, size, remaining).await?;
+                remaining = remaining.saturating_sub(row.to_string().len());
+                row
             }
             _ if !super::supports_live_text(request) => refused(request,
                 SELECTOR_NEEDS_SNAPSHOT),
@@ -279,7 +306,7 @@ pub(super) async fn select(
             // entire resolved line extent, never its former suffix/match cursor.
             let next = match selector {
                 Selector::Lines { start, end } => index.range(*start, *end, size).map(bytes),
-                Selector::Bytes { .. } | Selector::Search { .. } => Some(selector.clone()),
+                Selector::Bytes { .. } | Selector::Search { .. } | Selector::Structured { .. } => Some(selector.clone()),
                 _ if selectors.len() > 1 => Some(selector.clone()),
                 _ => None,
             };

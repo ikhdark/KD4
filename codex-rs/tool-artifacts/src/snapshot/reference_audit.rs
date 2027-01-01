@@ -119,7 +119,7 @@ pub async fn audit_tool_output_reference(
                     audit["recovery"]["instruction"] = ARTIFACT_NOT_FOUND_HERE.into();
                     (ArtifactAccess::Unavailable, ArtifactAccessReason::NotFoundInCallingThread)
                 }
-                ReadToolOutputError::Io(_) | ReadToolOutputError::InvalidRange(_) | ReadToolOutputError::Corrupt(_) => {
+                ReadToolOutputError::Io(_) | ReadToolOutputError::InvalidRange(_) | ReadToolOutputError::SelectorsOverBudget | ReadToolOutputError::Corrupt(_) => {
                     audit["recovery"]["instruction"] = RESOLVE_ACCESS_FAILURE.into();
                     (ArtifactAccess::Unavailable, ArtifactAccessReason::StorageError)
                 }

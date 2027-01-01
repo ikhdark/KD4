@@ -103,31 +103,20 @@ fn find_literal_search_match(
     None
 }
 
-const ZERO_WIDTH_REGEX: &str = concat!(
-    "zero-width regex matches are unsupported; a consuming pattern does not recover zero-width matches. Evaluate the original query using ",
-    exact_selection_hint!(),
-);
 const MATCH_RECORD_OVER_BUDGET: &str =
     "Match record exceeds this budget; no matches delivered and the search cursor has not advanced.";
 
 fn invalid_regex_message(error: &str) -> String {
     format!(concat!(
-        "invalid or oversized regex: {}. No matches evaluated for this selector. ",
-        "Retry on the same source and start_byte only with an equivalent consuming Rust byte regex (no lookaround or backreferences). ",
-        "When no equivalent supported regex is available, evaluate the original query using ",
+        "invalid or oversized regex: {}. Nothing was searched. ",
+        "This is a Rust byte regex without lookaround and backreferences; without an equivalent one, check the query on ",
         exact_selection_hint!(),
-        ". Use a literal anchor to locate candidates only if it covers every possible match; check the original query against exact source bytes, not line previews.",
+        ".",
     ), error)
 }
 
-fn regex_needs_prefilter() -> String {
-    format!(concat!(
-        "regex search above {} retained bytes requires a bounded literal prefilter on at most {} bytes. ",
-        "Use a literal selector on the same source and start_byte only when it is equivalent to the original query. ",
-        "Otherwise evaluate the original query using ",
-        exact_selection_hint!(),
-        ".",
-    ), ARTIFACT_REGEX_MAX_SEARCH_BYTES, MAX_RAW_OUTPUT_ARTIFACT_BYTES)
+fn regex_over_limit() -> String {
+    format!("a regex searches at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; a literal query has no such limit")
 }
 
 pub(crate) fn search_logical_artifact(
@@ -180,15 +169,15 @@ pub(crate) fn search_logical_artifact(
     let compiled = if regex {
         let invalid_regex = |error: String| invalid_regex_message(&error);
         if snapshot.len() > ARTIFACT_REGEX_MAX_SEARCH_BYTES {
-            if snapshot.len() <= MAX_RAW_OUTPUT_ARTIFACT_BYTES {
-                candidates = match regex_candidates::Candidates::new(&query, case_insensitive) {
-                    Ok(candidates) => candidates,
-                    Err(error) => return invalid_selector_result(selector, invalid_regex(error.to_string())),
-                };
+            if snapshot.len() > MAX_RAW_OUTPUT_ARTIFACT_BYTES {
+                return invalid_selector_result(selector, regex_over_limit());
             }
-            if candidates.is_none() {
-                return invalid_selector_result(selector, regex_needs_prefilter());
-            }
+            // Without a literal that every match holds, the regex itself reads all of it: linear
+            // time, but cancellation waits for the next match.
+            candidates = match regex_candidates::Candidates::new(&query, case_insensitive) {
+                Ok(candidates) => candidates,
+                Err(error) => return invalid_selector_result(selector, invalid_regex(error.to_string())),
+            };
         }
         match regex::bytes::RegexBuilder::new(&query)
             .unicode(false)
@@ -273,9 +262,13 @@ pub(crate) fn search_logical_artifact(
             );
             found.map(|offset| (cursor + offset, cursor + offset + query_bytes.len()))
         };
-        let Some((relative_match_start, relative_match_end)) = found else { break };
+        let Some((relative_match_start, mut relative_match_end)) = found else { break };
+        // A match without width, such as `(?m)^$`, is shown as the byte at its position.
         if relative_match_start == relative_match_end {
-            return invalid_selector_result(selector, ZERO_WIDTH_REGEX);
+            if relative_match_start >= search_bytes.len() {
+                break;
+            }
+            relative_match_end += 1;
         }
         cursor = relative_match_end;
         let match_start = search_offset.saturating_add(relative_match_start);

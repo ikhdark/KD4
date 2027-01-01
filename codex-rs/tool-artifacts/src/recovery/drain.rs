@@ -39,9 +39,7 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
         let smaller =
             token_ceiling.saturating_mul(serialized_bytes) / envelope_bytes.max(1);
         if smaller >= token_ceiling || smaller < 256 {
-            return Err(ReadToolOutputError::InvalidRange(
-                "recovery metadata exceeds the serialized payload budget".to_string(),
-            ));
+            return Err(ReadToolOutputError::SelectorsOverBudget);
         }
         token_ceiling = smaller;
     }
@@ -163,9 +161,6 @@ fn envelope_bytes(
         .and_then(|value| serialized_len(&value))
         .map_err(|error| ReadToolOutputError::Io(error.to_string()))
 }
-
-const RECOVERY_METADATA_OVER_BUDGET: &str =
-    "Recovery metadata exceeds the output budget. Split the failed read_tool_output call's selectors into smaller batches; keep its artifact_id and source_thread_id and do not rerun the producer.";
 
 async fn drain_recovery_snapshot_with_source_budget(
     snapshot: &std::sync::Arc<ToolOutputSnapshot>,
@@ -369,10 +364,7 @@ async fn drain_recovery_snapshot_with_source_budget(
             return Ok((result, bytes));
         }
         if result.continuation_stop.as_mut().and_then(|stop| stop.page_selectors.pop()).is_none() {
-            return Err(ReadToolOutputError::InvalidRange(
-                RECOVERY_METADATA_OVER_BUDGET
-                    .to_string(),
-            ));
+            return Err(ReadToolOutputError::SelectorsOverBudget);
         }
     }
 }

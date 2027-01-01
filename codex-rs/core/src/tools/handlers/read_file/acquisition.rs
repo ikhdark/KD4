@@ -41,6 +41,14 @@ pub(super) enum EnvironmentFileRead {
     Ranges(JsonToolOutput),
 }
 
+/// Why another file than the named one, which does not exist, was read.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum Substitution {
+    RustModule(codex_command_analysis::command_search::RustModuleResolution),
+    SameName { only_file_found_with_this_name: bool },
+}
+
 /// Where the bytes of one read came from and how they were reached.
 pub(super) struct ReadOrigin {
     pub(super) resolved_path: String,
@@ -48,7 +56,7 @@ pub(super) struct ReadOrigin {
     pub(super) canonical_uri: String,
     pub(super) git_source: Option<serde_json::Value>,
     pub(super) decoded_source: Option<DecodedSource>,
-    pub(super) module_resolution: Option<codex_command_analysis::command_search::RustModuleResolution>,
+    pub(super) module_resolution: Option<Substitution>,
 }
 
 pub(super) struct AcquiredSource {

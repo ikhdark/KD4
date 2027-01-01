@@ -16,7 +16,7 @@ pub(crate) use output::read_tool_output_output_schema;
 pub(crate) use crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME;
 
 const READ_TOOL_OUTPUT_ARTIFACT_ID_DESCRIPTION: &str =
-    "Opaque UUID retained by this thread, or by the verified descendant named by source_thread_id. On indexed command logs append :stdout or :stderr for that pipe alone. Keep the suffix on continuations. Unsuffixed command UUIDs select mixed bytes.";
+    "UUID retained by this thread, or by the verified descendant named by source_thread_id, or the call_id of a call of this thread. On indexed command logs append :stdout or :stderr for that pipe alone. Unsuffixed command UUIDs select mixed bytes.";
 const READ_TOOL_OUTPUT_SELECTORS_DESCRIPTION: &str =
     "Snapshot selections are normalized in canonical order; duplicates and overlapping or adjacent same-kind ranges may merge within limits.";
 const READ_TOOL_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION: &str =

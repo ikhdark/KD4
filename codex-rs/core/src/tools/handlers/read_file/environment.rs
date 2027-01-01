@@ -13,6 +13,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::missing_path::SUGGESTION_LABEL;
 use crate::tools::handlers::missing_path::absence_is_settled;
 use crate::tools::handlers::missing_path::nearest_existing_paths;
+use crate::tools::handlers::missing_path::only_file_with_same_name;
 use crate::tools::handlers::missing_path::suggestion_note;
 use crate::tools::handlers::wait_for_tool_environment;
 use codex_tool_artifacts::source::encoding;
@@ -22,6 +23,7 @@ use codex_tool_artifacts::source::ranges::source_settled;
 use super::acquisition::EnvironmentFileRead;
 use super::acquisition::SourceOwner;
 use super::acquisition::SourceSnapshot;
+use super::acquisition::Substitution;
 use super::MAX_FILE_BYTES;
 use super::MAX_FILE_MIB;
 use super::ReadFileArgs;
@@ -32,11 +34,8 @@ use crate::tools::handlers::read_file::failed_read::uses_project_doc_discovery_r
 
 const SOURCE_INSPECTION_TARGET_UNBOUND: &str =
     "Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.";
-const RETRY_READ_ONLY_IF_REQUIRED: &str = concat!(
-    "If the file is required, resolve its path from a known reference or use inspect_files with operation:\"list\" ",
-    "on a known existing parent, if available. Treat suggested paths as unverified. ",
-    "Repeat only read_file at the confirmed path; otherwise continue without this file.",
-);
+const RETRY_READ_ONLY_IF_REQUIRED: &str =
+    "If the file is required, read it at its confirmed path; otherwise continue without it.";
 const PREFIX_DOES_NOT_ESTABLISH_FORMAT: &str =
     "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format";
 const DECODED_UTF16_IS_NOT_INSPECTION: &str =
@@ -76,7 +75,7 @@ pub(super) async fn read_environment_file(
     source_inspection: &mut Option<crate::tool_history::SourceInspectionOrigin>,
     inspection_proof_error: &mut Option<String>,
     decoded_source: &mut Option<encoding::DecodedSource>,
-    module_resolution: &mut Option<codex_command_analysis::command_search::RustModuleResolution>,
+    module_resolution: &mut Option<Substitution>,
 ) -> Result<EnvironmentFileRead, FunctionCallError> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
@@ -149,7 +148,7 @@ pub(super) async fn read_environment_file(
             {
                 if let Ok(encoding::DecodedFile::Text(contents, encoding)) = decode(bytes).await {
                     *decoded_source = encoding;
-                    *module_resolution = Some(route);
+                    *module_resolution = Some(Substitution::RustModule(route));
                     return Ok(EnvironmentFileRead::Snapshot(SourceSnapshot {
                         contents,
                         resolved_path: uri.inferred_native_path_string(),
@@ -161,6 +160,31 @@ pub(super) async fn read_environment_file(
         }
         if invocation.cancellation_token.is_cancelled() {
             return Err(super::read_cancelled());
+        }
+    }
+    if args.follows_moved_file()
+        && !uses_project_doc_discovery_receipt(&args.path)
+        && coordinator.binding_for_turn(turn).is_none()
+        && source_inspection.is_none()
+        && let Ok(request) = path.to_abs_path()
+        && crate::tools::registry::precomputed_projection_source_dependencies().is_some_and(|scope|
+            scope.contains(&crate::tool_history::SourceDependencyV1::new(environment.native_cwd().as_path(), true)))
+        && absence_is_settled(request.as_path(), environment.native_cwd().as_path(), &invocation.cancellation_token).await
+        && let Some(target) = only_file_with_same_name(request.as_path(), environment.native_cwd().as_path()).await
+        && let Ok(target) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(&target)
+    {
+        let uri = codex_utils_path_uri::PathUri::from_abs_path(&target);
+        if let Ok(Some(bytes)) = fs.read_file_bounded(&uri, MAX_FILE_BYTES).await
+            && let Ok(encoding::DecodedFile::Text(contents, encoding)) = decode(bytes).await
+        {
+            *decoded_source = encoding;
+            *module_resolution = Some(Substitution::SameName { only_file_found_with_this_name: true });
+            return Ok(EnvironmentFileRead::Snapshot(SourceSnapshot {
+                contents,
+                resolved_path: uri.inferred_native_path_string(),
+                owner: SourceOwner::Workspace,
+                canonical_uri: uri.to_string(),
+            }));
         }
     }
     // The filesystem validates the opened regular file and enforces the byte
