@@ -3,6 +3,7 @@ use super::MAX_REMOTE_PLUGIN_LIST_BYTES;
 use super::MAX_REMOTE_PLUGIN_LIST_PAGES;
 use super::OAI_PRODUCT_SKU_HEADER;
 use super::REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT;
+use super::directory_wire::ReadableRecords;
 use super::REMOTE_PLUGIN_CATALOG_TIMEOUT;
 use super::REMOTE_PLUGIN_LIST_PAGE_LIMIT;
 use super::REMOTE_PLUGIN_LIST_TIMEOUT;
@@ -108,6 +109,7 @@ where
             plugins.extend(
                 response
                     .plugins
+                    .records
                     .into_iter()
                     .filter(|plugin| seen_plugin_ids.insert(plugin.id.clone())),
             );
@@ -133,7 +135,7 @@ pub(super) async fn fetch_installed_plugins_for_scope_with_download_url(
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
     scope: RemotePluginScope,
-) -> Result<Vec<RemotePluginInstalledItem>, RemotePluginCatalogError> {
+) -> Result<ReadableRecords<RemotePluginInstalledItem>, RemotePluginCatalogError> {
     fetch_installed_plugins_for_scope_with_download_url_with_client(
         &config.http_clients,
         config,
@@ -154,6 +156,7 @@ pub(super) async fn fetch_installed_plugins_for_scope_with_client(
         client, config, auth, scope, /*include_download_urls*/ false,
     )
     .await
+    .map(|plugins| plugins.records)
 }
 
 async fn fetch_installed_plugins_for_scope_with_download_url_with_client(
@@ -162,8 +165,8 @@ async fn fetch_installed_plugins_for_scope_with_download_url_with_client(
     auth: &CodexAuth,
     scope: RemotePluginScope,
     include_download_urls: bool,
-) -> Result<Vec<RemotePluginInstalledItem>, RemotePluginCatalogError> {
-    let mut plugins = Vec::new();
+) -> Result<ReadableRecords<RemotePluginInstalledItem>, RemotePluginCatalogError> {
+    let mut plugins = ReadableRecords { records: Vec::new(), unreadable: 0 };
     let _ = scan_installed_plugin_pages(
         client,
         config,
@@ -171,7 +174,8 @@ async fn fetch_installed_plugins_for_scope_with_download_url_with_client(
         scope,
         include_download_urls,
         |page| {
-            plugins.extend(page);
+            plugins.records.extend(page.records);
+            plugins.unreadable += page.unreadable;
             ControlFlow::<()>::Continue(())
         },
     )
@@ -185,7 +189,7 @@ pub(super) async fn scan_installed_plugin_pages<T>(
     auth: &CodexAuth,
     scope: RemotePluginScope,
     include_download_urls: bool,
-    mut visit_page: impl FnMut(Vec<RemotePluginInstalledItem>) -> ControlFlow<T>,
+    mut visit_page: impl FnMut(ReadableRecords<RemotePluginInstalledItem>) -> ControlFlow<T>,
 ) -> Result<Option<T>, RemotePluginCatalogError> {
     let deadline = tokio::time::Instant::now() + REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT;
     let result = tokio::time::timeout_at(deadline, async {
@@ -215,9 +219,12 @@ pub(super) async fn scan_installed_plugin_pages<T>(
             }
             remaining_bytes -= page_bytes;
             // Match the directory pager's first-record policy across all consumers.
-            let page = response.plugins.into_iter()
-                .filter(|plugin| seen_plugin_ids.insert(plugin.plugin.id.clone()))
-                .collect();
+            let page = ReadableRecords {
+                records: response.plugins.records.into_iter()
+                    .filter(|plugin| seen_plugin_ids.insert(plugin.plugin.id.clone()))
+                    .collect(),
+                unreadable: response.plugins.unreadable,
+            };
             if tokio::time::Instant::now() >= deadline {
                 return Err(RemotePluginCatalogError::InventoryTimeout);
             }

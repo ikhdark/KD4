@@ -65,6 +65,7 @@ pub(crate) use installed_seed::remote_installed_plugins_seed_path;
 pub(crate) use installed_seed::write_remote_installed_plugins_seed;
 
 pub use remote_installed_plugin_sync::RemotePluginCacheMutationGuard;
+pub(crate) use remote_installed_plugin_sync::SyncListeners;
 pub(crate) use remote_installed_plugin_sync::invalidate_remote_installed_plugin_bundle_sync;
 pub use remote_installed_plugin_sync::mark_remote_plugin_cache_mutation_in_flight;
 pub(crate) use remote_installed_plugin_sync::maybe_start_remote_installed_plugin_bundle_sync;

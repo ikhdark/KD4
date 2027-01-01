@@ -184,15 +184,40 @@ pub(super) struct RemotePluginInstalledItem {
     pub(super) enabled: bool,
 }
 
+/// The records of a page that this build can read. One malformed record does not
+/// hide the others; `unreadable` keeps a caller from taking the page for complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReadableRecords<T> {
+    pub(super) records: Vec<T>,
+    pub(super) unreadable: usize,
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for ReadableRecords<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut page = Self { records: Vec::new(), unreadable: 0 };
+        for record in Vec::<JsonValue>::deserialize(deserializer)? {
+            let id = record.get("id").and_then(JsonValue::as_str).unwrap_or_default().to_owned();
+            match serde_json::from_value(record) {
+                Ok(record) => page.records.push(record),
+                Err(err) => {
+                    tracing::warn!(remote_plugin_id = id, error = %err, "skipping an unreadable remote plugin record");
+                    page.unreadable += 1;
+                }
+            }
+        }
+        Ok(page)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginListResponse {
-    pub(super) plugins: Vec<RemotePluginDirectoryItem>,
+    pub(super) plugins: ReadableRecords<RemotePluginDirectoryItem>,
     pub(super) pagination: RemotePluginPagination,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct RemotePluginInstalledResponse {
-    pub(super) plugins: Vec<RemotePluginInstalledItem>,
+    pub(super) plugins: ReadableRecords<RemotePluginInstalledItem>,
     pub(super) pagination: RemotePluginPagination,
 }
 

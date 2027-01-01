@@ -19,7 +19,7 @@ use super::super::RemotePluginScope;
 use super::super::RemotePluginServiceConfig;
 use super::super::ensure_chatgpt_auth;
 use super::super::fetch_installed_plugins_for_scope_with_download_url;
-use super::super::remote_installed_plugin_to_cache_entry;
+use super::super::installed_inventory::readable_cache_entry;
 use crate::store::PluginStore;
 use crate::store::PluginStoreError;
 use crate::store::is_reserved_plugin_cache_entry;
@@ -115,13 +115,16 @@ async fn sync_remote_installed_plugin_bundles_inner(
 ) -> Result<(), RemoteInstalledPluginBundleSyncError> {
     let auth = ensure_chatgpt_auth(auth)?;
     let fetch = |scope| async move {
-        let items =
+        let inventory =
             fetch_installed_plugins_for_scope_with_download_url(config, auth, scope).await?;
-        let projected = items
-            .iter()
-            .map(remote_installed_plugin_to_cache_entry)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, RemotePluginCatalogError>((items, projected))
+        let received = inventory.records.len() + inventory.unreadable;
+        let plugins = inventory
+            .records
+            .into_iter()
+            .filter_map(|item| readable_cache_entry(&item).map(|projected| (item, projected)))
+            .collect::<Vec<_>>();
+        let complete = plugins.len() == received;
+        Ok::<_, RemotePluginCatalogError>((plugins, complete))
     };
     let (global, workspace, user) = tokio::join!(
         fetch(RemotePluginScope::Global),
@@ -130,6 +133,7 @@ async fn sync_remote_installed_plugin_bundles_inner(
     );
 
     let mut scope_failure = None;
+    let mut every_record_read = true;
     let mut installed_snapshot = Vec::new();
     let mut installed_names = BTreeMap::<String, BTreeSet<String>>::new();
     let mut candidates = BTreeMap::<String, Vec<BundleCandidate>>::new();
@@ -138,7 +142,7 @@ async fn sync_remote_installed_plugin_bundles_inner(
         (RemotePluginScope::Workspace, workspace),
         (RemotePluginScope::User, user),
     ] {
-        let (items, projected) = match result {
+        let (plugins, complete) = match result {
             Ok(scope) => scope,
             Err(error) => {
                 warn!(
@@ -149,7 +153,8 @@ async fn sync_remote_installed_plugin_bundles_inner(
                 continue;
             }
         };
-        for (item, projected) in items.into_iter().zip(projected) {
+        every_record_read &= complete;
+        for (item, projected) in plugins {
             let plugin = item.plugin;
             let marketplace = &projected.marketplace_name;
             installed_names
@@ -245,12 +250,10 @@ async fn sync_remote_installed_plugin_bundles_inner(
             break;
         };
         match result {
-            Ok((installed, failed, error)) => {
-                outcome.installed_plugin_ids.extend(installed);
-                outcome.failed_remote_plugin_ids.extend(failed);
-                if install_error.is_none() {
-                    install_error = error;
-                }
+            Ok(install) => {
+                outcome.installed_plugin_ids.extend(install.installed);
+                outcome.failed_remote_plugin_ids.extend(install.failed);
+                outcome.retryable_failure |= install.retryable;
             }
             Err(error) => {
                 install_error.get_or_insert(error);
@@ -264,6 +267,11 @@ async fn sync_remote_installed_plugin_bundles_inner(
         // Partial inventory can authorize installs, never the retirement of
         // any absent name: neither workspace nor user responses are disjoint.
         return Err(error.into());
+    }
+
+    if !every_record_read {
+        // An unreadable record may belong to any cached plugin. Retire none.
+        return Ok(());
     }
 
     let (removed, result) = tokio::task::spawn_blocking(move || {
@@ -305,16 +313,21 @@ fn record_identity_failure(
     failed.push(candidate.plugin.id.clone());
 }
 
+#[derive(Default)]
+struct BundleInstall {
+    installed: Option<String>,
+    failed: Option<String>,
+    retryable: bool,
+}
+
 async fn install_bundle_group(
     store: PluginStore,
     config: RemotePluginServiceConfig,
     registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
     candidate: BundleCandidate,
-) -> (Vec<String>, Vec<String>, Option<tokio::task::JoinError>) {
-    let mut installed = Vec::new();
-    let mut failed = Vec::new();
+) -> BundleInstall {
     if !registration.is_current() {
-        return (installed, failed, None);
+        return BundleInstall::default();
     }
     let plugin = &candidate.plugin;
     let marketplace = candidate.local_id.marketplace_name();
@@ -333,8 +346,7 @@ async fn install_bundle_group(
                 remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
                 "skipping remote installed plugin bundle download"
             );
-            failed.push(plugin.id.clone());
-            return (installed, failed, None);
+            return BundleInstall { failed: Some(plugin.id.clone()), ..Default::default() };
         }
     };
     let mutation = acquire_remote_plugin_cache_mutation(
@@ -351,17 +363,23 @@ async fn install_bundle_group(
     )
     .await
     {
-        Ok(result) => installed.push(result.plugin_id.as_key()),
+        Ok(result) => BundleInstall {
+            installed: Some(result.plugin_id.as_key()),
+            ..Default::default()
+        },
         Err(error) => {
             warn!(
                 target: "codex_core_plugins::remote::remote_installed_plugin_sync",
                 remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
                 "failed to download remote installed plugin bundle"
             );
-            failed.push(plugin.id.clone());
+            BundleInstall {
+                failed: Some(plugin.id.clone()),
+                retryable: error.is_retryable(),
+                ..Default::default()
+            }
         }
     }
-    (installed, failed, None)
 }
 
 fn retire_stale_remote_plugin_caches(

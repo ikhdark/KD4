@@ -93,7 +93,7 @@ async fn build_remote_plugin_detail(
         auth,
         scope,
         /*include_download_urls*/ false,
-        |plugins| match plugins.into_iter().find(|plugin| plugin.plugin.id == plugin_id) {
+        |plugins| match plugins.records.into_iter().find(|plugin| plugin.plugin.id == plugin_id) {
             Some(plugin) => ControlFlow::Break(plugin),
             None => ControlFlow::Continue(()),
         },

@@ -150,6 +150,18 @@ impl RemotePluginBundleInstallError {
         Self::Io { context, source }
     }
 
+    /// Whether another download with a newly signed address may succeed.
+    pub(crate) fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::DownloadRequest { .. }
+                | Self::DownloadStatus { .. }
+                | Self::DownloadBody { .. }
+                | Self::Io { .. }
+                | Self::Store(PluginStoreError::Io { .. })
+        )
+    }
+
     pub fn sub_error_type(&self) -> Option<String> {
         match self {
             Self::Io { context, .. } => Some(error_context_sub_error_type(context)),
