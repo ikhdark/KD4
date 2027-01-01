@@ -207,7 +207,7 @@ pub(super) async fn flush(
         return;
     }
     let result = state_db
-        .insert_logs_deferred_retention(buffer.as_slice())
+        .insert_logs_deferred_retention(buffer)
         .await;
     // Logging remains best-effort; replay after an ambiguous commit could
     // duplicate entries. Retain capacity and surface failure to explicit flush.

@@ -16,6 +16,7 @@ use crate::{
     Error, EventHandler, RecursiveMode, Result, WatchedPath, Watcher, WindowsPathSeparatorStyle,
 };
 use crate::{WatcherKind, event::*};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -696,14 +697,21 @@ struct NotificationHeader<'a> {
 
 impl NotificationHeader<'_> {
     fn into_notification(self) -> Notification {
-        let name: Vec<u16> = self
-            .name_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
+        // SAFETY: Every u16 bit pattern is valid. align_to exposes only aligned words.
+        // Borrow them only until from_wide owns the name, before the read is rearmed.
+        let name = match unsafe { self.name_bytes.align_to::<u16>() } {
+            ([], words, []) if cfg!(target_endian = "little") => Cow::Borrowed(words),
+            // Keep accepting records at odd byte offsets.
+            _ => Cow::Owned(
+                self.name_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect(),
+            ),
+        };
         Notification {
             action: self.action,
             attributes: self.attributes,

@@ -920,8 +920,8 @@ impl HiArgs {
 
     /// Returns the file type matcher that was built.
     ///
-    /// The matcher includes both the default rules and any rules added by the
-    /// user for this specific invocation.
+    /// Default definitions are loaded only for type flags or `--type-list`.
+    /// Otherwise the matcher is empty and imposes no file type restrictions.
     pub(crate) fn types(&self) -> &ignore::types::Types {
         &self.types
     }
@@ -1404,6 +1404,9 @@ impl BinaryDetection {
 
 /// Builds the file type matcher from low level arguments.
 fn types(low: &LowArgs) -> anyhow::Result<ignore::types::Types> {
+    if low.type_changes.is_empty() && !matches!(low.mode, Mode::Types) {
+        return Ok(ignore::types::Types::empty());
+    }
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     for tychange in low.type_changes.iter() {

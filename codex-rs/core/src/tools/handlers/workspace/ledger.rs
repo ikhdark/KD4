@@ -14,7 +14,9 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
+use sqlx::ConnectOptions;
 use sqlx::Row;
+use sqlx::SqliteConnection;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqliteJournalMode;
@@ -75,7 +77,7 @@ pub(super) const IN_PROGRESS: Duration = Duration::from_secs(15 * 60);
 // Older builds stored the whole texts of a file before its stamp and endpoint, up to tens of
 // megabytes a row, and SQLite reads through them to reach either. No row below the newest edit that
 // is an hour too old is asked for its stamp. The hour keeps edits from before a clock was set back.
-async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
+async fn activity(db: &mut SqliteConnection, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
     let mut events = Vec::new();
     for r in sqlx::query("SELECT owner,parent,turn,pre,post FROM mutations WHERE path=? AND owner<>? AND stamp>=unixepoch()-? AND seq>max(coalesce((SELECT max(seq) FROM mutations WHERE path=? AND owner=?),0),coalesce((SELECT seq FROM mutations WHERE stamp<unixepoch()-4500 ORDER BY seq DESC LIMIT 1),0)) ORDER BY seq DESC LIMIT 8")
         .bind(path).bind(owner).bind(IN_PROGRESS.as_secs().cast_signed()).bind(path).bind(owner).fetch_all(db).await?{
@@ -85,22 +87,21 @@ async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<
     Ok(events)
 }
 
-async fn reader(home: &Path) -> Option<SqlitePool> {
-    if !tokio::fs::try_exists(location(home)).await.ok()? {
+async fn reader(home: &Path) -> Option<SqliteConnection> {
+    let path = location(home);
+    if !tokio::fs::try_exists(&path).await.ok()? {
         return None;
     }
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(location(home))
-                .read_only(true)
-                // `left_by` stops early. Do not read rows ahead of it.
-                .row_buffer_size(1)
-                .busy_timeout(Duration::from_millis(50)),
-        )
-        .await
-        .ok()
+    // One lookup owns this connection. Don't start a pool and its maintenance tasks.
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        // `left_by` stops early. Do not read rows ahead of it.
+        .row_buffer_size(1)
+        .busy_timeout(Duration::from_millis(50));
+    let deadline = tokio::time::Instant::now() + SqlitePoolOptions::new().get_acquire_timeout();
+    let connection = tokio::time::timeout_at(deadline, options.connect()).await.ok()?.ok()?;
+    (tokio::time::Instant::now() < deadline).then_some(connection)
 }
 
 /// The newest recorded edit, so that later ones can be told apart. `None` if the
@@ -109,7 +110,7 @@ pub(crate) async fn position(home: &Path) -> Option<i64> {
     if !tokio::fs::try_exists(location(home)).await.ok()? {
         return Some(0);
     }
-    sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM mutations").fetch_one(&reader(home).await?).await.ok()
+    sqlx::query_scalar("SELECT coalesce(max(seq),0) FROM mutations").fetch_one(&mut reader(home).await?).await.ok()
 }
 
 /// One published change of one file, by any session of this KD4 home.
@@ -139,12 +140,12 @@ pub(crate) async fn edits_after(home: &Path, position: i64) -> Option<Vec<Edit>>
         // Nothing was ever recorded, unless a position says that the record has been lost.
         return (position == 0).then(Vec::new);
     }
-    let db = reader(home).await?;
+    let mut db = reader(home).await?;
     let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, Option<String>, Option<String>)>(
         "SELECT seq,path,endpoint,owner,parent,pre,post FROM mutations WHERE seq>? AND endpoint IS NOT NULL ORDER BY seq",
     )
     .bind(position)
-    .fetch_all(&db)
+    .fetch_all(&mut db)
     .await
     .ok()?;
     Some(rows.into_iter().filter_map(|(seq, key, endpoint, owner, parent, before, after)| {
@@ -163,7 +164,7 @@ pub(super) async fn before_own_edits(home: &Path, thread: &str) -> Option<i64> {
     .bind(RECENT)
     .bind(thread)
     .bind(thread)
-    .fetch_one(&reader(home).await?)
+    .fetch_one(&mut reader(home).await?)
     .await
     .ok()?
 }
@@ -188,12 +189,12 @@ pub(super) async fn recent(home: &Path, since: SystemTime) -> Option<Vec<Recent>
         return Some(Vec::new());
     }
     let since = since.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs().cast_signed();
-    let db = reader(home).await?;
+    let mut db = reader(home).await?;
     // Times have no index. Edits are recorded in their order, so stop at the first older one.
     let mut rows = sqlx::query_as::<_, (String, Option<String>, String, Option<String>, Content, i64)>(
         "SELECT path,endpoint,owner,parent,post,stamp FROM mutations ORDER BY seq DESC",
     )
-    .fetch(&db);
+    .fetch(&mut db);
     let mut edits = Vec::new();
     while let Some((key, endpoint, owner, parent, content, stamp)) = rows.try_next().await.ok()? {
         if stamp < since {
@@ -261,7 +262,7 @@ fn time(stamp: i64) -> SystemTime {
 /// Agents name the thread of their session, `root`, as their parent. `stored_at` is the second in which
 /// the state was stored, and edits after that say nothing about it. Without it the state is the one on
 /// disk: if the newest edit did not leave that, nobody recorded who did.
-async fn left_by(db: &SqlitePool, root: &str, state: &State, stored_at: Option<i64>) -> sqlx::Result<LeftBy> {
+async fn left_by(db: &mut SqliteConnection, root: &str, state: &State, stored_at: Option<i64>) -> sqlx::Result<LeftBy> {
     let mut rows = sqlx::query_as::<_, (String, Option<String>, Content, Content, i64, Option<String>)>(
         "SELECT owner,parent,pre,post,stamp,endpoint FROM mutations WHERE path=? ORDER BY seq DESC LIMIT ?",
     )
@@ -307,10 +308,10 @@ async fn all_left_by(home: &Path, root: &str, files: Vec<State>, stored_at: Opti
         return Vec::new();
     }
     let find = async {
-        let Some(db) = reader(home).await else { return Vec::new() };
+        let Some(mut db) = reader(home).await else { return Vec::new() };
         let mut found = Vec::new();
         for state in files {
-            let by = left_by(&db, root, &state, stored_at).await;
+            let by = left_by(&mut db, root, &state, stored_at).await;
             found.extend(by.ok().map(|by| (state.path, by)));
         }
         found
@@ -355,8 +356,8 @@ pub(crate) async fn changed_later_by_others(
 }
 
 pub(in crate::tools::handlers) async fn read_activity(home: &Path, path: &Path, owner: &str) -> Option<Value> {
-    let db = reader(home).await?;
-    let rows = activity(&db, &key(path), owner).await.ok()?;
+    let mut db = reader(home).await?;
+    let rows = activity(&mut db, &key(path), owner).await.ok()?;
     (!rows.is_empty()).then(|| json!(rows))
 }
 

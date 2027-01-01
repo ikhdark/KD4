@@ -442,7 +442,7 @@ where
         }
         (Some(total), None) => total_timeout(body, total).map_err(box_err).boxed(),
         (None, Some(read)) => with_read_timeout(body, read).map_err(box_err).boxed(),
-        (None, None) => body.map_err(box_err).boxed(),
+        (None, None) => boxed(body),
     }
 }
 

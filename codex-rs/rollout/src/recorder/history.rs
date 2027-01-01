@@ -295,7 +295,7 @@ impl RolloutRecorder {
         }
         let emit_observation = codex_protocol::timing::observations::prepare_runtime_async_lane();
         // Source evidence belongs to the read, not to the optional timing journal.
-        reader.capture_source_revision(false);
+        reader.capture_source_revision();
         let mut first_gap = None;
         let mut unresolved_payloads = 0usize;
         if capture_payload_versions {

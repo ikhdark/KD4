@@ -171,7 +171,7 @@ impl Query {
                     }
                 };
                 framing.clear_record();
-                let loc = json!({"source":name,"line":first,"byte_start":begin,"byte_end":end});
+                let locator = || json!({"source":name,"line":first,"byte_start":begin,"byte_end":end});
                 let row = match parsed {
                     Ok(v) => v,
                     Err(e) => {
@@ -180,8 +180,8 @@ impl Query {
                         }
                         totals.malformed += 1;
                         match self.malformed_rows.unwrap_or(MalformedRows::Error){
-                        MalformedRows::Error=>return Err(format!("{loc}: {e}")),
-                        MalformedRows::Report if errors.len()<32=>errors.push(json!({"locator":loc,"error":e.chars().take(200).collect::<String>()})),
+                        MalformedRows::Error=>return Err(format!("{}: {e}", locator())),
+                        MalformedRows::Report if errors.len()<32=>errors.push(json!({"locator":locator(),"error":e.chars().take(200).collect::<String>()})),
                         _=>{}
                     }
                         continue;
@@ -197,10 +197,14 @@ impl Query {
                     totals.matched += 1;
                     groups.add(by, &fields)?;
                 }
-                let event = json!({"locator":loc,"fields":fields});
+                // Rows left out still had to satisfy the projection and group limits above.
+                let top_k = self.top_k.as_ref().filter(|_| prior.is_none());
+                if top_k.is_none() && page.is_closed(limit) {
+                    continue;
+                }
+                let event = json!({"locator":locator(),"fields":fields});
                 page.offer(position, &event, limit)?;
-                if prior.is_none()
-                    && let Some(t) = &self.top_k
+                if let Some(t) = top_k
                     && let Some(x) = finite_number(&event["fields"][&t.field])
                 {
                     top.offer(t.k, x, event)?;

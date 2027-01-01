@@ -87,7 +87,7 @@ impl RmcpClient {
         self.run_service_operation_with_timing(ServiceOperation::ListPage(M::VALUE), timeout, move |service, tracker| {
             let request = request(RequestOptionalParam {
                 method: M::default(),
-                params: params.clone(),
+                params,
                 extensions: Extensions::default(),
             });
             async move {
@@ -161,11 +161,10 @@ impl RmcpClient {
 
     pub async fn read_resource(
         &self,
-        params: ReadResourceRequestParams,
+        mut params: ReadResourceRequestParams,
         timeout: Option<Duration>,
     ) -> Result<ReadResourceResult> {
         self.run_service_operation(ServiceOperation::ReadResource, timeout, move |service, tracker| {
-            let mut params = params.clone();
             async move {
                 let mut state_only_rounds = 0;
                 for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
@@ -243,8 +242,6 @@ impl RmcpClient {
                 ServiceOperation::CallTool,
                 active_timeout,
                 move |service, tracker| {
-                    let mut rmcp_params = rmcp_params.clone();
-                    let meta = meta.clone();
                     async move {
                         let _wall_guard =
                             observation.wall_timed_out.map(|expired| WallTimeoutGuard {

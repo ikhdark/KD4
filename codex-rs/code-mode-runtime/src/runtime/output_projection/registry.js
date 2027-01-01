@@ -14,13 +14,14 @@
     typeof item === 'bigint' ? {$bigint: item.toString()} : item;
   const toBigInt = BigInt;
   const isSafeInteger = Number.isSafeInteger;
-  // Unsafe integer JSON lexemes require at least 16 decimal digits. A cheap
-  // conservative scan lets ordinary tool packets use native parsing without
-  // visiting every property in a reviver. Digits inside strings only cause a
-  // false positive and retain the exact-integer path.
-  const possibleUnsafeInteger = RegExp.prototype.exec.bind(/[0-9]{16}/);
+  // Check JSON value boundaries only after the cheap digit scan: long
+  // runs in hashes or source text rarely need a whole-packet reviver.
+  // A token-like substring inside a string still takes the exact path.
+  const longDigits = RegExp.prototype.exec.bind(/[0-9]{16}/);
+  const possibleUnsafeInteger = RegExp.prototype.exec.bind(/(?:^|[[:,\s])-?[0-9]{16,}(?:$|[\s,\]}])/);
   const integerLexeme = RegExp.prototype.exec.bind(/^-?[0-9]+$/);
-  const parseExact = value => possibleUnsafeInteger(value) === null ? parse(value) :
+  const parseExact = value =>
+    longDigits(value) === null || possibleUnsafeInteger(value) === null ? parse(value) :
     parse(value, (_key, item, context) =>
       typeof item === 'number' && !isSafeInteger(item) &&
       integerLexeme(context.source) !== null ? toBigInt(context.source) : item);

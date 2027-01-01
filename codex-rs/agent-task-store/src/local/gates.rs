@@ -217,12 +217,12 @@ pub(super) async fn load_gates_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Vec<AgentGate>> {
-    sqlx::query_scalar::<_, String>("SELECT body_json FROM gates WHERE assignment_id = ? ORDER BY kind")
+    sqlx::query("SELECT body_json FROM gates WHERE assignment_id = ? ORDER BY kind")
         .bind(assignment_id.to_string())
         .fetch_all(&mut **transaction)
         .await?
         .into_iter()
-        .map(|body| decode(&body))
+        .map(super::persisted_values::decode_body)
         .collect()
 }
 

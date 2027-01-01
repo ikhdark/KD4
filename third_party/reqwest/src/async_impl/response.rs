@@ -31,12 +31,16 @@ pub struct Response {
 }
 
 impl Response {
-    pub(super) fn new(
-        res: hyper::Response<ResponseBody>,
+    pub(super) fn new<B>(
+        res: hyper::Response<B>,
         url: Url,
         total_timeout: Option<Pin<Box<Sleep>>>,
         read_timeout: Option<Duration>,
-    ) -> Response {
+    ) -> Response
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + Sync + 'static,
+        B::Error: Into<crate::error::BoxError>,
+    {
         let (parts, body) = res.into_parts();
         let res = hyper::Response::from_parts(
             parts,

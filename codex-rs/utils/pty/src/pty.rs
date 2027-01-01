@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -109,15 +110,15 @@ fn retain_console_for_descendants(
     capture: tokio::task::AbortHandle,
 ) {
     let runtime = tokio::runtime::Handle::current();
-    let cutoff = std::time::Instant::now() + crate::process::RELEASED_OUTPUT_DRAIN_TIMEOUT;
+    let cutoff = Instant::now() + crate::process::RELEASED_OUTPUT_DRAIN_TIMEOUT;
     let mut terminal = Some(terminal);
     let mut capture_cut = false;
 
     // Each step is finite, including when the dedicated drain thread cannot
     // start and the shared late-cleanup owner must keep the console alive.
-    let mut next_job_check = std::time::Instant::now();
-    let step = move || -> std::io::Result<()> {
-        let now = std::time::Instant::now();
+    let mut next_job_check = Instant::now();
+    let step = move || {
+        let now = Instant::now();
         let mut job_empty = false;
         if now >= next_job_check {
             // Keep draining and honor the capture cutoff when Job accounting
@@ -131,25 +132,25 @@ fn retain_console_for_descendants(
                 // reconciliation queue or under an output task's lock.
                 runtime.spawn_blocking(move || drop(terminal));
             }
-            return Ok(());
+            return None;
         }
         if !capture_cut && now >= cutoff {
             capture.abort();
             capture_cut = true;
         }
-        Err(std::io::ErrorKind::WouldBlock.into())
+        Some(if capture_cut { next_job_check } else { next_job_check.min(cutoff) })
     };
 
     // The continuation must outlive both ProcessHandle drop and its runtime.
-    let step_owner = Arc::new(StdMutex::new(Some(Box::new(step) as Box<dyn FnMut() -> std::io::Result<()> + Send>)));
+    let step_owner = Arc::new(StdMutex::new(Some(step)));
     let thread_owner = Arc::clone(&step_owner);
     if let Err(error) = std::thread::Builder::new()
         .name("codex-conpty-descendants".into())
         .spawn(move || {
             let mut step = thread_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             if let Some(step) = step.as_mut() {
-                while step().is_err() {
-                    std::thread::sleep(Duration::from_millis(10));
+                while let Some(next) = step() {
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 }
             }
         })
@@ -159,7 +160,9 @@ fn retain_console_for_descendants(
             move || {
                 let mut owner = step_owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(step) = owner.as_mut() {
-                    step()?;
+                    if step().is_some() {
+                        return Err(std::io::ErrorKind::WouldBlock.into());
+                    }
                     owner.take();
                 }
                 Ok(())

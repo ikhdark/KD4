@@ -63,7 +63,12 @@ impl<F: Json> Validate<F> for AllOfValidator<F> {
         errors: &mut Vec<ValidationError<'i>>,
     ) {
         for node in &self.schemas {
-            node.collect_errors(instance, location, tracker, ctx, errors);
+            if node
+                .collect_child_errors(instance, location, tracker, ctx, errors)
+                .is_break()
+            {
+                return;
+            }
         }
     }
 

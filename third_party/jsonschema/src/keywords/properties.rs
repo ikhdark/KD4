@@ -191,7 +191,12 @@ impl<F: Json> Validate<F> for SmallPropertiesValidator<F> {
                 for (prop_name, _, node) in &self.properties {
                     if prop_name.matches(head, name) {
                         let instance_path = location.push(name);
-                        node.collect_errors(&value, &instance_path, tracker, ctx, errors);
+                        if node
+                            .collect_child_errors(&value, &instance_path, tracker, ctx, errors)
+                            .is_break()
+                        {
+                            return;
+                        }
                         break;
                     }
                 }
@@ -200,7 +205,12 @@ impl<F: Json> Validate<F> for SmallPropertiesValidator<F> {
             for (name, key, node) in &self.properties {
                 if let Some(prop) = object.get(key) {
                     let instance_path = location.push(name.as_str());
-                    node.collect_errors(&prop, &instance_path, tracker, ctx, errors);
+                    if node
+                        .collect_child_errors(&prop, &instance_path, tracker, ctx, errors)
+                        .is_break()
+                    {
+                        return;
+                    }
                 }
             }
         }
@@ -408,7 +418,12 @@ impl<F: Json> Validate<F> for SmallPropertiesWithRequired2Validator<F> {
                     for (prop_name, _, node) in &self.properties {
                         if prop_name.matches(head, name) {
                             let instance_path = location.push(name);
-                            node.collect_errors(&value, &instance_path, tracker, ctx, errors);
+                            if node
+                                .collect_child_errors(&value, &instance_path, tracker, ctx, errors)
+                                .is_break()
+                            {
+                                return;
+                            }
                             break;
                         }
                     }
@@ -417,7 +432,12 @@ impl<F: Json> Validate<F> for SmallPropertiesWithRequired2Validator<F> {
                 for (name, key, node) in &self.properties {
                     if let Some(prop) = object.get(key) {
                         let instance_path = location.push(name.as_str());
-                        node.collect_errors(&prop, &instance_path, tracker, ctx, errors);
+                        if node
+                            .collect_child_errors(&prop, &instance_path, tracker, ctx, errors)
+                            .is_break()
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -556,7 +576,12 @@ impl<F: Json> Validate<F> for BigPropertiesValidator<F> {
         for (name, prop) in object.members() {
             if let Some(node) = self.properties.get(name.as_ref()) {
                 let instance_path = location.push(name.as_ref());
-                node.collect_errors(&prop, &instance_path, tracker, ctx, errors);
+                if node
+                    .collect_child_errors(&prop, &instance_path, tracker, ctx, errors)
+                    .is_break()
+                {
+                    return;
+                }
             }
         }
     }

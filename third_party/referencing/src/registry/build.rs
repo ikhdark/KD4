@@ -18,7 +18,7 @@ use crate::{
     cache::UriCache,
     meta::{bundled_draft, metas_for_draft, META_SCHEMAS_ALL},
     path::JsonPointerSegment,
-    pointer::{pointer, ParsedPointer, ParsedPointerSegment},
+    pointer::{pointer, walk_pointer, ParsedPointer, ParsedPointerSegment},
     uri, Draft, Error, JsonPointerNode, Retrieve,
 };
 
@@ -108,14 +108,9 @@ struct CrawlTask {
 }
 
 /// A deferred local `$ref` target.
-///
-/// Like [`CrawlTask`] but carries the pre-resolved value address (`schema_ptr`) obtained
-/// for free during the `pointer()` call at push time. Used in [`process_deferred_refs`] to
-/// skip already-visited targets without a second `pointer()` traversal.
 struct PendingLocalRef {
     document_root_uri: Arc<Uri<String>>,
     pointer: String,
-    schema_ptr: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -448,58 +443,46 @@ fn flush_pending<'a>(
 /// Process deferred local-ref targets collected during the main traversal.
 ///
 /// Called after `drain_queue` finishes so that all subresource nodes are already in
-/// `visited_schemas`. Targets that were visited by the main BFS (e.g. `#/definitions/Foo`
-/// under a JSON Schema keyword) are skipped in O(1) via the pre-stored value address,
-/// avoiding a redundant `pointer()` traversal. Non-subresource targets
-/// (e.g. `#/components/schemas/Foo`) are still fully traversed. New deferred entries
-/// added during traversal are also processed iteratively until none remain.
+/// `visited_schemas`. Resolve each pointer once, including draft and base changes, then skip
+/// previously visited targets. Non-subresource targets can enqueue further local references.
 fn process_deferred_refs<'a>(
     state: &mut BuildState<'_>,
     documents: &'a ResourceStore<'a>,
     resolution_cache: &mut UriCache,
     visited_local_refs: &mut VisitedLocalRefs<'a>,
 ) -> Result<(), Error> {
+    let mut path = Vec::new();
     while !state.crawl.deferred_refs.is_empty() {
         let batch = std::mem::take(&mut state.crawl.deferred_refs);
         for PendingLocalRef {
             document_root_uri: doc_key,
             pointer: pointer_path,
-            schema_ptr,
         } in batch
         {
             let Some(document) = documents.get(&doc_key) else {
                 continue;
             };
-            let root = document.contents();
             let Some((effective_base_uri, draft, contents)) = resolve_deferred_target(
                 &doc_key,
-                root,
+                document.contents(),
                 &pointer_path,
                 document.draft(),
                 resolution_cache,
+                &mut path,
             )?
             else {
                 continue;
             };
 
-            // Fast path: if this target was already visited by the main BFS traversal
-            // (e.g. a `#/definitions/Foo` that `walk_children_with_path` descended into),
-            // all its subresources were processed and `record_refs_from_object` was already
-            // called on each — skip without a redundant `pointer()` traversal.
             if state
                 .crawl
                 .visited_schemas
-                .contains(&visited_schema_context_from_ptr(
-                    &effective_base_uri,
-                    draft,
-                    schema_ptr,
-                ))
+                .contains(&visited_schema_context(&effective_base_uri, draft, contents))
             {
                 continue;
             }
             record_refs_recursive(
                 &effective_base_uri,
-                root,
                 contents,
                 &mut state.crawl,
                 resolution_cache,
@@ -652,7 +635,6 @@ struct DeferredBorrowed<'v> {
 
 // Traversal state shared across the borrowed crawl, bundled so the hot recursive call stays small.
 struct BorrowedCrawl<'v, 'a> {
-    document_root: &'v Value,
     document_root_uri: &'a Arc<Uri<String>>,
     state: &'a mut BuildState<'v>,
     known_resources: &'a mut KnownResources,
@@ -681,7 +663,6 @@ fn crawl_borrowed_at<'r>(
     };
 
     let mut crawl = BorrowedCrawl {
-        document_root,
         document_root_uri,
         state,
         known_resources,
@@ -749,7 +730,6 @@ fn crawl_schema<'v>(
     {
         record_refs(
             &base,
-            crawl.document_root,
             analysis.dollar_ref,
             analysis.meta_schema,
             &mut crawl.state.crawl,
@@ -813,7 +793,6 @@ fn crawl_owned_at<'r>(
 
     crawl_owned_schema(
         current_base_uri,
-        document_root,
         subschema,
         draft,
         pointer_path.is_empty(),
@@ -838,7 +817,6 @@ fn crawl_owned_at<'r>(
     {
         crawl_owned_schema(
             base,
-            document_root,
             subschema,
             draft,
             false,
@@ -876,7 +854,6 @@ fn absolute_pointer(
 #[allow(clippy::too_many_arguments)]
 fn crawl_owned_schema<'r, 'doc>(
     mut base: Arc<Uri<String>>,
-    document_root: &'doc Value,
     subschema: &'doc Value,
     draft: Draft,
     is_document_root: bool,
@@ -930,7 +907,6 @@ fn crawl_owned_schema<'r, 'doc>(
     {
         record_refs(
             &base,
-            document_root,
             analysis.dollar_ref,
             analysis.meta_schema,
             &mut state.crawl,
@@ -954,7 +930,6 @@ fn crawl_owned_schema<'r, 'doc>(
             } else {
                 crawl_owned_schema(
                     Arc::clone(&base),
-                    document_root,
                     child_value,
                     child_draft,
                     false,
@@ -996,7 +971,6 @@ fn with_owned_child_path<R>(
 
 fn record_refs<'doc>(
     base: &Arc<Uri<String>>,
-    root: &'doc Value,
     dollar_ref: Option<&'doc str>,
     meta_schema: Option<&'doc str>,
     crawl: &mut CrawlState,
@@ -1031,12 +1005,10 @@ fn record_refs<'doc>(
                 let Ok(pointer_path) = crate::pointer::decode_fragment(fragment) else {
                     continue;
                 };
-                if let Some(referenced) = pointer(root, &pointer_path) {
-                    let schema_ptr = std::ptr::from_ref::<Value>(referenced) as usize;
+                if pointer_path.starts_with('/') {
                     crawl.deferred_refs.push(PendingLocalRef {
                         document_root_uri: Arc::clone(doc_key),
                         pointer: pointer_path.into_owned(),
-                        schema_ptr,
                     });
                 }
             }
@@ -1058,7 +1030,6 @@ fn record_refs<'doc>(
 
 fn record_refs_from_object<'doc>(
     base: &Arc<Uri<String>>,
-    root: &'doc Value,
     contents: &'doc Value,
     crawl: &mut CrawlState,
     resolution_cache: &mut UriCache,
@@ -1075,7 +1046,6 @@ fn record_refs_from_object<'doc>(
         if dollar_ref.is_some() || meta_schema.is_some() {
             record_refs(
                 base,
-                root,
                 dollar_ref,
                 meta_schema,
                 crawl,
@@ -1091,7 +1061,6 @@ fn record_refs_from_object<'doc>(
 
 fn record_refs_recursive<'doc>(
     base: &Arc<Uri<String>>,
-    root: &'doc Value,
     contents: &'doc Value,
     crawl: &mut CrawlState,
     resolution_cache: &mut UriCache,
@@ -1113,7 +1082,6 @@ fn record_refs_recursive<'doc>(
 
     record_refs_from_object(
         &current_base,
-        root,
         contents,
         crawl,
         resolution_cache,
@@ -1126,7 +1094,6 @@ fn record_refs_recursive<'doc>(
         let subresource_draft = draft.detect(subresource);
         record_refs_recursive(
             &current_base,
-            root,
             subresource,
             crawl,
             resolution_cache,
@@ -1263,32 +1230,29 @@ fn resolve_deferred_target<'a>(
     pointer_path: &str,
     document_draft: Draft,
     resolution_cache: &mut UriCache,
+    path: &mut Vec<&'a Value>,
 ) -> Result<Option<DeferredTarget<'a>>, Error> {
-    let mut current = document_root;
+    // A missing pointer must ignore even an invalid $id in a prefix. Collect the
+    // traversed nodes first and reuse the buffer across deferred references.
+    path.clear();
+    let Some(target) = walk_pointer(document_root, pointer_path, |node| path.push(node)) else {
+        return Ok(None);
+    };
     let mut current_draft = document_draft;
     let mut current_base = Arc::clone(document_root_uri);
 
-    if let Some(id) = current_draft.id_of(current) {
+    if let Some(id) = current_draft.id_of(document_root) {
         current_base = resolve_id(&current_base, id, resolution_cache)?;
     }
 
-    let pointer = ParsedPointer::from_json_pointer(pointer_path);
-    let Some(pointer) = pointer.as_ref() else {
-        return Ok(Some((current_base, current_draft, current)));
-    };
-
-    for segment in &pointer.segments {
-        let Some(next) = segment.lookup(current) else {
-            return Ok(None);
-        };
-        current = next;
+    for &current in path.iter() {
         current_draft = current_draft.detect(current);
         if let Some(id) = current_draft.id_of(current) {
             current_base = resolve_id(&current_base, id, resolution_cache)?;
         }
     }
 
-    Ok(Some((current_base, current_draft, current)))
+    Ok(Some((current_base, current_draft, target)))
 }
 
 fn visited_schema_context(
@@ -1298,18 +1262,6 @@ fn visited_schema_context(
 ) -> VisitedSchemaContext {
     VisitedSchemaContext {
         schema_ptr: schema_ptr(schema),
-        base_ptr: base_uri_ptr(base),
-        draft,
-    }
-}
-
-fn visited_schema_context_from_ptr(
-    base: &Arc<Uri<String>>,
-    draft: Draft,
-    schema_ptr: usize,
-) -> VisitedSchemaContext {
-    VisitedSchemaContext {
-        schema_ptr: NonZeroUsize::new(schema_ptr).expect("Value pointer should never be null"),
         base_ptr: base_uri_ptr(base),
         draft,
     }

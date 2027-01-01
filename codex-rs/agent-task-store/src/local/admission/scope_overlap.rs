@@ -75,7 +75,7 @@ pub(super) async fn selective_admission_tx(
     let read_case = |index| scope_case.read(index);
     let write_case = |index| scope_case.write(index);
     for row in rows {
-        let existing = decode_assignment(row.get::<String, _>("body_json").as_str())?;
+        let existing = decode_assignment(row.get("body_json"))?;
         if first_scope_overlap(&existing.read_scope, &assignment.read_scope, read_case).is_some() {
             overlaps.benign_read_overlap_count =
                 overlaps.benign_read_overlap_count.saturating_add(1);
@@ -89,7 +89,7 @@ pub(super) async fn selective_admission_tx(
             first_scope_overlap(&existing.write_scope, &assignment.write_scope, write_case);
         // Linked worktrees still need integration for competing outputs, but do
         // not share live writes or inputs. Use the authoritative checkout binding.
-        if row.get::<String, _>("bound_workspace_id") != assignment.workspace_id {
+        if row.get::<&str, _>("bound_workspace_id") != assignment.workspace_id {
             if write_overlap.is_some() {
                 integration_plan = IntegrationPlan::RootOwned;
             }
@@ -126,8 +126,8 @@ pub(super) async fn selective_admission_tx(
         // Advisories assign integration to the root, not a reservation or a launch gate.
         integration_plan = IntegrationPlan::RootOwned;
         let amendment: Option<crate::AttemptAmendment> = row
-            .get::<Option<String>, _>("amendment_json")
-            .map(|value| decode(&value)).transpose()?.flatten();
+            .get::<Option<&str>, _>("amendment_json")
+            .map(decode).transpose()?.flatten();
         let contract = existing.effective_contract(amendment.as_ref());
         let candidate = assignment.effective_contract(None);
         let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -142,7 +142,7 @@ pub(super) async fn selective_admission_tx(
         overlaps.warnings.push(crate::TaskOverlapWarning {
             assignment_id: existing.assignment_id,
             attempt_id: parse_persisted_id(
-                &row.get::<String, _>("attempt_id"),
+                row.get("attempt_id"),
                 "attempts.attempt_id",
             )?,
             task_name: row.get("task_name"),

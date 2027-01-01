@@ -188,6 +188,9 @@ fn walk_items<'tree>(
     // Consume the preceding attribute/comment run once, during the forward walk.
     let mut prefixes = vec![RustPrefix::default()];
     let mut leading_doc = LeadingDoc::default();
+    // Keep visible parents and inherited test scope in cursor order. Node::parent
+    // otherwise searches down from the root for every level of every item.
+    let mut ancestors: Vec<(tree_sitter::Node<'tree>, bool)> = Vec::new();
     let mut cursor = tree.walk();
     loop {
         if Instant::now() >= deadline {
@@ -219,6 +222,7 @@ fn walk_items<'tree>(
             None
         };
         let kind = item_kind(node, language, selecting, declaration);
+        let mut test_scope = false;
         if let Some(kind) = kind {
             // A JavaScript binding's body belongs to its function or class value.
             let body = if javascript && matches!(node.kind(), "variable_declarator" | "pair"
@@ -263,7 +267,7 @@ fn walk_items<'tree>(
                 mut in_test_context,
             } = owners.identify(
                 walked,
-                NamedItem { node, depth: cursor.depth(), kind, name: &name, enclosure_only, declaration },
+                NamedItem { node, ancestors: &ancestors, kind, name: &name, enclosure_only, declaration },
                 &mut budget,
             )?;
             syntax_error |= owner_syntax_error;
@@ -290,9 +294,8 @@ fn walk_items<'tree>(
                     start = byte;
                     start_line = line;
                 }
-            } else if !shell && let Some(parent) = node
-                .parent()
-                .filter(|parent| parent.kind() == "decorated_definition")
+            } else if !shell && let Some((parent, _)) = ancestors.last()
+                .filter(|(parent, _)| parent.kind() == "decorated_definition")
             {
                 syntax_error |= parent.has_error();
                 start = parent.start_byte();
@@ -318,7 +321,7 @@ fn walk_items<'tree>(
             // Bound outline metadata; the complete signature remains in the exact section.
             let signature_limit = signature.floor_char_boundary(512);
             in_test_context |= is_test;
-            owners.remember_test_context(node, in_test_context);
+            test_scope = in_test_context;
             emit_item(CodeItem {
                 id: format!("code:{sha256}:{}", node.start_byte()),
                 kind,
@@ -347,6 +350,7 @@ fn walk_items<'tree>(
             }, node, body);
         }
         if cursor.goto_first_child() {
+            ancestors.push((node, test_scope));
             prefixes.push(RustPrefix::default());
             continue;
         }
@@ -358,6 +362,7 @@ fn walk_items<'tree>(
                 return Some(complete);
             }
             prefixes.pop();
+            ancestors.pop();
         }
     }
 }

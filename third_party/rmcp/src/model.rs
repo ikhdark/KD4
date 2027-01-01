@@ -921,9 +921,13 @@ impl<'de> Deserialize<'de> for JsonRpcMessageShape {
             where
                 A: serde::de::MapAccess<'de>,
             {
+                #[derive(Deserialize)]
+                #[serde(transparent)]
+                struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
                 let (mut method, mut id, mut result, mut error) = (false, false, false, false);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
+                while let Some(Key(key)) = map.next_key()? {
+                    match key.as_ref() {
                         "method" => method = true,
                         "id" => id = true,
                         "result" => result = true,
@@ -5206,6 +5210,27 @@ macro_rules! server_result_union {
                     Some(_) => return Ok(Self::CustomResult(CustomResult(wire))),
                 }
 
+                // No earlier complete variant can match a tool-only object.
+                // Keep mixed shapes (including subscription metadata) on the
+                // ordered path, and keep serde's untagged number buffering.
+                if let Value::Object(fields) = &wire
+                    && (fields.contains_key("content")
+                        || fields.contains_key("structuredContent")
+                        || fields.contains_key("isError"))
+                    && fields.keys().all(|key| matches!(
+                        key.as_str(), "content" | "isError" | "structuredContent" | "resultType"
+                    ))
+                {
+                    #[derive(Deserialize)]
+                    #[serde(untagged)]
+                    enum ToolShape {
+                        Tool(CallToolResult),
+                    }
+                    return Ok(match ToolShape::deserialize(&wire) {
+                        Ok(ToolShape::Tool(result)) => Self::CallToolResult(result),
+                        Err(_) => Self::CustomResult(CustomResult(wire)),
+                    });
+                }
                 #[derive(Deserialize)]
                 #[serde(untagged)]
                 #[expect(clippy::enum_variant_names, reason = "Mirror the public ServerResult variants in the untagged deserializer")]

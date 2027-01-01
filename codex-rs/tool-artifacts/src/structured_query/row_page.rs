@@ -76,8 +76,13 @@ impl RowPage {
         self.next.is_some()
     }
 
+    /// No further row can enter the page.
+    pub(super) fn is_closed(&self, limit: usize) -> bool {
+        limit == 0 || self.full()
+    }
+
     pub(super) fn offer(&mut self, position: Position, event: &Value, limit: usize) -> Result<()> {
-        if limit == 0 || self.full() {
+        if self.is_closed(limit) {
             return Ok(());
         }
         if self.rows.len() == limit {

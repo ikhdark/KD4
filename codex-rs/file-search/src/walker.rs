@@ -1,3 +1,5 @@
+//! Walk admitted roots and inject relative paths into the session index.
+
 use super::IndexedPath;
 use super::MatchType;
 use super::SessionInner;
@@ -255,7 +257,7 @@ pub(super) fn walker_worker(
                         MatchType::File
                     },
                 },
-                |_, cols| cols[0] = Utf32String::from(&*match_text(relative_path)),
+                |_, cols| cols[0] = Utf32String::from(match_text(relative_path)),
             );
         }
     }

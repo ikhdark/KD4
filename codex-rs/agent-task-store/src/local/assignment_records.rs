@@ -41,9 +41,9 @@ pub(super) async fn validation_context(
     .await?
     .ok_or(StoreError::AttemptNotFound(attempt_id))?;
     let assignment = reconcile_assignment_binding(
-        decode_assignment(&row.get::<String, _>("body_json"))?,
-        parse_persisted_id(&row.get::<String, _>("assignment_id"), "assignments.assignment_id")?,
-        &row.get::<String, _>("root_session_id"),
+        decode_assignment(row.get("body_json"))?,
+        parse_persisted_id(row.get("assignment_id"), "assignments.assignment_id")?,
+        row.get("root_session_id"),
         row.get("repository_id"),
         row.get("workspace_id"),
     )?;
@@ -75,11 +75,11 @@ pub(super) async fn load_assignment_tx(
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(StoreError::AssignmentNotFound(assignment_id))?;
-    let assignment = decode_assignment(row.get::<String, _>("body_json").as_str())?;
+    let assignment = decode_assignment(row.get("body_json"))?;
     reconcile_assignment_binding(
         assignment,
         assignment_id,
-        row.get::<String, _>("root_session_id").as_str(),
+        row.get("root_session_id"),
         row.get("repository_id"),
         row.get("workspace_id"),
     )

@@ -10,6 +10,7 @@ use referencing::Uri;
 use serde_json::Value;
 use std::{
     fmt,
+    ops::ControlFlow,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -180,8 +181,8 @@ impl<F: Json> KeywordList<F> {
 
 struct KeywordValidator<F: Json> {
     validator: BoxedValidator<F>,
-    /// Asserts on the instance itself, so `is_valid` may run ahead of `validate`.
-    is_leaf: bool,
+    /// A passing cheap assertion can skip error machinery without risking a second costly walk.
+    precheck: bool,
 }
 
 struct KeywordMetadata {
@@ -454,7 +455,7 @@ impl<F: Json> SchemaNode<F> {
                 };
                 let validator = KeywordValidator {
                     validator,
-                    is_leaf: crate::keywords::keyword_is_leaf(&keyword),
+                    precheck: crate::keywords::cheap_precheck(&keyword),
                 };
                 (metadata, validator)
             })
@@ -829,7 +830,7 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
                 },
             ) => {
                 // A passing keyword costs its `is_valid`; only a failing one builds an error.
-                if entry.is_leaf && entry.validator.is_valid(instance, ctx) {
+                if entry.precheck && entry.validator.is_valid(instance, ctx) {
                     return Ok(());
                 }
                 return entry
@@ -841,7 +842,7 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
             }
             NodeValidators::Keyword(kvs) => {
                 for (entry, metadata) in kvs.validators.as_slice().iter().zip(&kvs.metadata) {
-                    if entry.is_leaf && entry.validator.is_valid(instance, ctx) {
+                    if entry.precheck && entry.validator.is_valid(instance, ctx) {
                         continue;
                     }
                     entry
@@ -880,54 +881,7 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
         ctx: &mut ValidationContext,
         errors: &mut Vec<ValidationError<'i>>,
     ) {
-        // Collection reaches every subschema through here, so this is where a bounded run stops.
-        // A list reports stopped only once it holds errors (or after the returned list is
-        // full and later output is discarded), so an empty list still means a valid subschema.
-        match &self.inner.validators {
-            NodeValidators::Keyword(kvs) => {
-                for (entry, metadata) in kvs.validators.as_slice().iter().zip(&kvs.metadata) {
-                    if ctx.collection_stopped(errors) {
-                        return;
-                    }
-                    if entry.is_leaf && entry.validator.is_valid(instance, ctx) {
-                        continue;
-                    }
-                    let start = errors.len();
-                    entry
-                        .validator
-                        .collect_errors(instance, location, tracker, ctx, errors);
-                    stamp_absolute_location(
-                        &mut errors[start..],
-                        metadata.absolute_location.as_ref(),
-                    );
-                }
-            }
-            NodeValidators::Boolean {
-                validator: Some(v), ..
-            } => {
-                if ctx.collection_stopped(errors) {
-                    return;
-                }
-                let start = errors.len();
-                v.collect_errors(instance, location, tracker, ctx, errors);
-                stamp_absolute_location(&mut errors[start..], self.absolute_path.as_ref());
-            }
-            NodeValidators::Boolean {
-                validator: None, ..
-            } => {}
-            NodeValidators::Array { validators } => {
-                for entry in validators {
-                    if ctx.collection_stopped(errors) {
-                        return;
-                    }
-                    let start = errors.len();
-                    entry
-                        .validator
-                        .collect_errors(instance, location, tracker, ctx, errors);
-                    stamp_absolute_location(&mut errors[start..], entry.absolute_location.as_ref());
-                }
-            }
-        }
+        let _ = self.collect_child_errors(instance, location, tracker, ctx, errors);
     }
 
     fn evaluate(
@@ -953,6 +907,69 @@ impl<F: Json> Validate<F> for SchemaNode<F> {
 }
 
 impl<F: Json> SchemaNode<F> {
+    /// Break a sibling loop only when a validator actually stopped. A full list followed
+    /// by an empty schema or `true` still counts as complete.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn collect_child_errors<'i>(
+        &self,
+        instance: &F::Node<'i>,
+        location: &LazyLocation,
+        tracker: Option<&RefTracker>,
+        ctx: &mut ValidationContext,
+        errors: &mut Vec<ValidationError<'i>>,
+    ) -> ControlFlow<()> {
+        // Collection reaches every subschema through here, so this is where a bounded run stops.
+        // A list reports stopped only once it holds errors (or after the returned list is
+        // full and later output is discarded), so an empty list still means a valid subschema.
+        match &self.inner.validators {
+            NodeValidators::Keyword(kvs) => {
+                for (entry, metadata) in kvs.validators.as_slice().iter().zip(&kvs.metadata) {
+                    if ctx.collection_stopped(errors) {
+                        return ControlFlow::Break(());
+                    }
+                    if entry.precheck && entry.validator.is_valid(instance, ctx) {
+                        continue;
+                    }
+                    let start = errors.len();
+                    entry
+                        .validator
+                        .collect_errors(instance, location, tracker, ctx, errors);
+                    stamp_absolute_location(
+                        &mut errors[start..],
+                        metadata.absolute_location.as_ref(),
+                    );
+                }
+            }
+            NodeValidators::Boolean {
+                validator: Some(v), ..
+            } => {
+                if ctx.collection_stopped(errors) {
+                    return ControlFlow::Break(());
+                }
+                let start = errors.len();
+                v.collect_errors(instance, location, tracker, ctx, errors);
+                stamp_absolute_location(&mut errors[start..], self.absolute_path.as_ref());
+            }
+            NodeValidators::Boolean {
+                validator: None, ..
+            } => {}
+            NodeValidators::Array { validators } => {
+                for entry in validators {
+                    if ctx.collection_stopped(errors) {
+                        return ControlFlow::Break(());
+                    }
+                    let start = errors.len();
+                    entry
+                        .validator
+                        .collect_errors(instance, location, tracker, ctx, errors);
+                    stamp_absolute_location(&mut errors[start..], entry.absolute_location.as_ref());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     /// `evaluate` with the instance location already built.
     fn evaluate_at(
         &self,

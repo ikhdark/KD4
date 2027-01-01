@@ -1,5 +1,7 @@
 pub(crate) trait RegexEngine: Sized + Send + Sync {
     type Error: RegexError;
+    /// A bounded property-name scan may skip the suffix only if no match can fail to finish.
+    const INFALLIBLE: bool = false;
     fn is_match(&self, text: &str) -> Result<bool, Self::Error>;
     /// The compiled pattern its errors name, for engines that can fail.
     fn pattern(&self) -> Option<&str> {
@@ -148,6 +150,7 @@ pub(crate) enum LiteralMatcher {
 
 impl RegexEngine for LiteralMatcher {
     type Error = LiteralMatchError;
+    const INFALLIBLE: bool = true;
 
     #[inline]
     fn is_match(&self, text: &str) -> Result<bool, Self::Error> {

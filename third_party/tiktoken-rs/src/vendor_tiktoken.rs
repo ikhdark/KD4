@@ -142,10 +142,28 @@ fn _byte_pair_merge_large(
     }
 }
 
-fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize, Rank)> {
-    // This is a vector of (start, rank).
-    // The rank is of the pair starting at position start.
-    let mut parts = Vec::with_capacity(piece.len() + 1);
+const LARGE_PIECE: usize = 100;
+
+#[derive(Clone, Copy)]
+struct Part {
+    start: usize,
+    rank: Rank,
+    pair_rank: Rank,
+}
+
+fn _byte_pair_merge(
+    ranks: &HashMap<Vec<u8>, Rank>,
+    piece: &[u8],
+    mut visit: impl FnMut(std::ops::Range<usize>, Option<Rank>),
+) {
+    // One slot per byte plus the end boundary. Unmerged bytes have no known
+    // rank: a custom vocabulary need not contain a byte that later merges.
+    let mut storage = [Part {
+        start: usize::MAX,
+        rank: Rank::MAX,
+        pair_rank: Rank::MAX,
+    }; LARGE_PIECE];
+    let mut parts = &mut storage[..=piece.len()];
 
     // Note that we hash bytes when indexing into `ranks`, not token pairs. As long as we train BPE
     // the way we currently do, this is equivalent. An easy way to break this would be to decouple
@@ -156,19 +174,20 @@ fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize,
         if rank < min_rank.0 {
             min_rank = (rank, i);
         }
-        parts.push((i, rank));
+        parts[i].start = i;
+        parts[i].pair_rank = rank;
     }
-    parts.push((piece.len() - 1, Rank::MAX));
-    parts.push((piece.len(), Rank::MAX));
+    parts[piece.len() - 1].start = piece.len() - 1;
+    parts[piece.len()].start = piece.len();
 
     let get_rank = {
         #[inline(always)]
-        |parts: &Vec<(usize, Rank)>, i: usize| {
+        |parts: &[Part], i: usize| {
             if (i + 3) < parts.len() {
                 // Similar to `piece[i..i + 2]` above. The +3 is because we haven't yet deleted
                 // parts[i + 1], see comment in the main loop.
                 *ranks
-                    .get(&piece[parts[i].0..parts[i + 3].0])
+                    .get(&piece[parts[i].start..parts[i + 3].start])
                     .unwrap_or(&Rank::MAX)
             } else {
                 Rank::MAX
@@ -179,25 +198,30 @@ fn _byte_pair_merge(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<(usize,
     // If you have n parts and m merges, this does O(mn) work.
     // We could do something with a heap and do O(m log n) work.
     // n is often very small so considerations like cache-locality outweigh the algorithmic
-    // complexity downsides of the `parts` vector.
+    // complexity downsides of the linear scan.
     while min_rank.0 != Rank::MAX {
         let i = min_rank.1;
-        // Update parts[i] and parts[i - 1] before removing parts[i + 1], since
-        // `parts.remove(i + 1)` will thrash the cache.
+        // Save the winning pair's rank before updating its two neighbors.
+        parts[i].rank = min_rank.0;
         if i > 0 {
-            parts[i - 1].1 = get_rank(&parts, i - 1);
+            parts[i - 1].pair_rank = get_rank(parts, i - 1);
         }
-        parts[i].1 = get_rank(&parts, i);
-        parts.remove(i + 1);
+        parts[i].pair_rank = get_rank(parts, i);
+        parts.copy_within(i + 2.., i + 1);
+        let len = parts.len() - 1;
+        parts = &mut parts[..len];
 
         min_rank = (Rank::MAX, usize::MAX);
-        for (i, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
-            if rank < min_rank.0 {
-                min_rank = (rank, i);
+        for (i, part) in parts[..parts.len() - 1].iter().enumerate() {
+            if part.pair_rank < min_rank.0 {
+                min_rank = (part.pair_rank, i);
             }
         }
     }
-    parts
+    for pair in parts.windows(2) {
+        let Part { start, rank, .. } = pair[0];
+        visit(start..pair[1].start, (rank != Rank::MAX).then_some(rank));
+    }
 }
 
 fn visit_byte_pair_parts(
@@ -208,11 +232,7 @@ fn visit_byte_pair_parts(
     match piece.len() {
         0 => {}
         1 => visit(0..1, None),
-        2..100 => {
-            for part in _byte_pair_merge(ranks, piece).windows(2) {
-                visit(part[0].0..part[1].0, None);
-            }
-        }
+        2..LARGE_PIECE => _byte_pair_merge(ranks, piece, visit),
         _ => _byte_pair_merge_large(ranks, piece, visit),
     }
 }

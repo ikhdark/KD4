@@ -7,7 +7,8 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::compression::open_rollout_line_reader;
-use crate::payload_artifact::hydrate_line;
+use crate::payload_artifact::HydratedRecord;
+use crate::payload_artifact::hydrate_record;
 use crate::payload_artifact::is_context_replay_reference;
 
 /// A checkpoint request beside or after the conversation's request is retained
@@ -30,7 +31,7 @@ pub async fn last_retained_request(
     current_attempt: &str,
 ) -> io::Result<Option<RetainedRequest>> {
     let mut reader = open_rollout_line_reader(path).await?;
-    reader.capture_source_revision(/*source_only*/ true);
+    reader.read_source_only();
     let mut candidates = VecDeque::<(String, bool)>::new();
     while let Some(line) = reader.next_line().await? {
         // The turn may already be recording its next requests.
@@ -52,7 +53,10 @@ pub async fn last_retained_request(
     let current_attempt = current_attempt.to_owned();
     tokio::task::spawn_blocking(move || {
         for (line, history_replaced_since) in candidates.into_iter().rev() {
-            let mut record: Value = serde_json::from_str(&hydrate_line(&path, line)?)?;
+            let mut record: Value = match hydrate_record(&path, line, false, true, None, &mut None)? {
+                HydratedRecord::Parsed(record) => record,
+                HydratedRecord::Text(text) => serde_json::from_str(&text)?,
+            };
             let payload = &mut record["payload"];
             if payload["capture"]["has_sampling_boundary"] != true
                 || payload["physical_attempt_id"] == current_attempt.as_str()

@@ -81,7 +81,12 @@ impl<F: Json> Validate<F> for ItemsArrayValidator<F> {
             return;
         };
         for (idx, (item, node)) in array.elements().zip(self.items.iter()).enumerate() {
-            node.collect_errors(&item, &location.push(idx), tracker, ctx, errors);
+            if node
+                .collect_child_errors(&item, &location.push(idx), tracker, ctx, errors)
+                .is_break()
+            {
+                return;
+            }
         }
     }
 
@@ -194,8 +199,12 @@ impl<F: Json> Validate<F> for ItemsObjectValidator<F> {
             return;
         };
         for (idx, item) in array.elements().enumerate() {
-            self.node
-                .collect_errors(&item, &location.push(idx), tracker, ctx, errors);
+            if self.node
+                .collect_child_errors(&item, &location.push(idx), tracker, ctx, errors)
+                .is_break()
+            {
+                return;
+            }
         }
     }
 
@@ -273,13 +282,18 @@ impl<F: Json> Validate<F> for ItemsObjectSkipPrefixValidator<F> {
             return;
         };
         for (idx, item) in array.elements().skip(self.skip_prefix).enumerate() {
-            self.node.collect_errors(
-                &item,
-                &location.push(idx + self.skip_prefix),
-                tracker,
-                ctx,
-                errors,
-            );
+            if self.node
+                .collect_child_errors(
+                    &item,
+                    &location.push(idx + self.skip_prefix),
+                    tracker,
+                    ctx,
+                    errors,
+                )
+                .is_break()
+            {
+                return;
+            }
         }
     }
 
@@ -958,7 +972,12 @@ impl<F: Json> Validate<F> for ArrayShapeValidator<F> {
         match &self.items {
             FusedItems::Generic(node) => {
                 for (idx, item) in array.elements().enumerate() {
-                    node.collect_errors(&item, &location.push(idx), tracker, ctx, errors);
+                    if node
+                        .collect_child_errors(&item, &location.push(idx), tracker, ctx, errors)
+                        .is_break()
+                    {
+                        return;
+                    }
                 }
             }
             FusedItems::Number(cold)

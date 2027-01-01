@@ -155,6 +155,10 @@ impl<F: Json> Validate<F> for RequiredValidator<F> {
         if let Some(object) = instance.as_object() {
             let eval_path = crate::paths::capture_evaluation_path(tracker, &self.location);
             let found = self.scanned(&object);
+            // All missing names belong to one keyword. Keep the whole batch, but render
+            // its shared instance path only once.
+            let mut path = None;
+            errors.reserve(self.required.len().saturating_sub(object.len()));
             for (index, (property_name, key)) in self.required.iter().enumerate() {
                 let present = match found {
                     Some(found) => found & (1 << index) != 0,
@@ -164,7 +168,7 @@ impl<F: Json> Validate<F> for RequiredValidator<F> {
                     errors.push(ValidationError::required(
                         self.location.clone(),
                         eval_path.clone(),
-                        location.into(),
+                        path.get_or_insert_with(|| Location::from(location)).clone(),
                         instance.lazy_value(),
                         Value::String(property_name.as_str().to_owned()),
                     ));

@@ -20,7 +20,7 @@ impl StateRuntime {
 
     pub(crate) async fn insert_logs_deferred_retention(
         &self,
-        entries: &[LogEntry],
+        entries: &mut [LogEntry],
     ) -> anyhow::Result<LogRetentionScope> {
         if entries.is_empty() {
             return Ok(LogRetentionScope::default());
@@ -86,11 +86,11 @@ impl StateRuntime {
         } else {
             BTreeSet::new()
         };
-        let admitted = entries.iter().filter(|entry| {
+        let mut admitted = entries.iter_mut().filter(|entry| {
             entry.thread_id.as_ref().is_none_or(|id| !deleted.contains(id))
         }).collect::<Vec<_>>();
         // Eleven binds per row; cap each statement below SQLite's 32,766 limit.
-        for entries in admitted.chunks(2_978) {
+        for entries in admitted.chunks_mut(2_978) {
             let mut builder = QueryBuilder::<Sqlite>::new(
                 "INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id, process_uuid, module_path, file, line, estimated_bytes) ",
             );
@@ -101,15 +101,17 @@ impl StateRuntime {
                     + entry.target.len() as i64
                     + entry.module_path.as_ref().map_or(0, String::len) as i64
                     + entry.file.as_ref().map_or(0, String::len) as i64;
+                // The inserter discards this batch even on failure. Move the rendered
+                // payload into SQLx, keeping partition keys for settlement and retention.
                 row.push_bind(entry.ts)
                     .push_bind(entry.ts_nanos)
-                    .push_bind(&entry.level)
-                    .push_bind(&entry.target)
-                    .push_bind(&entry.feedback_log_body)
+                    .push_bind(std::mem::take(&mut entry.level))
+                    .push_bind(std::mem::take(&mut entry.target))
+                    .push_bind(std::mem::take(&mut entry.feedback_log_body))
                     .push_bind(&entry.thread_id)
                     .push_bind(&entry.process_uuid)
-                    .push_bind(&entry.module_path)
-                    .push_bind(&entry.file)
+                    .push_bind(entry.module_path.take())
+                    .push_bind(entry.file.take())
                     .push_bind(entry.line)
                     .push_bind(estimated_bytes);
             });
@@ -141,7 +143,7 @@ impl StateRuntime {
             // from the SQLite tracing exporter so observing a writer cannot
             // recursively enqueue more writer work.
             let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-            for entry in entries {
+            for entry in entries.iter() {
                 if let Some(thread_id) = entry.thread_id.as_deref() {
                     *counts.entry(thread_id).or_default() += 1;
                 }
