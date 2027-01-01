@@ -101,6 +101,7 @@ fn shorten<T>(list: &mut Vec<T>, most: usize) -> usize {
     omitted
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
 fn is_zero(count: &usize) -> bool {
     *count == 0
 }

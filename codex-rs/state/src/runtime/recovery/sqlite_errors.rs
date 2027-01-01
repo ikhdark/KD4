@@ -60,6 +60,22 @@ pub fn runtime_db_path_for_corruption_error(err: &anyhow::Error) -> Option<PathB
         .map(|err| err.path().to_path_buf())
 }
 
+pub(in crate::runtime) const SQLITE_ERROR: i32 = 1;
+pub(in crate::runtime) const SQLITE_READONLY: i32 = 8;
+pub(in crate::runtime) const SQLITE_IOERR: i32 = 10;
+pub(in crate::runtime) const SQLITE_CANTOPEN: i32 = 14;
+
+/// The result code without SQLite's extended detail.
+pub(in crate::runtime) fn sqlite_primary_code(err: &anyhow::Error) -> Option<i32> {
+    let code = err.downcast_ref::<sqlx::Error>()?.as_database_error()?.code()?;
+    Some(code.parse::<i32>().ok()? & 0xff)
+}
+
+/// The file could be read, and its content is damaged or lacks what was asked for.
+pub(in crate::runtime) fn sqlite_content_error(err: &anyhow::Error) -> bool {
+    is_sqlite_corruption_error(err) || sqlite_primary_code(err) == Some(SQLITE_ERROR)
+}
+
 pub fn is_sqlite_corruption_error(err: &anyhow::Error) -> bool {
     err.chain().any(sqlite_error_source_is_corruption)
 }

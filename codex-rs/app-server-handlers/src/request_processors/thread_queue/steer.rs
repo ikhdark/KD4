@@ -78,8 +78,10 @@ impl ThreadQueueRequestProcessor {
 
         // Any other steer may still name a queued submission. A guarded transfer above
         // must never fall through to that path, even after deletion.
-        let (Some(db), Ok(id), Some(client_id)) = (
-            self.state_db.as_ref(),
+        // Clients send a message ID with every steer. Without a store this process never
+        // listed a queued submission, so the text in the request goes to the turn.
+        let (Ok(db), Ok(id), Some(client_id)) = (
+            self.db(),
             parse_thread_id_for_request(&params.thread_id),
             params.client_user_message_id.as_deref(),
         ) else {

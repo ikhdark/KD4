@@ -499,8 +499,9 @@ impl ThreadQueueRequestProcessor {
         &self,
         id: ThreadId,
     ) -> impl std::future::Future<Output = Result<(), JSONRPCErrorError>> + use<> {
+        // Without a store this process starts no queued prompt, so there is nothing to pause.
         // Set the fence and start its owner now, not when the RPC polls the wait.
-        let pause = self.state_db.as_ref().map(|_| self.begin_pause(id));
+        let pause = self.db().is_ok().then(|| self.begin_pause(id));
         async move {
             match pause {
                 Some(pause) => pause.await,
@@ -646,7 +647,7 @@ impl ThreadQueueRequestProcessor {
     }
 
     pub(super) fn kick_target(&self, id: ThreadId, target: QueueKickTarget) {
-        if self.kick_shutdown.is_cancelled() {
+        if self.kick_shutdown.is_cancelled() || self.db().is_err() {
             return;
         }
         let Some((cancel, mut target)) = self.origins.lock()

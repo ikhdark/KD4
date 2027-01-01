@@ -28,6 +28,7 @@ use crate::Hunk;
 use crate::check_patch_cancelled;
 use crate::preflight::capture_destination_preimages_interruptible;
 use crate::preflight::endpoints;
+use crate::preflight::endpoints::Target;
 use crate::preflight::validate_prepared_guards;
 use crate::preflight::validate_revision_guards_interruptible;
 
@@ -127,6 +128,7 @@ pub(super) async fn apply_hunks_to_files(
         let identity = &approved.publication_endpoint(fs, &path_uri, &materialized).await?;
         let parent_leases = created_parents.leases.len();
         bind_endpoint(delta, &path_uri, identity)?;
+        let on_disk = approved.on_disk(&path_uri);
         match hunk {
             Hunk::AddFile { contents, .. } => {
                 let overwritten_content = destinations.get(&path_uri)
@@ -139,7 +141,7 @@ pub(super) async fn apply_hunks_to_files(
                 let write_receipt = try_write!(
                     write_file_with_missing_parent_retry(
                         fs,
-                        &path_uri,
+                        Target { path: &path_uri, on_disk: &on_disk },
                         overwritten_content.as_deref(),
                         contents.clone().into_bytes(),
                         publication_retention(endpoint, approved.objects.get(&path_uri), identity),
@@ -187,7 +189,7 @@ pub(super) async fn apply_hunks_to_files(
                 )?;
                 try_write!(
                     retain_deletion(
-                        fs, &path_uri, &deleted_content,
+                        fs, Target { path: &path_uri, on_disk: &on_disk }, &deleted_content,
                         publication_retention(endpoint, approved.objects.get(&path_uri), identity), delta, retained_deletions,
                     )
                         .await
@@ -230,6 +232,7 @@ pub(super) async fn apply_hunks_to_files(
                     }
                     let destination_identity = approved.publication_endpoint(fs, &dest_uri, &materialized).await?;
                     bind_endpoint(delta, &dest_uri, &destination_identity)?;
+                    let dest_on_disk = approved.on_disk(&dest_uri);
                     approved.publication_endpoint(fs, &path_uri, &materialized).await?;
                     note_existing_path_delta_support(&dest_uri, fs, &mut delta.exact).await;
                     let overwritten_move_content = destinations.get(&dest_uri)
@@ -237,13 +240,13 @@ pub(super) async fn apply_hunks_to_files(
                     let write_receipt = try_write!(
                         write_file_with_missing_parent_retry(
                             fs,
-                            &dest_uri,
+                            Target { path: &dest_uri, on_disk: &dest_on_disk },
                             overwritten_move_content.as_deref(),
                             new_contents.as_bytes().to_vec(),
                             FileMutationRetention::PatchPublish {
                                 endpoint: destination_identity.clone(),
                                 copy_source_security: overwritten_move_content.is_none().then(|| {
-                                    (path_uri.clone(), identity.clone(), original_contents.as_bytes().to_vec())
+                                    (on_disk.clone(), identity.clone(), original_contents.as_bytes().to_vec())
                                 }),
                             },
                             PatchWriteState { delta, retained_deletions, created_parents },
@@ -295,14 +298,14 @@ pub(super) async fn apply_hunks_to_files(
                     // postimage before we retire the only other copy.
                     anyhow::ensure!(
                         approved.publication_endpoint(fs, &dest_uri, &materialized).await? == destination_identity
-                            && move_postimage_matches(fs, &dest_uri, &destination_identity, &new_contents).await?,
+                            && move_postimage_matches(fs, &dest_on_disk, &destination_identity, &new_contents).await?,
                         "move destination changed during publication; refusing to remove {}",
                         path_uri.inferred_native_path_string()
                     );
                     check_patch_cancelled(is_cancelled)?;
                     try_write!(
                         retain_deletion(
-                            fs, &path_uri, &original_contents,
+                            fs, Target { path: &path_uri, on_disk: &on_disk }, &original_contents,
                             publication_retention(None, None, identity), delta, retained_deletions,
                         )
                             .await
@@ -333,7 +336,7 @@ pub(super) async fn apply_hunks_to_files(
                     let (write_receipt, retained) = try_write!(
                         conditional_mutation_with_retention(
                             fs,
-                            &path_uri,
+                            Target { path: &path_uri, on_disk: &on_disk },
                             Some(&original_contents),
                             Some(new_contents.as_bytes().to_vec()),
                             publication_retention(endpoint, approved.objects.get(&path_uri), identity),

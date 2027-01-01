@@ -262,7 +262,7 @@ fn output_schema(operation: Operation) -> serde_json::Value {
         }),
     };
     if matches!(operation, Operation::Impact | Operation::Runs) {
-        fields["compared_with"] = string.clone();
+        fields["compared_with"] = string;
         fields["changed_files"] = integer.clone();
         fields["changed_files_truncated"] = boolean.clone();
         fields["paths_without_changes"] = strings.clone();

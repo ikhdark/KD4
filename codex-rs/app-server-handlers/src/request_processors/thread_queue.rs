@@ -41,6 +41,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use origins::QueueOrigin;
 use attempt_error::QueueAttemptError;
 use attempt_error::queue_error;
+use attempt_error::queue_unavailable;
 use model::AcceptedSubmission;
 use model::MAX_ACCEPTED_SUBMISSIONS;
 use model::MAX_QUEUE_BYTES;

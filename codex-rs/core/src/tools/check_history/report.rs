@@ -26,6 +26,7 @@ const REPEATED: usize = 2;
 const CAUSE_IN_CHANGES: &str = "changed_since_pass is what differs from the files with which this check last passed, so the cause is in there or outside of the tracked files.";
 const CAUSE_MENTIONED: &str = "The errors are in files that did not change since this check last passed, so they are consequences. Their notes mention mentioned_and_changed: start there.";
 const CAUSE_ELSEWHERE: &str = "The errors are in files that did not change since this check last passed, so they are consequences: start with changed_since_pass.";
+const CAUSE_OF_OTHERS: &str = "The errors are in files that did not change since this check last passed, so they are consequences of what other sessions changed. Do not finish or revert their change. If your code has to follow it, change your code.";
 const NOTHING_CHANGED: &str = "No tracked or new file differs from those with which this check last passed. Look at tools, environment, ignored files or a result that varies, not at the source.";
 const NOT_ADDRESSED: &str = "The problems are the same as before your last edits, so those edits did not reach the cause.";
 
@@ -121,13 +122,21 @@ fn describe(report: &mut Value, suspects: &Suspects) -> &'static str {
         report["with_errors_and_changed"] = named.into();
     }
     if !in_unchanged_files {
-        CAUSE_IN_CHANGES
-    } else if mentioned.is_empty() {
-        CAUSE_ELSEWHERE
-    } else {
-        report["mentioned_and_changed"] = mentioned.into();
-        CAUSE_MENTIONED
+        return CAUSE_IN_CHANGES;
     }
+    // What explains the errors: the files that they mention, or else any change.
+    let explains = |file: &&Suspect| mentioned.is_empty() || file.role == Role::Mentioned;
+    let is_of_others = suspects.files.iter().filter(explains).all(|file| file.author == Author::Other);
+    let cause = match (is_of_others, mentioned.is_empty()) {
+        // To send this session to their files would contradict the notice that names their authors.
+        (true, _) => CAUSE_OF_OTHERS,
+        (false, true) => CAUSE_ELSEWHERE,
+        (false, false) => CAUSE_MENTIONED,
+    };
+    if !mentioned.is_empty() {
+        report["mentioned_and_changed"] = mentioned.into();
+    }
+    cause
 }
 
 /// The first of them, and how many there are beyond those.

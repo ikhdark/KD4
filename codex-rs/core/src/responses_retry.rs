@@ -114,6 +114,17 @@ impl<'a> ResponsesStreamRetryState<'a> {
         self.emit_budget(turn, request);
     }
 
+    /// The generation after a lost one gets its own recovery budget, as the next request
+    /// of the turn would. The caller bounds how often that happens.
+    pub(crate) fn begin_new_generation(&mut self) {
+        *self.recovery_wait = ResponsesRecoveryWait::default();
+        self.retries = 0;
+        self.connection_retries = 0;
+        self.connection_retry_delay = INITIAL_CONNECTION_RETRY_DELAY;
+        self.account_wait_started = false;
+        self.repaired_explicit_rejection = false;
+    }
+
     pub(crate) fn set_failed_sampling_source(&mut self, source: Option<ResponseAttemptIdentity>) {
         self.failed_sampling_source = source;
     }

@@ -20,14 +20,18 @@ use crate::plan_store::repair_rows::quoted_step;
 
 const STATUS_AND_RESOLUTION: &str = concat!(
     "Finish unfinished_steps, then set them completed: set[].step_id with plan_revision as expected_revision. ",
-    "A step that cannot go on without something you cannot get: set it blocked, with what is missing as reason. ",
-    "Rows with blocked or waits_for (row indexes) cannot go on yet; the others can, so do those first. ",
     "open_obligations are what completed steps alone do not close; next_operation says how. ",
     "resolve: name the ID in update_plan.resolve, at the earliest in the call that completes its unfinished_step_ids. ",
     "plan.continues: carry the exact ID in a new or replacement step; do not resolve it. ",
     "inventory.dispositions: use the qualified ID, in a separate update and only with the required evidence. ",
     "What the user no longer wants: name its IDs in withdrawn (root only), with the user's own words. ",
     "Recover missing lineage from the plan owner; if unavailable, report the gap. No route grants permission or proves closure.",
+);
+
+/// Sent beside the unfinished steps, so that it never takes the place of a row.
+pub const STEPS_THAT_CANNOT_GO_ON: &str = concat!(
+    "A step that cannot go on without something you cannot get: set it blocked, with what is missing as reason. ",
+    "Rows with blocked or waits_for (row indexes) cannot go on yet; the others can, so do those first.",
 );
 
 const LINEAGE_GAP: &str = "Part of the plan's history is missing, so its open work is not fully known.";

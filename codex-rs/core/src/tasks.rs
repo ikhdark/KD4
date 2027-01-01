@@ -37,6 +37,7 @@ pub(crate) use regular::RegularTask;
 pub(crate) use crate::compact::analytics::emit_compact_metric;
 pub(crate) use failed_turn_agents::FailedTurnStops;
 pub(crate) use history_markers::interrupted_turn_history_marker;
+pub(crate) use history_markers::turn_boundary_history_marker;
 pub(crate) use history_markers::unfinished_turn_history_marker;
 pub(crate) use startup::TASK_START_GATE_OPEN;
 pub(crate) use startup::TURN_ALREADY_ACTIVE;

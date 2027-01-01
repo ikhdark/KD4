@@ -45,6 +45,7 @@ use super::prepare_sampling_prompt_for_client;
 use super::request_context::record_tool_search_sources;
 use super::request_scaffold::build_projected_prompt_from_scaffold;
 use super::sampling_attempt::SamplingAttemptProgress;
+use super::sampling_attempt::lost_response_can_be_followed;
 use super::sampling_attempt::try_run_sampling_request;
 use super::tool_surface::built_tools;
 use super::tool_surface::choose_request_router;
@@ -65,9 +66,11 @@ fn enforce_terminal_prompt_contract(
     prompt.tool_ban_local_only = terminal_completion_only && !provider_enforced;
 }
 
-/// One new logical generation from a confirmed tool checkpoint per turn.
+/// One new generation per turn after a lost connection, from a confirmed tool
+/// checkpoint or after a response that left no tool call behind. The task of the turn
+/// owns it, because late input makes the turn loop start again within the same turn.
 #[derive(Default)]
-pub(super) struct StreamInterruptionRecovery {
+pub(crate) struct StreamInterruptionRecovery {
     used: bool,
     // Retain abandoned responses' accepted identities until a successor completes.
     // This is not a ledger keyed by arguments or by provider call ID alone.
@@ -297,8 +300,19 @@ pub(super) fn run_sampling_request<'a>(
                 .await;
             let err = match attempt_result {
                 Ok(output) => {
-                    if attempt_progress.continued_after_interruption {
+                    if let Some(lost) = attempt_progress.continued_after_interruption.take() {
                         stream_interruption_recovery.used = true;
+                        // The checkpoint is saved, so the turn goes on even without a marker.
+                        interruption::continue_turn(
+                            &sess,
+                            &turn_context,
+                            &retry_state,
+                            &response_stream_failure(lost, /*may_have_dispatched*/ true),
+                            outer_attempt_ordinal,
+                            &attempt_progress,
+                            /*client_only_interruption*/ false,
+                        )
+                        .await;
                     } else if attempt_progress.response_completed {
                         // A steer or a pre-dispatch context refusal can return to the
                         // turn loop without consuming the interrupted checkpoint.
@@ -365,7 +379,10 @@ pub(super) fn run_sampling_request<'a>(
                 Err(err) => Some(err),
             };
 
+            let mut follows_lost_response = false;
             if let Some(err) = err {
+                let may_follow = !stream_interruption_recovery.used
+                    && lost_response_can_be_followed(&attempt_progress, client_session, &err);
                 let client_only_interruption = err.is_response_connection_interrupted()
                     && !attempt_progress.accepted_output
                     && !attempt_progress.provider_action_possible
@@ -387,26 +404,43 @@ pub(super) fn run_sampling_request<'a>(
                     Err(err)
                 };
                 if let Err(error) = retry_result {
-                    if let Some(unknown) = retry_state.unknown_outcome(&error) {
-                        interruption::record(
+                    follows_lost_response = may_follow
+                        && !cancellation_token.is_cancelled()
+                        && interruption::continue_turn(
                             &sess,
                             &turn_context,
-                            unknown,
+                            &retry_state,
+                            &error,
                             outer_attempt_ordinal,
                             &attempt_progress,
                             client_only_interruption,
                         )
                         .await;
+                    if !follows_lost_response {
+                        if let Some(unknown) = retry_state.unknown_outcome(&error) {
+                            interruption::record(
+                                &sess,
+                                &turn_context,
+                                unknown,
+                                outer_attempt_ordinal,
+                                &attempt_progress,
+                                client_only_interruption,
+                            )
+                            .await;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    stream_interruption_recovery.used = true;
+                    client_session.replace_websocket_for_recovery();
+                    retry_state.begin_new_generation();
                 }
             }
             turn_context.turn_timing_state.record_sampling_retry();
             outer_attempt_ordinal = outer_attempt_ordinal.saturating_add(1);
             outer_retry_reason = "response_stream_or_account_recovery";
-            if attempt_progress.requires_authoritative_retry_input() {
-                // Accepted output invalidates the request snapshot, not this
-                // recovery episode's retry budget.
+            if follows_lost_response || attempt_progress.requires_authoritative_retry_input() {
+                // Accepted output and the marker of a lost response invalidate the
+                // request snapshot, not this recovery episode's retry budget.
                 let authoring_epoch = step_context.user_intent_epoch;
                 step_context = sess
                     .capture_step_context(Arc::clone(&turn_context))

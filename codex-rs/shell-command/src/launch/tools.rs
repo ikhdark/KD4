@@ -35,6 +35,7 @@ pub use servers::served_script;
 pub use system::is_browser;
 pub use system::Starter;
 pub use system::is_network_client;
+pub use system::is_shell;
 pub use system::is_shell_script;
 pub use system::starter;
 pub use watching::follows_changes;

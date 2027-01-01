@@ -45,18 +45,46 @@ pub(super) fn resolve_direct_exe(command_name: &str, path: &str) -> Option<PathB
         Some(_) => return None,
     };
 
+    find_exe_on_path(&executable_name, path, |_| false)
+}
+
+/// The first executable of this name on the PATH, unless a directory up to there is `shadowed`.
+fn find_exe_on_path(executable_name: &str, path: &str, shadowed: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     for directory in std::env::split_paths(OsStr::new(path)) {
         // Relative and empty PATH entries depend on cwd and Windows search behavior. Do not claim
         // equivalence for them; PowerShell still handles the invocation.
-        if directory.as_os_str().is_empty() || !directory.is_absolute() {
+        if directory.as_os_str().is_empty() || !directory.is_absolute() || shadowed(&directory) {
             return None;
         }
-        let candidate = directory.join(&executable_name);
+        let candidate = directory.join(executable_name);
         if candidate.is_file() {
             return canonical_exe(&candidate);
         }
     }
     None
+}
+
+/// The canonical executable that a command name of a script stands for. `None` if the name can stand
+/// for a script, which PowerShell prefers in the same directory and which leaves no process of its
+/// own, or if that cannot be told. An alias or a function is not seen here. `folder` is where the
+/// command runs.
+pub fn unshadowed_native_executable(
+    command_name: &str,
+    folder: &Path,
+    env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let is_exe = command_name.to_ascii_lowercase().ends_with(".exe");
+    if command_name.contains(['/', '\\']) {
+        // Without its extension, a script beside the executable can be meant.
+        return is_exe.then(|| canonical_exe(&folder.join(command_name))).flatten();
+    }
+    let stem = if is_exe { &command_name[..command_name.len() - ".exe".len()] } else { command_name };
+    let extensions = env_value_ignore_ascii_case(env, "PATHEXT")?.split(';')
+        .filter(|extension| !extension.eq_ignore_ascii_case(".exe"));
+    let others = extensions.chain([".ps1", ""]).map(|extension| format!("{stem}{extension}")).collect::<Vec<_>>();
+    find_exe_on_path(&format!("{stem}.exe"), env_value_ignore_ascii_case(env, "PATH")?, |directory| {
+        others.iter().any(|other| directory.join(other).is_file())
+    })
 }
 
 /// Resolve a native utility against this launch's cwd/environment and compare it
