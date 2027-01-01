@@ -16,7 +16,6 @@ use sha2::Sha256;
 use crate::tools::context::CheckFailure;
 use crate::unified_exec::process_inventory::ProcessWaitStatus;
 
-use super::AuthoritativeWaitDisposition;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
 use super::action_identity::canonical_tool_action;
@@ -62,8 +61,6 @@ impl SamplingToolOutcome {
                 .map(str::to_string),
             failure_fingerprint: None,
             failure_recovery: signal.and_then(failure_recovery_from_value),
-            failure_is_terminal: sampling_failure_is_terminal(signal),
-            failure_diagnosis_reused: false,
             failure_repeats_unchanged_attempt: false,
             canonical_artifact_required: false,
             nested_in_code_mode: false,
@@ -94,10 +91,6 @@ impl SamplingToolOutcome {
                 .and_then(|signal| signal["background_process_id"].as_u64()),
             observed_process_id: signal.and_then(|signal| signal["observed_process_id"].as_u64()),
             collected_command_passed: signal.and_then(|signal| signal["collected_command_passed"].as_bool()),
-            owner_wait_terminal: signal
-                .and_then(|signal| signal.get("authoritative_wait_owner_v1"))
-                .and_then(AuthoritativeWaitDisposition::from_proof)
-                == Some(AuthoritativeWaitDisposition::Terminal),
         }
     }
 
@@ -137,7 +130,7 @@ impl SamplingToolOutcome {
     /// A search miss, a rejected patch or a repeated diagnosis does not show that an earlier
     /// edit needs correction.
     pub(super) fn is_fresh_failure(&self) -> bool {
-        !self.failure_diagnosis_reused && !self.failure_repeats_unchanged_attempt
+        !self.failure_repeats_unchanged_attempt
     }
 }
 
@@ -221,10 +214,6 @@ fn sampling_source_evidence(signal: Option<&Value>) -> Option<Value> {
     Some(evidence.clone())
 }
 
-fn sampling_failure_is_terminal(signal: Option<&Value>) -> bool {
-    signal.is_some_and(value_failure_is_terminal)
-}
-
 fn failure_recovery_from_value(value: &Value) -> Option<Value> {
     let failure = value.get("tool_failure")
         .or_else(|| value.get("semantic_evidence")?.get("tool_failure"))?;
@@ -282,20 +271,6 @@ fn bounded_detail(text: &str) -> String {
         detail.push('…');
     }
     detail
-}
-
-fn value_failure_is_terminal(value: &Value) -> bool {
-    let Value::Object(fields) = value else {
-        return false;
-    };
-
-    fields.get("retryable").and_then(Value::as_bool) == Some(false)
-        || fields
-            .get("failure")
-            .and_then(Value::as_object)
-            .and_then(|failure| failure.get("retryable"))
-            .and_then(Value::as_bool)
-            == Some(false)
 }
 
 fn canonical_response_body(response: &ResponseInputItem) -> Option<Value> {
@@ -387,8 +362,6 @@ pub(super) struct SamplingToolOutcome {
     pub(super) source_artifact_id: Option<String>,
     pub(super) failure_fingerprint: Option<String>,
     pub(super) failure_recovery: Option<Value>,
-    pub(super) failure_is_terminal: bool,
-    pub(super) failure_diagnosis_reused: bool,
     /// Operation history proves an identical failure of the same operation
     /// and input against unchanged observed state; not new failure evidence.
     pub(super) failure_repeats_unchanged_attempt: bool,
@@ -406,8 +379,6 @@ pub(super) struct SamplingToolOutcome {
     pub(super) background_process_id: Option<u64>,
     pub(super) observed_process_id: Option<u64>,
     pub(super) collected_command_passed: Option<bool>,
-    /// The authoritative wait owner reported its dependency already terminal.
-    pub(super) owner_wait_terminal: bool,
 }
 
 /// Binds the result of a launch to its definitive collection, never to successful

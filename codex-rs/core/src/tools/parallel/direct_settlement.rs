@@ -132,7 +132,7 @@ impl ReturnedDirectCall<'_> {
         let settled_for_interruption = handler_started
             && terminal_cause.is_none()
             && self.error_settles_interruption(error_settlement);
-        self.record_error_signal(&other, terminal_cause.is_some(), error_settlement);
+        self.record_error_signal(&other, error_settlement);
         let failure_detail = ToolCallRuntime::search_failure_detail(&self.call, &other);
         let terminal_reason = other.failure().message;
         let response = ToolCallRuntime::failure_response(self.call.clone(), other);

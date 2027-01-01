@@ -104,7 +104,6 @@ impl TurnExecutionControl {
             state: Arc::new(Mutex::new(SamplingRequestSignalState::default())),
             late_commands: Arc::clone(&self.late_commands),
             dispatch_ledger: Some(Arc::clone(&self.dispatch_ledger)),
-            request_state_revision: baselines.revision_key(),
             observed_state: format!(
                 "attributed_mutation={};plan={};input={};instruction={};tool_exposure={}",
                 baselines.attributed_mutation_revision,

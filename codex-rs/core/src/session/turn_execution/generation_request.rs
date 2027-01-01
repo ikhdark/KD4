@@ -118,7 +118,7 @@ impl SamplingRequestSignalCollector {
         let observed_new_failure = state
             .outcomes
             .iter()
-            .any(|outcome| outcome.is_failure_evidence() && !outcome.failure_diagnosis_reused);
+            .any(|outcome| outcome.is_failure_evidence());
         // Mixed generations use the protocol's conservative precedence. The
         // initial/compaction cases are selected by the caller before this
         // post-tool classifier runs. Commands proven read-only at admission

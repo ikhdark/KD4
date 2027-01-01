@@ -49,7 +49,6 @@ impl ToolCallRuntime {
             collector.record_failure(
                 registration.ordinal,
                 &format!("argument-parse:{message}"),
-                false,
                 None,
                 None,
             );
@@ -185,7 +184,6 @@ impl ToolCallRuntime {
             collector.record_failure(
                 registration.ordinal,
                 &failure.message,
-                false,
                 None,
                 Some(&failure),
             );

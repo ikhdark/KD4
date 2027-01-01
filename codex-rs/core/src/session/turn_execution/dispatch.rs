@@ -10,7 +10,6 @@ use serde_json::Value;
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
 use super::action_identity::canonical_tool_action;
-use super::action_identity::deterministic_action_identity;
 use super::action_identity::is_wait_tool;
 use super::action_identity::structured_action_identity_from_canonical;
 use super::action_identity::tool_name_matches;
@@ -67,7 +66,6 @@ impl SamplingRequestSignalCollector {
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
         let direct_code_mode_exec = crate::tools::code_mode::is_exec_tool_name(tool_name);
         let canonical = canonical_tool_action(payload);
-        let action_identity = deterministic_action_identity(tool_name, &canonical);
         let structured_action =
             structured_action_identity_from_canonical(tool_name, payload, &canonical);
         let semantics = self.runtime_semantics(tool_name);

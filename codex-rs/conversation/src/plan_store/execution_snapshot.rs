@@ -16,7 +16,6 @@ use super::lineage::PlanLineage;
 use super::lineage::PlanObligationSummary;
 use super::scope::PlanInputReference;
 use super::step_graph::StepStates;
-use crate::plan_store::repair_rows::quoted_step;
 
 const STATUS_AND_RESOLUTION: &str = concat!(
     "Finish unfinished_steps, then set them completed: set[].step_id with plan_revision as expected_revision. ",
@@ -102,8 +101,6 @@ pub struct PlanExecutionSnapshot {
     pub step_states: Option<Arc<StepStates>>,
     /// Open obligations that no open step carries, such as delegated work.
     open_beside_steps: bool,
-    /// The step in progress: its position, ID and shortened text.
-    pub active_step: Option<(usize, String, String)>,
     repair_lineage: Arc<PlanLineage>,
     repair_steps: Arc<[(String, StepStatus)]>,
 }
@@ -235,9 +232,6 @@ impl PlanStore {
                     has_steps: !plan.plan.is_empty(),
                     step_states: states.map(Arc::new),
                     open_beside_steps,
-                    active_step: plan.plan.iter().enumerate()
-                        .find(|(_, step)| step.status == StepStatus::InProgress)
-                        .map(|(index, step)| (index, lineage.step_id(&step.step), quoted_step(&step.step))),
                     repair_lineage: if std::ptr::eq(lineage, current.lineage.as_ref()) {
                         Arc::clone(&current.lineage)
                     } else {

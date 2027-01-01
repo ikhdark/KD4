@@ -79,7 +79,7 @@ impl ReturnedDirectCall<'_> {
     pub(super) fn record_fatal_signal(&self, message: &str) {
         if let (Some(collector), Some(ordinal)) = (&self.runtime.sampling_request_signals, self.signal_ordinal) {
             collector.record_failure(
-                ordinal, &format!("fatal:{message}"), true, None, None,
+                ordinal, &format!("fatal:{message}"), None, None,
             );
         }
     }
@@ -87,7 +87,6 @@ impl ReturnedDirectCall<'_> {
     pub(super) fn record_error_signal(
         &self,
         other: &FunctionCallError,
-        terminal: bool,
         error_settlement: Option<&ToolDispatchSettlement>,
     ) {
         if let (Some(collector), Some(ordinal)) = (&self.runtime.sampling_request_signals, self.signal_ordinal) {
@@ -95,7 +94,6 @@ impl ReturnedDirectCall<'_> {
             collector.record_failure(
                 ordinal,
                 &owner_failure.model_message(),
-                terminal,
                 error_settlement,
                 Some(&owner_failure),
             );

@@ -234,7 +234,6 @@ pub(crate) struct SamplingRequestSignalCollector {
     state: Arc<Mutex<SamplingRequestSignalState>>,
     late_commands: LateCommandResults,
     dispatch_ledger: Option<Arc<Mutex<DeterministicDispatchLedger>>>,
-    request_state_revision: String,
     /// Attributed workspace, plan, input, instruction and tool exposure state
     /// this request observed; command execution alone does not advance it.
     observed_state: String,
