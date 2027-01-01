@@ -3,6 +3,7 @@
 //! are cached across requests. No transport mutation, feature switch or canonical edit.
 mod formats;
 mod json_formats;
+mod json_text;
 use codex_utils_output_truncation::OMITTED_LINES_START;
 use codex_utils_output_truncation::OUTPUT_TRUNCATED_START;
 use codex_utils_output_truncation::model_token_count;
@@ -31,12 +32,22 @@ pub(super) struct Packet {
 enum Reuse {
     LiteralRows,
     WholeOnly,
+    /// As `WholeOnly`, but fields outside its blocks and whole text blocks are literal.
+    LiteralFields,
     References,
 }
 
 impl Packet {
     pub(super) fn self_contained(&self) -> bool {
         self.reuse != Reuse::References
+    }
+
+    /// Whether a later result may still refer to this field of the original.
+    pub(super) fn still_shows(&self, field: &str) -> bool {
+        // A hunk merges its two sides; other fields keep their text or their JSON string.
+        self.reuse == Reuse::LiteralFields
+            && (self.display.contains(field)
+                || serde_json::to_string(field).is_ok_and(|json| self.display.contains(&json)))
     }
 }
 
@@ -63,10 +74,13 @@ impl<'a> Layouts<'a> {
             return None;
         }
         if text.len() > MAX_BYTES || protected(text) {
-            // Only fold source line numbers. Never register the original or
+            // Only fold source line numbers, or unescape text inside a complete
+            // result, which moves no field. Never register the original or
             // offer other substitutions for protected or oversized results.
-            return source_gutters_only(text)
-                .then(|| select(text, Candidates::SourceGutters))
+            let gutters = source_gutters_only(text);
+            let json_text = text.len() <= MAX_BYTES && !incomplete_output(text);
+            return (gutters || json_text)
+                .then(|| select(text, Candidates::Receipts { gutters, json_text }))
                 .flatten();
         }
         let owners: Vec<Owner<'_>> = self
@@ -138,16 +152,10 @@ pub(super) fn protected(text: &str) -> bool {
     incomplete_output(text) || PROTECTED.iter().any(|marker| text.contains(marker))
 }
 
-// A complete command receipt can share a cell with show_source. It occupies
-// one unnumbered JSON line, which the gutter layout copies verbatim.
-fn complete_command_line(line: &str) -> bool {
-    line.starts_with("{\"terminal\":")
-        && super::parse_lossless_json(line).is_some_and(|receipt| {
-            receipt["success"] == true
-                && receipt["streams_complete"] == true
-                && receipt["terminal"]["success"] == true
-                && receipt["terminal"]["exit_code"] == 0
-        })
+// A receipt can share a cell with show_source. Printed whole, it is one
+// unnumbered JSON line, which the gutter layout copies verbatim.
+fn whole_receipt_line(line: &str) -> bool {
+    line.starts_with(['{', '[']) && super::parse_lossless_json(line).is_some()
 }
 
 // Match show_source, not the similarly numbered, annotated Cargo report.
@@ -182,7 +190,7 @@ fn source_query(line: &str) -> bool {
                 .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok()))
 }
 
-// Only fold numbered source. Leave complete command lines literal and
+// Only fold numbered source. Leave whole receipt lines literal and
 // reject mixed frames, loss notices and recovery footers.
 fn source_gutters_only(text: &str) -> bool {
     if !text.contains(" @") {
@@ -220,7 +228,7 @@ fn source_gutters_only(text: &str) -> bool {
         if source_header(line) {
             listing = Some(0);
         } else if protected(line) {
-            if !complete || !complete_command_line(line) {
+            if !complete || !whole_receipt_line(line) {
                 return false;
             }
             listing = None;
@@ -266,7 +274,8 @@ fn count(text: &str) -> usize {
 }
 
 enum Candidates<'a> {
-    SourceGutters,
+    /// Layouts that keep every receipt field where it was.
+    Receipts { gutters: bool, json_text: bool },
     All(&'a [Owner<'a>]),
 }
 
@@ -276,10 +285,12 @@ const FOLDED_SPANS: &str =
 const FOLDED_HITS: &str =
     "Restore consecutive line prefixes first, then prepend the grouped search paths.\n";
 
+const FOLDED_JSON: &str = "Restore consecutive line prefixes first, then the JSON blocks.\n";
+
 fn select(text: &str, candidates: Candidates<'_>) -> Option<Packet> {
-    let owners = match candidates {
-        Candidates::SourceGutters => &[][..],
-        Candidates::All(owners) => owners,
+    let (owners, gutters, json_text) = match candidates {
+        Candidates::Receipts { gutters, json_text } => (&[][..], gutters, json_text),
+        Candidates::All(owners) => (owners, true, true),
     };
     // Compare complete packets including all framing. Charge the baseline
     // tokenizer only once, and only when a layout actually shrinks the bytes.
@@ -301,7 +312,13 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<Packet> {
             return;
         };
         let tokens = count(&packet);
-        if tokens + MIN_SAVING > base || best.as_ref().is_some_and(|(score, _)| tokens > score.0) {
+        // Later results can refer to the rows of a gutter fold, so unescaping
+        // the same output must pay for losing them.
+        let ceiling = best.as_ref().map_or(usize::MAX, |(score, packet)| {
+            let owns_rows = matches!(kind, 12 | 13) && packet.reuse == Reuse::LiteralRows;
+            score.0.saturating_sub(if owns_rows { MIN_SAVING } else { 0 })
+        });
+        if tokens + MIN_SAVING > base || tokens > ceiling {
             return;
         }
         let Ok(json) = serde_json::to_string(&packet) else {
@@ -334,12 +351,18 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<Packet> {
                 .strip_prefix(FOLDED_HITS)
                 .and_then(line_ranges::restore)
                 .and_then(|expanded| hit_sections::restore(&expanded)),
+            12 => json_text::restore(&body),
+            13 => body
+                .strip_prefix(FOLDED_JSON)
+                .and_then(line_ranges::restore)
+                .and_then(|expanded| json_text::restore(&expanded)),
             _ => None,
         };
         if decoded.as_deref() == Some(text) {
             let reuse = match kind {
                 1 => Reuse::LiteralRows,
                 8..=10 => Reuse::References,
+                12 | 13 => Reuse::LiteralFields,
                 // Combining path and gutter folds must not displace an earlier
                 // row owner if the standalone winner was a search listing.
                 11 if best.as_ref().is_some_and(|(_, p)| p.reuse == Reuse::LiteralRows) => {
@@ -350,7 +373,7 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<Packet> {
             best = Some((score, Packet { display: packet, reuse }))
         }
     };
-    if text.contains('\n') {
+    if gutters && text.contains('\n') {
         line_ranges::project(text, |packet| {
             // Any earlier visible literal (raw or folded) can own these rows.
             if let Some(folded) = packet.as_deref()
@@ -361,7 +384,16 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<Packet> {
             offer(1, packet);
         });
     }
-    if matches!(candidates, Candidates::SourceGutters) {
+    let unescaped = (json_text && text.contains(['[', '{']))
+        .then(|| json_text::project(text))
+        .flatten();
+    if gutters && let Some(unescaped) = &unescaped {
+        line_ranges::project(unescaped, |rows| {
+            offer(13, rows.map(|rows| format!("{FOLDED_JSON}{rows}")));
+        });
+    }
+    offer(12, unescaped);
+    if matches!(candidates, Candidates::Receipts { .. }) {
         return best.map(|(_, packet)| packet);
     }
     let paths = text.contains(['/', '\\']);

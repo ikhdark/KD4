@@ -25,7 +25,7 @@ fn gather(value: &Value, project: fn(&Value) -> Option<Block>, parts: &mut Vec<B
     }
 }
 
-fn json_blocks(s: &str, heading: &str, project: fn(&Value) -> Option<Block>) -> Option<String> {
+pub(super) fn json_blocks(s: &str, heading: &str, project: fn(&Value) -> Option<Block>) -> Option<String> {
     if s.contains(['⟦', '⟧']) {
         return None;
     }

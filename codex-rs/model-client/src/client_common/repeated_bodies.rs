@@ -414,6 +414,9 @@ impl<'a> IncludedContent<'a> {
         {
             for hash in self.new_field_owners.drain(..).rev() {
                 if let Some(owners) = self.exact.get_mut(&hash) {
+                    if owners.last().is_some_and(|owner| packet.still_shows(&owner.text)) {
+                        continue;
+                    }
                     owners.pop();
                     if owners.is_empty() {
                         self.exact.remove(&hash);
