@@ -173,7 +173,6 @@ pub(super) fn run_auto_compact<'a>(
                 "relief": relief,
                 "branch": branch,
                 "soft_basis": turn_context.config.model_auto_compact_token_limit_scope,
-                "completed_tool_history_projection": turn_context.config.completed_tool_history_projection,
                 "reason": reason,
                 "phase": phase,
                 "elapsed_ms": u64::try_from(relief_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -358,7 +357,6 @@ async fn compact_window(
             fit_after_save = !token_status.token_limit_reached,
             physical_limit_reached = token_status.full_context_window_limit_reached,
             soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
-            completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
             "checked context fit after checkpoint"
         );
         if token_status.token_limit_reached {

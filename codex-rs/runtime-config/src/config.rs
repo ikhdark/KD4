@@ -156,14 +156,6 @@ pub struct Config {
     /// Generated provenance and truncation notices do not consume this budget.
     pub project_doc_max_bytes: usize,
 
-    /// Project consumed completed textual tool outputs into retrievable receipts
-    /// for manually managed history. Canonical rollout items are never changed.
-    pub completed_tool_history_projection: bool,
-
-    /// A context-pressure retirement also leaves reasoning older than
-    /// its kept generations out of sampling requests. Stored history is
-    /// unchanged. The runtime policy always enables this behavior.
-    pub pressure_reasoning_retirement: bool,
 
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).

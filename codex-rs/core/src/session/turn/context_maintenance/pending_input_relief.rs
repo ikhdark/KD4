@@ -76,7 +76,6 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
             maintenance_event = "pending_low_yield_compaction_deferred",
             branch = "deferred",
             soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
-            completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
             projected_tokens = projected_prompt_pressure.total_tokens,
             tail_tokens,
             "{MAINTENANCE_OBSERVATION}"

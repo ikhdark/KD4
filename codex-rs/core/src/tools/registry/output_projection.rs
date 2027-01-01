@@ -33,7 +33,6 @@ use codex_tools::ToolOutputProjectionRange;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 
-pub(super) use admission::admission_tracking_enabled;
 pub(crate) use crate::tools::registry::output_projection::source_dependencies::precomputed_projection_source_dependencies;
 pub(super) use admission::projection_admission_required;
 pub(super) use admission::projection_is_provider_visible;

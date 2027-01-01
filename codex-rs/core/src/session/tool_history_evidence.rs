@@ -302,14 +302,11 @@ impl Session {
 
     pub(crate) async fn mark_tool_history_consumed(
         &self,
-        turn_context: &TurnContext,
         input: &[ResponseItem],
         provider_history: &[ResponseItem],
         generation: crate::tool_history::ModelGenerationId,
     ) {
-        if !turn_context.config.completed_tool_history_projection {
-            return;
-        }
+
         let Ok(reconciliation_permit) = Arc::clone(&self.tool_history_reconciliation_gate)
             .acquire_owned().await
         else {

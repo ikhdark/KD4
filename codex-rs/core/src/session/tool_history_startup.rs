@@ -12,7 +12,7 @@ pub(super) async fn load_initial_tool_history(
     tool_history_fork_source: Option<ThreadId>,
     thread_id: ThreadId,
 ) -> Option<ToolHistoryLoadOutcome> {
-    if !config.completed_tool_history_projection || !restores_initial_tool_history {
+    if !restores_initial_tool_history {
         return None;
     }
     Some(if let Some(source_thread_id) = tool_history_fork_source {
