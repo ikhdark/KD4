@@ -1,6 +1,7 @@
 //! A verification session owns one finite, authorized recipe. It never launches
 //! commands. Each transition consumes a new process observation from the host.
 pub(crate) mod build;
+mod completed_request;
 pub(crate) mod coverage;
 mod gap_discovery;
 pub(crate) mod identity;

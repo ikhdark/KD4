@@ -9,13 +9,24 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
     const claim = sessionFact(claimKey(path));
     return claim && JSON.parse(claim);
   };
-  const written = new Set();
+  const claim = (path, value) => {
+    sessionFact(claimKey(path), value);
+    const names = new Set(JSON.parse(sessionFact(claimKey("")) ?? "[]"));
+    if (value === null) names.delete(path);
+    else names.add(path);
+    sessionFact(claimKey(""), JSON.stringify([...names]));
+  };
+  const claimed = () => JSON.parse(sessionFact(claimKey("")) ?? "[]").filter(claimOf);
   const scratchPath = name => {
-    if (typeof name !== "string" || name.length > 200 ||
-        name.split(/[\\/]/).some(part => !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part) ||
+    // The directory may come along, as in every other use of the file.
+    const spelling = typeof name === "string" ? name.replaceAll("\\", "/").replace(/^(\.\/)+/, "") : "";
+    const inside = spelling.toLowerCase().startsWith(scratchDir.replaceAll("\\", "/").toLowerCase() + "/")
+      ? spelling.slice(scratchDir.length + 1) : spelling;
+    if (!inside || inside.length > 200 ||
+        inside.split("/").some(part => !/^\.?[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(part) ||
           part.endsWith(".") || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(part)))
       throw new TypeError("expected a relative scratch filename without traversal or device names");
-    return scratchDir + "/" + name.replaceAll("\\", "/");
+    return scratchDir + "/" + inside;
   };
   const writeScratch = async (files, replacing = true) => {
     if (!Array.isArray(files) || !files.length || files.length > 32)
@@ -43,8 +54,7 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
         patch.changes?.length !== pending.length || published.some(change => !change))
       throw Object.assign(new Error("scratch creation unverified; reconcile receipt, do not replay"), {evidence:patch});
     for (const [n, [path, i]] of pending.entries())
-      sessionFact(claimKey(path), JSON.stringify([path, hashes[i], ...published[n].write_receipt.publication]));
-    for (const [path] of add) written.add(path);
+      claim(path, JSON.stringify([path, hashes[i], ...published[n].write_receipt.publication]));
     return patch;
   };
   const publishedAt = (published, path) => {
@@ -56,29 +66,36 @@ function installScratchFiles({patchHash, publishPlan}, applyInverse) {
   // digest, endpoint and object once more when it publishes.
   const ownTexts = async (add, claims) => {
     const replace = [];
-    for (const row of await read_files([...claims.keys()])) {
-      const {path} = row, claim = claims.get(path);
+    for (const row of await readFilesQuietly([...claims.keys()])) {
+      const {path} = row, own = claims.get(path);
       // A file that is gone needs an ordinary create.
       if (row.missing) { claims.delete(path); continue; }
-      if (row.value?.initial?.source_sha256 !== claim[1])
+      if (row.value?.initial?.source_sha256 !== own[1])
         throw Object.assign(new Error("scratch file is no longer what this session wrote; nothing was replaced: " + path), {evidence:row});
       const before = full_read_text(row);
-      if (!before) throw new Error("an empty scratch file cannot be replaced; remove it first: " + path);
-      replace.push([path, claim[1], before, add.find(([target]) => target === path)[1]]);
+      // A literal edit needs text to replace. An empty file is created again.
+      if (!before) { await removeScratch([path]); claims.delete(path); continue; }
+      replace.push([path, own[1], before, add.find(([target]) => target === path)[1]]);
     }
     return replace;
   };
+  // Every file of this session that still holds what was written to it. Another one is no longer only its own.
+  const unchangedClaims = async () => {
+    const paths = claimed().slice(0, readFilePathLimit);
+    const rows = paths.length ? await readFilesQuietly(paths) : [];
+    return rows.filter(row => row.value?.initial?.source_sha256 === claimOf(row.path)[1]).map(row => row.path);
+  };
   const removeScratch = async names => {
-    const targets = names === undefined ? [...written] : names.map(scratchPath);
+    const targets = names === undefined ? await unchangedClaims() : names.map(scratchPath);
     if (!targets.length) return;
     const guard = targets.map(path => {
-      const claim = claimOf(path);
-      if (!claim) throw new Error("not a scratch file created by this session: " + path);
-      return [path, ...claim.slice(1)];
+      const own = claimOf(path);
+      if (!own) throw new Error("not a scratch file created by this session: " + path);
+      return [path, ...own.slice(1)];
     });
     // Consume claims before dispatch. A rewritten or interrupted cleanup
     // may already have removed the files; the names cannot be replayed.
-    targets.forEach(path => { sessionFact(claimKey(path), null); written.delete(path); });
+    targets.forEach(path => claim(path, null));
     const remove = guard.map(([path, hash]) => [path, hash]);
     const patch = await applyInverse({remove}, new Map(guard.map(([path,,endpoint,object]) => [path, [endpoint, object]])));
     if (!exactCommit(patch) || patch.changes?.length !== remove.length ||

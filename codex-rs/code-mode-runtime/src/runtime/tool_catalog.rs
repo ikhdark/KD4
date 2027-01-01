@@ -15,9 +15,6 @@ use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
 pub(super) use script_resolution::ResolutionStatus;
 
-const WHOLE_HANDLE_PASSED: &str = "This call was not dispatched: received a whole tool handle. \
-    Pass the original continuation.arguments ({ operation, arguments }) instead. \
-    Poll options belong inside continuation.arguments.arguments.";
 
 #[derive(Default)]
 pub(crate) struct EnabledToolCatalog {
@@ -161,8 +158,40 @@ impl EnabledToolCatalog {
             .unwrap_or_else(|| tool.to_string())
     }
 
-    pub(super) fn max_requested_name_bytes(&self) -> usize {
-        self.by_requested_name.keys().map(String::len).max().unwrap_or(0)
+
+    /// The `{operation, arguments}` form of a group call that has one clear meaning in another
+    /// form: the handle that KD4 issued, or the arguments beside the operation.
+    pub(super) fn grouped_input(&self, index: usize, input: Option<&JsonValue>) -> Option<JsonValue> {
+        let operations = self.operation_semantics.get(&index)?;
+        let JsonValue::Object(fields) = input? else {
+            return None;
+        };
+        if let Some(tool) = fields.get("tool").and_then(JsonValue::as_str)
+            && fields.len() == 2
+            && self.resolve_requested_name(tool) == Some(index)
+            && let Some(group) = fields.get("arguments")
+            && group["operation"].as_str().is_some_and(|operation| operations.contains_key(operation))
+        {
+            return Some(group.clone());
+        }
+        if !fields.get("operation")?.as_str().is_some_and(|operation| operations.contains_key(operation)) {
+            return None;
+        }
+        let mut arguments = match fields.get("arguments") {
+            Some(JsonValue::Object(arguments)) if fields.len() > 2 => arguments.clone(),
+            None => serde_json::Map::new(),
+            _ => return None,
+        };
+        for (name, value) in fields {
+            if name == "operation" || name == "arguments" {
+                continue;
+            }
+            // The same name in both places can mean two things. The refusal names the form.
+            if arguments.insert(name.clone(), value.clone()).is_some_and(|inside| inside != *value) {
+                return None;
+            }
+        }
+        Some(serde_json::json!({"operation": fields["operation"], "arguments": arguments}))
     }
 
     pub(super) fn operation_semantics<'a>(
@@ -177,14 +206,7 @@ impl EnabledToolCatalog {
             return Err("native groups require { operation, arguments }".into());
         };
         let Some(JsonValue::String(operation)) = fields.get("operation") else {
-            if let Some(tool) = fields.get("tool").and_then(JsonValue::as_str)
-                && self.native_index(tool) == Some(index)
-                && let Some(group) = fields.get("arguments")
-                && group["operation"].as_str().is_some_and(|op| operations.contains_key(op))
-                && group["arguments"].is_object()
-            {
-                return Err(WHOLE_HANDLE_PASSED.into());
-            }
+
             return Err("native group operation must be a string".into());
         };
         let Some(arguments @ JsonValue::Object(_)) = fields.get("arguments") else {

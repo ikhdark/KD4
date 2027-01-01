@@ -1,6 +1,5 @@
 //! Owns paged listing of stored keys.
 
-use super::super::DEFAULT_LIST_KEYS_LIMIT;
 use super::super::MAX_LIST_KEYS_LIMIT;
 use super::super::MAX_SESSION_STORED_VALUES;
 use super::super::MAX_SESSION_STORED_VALUE_BYTES;
@@ -51,7 +50,7 @@ pub(in crate::runtime) fn list_keys_callback(
     let after = options.get("after").and_then(serde_json::Value::as_str);
     let limit = options
         .get("limit")
-        .map_or(Some(DEFAULT_LIST_KEYS_LIMIT), serde_json::Value::as_u64);
+        .map_or(Some(MAX_LIST_KEYS_LIMIT), serde_json::Value::as_u64);
     // A page larger than the ceiling is clamped, not rejected: the result
     // carries `next_after`, so the caller still reaches every key, and the
     // sibling `max_output_tokens` ceiling in the same contract clamps too.

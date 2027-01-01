@@ -52,7 +52,6 @@ pub(crate) use output_admission::MAX_BUFFERED_OUTPUT_BYTES;
 pub(crate) use output_admission::OutputAdmission;
 pub(crate) use startup::prewarm_runtime;
 pub(crate) use startup::spawn_runtime_with_catalog;
-pub(crate) use stored_values::DEFAULT_LIST_KEYS_LIMIT;
 pub use stored_values::MAX_LIST_KEYS_LIMIT;
 pub(crate) use stored_values::MAX_SESSION_STORED_VALUES;
 pub(crate) use stored_values::MAX_STORED_WRITES;
@@ -169,6 +168,12 @@ pub(super) struct RuntimeState {
     total_stored_value_bytes: usize,
     stored_value_writes: HashMap<String, StoredValue>,
     storage_limit_rejected: bool,
+    script_failure: Option<completion::ScriptFailure>,
+    /// Calls above the limit of running ones, in the order the script made them.
+    queued_calls: VecDeque<(String, RuntimeEvent)>,
+    at_cell_end: Option<v8::Global<v8::Function>>,
+    /// Why the last `resolve_tool` of the script found nothing.
+    unresolved_tool: Option<JsonValue>,
     edit_source: Option<String>,
     command_exits: callbacks::CommandExits,
     result_shapes: result_shapes::ResultShapes,
@@ -183,13 +188,38 @@ pub(super) struct RuntimeState {
     output_admission: Arc<OutputAdmission>,
 }
 
+/// Calls that run at the same time. Further ones wait for a free place.
 pub(crate) const MAX_OUTSTANDING_CALLBACKS_PER_CELL: usize = 128;
+const MAX_ADMITTED_CALLBACKS_PER_CELL: usize = 4096;
 
 impl RuntimeState {
     const UNAVAILABLE: &str = "runtime state unavailable";
 
     pub(super) fn can_admit_callback(&self) -> bool {
-        self.pending_tool_calls.len() < MAX_OUTSTANDING_CALLBACKS_PER_CELL
+        self.pending_tool_calls.len() < MAX_ADMITTED_CALLBACKS_PER_CELL
+    }
+
+    /// Sends a call that is already in `pending_tool_calls`, or queues it while too many run.
+    /// False means that the cell is gone.
+    pub(super) fn dispatch_or_queue(&mut self, id: &str, call: RuntimeEvent) -> bool {
+        if self.pending_tool_calls.len() - self.queued_calls.len() > MAX_OUTSTANDING_CALLBACKS_PER_CELL {
+            self.queued_calls.push_back((id.to_owned(), call));
+            return true;
+        }
+        self.event_tx.send(call).is_ok()
+    }
+
+    /// A settled call left its place to the oldest queued one.
+    pub(super) fn dispatch_queued_call(&mut self) {
+        if let Some((_, call)) = self.queued_calls.pop_front() {
+            let _ = self.event_tx.send(call);
+        }
+    }
+
+    pub(super) fn drop_queued_calls(&mut self) {
+        for (id, _) in self.queued_calls.drain(..) {
+            self.pending_tool_calls.remove(&id);
+        }
     }
 
     pub(super) fn stored_value_completion(&mut self) -> HashMap<String, StoredValue> {
@@ -247,6 +277,10 @@ fn run_runtime<'s>(
         total_stored_value_bytes,
         stored_value_writes: HashMap::new(),
         storage_limit_rejected: false,
+        script_failure: None,
+        queued_calls: VecDeque::new(),
+        at_cell_end: None,
+        unresolved_tool: None,
         edit_source: None,
         command_exits: callbacks::CommandExits::new(&config.source),
         result_shapes: result_shapes::ResultShapes::default(),
@@ -303,8 +337,19 @@ fn run_runtime<'s>(
             .as_ref()
             .is_some_and(|promise| promise.state() == v8::PromiseState::Pending)
             .then(Instant::now);
-        let Ok(command) = command_rx.recv() else {
-            break;
+        let received = match completion::remaining_settle_time(scope) {
+            Some(remaining) => command_rx.recv_timeout(remaining),
+            None => command_rx.recv().map_err(|_| std_mpsc::RecvTimeoutError::Disconnected),
+        };
+        let command = match received {
+            Ok(command) => command,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if finish_if_settled(scope, &event_tx, pending_promise.as_ref()) {
+                    return;
+                }
+                continue;
+            }
         };
         let wait = suspended_at.map(|suspended_at| (suspended_at, Instant::now()));
         if let RuntimeCommand::ToolResponse { id, .. }

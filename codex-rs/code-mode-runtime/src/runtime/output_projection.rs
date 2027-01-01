@@ -16,7 +16,6 @@ pub(super) use bounded_json::bounded_graph_json_codec;
 pub(super) use bounded_json::bounded_helper_evidence_json_codec;
 pub(super) use bounded_json::bounded_json_codec;
 pub(super) use bounded_json::json_codec;
-pub(super) use bounded_json::stringify;
 pub(super) use bounded_json::stringify_attributed;
 pub(super) use bounded_json::stringify_with_limit;
 pub(super) use stored_presentation::capture_stored_presentation;
@@ -78,28 +77,6 @@ fn project_tool_callback(
             Some(projected) => retval.set(projected),
             None => super::value::throw_type_error(scope, "failed to materialize output projection"),
         }
-    }
-}
-
-pub(super) fn extract_result_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue<v8::Value>,
-) {
-    let function = scope
-        .get_slot::<RuntimeState>()
-        .map(|state| v8::Local::new(scope, &state.output_projector));
-    let Some(function) = function else {
-        super::value::throw_type_error(scope, "result extractor unavailable");
-        return;
-    };
-    let Some(mode) = v8::String::new(scope, "extract_result") else {
-        super::value::throw_type_error(scope, "failed to allocate result extraction mode");
-        return;
-    };
-    let receiver = v8::undefined(scope).into();
-    if let Some(value) = function.call(scope, receiver, &[args.get(0), mode.into(), args.get(1)]) {
-        retval.set(value);
     }
 }
 
@@ -184,33 +161,6 @@ pub(super) fn register_search_projection_callback(
     };
     let receiver = v8::undefined(scope).into();
     let _ = function.call(scope, receiver, &[value, operation.into(), original, context]);
-}
-
-pub(super) fn register(
-    scope: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-    raw: &Value,
-    projected: &Value,
-    source_fragments: bool,
-) -> Result<(), String> {
-    let original = json_to_v8(scope, raw)
-        .ok_or_else(|| "failed to serialize projection source".to_string())?;
-    let projected = json_to_v8(scope, projected)
-        .ok_or_else(|| "failed to serialize output projection".to_string())?;
-    let function = scope
-        .get_slot::<RuntimeState>()
-        .map(|state| v8::Local::new(scope, &state.output_projector))
-        .ok_or_else(|| PROJECTOR_UNAVAILABLE.to_string())?;
-    let receiver = v8::undefined(scope).into();
-    let source_fragments = v8::Boolean::new(scope, source_fragments).into();
-    function
-        .call(
-            scope,
-            receiver,
-            &[value, original, projected, source_fragments],
-        )
-        .ok_or_else(|| "failed to register output projection".to_string())?;
-    Ok(())
 }
 
 pub(super) fn register_native_failure_message(

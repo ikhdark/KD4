@@ -1,7 +1,6 @@
 //! Compile immutable bootstrap scripts and install the cell's global bindings.
 
 mod bootstrap_scripts;
-mod evidence;
 #[path = "globals/orchestration/files/preview_syntax.rs"]
 mod preview_syntax;
 mod tool_bindings;
@@ -11,14 +10,12 @@ use std::sync::Arc;
 
 use super::RuntimeState;
 use super::callbacks::yield_control_callback;
-use super::output_callbacks::format_tool_result_callback;
 use super::output_callbacks::generated_image_callback;
 use super::output_callbacks::image_callback;
 use super::output_callbacks::text_callback;
 use super::storage_callbacks::load_callback;
 use super::storage_callbacks::store_callback;
 
-use evidence::output_projections_callback;
 use tool_bindings::build_all_tool_names_value;
 use tool_bindings::build_tools_object;
 use tool_bindings::install_exec_alias;
@@ -46,13 +43,6 @@ pub(super) fn install_globals<'s>(
     let all_tool_names = build_all_tool_names_value(scope, &enabled_tools)?;
     let resolve_tool = helper_function(scope, "resolve_tool", resolve_tool_callback)?;
     let text = helper_function(scope, "text", text_callback)?;
-    let extract_result = helper_function(
-        scope,
-        "extract_result",
-        super::output_projection::extract_result_callback,
-    )?;
-    let format_tool_result =
-        helper_function(scope, "format_tool_result", format_tool_result_callback)?;
     let image = helper_function(scope, "image", image_callback)?;
     let generated_image = helper_function(scope, "generatedImage", generated_image_callback)?;
     let store = helper_function(scope, "store", store_callback)?;
@@ -66,26 +56,9 @@ pub(super) fn install_globals<'s>(
     let yield_control = helper_function(scope, "yield_control", yield_control_callback)?;
 
     set_global(scope, global, "tools", tools.into())?;
-    let projections_key = v8::String::new(scope, "output_projections")
-        .ok_or_else(|| "failed to allocate output_projections key".to_string())?;
-    let no_data = v8::undefined(scope).into();
-    if global.set_lazy_data_property_with_data(
-        scope, projections_key.into(), output_projections_callback, no_data,
-        v8::PropertyAttribute::NONE, v8::SideEffectType::HasSideEffect,
-        v8::SideEffectType::HasSideEffect,
-    ) != Some(true) {
-        return Err("failed to install lazy output_projections".to_string());
-    }
     set_global(scope, global, "ALL_TOOL_NAMES", all_tool_names)?;
     set_global(scope, global, "resolve_tool", resolve_tool.into())?;
     set_global(scope, global, "text", text.into())?;
-    set_global(scope, global, "extract_result", extract_result.into())?;
-    set_global(
-        scope,
-        global,
-        "format_tool_result",
-        format_tool_result.into(),
-    )?;
     set_global(scope, global, "image", image.into())?;
     set_global(scope, global, "generatedImage", generated_image.into())?;
     set_global(scope, global, "store", store.into())?;
@@ -109,7 +82,6 @@ pub(super) fn install_globals<'s>(
         super::callbacks::is_proxy_callback,
     )?;
     set_global(scope, global, "__codex_is_proxy", is_proxy.into())?;
-    install_exec_alias(scope, global, &enabled_tools)?;
     let text_encoding = prepared.text_encoding.run(scope)
         .and_then(|factory| v8::Local::<v8::Function>::try_from(factory).ok())
         .ok_or_else(|| "invalid text encoding factory".to_string())?;
@@ -149,10 +121,6 @@ pub(super) fn install_globals<'s>(
         .ok_or_else(|| "failed to initialize command evidence registration".to_string())?;
     let observe_helper = helper_function(scope, "observeHelper",
         super::observation_callbacks::helper_observation_callback)?;
-    let callback_capacity = helper_function(scope, "canAdmitCallback",
-        super::callbacks::callback_capacity_available)?;
-    let expired_search_keys = helper_function(scope, "expiredSearchKeys",
-        super::storage_callbacks::expired_search_keys_callback)?;
     let snapshot_bytes = helper_function(scope, "snapshotBytes", super::storage_callbacks::snapshot_bytes)?;
     let session_fact = helper_function(scope, "sessionFact", super::storage_callbacks::session_fact)?;
     let undoubled_regex = helper_function(scope, "undoubledRegex", super::regex_escapes::undoubled_regex_callback)?;
@@ -161,16 +129,16 @@ pub(super) fn install_globals<'s>(
     let emit_answer = helper_function(scope, "emitAnswer", super::output_callbacks::checked_answer_callback)?;
     let preview_syntax = helper_function(scope, "previewSyntax", preview_syntax::preview_syntax)?;
     let utf8_length = helper_function(scope, "utf8Length", super::text_encoding::utf8_length_callback)?;
+    let at_cell_end = helper_function(scope, "atCellEnd", super::callbacks::at_cell_end_callback)?;
     let scratch_dir = v8::String::new(scope, worker_scratch.unwrap_or(".local/scratch"))
         .ok_or_else(|| "failed to allocate scratch directory".to_string())?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_helper.into(),
-        callback_capacity.into(), expired_search_keys.into(),
         snapshot_bytes.into(), session_fact.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
-        emit_answer.into(), scratch_dir.into(), preview_syntax.into(), utf8_length.into(),
+        emit_answer.into(), scratch_dir.into(), preview_syntax.into(), utf8_length.into(), at_cell_end.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
-    Ok(())
+    install_exec_alias(scope, global, &enabled_tools)
 }
 
 // Only the exceptional exit path crosses into Rust. No object traversal,

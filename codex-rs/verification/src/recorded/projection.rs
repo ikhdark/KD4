@@ -60,7 +60,10 @@ impl Query {
         let all = sections
             .get_mut(section)
             .and_then(Value::as_array_mut)
-            .ok_or("unknown population section")?;
+            .ok_or_else(|| {
+                let names = counts.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+                format!("unknown population section {section:?}; sections: {names}")
+            })?;
         if self.offset > all.len() {
             return Err("offset exceeds section".into());
         }

@@ -148,6 +148,9 @@ pub async fn observe<E: EvidenceSource>(
             .map_err(|e| e.to_string())?
         }
         Action::Preflight(Preflight { recipe, build }) => {
+            let recipe = recipe.completed(&resolve)?;
+            let build = build.map(|build| build.completed(&resolve)).transpose()?;
+            let command = build.as_ref().map(|build| json!({"program": build.program, "args": build.args}));
             recipe.preflight()?;
             let files = pins(inv, recipe.files().into_iter().skip(1)).await?;
             let changes = match build {
@@ -193,13 +196,14 @@ pub async fn observe<E: EvidenceSource>(
                 }),
             };
             let armed = build_binding.as_ref().is_some_and(BuildBinding::armed);
-            let mut result = json!({"files":files,"armed":armed});
+            let mut result = json!({"files":files,"armed":armed,"build":command});
             if let Some(build_binding) = build_binding {
                 result["build_binding"] = json!(build_binding);
             }
             Ok(result)
         }
         Action::Begin(Begin { recipe, input_pins }) => {
+            let recipe = recipe.completed(&resolve)?;
             let build = if ledger.building(cell_id) {
                 let transfer = ledger.claim(cell_id)?;
                 let (Job::Build(mut job), receipt) = transfer.collect(&cancel).await? else {

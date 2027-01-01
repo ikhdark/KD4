@@ -30,6 +30,7 @@ pub(in crate::runtime) fn resolve_tool_response(
     .ok_or_else(|| format!("unknown tool call `{id}`"))?;
     if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
         state.causal.result_received();
+        state.dispatch_queued_call();
     }
     if let Some(result) = response.as_mut().ok().or(completed_result.as_mut())
         && let Some(state) = scope.get_slot_mut::<RuntimeState>()

@@ -44,6 +44,8 @@ function reparsedJson(value) {
     fail, integer, capped, bytes: utf8Length, capability, isLineWindow, ownDescriptor, nativeIsArray,
     arrayPush, arrayMap, arrayEvery, defineProperty, nativeJSON, nativeStringify,
   };
+  installPrinting(common);
+  installKeyList(common);
   const packets = createCommandPackets(common);
   installOutputRecovery(common);
   const {exactLineSpan, restoreLineWindows} = installSourceLines(common);

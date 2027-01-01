@@ -78,10 +78,11 @@ function lineChanges(before, after) {
   return hunks;
 }
 
+// The host's tool responses keep this fact current across the session's own patches.
+const lastRead = uri => JSON.stringify([statuses.LastReadFact, uri]);
+
 function installRevisionChanges() {
   const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-  // The host's tool responses keep this fact current across the session's own patches.
-  const lastRead = uri => JSON.stringify([statuses.LastReadFact, uri]);
 
   const describe = (row, previous, remaining) => {
     const {canonical_uri, source_sha256} = row.value.initial;
@@ -113,6 +114,7 @@ function installRevisionChanges() {
           !read.canonical_uri || !digest(read.source_sha256) ||
           !hasOriginalUtf8(read, read.source_sha256)) continue;
       seen.add(row.path);
+      sessionFact(seenRevision(read.canonical_uri), read.source_sha256);
       const previous = sessionFact(lastRead(read.canonical_uri), read.source_sha256);
       if (previous === undefined || previous === read.source_sha256) continue;
       // Titles and line numbers count too: a branch switch can change hundreds of files.

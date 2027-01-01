@@ -1,21 +1,6 @@
 // Wire the shared file workflow owners to admitted native tools.
 (() => {
   // Bounded workflows over the existing admitted dispatch and delivery paths.
-  const owned = (implementation, name) => Object.defineProperty({
-    [name](...args) {
-      const helper = observeHelper?.("helper");
-      const result = implementation(helper, ...args);
-      observeHelper?.("helper_bind", helper, result);
-      return result;
-    },
-  }[name], "length", {value: implementation.length - 1});
-  const nativeCall = (helper, branch, action) => {
-    if (helper === undefined) return action();
-    const previous = observeHelper("helper_enter", helper, branch);
-    try { return action(); }
-    finally { observeHelper("helper_leave", helper, previous); }
-  };
-
   const patchPath = p => typeof p === "string" && p.length > 0 &&
     p.trim() === p && !/[\r\n\0]/.test(p);
   const patchHash = h => typeof h === "string" && /^[a-f0-9]{64}$/.test(h);
@@ -61,13 +46,14 @@
   // Keep bounded row references here and exact historical bytes in the host.
   const originals = new Map();
   const common = {
-    owned, nativeCall, patchPath, patchHash, fileOptions, apply, exactTextAdd,
+    patchPath, patchHash, fileOptions, apply, exactTextAdd,
     acquirePatchSources, publishedPathKey, originals,
   };
   const planBuilder = installPatchPlans(common);
-  const prepareReview = installPatchPreview(common, planBuilder);
-  common.publishPlan = installPatchDrafts(common, planBuilder, prepareReview);
-  const raw = installFileBytes(common);
+  const completePlan = installPlanRows(common);
+  const prepareReview = installPatchPreview(common, planBuilder, completePlan);
+  common.publishPlan = installPatchDrafts(common, planBuilder, prepareReview, completePlan);
+
 
   const hunks = createHunkViews();
   installDiffHistory(common, hunks);
@@ -80,6 +66,5 @@
   installScratchFiles(common, applyInverse);
   installPatchReview(common, hunks.reviewBudget, reviewSections);
   installReviewPagination(hunks.reviewBudget);
-  installVerifiedFiles(common, raw);
   installRestoredFiles(common);
 })();

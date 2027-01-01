@@ -5,19 +5,18 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
   const columns = ["call_id_suffix", "tool_name", "artifact_id", "canonical_bytes",
     "canonical_sha256", "summary_or_null"];
   const parse = JSON.parse;
-  const select = globalThis.select_output;
   const record = value => value !== null && typeof value === "object" && !nativeIsArray(value);
   const nonempty = value => typeof value === "string" && value.length > 0;
 
   function directoryText(selection, selector) {
     const { initial, pages } = selection;
     if (initial.historical_authenticity !== Authenticity.Authenticated)
-      fail("recovery_directory: expected an authenticated cell artifact", selection);
+      fail("select_output: expected an authenticated cell artifact", selection);
     if (selector.kind === "json_pointer") {
       const [part] = initial.results;
       if (pages.length || initial.results.length !== 1 || part.selector?.pointer !== selector.pointer ||
           typeof part.value !== "string")
-        fail("recovery_directory: expected an intact text item", selection);
+        fail("select_output: expected an intact text item", selection);
       return part.value;
     }
     let offset = selector.start;
@@ -29,7 +28,7 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
         const range = part.canonical_range;
         if (!selectorComplete(part) || range?.start !== offset || range.end > selector.end ||
             range.end - offset !== part.exact_bytes)
-          fail("recovery_directory: noncontiguous directory bytes", selection);
+          fail("select_output: noncontiguous directory bytes", selection);
         offset = range.end;
         try {
           // Text parts are independently valid UTF-8. Flush any preceding
@@ -42,15 +41,14 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
             if (data.length !== part.exact_bytes) throw new RangeError();
             chunks.push(decoder.decode(data, { stream: offset !== selector.end }));
           }
-        } catch { fail("recovery_directory: invalid directory bytes", selection); }
+        } catch { fail("select_output: invalid directory bytes", selection); }
       }
     }
-    if (offset !== selector.end) fail("recovery_directory: missing directory bytes", selection);
+    if (offset !== selector.end) fail("select_output: missing directory bytes", selection);
     return chunks.join("");
   }
 
-  Object.defineProperty(globalThis, "recovery_directory", {
-    value: async function recovery_directory(input) {
+  const expandDirectory = async input => {
       let directory = input;
       let source_thread_id;
       const locator = input?.nested_result_directory;
@@ -65,9 +63,9 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
             ? { kind, pointer } : null;
         if (locator?.version !== version || !nonempty(id) || !selector ||
             (route?.artifact_id !== undefined && route.artifact_id !== id))
-          fail("recovery_directory: invalid version or locator", input);
+          fail("select_output: invalid version or locator", input);
         source_thread_id = route?.source_thread_id ?? input.source_thread_id;
-        evidence = await select({ artifact_id: id, source_thread_id, selectors: [selector] },
+        evidence = await selectOutput({ artifact_id: id, source_thread_id, selectors: [selector] },
           { expected_sha256: input.canonical_sha256, expected_bytes: input.canonical_bytes });
         directory = directoryText(evidence, selector);
       }
@@ -76,14 +74,14 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
           directory = parse(directory, (_, value, context) =>
             typeof value === "number" && !Number.isSafeInteger(value) && /^-?[0-9]+$/.test(context.source)
               ? BigInt(context.source) : value);
-        } catch { fail("recovery_directory: expected intact directory JSON", evidence); }
+        } catch { fail("select_output: expected intact directory JSON", evidence); }
       }
       const rows = directory?.nested_result_recovery_directory;
       const header = directory?.read_rows;
       if (!nativeIsArray(rows) || (header !== undefined &&
           (header?.version !== version || header.failed !== false ||
            !nonempty(header.call_id_prefix) || nativeStringify(header.columns) !== nativeStringify(columns))))
-        fail("recovery_directory: invalid directory or read_rows header", evidence);
+        fail("select_output: invalid directory or read_rows header", evidence);
       return rows.map(row => {
         // Inline results, pending retention, failures and nonstandard routes
         // keep every field and their original status, even in a mixed batch.
@@ -95,12 +93,12 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
             arguments: {...args, source_thread_id}}}};
         }
         if (!header || !nativeIsArray(row) || row.length !== columns.length)
-          fail("recovery_directory: invalid row", evidence);
+          fail("select_output: invalid row", evidence);
         const [suffix, tool, id, size, digest, summary] = row;
         if (!nonempty(suffix) || !nonempty(tool) || !nonempty(id) || !Number.isSafeInteger(size) ||
             size <= 0 || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest) ||
             (summary !== null && !record(summary)))
-          fail("recovery_directory: invalid compact read", evidence);
+          fail("select_output: invalid compact read", evidence);
         const recovery = { tool: "read_tool_output", arguments: { artifact_id: id,
           ...(source_thread_id ? {source_thread_id} : {}),
           selectors: [{ kind: "bytes", start: 0, end: size }] } };
@@ -108,6 +106,18 @@ function installRecoveryDirectory({ bytes, fail, nativeIsArray, nativeStringify 
           outcome: { artifact_id: id, canonical_bytes: size, canonical_sha256: digest,
             ...(summary === null ? {} : { summary }), recovery } };
       });
+  };
+  const isDirectory = input => typeof input === "string" ? input.includes('"nested_result_recovery_directory"')
+    : nativeIsArray(input?.nested_result_recovery_directory);
+  // The cell artifact holds its text and, for a cell with many results, the list of them. A notice
+  // about either one gives what it names.
+  Object.defineProperty(globalThis, "select_output", {
+    value: async function select_output(request) {
+      if (isDirectory(request)) return { nested_results: await expandDirectory(request) };
+      if (typeof request === "string") return selectWholeOutput(request.trim());
+      const result = await selectOutput(request);
+      if (request?.nested_result_directory === undefined) return result;
+      return { ...result, nested_results: await expandDirectory(request) };
     },
   });
 }

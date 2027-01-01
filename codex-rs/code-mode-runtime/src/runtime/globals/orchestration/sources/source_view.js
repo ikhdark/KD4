@@ -1,5 +1,5 @@
-// Display retained snapshots only. Resolve indices against this call's input,
-// never a global "last read" or an implicit workspace lookup.
+// Shows lines of files that the script passes as rows, names by a store key, or names by a path
+// that is read here. Indices count within this call's input.
 const SOURCE_DISPLAY_PATH_LIMIT =
   `show_source: expected up to ${readFilePathLimit} paths; use explicit row indices or split the original batch`;
 const SOURCE_DISPLAY_OVER_BUDGET =
@@ -17,21 +17,76 @@ function receiptRow(row) {
   const path = row.path ?? receipt.path;
   const wrapped = {path, status: BatchStatus.Fulfilled, file_complete: true,
     value: {initial: receipt, pages: [], file_complete: true}};
-  source_batch([wrapped]).focus([[path, []]]);
+  sourceBatch([wrapped]).focus([[path, []]]);
   return wrapped;
 }
 
+// A few hits come with their surroundings, many hits as bare lines.
+const contextForHits = hits => hits <= 8 ? 3 : hits <= 20 ? 1 : 0;
+// Shorter spans cost no more than the remark that they are already printed.
+const repeatedSpanLines = 6;
+
+// The row that a request names: exactly, in another spelling, by its absolute path or by a tail that
+// only one row has.
+function namedRow(rows, name) {
+  const spelling = path => spelledPath(path).toLowerCase();
+  const names = row => typeof row === "string" ? [row]
+    : [row?.path, row?.requested_path, row?.value?.initial?.path, row?.value?.initial?.cwd_relative_path]
+      .filter(path => typeof path === "string");
+  const wanted = spelling(name);
+  for (const matches of [path => path === name, path => spelling(path) === wanted,
+    path => spelling(path).endsWith("/" + wanted) || wanted.endsWith("/" + spelling(path))]) {
+    const found = rows.flatMap((row, index) => names(row).some(matches) ? [index] : []);
+    if (found.length) return found;
+  }
+  return [];
+}
+
 function installSourceView({fail, integer, isLineWindow, bytes}) {
+  const printed = new Map();
+  const spansOf = (path, hash) => {
+    const key = JSON.stringify([path, hash]);
+    if (!printed.has(key)) printed.set(key, []);
+    return printed.get(key);
+  };
+  const isPattern = value => value instanceof RegExp || typeof value === "string";
+  // A pattern alone asks every file. With one file a request need not name it: [start, end, filter?].
+  const withFile = (request, count) => {
+    if (!Array.isArray(request))
+      return isPattern(request) ? Array.from({length: count}, (_, index) => [index, request]) : [request];
+    return [count === 1 && Number.isInteger(request[0]) && request[0] !== 0 && request.length <= 3 ? [0, ...request] : request];
+  };
+  // [path, start, end] or [path, pattern] in place of the input is the first request.
+  const isRequest = input => Array.isArray(input) && typeof input[0] === "string" && input.length > 1 &&
+    input.slice(1).some(part => typeof part === "number" || part instanceof RegExp);
   Object.defineProperty(globalThis, "show_source", {
     value: function show_source(input, ...requests) {
-      integer(requests.length, 0, readFilePathLimit, "source view count");
-      const stored = typeof input === "string" ? load(input) : input;
-      const rows = Array.isArray(stored?.rows) ? stored.rows : Array.isArray(stored) ? stored : [stored];
-      if (stored == null || !rows.length) {
-        text("show_source" + (typeof input === "string" ? " " + JSON.stringify(input) : "") +
-          " not shown: no stored or passed row; check the store key or input batch");
+      if (isRequest(input)) {
+        requests = [input, ...requests];
+        input = [...new Set(requests.map(request => request[0]))];
+      }
+      const stored = typeof input === "string" ? load(input) ?? [input] : input;
+      const passed = Array.isArray(stored?.rows) ? stored.rows : Array.isArray(stored) ? stored : [stored];
+      if (stored == null || !passed.length) {
+        text("show_source not shown: no row, store key or path was passed");
         return;
       }
+      requests = requests.flatMap(request => withFile(request, passed.length));
+      integer(requests.length, 0, readFilePathLimit, "source view count");
+      const rows = passed.map(item => typeof item === "string" ? load(item) ?? item : item);
+      // Paths without a row at hand, whether they are passed as input or only named by a request.
+      for (const request of requests)
+        if (Array.isArray(request) && typeof request[0] === "string" && !namedRow(rows, request[0]).length)
+          rows.push(request[0]);
+      const missing = [...new Set(rows.filter(row => typeof row === "string"))];
+      if (!missing.length) return showRows(rows, requests);
+      return read_files(missing).then(read => {
+        const byPath = new Map(missing.map((path, index) => [path, read[index]]));
+        showRows(rows.map(row => byPath.get(row) ?? row), requests);
+      });
+    },
+  });
+  function showRows(rows, requests) {
       if (!requests.length) {
         // Omitted queries select only the input's retained rows, using the
         // same full/partial display, identity checks, and limits as [index].
@@ -50,10 +105,13 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
         const [file, start = 1, end, filter] = request;
         let index = file;
         if (typeof file === "string") {
-          const matches = row => (typeof row === "string" ? row : row?.path) === file;
-          index = rows.findIndex(matches);
-          if (index < 0 || rows.findLastIndex(matches) !== index)
-            fail("show_source: missing or ambiguous path: " + file);
+          const found = namedRow(rows, file);
+          if (found.length !== 1) {
+            skipped.push("query " + number + " not shown: " + file + (found.length ? " names " + found.length + " files: " +
+              found.slice(0, 8).map(at => rows[at].path).join(", ") : " is not in this batch"));
+            return;
+          }
+          index = found[0];
         }
         if (!Number.isInteger(index)) fail("show_source: expected a zero-based row index or exact path", request);
         if (index < 0 || index >= rows.length) {
@@ -62,15 +120,12 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
           return;
         }
         if (!selected.has(index)) {
-          const item = rows[index];
-          let row = typeof item === "string" ? load(item) : item, issue;
+          let row = rows[index], issue;
           try { row = receiptRow(row); } catch (error) { issue = error.message; }
-          const path = typeof item === "string" ? item : row?.path;
+          const path = row?.path;
           const name = "row " + index + (path ? " (" + path + ")" : "");
           // Never interpret a miss in retained windows as a whole-file miss.
           if (row?.status === BatchStatus.Fulfilled && !row.file_complete && row.value?.line_windows?.length) {
-            if (typeof item === "string" && row.path !== item)
-              fail("show_source: " + name + ": stored path mismatch", row);
             if (request.length > 1 && (!Number.isInteger(end) || !isLineWindow("lines", start, end))) {
               skipped.push("query " + number + " for " + name + " needs a bounded range or a complete read");
               return;
@@ -83,8 +138,6 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
           }
           if (!row?.file_complete || !row.value?.initial)
             unavailable.set(index, {name, cause: issue ?? readRowIssue(row)});
-          else if (typeof item === "string" && row.path !== item)
-            fail("show_source: " + name + ": stored path mismatch", row);
           else selected.set(index, row);
         }
         const row = selected.get(index);
@@ -112,12 +165,31 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
       output.push(...skipped);
       // Display only: no later code can depend on a view, so a miss is text.
       if (selected.size + ranges.size > readFilePathLimit) fail(SOURCE_DISPLAY_PATH_LIMIT);
-      const files = queries.length ? source_batch([...selected.values()]).focus(queries) : [];
+      const batch = queries.length ? sourceBatch([...selected.values()]) : undefined;
+      let files = batch ? batch.focus(queries) : [];
+      const hits = files.reduce((sum, file) => sum + file.queries.reduce((n, q) => n + (q.hits?.length ?? 0), 0), 0);
+      if (hits && contextForHits(hits)) files = batch.focus(queries, contextForHits(hits));
+      // Where a pattern that missed in its own file does occur, or what comes closest to it.
+      const afterMiss = (path, index) => {
+        const query = queries[index][1], filter = Array.isArray(query) ? query[2] : query;
+        const others = [];
+        for (const row of rows) {
+          if (others.length === 8 || !row?.file_complete || row.path === path) continue;
+          let body;
+          try { body = full_read_text(row); } catch { continue; }
+          const pattern = linePattern(filter);
+          const at = body.split(/\r?\n/).findIndex(line => pattern ? pattern.test(line) : line.includes(filter));
+          if (at >= 0) others.push(row.path + ":" + (at + 1));
+        }
+        if (others.length) return "; found in " + others.join(", ");
+        const own = rows.find(row => row?.path === path);
+        return typeof filter === "string" && own ? nearestLines(full_read_text(own), filter).replace("nothing was applied. ", "") : "";
+      };
       let remaining = 50000, bytesLeft = 8 * 1024 * 1024;
       if (ranges.size) {
         const partial = Array.from(ranges.values(), item => item.row);
         const byPath = new Map(Array.from(ranges.values(), item => [item.row.path, item.views]));
-        for (const file of source_batch(partial).numbered()) {
+        for (const file of sourceBatch(partial).numbered()) {
           const identity = file.source_sha256 ? "@" + file.source_sha256.slice(0, 12) : "revision " + file.file_revision;
           output.push(file.path + " " + identity + " (selected lines only)" +
             (file.commit ? " commit " + file.commit : "") + (file.requested_path ? " requested as " + file.requested_path : ""));
@@ -158,13 +230,21 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
         for (const q of queries) {
           const label = "query " + numbers[q.index];
           if (q.empty) output.push(label + ": empty file");
-          if (q.hits?.length === 0) output.push(label + ": no matches");
+          if (q.hits?.length === 0) output.push(label + ": no matches" + afterMiss(path, q.index));
           if (q.single_escapes)
             output.push(label + ": also matched with \\\\ read as \\; a RegExp literal takes one backslash");
           if (q.selection_complete === false)
             output.push(label + ": clipped " + q.requested_end + " to " + q.end);
         }
+        const spans = spansOf(path, source_sha256);
         for (const span of windows) {
+          const again = span.end - span.start + 1 >= repeatedSpanLines &&
+            spans.some(([start, end]) => start <= span.start && end >= span.end);
+          if (again) {
+            output.push("lines " + span.start + "–" + span.end + " are already printed above in this cell");
+            continue;
+          }
+          spans.push([span.start, span.end]);
           if (ranges.size && (bytesLeft -= bytes(span.text)) < 0)
             fail("show_source: selected text exceeds 8 MiB");
           remaining -= span.end - span.start + 1;
@@ -177,6 +257,5 @@ function installSourceView({fail, integer, isLineWindow, bytes}) {
         const file = files.find(f => f.path === row.path && f.source_sha256 === row.value.initial.source_sha256);
         if (file) registerCommandEvidence.rememberWindows?.(row, file.windows);
       }
-    },
-  });
+  }
 }

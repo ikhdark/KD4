@@ -84,15 +84,19 @@ function readRowIssue(row) {
   return "incomplete read; compare row.value.initial.results and row.value.pages with the original selection. Keep delivered results and report uncovered ranges without a verified recovery route";
 }
 
-// One native read takes 64 selectors; a batch has room for at least one per path.
+// One native read takes 64 selectors and a batch readFilePathLimit. Above that the whole file is read and cut here.
 const selectorRoom = used => Math.min(64, readFilePathLimit - used);
-const selectorLimits = `at most 64 per path and ${readFilePathLimit} in total`;
+// The same file under another spelling of its relative path.
+const spelledPath = path => path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
 const readOptionNames = ["line_ranges", "revision", "source_hashes"];
 const readOptionsExpected = `read_files takes (paths, {${readOptionNames.join(", ")}})`;
 const anotherReadBatch = "The other rows of this batch are complete. Read this path with another read_files call.";
 
 const exactReadIntent = "exact";
 const maxConcurrentReads = 4;
+
+// Full reads for a helper's own use: they do not count as what the model has read, and print nothing.
+let readFilesQuietly;
 
 function installFileReads(common, restoreLineWindows) {
   const {fail, bytes, capability, ownDescriptor, nativeIsArray, arrayPush, isLineWindow} = common;
@@ -110,6 +114,7 @@ function installFileReads(common, restoreLineWindows) {
       const implementation = async function read_files(
       paths,
       options = {},
+      quiet,
       helper,
     ) {
       if (!options || typeof options !== "object" || nativeIsArray(options))
@@ -120,10 +125,11 @@ function installFileReads(common, restoreLineWindows) {
         !(key === "full" && options.full === true));
       if (unknown.length)
         throw new TypeError("unknown read option " + unknown.map(String).join(", ") + "; " + readOptionsExpected);
-      const { revision, source_hashes, line_ranges } = options;
-      const full = line_ranges === undefined;
+      const { revision: requestedRevision, source_hashes, line_ranges } = options;
+
       // Repeated exact paths share one observation within this batch; paths
       // are not canonicalized across aliases.
+      if (typeof paths === "string") paths = [paths];
       if (!nativeIsArray(paths)) throw new TypeError("read_files requires an array of paths");
       const count = paths.length;
       if (count > readFilePathLimit)
@@ -136,17 +142,22 @@ function installFileReads(common, restoreLineWindows) {
         arrayPush(requested, path);
       }
       const unique = [...new Set(requested)];
-      const selected = new Map();
+      // Line windows by path, and those to cut from a whole read.
+      const selected = new Map(), cut = new Map();
       if (line_ranges !== undefined) {
         if (options.full)
           throw new TypeError("line_ranges cannot combine with full");
         if (!line_ranges || typeof line_ranges !== "object" || nativeIsArray(line_ranges))
-          throw new TypeError("line_ranges must declare ranges for every requested path");
+          throw new TypeError("line_ranges maps a path to its [start, end] line pairs");
         let count = 0;
+        const spelled = new Map(Object.keys(line_ranges).map(key => [spelledPath(key), line_ranges[key]]));
         for (const path of unique) {
-          const ranges = ownDescriptor(line_ranges, path)?.value;
-          if (!nativeIsArray(ranges) || !ranges.length || ranges.length > selectorRoom(count))
-            throw new TypeError(`line_ranges requires ranges for every path, ${selectorLimits}: ${path}`);
+          let ranges = ownDescriptor(line_ranges, path)?.value ?? spelled.get(spelledPath(path));
+          // A path without ranges is read whole.
+          if (ranges === undefined) continue;
+          if (nativeIsArray(ranges) && typeof ranges[0] === "number") ranges = [ranges];
+          if (!nativeIsArray(ranges) || !ranges.length)
+            throw new TypeError(`line_ranges requires [start, end] inclusive line pairs: ${path}`);
           const selectors = [];
           for (const range of ranges) {
             const start = range?.[0], end = range?.[1];
@@ -154,15 +165,13 @@ function installFileReads(common, restoreLineWindows) {
               throw new TypeError(`line_ranges requires [start, end] inclusive line pairs: ${path}`);
             arrayPush(selectors, { kind: "lines", start, end });
           }
+          if (selectors.length > selectorRoom(count)) { cut.set(path, selectors); continue; }
           count += selectors.length;
           selected.set(path, selectors);
         }
       }
-      // Accept only an immutable declared commit, never resolve a mutable ref
-      // independently for each file. Native reads retain their normal gates.
-      if (revision !== undefined &&
-          (typeof revision !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(revision)))
-        throw new TypeError("revision must be a full immutable Git commit OID");
+      if (requestedRevision !== undefined && (typeof requestedRevision !== "string" || !requestedRevision.trim()))
+        throw new TypeError("revision must name a Git commit");
       const expected = new Map();
       if (source_hashes !== undefined) {
         if (!source_hashes || typeof source_hashes !== "object" || Array.isArray(source_hashes))
@@ -179,6 +188,18 @@ function installFileReads(common, restoreLineWindows) {
       // usual, but no native capability or dispatch is needed for zero paths.
       if (unique.length === 0) return [];
       const read = capability("read_file");
+      // A branch can move between two reads. Resolve it once, so that all files come from one commit.
+      let revision = requestedRevision;
+      if (revision !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(revision)) {
+        let probe, refusal;
+        for (const path of unique) {
+          try { probe = await read({path, revision: requestedRevision, selectors: [{kind: "lines", start: 1, end: 1}]}); }
+          catch (error) { refusal ??= error; continue; }
+          if (probe?.git_source?.commit_oid) break;
+        }
+        revision = probe?.git_source?.commit_oid;
+        if (!revision) throw refusal ?? new Error(fileReadFailure(probe, "no file of this batch exists at " + requestedRevision));
+      }
       // Bound aggregate full-recovery data, in addition to the normal
       // per-call payload cap. Oversize results retain their initial receipt.
       const fullReadBudget = maxSourceBatchBytes;
@@ -234,7 +255,7 @@ function installFileReads(common, restoreLineWindows) {
         });
       const settled = await Promise.allSettled(
         unique.map(async (path, branch) => {
-          const selectors = selected.get(path);
+          const selectors = selected.get(path), full = selectors === undefined;
           // Wait outside the native scheduler so a waiting branch never
           // occupies a call slot needed by the reads that can unblock it.
           const scriptPage = full && await reserveScriptPage();
@@ -316,7 +337,7 @@ function installFileReads(common, restoreLineWindows) {
           const parts = initial.results;
           if (initial.complete !== true || (!defaultFullyDelivered &&
               (!Array.isArray(parts) || parts.some(r => !selectorComplete(r))))) {
-            if (line_ranges === undefined || revision !== undefined || expected.size ||
+            if (full || revision !== undefined || expected.size ||
                 !liveFileRevision(initial) || !initial.range_recovery)
               fail(fileReadFailure(initial, "incomplete file read"), evidence);
             evidence.line_windows = await completeLiveLines(evidence, selectors, {
@@ -330,7 +351,7 @@ function installFileReads(common, restoreLineWindows) {
               admitPage: () => remainingLivePages > 0 && --remainingLivePages >= 0,
             });
           }
-          if (line_ranges !== undefined) {
+          if (!full) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
             const live = liveFileRevision(initial) !== undefined && totalLines !== undefined;
             if (!live && (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(initial.source_sha256)))
@@ -341,7 +362,6 @@ function installFileReads(common, restoreLineWindows) {
             evidence.selection_complete = evidence.line_windows.every(window => window.requested_end === undefined);
             return evidence;
           }
-          if (!full) return evidence;
           const size = initial.canonical_bytes;
           if (!Number.isSafeInteger(size) || size < 0)
             fail(fileReadFailure(initial, "full read lacks a valid snapshot byte count"), evidence);
@@ -479,9 +499,15 @@ function installFileReads(common, restoreLineWindows) {
         }
         return result;
       });
-      if (full && revision === undefined) {
-        noteChanges(rows);
-        for (const row of rows) if (row.file_complete) registerCommandEvidence.rememberOriginal(row);
+      const whole = revision === undefined ? rows.filter(row => row.file_complete && !selected.has(row.requested_path ?? row.path)) : [];
+      if (!quiet) noteChanges(whole);
+      for (const row of whole) registerCommandEvidence.rememberOriginal(row);
+      for (const row of rows) if (row.file_complete && cut.has(row.requested_path ?? row.path)) {
+        const text = full_read_text(row), last = row.value.initial.total_lines;
+        const rest = {text, selector: {kind: "lines", start: 1, end: last}};
+        row.value.line_windows = restoreLineWindows(cut.get(row.requested_path ?? row.path), [rest],
+          message => fail("incomplete file selection: " + message, row), last);
+        row.value.selection_complete = row.value.line_windows.every(window => window.requested_end === undefined);
       }
       return rows;
       };
@@ -491,7 +517,8 @@ function installFileReads(common, restoreLineWindows) {
         observeHelper?.("helper_bind", helper, promise);
         return promise;
       };
-      function read_files(paths, options) { return run(implementation, paths, options); }
+      readFilesQuietly = (paths, options = {}) => run(implementation, paths, options, true);
+      function read_files(paths, options) { return run(implementation, paths, options, false); }
       return read_files;
     })(),
   });

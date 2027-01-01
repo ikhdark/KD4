@@ -168,15 +168,15 @@ function snapshotRecovery({bytes, capability, nativeStringify}, evidence, reject
   return { accept, next, drain };
 }
 
+// Follows the exact byte remainders of an authenticated snapshot.
+let recoverOutput;
 function installOutputRecovery(common) {
   const {fail} = common;
-  Object.defineProperty(globalThis, "recover_output", {
-    value: async function recover_output(initial) {
-      const evidence = { initial, pages: [], selection_complete: false };
-      const reject = (message) => fail(`recover_output: ${message}`, evidence);
-      await snapshotRecovery(common, evidence, reject).drain(initial);
-      evidence.selection_complete = true;
-      return evidence;
-    },
-  });
+  recoverOutput = async function recoverOutput(initial) {
+    const evidence = { initial, pages: [], selection_complete: false };
+    const reject = (message) => fail(`select_output: ${message}`, evidence);
+    await snapshotRecovery(common, evidence, reject).drain(initial);
+    evidence.selection_complete = true;
+    return evidence;
+  };
 }

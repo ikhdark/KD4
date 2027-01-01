@@ -1,4 +1,8 @@
 // Select retained output without replaying its producer.
+// The selection behind select_output. The identity options are for helpers that already know it.
+let selectOutput;
+// What was cut from the output with this ID.
+let selectWholeOutput;
 function installOutputSelection(common) {
   const { fail, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
     nativeStringify, isLineWindow } = common;
@@ -441,8 +445,7 @@ function installOutputSelection(common) {
 
   // A direct selector request still selects only those rows, even a directory.
   // Only a cell notice or its read recipe authorizes directory expansion.
-  Object.defineProperty(globalThis, "select_output", {
-    value: async function select_output(request, { expected_sha256, expected_bytes } = {}) {
+  selectOutput = async function selectOutput(request, { expected_sha256, expected_bytes } = {}) {
       const isHash = (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
       const isSize = (v) => Number.isSafeInteger(v) && v >= 0;
       // A command may itself report output_truncated. It still needs all
@@ -639,7 +642,16 @@ function installOutputSelection(common) {
           retainedReadArguments(initial, stop.remaining_selectors, initial_max_bytes));
       }
 
-      return withinLimit(await globalThis.recover_output(initial));
-    },
-  });
+      return withinLimit(await recoverOutput(initial));
+  };
+  selectWholeOutput = async artifact_id => {
+    try {
+      // What the delivery of a cell left out.
+      return await selectOutput({ tool: "read_tool_output", arguments: { artifact_id,
+        selectors: [{ kind: "section", id: startDirectory }] } });
+    } catch {
+      // Any other output, such as a command log. The native owner ends the range at its end.
+      return selectOutput({ artifact_id, selectors: [{ kind: "bytes", start: 0, end: maxRecoveryBytes }] });
+    }
+  };
 }

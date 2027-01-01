@@ -1,7 +1,9 @@
 // Publish a guarded plan once, and keep a recoverable draft when it was refused without effects.
-const pendingAddGuidance = "If absence must be checked, await verify_paths_absent(paths) for 1–32 local draft.add paths at a time; do not infer absence from a failed read. This does not refresh guards or authorize a retry.";
 
-function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareReview) {
+// The native receipt behind a plan result.
+const planReceipts = new WeakMap();
+
+function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareReview, completePlan) {
   // Hooks can rewrite the patch, including the path at a given ordinal.
   // Require the native request comparison or an independently bound URI.
   // Later chained guards describe in-memory results, not disk.
@@ -61,8 +63,8 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
         ...(observed === null && {observed_state:EndpointState.Absent})});
       else unknown.push(path);
     }
-    return {conflicts, unknown, adds_unverified:draft.add.length,
-      ...(draft.add.length && {add_guidance: pendingAddGuidance})};
+    return {conflicts, unknown, adds_unverified:draft.add.length};
+
   };
 
   const retainRefusal = (patch, draft, updateOrdinals) => {
@@ -84,34 +86,63 @@ function installPatchDrafts({patchHash, apply, originals}, planBuilder, prepareR
   };
 
   const publish = async ({body, draft, updateOrdinals}) => retainRefusal(await apply(body), draft, updateOrdinals);
-  // Even hidden fields would change native receipt identity. Keep the
-  // comparison tied to this exact object in the publishing cell only.
   const Comparison = Object.freeze({Compared:"compared", Skipped:"skipped", Unavailable:"unavailable"});
-  const automaticReviews = new WeakMap();
+  const comparisons = new WeakMap();
+  // The script decides something by the outcome, or shows the changes in its own way.
+  const checksPatch = /\b(?:if|while)\s*\([^;{]*\b(?:ok|success|outcome|exact_postimages)\b|!\s*[\w$.[\]]*\b(?:success|ok|exact_postimages)\b|\b(?:success|ok|outcome|exact_postimages)\b\s*(?:\?|&&|\|\||[!=]==?)|\brequire_checks\s*\([^;]*\b(?:success|exact_postimages)\b/;
+  const showsReview = /\breview\b/;
+  // One result for every plan. It also answers like the native receipt, which older scripts expect.
+  const planResult = (patch, compared, shown) => {
+    const {review, exact_postimages} = compared;
+    const result = {success:patch.success === true, outcome:patch.outcome, exact_postimages, patch, review};
+    for (const [name, value] of Object.entries(patch))
+      if (!Object.hasOwn(result, name)) Object.defineProperty(result, name, {value, writable:true, configurable:true});
+    planReceipts.set(result, patch);
+    comparisons.set(result, compared).set(patch, compared);
+    const source = globalThis.__codex_cell_source() ?? "";
+    if (patch.success !== true) {
+      printing.display(result, () => renderRefusedPlan(patch));
+      if (checksPatch.test(source)) return result;
+      // A later call with effects would build on an edit that is not there.
+      globalThis.__codex_hold_effects("apply_patch was refused: " + (review.reason ?? patch.outcome));
+    } else {
+      printing.display(result, exact_postimages || metLaterChange(patch)
+        ? () => renderPlanResult({patch, review, exact_postimages, ...shown}) : () => patch);
+      if (showsReview.test(source)) return result;
+    }
+    printing.expect(result, [patch, review, ...review.files]);
+    return result;
+  };
+  // Files that this cell read and did not edit, if they are no longer what it read.
+  const changedDependencies = async dependencies => {
+    const check = resolveNativeTool("inspect_files", "freshness");
+    if (!dependencies.length || typeof check !== "function") return [];
+    try {
+      const {results} = await check({operation:"freshness", arguments:{checks:dependencies.slice(0, 32)}});
+      return results.filter(row => row.status === statuses.FreshnessStatus.Changed).map(row => row.path);
+    } catch { return []; }
+  };
   Object.defineProperty(globalThis, "apply_patch_plan", {
     value: async function apply_patch_plan(options, before = undefined) {
-      const automatic = arguments.length === 1;
-      const {publication, verify} = await prepareReview(options, before, automatic);
+      const {plan, rows, adjusted, dependencies} = await completePlan(options, before);
+      const {publication, verify, changes, unsupported} = await prepareReview(plan, rows, before !== undefined);
       const patch = await publish(publication);
-      if (automatic) {
-        const result = metLaterChange(patch)
-          ? {status:Comparison.Skipped, review:incompleteReview(patch, mergedReviewReason), exact_postimages:false}
-          : verify && patch.success === true
-          ? {status:Comparison.Compared, ...await verify(patch)}
-          : {status:Comparison.Skipped};
-        automaticReviews.set(patch, result);
-        return patch;
-      }
-      if (patch.success !== true) return {patch, review:refusedReview(patch), exact_postimages:false};
-      return {patch, ...await verify(patch)};
+      if (patch.success !== true)
+        return planResult(patch, {status:Comparison.Skipped, review:refusedReview(patch), exact_postimages:false});
+      const compared = metLaterChange(patch)
+        ? {status:Comparison.Skipped, review:incompleteReview(patch, mergedReviewReason), exact_postimages:false}
+        : verify ? {status:Comparison.Compared, ...await verify(patch)}
+        : {status:Comparison.Skipped, review:incompleteReview(patch, unsupported), exact_postimages:false};
+      const changed_since_read = await changedDependencies(dependencies);
+      const result = planResult(patch, compared, {adjusted, changed_since_read, changes});
+      if (changed_since_read.length) result.changed_since_read = changed_since_read;
+      return result;
     },
   });
   Object.defineProperty(globalThis.apply_patch_plan, "review", {
     value: function review(patch) {
-      const result = automaticReviews.get(patch);
-      if (result?.status === Comparison.Compared)
-        registerCommandEvidence.nativeReceipt(patch, "apply_patch", "operation_id");
-      return result ? {...result} : {status:Comparison.Unavailable};
+      const compared = comparisons.get(patch);
+      return compared ? {...compared} : {status:Comparison.Unavailable};
     },
   });
   // Scratch ownership and compensation bind their own write receipts before

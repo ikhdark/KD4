@@ -19,18 +19,12 @@
   function registerSearchDisplay(value, original, context) {
     const routine = routineSearch(original);
     if ((!routine && !isArray(original?.files)) || !inert(value, new Set()) || !same(value, original)) return;
-    const paged = hasOwn(original, 'pagination');
     const multipattern = isArray(original.pattern);
     const files = value.files?.map(file => {
       if (file === null || typeof file !== 'object' || isArray(file)) return file;
       const display = {...file};
       let changed = routine && !multipattern && dropSinglePatternCounts(display);
-      if (paged && isSafeInteger(context) && context >= 0 &&
-          file.hydration?.complete === true && file.source?.complete === true &&
-          file.source.delivered_selection_complete === true) {
-        const source = projectPageSource(file, context);
-        if (source !== undefined) { display.source = source; changed = true; }
-      }
+
       if (multipattern && isArray(file.pattern_counts)) {
         display.pattern_counts = file.pattern_counts.map(item => {
           if (!item || typeof item !== 'object' || !hasOwn(item, 'pattern')) return item;
@@ -42,21 +36,19 @@
       if (original.complete === true) {
         const ranges = projectSearchLineRanges(display);
         changed ||= ranges;
-        if (!paged) {
-          if (multipattern && projectSparseFileCounts(display, original.pattern_counts))
-            changed = true;
-          if (file.source) {
-            if (projectVerifiedPreviews(display, file)) changed = true;
-          } else if (projectUniformSearchPreviews(display, ranges) ||
-                     (multipattern && projectMixedSearchCounts(display))) {
-            changed = true;
-          }
+        if (multipattern && projectSparseFileCounts(display, original.pattern_counts))
+          changed = true;
+        if (file.source) {
+          if (projectVerifiedPreviews(display, file)) changed = true;
+        } else if (projectUniformSearchPreviews(display, ranges) ||
+                   (multipattern && projectMixedSearchCounts(display))) {
+          changed = true;
         }
       }
       if (routine && foldPlainLines(display)) changed = true;
       return changed ? display : file;
     });
-    const paths = files && original.complete === true && !paged && !hasOwn(value, 'file_paths')
+    const paths = files && original.complete === true && !hasOwn(value, 'file_paths')
       ? projectSearchPaths(files) : undefined;
     if (routine || paths || files.some((file, index) => file !== value.files[index])) {
       const projected = paths ? {file_paths: paths.file_paths, ...value, files: paths.files}
@@ -67,18 +59,19 @@
   }
   // A search that ran cleanly repeats its scope, policies and limits on every
   // print. Reaching the per-file line limit is routine too. Any read error,
-  // other gap or paged result prints in full, and scripts keep every field.
+  // other gap prints in full, and scripts keep every field.
   function routineSearch(original) {
     const coverage = original?.coverage;
     return coverage?.read_errors?.present === false && isArray(coverage.reasons) &&
       coverage.reasons.length === (coverage.result_limit_hit === true ? 1 : 0) &&
       coverage.observed?.files_searched > 0 &&
-      !['pagination', 'errors', 'regex_rejected'].some(key => hasOwn(original, key));
+      !['errors', 'regex_rejected'].some(key => hasOwn(original, key));
   }
   function compactRoutineSearch(projected, original, multipattern) {
     for (const key of ['pattern', 'search_complete', 'coverage', 'semantics'])
       delete projected[key];
-    if (original.delivery?.complete === true) delete projected.delivery;
+    // lines_omitted already says which lines are left out.
+    if (original.delivery?.complete === true || hasOwn(original, 'lines_omitted')) delete projected.delivery;
     if (!multipattern) delete projected.pattern_counts;
     else if (isArray(projected.pattern_counts))
       projected.pattern_counts = projected.pattern_counts.map(({complete, lower_bound, ...row}) => row);
@@ -145,42 +138,6 @@
     if (displaySize(compact, true) >= displaySize(counts, true)) return false;
     file.pattern_counts = compact;
     return true;
-  }
-  function projectPageSource(file, context) {
-    if (!isArray(file.lines) || !file.lines.length) return undefined;
-    const hits = file.lines.map(row => row?.line);
-    if (!hits.every(line => isSafeInteger(line) && line > 0)) return undefined;
-    const source = file.source;
-    const entry = get(source);
-    const native = entry && entry.sourceFragments && same(source, entry.original);
-    const baseline = native ? entry.original : source;
-    const display = native ? sourceDisplay(entry.projected, baseline) : source;
-    const rows = display.results;
-    // Do not trim errors, mixed selectors, or references to other bodies.
-    if (!isArray(rows) || !isArray(baseline.results) || rows.length !== baseline.results.length ||
-        !rows.every(row => row && typeof row.text === 'string' && !hasOwn(row, 'shared') &&
-          (!hasOwn(row, 'status') || row.status === SelectorStatus.Ok) &&
-          (!hasOwn(row, 'complete') || row.complete === true) &&
-          row.selector?.kind === 'lines' && isSafeInteger(row.selector.start) &&
-          isSafeInteger(row.selector.end))) return undefined;
-    const selectors = rows.map(row => row.selector);
-    if (hits.some(hit => !selectors.some(({start, end}) => start <= hit && hit <= end)))
-      return undefined;
-    const retained = [];
-    for (const [index, {start, end}] of selectors.entries()) {
-      if (hits.some(hit => start - hit <= context && hit - end <= context))
-        retained.push(index);
-    }
-    if (retained.length === rows.length) return undefined;
-    const trimmed = {...display, results: retained.map(index => rows[index]),
-      display_omitted_search_context_rows: rows.length - retained.length};
-    if (native) {
-      // This private view has no extraction identity. Pair each retained row
-      // with its own native coordinates; never reinterpret renumbered rows.
-      const frameOriginal = {...baseline, results: retained.map(index => baseline.results[index])};
-      set(trimmed, {original: trimmed, projected: trimmed, sourceFragments: true, frameOriginal});
-    }
-    return trimmed;
   }
   function projectSearchLineRanges(file) {
     if (hasOwn(file, 'line_ranges') || !isArray(file.lines) || file.lines.length < 16) return false;

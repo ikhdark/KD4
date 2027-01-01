@@ -18,7 +18,7 @@ pub(in crate::tools::registry) struct UnavailableModelProjectionOutput {
     pub(in crate::tools::registry) model_visible: FunctionToolOutput,
 }
 
-const CELL_RECOVERY_NOTICE: &str = "In Code Mode use await select_output(notice) on this whole notice; otherwise read with recovery.arguments.";
+const CELL_RECOVERY_NOTICE: &str = "In Code Mode use await select_output(artifact_id); otherwise read with recovery.arguments.";
 
 /// A host control, not cell output. Only emitted for a durable, complete
 /// artifact whose exact recovery instructions could not fit inline.

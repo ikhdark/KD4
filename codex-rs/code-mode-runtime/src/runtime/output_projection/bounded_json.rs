@@ -5,19 +5,6 @@ use codex_code_mode_protocol::OutputAttribution;
 use super::super::RuntimeState;
 use super::super::value::MAX_PAYLOAD_BYTES;
 
-pub(in crate::runtime) fn stringify<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> Option<v8::Local<'s, v8::String>> {
-    let function = scope
-        .get_slot::<RuntimeState>()
-        .map(|state| v8::Local::new(scope, &state.output_projector))?;
-    let receiver = v8::undefined(scope).into();
-    function
-        .call(scope, receiver, &[value])
-        .and_then(|value| v8::Local::<v8::String>::try_from(value).ok())
-}
-
 pub(in crate::runtime) fn stringify_with_limit<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'_, v8::Value>,

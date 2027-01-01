@@ -5,7 +5,6 @@ mod command_exits;
 mod tool_call;
 
 use super::RuntimeState;
-pub(super) use admission::callback_capacity_available;
 pub(super) use command_exits::CommandExits;
 pub(super) use command_exits::cell_source_callback;
 pub(super) use command_exits::hold_effects_callback;
@@ -39,5 +38,19 @@ pub(super) fn yield_control_callback(
         && let Some(event) = state.output_admission.admit_yield()
     {
         let _ = state.event_tx.send(event);
+    }
+}
+
+/// Keeps the function that prints what the script left unprinted.
+pub(super) fn at_cell_end_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _retval: v8::ReturnValue<v8::Value>,
+) {
+    if let Ok(function) = v8::Local::<v8::Function>::try_from(args.get(0)) {
+        let function = v8::Global::new(scope, function);
+        if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+            state.at_cell_end = Some(function);
+        }
     }
 }

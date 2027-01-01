@@ -1,9 +1,9 @@
 //! Storing, loading or deleting one session value.
 
-mod expired_search_keys;
 mod list_keys;
 mod session_fact;
 mod snapshot_bytes;
+mod own_entries;
 mod source_refs;
 
 use super::MAX_SESSION_STORED_VALUE_BYTES;
@@ -15,7 +15,6 @@ use super::stored_value_entry_bytes;
 use super::stored_value_limit_message;
 use super::stored_values::STORAGE_LIMIT_ADVICE;
 use super::value::throw_type_error;
-pub(super) use expired_search_keys::expired_search_keys_callback;
 pub(super) use list_keys::list_keys_callback;
 pub(super) use session_fact::session_fact;
 pub(super) use snapshot_bytes::snapshot_bytes;
@@ -44,6 +43,9 @@ pub(super) fn store_callback(
             return;
         }
     };
+    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+        own_entries::make_room(state, &key);
+    }
     let admission = scope.get_slot::<RuntimeState>().and_then(|state| {
         if (!state.stored_value_writes.contains_key(&key)
             && state.stored_value_writes.len() >= super::MAX_STORED_WRITES)

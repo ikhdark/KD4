@@ -255,7 +255,7 @@ fn render_code_mode_sample_for_definition(
                 let mut detail = format!("{prefix}{field}: {property}{suffix}");
                 if matches!(field, "pipe_stdin" | "close_stdin" | "acknowledge_only") {
                     detail.push('\n');
-                    detail.push_str(super::exec_prompt::FINISH_STDIN);
+                    detail.push_str(super::exec_prompt::PIPED_INPUT);
                 }
                 schemas.push((section, detail));
             }

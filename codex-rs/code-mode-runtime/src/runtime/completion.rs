@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use codex_code_mode_protocol::EDIT_DRAFT_KEPT;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
@@ -24,7 +26,31 @@ use super::receipt_status::BatchStatus;
 use super::value;
 use super::value::value_to_error_text;
 
-const CHECK_STORED_KEYS: &str = "Check listKeys() before reusing stored data.";
+const NO_STORED_VALUE: &str = "Nothing is stored under that key.";
+const MAX_CLOSEST_KEYS: usize = 3;
+
+/// The stored keys that share the most words with a key that is not there.
+fn closest_keys<'a>(wanted: &str, keys: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
+    let words = |key: &str| {
+        key.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.len() > 1)
+            .map(str::to_lowercase)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let wanted = words(wanted);
+    let mut scored = keys
+        .filter(|key| key.len() <= 128)
+        .map(|key| {
+            let shared = words(key).iter()
+                .filter(|word| wanted.iter().any(|other| other.starts_with(word.as_str()) || word.starts_with(other)))
+                .count();
+            (std::cmp::Reverse(shared), key.as_str())
+        })
+        .filter(|(shared, _)| shared.0 > 0)
+        .collect::<Vec<_>>();
+    scored.sort_unstable();
+    scored.into_iter().take(MAX_CLOSEST_KEYS).map(|(_, key)| key).collect()
+}
 
 pub(super) extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     v8::callback_scope!(unsafe scope, &message);
@@ -58,9 +84,30 @@ pub(super) extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     }
 }
 
-/// At a microtask checkpoint, unhandled rejections fail the cell. Remaining tool
-/// calls are reported as unawaited work and cancelled by the host before terminal
-/// delivery.
+/// How long the calls that a failed script had already started may still settle.
+const SETTLE_AFTER_FAILURE: Duration = Duration::from_secs(15);
+const SCRIPT_ALREADY_FAILED: &str = "The script has already failed, so this call was not started.";
+
+/// The error that ends the cell once the calls started before it have settled.
+pub(super) struct ScriptFailure {
+    error_text: String,
+    settle_by: Instant,
+}
+
+/// Why a call that the script makes after its failure does not start.
+pub(super) fn refused_after_failure(state: &RuntimeState) -> Option<&'static str> {
+    state.script_failure.is_some().then_some(SCRIPT_ALREADY_FAILED)
+}
+
+/// How long the isolate may wait for the next result, or None while the script has not failed.
+pub(super) fn remaining_settle_time(scope: &v8::PinScope<'_, '_>) -> Option<Duration> {
+    let failure = scope.get_slot::<RuntimeState>()?.script_failure.as_ref()?;
+    Some(failure.settle_by.saturating_duration_since(Instant::now()))
+}
+
+/// At a microtask checkpoint, an unhandled rejection fails the cell. Neither that nor the end
+/// of the script throws away a call that is still running: its result belongs to the cell.
+/// After a failure the wait is bounded and nothing new starts.
 /// A true result means the terminal event has been sent; stop pumping the isolate.
 pub(super) fn finish_if_settled(
     scope: &mut v8::PinScope<'_, '_>,
@@ -71,6 +118,15 @@ pub(super) fn finish_if_settled(
         // The termination dropped the queued continuations, so a pending
         // promise can no longer settle. send_result names the cause.
         send_scope_result(scope, event_tx, None);
+        return true;
+    }
+    let calls_running = scope.get_slot::<RuntimeState>().is_some_and(|state| !state.pending_tool_calls.is_empty());
+    if let Some(remaining) = remaining_settle_time(scope) {
+        if calls_running && !remaining.is_zero() {
+            return false;
+        }
+        let failure = scope.get_slot_mut::<RuntimeState>().and_then(|state| state.script_failure.take());
+        send_scope_result(scope, event_tx, failure.map(|failure| failure.error_text));
         return true;
     }
     let unhandled = scope.get_slot::<RuntimeState>().and_then(|state| {
@@ -103,7 +159,7 @@ pub(super) fn finish_if_settled(
             v8::PromiseState::Pending => {
                 // Called only after a microtask checkpoint. Without a tool
                 // call there is no producer that can wake JS.
-                if scope.get_slot::<RuntimeState>().is_some_and(|state| !state.pending_tool_calls.is_empty()) {
+                if calls_running {
                     return false;
                 }
                 Some("unresolved top-level promise: no pending tool call can resolve it".to_string())
@@ -117,8 +173,32 @@ pub(super) fn finish_if_settled(
     } else {
         None
     };
+    if calls_running {
+        if let Some(error_text) = error_text
+            && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+        {
+            state.drop_queued_calls();
+            state.script_failure = Some(ScriptFailure { error_text, settle_by: Instant::now() + SETTLE_AFTER_FAILURE });
+        }
+        return false;
+    }
+    if error_text.is_none() {
+        print_leftovers(scope);
+    }
     send_scope_result(scope, event_tx, error_text);
     true
+}
+
+/// A result that the script neither printed nor looked into is printed by its helper.
+fn print_leftovers(scope: &mut v8::PinScope<'_, '_>) {
+    let Some(function) = scope.get_slot_mut::<RuntimeState>().and_then(|state| state.at_cell_end.take()) else {
+        return;
+    };
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = tc.init();
+    let function = v8::Local::new(&tc, &function);
+    let receiver = v8::undefined(&tc).into();
+    let _ = function.call(&tc, receiver, &[]);
 }
 
 pub(super) fn send_scope_result(
@@ -134,16 +214,6 @@ pub(super) fn send_scope_result(
     send_result(scope, event_tx, stored_value_writes, error_text);
 }
 
-fn unawaited_tool_error(scope: &v8::PinScope<'_, '_>) -> Option<String> {
-    scope.get_slot::<RuntimeState>().and_then(|state| {
-        (!state.pending_tool_calls.is_empty()).then(|| {
-            format!(
-                "cell completed with {} unawaited tool call(s); outstanding tool work is cancelled",
-                state.pending_tool_calls.len()
-            )
-        })
-    })
-}
 
 const EDIT_DRAFT_PREFIX: &str = "edit_source:";
 const SCRIPT_EXCEPTION: &str = "Script exception: ";
@@ -180,9 +250,7 @@ pub(super) fn send_result(
     } else {
         error_text
     };
-    // Tool calls are cancelled by the owner at completion. Every terminal path
-    // reports abandoned ones as a failure, without replacing an earlier error.
-    let error_text = error_text.or_else(|| unawaited_tool_error(scope));
+
     // Catching an admission error and completing successfully can compact and
     // commit retained evidence. A failed quota-exceeding cell is transactional:
     // do not commit the prefix of its writes.
@@ -194,32 +262,39 @@ pub(super) fn send_result(
     // Preserve the normal store transaction, including concurrent read checks,
     // cancellation and quota rejection. Never replay code or replace a user key.
     let mut error_text = error_text;
-    // Optional loads still return undefined. Only identify literal misses on
-    // the error path, without listing stored values or guessing a replacement.
+    // Optional loads still return undefined. Only identify misses on
+    // the error path, with the keys that come closest.
     if let Some(error) = error_text.as_mut()
         && error.starts_with("TypeError: Cannot read properties of undefined")
         && !error.contains(value::HELPER_MARKER)
         && let Some(state) = scope.get_slot::<RuntimeState>()
-        && let (Some(reads), Some(source)) = (&state.stored_value_reads, &state.edit_source)
+        && let Some(reads) = &state.stored_value_reads
     {
         let mut missing = reads.iter().filter(|key| {
             !state.stored_values.contains_key(*key)
                 && !stored_value_writes.contains_key(*key)
                 && key.len() <= 128
-                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
-                && (source.contains(&format!("load(\"{key}\")"))
-                    || source.contains(&format!("load('{key}')")))
         });
         if let Some(key) = missing.next() && missing.next().is_none() {
-            error.push_str(&format!(
-                "\nload({key:?}) returned undefined. {CHECK_STORED_KEYS}"
-            ));
+            let closest = closest_keys(key, state.stored_values.keys());
+            error.push_str(&format!("\nload({key:?}) returned undefined. {NO_STORED_VALUE}"));
+            if !closest.is_empty() {
+                error.push_str(&format!(" Closest: {}.", closest.join(", ")));
+            }
         }
+    }
+    // A script that tested for the tool never gets here with this text.
+    if let Some(error) = error_text.as_mut()
+        && error.starts_with("TypeError: ")
+        && !error.contains(value::HELPER_MARKER)
+        && let Some(missing) = scope.get_slot::<RuntimeState>().and_then(|state| state.unresolved_tool.as_ref())
+    {
+        error.push_str(&format!("\nresolve_tool returned undefined: {missing}"));
     }
     // Name the field that was missing, unless a missing stored key already explains it.
     if let Some(error) = error_text.as_mut()
         && !error.contains(value::HELPER_MARKER)
-        && !error.contains(CHECK_STORED_KEYS)
+        && !error.contains(NO_STORED_VALUE)
         && let Some(state) = scope.get_slot::<RuntimeState>()
         && let Some(hint) = super::result_shapes::explain(state, error.strip_prefix(UNHANDLED_REJECTION).unwrap_or(error))
     {

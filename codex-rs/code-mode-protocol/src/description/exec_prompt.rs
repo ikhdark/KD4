@@ -37,6 +37,7 @@ mod tools;
 pub(super) use output::RECOVER_OUTPUT;
 pub(super) use processes::FINISH_STDIN;
 pub use prototypes::OFFLINE_TURN;
+pub(super) use processes::PIPED_INPUT;
 pub use prototypes::evidence_helper_guidance;
 
 /// Locator of the index of executable helpers and native contracts.
@@ -47,13 +48,12 @@ pub const SCRIPT_RUNNING: &str = script_running!();
 type WorkflowContract = fn() -> serde_json::Value;
 
 /// The sections of the reference. The exec description lists the same names.
-const WORKFLOWS: [(&str, WorkflowContract); 9] = [
+const WORKFLOWS: [(&str, WorkflowContract); 8] = [
     ("retained_output", output::retained_output),
     ("source_evidence", sources::source_evidence),
     ("file_workflows", edits::file_workflows),
     ("processes", processes::processes),
     ("declared_workflows", cell::declared_workflows),
-    ("projections", output::projections),
     ("cell_state", cell::cell_state),
     ("prototypes", prototypes::prototypes),
     ("tool_discovery", tools::tool_discovery),

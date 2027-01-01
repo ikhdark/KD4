@@ -14,7 +14,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-const CARGO_JSON: &str = "--message-format=json";
+pub(super) const CARGO_JSON: &str = "--message-format=json";
 const CRATE_ROOTS: [&str; 2] = ["src/lib.rs", "src/main.rs"];
 
 #[derive(Deserialize)]
