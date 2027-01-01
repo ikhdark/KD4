@@ -2,15 +2,16 @@
 //! the notice that says so.
 
 use super::*;
+use crate::unified_exec::process_inventory::ObservationStatus;
+use crate::unified_exec::process_inventory::command_preview;
 
 const UNIFIED_EXEC_RESUME_INVALIDATION_START: &str = "<unified_exec_resume_invalidated>";
 const UNIFIED_EXEC_RESUME_INVALIDATION_END: &str = "</unified_exec_resume_invalidated>";
-const PROCESSES_NOT_CARRIED_OVER: &str = concat!(
-    "Processes and cells from before this resume or fork cannot be controlled here; do not poll their session IDs. ",
-    "Whether they finished is not established beyond their results: they may have taken effect, so check before repeating one. ",
-    "Read a saved result with manage_process/wait (session_id, incarnation), saved output by raw_output_artifact_id. ",
-    "Newly returned session IDs are valid. Recorded handles:",
-);
+const PROCESSES_NOT_CARRIED_OVER: &str =
+    "Processes and cells from before this resume or fork cannot be controlled here; only newly returned session IDs are valid.";
+const NO_RECORDED_END: &str =
+    "These commands have no recorded end and may have taken effect, so check before repeating one (read_tool_output reads a log):";
+const MAX_LISTED_COMMANDS: usize = 32;
 
 /// Reserve handles from the entire reloaded rollout, including compacted and
 /// rolled-back spans. Those handles may still be present in retained receipts.
@@ -159,13 +160,14 @@ pub(in crate::session) fn unified_exec_resume_invalidation(
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
                 {
-                    let artifact = entry["raw_output_artifact_id"]
-                        .as_str()
-                        .filter(|id| id.len() <= 160)
-                        .map(str::to_string);
-                    record_resume_handle(
-                        handles, id, entry["incarnation"].as_str(), artifact, observed_at,
-                    );
+                    record_resume_handle(handles, id, ResumeHandle {
+                        incarnation: parse_incarnation(entry["incarnation"].as_str()),
+                        call_id: entry["call_id"].as_str().map(str::to_string),
+                        artifact: recorded_artifact(&entry["raw_output_artifact_id"]),
+                        command: entry["command_preview"].as_str().map(str::to_string),
+                        exited: entry["status"] == ObservationStatus::Exited.as_str(),
+                        observed_at,
+                    });
                 }
             }
         }
@@ -191,12 +193,19 @@ pub(in crate::session) fn unified_exec_resume_invalidation(
         else {
             continue;
         };
-        let artifact = command
-            .output_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.raw_output_artifact_id.clone());
-        let incarnation = command.output_metadata.as_ref().and_then(|metadata| metadata.incarnation.as_deref());
-        record_resume_handle(&mut handles, id, incarnation, artifact, (true, position));
+        let metadata = command.output_metadata.as_ref();
+        let text = match codex_shell_command::parse_command::extract_shell_command(&command.command) {
+            Some((_, script)) => script.to_string(),
+            None => command.command.join(" "),
+        };
+        record_resume_handle(&mut handles, id, ResumeHandle {
+            incarnation: parse_incarnation(metadata.and_then(|metadata| metadata.incarnation.as_deref())),
+            call_id: Some(command.id.clone()),
+            artifact: metadata.and_then(|metadata| metadata.raw_output_artifact_id.clone()),
+            command: Some(command_preview(&text)),
+            exited: command.exit_code.is_some() || metadata.is_some_and(|metadata| metadata.process_exited),
+            observed_at: (true, position),
+        });
     }
     let has_old_sessions = history
         .iter()
@@ -226,25 +235,30 @@ pub(in crate::session) fn unified_exec_resume_invalidation(
     if !has_old_sessions && recorded.is_none() && handles.is_empty() {
         return None;
     }
+    // A recorded end needs no check, and its result and log are in the recording.
     // Process IDs are random, so ID order is not recency. Keep the most
-    // recently observed handles and list them chronologically.
-    let omitted = handles.len().saturating_sub(32);
-    let mut recorded_handles = handles.into_iter().collect::<Vec<_>>();
-    recorded_handles.sort_by_key(|(_, handle)| std::cmp::Reverse(handle.observed_at));
-    recorded_handles.truncate(32);
-    recorded_handles.reverse();
-    let recorded_handles = recorded_handles.into_iter().map(|(session_id, handle)| {
-        serde_json::json!({
-            "session_id": session_id,
-            "incarnation": handle.incarnation,
-            "raw_output_artifact_id": handle.artifact,
-        })
-    }).collect::<Vec<_>>();
-    let evidence = serde_json::json!({"recorded_process_handles": recorded_handles,
-        "omitted_handle_count": omitted});
-    let text = format!(
-        "{UNIFIED_EXEC_RESUME_INVALIDATION_START}\n{PROCESSES_NOT_CARRIED_OVER}\n{evidence}\n{UNIFIED_EXEC_RESUME_INVALIDATION_END}"
-    );
+    // recently observed commands and list them chronologically.
+    let mut open = handles.into_iter().filter(|(_, handle)| !handle.exited).collect::<Vec<_>>();
+    open.sort_by_key(|(_, handle)| handle.observed_at);
+    let omitted = open.len().saturating_sub(MAX_LISTED_COMMANDS);
+    let mut text = format!("{UNIFIED_EXEC_RESUME_INVALIDATION_START}\n{PROCESSES_NOT_CARRIED_OVER}\n");
+    if !open.is_empty() {
+        text.push_str(NO_RECORDED_END);
+        text.push('\n');
+    }
+    if omitted > 0 {
+        text.push_str(&format!("- {omitted} earlier ones, not listed\n"));
+    }
+    for (session_id, handle) in &open[omitted..] {
+        let command = handle.command.as_deref().unwrap_or("unknown command");
+        let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.push_str(&format!("- `{command}` (session {session_id}"));
+        if let Some(artifact) = &handle.artifact {
+            text.push_str(&format!(", log {artifact}"));
+        }
+        text.push_str(")\n");
+    }
+    text.push_str(UNIFIED_EXEC_RESUME_INVALIDATION_END);
     if !has_old_sessions
         && let Some(notice) = recorded.map(|notice| &history[notice])
         && let ResponseItem::Message { content, .. } = notice
@@ -260,50 +274,75 @@ pub(in crate::session) fn unified_exec_resume_invalidation(
         internal_chat_message_metadata_passthrough: None,
     })
 }
-/// Saved-output reference and latest observation of each recorded process
-/// handle. Prefer the order of canonical lifecycle records
-/// `(true, rollout position)` to receipt history `(false, history position)`.
+
+/// What the recording says about each process handle. Prefer the order of
+/// canonical lifecycle records `(true, rollout position)` to receipt history
+/// `(false, history position)`.
 type ResumeHandles = std::collections::BTreeMap<u32, ResumeHandle>;
 
 struct ResumeHandle {
     incarnation: Option<uuid::Uuid>,
+    call_id: Option<String>,
     artifact: Option<String>,
+    command: Option<String>,
+    exited: bool,
     observed_at: (bool, usize),
 }
 
-fn record_resume_handle(
-    handles: &mut ResumeHandles,
-    id: u32,
-    incarnation: Option<&str>,
-    artifact: Option<String>,
-    observed_at: (bool, usize),
-) {
-    let incarnation = incarnation.and_then(|value| uuid::Uuid::parse_str(value).ok());
-    let retained = handles.entry(id).or_insert(ResumeHandle {
-        incarnation,
-        artifact: None,
-        observed_at,
-    });
-    // Never pair a saved output with another lifetime of the same numeric ID.
-    // Receipt history is scanned last but cannot supersede a lifecycle record.
-    let newer = observed_at >= retained.observed_at;
-    if newer {
-        retained.observed_at = observed_at;
+impl ResumeHandle {
+    /// `None` when neither identity is known on both sides.
+    fn same_lifetime(&self, other: &Self) -> Option<bool> {
+        self.incarnation
+            .zip(other.incarnation)
+            .map(|(one, other)| one == other)
+            .or_else(|| Some(self.call_id.as_ref()? == other.call_id.as_ref()?))
     }
-    // A start event has neither field. It must not erase a terminal
-    // observation, nor may an artifact without a UUID borrow an unrelated one.
-    if incarnation == retained.incarnation {
-        if artifact.is_some() && (newer || retained.artifact.is_none()) {
-            retained.artifact = artifact;
+}
+
+fn parse_incarnation(value: Option<&str>) -> Option<uuid::Uuid> {
+    value.and_then(|value| uuid::Uuid::parse_str(value).ok())
+}
+
+fn recorded_artifact(value: &serde_json::Value) -> Option<String> {
+    value.as_str().filter(|id| id.len() <= 160).map(str::to_string)
+}
+
+fn record_resume_handle(handles: &mut ResumeHandles, id: u32, seen: ResumeHandle) {
+    let retained = match handles.entry(id) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(seen);
+            return;
         }
-    } else if (newer && incarnation.is_some())
-        || (retained.incarnation.is_none() && retained.artifact.is_none())
-    {
-        retained.incarnation = incarnation;
-        retained.artifact = artifact;
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+    };
+    // Never pair a saved output or an exit with another lifetime of the same
+    // numeric ID. Receipt history is scanned last but cannot supersede a
+    // lifecycle record.
+    let newer = seen.observed_at >= retained.observed_at;
+    let observed_at = retained.observed_at.max(seen.observed_at);
+    let fills_unidentified = retained.incarnation.is_none() && retained.artifact.is_none();
+    match seen.same_lifetime(retained) {
+        // A start event has neither log nor exit. It must not erase a terminal observation.
+        Some(true) => merge_resume_handle(retained, seen, newer),
+        None if fills_unidentified => merge_resume_handle(retained, seen, newer),
+        Some(false) | None => {
+            if newer && (seen.incarnation.is_some() || seen.call_id.is_some()) {
+                *retained = seen;
+            }
+        }
     }
+    retained.observed_at = observed_at;
 }
 
+fn merge_resume_handle(retained: &mut ResumeHandle, seen: ResumeHandle, newer: bool) {
+    if seen.artifact.is_some() && (newer || retained.artifact.is_none()) {
+        retained.artifact = seen.artifact;
+    }
+    retained.incarnation = retained.incarnation.or(seen.incarnation);
+    retained.call_id = retained.call_id.take().or(seen.call_id);
+    retained.command = retained.command.take().or(seen.command);
+    retained.exited |= seen.exited;
+}
 fn collect_command_receipt_handle(
     value: &serde_json::Value,
     observed_at: (bool, usize),
@@ -331,12 +370,13 @@ fn collect_command_receipt_handle(
     let Some(id) = id else {
         return false;
     };
-    let artifact = value["raw_output_artifact_id"]
-        .as_str()
-        .filter(|id| id.len() <= 160)
-        .map(str::to_string);
-    record_resume_handle(
-        handles, id, value["session_capabilities"]["incarnation"].as_str(), artifact, observed_at,
-    );
+    record_resume_handle(handles, id, ResumeHandle {
+        incarnation: parse_incarnation(value["session_capabilities"]["incarnation"].as_str()),
+        call_id: None,
+        artifact: recorded_artifact(&value["raw_output_artifact_id"]),
+        command: None,
+        exited: value["process_exited"] == true,
+        observed_at,
+    });
     true
 }
