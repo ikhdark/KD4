@@ -37,6 +37,7 @@ use issue::CommandPreflightIssue;
 use issue::truncate;
 use local_read::repair_local_read;
 use rg_leaf_glob::LeafResolution;
+use rg_leaf_glob::expand_in_script;
 use rg_leaf_glob::local_search_path;
 use rg_leaf_glob::powershell_invocation;
 use rg_leaf_glob::repair_powershell_rg_leaf_glob;
@@ -167,6 +168,7 @@ pub async fn preflight_invocation_in_environment(
         let cwd = cwd.to_path_buf();
         if let Ok(Some(repaired)) = crate::run_blocking_command_analysis(move || {
             repair_powershell_rg_leaf_glob(&invocation, &command, &cwd)
+                .or_else(|| expand_in_script(&invocation, &command, &cwd))
         })
         .await
         {
