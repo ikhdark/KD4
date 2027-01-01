@@ -316,7 +316,7 @@ pub struct FsCopyParams {
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
     pub destination_path: AbsolutePathBuf,
-    /// Required for directory copies; ignored for file copies.
+    /// Ignored: a directory is always copied with its contents. Older clients still send it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recursive: bool,
 }

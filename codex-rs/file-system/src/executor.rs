@@ -251,7 +251,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         source_path: &'a PathUri,
         destination_path: &'a PathUri,
-        copy_options: CopyOptions,
     ) -> ExecutorFileSystemFuture<'a, ()>;
 }
 
@@ -264,11 +263,6 @@ pub struct CreateDirectoryOptions {
 pub struct RemoveOptions {
     pub recursive: bool,
     pub force: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CopyOptions {
-    pub recursive: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -7,7 +7,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::check_file_system_cancelled;
 use super::run_cancellable_file_system_task;
-use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
 use codex_file_system::FileSystemResult;
 use crate::RemoveOptions;
@@ -57,7 +56,6 @@ pub(super) async fn remove(
 pub(super) async fn copy(
     source_path: &PathUri,
     destination_path: &PathUri,
-    options: CopyOptions,
 ) -> FileSystemResult<()> {
     let source_path = source_path.to_abs_path()?.into_path_buf();
     let destination_path = destination_path.to_abs_path()?.into_path_buf();
@@ -66,12 +64,6 @@ pub(super) async fn copy(
         let file_type = metadata.file_type();
 
         if file_type.is_dir() {
-            if !options.recursive {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "fs/copy requires recursive: true when sourcePath is a directory",
-                ));
-            }
             let source_root = std::fs::canonicalize(&source_path)?;
             copy_dir_recursive(&source_path, &destination_path, &source_root, &cancel)?;
             return Ok(());
