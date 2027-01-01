@@ -12,7 +12,7 @@ const OWN_PREFIXES: [&str; 3] = ["__search_files_v2_", "edit_source:", "patch_pl
 /// From here on a value of ordinary size may no longer fit.
 const CROWDED_BYTES: usize = MAX_SESSION_STORED_VALUE_BYTES / 4 * 3;
 
-/// Removes drafts that this cell has not read, in the order of their kind and name, until there is
+/// Removes drafts that this cell is not known to have read (a listing ends the record of reads), in the order of their kind and name, until there is
 /// room for `key`. Values that a script stored stay.
 pub(super) fn make_room(state: &mut RuntimeState, key: &str) {
     let crowded = |state: &RuntimeState| {
@@ -24,7 +24,7 @@ pub(super) fn make_room(state: &mut RuntimeState, key: &str) {
     }
     let mut own = state.stored_values.keys()
         .filter(|name| name.as_str() != key
-            && state.stored_value_reads.as_ref().is_some_and(|reads| !reads.contains(*name)))
+            && state.stored_value_reads.as_ref().is_none_or(|reads| !reads.contains(*name)))
         .filter_map(|name| Some((OWN_PREFIXES.iter().position(|prefix| name.starts_with(prefix))?, name.clone())))
         .collect::<Vec<_>>();
     own.sort_unstable();
