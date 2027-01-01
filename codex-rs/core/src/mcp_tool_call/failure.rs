@@ -20,6 +20,19 @@ const RESPONSE_RECEIVED: &str = "MCP responded, but the failure does not establi
 const RECONCILE_BEFORE_RETRY: &str =
     "Check the originating MCP operation and reconcile external state before retrying. Do not automatically replay it.";
 
+/// A script sees only the error. The whole answer stays with the call's result.
+const MAX_REASON_BYTES: usize = 2_000;
+
+/// The server's own error text, or KD4's refusal.
+pub(super) fn failure_reason(result: &Result<CallToolResult, String>) -> Option<String> {
+    let text = match result {
+        Err(message) => message.trim().to_owned(),
+        Ok(result) => result.content.iter().filter_map(|part| part["text"].as_str())
+            .map(str::trim).collect::<Vec<_>>().join("\n"),
+    };
+    (!text.is_empty()).then(|| codex_utils_string::truncate_middle_chars(&text, MAX_REASON_BYTES))
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum McpFailureState {
@@ -105,7 +118,9 @@ impl McpFailure {
         }
     }
 
-    pub(super) fn into_tool_failure(self, owner_call_id: &str, server: &str, tool: &str) -> ToolFailure {
+    pub(super) fn into_tool_failure(
+        self, owner_call_id: &str, server: &str, tool: &str, reason: Option<&str>,
+    ) -> ToolFailure {
         let dispatch = self.phase.dispatch();
         let mut failure = match dispatch {
             McpFailureState::NotAdmitted => {
@@ -123,6 +138,10 @@ impl McpFailure {
             )
             .with_completed_execution(),
         };
+        // Some refusals already say that nothing was sent.
+        if let Some(reason) = reason.filter(|reason| *reason != failure.message) {
+            failure.message = format!("{reason}\n{}", failure.message);
+        }
         if failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown {
             failure.safe_next_actions = vec![
                 RECONCILE_BEFORE_RETRY.into(),

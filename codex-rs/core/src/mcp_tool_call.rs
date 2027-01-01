@@ -80,15 +80,15 @@ pub(crate) async fn handle_mcp_tool_call(
     let sampled_server = tool_info.server_name.as_str();
     let sampled_tool_name = tool_info.tool.name.as_ref();
     let owner_call_id = mcp_owner_call_id(turn_context, &call_id);
-    let failure_receipt = |failure: McpFailure| {
-        failure.into_tool_failure(&owner_call_id, sampled_server, sampled_tool_name)
+    let failure_receipt = |failure: McpFailure, reason: Option<&str>| {
+        failure.into_tool_failure(&owner_call_id, sampled_server, sampled_tool_name, reason)
     };
     // Dispatch already parsed and validated the exact post-hook argument object.
     let cancelled = |tool_input| {
         let (message, failure) = McpFailure::cancelled(false);
         HandledMcpToolCall {
             result: CallToolResult::from_error_text(message.to_string()),
-            failure: Some(failure_receipt(failure)),
+            failure: Some(failure_receipt(failure, None)),
             tool_input,
         }
     };
@@ -160,12 +160,13 @@ pub(crate) async fn handle_mcp_tool_call(
         outcome.metric_duration,
     );
 
+    let reason = outcome.failure.as_ref().and_then(|_| failure::failure_reason(&outcome.result));
     HandledMcpToolCall {
         result: CallToolResult::from_result(outcome.result),
         tool_input: invocation
             .arguments
             .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
-        failure: outcome.failure.map(failure_receipt),
+        failure: outcome.failure.map(|failure| failure_receipt(failure, reason.as_deref())),
     }
 }
 
