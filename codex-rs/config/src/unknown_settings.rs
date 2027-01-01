@@ -14,8 +14,18 @@ use crate::strict_config::ignored_nested_settings;
 
 const UNKNOWN_SETTINGS: &str = "Settings that this build does not know, which have no effect";
 
+/// Settings of other Codex versions that only concern comfort, output or the model. No other name
+/// says by itself that it is harmless, so a file with one is refused, unless it is a misspelling
+/// of a known harmless setting.
+const HARMLESS_ELSEWHERE: &[&str] = &[
+    "check_for_update_on_startup", "compact_prompt", "commit_attribution", "file_opener", "log_dir",
+    "model_auto_compact_token_limit", "model_catalog_json", "model_context_window", "notice",
+    "notify", "plan_mode_reasoning_effort", "project_doc_fallback_filenames", "review_model",
+    "suppress_unstable_features_warning", "tool_output_token_limit", "tui",
+];
+
 /// Parts of names, in this or another version, whose settings restrict what may run or where data
-/// goes. Ignoring one of these could permit more than the user asked for, so the load is refused.
+/// goes. A misspelling of one could permit more than the user asked for, so the load is refused.
 const RESTRICTIVE_NAME_PARTS: &[&str] = &[
     "access", "admin", "allow", "analytic", "approv", "auth", "block", "confirm", "cred", "deny",
     "disable", "elevat", "enable", "encrypt", "escalat", "exec", "forbid", "forced", "guard",
@@ -109,8 +119,11 @@ fn known_top_level(name: &str) -> bool {
 
 fn may_be_ignored(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if HARMLESS_ELSEWHERE.contains(&name.as_str()) {
+        return true;
+    }
     !RESTRICTIVE_NAME_PARTS.iter().any(|part| name.contains(part))
-        && nearest(&name, &known_names(&[])).is_none_or(|known| {
+        && nearest(&name, &known_names(&[])).is_some_and(|known| {
             !RESTRICTIVE_SETTINGS.contains(&known.as_str())
                 && !RESTRICTIVE_NAME_PARTS.iter().any(|part| known.contains(part))
         })
