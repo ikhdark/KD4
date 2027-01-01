@@ -43,12 +43,12 @@ pub(crate) use notification_filter::OutboundNotificationOptOuts;
 pub(crate) use notification_filter::apply_session_capabilities;
 pub(crate) use request_ingress::ConnectionRequestIngress;
 pub(crate) use request_ingress::QueuedConnectionRequest;
+pub(crate) use request_ingress::request_never_fits;
 use notification_filter::should_skip_notification;
 use notification_filter::should_skip_notification_for_connection;
 
 pub(crate) struct ConnectionState {
     pub(crate) outbound_initialized: Arc<AtomicBool>,
-    pub(crate) outbound_experimental_api_enabled: Arc<AtomicBool>,
     pub(crate) outbound_opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
     pub(crate) session: Arc<ConnectionSessionState>,
     pub(crate) request_ingress: Option<ConnectionRequestIngress>,
@@ -60,12 +60,10 @@ pub(crate) struct ConnectionState {
 impl ConnectionState {
     pub(crate) fn new(
         outbound_initialized: Arc<AtomicBool>,
-        outbound_experimental_api_enabled: Arc<AtomicBool>,
         outbound_opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
     ) -> Self {
         Self {
             outbound_initialized,
-            outbound_experimental_api_enabled,
             outbound_opted_out_notification_methods,
             session: Arc::new(ConnectionSessionState::new()),
             request_ingress: None,
@@ -77,7 +75,6 @@ impl ConnectionState {
 
 pub(crate) struct OutboundConnectionState {
     pub(crate) initialized: Arc<AtomicBool>,
-    pub(crate) experimental_api_enabled: Arc<AtomicBool>,
     pub(crate) opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
     pub(crate) writer: mpsc::Sender<QueuedOutgoingMessage>,
     disconnect_sender: Option<CancellationToken>,
@@ -95,7 +92,6 @@ pub(crate) struct OutboundConnectionState {
 pub(crate) struct StdioOutboundDrain {
     connection_id: ConnectionId,
     initialized: Arc<AtomicBool>,
-    experimental_api_enabled: Arc<AtomicBool>,
     opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
     incomplete: Arc<AtomicBool>,
 }
@@ -126,7 +122,6 @@ impl StdioOutboundDrain {
             _ => return,
         };
         if !should_skip_notification(
-            &self.experimental_api_enabled,
             &self.opted_out_notification_methods,
             message,
         ) {
@@ -139,7 +134,6 @@ impl OutboundConnectionState {
     pub(crate) fn new(
         writer: mpsc::Sender<QueuedOutgoingMessage>,
         initialized: Arc<AtomicBool>,
-        experimental_api_enabled: Arc<AtomicBool>,
         opted_out_notification_methods: Arc<OutboundNotificationOptOuts>,
         disconnect_sender: Option<CancellationToken>,
         transport_shutdown: CancellationToken,
@@ -147,7 +141,6 @@ impl OutboundConnectionState {
         let is_stdio = disconnect_sender.is_none();
         Self {
             initialized,
-            experimental_api_enabled,
             opted_out_notification_methods,
             writer,
             disconnect_sender,
@@ -165,7 +158,6 @@ impl OutboundConnectionState {
         self.stdio_drain = Some(StdioOutboundDrain {
             connection_id,
             initialized: Arc::clone(&self.initialized),
-            experimental_api_enabled: Arc::clone(&self.experimental_api_enabled),
             opted_out_notification_methods: Arc::clone(&self.opted_out_notification_methods),
             incomplete: Arc::new(AtomicBool::new(false)),
         });

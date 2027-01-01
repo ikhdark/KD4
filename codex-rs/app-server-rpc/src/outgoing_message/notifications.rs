@@ -67,12 +67,12 @@ impl ThreadScopedOutgoingMessageSender {
             .await;
     }
 
-    pub async fn send_experimental_notification_to_subscriber(
+    pub async fn send_notification_to_subscriber(
         &self,
         connection_id: ConnectionId,
         notification: ServerNotification,
     ) {
-        if self.experimental_api_connection_ids.contains(&connection_id) {
+        if self.connection_ids.contains(&connection_id) {
             self.outgoing
                 .send_thread_notification(&[connection_id], notification)
                 .await;

@@ -40,7 +40,7 @@ pub(super) async fn publish_applied_settings(
     }
     if let Some((connection_id, update_id)) = settings_update {
         outgoing
-            .send_experimental_notification_to_subscriber(
+            .send_notification_to_subscriber(
                 connection_id,
                 ServerNotification::ThreadSettingsUpdated(ThreadSettingsUpdatedNotification {
                     update_id: Some(update_id),

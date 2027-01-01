@@ -280,18 +280,10 @@ macro_rules! client_request_definitions {
         }
 
         impl ClientResponsePayload {
-            /// Project a wire reply without redacting the authoritative payload used for analytics.
-            pub fn to_projected_result(
-                &self,
-                experimental_api_enabled: bool,
-            ) -> std::result::Result<crate::Result, serde_json::Error> {
-                let mut value = match self {
+            pub fn to_result(&self) -> std::result::Result<crate::Result, serde_json::Error> {
+                match self {
                     $( Self::$variant(response) => serde_json::to_value(response), )*
-                }?;
-                if !experimental_api_enabled {
-                    self.strip_experimental_output_fields(&mut value);
                 }
-                Ok(value)
             }
 
             pub fn into_client_response(self, request_id: RequestId) -> Option<ClientResponse> {

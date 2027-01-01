@@ -80,7 +80,7 @@ impl ThreadRequestProcessor {
         let instruction_sources = codex_thread.instruction_source_paths().await;
         let SessionConfiguredEvent { rollout_path, .. } = session_configured;
         match self
-            .ensure_conversation_listener(thread_id, request_id.connection_id, false)
+            .ensure_conversation_listener(thread_id, request_id.connection_id)
             .await
         {
             Ok(EnsureConversationListenerResult::Attached) => {

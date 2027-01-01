@@ -185,6 +185,7 @@ impl ThreadRequestProcessor {
         _thread_list_state_permit.release_state();
         // Core may borrow a runtime loaded while cold history/config were awaited.
         let running_resume_params = params.history.is_none().then(|| params.clone());
+        let include_turns = !params.excludes_turns();
         let ThreadResumeParams {
             thread_id: _,
             dynamic_tool_executor,
@@ -200,10 +201,9 @@ impl ThreadRequestProcessor {
             base_instructions,
             developer_instructions,
             personality,
-            exclude_turns,
+            exclude_turns: _,
             initial_turns_page,
         } = params;
-        let include_turns = !exclude_turns;
         let applied_overrides = request_overrides.clone();
 
         let history_load = request_phase_observation(diagnostic_operation, "thread_resume_history_load");

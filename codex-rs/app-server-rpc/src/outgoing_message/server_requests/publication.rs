@@ -67,17 +67,14 @@ impl ThreadScopedOutgoingMessageSender {
         &self,
         payload: ServerRequestPayload,
     ) -> (Option<RequestId>, PendingClientRequest) {
-        let (connection_ids, resolution) = match &payload {
-            ServerRequestPayload::DynamicToolCall(_) => (
-                self.experimental_api_connection_ids.as_slice(),
-                RequestResolution::Direct(self.thread_id),
-            ),
-            _ => (self.connection_ids.as_slice(), RequestResolution::Caller),
+        let resolution = match &payload {
+            ServerRequestPayload::DynamicToolCall(_) => RequestResolution::Direct(self.thread_id),
+            _ => RequestResolution::Caller,
         };
         match self
             .outgoing
             .send_request_with_resolution(
-                Some(connection_ids),
+                Some(self.connection_ids.as_slice()),
                 payload,
                 Some(self.thread_id),
                 resolution,

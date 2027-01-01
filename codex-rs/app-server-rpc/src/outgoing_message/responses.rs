@@ -57,11 +57,11 @@ impl DeliveryRoute {
         id: RequestId,
     ) -> serde_json::Result<(RequestId, ResponseBody, ClientResponsePayload)> {
         if self.accepts_raw_results
-            && let Some(json) = response.to_raw_result(self.experimental_api_enabled)
+            && let Some(json) = response.to_raw_result()
         {
             return Ok((id, ResponseBody::Raw(json?), response));
         }
-        let mut value = response.to_projected_result(self.experimental_api_enabled)?;
+        let mut value = response.to_result()?;
         if self.remote_control {
             project_remote_response(&response, &mut value)?;
         }

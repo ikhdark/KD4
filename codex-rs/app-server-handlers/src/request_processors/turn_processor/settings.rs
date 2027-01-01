@@ -172,9 +172,9 @@ impl TurnRequestProcessor {
             if !has_settings {
                 return Err(invalid_request("a correlated update must specify settings"));
             }
-            let (_, experimental_subscribers) =
-                self.thread_state_manager.connection_ids_for_thread(thread_id).await;
-            if !experimental_subscribers.contains(&request_id.connection_id) {
+            let subscribers =
+                self.thread_state_manager.subscribed_connection_ids(thread_id).await;
+            if !subscribers.contains(&request_id.connection_id) {
                 return Err(invalid_request(
                     "correlated thread settings updates require a thread subscription",
                 ));

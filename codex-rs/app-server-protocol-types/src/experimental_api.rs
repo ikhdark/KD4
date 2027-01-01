@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-/// Marker trait for protocol types that can signal experimental usage.
+/// Marks what the schema exporters leave out of the stable schema. Every client
+/// may use it; nothing is gated at run time.
 pub trait ExperimentalApi {
     /// Returns a short reason identifier when an experimental method or field is
     /// used, or `None` when the value is entirely stable.
     fn experimental_reason(&self) -> Option<&'static str>;
 }
 
-/// Which values of an experimental field count as not using it. The run-time check and the
-/// stable schema both follow this.
+/// Which values of an experimental field count as not using it in the stable schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExperimentalFieldUnused {
     /// Absent or null.
@@ -40,11 +40,6 @@ inventory::collect!(ExperimentalField);
 /// Returns all experimental fields registered across the protocol types.
 pub fn experimental_fields() -> Vec<&'static ExperimentalField> {
     inventory::iter::<ExperimentalField>.into_iter().collect()
-}
-
-/// Constructs a consistent error message for experimental gating.
-pub fn experimental_required_message(reason: &str) -> String {
-    format!("{reason} requires experimentalApi capability")
 }
 
 impl<T: ExperimentalApi> ExperimentalApi for Option<T> {

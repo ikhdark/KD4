@@ -69,8 +69,8 @@ macro_rules! command_exec_params {
             /// Stream stdout/stderr via `command/exec/outputDelta` notifications.
             ///
             /// Streamed bytes are not duplicated into the final response and require a
-            /// client-supplied `processId`. Do not suppress these notifications:
-            /// filtered deltas are not replayed in the final response.
+            /// client-supplied `processId`. A client that opted out of these
+            /// notifications gets the output in the final response instead.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             pub stream_stdout_stderr: bool,
             /// Optional per-stream stdout/stderr capture cap in bytes.

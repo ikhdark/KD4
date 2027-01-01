@@ -29,5 +29,5 @@ mod thread_state;
 mod thread_status;
 mod unreadable_rollout_notice;
 
-pub use message_processor::{MessageProcessor, MessageProcessorArgs};
+pub use message_processor::{MessageProcessor, MessageProcessorArgs, request_too_large};
 pub use runtime_provenance::{NativeCaptureAdmission, record_native_capture_admission};

@@ -67,10 +67,9 @@ impl AppsRequestProcessor {
 
         // Hosted HTTP MCP was the only trusted producer. The generic subprocess
         // MCP catalog and the app directory cannot attest connector installation.
-        let operation = if params.force_refresh { "refresh" } else { "read" };
-        Err(internal_error(format!(
-            "cannot {operation} installed app snapshot: no supported connector runtime publishes it"
-        )))
+        Err(internal_error(
+            "cannot read installed app snapshot: no supported connector runtime publishes it",
+        ))
     }
 
     pub(crate) async fn apps_read(

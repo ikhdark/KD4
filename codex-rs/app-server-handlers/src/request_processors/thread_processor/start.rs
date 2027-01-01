@@ -70,7 +70,6 @@ impl ThreadRequestProcessor {
             base_instructions,
             developer_instructions,
             dynamic_tools,
-            experimental_raw_events,
             personality,
             session_start_source,
             thread_source,
@@ -131,7 +130,6 @@ impl ThreadRequestProcessor {
                     thread_source.clone(),
                     project_id.clone(),
                     service_name.clone(),
-                    experimental_raw_events,
                     request_trace.clone(),
                     Arc::clone(&initial_config_warnings),
                     thread_start_started_at,
@@ -178,7 +176,6 @@ impl ThreadRequestProcessor {
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
         service_name: Option<String>,
-        experimental_raw_events: bool,
         request_trace: Option<W3cTraceContext>,
         initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
         thread_start_started_at: std::time::Instant,
@@ -371,7 +368,6 @@ impl ThreadRequestProcessor {
             thread_id,
             Arc::clone(&thread),
             request_id.connection_id,
-            experimental_raw_events,
             crate::request_processors::SubscriptionKind::Requested,
         )
         .await

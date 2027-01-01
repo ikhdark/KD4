@@ -5,10 +5,8 @@ use super::MessageProcessor;
 use super::admission::REQUEST_TOO_LARGE;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ClientRequestSerializationScope;
-use codex_app_server_protocol_types::ExperimentalApi;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::OverloadReason;
-use codex_app_server_protocol_types::experimental_required_message;
 use codex_app_server_protocol_types::overloaded_error;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_app_server_transport::serialized_request_bytes_up_to;
@@ -54,10 +52,8 @@ fn request_retains_settlement(request: &ClientRequest) -> bool {
             | ClientRequest::ThreadResume { .. } | ClientRequest::ThreadInjectItems { .. })
             // Durable enable must settle live publication after committing.
             // Durable disable can retire this very connection before saving.
-            || matches!(request, ClientRequest::RemoteControlEnable { params, .. }
-                if !params.as_ref().is_some_and(|params| params.ephemeral))
-            || matches!(request, ClientRequest::RemoteControlDisable { params, .. }
-                if !params.as_ref().is_some_and(|params| params.ephemeral))
+            || matches!(request, ClientRequest::RemoteControlEnable { .. }
+                | ClientRequest::RemoteControlDisable { .. })
 }
 
 async fn observe_request_until_disconnect<T>(
@@ -166,11 +162,6 @@ impl MessageProcessor {
             });
         }
 
-        if let Some(reason) = codex_request.experimental_reason()
-            && !session.experimental_api_enabled()
-        {
-            return Err(invalid_request(experimental_required_message(reason)));
-        }
         let control = codex_request.is_control();
         let steering = matches!(&codex_request, ClientRequest::TurnSteer { .. });
         let max_request_bytes = MAX_ORDINARY_REQUEST_BYTES;

@@ -175,7 +175,9 @@ impl CommandExecManager {
         };
 
         let stream_stdin = tty || stream_stdin;
-        let stream_stdout_stderr = tty || stream_stdout_stderr;
+        // Filtered notifications would lose the output, so the reply carries it.
+        let stream_stdout_stderr = (tty || stream_stdout_stderr)
+            && !outgoing.suppresses_command_output(request_id.connection_id).await;
         let (controls, control_rx, write_rx) = ProcessControls::channels(tty);
         let notification_process_id = match &process_id {
             InternalProcessId::Generated(_) => None,

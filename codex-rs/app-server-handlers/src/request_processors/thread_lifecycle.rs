@@ -113,7 +113,6 @@ pub(super) async fn ensure_conversation_listener(
     listener_task_context: ListenerTaskContext,
     conversation_id: ThreadId,
     connection_id: ConnectionId,
-    raw_events_enabled: bool,
 ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
     let conversation = match listener_task_context
         .thread_manager
@@ -130,7 +129,6 @@ pub(super) async fn ensure_conversation_listener(
         conversation_id,
         conversation,
         connection_id,
-        raw_events_enabled,
         SubscriptionKind::Requested,
     )
     .await
@@ -141,7 +139,6 @@ pub(super) async fn ensure_conversation_listener_for_instance(
     conversation_id: ThreadId,
     conversation: Arc<CodexThread>,
     connection_id: ConnectionId,
-    raw_events_enabled: bool,
     kind: SubscriptionKind,
 ) -> Result<EnsureConversationListenerResult, JSONRPCErrorError> {
     let thread_state = match listener_task_context
@@ -150,7 +147,6 @@ pub(super) async fn ensure_conversation_listener_for_instance(
             &listener_task_context.thread_state_manager,
             conversation_id,
             connection_id,
-            raw_events_enabled,
             kind,
         )
         .await
@@ -163,14 +159,8 @@ pub(super) async fn ensure_conversation_listener_for_instance(
             return Err(thread_closing_error(conversation_id));
         }
     };
-    // The private history index needs input provenance even for clients that
-    // did not request experimental raw notifications. Tool outputs stay off.
+    // The private history index needs input provenance. Tool outputs stay off.
     conversation.request_raw_user_turn_boundaries();
-    if raw_events_enabled {
-        // Tell the producer a consumer exists before the listener starts, so no raw event is
-        // suppressed for a subscriber that asked for them.
-        conversation.request_raw_response_items();
-    }
     if let Err(error) = ensure_listener_task_running(
         listener_task_context.clone(),
         conversation_id,
@@ -504,7 +494,7 @@ async fn process_thread_listener_event(
     } else {
         None
     };
-    let (active_turn_id, raw_events_enabled, reconciled_wait_items) = {
+    let (active_turn_id, reconciled_wait_items) = {
         let mut state = thread_state.lock().await;
         let reconciled_wait_items = state.track_current_turn_event_with_reconciled_wait_items(
             conversation_id,
@@ -513,7 +503,6 @@ async fn process_thread_listener_event(
         );
         (
             state.open_turn_id().map(str::to_owned),
-            state.experimental_raw_events,
             reconciled_wait_items,
         )
     };
@@ -525,17 +514,17 @@ async fn process_thread_listener_event(
         active_turn_id.as_deref(),
     )
     .await;
-    if matches!(&event.msg, EventMsg::RawResponseItem(_)) && !raw_events_enabled {
+    // Only the history index, updated above, uses raw items.
+    if matches!(&event.msg, EventMsg::RawResponseItem(_)) {
         return;
     }
-    let (subscribed_connection_ids, experimental_api_connection_ids) = context
+    let subscribed_connection_ids = context
         .thread_state_manager
-        .connection_ids_for_thread(conversation_id)
+        .subscribed_connection_ids(conversation_id)
         .await;
-    let thread_outgoing = ThreadScopedOutgoingMessageSender::new_with_experimental_api_connections(
+    let thread_outgoing = ThreadScopedOutgoingMessageSender::new(
         Arc::clone(&context.outgoing),
         subscribed_connection_ids,
-        experimental_api_connection_ids,
         conversation_id,
     );
     for change in reconciled_wait_items {

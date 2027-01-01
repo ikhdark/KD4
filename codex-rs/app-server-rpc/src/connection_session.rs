@@ -12,7 +12,6 @@ pub struct ConnectionSessionState {
 
 #[derive(Debug)]
 pub struct InitializedConnectionSessionState {
-    pub experimental_api_enabled: bool,
     pub opted_out_notification_methods: HashSet<String>,
     pub app_server_client_name: String,
     pub client_version: String,
@@ -36,12 +35,6 @@ impl ConnectionSessionState {
 
     pub fn initialized(&self) -> bool {
         self.initialized.get().is_some()
-    }
-
-    pub fn experimental_api_enabled(&self) -> bool {
-        self.initialized
-            .get()
-            .is_some_and(|session| session.experimental_api_enabled)
     }
 
     pub fn opted_out_notification_methods(&self) -> HashSet<String> {

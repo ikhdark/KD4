@@ -181,7 +181,6 @@ impl ThreadQueueRequestProcessor {
         &self,
         params: ThreadQueueReplaceParams,
     ) -> Result<ThreadQueueReplaceResponse, JSONRPCErrorError> {
-        let omit_echoed_input = params.omit_echoed_input.unwrap_or(false);
         let operation = if let Some(id) = params.operation_id {
             let expected_revision = replacement_operation_revision(&id)?;
             if expected_revision != params.expected_revision {
@@ -209,9 +208,8 @@ impl ThreadQueueRequestProcessor {
                 operation,
             )
             .await?;
-        if omit_echoed_input {
-            queued_submission.input = Vec::new();
-        }
+        // The sender just sent this input. Repeating it only costs a second copy of its images.
+        queued_submission.input = Vec::new();
         Ok(ThreadQueueReplaceResponse {
             queued_submission,
             pending_submissions_superseded: u8::from(changed),

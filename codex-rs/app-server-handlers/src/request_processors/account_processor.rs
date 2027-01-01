@@ -4,7 +4,6 @@ mod login;
 mod login_registry;
 mod rate_limit_resets;
 mod rate_limits;
-mod token_usage;
 mod workspace_routing;
 
 use super::Account;

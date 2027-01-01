@@ -179,12 +179,6 @@ pub struct ThreadQueueReplaceParams {
     #[schemars(length(min = 1))]
     #[ts(as = "Vec<crate::protocol::v2::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
-    /// When true, omit input from the acknowledgement without changing the
-    /// stored submission, revision, or retry identity. Omitted, null or false
-    /// echoes the input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub omit_echoed_input: Option<bool>,
     /// Supply and retain this ID before sending if the outcome must be recoverable.
     /// Format: `<expectedRevision>:<canonical lowercase UUID>`. The decimal prefix
     /// must match `expectedRevision`; omission is supported but cannot be looked up.
@@ -199,9 +193,8 @@ pub struct ThreadQueueReplaceParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceResponse {
     /// Acknowledges the replacement. With `operationId`, both the initial reply
-    /// and retries omit inherited `additionalContext`. With `omitEchoedInput`,
-    /// `input` is empty in the reply only. Use the
-    /// queue list for the authoritative pending submission.
+    /// and retries omit inherited `additionalContext`. `input` is empty in the
+    /// reply, because the sender has it. Use the queue list for the authoritative pending submission.
     pub queued_submission: QueuedSubmission,
     /// One pending submission superseded if its effective input changed, otherwise zero.
     #[schemars(range(max = 1))]

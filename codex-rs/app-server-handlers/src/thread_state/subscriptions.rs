@@ -85,7 +85,6 @@ pub(crate) struct ResumeSubscriptionFence {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ConnectionCapabilities {
     pub(crate) request_attestation: bool,
-    pub(crate) experimental_api: bool,
 }
 
 impl ThreadStateManager {
@@ -97,7 +96,6 @@ impl ThreadStateManager {
     ) {
         let capabilities = ConnectionCapabilities {
             request_attestation: session.request_attestation(),
-            experimental_api: session.experimental_api_enabled(),
         };
         let mut state = self.state.lock().await;
         session.rpc_gate.try_commit(|| {
@@ -242,34 +240,6 @@ impl ThreadStateManager {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn connection_ids_for_thread(
-        &self,
-        thread_id: ThreadId,
-    ) -> (Vec<ConnectionId>, Vec<ConnectionId>) {
-        let state = self.state.lock().await;
-        let Some(thread_entry) = state.threads.get(&thread_id) else {
-            return (Vec::new(), Vec::new());
-        };
-        let subscribed = thread_entry
-            .connection_ids
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        let experimental = thread_entry
-            .connection_ids
-            .iter()
-            .filter_map(|connection_id| {
-                state
-                    .live_connections
-                    .get(connection_id)
-                    .is_some_and(|capabilities| capabilities.experimental_api)
-                    .then_some(*connection_id)
-            })
-            .collect();
-        (subscribed, experimental)
-    }
-
-
     pub(crate) async fn thread_state(&self, thread_id: ThreadId) -> Arc<Mutex<ThreadState>> {
         let mut state = self.state.lock().await;
         state.threads.entry(thread_id).or_default().state.clone()
@@ -385,30 +355,20 @@ impl ThreadStateManager {
         &self,
         thread_id: ThreadId,
         connection_id: ConnectionId,
-        experimental_raw_events: bool,
         kind: SubscriptionKind,
     ) -> Option<Arc<Mutex<ThreadState>>> {
-        let thread_state = {
-            let mut state = self.state.lock().await;
-            if !state.live_connections.contains_key(&connection_id) {
-                return None;
-            }
-            state
-                .thread_ids_by_connection
-                .entry(connection_id)
-                .or_default()
-                .insert(thread_id);
-            let thread_entry = state.threads.entry(thread_id).or_default();
-            thread_entry.subscribe(connection_id, kind);
-            thread_entry.state.clone()
-        };
-        {
-            let mut thread_state_guard = thread_state.lock().await;
-            if experimental_raw_events {
-                thread_state_guard.experimental_raw_events = true;
-            }
+        let mut state = self.state.lock().await;
+        if !state.live_connections.contains_key(&connection_id) {
+            return None;
         }
-        Some(thread_state)
+        state
+            .thread_ids_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(thread_id);
+        let thread_entry = state.threads.entry(thread_id).or_default();
+        thread_entry.subscribe(connection_id, kind);
+        Some(thread_entry.state.clone())
     }
 
     pub(crate) async fn prepare_connection_subscription(

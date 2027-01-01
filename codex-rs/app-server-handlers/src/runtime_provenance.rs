@@ -5,9 +5,11 @@ mod startup_admission;
 
 use std::path::PathBuf;
 
+use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerPackageLayout;
 use codex_app_server_protocol_types::ServerRuntimeInfo;
 use codex_app_server_protocol_types::ServerRuntimeWarning;
+use codex_app_server_protocol_types::WarningNotification;
 use codex_install_context::CodexPackageLayout;
 use codex_install_context::InstallContext;
 use codex_install_context::InstallMethod;
@@ -25,7 +27,29 @@ const LOCAL_PUBLISH_DIR_ENV: &str = "CODEX_LOCAL_PUBLISH_DIR";
 const LOCAL_CLI_PATH_ENV: &str = "CODEX_CLI_PATH";
 const ACTION_PUBLISH_LOCAL_CODEX: &str = "publishLocalCodex";
 const ACTION_RESTART_CODEX_DESKTOP: &str = "restartCodexDesktop";
+const EXPECTED_LOCAL_BINARY_MISSING_CODE: &str = "expectedLocalBinaryMissing";
+const RUNNING_BINARY_MISMATCH_CODE: &str = "runningBinaryMismatch";
 const INSTALL_DISCOVERY_WARNING_CODE: &str = "installDiscoveryIncomplete";
+
+/// Says that the desktop does not run the published program. No client reads the
+/// warnings in the runtime information, and only the user can act on these two.
+pub(crate) fn published_binary_notices() -> Vec<ServerNotification> {
+    current()
+        .warnings
+        .into_iter()
+        .filter_map(|warning| {
+            let step = match warning.code.as_str() {
+                RUNNING_BINARY_MISMATCH_CODE => "Restart Codex desktop to run the published one.",
+                EXPECTED_LOCAL_BINARY_MISSING_CODE => "Publish it again.",
+                _ => return None,
+            };
+            Some(ServerNotification::Warning(WarningNotification {
+                thread_id: None,
+                message: format!("{} {step}", warning.message),
+            }))
+        })
+        .collect()
+}
 
 pub(crate) fn current() -> ServerRuntimeInfo {
     let build_info = BuildInfo::current();
@@ -130,7 +154,7 @@ fn local_binary_warnings(
     let mut warnings = Vec::new();
     if !expected.is_file() {
         warnings.push(ServerRuntimeWarning {
-            code: "expectedLocalBinaryMissing".to_string(),
+            code: EXPECTED_LOCAL_BINARY_MISSING_CODE.to_string(),
             message: format!(
                 "Expected local Codex binary is missing at {}.",
                 expected.display()
@@ -141,7 +165,7 @@ fn local_binary_warnings(
 
     match (executable_path, local_binary_match) {
         (Some(actual), Some(false)) => warnings.push(ServerRuntimeWarning {
-            code: "runningBinaryMismatch".to_string(),
+            code: RUNNING_BINARY_MISMATCH_CODE.to_string(),
             message: format!(
                 "Running app-server executable {} does not match expected local Codex binary {}.",
                 actual.display(),

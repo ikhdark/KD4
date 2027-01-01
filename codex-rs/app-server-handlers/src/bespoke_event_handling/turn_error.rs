@@ -33,7 +33,7 @@ pub(super) async fn report_error(
         .take_thread_settings_update(event_turn_id);
     if let Some((connection_id, update_id)) = settings_update {
         outgoing
-            .send_experimental_notification_to_subscriber(
+            .send_notification_to_subscriber(
                 connection_id,
                 ServerNotification::ThreadSettingsUpdateRejected(
                     ThreadSettingsUpdateRejectedNotification {

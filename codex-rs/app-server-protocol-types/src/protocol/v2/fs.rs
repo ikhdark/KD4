@@ -24,7 +24,7 @@ pub struct FsReadFileParams {
     #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
     /// Refuse a file above this many bytes without returning partial data.
-    /// Defaults to 32 MiB over remote control and 10 MiB otherwise. Zero permits only empty files.
+    /// Defaults to 32 MiB, the maximum. Zero permits only empty files.
     /// A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -33,7 +33,6 @@ pub struct FsReadFileParams {
 }
 
 impl FsReadFileParams {
-    pub const DEFAULT_BYTES: usize = 10 * 1024 * 1024;
     // Remote clients use whole-file reads for downloads. Even after base64
     // expansion this stays below the 100 MiB remote message ceiling.
     pub const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -195,7 +194,8 @@ pub struct FsReadDirectoryParams {
     #[ts(as = "AbsolutePathBuf")]
     pub path: AbsolutePathBuf,
     /// Options for a lexicographic page. Omit or set to null for a complete
-    /// bounded listing; the server returns an error if that listing cannot fit.
+    /// bounded listing; if that listing cannot fit, the server returns an error
+    /// whose data reason is `directoryListingTooLarge`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub pagination: Option<FsReadDirectoryPageParams>,
@@ -316,9 +316,11 @@ pub struct FsCopyParams {
     #[schemars(with = "AbsolutePathBuf")]
     #[ts(as = "AbsolutePathBuf")]
     pub destination_path: AbsolutePathBuf,
-    /// Required for directory copies; ignored for file copies.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub recursive: bool,
+    /// Whether to copy what a directory contains. Defaults to `true`; a directory
+    /// is refused if this is `false`. Ignored for file copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub recursive: Option<bool>,
 }
 
 /// Successful response for `fs/copy`.
