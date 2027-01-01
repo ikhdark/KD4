@@ -224,7 +224,14 @@ impl PluginsManager {
         let requested = plugin.clone();
         // The download goes on after the wait below and serves the next request.
         let download = tokio::spawn(async move {
-            let detail = source.read(requested.clone()).await?;
+            let mut detail = source.read(requested.clone()).await?;
+            if let Some(interface) = detail.interface.as_mut() {
+                // These files were in the temporary folder, which is gone.
+                interface.composer_icon = None;
+                interface.logo = None;
+                interface.logo_dark = None;
+                interface.screenshots.clear();
+            }
             downloads.insert(requested, detail.clone());
             Ok::<_, MarketplaceError>(detail)
         });
