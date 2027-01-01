@@ -10,10 +10,7 @@ impl std::fmt::Write for TaskMessagePreview {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         // Four lookahead bytes prove overflow without splitting a UTF-8 scalar.
         let remaining = (MAX_TASK_MESSAGE_BYTES + 4).saturating_sub(self.0.len());
-        let mut end = text.len().min(remaining);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(remaining);
         self.0.push_str(&text[..end]);
         if end < text.len() || self.0.len() > MAX_TASK_MESSAGE_BYTES {
             Err(std::fmt::Error)
@@ -38,10 +35,7 @@ pub(in crate::agent) fn bounded_task_message_from_text(text: &str) -> String {
 pub(super) fn bounded_task_message(mut message: String) -> String {
     const SUFFIX: &str = "\n[truncated]";
     if message.len() > MAX_TASK_MESSAGE_BYTES {
-        let mut end = MAX_TASK_MESSAGE_BYTES - SUFFIX.len();
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = message.floor_char_boundary(MAX_TASK_MESSAGE_BYTES - SUFFIX.len());
         message.truncate(end);
         message.push_str(SUFFIX);
         message.shrink_to_fit();

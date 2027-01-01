@@ -284,10 +284,11 @@ pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::io::FromRawHandle;
-    use winapi::shared::winerror::ERROR_INSUFFICIENT_BUFFER;
-    use winapi::um::processthreadsapi::OpenProcess;
-    use winapi::um::winbase::QueryFullProcessImageNameW;
-    use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_NAME_WIN32;
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
 
     // SAFETY: OpenProcess returns an owned handle or null; no process mutation.
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -295,14 +296,14 @@ pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
         return None;
     }
     // SAFETY: Ownership of the successful OpenProcess result is transferred once.
-    let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw.cast()) };
+    let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
     let query = |buffer: &mut [u16]| {
         let mut length = buffer.len() as u32;
         // SAFETY: The handle is live and buffer has the advertised writable capacity.
         if unsafe {
             QueryFullProcessImageNameW(
-                process.as_raw_handle().cast(),
-                0,
+                process.as_raw_handle(),
+                PROCESS_NAME_WIN32,
                 buffer.as_mut_ptr(),
                 &mut length,
             )

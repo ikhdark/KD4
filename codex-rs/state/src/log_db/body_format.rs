@@ -173,10 +173,7 @@ impl fmt::Write for LogBodyPrefix {
             self.text.push_str(text);
             return Ok(());
         }
-        let mut end = remaining;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(remaining);
         self.text.push_str(&text[..end]);
         self.truncated = true;
         Err(fmt::Error)
@@ -252,10 +249,7 @@ impl fmt::Write for SpanFieldsTail {
         let limit = MAX_SPAN_FIELDS_BYTES
             - if self.truncated { SPAN_TRUNCATION_MARKER.len() } else { 0 };
         if text.len() >= limit {
-            let mut start = text.len() - limit;
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
+            let start = text.ceil_char_boundary(text.len() - limit);
             self.bytes.clear();
             text = &text[start..];
         } else {

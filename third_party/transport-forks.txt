@@ -41,3 +41,50 @@ DNS address delivery:
   connector can start on the first usable family and retain the late family
   for fallback. The existing complete-result path remains available to
   system and custom resolvers and DNS overrides; remote SOCKS DNS is unchanged.
+
+HTTP/1 and HTTP/2 protocol:
+- hyper 1.13.0 is vendored from the Cargo registry. Besides the upload
+  deadline above, it observes cancellation while an HTTP/2 stream limit
+  parks requests, aborts a canceled HTTP/1 upload instead of flushing it to
+  a stalled peer, and bounds work per poll. Reqwest depends on the private
+  upload extension, so this fork goes only when that deadline moves to the
+  caller or upstream offers one.
+- h2 0.4.20 is vendored from the Cargo registry. It caps unread 1xx
+  responses per stream and per connection, yields on an always-ready
+  transport, validates peer frames more strictly and returns flow-control
+  credit for abandoned streams. KD4 uses no added API and compiles against
+  the registry crate, so it can go once upstream has these limits or KD4
+  accepts losing them.
+
+WebSocket pair:
+- tungstenite 0.27.0 is based on openai-oss-forks/tungstenite-rs (revision in
+  tokio-tungstenite's Cargo.toml). KD4 relies on permessage-deflate, the proxy
+  handshake and a handshake log without credentials.
+- tokio-tungstenite 0.28.0 is based on the snapview release. KD4 relies on
+  connect_tcp_via_proxy_with, on proxy reads that stop at the tunnel boundary,
+  and on partial writes and Close replies surviving cancellation.
+  Upgrade or drop the two together, once upstream has deflate and
+  an equivalent proxy path.
+
+Tracing pair:
+- tracing-core 0.1.36 and tracing-subscriber 0.3.23 are vendored from the
+  Cargo registry. They fix per-layer filter state: with two per-layer filters,
+  an enabled! probe leaves decisions behind and the registry version then drops
+  events that the next callsite should record. KD4 combines such filters
+  for its log and OpenTelemetry layers. tracing-subscriber 0.3.24 still
+  fails this case, so never drop these on version numbers. Drop
+  both, together, when a release passes it.
+  They share a private bridge for closing spans in the Registry.
+
+MCP client and server:
+- rmcp 3.12.1 is vendored from the Cargo registry. KD4 relies on a service
+  loop that bounds pending responses (1024 per peer), sends (64),
+  cancellations (16) and handlers (128), on cleanup of abandoned requests, and
+  on timeouts that include the wait for admission. It also uses the added
+  SendOrder, TryFrom<ServerResult> for CallToolResponse, the public
+  prepare_input_required_retry and exact elicitation bounds. Error codes and
+  integer bounds accept integral numbers in decimal form, such as 1.0.
+  Only that last change is also upstream (since 3.14 and 3.17.1). Upstream
+  3.17.1 lacks the others, apart from a limit on timeout cancellations.
+  About two thirds of the added lines are in HTTP, OAuth and child-process
+  transports that KD4's feature set never compiles; drop those first.

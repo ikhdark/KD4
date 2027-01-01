@@ -3,6 +3,7 @@
 /// Rust integration changes are kept here alongside the encoding engine.
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 use fancy_regex::Regex;
 // #[cfg(feature = "python")]
@@ -390,7 +391,8 @@ pub const MAX_NUM_THREADS: usize = 128;
 pub struct CoreBPE {
     pub(crate) encoder: HashMap<Vec<u8>, Rank>,
     pub(crate) special_tokens_encoder: HashMap<String, Rank>,
-    pub(crate) decoder: HashMap<Rank, Vec<u8>>,
+    /// Filled by the first decode. Counting tokens never needs it.
+    decoder: OnceLock<HashMap<Rank, Vec<u8>>>,
     pub(crate) special_tokens_decoder: HashMap<Rank, Vec<u8>>,
     regex_tls: Vec<Regex>,
     special_regex_tls: Vec<Regex>,
@@ -399,7 +401,8 @@ pub struct CoreBPE {
     is_legacy_builtin_pattern: bool,
     is_builtin: bool,
     max_ordinary_token_bytes: usize,
-    sorted_token_bytes: Vec<Vec<u8>>,
+    /// Filled by the first unstable encode.
+    sorted_token_bytes: OnceLock<Vec<Vec<u8>>>,
 }
 
 impl CoreBPE {
@@ -423,16 +426,13 @@ impl CoreBPE {
             regex.find("")?.is_none(),
             "Ordinary tokenization patterns must not match empty pieces"
         );
-        let (mut decoder, mut special_tokens_decoder) = (HashMap::default(), HashMap::default());
-        decoder.reserve(encoder.len());
+        let mut special_tokens_decoder: HashMap<Rank, Vec<u8>> = HashMap::default();
+        let mut ordinary_ranks = rustc_hash::FxHashSet::with_capacity_and_hasher(encoder.len(), Default::default());
         let mut max_ordinary_token_bytes = 0;
         for (bytes, &rank) in &encoder {
             max_ordinary_token_bytes = max_ordinary_token_bytes.max(bytes.len());
             anyhow::ensure!(rank != Rank::MAX, "Ordinary token rank {rank} is reserved");
-            anyhow::ensure!(
-                decoder.insert(rank, bytes.clone()).is_none(),
-                "Duplicate ordinary token rank {rank}"
-            );
+            anyhow::ensure!(ordinary_ranks.insert(rank), "Duplicate ordinary token rank {rank}");
         }
 
         let mut spellings: Vec<_> = special_tokens_encoder.keys().map(String::as_str).collect();
@@ -446,7 +446,7 @@ impl CoreBPE {
         for &spelling in &spellings {
             let rank = special_tokens_encoder[spelling];
             anyhow::ensure!(!spelling.is_empty(), "Special token spellings must not be empty");
-            anyhow::ensure!(!decoder.contains_key(&rank), "Special token rank {rank} overlaps an ordinary token");
+            anyhow::ensure!(!ordinary_ranks.contains(&rank), "Special token rank {rank} overlaps an ordinary token");
             // The lexicographically greatest alias is the canonical spelling.
             // This preserves Harmony's existing reserved spelling for ID 200018.
             let canonical = special_tokens_decoder
@@ -466,13 +466,11 @@ impl CoreBPE {
             let special_regex = Regex::new(&alternatives.join("|"))?;
             (0..MAX_NUM_THREADS).map(|_| special_regex.clone()).collect()
         };
-        let mut sorted_token_bytes: Vec<_> = encoder.keys().cloned().collect();
-        sorted_token_bytes.sort_unstable();
 
         Ok(Self {
             encoder,
             special_tokens_encoder,
-            decoder,
+            decoder: OnceLock::new(),
             special_tokens_decoder,
             regex_tls: (0..MAX_NUM_THREADS).map(|_| regex.clone()).collect(),
             special_regex_tls,
@@ -481,7 +479,7 @@ impl CoreBPE {
             is_legacy_builtin_pattern: false,
             is_builtin: false,
             max_ordinary_token_bytes,
-            sorted_token_bytes,
+            sorted_token_bytes: OnceLock::new(),
         })
     }
 
@@ -511,6 +509,18 @@ impl CoreBPE {
         self.is_builtin && self.is_o200k_pattern
     }
 
+    pub(crate) fn decoder(&self) -> &HashMap<Rank, Vec<u8>> {
+        self.decoder.get_or_init(|| self.encoder.iter().map(|(bytes, &rank)| (rank, bytes.clone())).collect())
+    }
+
+    fn sorted_token_bytes(&self) -> &[Vec<u8>] {
+        self.sorted_token_bytes.get_or_init(|| {
+            let mut tokens: Vec<_> = self.encoder.keys().cloned().collect();
+            tokens.sort_unstable();
+            tokens
+        })
+    }
+
     fn _get_tl_regex(&self) -> &Regex {
         // Keep a bounded pool of regex scratch shards; see the threading notes above.
         REGEX_SHARD.with(|&shard| &self.regex_tls[shard])
@@ -526,7 +536,7 @@ impl CoreBPE {
     pub fn decode_bytes(&self, tokens: &[Rank]) -> Result<Vec<u8>, DecodeKeyError> {
         let mut ret = Vec::with_capacity(tokens.len() * 2);
         for &token in tokens {
-            let token_bytes = match self.decoder.get(&token) {
+            let token_bytes = match self.decoder().get(&token) {
                 Some(bytes) => bytes,
                 None => self
                     .special_tokens_decoder
@@ -941,8 +951,9 @@ impl CoreBPE {
         for i in candidate_start..unstable_bytes.len() {
             let prefix = &unstable_bytes[..i];
             let suffix = &unstable_bytes[i..];
-            let point = self.sorted_token_bytes.partition_point(|x| x.as_slice() < suffix);
-            for token in &self.sorted_token_bytes[point..] {
+            let sorted_token_bytes = self.sorted_token_bytes();
+            let point = sorted_token_bytes.partition_point(|x| x.as_slice() < suffix);
+            for token in &sorted_token_bytes[point..] {
                 if !token.starts_with(suffix) {
                     break;
                 }

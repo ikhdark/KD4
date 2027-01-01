@@ -80,10 +80,9 @@ fn notification_log_metadata(
 ) -> NotificationLogMetadata {
     let method_truncated = notification.method.len() > LOGGED_NOTIFICATION_METHOD_BYTES;
     let method = if method_truncated {
-        let mut end = LOGGED_NOTIFICATION_METHOD_BYTES;
-        while !notification.method.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = notification
+            .method
+            .floor_char_boundary(LOGGED_NOTIFICATION_METHOD_BYTES);
         notification.method[..end].to_string()
     } else {
         notification.method.clone()
@@ -237,7 +236,7 @@ impl MessageProcessor {
             ThreadManager::new(
                 config.as_ref(),
                 auth_manager.clone(),
-                session_source.clone(),
+                session_source,
                 environment_manager,
                 thread_extensions(auth_manager.clone()),
                 Arc::new(CodexHomeUserInstructionsProvider::new(

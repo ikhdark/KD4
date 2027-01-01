@@ -11,6 +11,7 @@ use super::OutgoingResponse;
 use super::OutgoingWriteReceipt;
 use super::RESOURCE_DELIVERY_TIMEOUT;
 use super::RequestContext;
+use super::ResponseBody;
 use super::RoutePublicationFence;
 use super::ThreadScopedOutgoingMessageSender;
 use std::sync::atomic::Ordering;
@@ -54,12 +55,17 @@ impl DeliveryRoute {
         &self,
         response: ClientResponsePayload,
         id: RequestId,
-    ) -> serde_json::Result<(RequestId, Result, ClientResponsePayload)> {
+    ) -> serde_json::Result<(RequestId, ResponseBody, ClientResponsePayload)> {
+        if self.accepts_raw_results
+            && let Some(json) = response.to_raw_result(self.experimental_api_enabled)
+        {
+            return Ok((id, ResponseBody::Raw(json?), response));
+        }
         let mut value = response.to_projected_result(self.experimental_api_enabled)?;
         if self.remote_control {
             project_remote_response(&response, &mut value)?;
         }
-        Ok((id, value, response))
+        Ok((id, ResponseBody::Parsed(value), response))
     }
 }
 

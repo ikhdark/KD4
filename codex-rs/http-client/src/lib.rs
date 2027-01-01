@@ -1,4 +1,3 @@
-mod blocking_client;
 mod chatgpt_cloudflare_cookies;
 mod chatgpt_hosts;
 mod client;
@@ -16,10 +15,6 @@ mod system_dns;
 mod telemetry;
 mod transport;
 
-pub use crate::blocking_client::BlockingHttpClient;
-pub use crate::blocking_client::BlockingHttpClientBuilder;
-pub use crate::blocking_client::BlockingHttpResponse;
-pub use crate::blocking_client::BlockingRequestBuilder;
 pub use crate::chatgpt_cloudflare_cookies::with_chatgpt_cloudflare_cookie_store;
 pub use crate::client::HttpError;
 pub use crate::client::HttpResponse;

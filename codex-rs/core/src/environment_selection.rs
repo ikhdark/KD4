@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 use codex_exec_server::EnvironmentManager;
 use codex_shell_command::powershell::script_with_native_exit_code;
 use codex_shell_command::powershell::script_with_utf8_output;
@@ -68,7 +68,7 @@ struct LocalEnvironmentState {
 pub(crate) struct ThreadEnvironments {
     environment_manager: Arc<EnvironmentManager>,
     local_shell: LocalShell,
-    state: ArcSwap<LocalEnvironmentState>,
+    state: CurrentValue<Arc<LocalEnvironmentState>>,
     update_lock: Mutex<()>,
     shutdown: std::sync::atomic::AtomicBool,
     owned_lifecycles: Mutex<Vec<Weak<TurnEnvironmentLifecycle>>>,
@@ -89,10 +89,10 @@ impl ThreadEnvironments {
         Self {
             environment_manager,
             local_shell: LocalShell::default(),
-            state: ArcSwap::from_pointee(LocalEnvironmentState {
+            state: CurrentValue::new(Arc::new(LocalEnvironmentState {
                 generation: current.generation,
                 workspace,
-            }),
+            })),
             owned_lifecycles: Mutex::new(Vec::new()),
             resolution_tasks: TaskTracker::new(),
             update_lock: Mutex::new(()),
@@ -179,7 +179,7 @@ impl ThreadEnvironments {
     /// The workspace for one request. Its tools and instructions rely on a single answer, so a
     /// workspace that is still starting stays so for the whole request.
     pub(crate) async fn snapshot(&self) -> TurnEnvironmentSnapshot {
-        let current = self.state.load_full();
+        let current = self.state.load();
         let workspace = current.workspace.as_ref().map(|workspace| {
             if matches!(workspace.resolution.peek(), Some(Ok(_))) {
                 SnapshotWorkspace::Current(workspace.clone())

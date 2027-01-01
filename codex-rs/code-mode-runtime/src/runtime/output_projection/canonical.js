@@ -13,9 +13,17 @@
     try { return render(); }
     finally { cloneWork = previous; }
   }
+  // Measured: from here on, escaping and counting natively is about six times
+  // faster in a fresh cell and no slower than the optimized loop.
+  const nativeEscapeUnits = 64;
   function jsonStringBytes(text, quoted, allowance) {
     let bytes = quoted ? 2 : 0;
     if (bytes + text.length > allowance) throw budgetExceeded;
+    if (quoted && text.length >= nativeEscapeUnits) {
+      bytes = utf8Length(stringify(text));
+      if (bytes > allowance) throw budgetExceeded;
+      return bytes;
+    }
     for (let i = 0; i < text.length; ++i) {
       const cp = charCodeAt(text, i);
       if (quoted && (cp === 34 || cp === 92)) bytes += 2;

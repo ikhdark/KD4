@@ -11,7 +11,7 @@ use std::process::Output;
 use std::process::Stdio;
 
 use tempfile::NamedTempFile;
-use winapi::um::winbase::FILE_FLAG_DELETE_ON_CLOSE;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 use super::CaptureFailure;
 use super::CapturePolicy;

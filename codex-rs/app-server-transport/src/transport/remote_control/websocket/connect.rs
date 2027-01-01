@@ -24,7 +24,7 @@ use crate::transport::remote_control::enroll::RemoteControlEnrollment;
 use crate::transport::remote_control::enroll::format_headers;
 use crate::transport::remote_control::enroll::describe_remote_control_error_body;
 use crate::transport::remote_control::enroll::response_reports_missing_remote_app_server;
-use axum::http::HeaderValue;
+use http::HeaderValue;
 use base64::Engine;
 use codex_app_server_protocol_types::RemoteControlConnectionStatus;
 use codex_websocket_client::WebSocketConnection;

@@ -237,7 +237,7 @@
       }
       const id = index.get(key);
       indices.push(id);
-      saved += 'pattern_counts'.length + utf8Size(key) - 'count_set_index'.length - NativeString(id).length;
+      saved += 'pattern_counts'.length + utf8Length(key) - 'count_set_index'.length - NativeString(id).length;
     }
     if (sets.length < 2 || saved <= displaySize({line_count_sets: sets}, true) - 1) return false;
     const lines = file.lines;
@@ -279,7 +279,7 @@
         entry.toolName !== 'read_file' || !same(value, entry.original)) return undefined;
     const {path, results} = entry.original;
     if (typeof path !== 'string' || !path.length || path.length > 1024 ||
-        utf8Size(path) > 1024 || !isArray(results) || results.length !== 1) return undefined;
+        utf8Length(path) > 1024 || !isArray(results) || results.length !== 1) return undefined;
     const row = results[0], search = row?.value;
     if (row?.selector?.kind !== 'search' || row.selector.start_byte > 0 ||
         !selectorComplete(row) || !search ||
@@ -287,5 +287,5 @@
         search.remaining_match_count !== 0 || !isArray(search.matches) ||
         search.total_matches !== search.matches_returned ||
         search.matches.length !== search.matches_returned || !search.matches.length) return undefined;
-    return {start: 0, end: utf8Size(rendered), path, hits: search.matches.length};
+    return {start: 0, end: utf8Length(rendered), path, hits: search.matches.length};
   }

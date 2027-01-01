@@ -302,10 +302,9 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
     // Each UTF-16 unit costs at most three UTF-8 bytes. Count exactly
     // only when the postimages together could exceed a full read batch.
     if (expected.reduce((n, file) => n + (file.text?.length ?? 0), 0) * 3 > patchReviewBytes) {
-      const encoder = new TextEncoder();
       let remaining = patchReviewBytes;
       for (const {text} of expected)
-        if (text !== null && (remaining -= encoder.encode(text).length) < 0) throw new RangeError(reviewReadLimit);
+        if (text !== null && (remaining -= utf8Length(text)) < 0) throw new RangeError(reviewReadLimit);
     }
     const sources = [];
     for (const target of expected) {

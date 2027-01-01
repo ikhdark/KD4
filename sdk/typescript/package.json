@@ -44,9 +44,6 @@
     "format:fix": "prettier --write .",
     "prepare": "node -e \"if (process.env.CODEX_SDK_SKIP_PREPARE !== '1') require('node:child_process').execSync('pnpm run build', {stdio: 'inherit'})\""
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1"
-  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^20.19.43",
@@ -57,7 +54,6 @@
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.71.2",
-    "yaml": "2.8.3",
     "zod": "^3.25.76",
     "zod-to-json-schema": "^3.25.2"
   },

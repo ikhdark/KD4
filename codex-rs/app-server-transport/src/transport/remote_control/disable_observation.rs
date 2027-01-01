@@ -55,8 +55,5 @@ fn account_facts(account_id: &str) -> Value {
 
 fn digest(identity: &str) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(identity.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(sha2::Sha256::digest(identity.as_bytes()))
 }

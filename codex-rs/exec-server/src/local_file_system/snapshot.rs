@@ -78,7 +78,6 @@ pub(super) fn checksum_file_sync(
     cancel: &CancellationToken,
 ) -> io::Result<Option<codex_file_system::FileDigest>> {
     use sha2::Digest as _;
-    use std::fmt::Write as _;
 
     check_file_system_cancelled(cancel)?;
     let (file, metadata) = regular_file::open_sync(path)?;
@@ -116,15 +115,8 @@ pub(super) fn checksum_file_sync(
         Err(error) if is_changed_file_race_error(error.kind()) => return Ok(None),
         Err(error) => return Err(error),
     }
-    let sha256 = hasher
-        .finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
     Ok(Some(codex_file_system::FileDigest {
-        sha256,
+        sha256: hex::encode(hasher.finalize()),
         file_bytes,
         revision,
     }))

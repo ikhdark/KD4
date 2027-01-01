@@ -585,15 +585,27 @@ pub struct IntegerSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::decimal::deserialize_optional_integer"
+    )]
     pub minimum: Option<i64>,
 
     /// Maximum value (inclusive)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::decimal::deserialize_optional_integer"
+    )]
     pub maximum: Option<i64>,
 
     /// Default value
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::decimal::deserialize_optional_integer"
+    )]
     pub default: Option<i64>,
 }
 

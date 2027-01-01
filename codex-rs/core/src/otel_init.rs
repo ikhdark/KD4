@@ -9,7 +9,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 /// Build an OpenTelemetry provider without blocking async startup on configured TLS files.
 ///
-/// A Tokio runtime is required when an exporter reads TLS files.
+/// A Tokio runtime is required to build any OTLP exporter.
 pub async fn build_provider_async(
     config: &Config,
     service_version: &str,
@@ -36,7 +36,7 @@ pub async fn build_provider_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     // Tokio's blocking pool retains the current runtime handle, which exporter
-    // construction uses to choose its HTTP trace processor and start gRPC.
+    // construction needs to send OTLP over HTTP and gRPC.
     let task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
             span.in_scope(|| OtelProvider::from(&settings).map_err(|error| error.to_string()))

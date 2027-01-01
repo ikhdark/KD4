@@ -28,30 +28,6 @@ function reparsedJson(value) {
   // A ceiling above the hard limit can only mean "as much as allowed", so use
   // the limit. Every other value is left for integer() to judge.
   const capped = (n, high) => Number.isSafeInteger(n) && n > high ? high : n;
-  const nonAscii = RegExp.prototype.exec.bind(/[^\x00-\x7f]/);
-  const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-  const bytes = (text) => {
-    // Most source is ASCII; validate that in native regex code rather than
-    // visiting every byte in JavaScript. Non-ASCII retains exact UTF-8 accounting.
-    if (nonAscii(text) === null) return text.length;
-    // UTF-16 indexing avoids allocating an iterator result / substring for
-    // every source character. Lone surrogates still charge three UTF-8 bytes.
-    let size = text.length;
-    for (let i = 0; i < text.length; ++i) {
-      const cp = charCodeAt(text, i);
-      if (cp < 0x80) continue;
-      if (cp < 0x800) {
-        ++size;
-        continue;
-      }
-      size += 2;
-      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
-        const next = charCodeAt(text, i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) ++i;
-      }
-    }
-    return size;
-  };
   const ownDescriptor = Object.getOwnPropertyDescriptor;
   const nativeIsArray = Array.isArray;
   const arrayPush = Function.prototype.call.bind(Array.prototype.push);
@@ -65,7 +41,7 @@ function reparsedJson(value) {
 
   // Private to this bootstrap. Capture intrinsics before any caller code runs.
   const common = {
-    fail, integer, capped, bytes, capability, isLineWindow, ownDescriptor, nativeIsArray,
+    fail, integer, capped, bytes: utf8Length, capability, isLineWindow, ownDescriptor, nativeIsArray,
     arrayPush, arrayMap, arrayEvery, defineProperty, nativeJSON, nativeStringify,
   };
   const packets = createCommandPackets(common);

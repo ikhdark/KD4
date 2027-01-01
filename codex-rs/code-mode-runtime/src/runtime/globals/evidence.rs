@@ -18,7 +18,9 @@ pub(super) fn output_projections_callback(
         let script = OUTPUT_PROJECTIONS.prepare(scope).ok()?;
         let factory = v8::Local::<v8::Function>::try_from(script.run(scope)?).ok()?;
         let receiver = v8::undefined(scope);
-        factory.call(scope, receiver.into(), &[])
+        let utf8_length =
+            v8::Function::new(scope, crate::runtime::text_encoding::utf8_length_callback)?;
+        factory.call(scope, receiver.into(), &[utf8_length.into()])
     })();
     match value {
         Some(value) => retval.set(value),

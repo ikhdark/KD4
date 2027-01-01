@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
 
-use axum::http::HeaderValue;
+use http::HeaderValue;
 use codex_analytics::AppServerRpcTransport;
 use codex_app_server_protocol_types::ServerLocalWatermark;
 use codex_app_server_protocol_types::schema_support::SERVER_NOTIFICATION_METADATA;

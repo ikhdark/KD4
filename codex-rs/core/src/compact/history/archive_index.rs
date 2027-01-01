@@ -55,7 +55,7 @@ pub(in crate::compact) fn index_archive(
     let mut omitted_images = Vec::new();
     for (index, item) in items.iter().enumerate().rev() {
         let turn_id = item.turn_id().unwrap_or_default();
-        let item_id = item.id().map(|id| id.as_str()).unwrap_or_default();
+        let item_id = item.id().map(codex_protocol::ResponseItemId::as_str).unwrap_or_default();
         let turn = turns.entry(turn_id).or_default();
         let entries = turn.items.entry(item_id).or_default();
         let entry = location(item, format!("/items/{index}"));
@@ -75,7 +75,7 @@ pub(in crate::compact) fn index_archive(
         if let Some(id) = super::unread_tail::compaction_output_call_id(item) {
             turn.calls.entry(id).or_default().push(entry.clone());
         }
-        let item_id = item.id().map(|id| id.as_str()).unwrap_or_default();
+        let item_id = item.id().map(codex_protocol::ResponseItemId::as_str).unwrap_or_default();
         turn.summarized_items.entry(item_id).or_default().push(entry);
     }
     if !turns.is_empty() { value["by_turn"] = json!(turns); }

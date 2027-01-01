@@ -19,27 +19,27 @@ pub(crate) fn private_index_copy(
         32 * 1024,
         control,
     )?;
-    let live = root.join(strip_git_line_ending(&live));
-    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    copy_index(&root.join(strip_git_line_ending(&live)))
+        .map_err(|error| format!("cannot copy the Git index: {error}"))
+}
+
+/// The temporary directory owns the copy. Git creates it if the live index does not exist.
+pub(crate) fn copy_index(live: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let directory = tempfile::tempdir()?;
     let copy = directory.path().join("index");
     // std opens files share-delete, so Git's lock-and-rename updates proceed.
     match std::fs::File::open(live) {
         Ok(mut source) => {
-            let modified = source
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .map_err(|error| error.to_string())?;
-            let mut target = std::fs::File::create(&copy).map_err(|error| error.to_string())?;
-            std::io::copy(&mut source, &mut target).map_err(|error| error.to_string())?;
+            let modified = source.metadata()?.modified()?;
+            let mut target = std::fs::File::create(&copy)?;
+            std::io::copy(&mut source, &mut target)?;
             // Git uses the index timestamp to detect racily-clean entries.
             // A fresh timestamp can hide same-size worktree edits whose stat
             // data matches the cache. Preserve it on the private copy only.
-            target
-                .set_times(std::fs::FileTimes::new().set_modified(modified))
-                .map_err(|error| error.to_string())?;
+            target.set_times(std::fs::FileTimes::new().set_modified(modified))?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot copy the Git index: {error}")),
+        Err(error) => return Err(error),
     }
     Ok((directory, copy))
 }

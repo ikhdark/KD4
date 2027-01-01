@@ -27,7 +27,7 @@ const ENVIRONMENT_ENTRY_FORM: &str = "environment entries must be in KEY=VALUE f
 /// - `remove` — delete a server entry
 #[derive(Debug, clap::Parser)]
 pub struct McpCli {
-    #[clap(flatten)]
+    #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
 
     #[command(subcommand)]

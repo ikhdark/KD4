@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::Weak;
 
-use axum::http::HeaderValue;
+use http::HeaderValue;
 use codex_app_server_protocol_types::AttestationGenerateParams;
 use codex_app_server_protocol_types::AttestationGenerateResponse;
 use codex_app_server_protocol_types::ServerRequestPayload;

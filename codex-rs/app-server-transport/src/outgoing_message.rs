@@ -6,6 +6,7 @@ use codex_app_server_protocol_types::Result;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use serde::Serialize;
+use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
 /// Stable identifier for a transport connection.
@@ -51,10 +52,30 @@ impl OutgoingMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// The result of a response, in the form that its route needs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ResponseBody {
+    /// For embedded clients and for every path that inspects or changes the result.
+    Parsed(Result),
+    /// The wire JSON of a large read that goes to a local client unchanged, so
+    /// counting and writing it copies bytes instead of serializing it again.
+    Raw(Box<RawValue>),
+}
+
+impl ResponseBody {
+    pub fn into_value(self) -> serde_json::Result<Result> {
+        match self {
+            Self::Parsed(value) => Ok(value),
+            Self::Raw(json) => serde_json::from_str(json.get()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct OutgoingResponse {
     pub id: RequestId,
-    pub result: Result,
+    pub result: ResponseBody,
     /// The producer is a read-only history page, safe to request again.
     #[serde(skip)]
     pub retryable_history_page: bool,

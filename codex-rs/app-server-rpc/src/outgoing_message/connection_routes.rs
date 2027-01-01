@@ -20,6 +20,7 @@ pub(super) struct ActiveConnection {
     experimental_api_enabled: bool,
     pub(super) file_change_effects: bool,
     remote_control: bool,
+    accepts_raw_results: bool,
     pub(super) delivery_failure: Arc<CancellationToken>,
 }
 
@@ -29,6 +30,8 @@ pub(super) struct DeliveryRoute {
     pub(super) experimental_api_enabled: bool,
     pub(super) failed: Arc<CancellationToken>,
     pub(super) remote_control: bool,
+    /// The client gets the bytes of a result, and nothing on the way reads them.
+    pub(super) accepts_raw_results: bool,
 }
 
 impl DeliveryRoute {
@@ -52,6 +55,7 @@ impl ActiveConnection {
             experimental_api_enabled: self.experimental_api_enabled,
             failed: Arc::clone(&self.delivery_failure),
             remote_control: self.remote_control,
+            accepts_raw_results: self.accepts_raw_results,
         }
     }
 }
@@ -83,6 +87,11 @@ impl OutgoingMessageSender {
                 remote_control: matches!(
                     origin,
                     codex_app_server_transport::ConnectionOrigin::RemoteControl
+                ),
+                accepts_raw_results: matches!(
+                    origin,
+                    codex_app_server_transport::ConnectionOrigin::Stdio
+                        | codex_app_server_transport::ConnectionOrigin::WebSocket
                 ),
                 delivery_failure: Arc::new(delivery_failure),
             },

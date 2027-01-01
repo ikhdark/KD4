@@ -435,7 +435,10 @@ impl McpConnectionManager {
                     (error.id(), ManagedCatalogListing::Unavailable)
                 }
             };
-            let name = names_by_task.remove(&id).expect("all listing tasks have a server");
+            let Some(name) = names_by_task.remove(&id) else {
+                task_failed = true;
+                continue;
+            };
             let supports_resources = match observation {
                 ManagedCatalogListing::Pending { supports_resources } => {
                     pending_servers.push(name.clone());

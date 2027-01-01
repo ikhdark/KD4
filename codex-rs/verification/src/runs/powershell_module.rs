@@ -10,11 +10,15 @@ use std::time::Instant;
 use super::names;
 
 const MAX_BYTES: u64 = 512 * 1024;
+/// What a file without any definition lacks. This spares most scripts the parse.
+const DEFINES: &[&str] = &["function ", "filter ", "class ", "enum "];
 /// Statements beside its functions that do no work.
 const PREPARES: &[&str] = &[
-    "function ", "filter ", "class ", "enum ", "using ", "param", "set-strictmode", "export-modulemember",
-    "$erroractionpreference", "[cmdletbinding", "add-type",
+    "using ", "param", "set-strictmode", "export-modulemember", "$erroractionpreference", "[cmdletbinding",
+    "add-type",
 ];
+/// A definition can name its scope. Callers leave it out.
+const SCOPES: &[&str] = &["global:", "script:", "local:", "private:"];
 
 /// A loaded module or a dot-sourced script that only defines functions.
 pub(super) struct Module {
@@ -26,7 +30,39 @@ pub(super) struct Module {
 
 impl Module {
     pub(super) fn of(file: PathBuf, source: &str) -> Self {
-        Self { file, text: source.to_lowercase(), declarations: OnceCell::new() }
+        let text = source.trim_start_matches('\u{feff}').to_lowercase();
+        Self { file, text, declarations: OnceCell::new() }
+    }
+
+    fn tree(&self) -> Option<&tree_sitter::Tree> {
+        self.declarations.get_or_init(|| parse(&self.text)).as_ref()
+    }
+
+    /// Whether running the script does no more than to define functions. The grammar reports
+    /// errors inside many valid functions, so only the kinds of the outer statements count.
+    pub(super) fn only_defines(&self) -> bool {
+        if !DEFINES.iter().any(|word| self.text.contains(word)) {
+            return false;
+        }
+        let Some(tree) = self.tree() else { return false };
+        let root = tree.root_node();
+        let (mut outer, mut inner) = (root.walk(), root.walk());
+        let mut defines = false;
+        for child in root.named_children(&mut outer) {
+            let statements = match child.kind() {
+                "statement_list" => child.named_children(&mut inner).collect(),
+                _ => vec![child],
+            };
+            for statement in statements {
+                match statement.kind() {
+                    "function_statement" | "class_statement" | "enum_statement" => defines = true,
+                    "param_block" | "empty_statement" | "comment" => {}
+                    _ if PREPARES.iter().any(|start| self.text[statement.byte_range()].starts_with(start)) => {}
+                    _ => return false,
+                }
+            }
+        }
+        defines
     }
 
     /// The files behind the arguments of an import, by path or by name.
@@ -59,25 +95,30 @@ impl Module {
 
     pub(super) fn defines(&self, function: &str) -> bool {
         let function = function.to_lowercase();
+        let function = without_scope(&function);
         ["function", "filter"].into_iter().flat_map(|kind| self.text.match_indices(kind)).any(|(at, word)| {
             let tail = &self.text[at + word.len()..];
             let name = tail.trim_start();
-            if name.len() == tail.len() || !name.starts_with(function.as_str()) {
+            if name.len() == tail.len() || !without_scope(name).starts_with(function) {
                 return false;
             }
             // A lexical hit can be an example in a comment, string or here-string.
             // Require the grammar's declaration and exact name, not a clean parse of the whole module.
-            let Some(tree) = self.declarations.get_or_init(|| parse(&self.text)) else { return false };
+            let Some(tree) = self.tree() else { return false };
             let Some(statement) = tree.root_node().named_descendant_for_byte_range(at, at + word.len()) else {
                 return false;
             };
             statement.kind() == "function_statement" && statement.start_byte() == at
                 && statement.named_child(0).is_some_and(|node| {
                     node.kind() == "function_name" && !node.is_missing() && !node.has_error()
-                        && &self.text[node.byte_range()] == function.as_str()
+                        && without_scope(&self.text[node.byte_range()]) == function
                 })
         })
     }
+}
+
+fn without_scope(name: &str) -> &str {
+    SCOPES.iter().find_map(|scope| name.strip_prefix(scope)).unwrap_or(name)
 }
 
 fn parse(source: &str) -> Option<tree_sitter::Tree> {
@@ -101,45 +142,4 @@ pub(super) fn read(file: &Path) -> Option<String> {
 
 fn is_powershell(file: &Path) -> bool {
     names::has_ending(file, &["psm1", "ps1"])
-}
-
-/// Whether running the script does no more than to define functions.
-pub(super) fn only_defines(source: &str) -> bool {
-    let (mut top, mut quote, mut depth) = (String::new(), None, 0_usize);
-    let mut chars = source.chars().peekable();
-    while let Some(char) = chars.next() {
-        match char {
-            '#' if quote.is_none() => while chars.next_if(|char| *char != '\n').is_some() {},
-            '<' if quote.is_none() && chars.peek() == Some(&'#') => {
-                let mut last = ' ';
-                for char in chars.by_ref() {
-                    if last == '#' && char == '>' {
-                        break;
-                    }
-                    last = char;
-                }
-            }
-            '`' => { let _ = chars.next(); }
-            '"' | '\'' if quote == Some(char) => quote = None,
-            '"' | '\'' if quote.is_none() => quote = Some(char),
-            '{' | '(' | '[' if quote.is_none() => {
-                if depth == 0 {
-                    top.push(char);
-                }
-                depth += 1;
-            }
-            '}' | ')' | ']' if quote.is_none() => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && char == '}' {
-                    top.push('\n');
-                }
-            }
-            char if depth == 0 && quote.is_none() => top.push(char),
-            _ => {}
-        }
-    }
-    let top = top.trim_start_matches('\u{feff}').to_lowercase();
-    let mut statements = top.split(['\n', ';', '\r']).map(str::trim).filter(|statement| !statement.is_empty()).peekable();
-    let defines = ["function ", "filter ", "class ", "enum "].iter().any(|word| top.contains(word));
-    defines && statements.all(|statement| PREPARES.iter().any(|start| statement.starts_with(start)) || statement == "[" || statement == "(")
 }

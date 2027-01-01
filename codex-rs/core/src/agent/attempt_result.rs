@@ -190,7 +190,7 @@ impl AgentAttemptResult {
             "status": receipt.status,
             "sealed_at": receipt.sealed_at,
             "summary": receipt.summary,
-            "report_reads": receipt.report_reads.as_ref().map(|reads| reads.counts()),
+            "report_reads": receipt.report_reads.as_ref().map(codex_agent_task_store::ReportReads::counts),
             "criterion_results": criteria,
             "blockers": receipt.blockers,
             "risks": receipt.risks,

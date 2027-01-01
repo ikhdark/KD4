@@ -103,11 +103,7 @@ impl TurnDiffTracker {
         let changes = config.diff_slices(&old_lines, &new_lines);
         let _ = writeln!(diff, "--- {old_header}\n+++ {new_header}");
         for group in changes.grouped_ops(3) {
-            let first = group.first()?;
-            let last = group.last()?;
-            let old = first.old_range().start..last.old_range().end;
-            let new = first.new_range().start..last.new_range().end;
-            let _ = writeln!(diff, "@@ -{} +{} @@", git_hunk_range(old), git_hunk_range(new));
+            let _ = writeln!(diff, "{}", similar::udiff::UnifiedHunkHeader::new(&group));
             for op in group {
                 for change in changes.iter_changes(&op) {
                     diff.push(match change.tag() {
@@ -196,13 +192,6 @@ fn git_quote_path(path: &str) -> String {
     quoted
 }
 
-fn git_hunk_range(range: std::ops::Range<usize>) -> String {
-    match range.len() {
-        0 => format!("{},0", range.start),
-        1 => (range.start + 1).to_string(),
-        len => format!("{},{}", range.start + 1, len),
-    }
-}
 
 pub(super) fn git_blob_oid(data: &[u8]) -> String {
     hex::encode(git_blob_sha1_hex_bytes(data))

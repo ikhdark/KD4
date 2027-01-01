@@ -65,6 +65,10 @@ impl UnifiedExecProcessManager {
     /// Reserve a name against the same ID that owns startup cleanup, before
     /// spawn. Only retirement, confirmed cleanup or an observed exit can free
     /// it. Dropping the launch guard ends the wait, never the reservation.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "The store is released before the wait and locked again after it"
+    )]
     pub(crate) async fn reserve_kept_server(
         &self,
         process_id: u32,

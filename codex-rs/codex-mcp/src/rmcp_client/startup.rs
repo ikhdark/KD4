@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use anyhow::Result;
 use anyhow::anyhow;
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 use async_channel::Sender;
 use codex_async_utils::CancelErr;
 use codex_async_utils::OrCancelExt;
@@ -324,6 +324,7 @@ async fn start_server_task(
     let mut next = negotiated_catalog(peer, discover_tools);
     // Drain earlier notifications; only changes during discovery need a refresh.
     let _ = notifications.try_recv();
+    #[expect(clippy::expect_used, reason = "Nothing else publishes before the initial discovery")]
     let initial = tool_catalog_refresh.pending_generation()
         .expect("initial discovery is the first catalog publication");
     if next.server_supports_tools_capability {
@@ -338,7 +339,7 @@ async fn start_server_task(
         ).await.map_err(StartupOutcomeError::from)?;
         next.replace_tools(filter_tools(tools, &tool_filter));
     }
-    let catalog = Arc::new(ArcSwap::from_pointee(next));
+    let catalog = Arc::new(CurrentValue::new(Arc::new(next)));
     tool_catalog_refresh.publish(initial, Repeats::Nothing, || {});
 
     let live_deferred_catalog = deferred_key.map(|key| {

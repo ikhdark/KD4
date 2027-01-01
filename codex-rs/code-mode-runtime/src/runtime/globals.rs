@@ -106,7 +106,15 @@ pub(super) fn install_globals<'s>(
     )?;
     set_global(scope, global, "__codex_is_proxy", is_proxy.into())?;
     install_exec_alias(scope, global, &enabled_tools)?;
-    prepared.text_encoding.run(scope)
+    let text_encoding = prepared.text_encoding.run(scope)
+        .and_then(|factory| v8::Local::<v8::Function>::try_from(factory).ok())
+        .ok_or_else(|| "invalid text encoding factory".to_string())?;
+    let encode = helper_function(scope, "encodeUtf8", super::text_encoding::encode_callback)?;
+    let encode_into = helper_function(scope, "encodeUtf8Into", super::text_encoding::encode_into_callback)?;
+    let decode = helper_function(scope, "decodeUtf8", super::text_encoding::decode_callback)?;
+    let incomplete_tail = helper_function(scope, "incompleteTail", super::text_encoding::incomplete_tail_callback)?;
+    let receiver = v8::undefined(scope).into();
+    text_encoding.call(scope, receiver, &[encode.into(), encode_into.into(), decode.into(), incomplete_tail.into()])
         .ok_or_else(|| "failed to install text encoding helpers".to_string())?;
     // Before the helpers capture JSON.stringify and compare it by identity.
     prepared.json_stringify.run(scope)
@@ -121,7 +129,6 @@ pub(super) fn install_globals<'s>(
     let command_facts = v8::Local::<v8::Function>::try_from(command_facts)
         .map_err(|_| "invalid command facts factory".to_string())?;
     let classify = helper_function(scope, "classifyCommandExit", classify_command_exit)?;
-    let receiver = v8::undefined(scope).into();
     let command_facts = command_facts.call(scope, receiver, &[classify.into(), prepared.statuses])
         .ok_or_else(|| "failed to initialize command facts".to_string())?;
     // Keep helper registration capabilities private to the owned closures.
@@ -149,13 +156,14 @@ pub(super) fn install_globals<'s>(
         tool_bindings::resolve_native_tool_callback)?;
     let emit_answer = helper_function(scope, "emitAnswer", super::output_callbacks::checked_answer_callback)?;
     let preview_syntax = helper_function(scope, "previewSyntax", preview_syntax::preview_syntax)?;
+    let utf8_length = helper_function(scope, "utf8Length", super::text_encoding::utf8_length_callback)?;
     let scratch_dir = v8::String::new(scope, worker_scratch.unwrap_or(".local/scratch"))
         .ok_or_else(|| "failed to allocate scratch directory".to_string())?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_helper.into(),
         callback_capacity.into(), expired_search_keys.into(),
         snapshot_bytes.into(), session_fact.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
-        emit_answer.into(), scratch_dir.into(), preview_syntax.into(),
+        emit_answer.into(), scratch_dir.into(), preview_syntax.into(), utf8_length.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

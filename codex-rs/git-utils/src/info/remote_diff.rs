@@ -281,22 +281,8 @@ async fn remote_diff_private_index(
     output.status.success().then_some(())?;
     let live = cwd.join(parse_git_path_record(&output.stdout)?);
     tokio::task::spawn_blocking(move || {
-        let directory = tempfile::tempdir().ok()?;
+        let (directory, copy) = crate::private_index::copy_index(&live).ok()?;
         let _ = std::fs::create_dir(directory.path().join("untracked-empty"));
-        let copy = directory.path().join("index");
-        match std::fs::File::open(live) {
-            Ok(mut source) => {
-                let modified = source.metadata().ok()?.modified().ok()?;
-                let mut target = std::fs::File::create(&copy).ok()?;
-                std::io::copy(&mut source, &mut target).ok()?;
-                // Git uses the index mtime to identify racily-clean entries.
-                target
-                    .set_times(std::fs::FileTimes::new().set_modified(modified))
-                    .ok()?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
         Some((directory, copy))
     })
     .await

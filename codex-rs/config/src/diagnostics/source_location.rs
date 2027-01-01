@@ -22,12 +22,8 @@ pub(crate) fn text_range_from_span(contents: &str, span: std::ops::Range<usize>)
 }
 
 fn position_for_offset(contents: &str, index: usize) -> TextPosition {
-    let mut index = index.min(contents.len());
     // An offset inside a UTF-8 scalar points at that scalar's start.
-    while !contents.is_char_boundary(index) {
-        index -= 1;
-    }
-    let prefix = &contents[..index];
+    let prefix = &contents[..contents.floor_char_boundary(index)];
     let line = prefix.bytes().filter(|byte| *byte == b'\n').count();
     let column = prefix.rsplit('\n').next().unwrap_or_default().chars().count();
     TextPosition {

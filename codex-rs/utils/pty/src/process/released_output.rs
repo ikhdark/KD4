@@ -5,14 +5,14 @@ use std::sync::Mutex as StdMutex;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
-use super::PtyHandles;
+use crate::win::conpty::ConPtyTerminal;
 
 /// Bounds native output drain after root exit, including inherited write handles
 /// and a consumer that stops reading. An aborted producer leaves capture incomplete.
 pub(crate) const RELEASED_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Releases PTY handles without blocking the async executor.
-pub(crate) fn release_pty_handles(pty_handles: &StdMutex<Option<PtyHandles>>) {
+pub(crate) fn release_pty_handles(pty_handles: &StdMutex<Option<ConPtyTerminal>>) {
     let handles = pty_handles
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

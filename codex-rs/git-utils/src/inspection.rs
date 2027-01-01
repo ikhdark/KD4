@@ -371,7 +371,7 @@ fn capture_diff(
             identity.update(part);
         }
     }
-    let diff_sha256 = hex(&identity.finalize());
+    let diff_sha256 = hex::encode(identity.finalize());
     if source_ranges
         .as_ref()
         .and_then(|source| source.if_diff_sha256.as_ref())
@@ -428,14 +428,8 @@ fn bounded_warnings(stderr: &[u8]) -> String {
     if text.len() <= MAX_WARNING_BYTES {
         return text.into_owned();
     }
-    let mut head = MAX_WARNING_BYTES / 2;
-    while !text.is_char_boundary(head) {
-        head -= 1;
-    }
-    let mut tail = text.len() - MAX_WARNING_BYTES / 2;
-    while !text.is_char_boundary(tail) {
-        tail += 1;
-    }
+    let head = text.floor_char_boundary(MAX_WARNING_BYTES / 2);
+    let tail = text.ceil_char_boundary(text.len() - MAX_WARNING_BYTES / 2);
     let omitted = tail - head;
     format!(
         "{}\n[{omitted} bytes of Git warnings omitted]\n{}",
@@ -444,9 +438,3 @@ fn bounded_warnings(stderr: &[u8]) -> String {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}

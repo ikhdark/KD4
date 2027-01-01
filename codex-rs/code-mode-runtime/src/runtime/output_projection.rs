@@ -28,7 +28,7 @@ pub(super) const PROJECTOR_UNAVAILABLE: &str = "output projector unavailable";
 // One closure per isolate: the fragments share captured intrinsics and weak
 // identity maps. Keep the order and whitespace stable for V8's code cache.
 const PROJECTOR: &str = concat!(
-    "((isProxy, boxedKind, projectTool, isNativeError, statuses) => {\n",
+    "((isProxy, boxedKind, projectTool, utf8Length, statuses) => {\n",
     "const {BatchStatus, ToolFailureCode} = statuses;\n",
     include_str!("selection.js"), "\n",
     include_str!("output_projection/registry.js"),
@@ -100,14 +100,6 @@ pub(super) fn extract_result_callback(
     }
 }
 
-fn is_native_error_callback(
-    _scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue,
-) {
-    retval.set_bool(args.get(0).is_native_error());
-}
-
 fn boxed_value_kind_callback(
     _scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -146,8 +138,8 @@ pub(super) fn prepare(
         .ok_or_else(|| "failed to install JSON wrapper brand checks".to_string())?;
     let project_tool = v8::Function::new(scope, project_tool_callback)
         .ok_or_else(|| "failed to install lazy output projection".to_string())?;
-    let is_native_error = v8::Function::new(scope, is_native_error_callback)
-        .ok_or_else(|| "failed to install error brand check".to_string())?;
+    let utf8_length = v8::Function::new(scope, super::text_encoding::utf8_length_callback)
+        .ok_or_else(|| "failed to install UTF-8 byte counter".to_string())?;
     let receiver = v8::undefined(scope).into();
     let function = factory
         .call(
@@ -157,7 +149,7 @@ pub(super) fn prepare(
                 is_proxy.into(),
                 boxed_kind.into(),
                 project_tool.into(),
-                is_native_error.into(),
+                utf8_length.into(),
                 statuses,
             ],
         )

@@ -1,14 +1,12 @@
 // Reversible packing of structured rows, for scripts that print their own fields.
-(() => {
+(utf8Length => {
   "use strict";
-  const encode = new TextEncoder();
 
   // Native page and rows displays use the read projector automatically.
   // The caller keeps the owning selection and continuation, not just the packet.
-  // Native structured JSON keeps wide integers as BigInt. Count their exact
-  // JSON decimal bytes without altering the packet or rounding through Number.
-  const structuredPacketBytes = packet => encode.encode(JSON.stringify(packet, (_key, value) =>
-    typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value)).length;
+  // Native structured JSON keeps wide integers as BigInt, which the cell's
+  // JSON.stringify writes as their exact decimal digits.
+  const structuredPacketBytes = packet => utf8Length(JSON.stringify(packet));
 
   function packStructuredRows(page, fields) {
     if (!Array.isArray(fields) || fields.length < 1 || fields.length > 64 ||

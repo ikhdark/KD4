@@ -68,7 +68,6 @@ members = [
     "git-utils",
     "utils/build-info",
     "utils/cache",
-    "utils/der",
     "utils/image",
     "utils/home-dir",
     "utils/pty",
@@ -76,7 +75,6 @@ members = [
     "utils/string",
     "utils/cli",
     "utils/output-truncation",
-    "utils/template",
     "codex-api",
     "state",
     "terminal-detection",
@@ -178,7 +176,6 @@ codex-utils-absolute-path = { path = "utils/absolute-path" }
 codex-utils-build-info = { path = "utils/build-info" }
 codex-utils-cache = { path = "utils/cache" }
 codex-utils-cli = { path = "utils/cli" }
-codex-utils-der = { path = "utils/der" }
 codex-utils-home-dir = { path = "utils/home-dir" }
 codex-utils-image = { path = "utils/image" }
 codex-utils-output-truncation = { path = "utils/output-truncation" }
@@ -186,12 +183,10 @@ codex-utils-path-uri = { path = "utils/path-uri" }
 codex-utils-pty = { path = "utils/pty" }
 codex-utils-rustls-provider = { path = "utils/rustls-provider" }
 codex-utils-string = { path = "utils/string" }
-codex-utils-template = { path = "utils/template" }
 
 # External
 aho-corasick = "1.1.5"
 anyhow = "1.0.104"
-arc-swap = "1.9.3"
 async-channel = "2.5.0"
 async-io = "2.6.0"
 # 0.8.8 is the last release on tokio-tungstenite ^0.28, which the vendored
@@ -199,7 +194,6 @@ async-io = "2.6.0"
 # pulled a second, unpatched tokio-tungstenite/tungstenite stack.
 axum = { version = "=0.8.8", default-features = false }
 base64 = "0.23.1"
-bm25 = { version = "2.3.2", default-features = false }
 bytes = "1.12.1"
 chardetng = "1.0.0"
 chrono = "0.4.45"
@@ -213,7 +207,6 @@ dirs = "7.0.0"
 dotenvy = "0.15.7"
 dunce = "1.0.5"
 encoding_rs = "0.8.44"
-filedescriptor = "0.8.3"
 flate2 = "1.1.10"
 futures = { version = "0.3.34", default-features = false }
 gethostname = "1.1.0"
@@ -254,7 +247,6 @@ opentelemetry-semantic-conventions = "0.33.1"
 opentelemetry_sdk = "0.33.1"
 os_info = "3.15.0"
 owo-colors = "4.4.0"
-portable-pty = "0.9.0"
 pulldown-cmark = "0.13.6"
 quick-xml = "0.42.0"
 rand = "0.10.3"
@@ -269,6 +261,7 @@ rustls = { version = "0.23.46", default-features = false, features = [
 ] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.15.1"
+rustls-platform-verifier = "0.7.1"
 # 1.x removes the schema object APIs and changes the generated schema contracts.
 schemars = { version = "0.8.22", features = ["indexmap2"] }
 semver = "1.0.28"
@@ -333,20 +326,10 @@ walkdir = "3.1.1"
 webbrowser = "1.2.6"
 which = "8.0.6"
 wildmatch = "2.7.0"
-winapi = "0.3.9"
 winapi-util = "0.1.11"
 windows-sys = "0.101.0"
-# `bzip2-rs` keeps bzip2 on the C `bzip2-sys` backend that zip 2 used. Plain `bzip2`
-# selects `libbz2-rs-sys`, whose bzip2-1.0.6 license is not on the cargo-deny allow list.
-zip = { version = "9.2.1", default-features = false, features = [
-    "bzip2-rs",
-    "deflate-flate2",
-    "deflate64",
-    "lzma",
-    "time",
-    "xz",
-    "zstd",
-] }
+# The only archives read are GitHub zipballs and the curated plugin export: stored or deflate.
+zip = { version = "9.2.1", default-features = false, features = ["deflate-flate2"] }
 zstd = "0.14.3"
 
 [workspace.lints]
@@ -422,16 +405,12 @@ incremental = false
 # Match the referencing source used by the vendored jsonschema crate.
 referencing = { path = "../third_party/referencing" }
 # Local production sources for KD4's maintained dependencies.
-async-channel = { path = "../third_party/async-channel" }
-arc-swap = { path = "../third_party/arc-swap" }
-bm25 = { path = "../third_party/bm25" }
 flate2 = { path = "../third_party/flate2" }
 globset = { path = "../third_party/globset" }
 h2 = { path = "../third_party/h2" }
 hyper = { path = "../third_party/hyper" }
 ignore = { path = "../third_party/ignore" }
 jsonschema = { path = "../third_party/jsonschema" }
-portable-pty = { path = "../third_party/portable-pty" }
 serde_json = { path = "../third_party/serde_json" }
 sharded-slab = { path = "../third_party/sharded-slab" }
 similar = { path = "../third_party/similar" }
@@ -457,7 +436,8 @@ tokio-tungstenite = { path = "../third_party/tokio-tungstenite" }
 # Same pinned production source; omit raw credential-bearing handshake diagnostics.
 tungstenite = { path = "../third_party/tungstenite" }
 
-# RMCP 3.12.1 with exact numeric bounds on the typed elicitation path.
+# RMCP 3.12.1 with a bounded service loop, ordered sends and exact elicitation numbers.
+# ../third_party/transport-forks.txt lists what KD4 relies on.
 rmcp = { path = "../third_party/rmcp" }
 
 # The vendored tokio-tungstenite names this Git source.

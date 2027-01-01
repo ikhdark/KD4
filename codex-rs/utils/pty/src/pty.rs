@@ -12,11 +12,12 @@ use tokio::task::JoinHandle;
 
 use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
-use crate::process::PtyHandles;
 use crate::process::SharedPtyHandles;
 use crate::process::SpawnedProcess;
 use crate::process::TerminalSize;
 use crate::process::publish_exit_status;
+use crate::win::conpty::ConPtyCapture;
+use crate::win::conpty::ConPtyTerminal;
 
 /// `CreateProcessW` refused to create the ConPTY child. Setup, deadline and
 /// post-creation failures must not use this marker.
@@ -35,29 +36,23 @@ impl std::error::Error for ConPtySpawnError {
     }
 }
 
-struct PtyChildTerminator {
-    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-    job: Option<Arc<crate::win::JobObject>>,
-}
+struct PtyChildTerminator(crate::win::WinChildKiller);
 
 impl ChildTerminator for PtyChildTerminator {
     fn replay_control(&self) -> Option<Box<dyn ChildTerminator>> {
-        self.job.as_ref().map(|job| Box::new(Arc::clone(job)) as Box<dyn ChildTerminator>)
+        Some(Box::new(Arc::clone(self.0.job())))
     }
 
     fn tree_is_empty(&self) -> std::io::Result<bool> {
-        match &self.job {
-            Some(job) => job.active_process_count().map(|count| count == 0),
-            None => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, crate::process::TREE_ACCOUNTING_UNAVAILABLE)),
-        }
+        self.0.job().active_process_count().map(|count| count == 0)
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
-        self.killer.kill()
+        self.0.kill()
     }
 
     fn try_kill(&mut self) -> Option<std::io::Result<()>> {
-        self.job.as_ref().map(|job| crate::process::require_tree_empty(job.try_terminate()))
+        Some(crate::process::require_tree_empty(self.0.job().try_terminate()))
     }
 }
 
@@ -109,7 +104,7 @@ where
 /// The tool output channel has its own bounded cutoff; after that, discard
 /// descendant output so the native console's bounded pipe cannot stall them.
 fn retain_console_for_descendants(
-    terminal: crate::win::conpty::ConPtyMasterPty,
+    terminal: ConPtyTerminal,
     job: Arc<crate::win::JobObject>,
     capture: tokio::task::AbortHandle,
 ) {
@@ -182,8 +177,6 @@ pub async fn spawn_process(
     env: &HashMap<String, String>,
     size: TerminalSize,
 ) -> Result<SpawnedProcess> {
-    use portable_pty::MasterPty;
-
     if program.is_empty() {
         anyhow::bail!("missing program for PTY spawn");
     }
@@ -195,36 +188,26 @@ pub async fn spawn_process(
     // Own native setup and waiter installation together. An unclaimed result
     // drops its fully-owned session and the detached waiter retains admission.
     crate::managed_process::run_windows_process_operation_before(deadline, move |launch| {
-        let command = crate::win::PsuedoCon::prepare_managed_command(&program, &args, &cwd, &env)?;
+        let command = crate::win::PreparedConPtyCommand::new(&program, &args, &cwd, &env)?;
         launch.check()?;
-        let (master, slave, capture) =
-            crate::win::ConPtySystem::default().open_managed_owned(size.into())?;
-        let console = master.clone();
-        let writer = master.take_writer()?;
+        let (terminal, capture, writer) = ConPtyTerminal::open(size)?;
         let programs = admission.watch_programs();
-        let child = slave.spawn_prepared(command, &admission, launch)?;
+        let child = terminal.spawn_prepared(command, &admission, launch)?;
         let _runtime = runtime.enter();
-        Ok(finish_portable_pty_setup(
-            admission, Box::new(master), Box::new(slave), capture, writer, Box::new(child), console, programs,
-        ))
+        Ok(finish_pty_setup(admission, terminal, capture, writer, child, programs))
     })
     .await
 }
 
-fn finish_portable_pty_setup(
+fn finish_pty_setup(
     admission: Arc<crate::ManagedRootProcess>,
-    master: Box<dyn portable_pty::MasterPty + Send>,
-    slave: Box<dyn portable_pty::SlavePty + Send>,
-    native_capture: crate::win::conpty::ConPtyCapture,
-    writer: Box<dyn std::io::Write + Send>,
-    mut child: Box<dyn portable_pty::Child + Send + Sync>,
-    console: crate::win::conpty::ConPtyMasterPty,
+    terminal: ConPtyTerminal,
+    native_capture: ConPtyCapture,
+    writer: std::io::PipeWriter,
+    mut child: crate::win::WinChild,
     programs: Option<Arc<crate::JobPrograms>>,
 ) -> SpawnedProcess {
-    let job = (child.as_mut() as &mut dyn portable_pty::Child)
-        .downcast_mut::<crate::win::WinChild>()
-        .map(|child| child.job());
-    let killer = child.clone_killer();
+    let killer = child.killer();
 
     let (writer_tx, writer_rx) = crate::stdin_channel(128);
     let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(128);
@@ -235,14 +218,12 @@ fn finish_portable_pty_setup(
         .store(true, std::sync::atomic::Ordering::Release);
     let reader_handle = native_capture.forward(stdout_tx, Arc::clone(&capture.stdout));
     let capture_task = reader_handle.abort_handle();
-    let wait_job = job.clone();
+    let wait_job = Arc::clone(killer.job());
 
     let writer_handle = spawn_pty_writer(writer, writer_rx);
 
-    let pty_handles: SharedPtyHandles = Arc::new(StdMutex::new(Some(PtyHandles {
-        _slave: slave,
-        master: Arc::new(StdMutex::new(master)),
-    })));
+    let console = terminal.clone();
+    let pty_handles: SharedPtyHandles = Arc::new(StdMutex::new(Some(terminal)));
     let wait_pty_handles = Arc::clone(&pty_handles);
     let (exit_tx, exit_rx) = oneshot::channel::<i32>();
     let exit_status = Arc::new(AtomicBool::new(false));
@@ -252,15 +233,11 @@ fn finish_portable_pty_setup(
     let wait_handle = tokio::spawn(async move {
         let _admission = admission;
         let code = 'wait: {
-            if let Some(native_child) = (child.as_mut() as &mut dyn portable_pty::Child)
-                .downcast_mut::<crate::win::WinChild>()
-            {
-                match native_child.await {
-                    Ok(status) => break 'wait status.exit_code() as i32,
-                    // Keep ownership and the conservative retry path if native
-                    // waiter setup fails; never report a live child as exited.
-                    Err(error) => log::warn!("native PTY exit waiter failed: {error}"),
-                }
+            match (&mut child).await {
+                Ok(status) => break 'wait status as i32,
+                // Keep ownership and the conservative retry path if native
+                // waiter setup fails; never report a live child as exited.
+                Err(error) => log::warn!("native PTY exit waiter failed: {error}"),
             }
             let mut warned = false;
             loop {
@@ -280,7 +257,7 @@ fn finish_portable_pty_setup(
                 };
                 child = result.0;
                 match result.1 {
-                    Ok(Some(status)) => break status.exit_code() as i32,
+                    Ok(Some(status)) => break status as i32,
                     Ok(None) => {}
                     Err(error) => {
                         if !warned {
@@ -294,10 +271,8 @@ fn finish_portable_pty_setup(
         };
         publish_exit_status(&wait_exit_status, &wait_exit_code, code);
         let _ = exit_tx.send(code);
-        if let Some(job) = wait_job
-            && !matches!(job.active_process_count(), Ok(0))
-        {
-            retain_console_for_descendants(console, job, capture_task);
+        if !matches!(wait_job.active_process_count(), Ok(0)) {
+            retain_console_for_descendants(console, wait_job, capture_task);
         } else {
             // A known-empty console can close normally; keep the primary
             // output reader alive to observe final native EOF.
@@ -308,10 +283,7 @@ fn finish_portable_pty_setup(
 
     let handle = ProcessHandle::new(
         writer_tx,
-        Box::new(PtyChildTerminator {
-            killer,
-            job,
-        }),
+        Box::new(PtyChildTerminator(killer)),
         reader_handle,
         Vec::new(),
         writer_handle,

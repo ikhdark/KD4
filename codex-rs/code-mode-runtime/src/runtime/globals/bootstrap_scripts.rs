@@ -30,7 +30,14 @@ impl BootstrapScript {
                 NoCacheReason::NoReason,
             )
         } else {
-            v8::Script::compile(scope, source, None)
+            // The cache holds only what is compiled by now. Lazily, that leaves
+            // out the helper bodies, and every later cell compiles them again.
+            script_compiler::compile(
+                scope,
+                &mut Source::new(source, None),
+                CompileOptions::EagerCompile,
+                NoCacheReason::NoReason,
+            )
         }
         .ok_or_else(|| format!("failed to compile {}", self.label))?;
         // Only immutable code data is shared between isolates. Do not hold
@@ -67,7 +74,7 @@ static COMMAND_FACTS: BootstrapScript = BootstrapScript::new(
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, canAdmitCallback, expiredSearchKeys, snapshotBytes, sessionFact, undoubledRegex, resolveNativeTool, commandFacts, statuses, emitAnswer, scratchDir, previewSyntax) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, canAdmitCallback, expiredSearchKeys, snapshotBytes, sessionFact, undoubledRegex, resolveNativeTool, commandFacts, statuses, emitAnswer, scratchDir, previewSyntax, utf8Length) => {\n",
         "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
         "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
         "const {ExecObservationReason, VerificationChecks} = statuses;\n",

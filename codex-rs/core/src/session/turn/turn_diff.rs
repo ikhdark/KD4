@@ -25,7 +25,7 @@ pub(super) async fn turn_diff_display_root(
         .snapshot(&turn_context.environments)
         .await
         .display_root()
-        .or_else(|| turn_context.environments.cwd().map(|cwd| cwd.to_path_buf()))
+        .or_else(|| turn_context.environments.cwd().map(codex_utils_absolute_path::AbsolutePathBuf::to_path_buf))
 }
 
 pub(super) async fn publish_turn_diff(

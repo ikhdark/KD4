@@ -298,6 +298,10 @@ pub async fn observe<E: EvidenceSource>(
     }
 }
 
+#[expect(
+    clippy::needless_collect,
+    reason = "A closure over borrowed pins, held across the await, would make callers' futures not Send"
+)]
 async fn fresh(inv: &impl EvidenceSource, session: &Session) -> bool {
     pins(
         inv,

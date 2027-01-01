@@ -6,7 +6,7 @@ mod response_body;
 
 use super::protocol::RemoteControlTarget;
 use super::server_api::RemoteControlDeadline;
-use axum::http::StatusCode;
+use http::StatusCode;
 use codex_state::RemoteControlEnrollmentRecord;
 use std::fmt;
 use std::io;

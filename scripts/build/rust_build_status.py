@@ -51,6 +51,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.common.process_owner import CleanupFailed, check_operation  # noqa: E402
+from scripts.build.cargo_config import cargo_config_layers  # noqa: E402
 from scripts.build.cargo_resources import (  # noqa: E402
     BuildLease,
     CARGO_COMPILING_COMMANDS,
@@ -1034,28 +1035,6 @@ def source_lane_name(base_lane: str, source_identity: str) -> str:
     return _safe_lane_name(f"{_safe_lane_name(base_lane)}-ws-{source_key}")
 
 
-def _layout_config_layers(path: Path, included: frozenset[Path] = frozenset()) -> Iterator[object]:
-    resolved = path.resolve()
-    if resolved in included:
-        raise ValueError(f"Cargo configuration include cycle at {path}")
-    with path.open("rb") as config:
-        document = tomllib.load(config)
-    includes = document.get("include", ())
-    if isinstance(includes, (str, dict)):
-        includes = (includes,)
-    for include in includes:
-        child = include.get("path") if isinstance(include, dict) else include
-        if not isinstance(child, str) or not child:
-            raise ValueError(f"invalid Cargo configuration include in {path}")
-        candidate = path.parent / child
-        if isinstance(include, dict) and include.get("optional") is True and not candidate.exists():
-            continue
-        yield from _layout_config_layers(candidate, included | {resolved})
-    build = document.get("build")
-    if isinstance(build, dict) and "target" in build:
-        yield build["target"]
-
-
 def _configured_layout_targets(
     cwd: Path, env: Mapping[str, str], overrides: Sequence[str],
 ) -> list[str]:
@@ -1068,25 +1047,29 @@ def _configured_layout_targets(
     def merge(current: object, value: object) -> object:
         return current + value if isinstance(current, list) and isinstance(value, list) else value
 
+    def merge_document(current: object, document: Mapping[str, object]) -> object:
+        build = document.get("build")
+        return merge(current, build["target"]) if isinstance(build, dict) and "target" in build else current
+
+    def merge_file(current: object, path: Path) -> object:
+        # Layers arrive from highest to lowest precedence; merging starts at the lowest.
+        for layer in reversed(list(cargo_config_layers(path))):
+            current = merge_document(current, layer.document)
+        return current
+
     cargo_home = cargo_home_path(env, cwd)
     discovered = _effective_cargo_configs(cwd, cargo_home)
     effective: object = None
     for path in dict.fromkeys([discovered[0], *reversed(discovered[1:])]):
         if path.is_file():
-            for value in _layout_config_layers(path):
-                effective = merge(effective, value)
+            effective = merge_file(effective, path)
     if "CARGO_BUILD_TARGET" in env:
         effective = env["CARGO_BUILD_TARGET"]
     for override in overrides:
-        config_path = cwd / override
         if "=" not in override:
-            for value in _layout_config_layers(config_path):
-                effective = merge(effective, value)
+            effective = merge_file(effective, cwd / override)
         else:
-            document = tomllib.loads(override)
-            build = document.get("build")
-            if isinstance(build, dict) and "target" in build:
-                effective = merge(effective, build["target"])
+            effective = merge_document(effective, tomllib.loads(override))
     return targets(effective) if effective is not None else []
 
 

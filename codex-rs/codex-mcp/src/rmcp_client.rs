@@ -21,7 +21,7 @@ use crate::mcp::ToolPluginProvenance;
 use crate::runtime::McpRuntimeContext;
 use crate::tools::ToolFilter;
 use anyhow::Result;
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 use async_channel::Sender;
 use codex_async_utils::OrCancelExt;
 use codex_config::McpServerConfig;
@@ -65,7 +65,7 @@ pub(crate) const MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC: &str =
 #[derive(Clone)]
 pub(crate) struct ManagedClient {
     pub(crate) client: Arc<RmcpClient>,
-    catalog: Arc<ArcSwap<NegotiatedCatalog>>,
+    catalog: Arc<CurrentValue<Arc<NegotiatedCatalog>>>,
     tool_catalog_refresh: Arc<CatalogRefresh>,
     live_deferred_catalog: Option<Arc<LiveDeferredCatalog>>,
     catalog_refresh_cancel: CancellationToken,
@@ -89,7 +89,7 @@ impl ManagedClient {
 
     /// Initialize-time metadata remains valid while the tool list refreshes.
     pub(crate) fn negotiated_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
-        (!self.catalog_refresh_cancel.is_cancelled()).then(|| self.catalog.load_full())
+        (!self.catalog_refresh_cancel.is_cancelled()).then(|| self.catalog.load())
     }
 }
 

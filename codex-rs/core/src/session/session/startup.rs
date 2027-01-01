@@ -331,8 +331,8 @@ impl Session {
                     config.analytics_enabled,
                 )
             });
-            let mcp_runtime: Arc<arc_swap::ArcSwapOption<McpRuntimeSnapshot>> =
-                Arc::new(arc_swap::ArcSwapOption::empty());
+            let mcp_runtime: Arc<codex_async_utils::CurrentValue<Option<Arc<McpRuntimeSnapshot>>>> =
+                Arc::new(codex_async_utils::CurrentValue::default());
             let session_extension_data =
                 codex_extension_api::ExtensionData::new(session_id.to_string());
             Self::run_thread_start_lifecycle(async {
@@ -374,7 +374,7 @@ impl Session {
                 plan_store: crate::plan_store::PlanStore::default(),
                 elicitations: crate::elicitation::ElicitationService::new(),
                 analytics_events_client,
-                hooks: arc_swap::ArcSwap::from_pointee(hooks),
+                hooks: codex_async_utils::CurrentValue::new(Arc::new(hooks)),
                 show_raw_agent_reasoning: config.show_raw_agent_reasoning,
                 exec_policy,
                 auth_manager: Arc::clone(&auth_manager),

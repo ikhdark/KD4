@@ -1,7 +1,7 @@
 // based on item types from codex-rs/exec/src/exec_events.rs
 
-import type { ContentBlock as McpContentBlock } from "@modelcontextprotocol/sdk/types.js";
 import type { SurfacedToolResult } from "./events";
+import type { McpContentBlock } from "./mcpContent";
 import type {
   agentStatuses,
   agentStopCause,

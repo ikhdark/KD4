@@ -216,14 +216,7 @@ fn line_diff(
     *elapsed = started.elapsed();
     let mut output = String::new();
     for group in diff.grouped_ops(1) {
-        let (Some(first), Some(last)) = (group.first(), group.last()) else {
-            continue;
-        };
-        let header = format!(
-            "@@ -{} +{} @@",
-            hunk_range(first.old_range().start, last.old_range().end),
-            hunk_range(first.new_range().start, last.new_range().end),
-        );
+        let header = similar::udiff::UnifiedHunkHeader::new(&group).to_string();
         allowance = allowance
             .checked_sub(header.len() + usize::from(!output.is_empty()))
             .ok_or(LineDiffRefusal::Size)?;
@@ -262,15 +255,6 @@ fn line_diff(
     }
 }
 
-/// A unified-diff line range: the 1-based first line and the line count, or
-/// the preceding line for an empty range.
-fn hunk_range(start: usize, end: usize) -> String {
-    match end - start {
-        0 => format!("{start},0"),
-        1 => (start + 1).to_string(),
-        len => format!("{},{len}", start + 1),
-    }
-}
 
 /// Short identity of a complete rendered body; line diffs chain through it.
 fn rendered_digest(rendered: &str) -> String {

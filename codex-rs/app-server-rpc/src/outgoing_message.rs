@@ -46,6 +46,7 @@ pub use codex_app_server_transport::OutgoingError;
 pub use codex_app_server_transport::OutgoingMessage;
 pub use codex_app_server_transport::OutgoingResponse;
 pub use codex_app_server_transport::QueuedOutgoingMessage;
+pub use codex_app_server_transport::ResponseBody;
 pub use publication_fence::OutgoingWriteReceipt;
 pub use publication_fence::RoutePublicationFence;
 use connection_routes::ActiveConnection;

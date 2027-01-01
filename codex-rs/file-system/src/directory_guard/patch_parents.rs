@@ -68,7 +68,7 @@ impl std::error::Error for PatchParentRecoveryRequired {}
 
 /// Failed creation left directory effects before the caller could receive a lease.
 pub fn is_patch_parent_recovery_required(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|cause| cause.is::<PatchParentRecoveryRequired>())
+    error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<PatchParentRecoveryRequired>)
 }
 
 /// Ensure the directory tree exists, recording only FILE_CREATE outcomes.

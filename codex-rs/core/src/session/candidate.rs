@@ -607,7 +607,7 @@ pub(crate) async fn worker_handoff(
     let mut edits = tracker.lock().await.behavior_edits();
     let mut required = behavior::Required::default();
     for name in names {
-        if let Some(layout) = edits.get_mut(&root.join(name)).and_then(|edit| edit.take_layout()) {
+        if let Some(layout) = edits.get_mut(&root.join(name)).and_then(crate::turn_diff_tracker::LastEdit::take_layout) {
             layouts.insert(name.clone(), layout);
         }
     }

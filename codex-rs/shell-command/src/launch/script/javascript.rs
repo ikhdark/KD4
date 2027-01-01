@@ -192,7 +192,7 @@ impl Reader<'_> {
         };
         let after = code[end..].trim_start();
         let used = match () {
-            _ if ignores_module || inspects(self.text, call.clone()) => Use::Unused,
+            _ if ignores_module || inspects(self.text, call) => Use::Unused,
             _ if is_statement && !after.starts_with(['.', '(', '[']) => Use::ForEffect,
             _ => Use::Used,
         };

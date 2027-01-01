@@ -7,6 +7,7 @@ mod causal;
 mod completion;
 mod display_metrics;
 mod globals;
+mod heap_guard;
 mod host_response;
 mod isolate_custody;
 mod json_byte_counter;
@@ -21,6 +22,7 @@ mod regex_escapes;
 mod startup;
 mod storage_callbacks;
 mod stored_values;
+mod text_encoding;
 mod tool_catalog;
 mod value;
 

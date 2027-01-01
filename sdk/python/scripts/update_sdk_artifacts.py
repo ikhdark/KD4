@@ -235,12 +235,23 @@ def _rewrite_runtime_dependency(pyproject_text: str, runtime_version: str) -> st
             f"Could not rewrite {RUNTIME_DISTRIBUTION_NAME} dependency in pyproject.toml"
         )
     # Release stages use their own native archives, not checkout-relative wheel paths.
-    return re.sub(
+    updated = re.sub(
         rf"^{re.escape(RUNTIME_DISTRIBUTION_NAME)} = \[\n(?:  \{{ path = [^\n]+\n)+\]\n",
         "",
         updated,
         flags=re.MULTILINE,
     )
+    # That pattern knows one layout; any other spelling of the source must not be published.
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+    sources = tomllib.loads(updated).get("tool", {}).get("uv", {}).get("sources", {})
+    if any(re.sub(r"[-_.]+", "-", name).lower() == RUNTIME_DISTRIBUTION_NAME for name in sources):
+        raise RuntimeError(
+            f"Could not remove the local {RUNTIME_DISTRIBUTION_NAME} source from pyproject.toml"
+        )
+    return updated
 
 
 def _rewrite_runtime_platform_tag(pyproject_text: str, platform_tag: str) -> str:

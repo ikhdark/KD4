@@ -1,4 +1,5 @@
-// JSON.stringify for cells: a BigInt becomes its exact integer digits instead of an error.
+// JSON.stringify for cells: a BigInt becomes its exact integer digits instead of an error,
+// except under a property-list replacer, which still rejects every BigInt it reaches.
 // Native JSON results carry integers outside the safe range as BigInt. The output
 // projector has already captured the engine's own function and keeps its own rules.
 (() => {

@@ -17,6 +17,8 @@ use super::MAX_SESSION_STORED_VALUE_BYTES;
 use super::RuntimeEvent;
 use super::RuntimeState;
 use super::StoredValue;
+use super::heap_guard::HEAP_LIMIT_EXCEEDED;
+use super::heap_guard::heap_limit_exceeded;
 use super::receipt_status::BatchStatus;
 use super::value;
 use super::value::value_to_error_text;
@@ -64,6 +66,12 @@ pub(super) fn finish_if_settled(
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     pending_promise: Option<&v8::Global<v8::Promise>>,
 ) -> bool {
+    if heap_limit_exceeded(scope) {
+        // The termination dropped the queued continuations, so a pending
+        // promise can no longer settle. send_result names the cause.
+        send_scope_result(scope, event_tx, None);
+        return true;
+    }
     let unhandled = scope.get_slot::<RuntimeState>().and_then(|state| {
         state
             .unhandled_rejections
@@ -149,11 +157,7 @@ fn helper_evidence(text: &str) -> (String, String) {
 }
 
 fn diagnostic_prefix(text: &str, limit: usize) -> &str {
-    let mut end = text.len().min(limit);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    &text[..text.floor_char_boundary(limit)]
 }
 
 // Drop the oversized backing buffer.
@@ -170,6 +174,12 @@ pub(super) fn send_result(
     mut stored_value_writes: HashMap<String, StoredValue>,
     error_text: Option<String>,
 ) {
+    // Whatever text the termination left behind describes only its symptom.
+    let error_text = if heap_limit_exceeded(scope) {
+        Some(HEAP_LIMIT_EXCEEDED.to_string())
+    } else {
+        error_text
+    };
     // Tool calls are cancelled by the owner at completion. Every terminal path
     // reports abandoned ones as a failure, without replacing an earlier error.
     let error_text = error_text.or_else(|| unawaited_tool_error(scope));

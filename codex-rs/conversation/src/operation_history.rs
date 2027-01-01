@@ -187,7 +187,7 @@ impl OperationAttempt {
             "yield_time_ms" | "max_output_tokens" | "quiet_on_success" | "artifact_only_on_success" => false,
             "tty" | "pipe_stdin" => value.as_bool() != Some(false),
             "login" if direct => value.as_bool() != Some(false),
-            "env" => !value.as_object().is_some_and(|env| env.is_empty()),
+            "env" => !value.as_object().is_some_and(serde_json::Map::is_empty),
             "args" if direct => !value.as_array().is_some_and(Vec::is_empty),
             _ => true,
         });

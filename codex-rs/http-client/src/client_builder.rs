@@ -12,7 +12,6 @@ use crate::OutboundProxyRoute;
 use crate::client::RequestLogging;
 use crate::client::ResolvedHttpClient;
 use crate::custom_ca::CustomCaPolicy;
-use crate::custom_ca::ReqwestClientKind;
 use crate::custom_ca::finish_reqwest_client;
 use crate::outbound_proxy::configure_builder_for_resolved_route;
 use crate::with_chatgpt_cloudflare_cookie_store;
@@ -57,12 +56,8 @@ impl HttpClientBuilder {
         self.follow_redirects
     }
 
-    pub(crate) fn requires_https(&self) -> bool {
-        self.https_only
-    }
-
-    pub(crate) fn configured_timeout(&self, default: Option<Duration>) -> Option<Duration> {
-        self.request_timeout.unwrap_or(default)
+    pub(crate) fn configured_timeout(&self) -> Option<Duration> {
+        self.request_timeout.flatten()
     }
 
     pub(crate) fn apply_default_headers(&self, headers: &mut HeaderMap) {
@@ -126,43 +121,11 @@ impl HttpClientBuilder {
         // carry only the headers that survived redirect transformations.
         self.default_headers = None;
         let request_logging = self.request_logging;
-        let inner = self.finish_for_resolved_route(
-            route_class,
-            route,
-            ReqwestClientKind::Async,
-            reqwest::ClientBuilder::build,
-        )?;
-        Ok(ResolvedHttpClient::from_parts(inner, request_logging))
-    }
-
-    pub(crate) fn build_blocking_for_resolved_route(
-        mut self,
-        route_class: ClientRouteClass,
-        route: &OutboundProxyRoute,
-    ) -> Result<reqwest::blocking::Client, BuildRouteAwareHttpClientError> {
-        // The blocking wait timeout belongs on the outer builder, not the
-        // async transport. Preserve both its default and an explicit None.
-        let timeout = self.request_timeout.take();
-        self.finish_for_resolved_route(route_class, route, ReqwestClientKind::Blocking, |builder| {
-            let mut blocking = reqwest::blocking::ClientBuilder::from(builder);
-            if let Some(timeout) = timeout {
-                blocking = blocking.timeout(timeout);
-            }
-            blocking.build()
-        })
-    }
-
-    fn finish_for_resolved_route<T>(
-        self,
-        route_class: ClientRouteClass,
-        route: &OutboundProxyRoute,
-        kind: ReqwestClientKind,
-        finish: impl FnOnce(reqwest::ClientBuilder) -> reqwest::Result<T>,
-    ) -> Result<T, BuildRouteAwareHttpClientError> {
         let policy = self.custom_ca_policy();
         let builder =
             configure_builder_for_resolved_route(self.base_reqwest_builder(), route_class, route)?;
-        finish_reqwest_client(builder, policy, kind, finish).map_err(Into::into)
+        let inner = finish_reqwest_client(builder, policy, reqwest::ClientBuilder::build)?;
+        Ok(ResolvedHttpClient::from_parts(inner, request_logging))
     }
 
     /// Validates transport and trust settings without creating a request client.
@@ -171,7 +134,6 @@ impl HttpClientBuilder {
         finish_reqwest_client(
             self.base_reqwest_builder().no_proxy(),
             policy,
-            ReqwestClientKind::Async,
             reqwest::ClientBuilder::validate_configuration,
         )
     }

@@ -9,15 +9,15 @@ pub fn wait_for_child_exit_timeout(
     timeout_ms: u32,
 ) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
-    use winapi::shared::winerror::WAIT_TIMEOUT;
-    use winapi::um::synchapi::WaitForSingleObject;
-    const WAIT_OBJECT_0_RESULT: u32 = 0;
-    const WAIT_FAILED_RESULT: u32 = u32::MAX;
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     // SAFETY: the live, borrowed child owns the process handle for the call.
-    match unsafe { WaitForSingleObject(child.as_raw_handle().cast(), timeout_ms) } {
-        WAIT_OBJECT_0_RESULT | WAIT_TIMEOUT => Ok(()),
-        WAIT_FAILED_RESULT => Err(io::Error::last_os_error()),
+    match unsafe { WaitForSingleObject(child.as_raw_handle(), timeout_ms) } {
+        WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
         result => Err(io::Error::other(unexpected_wait_result(result))),
     }
 }

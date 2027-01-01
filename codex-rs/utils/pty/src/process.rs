@@ -10,13 +10,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use anyhow::anyhow;
-use portable_pty::MasterPty;
-use portable_pty::PtySize;
-use portable_pty::SlavePty;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
+
+use crate::win::conpty::ConPtyTerminal;
 
 mod reconciliation;
 mod released_output;
@@ -37,7 +36,7 @@ pub const TERMINAL_HALF_CLOSE_REFUSED: &str =
 pub const TREE_SHUTDOWN_UNCONFIRMED: &str = "shutdown uncertain: native cancellation did not confirm tree shutdown";
 const STDIN_CLOSE_UNREPORTED: &str = "stdin writer stopped before reporting ordered input close";
 const TERMINATOR_LOCK_POISONED: &str = "failed to lock process terminator";
-pub(crate) const TREE_ACCOUNTING_UNAVAILABLE: &str = "tree accounting unavailable";
+const TREE_ACCOUNTING_UNAVAILABLE: &str = "tree accounting unavailable";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -87,31 +86,9 @@ impl Default for TerminalSize {
     }
 }
 
-impl From<TerminalSize> for PtySize {
-    fn from(value: TerminalSize) -> Self {
-        Self {
-            rows: value.rows,
-            cols: value.cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        }
-    }
-}
-
-pub struct PtyHandles {
-    pub(crate) _slave: Box<dyn SlavePty + Send>,
-    pub(crate) master: Arc<StdMutex<Box<dyn MasterPty + Send>>>,
-}
-
-impl fmt::Debug for PtyHandles {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PtyHandles").finish()
-    }
-}
-
 /// PTY handles shared by a session and the waiter that may release them once
 /// the root process exits.
-pub(crate) type SharedPtyHandles = Arc<StdMutex<Option<PtyHandles>>>;
+pub(crate) type SharedPtyHandles = Arc<StdMutex<Option<ConPtyTerminal>>>;
 
 pub type StdinCloseResult = Result<(), (io::ErrorKind, String)>;
 pub type StdinCloseReceipt = tokio::sync::watch::Receiver<Option<StdinCloseResult>>;
@@ -314,15 +291,11 @@ impl ProcessHandle {
     /// Resize the PTY in character cells.
     pub fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
         {
-            let master = {
-                let handles = self.pty_handles.lock()
-                    .map_err(|_| anyhow!("failed to lock PTY handles"))?;
-                handles.as_ref().map(|handles| Arc::clone(&handles.master))
-            };
-            if let Some(master) = master {
-                return master.lock()
-                    .map_err(|_| anyhow!("failed to lock PTY master"))?
-                    .resize(size.into());
+            let terminal = self.pty_handles.lock()
+                .map_err(|_| anyhow!("failed to lock PTY handles"))?
+                .clone();
+            if let Some(terminal) = terminal {
+                return terminal.resize(size);
             }
         }
         if self.has_pty {

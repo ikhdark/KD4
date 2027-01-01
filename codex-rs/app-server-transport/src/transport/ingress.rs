@@ -14,7 +14,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::outgoing_message::ConnectionId;
-use crate::outgoing_message::QueuedOutgoingMessage;
 use super::CHANNEL_CAPACITY;
 use super::TransportEvent;
 use super::control_reserve::ControlReserveSender;
@@ -61,14 +60,12 @@ pub(super) fn prepare_incoming_rpc(payload: &str) -> Result<(JSONRPCMessage, usi
 
 pub(super) fn forward_prepared_rpc(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
-    writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     prepared: Result<(JSONRPCMessage, usize), MalformedRpc>,
 ) -> bool {
     match prepared {
         Ok((message, bytes)) => enqueue_incoming_message_with_prepared_size(
             transport_event_tx,
-            writer,
             connection_id,
             message,
             bytes,
@@ -154,14 +151,12 @@ pub(super) fn count_ingress_message_bytes(message: &JSONRPCMessage) -> usize {
 
 pub(super) fn enqueue_incoming_message_with_prepared_size(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
-    writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     message: JSONRPCMessage,
     bytes: usize,
 ) -> bool {
     enqueue_incoming_message_with_admission(
         transport_event_tx,
-        writer,
         connection_id,
         message,
         bytes,
@@ -172,7 +167,6 @@ pub(super) fn enqueue_incoming_message_with_prepared_size(
 /// Returns whether a frame was admitted (as opposed to receiving a rejection).
 pub(super) fn enqueue_incoming_message_with_admission(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
-    _writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     message: JSONRPCMessage,
     bytes: usize,

@@ -1,16 +1,8 @@
-//! Minimal DER boundary parsing shared by certificate consumers.
+//! Unwraps OpenSSL trusted certificates without broadening their AUX trust policy.
 
-/// Returns the leading encoded item with a one-octet tag and definite length.
-/// Checks length boundaries only, excluding trailing data; does not validate
-/// the tag, contents, or canonical DER encoding.
-pub fn first_der_item(der: &[u8]) -> Option<&[u8]> {
-    der_item_length(der).map(|length| &der[..length])
-}
-
-/// Extracts an OpenSSL trusted certificate without broadening AUX trust policy.
 /// Rustls cannot enforce X509_AUX purposes. Only absent or empty AUX is supported;
 /// nonempty (including unknown) metadata is rejected before trust insertion/export.
-pub fn trusted_certificate_for_server_auth(der: &[u8]) -> Result<&[u8], &'static str> {
+pub(super) fn trusted_certificate_for_server_auth(der: &[u8]) -> Result<&[u8], &'static str> {
     let certificate = first_der_item(der)
         .filter(|item| item.first() == Some(&0x30))
         .ok_or("invalid trusted certificate DER length or tag")?;
@@ -20,6 +12,13 @@ pub fn trusted_certificate_for_server_auth(der: &[u8]) -> Result<&[u8], &'static
             "unsupported OpenSSL trusted certificate AUX policy; use an explicitly unrestricted CERTIFICATE root or remove this root from the bundle",
         ),
     }
+}
+
+/// Returns the leading encoded item with a one-octet tag and definite length.
+/// Checks length boundaries only, excluding trailing data; does not validate
+/// the tag, contents, or canonical DER encoding.
+fn first_der_item(der: &[u8]) -> Option<&[u8]> {
+    der_item_length(der).map(|length| &der[..length])
 }
 
 fn der_item_length(der: &[u8]) -> Option<usize> {
@@ -47,4 +46,3 @@ fn der_item_length(der: &[u8]) -> Option<usize> {
         .checked_add(content_length)
         .filter(|length| *length <= der.len())
 }
-

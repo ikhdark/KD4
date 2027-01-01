@@ -84,7 +84,7 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     // a merge carrier, not custody awaiting acknowledgment.
     let force_inline_carrier = force_inline_carrier && {
         let carried = result.deterministic_continuation_receipts().iter()
-            .filter_map(|receipt| receipt.runtime_identity())
+            .filter_map(codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt::runtime_identity)
             .collect::<std::collections::HashSet<_>>();
         carried.is_empty() || result.deterministic_continuation_owner_key().is_none_or(|key| {
             invocation.session.services.code_mode_service

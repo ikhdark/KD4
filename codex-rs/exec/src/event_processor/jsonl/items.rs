@@ -308,12 +308,7 @@ impl EventProcessorWithJsonOutput {
     }
 
     fn untracked_item_id(raw_id: &str) -> String {
-        use std::fmt::Write;
-        let mut id = String::from("item_untracked_");
-        for byte in EvidenceDigest::of_text(raw_id) {
-            let _ = write!(id, "{byte:02x}");
-        }
-        id
+        format!("item_untracked_{}", hex::encode(EvidenceDigest::of_text(raw_id)))
     }
 
     fn started_item_id(&mut self, raw_id: &str) -> String {

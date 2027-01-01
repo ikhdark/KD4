@@ -54,10 +54,7 @@ impl EventProcessorWithHumanOutput {
         let available = MAX_ITEM_BYTES
             .saturating_sub(output.prefix.len())
             .min(MAX_TOTAL_BYTES.saturating_sub(self.live_output_bytes));
-        let mut end = text.len().min(available);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(available);
         truncated |= end < text.len();
         output.prefix.push_str(&text[..end]);
         output.stopped = truncated;

@@ -86,6 +86,9 @@ pub(crate) enum AgentReferenceError {
     Rehydration(CodexErr),
 }
 
+/// A root's committed service tier. Unset selects the default tier.
+pub(crate) type RootServiceTier = codex_async_utils::CurrentValue<Option<Arc<String>>>;
+
 /// Control-plane handle for multi-agent operations.
 /// `AgentControl` is held by each session (via `SessionServices`). It provides capability to
 /// spawn new agents and the inter-agent communication layer.
@@ -99,7 +102,7 @@ pub(crate) struct AgentControl {
     session_id: SessionId,
     /// Latest committed root preference, retained by the whole tree even when
     /// the root has no attached client. Unset is a real default-tier selection.
-    root_service_tier: Arc<arc_swap::ArcSwapOption<String>>,
+    root_service_tier: Arc<RootServiceTier>,
     /// Weak handle back to the global thread registry/state.
     /// This is `Weak` to avoid reference cycles and shadow persistence of the form
     /// `ThreadManagerState -> CodexThread -> Session -> SessionServices -> ThreadManagerState`.
@@ -156,7 +159,7 @@ impl AgentControl {
 
     pub(crate) fn root_service_tier(&self) -> Option<String> {
         self.root_service_tier
-            .load_full()
+            .load()
             .map(|tier| tier.as_ref().clone())
     }
 

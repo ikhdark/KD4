@@ -51,6 +51,7 @@ fn identity(row: &Value) -> Value {
     stub
 }
 
+#[expect(clippy::expect_used, reason = "The loop checks for a last row, and a JSON value always serializes to UTF-8")]
 async fn freeze_group(session: &Arc<Session>, origin: &str, mut pending: Vec<Value>) -> Value {
     let total = pending.len();
     let mut retained = 0;
@@ -129,6 +130,7 @@ async fn freeze_group(session: &Arc<Session>, origin: &str, mut pending: Vec<Val
     })
 }
 
+#[expect(clippy::expect_used, reason = "The caller builds the inventory as an object")]
 pub(super) async fn freeze(
     session: &Arc<Session>,
     origin: &str,

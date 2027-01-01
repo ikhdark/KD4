@@ -67,15 +67,6 @@
     while ((offset = stringIndexOf(text, '\n', offset + 1)) !== -1) ++count;
     return count;
   };
-  const utf8Size = text => {
-    let size = 0;
-    for (let i = 0; i < text.length; ++i) {
-      const cp = stringCodePointAt(text, i);
-      size += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-      if (cp > 0xffff) ++i;
-    }
-    return size;
-  };
   // Labels print source_sha256 as `source_sha256 || canonical_sha256`. Name an
   // equal decoded identity once, as the native protocol projection does;
   // readers resolve canonical_sha256 ?? source_sha256. Native results, script
@@ -106,7 +97,7 @@
       }
       return '';
     });
-    return stringSize + (utf8 ? utf8Size(skeleton) : skeleton.length);
+    return stringSize + (utf8 ? utf8Length(skeleton) : skeleton.length);
   }
   // Shared hydration is scoped to its parent response. A selected row may not
   // contain the earlier body, so resolve it from the retained immutable parent.
@@ -198,7 +189,7 @@
     // bodies contribute the same UTF-8 bytes in both forms; escaped JSON and
     // added framing differ only in their surrounding representation.
     const framedLength = displaySize(raw.envelope, true) + raw.texts.reduce((size, body) =>
-      size + displaySize({body: Number.MAX_SAFE_INTEGER, ...body.source}, true) + 11 + utf8Size(body.text), 0);
+      size + displaySize({body: Number.MAX_SAFE_INTEGER, ...body.source}, true) + 11 + utf8Length(body.text), 0);
     return framedLength < displaySize(projected, true) ? raw : undefined;
   }
   function sourceDisplay(projected, original) {

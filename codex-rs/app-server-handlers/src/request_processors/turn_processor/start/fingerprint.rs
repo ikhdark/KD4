@@ -12,25 +12,6 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
-fn canonicalize_task_fingerprint_json(value: &mut Value) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                canonicalize_task_fingerprint_json(value);
-            }
-        }
-        Value::Object(values) => {
-            for value in values.values_mut() {
-                canonicalize_task_fingerprint_json(value);
-            }
-            let mut entries = std::mem::take(values).into_iter().collect::<Vec<_>>();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-            values.extend(entries);
-        }
-        _ => {}
-    }
-}
-
 struct Sha256Writer(Sha256);
 
 impl std::io::Write for Sha256Writer {
@@ -50,7 +31,7 @@ fn canonical_turn_request(params: &TurnStartParams) -> Value {
     if let Value::Object(request) = &mut request {
         request.remove("clientUserMessageId");
     }
-    canonicalize_task_fingerprint_json(&mut request);
+    request.sort_all_objects();
     request
 }
 
@@ -144,7 +125,7 @@ pub(super) fn submission_fingerprint(
 ) -> Result<String, JSONRPCErrorError> {
     let mut value = serde_json::to_value((params, additional_context))
         .map_err(|error| internal_error(format!("failed to fingerprint input: {error}")))?;
-    canonicalize_task_fingerprint_json(&mut value);
+    value.sort_all_objects();
     let mut writer = Sha256Writer(Sha256::new());
     serde_json::to_writer(&mut writer, &value).map_err(|error| internal_error(error.to_string()))?;
     Ok(hex::encode(writer.0.finalize()))

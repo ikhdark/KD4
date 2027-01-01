@@ -38,12 +38,7 @@ fn key(v: &Value) -> &str {
 }
 
 fn digest(s: &str) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for b in Sha256::digest(s.as_bytes()) {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    hex::encode(Sha256::digest(s.as_bytes()))
 }
 
 fn sha(v: &Value) -> Option<&str> {

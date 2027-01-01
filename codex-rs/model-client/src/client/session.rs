@@ -331,7 +331,7 @@ impl ModelClientSession {
         self.steer_redial = None;
         self.dispatched_cache_scope = None;
         let cause = self.websocket_session.connection.as_ref()
-            .and_then(|conn| conn.closure_reason()).unwrap_or(fallback);
+            .and_then(codex_api::ResponsesWebsocketConnection::closure_reason).unwrap_or(fallback);
         self.release_observation("connection_reset", cause);
         self.websocket_session.connection = None;
         self.websocket_session.diagnostic_connection_id = None;

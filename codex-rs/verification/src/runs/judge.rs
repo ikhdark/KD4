@@ -50,7 +50,7 @@ impl Command {
     pub(super) fn passed_run(&self) -> Option<String> {
         self.processes.iter().enumerate().rev().find_map(|(index, process)| {
             let run = process.launch.runs.last()?;
-            let asked = process.asked.iter().max_by_key(|asked| asked.at).map(|asked| asked.as_ref());
+            let asked = process.asked.iter().max_by_key(|asked| asked.at).map(AsRef::as_ref);
             let started = Started { command: self, process, index, asked };
             (!matches!(run.code, Code::Unknown) && !self.forwards_entry(index)
                 && self.outcome(process) == Outcome::Passed && started.result(run).is_ok())

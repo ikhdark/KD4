@@ -3,17 +3,13 @@ packages:
   - sdk/typescript
 
 overrides:
-  "@modelcontextprotocol/sdk": 1.32.1
   braces: ^3.0.3
   esbuild: 0.28.2
-  fast-uri: 3.1.8
   flatted: 3.4.4
-  hono: 4.13.13
   "markdownlint-cli2>js-yaml": 4.3.2
   "markdownlint-cli2>markdown-it": 14.3.3
   micromatch: ^4.0.8
   "minimatch@3.1.2": 3.1.5
-  path-to-regexp: 8.4.2
   "picomatch@2.3.1": 2.3.2
   "picomatch@4.0.3": 4.0.7
   punycode: ^2.3.1

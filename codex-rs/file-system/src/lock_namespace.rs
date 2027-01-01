@@ -35,9 +35,9 @@ fn lock_directory() -> io::Result<&'static File> {
     Ok(DIRECTORY.get_or_init(|| directory))
 }
 
-/// Capture buckets (three hex digits) and endpoint SHA-256 digests (64)
-/// have disjoint names. Never unlink an admission file: a waiter must
-/// acquire the same object as an existing owner.
+/// Capture buckets (three hex digits) and endpoint buckets (four) have
+/// disjoint names. Never unlink an admission file: a waiter must acquire
+/// the same object as an existing owner.
 pub fn open_patch_lock(key: &str) -> io::Result<File> {
     if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, INVALID_LOCK_KEY));

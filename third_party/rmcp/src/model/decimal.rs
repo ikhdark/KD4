@@ -2,6 +2,8 @@
 //! integer or an inclusive endpoint from a rounded float.
 use std::cmp::Ordering;
 
+use serde::{Deserialize, Deserializer};
+
 pub(super) struct Decimal<'a> {
     sign: i8,
     point: i128,
@@ -81,6 +83,24 @@ pub(crate) fn safe_integer(text: &str) -> Option<i64> {
     }
     let magnitude = value.truncated_magnitude()?;
     (magnitude <= MAX).then(|| i64::from(value.sign) * magnitude as i64)
+}
+
+/// JSON has one number type, so a peer may write an integer as `1.0` or `1e2`.
+pub(super) fn deserialize_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    integer(&serde_json::Number::deserialize(deserializer)?)
+}
+
+pub(super) fn deserialize_optional_integer<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    Option::<serde_json::Number>::deserialize(deserializer)?.as_ref().map(integer).transpose()
+}
+
+fn integer<E: serde::de::Error>(number: &serde_json::Number) -> Result<i64, E> {
+    number
+        .as_i64()
+        .or_else(|| safe_integer(&number.to_string()))
+        .ok_or_else(|| E::custom(format_args!("expected an integer, found {number}")))
 }
 
 pub(super) fn in_unit_interval(number: &serde_json::Number) -> bool {

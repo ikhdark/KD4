@@ -1,6 +1,3 @@
-#![allow(clippy::expect_used)]
-#![allow(clippy::upper_case_acronyms)]
-
 // This file is copied from https://github.com/wezterm/wezterm (MIT license).
 // Copyright (c) 2018-Present Wez Furlong
 // Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -19,6 +16,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+// Local modifications:
+// - Create each child suspended, in the Job that owns its tree.
+// - Hold concrete types instead of portable-pty's traits.
+
+use super::NativeExport;
 use super::WinChild;
 use super::is_batch_extension;
 use super::system_export;
@@ -27,42 +29,42 @@ use crate::win::procthreadattr::ProcThreadAttributeList;
 use anyhow::Error;
 use anyhow::bail;
 use anyhow::ensure;
-use filedescriptor::FileDescriptor;
-use filedescriptor::OwnedHandle;
-use portable_pty::cmdbuilder::CommandBuilder;
 use std::env;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Error as IoError;
+use std::io::PipeReader;
+use std::io::PipeWriter;
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
-use winapi::shared::minwindef::DWORD;
-use winapi::shared::minwindef::FARPROC;
-use winapi::shared::winerror::HRESULT;
-use winapi::shared::winerror::S_OK;
-use winapi::um::handleapi::*;
-use winapi::um::processthreadsapi::*;
-use winapi::um::winbase::CREATE_UNICODE_ENVIRONMENT;
-use winapi::um::winbase::EXTENDED_STARTUPINFO_PRESENT;
-use winapi::um::winbase::STARTF_USESTDHANDLES;
-use winapi::um::winbase::STARTUPINFOEXW;
-use winapi::um::wincon::COORD;
-use winapi::um::winnt::HANDLE;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::S_OK;
+use windows_sys::Win32::System::Console::COORD;
+use windows_sys::Win32::System::Console::HPCON;
+use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
+use windows_sys::Win32::System::Threading::CreateProcessW;
+use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
+use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+use windows_sys::Win32::System::Threading::ResumeThread;
+use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
+use windows_sys::Win32::System::Threading::STARTUPINFOEXW;
+use windows_sys::core::HRESULT;
 
-pub type HPCON = HANDLE;
-
-pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
+// Windows honours this flag, but its metadata does not name it.
+const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
 
 type CreatePseudoConsole =
-    unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
+    unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
 type ResizePseudoConsole = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
 type ClosePseudoConsole = unsafe extern "system" fn(HPCON);
 
@@ -81,9 +83,9 @@ static CONPTY: LazyLock<Result<ConPtyFuncs, String>> = LazyLock::new(|| {
         // above; the loaded module outlives the cache.
         Some(unsafe {
             ConPtyFuncs {
-                create: mem::transmute::<FARPROC, CreatePseudoConsole>(create),
-                resize: mem::transmute::<FARPROC, ResizePseudoConsole>(resize),
-                close: mem::transmute::<FARPROC, ClosePseudoConsole>(close),
+                create: mem::transmute::<NativeExport, CreatePseudoConsole>(create),
+                resize: mem::transmute::<NativeExport, ResizePseudoConsole>(resize),
+                close: mem::transmute::<NativeExport, ClosePseudoConsole>(close),
             }
         })
     };
@@ -92,21 +94,13 @@ static CONPTY: LazyLock<Result<ConPtyFuncs, String>> = LazyLock::new(|| {
     })
 });
 
-pub struct PsuedoCon {
+pub(crate) struct PsuedoCon {
     con: HPCON,
     functions: &'static ConPtyFuncs,
     // Keep creation handles until a child is attached, then release our copies
     // so the external reader can observe a broken channel during teardown.
-    creation_pipes: Mutex<Option<(FileDescriptor, FileDescriptor)>>,
+    creation_pipes: Mutex<Option<(PipeReader, PipeWriter)>>,
 }
-
-// SAFETY: The pseudoconsole and its pipe handles are process-owned resources with no creator-
-// thread affinity; moving this sole owner preserves their lifetime and exclusive cleanup.
-unsafe impl Send for PsuedoCon {}
-// SAFETY: Shared methods only read the owned handle and issue Win32 resize or process-creation
-// requests. Pipe ownership is protected by a mutex, and exclusive Drop prevents closing the
-// pseudoconsole while borrowed.
-unsafe impl Sync for PsuedoCon {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
@@ -117,16 +111,16 @@ impl Drop for PsuedoCon {
 }
 
 impl PsuedoCon {
-    pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
+    pub(crate) fn new(size: COORD, input: PipeReader, output: PipeWriter) -> Result<Self, Error> {
         let functions = CONPTY.as_ref().map_err(|err| anyhow::anyhow!("{err}"))?;
-        let mut con: HPCON = INVALID_HANDLE_VALUE;
+        let mut con: HPCON = 0;
         // SAFETY: input and output own live pipe handles; con is writable HPCON storage, and
         // both pipes are retained in Self on success.
         let result = unsafe {
             (functions.create)(
                 size,
-                input.as_raw_handle() as _,
-                output.as_raw_handle() as _,
+                input.as_raw_handle(),
+                output.as_raw_handle(),
                 PSEUDOCONSOLE_RESIZE_QUIRK,
                 &mut con,
             )
@@ -142,7 +136,7 @@ impl PsuedoCon {
         })
     }
 
-    pub fn resize(&self, size: COORD) -> Result<(), Error> {
+    pub(crate) fn resize(&self, size: COORD) -> Result<(), Error> {
         // SAFETY: self owns the live pseudoconsole for this call; dimensions are scalar values
         // validated by Windows.
         let result = unsafe { (self.functions.resize)(self.con, size) };
@@ -156,32 +150,17 @@ impl PsuedoCon {
         Ok(())
     }
 
-    pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
-        let command = PreparedConPtyCommand::from_builder(&cmd)?;
-        let job = Arc::new(JobObject::create_contained()?);
-        self.spawn_native(command, job, None).map(|(child, _initial_thread)| child)
-    }
-
-    pub(crate) fn prepare_managed_command(
-        program: &str,
-        args: &[String],
-        cwd: &Path,
-        env: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<PreparedConPtyCommand> {
-        PreparedConPtyCommand::new(program, args, cwd, env)
-    }
-
     pub(crate) fn spawn_managed_command(
         &self,
         command: PreparedConPtyCommand,
         managed: &Arc<crate::ManagedRootProcess>,
         launch: &crate::managed_process::WindowsOperation,
     ) -> anyhow::Result<WinChild> {
-        let (child, initial_thread) = self.spawn_native(command, managed.conpty_job(), Some(launch))?;
+        let (child, initial_thread) = self.spawn_suspended(command, managed.conpty_job(), launch)?;
         managed.mark_conpty_contained();
         let resume = launch.check().and_then(|()| {
             // SAFETY: this is the owned primary thread of the suspended process.
-            let resumed = unsafe { ResumeThread(initial_thread.as_raw_handle().cast()) };
+            let resumed = unsafe { ResumeThread(initial_thread.as_raw_handle()) };
             if resumed == u32::MAX {
                 Err(IoError::last_os_error())
             } else {
@@ -198,15 +177,13 @@ impl PsuedoCon {
         Ok(child)
     }
 
-    fn spawn_native(
+    fn spawn_suspended(
         &self,
         command: PreparedConPtyCommand,
         job: Arc<JobObject>,
-        launch: Option<&crate::managed_process::WindowsOperation>,
+        launch: &crate::managed_process::WindowsOperation,
     ) -> anyhow::Result<(WinChild, OwnedHandle)> {
-        // SAFETY: STARTUPINFOEXW is an integer-and-pointer Windows structure with a valid all-
-        // zero initial representation.
-        let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
+        let mut si = STARTUPINFOEXW::default();
         si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
@@ -215,50 +192,42 @@ impl PsuedoCon {
 
         let mut attrs = ProcThreadAttributeList::with_capacity(/*num_attributes*/ 2)?;
         attrs.set_pty(self.con)?;
-        attrs.set_job(job.as_raw_handle().cast())?;
+        attrs.set_job(job.as_raw_handle())?;
         si.lpAttributeList = attrs.as_mut_ptr();
 
-        // SAFETY: PROCESS_INFORMATION contains integer and handle fields for which the zero
-        // initial representation is valid.
-        let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+        let mut pi = PROCESS_INFORMATION::default();
 
         let PreparedConPtyCommand {
             exe,
             mut cmdline,
             cwd,
-            mut env_block,
+            env_block,
         } = command;
-        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-        let flags = if let Some(launch) = launch {
-            launch.check()?;
-            flags | crate::WINDOWS_CREATE_SUSPENDED
-        } else {
-            flags
-        };
+        let flags =
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | crate::WINDOWS_CREATE_SUSPENDED;
+        launch.check()?;
 
         // SAFETY: exe, cmdline, cwd, and env_block are terminated buffers retained for the
-        // call; si and pi are initialized writable structures and attrs retains the console/job
+        // call; si and pi are initialized structures, pi is writable, and attrs retains the console/job
         // attributes.
         let res = unsafe {
             CreateProcessW(
                 exe.as_ptr(),
                 cmdline.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
                 0,
                 flags,
-                env_block.as_mut_ptr() as *mut _,
-                cwd.as_ref().map_or(ptr::null(), std::vec::Vec::as_ptr),
-                &mut si.StartupInfo,
+                env_block.as_ptr().cast(),
+                cwd.as_ptr(),
+                (&raw const si).cast(),
                 &mut pi,
             )
         };
         if res == 0 {
             let err = IoError::last_os_error();
             let exe = OsString::from_wide(&exe[..exe.len() - 1]);
-            let cwd = cwd
-                .as_ref()
-                .map(|dir| OsString::from_wide(&dir[..dir.len() - 1]));
+            let cwd = OsString::from_wide(&cwd[..cwd.len() - 1]);
             // RPC callers display only the outer message. Keep the typed
             // cause as well, so launch refusal never depends on parsing text.
             let context = format!("CreateProcessW failed for executable {exe:?} in cwd {cwd:?}: {err}");
@@ -273,10 +242,10 @@ impl PsuedoCon {
         job.bind_contained_root(&observation);
         // SAFETY: Successful CreateProcessW returned this new thread handle, whose sole
         // ownership is transferred to OwnedHandle.
-        let initial_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
+        let initial_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread) };
         // SAFETY: Successful CreateProcessW returned this new process handle, whose sole
         // ownership is transferred to OwnedHandle.
-        let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
+        let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess) };
 
         // CreateProcessW has attached the child; ConPTY now owns its pipe copies.
         self.creation_pipes
@@ -291,7 +260,7 @@ impl PsuedoCon {
 pub(crate) struct PreparedConPtyCommand {
     exe: Vec<u16>,
     cmdline: Vec<u16>,
-    cwd: Option<Vec<u16>>,
+    cwd: Vec<u16>,
     env_block: Vec<u16>,
 }
 
@@ -302,71 +271,32 @@ impl PreparedConPtyCommand {
         cwd: &Path,
         env: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<Self> {
-        Self::prepare(
-            OsStr::new(program),
-            args,
-            Some(cwd.as_os_str()),
-            |key| crate::windows_environment::windows_environment_value(env, key).map(OsStr::new),
-            || build_environment_block(crate::windows_environment::normalized_windows_environment(env)),
-        )
-    }
-
-    fn from_builder(cmd: &CommandBuilder) -> anyhow::Result<Self> {
-        let argv = cmd.get_argv();
-        let program = if cmd.is_default_prog() {
-            cmd.get_env("ComSpec").unwrap_or(OsStr::new("cmd.exe"))
-        } else {
-            argv.first().ok_or_else(|| anyhow::anyhow!("missing program name"))?
-        };
-        Self::prepare(
-            program,
-            argv.get(1..).unwrap_or_default(),
-            cmd.get_cwd().map(OsString::as_os_str),
-            |key| cmd.get_env(key),
-            || cmd.windows_environment_block(),
-        )
-    }
-
-    fn prepare<'a>(
-        program: &OsStr,
-        args: &[impl AsRef<OsStr>],
-        cwd: Option<&OsStr>,
-        lookup: impl Fn(&str) -> Option<&'a OsStr>,
-        build_environment: impl FnOnce() -> anyhow::Result<Vec<u16>>,
-    ) -> anyhow::Result<Self> {
+        let program = OsStr::new(program);
+        let lookup = |key| crate::windows_environment::windows_environment_value(env, key).map(OsStr::new);
         ensure!(
             !program.encode_wide().any(|c| c == 0),
             "program name contains a null character"
         );
-        let cwd = resolve_current_directory(cwd, lookup("USERPROFILE"))?;
-        let search_cwd = match &cwd {
-            Some(cwd) => cwd.clone(),
-            None => env::current_dir()?,
-        };
-        let exe_os = search_path(&search_cwd, lookup("PATH"), lookup("PATHEXT"), program)?;
+        let cwd = resolve_current_directory(cwd)?;
+        let exe_os = search_path(&cwd, lookup("PATH"), lookup("PATHEXT"), program)?;
         let cmdline = build_cmdline(&exe_os, args)?;
         let exe = exe_os.encode_wide().chain([0]).collect();
-        let cwd = cwd.map(|cwd| cwd.as_os_str().encode_wide().chain([0]).collect());
-        let env_block = build_environment()?;
+        let cwd = cwd.as_os_str().encode_wide().chain([0]).collect();
+        let env_block =
+            build_environment_block(crate::windows_environment::normalized_windows_environment(env))?;
         Ok(Self { exe, cmdline, cwd, env_block })
     }
 }
 
-fn resolve_current_directory(
-    cwd: Option<&OsStr>,
-    user_profile: Option<&OsStr>,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
-    let Some(dir) = cwd.or_else(|| user_profile.filter(|path| Path::new(path).is_dir())) else {
-        return Ok(None);
-    };
-    ensure!(!dir.is_empty(), "current directory is empty");
+fn resolve_current_directory(dir: &Path) -> anyhow::Result<std::path::PathBuf> {
+    ensure!(!dir.as_os_str().is_empty(), "current directory is empty");
     ensure!(
-        !dir.encode_wide().any(|c| c == 0),
+        !dir.as_os_str().encode_wide().any(|c| c == 0),
         "current directory contains a null character"
     );
     // Resolve drive-relative and rooted paths using Windows' path rules.
     // An explicitly supplied cwd must never fall back to the host directory.
-    Ok(Some(std::path::absolute(Path::new(dir))?))
+    Ok(std::path::absolute(dir)?)
 }
 
 fn build_environment_block<'a>(
@@ -399,7 +329,7 @@ fn build_environment_block<'a>(
     Ok(block)
 }
 
-fn build_cmdline(exe_os: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<Vec<u16>> {
+fn build_cmdline(exe_os: &OsStr, args: &[String]) -> anyhow::Result<Vec<u16>> {
     // Batch argv needs CMD-specific escaping, not the native argv encoder below.
     // Refuse before dispatch instead of launching an invalid image or interpolating
     // caller arguments into an unsafe shell script.
@@ -411,7 +341,7 @@ fn build_cmdline(exe_os: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<V
     let mut cmdline = Vec::new();
     append_quoted(exe_os, &mut cmdline);
     for (index, arg) in args.iter().enumerate() {
-        let arg = arg.as_ref();
+        let arg = OsStr::new(arg);
         cmdline.push(' ' as u16);
         ensure!(
             !arg.encode_wide().any(|c| c == 0),

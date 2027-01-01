@@ -120,8 +120,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           typeof item.pattern !== "string" || !item.pattern ||
           (multi && bytes(item.pattern) > 1024))
           throw new TypeError("patterns require a nonempty id and 1–1024 UTF-8 bytes, without newlines or lone surrogates");
-        if (item.pattern.includes("\0") ||
-          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(item.pattern))
+        if (item.pattern.includes("\0") || !item.pattern.isWellFormed())
           throw new TypeError("patterns cannot contain NUL or lone surrogates; argv must preserve the supplied text");
         if (fixed && item.pattern.includes("\n"))
           throw new TypeError("fixed-string search requires single-line text; use an array for separate literal patterns");

@@ -435,7 +435,7 @@ impl MailboxStorage {
             }
             // This write API can only fail before rename. Retain the installed
             // generation even if the separate parent durability barrier fails.
-            codex_file_system::write_bytes_atomically_with_file_sync(&path, &bytes)?;
+            codex_file_system::write_bytes_atomically(&path, &bytes)?;
             let parent_sync = sync_mailbox_parent(&path);
             Ok((next, parent_sync))
         }).await.map_err(io::Error::other)??;

@@ -25,6 +25,7 @@ use super::StoredValue;
 use super::causal;
 use super::completion;
 use super::globals;
+use super::heap_guard::HeapGuard;
 use super::module_loader;
 use super::output_projection;
 use super::run_runtime;
@@ -49,7 +50,10 @@ fn create_spare_runtime() -> std::io::Result<std_mpsc::Sender<RuntimeStart>> {
             }
             // Isolates and contexts never cross threads and never execute a second
             // cell. Only the startup request crosses this one-use channel.
+            // Declared first so that it drops after the isolate that points to it.
+            let heap_guard = Arc::new(HeapGuard::default());
             let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+            heap_guard.install(isolate);
             isolate.set_host_import_module_dynamically_callback(
                 module_loader::dynamic_import_callback,
             );

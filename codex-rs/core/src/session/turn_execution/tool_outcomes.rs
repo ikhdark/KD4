@@ -276,10 +276,7 @@ pub(super) fn value_evidence_identity(value: &Value) -> Option<String> {
 }
 
 fn bounded_detail(text: &str) -> String {
-    let mut end = text.len().min(1024);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(1024);
     let mut detail = text[..end].to_string();
     if end < text.len() {
         detail.push('…');

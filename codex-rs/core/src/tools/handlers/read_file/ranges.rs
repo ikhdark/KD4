@@ -80,7 +80,7 @@ pub(super) async fn deliver(
     }
     let result = JsonToolOutput::with_success(output.clone(), Some(success))
         .with_code_mode_failure_as_data()
-        .with_model_value(output.clone());
+        .with_model_value(output);
     crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
     Ok(result)
 }

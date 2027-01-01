@@ -369,11 +369,9 @@ impl ManagedRootProcess {
             // Admission observation can take time. Do not begin native setup if the
             // cutoff passed after the charge; the owned reservation unwinds it.
             check_reservation_deadline(deadline)?;
-            let job = crate::win::JobObject::create()?;
             // Every managed launch promises cancellation of the contained
             // workload, including pipes and the direct core execution path.
-            job.require_descendant_containment()?;
-            job
+            crate::win::JobObject::create_contained()?
         };
 
         admission.observe(RootCustody::Reserved);

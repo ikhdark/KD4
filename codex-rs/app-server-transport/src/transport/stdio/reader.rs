@@ -118,6 +118,9 @@ pub(super) fn spawn_stdio_reader(
     mut discard_until_initialize: bool,
 ) -> JoinHandle<StdioReaderEnd> {
     tokio::spawn(async move {
+        // The writer exits when its channel closes, so keep the channel open
+        // until this reader ends.
+        let _writer_open = writer_tx_for_reader;
         let connection_id = state.connection_id;
         let mut faulted = false;
         let mut normal_eof = false;
@@ -187,7 +190,6 @@ pub(super) fn spawn_stdio_reader(
                     };
                     match enqueue_incoming_message_with_admission(
                         &transport_event_tx_for_reader,
-                        &writer_tx_for_reader,
                         connection_id,
                         message,
                         bytes,

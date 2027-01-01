@@ -204,7 +204,7 @@ impl PinnedMutationTarget {
         // A bound leaf has already been checked against the opened handle.
         // Record its canonical parent for settlement, not the spelling used
         // to reach it (which may differ in case or be a final link's target).
-        let endpoint = self.endpoint.as_ref().map(|uri| uri.to_abs_path()).transpose()?;
+        let endpoint = self.endpoint.as_ref().map(codex_utils_path_uri::PathUri::to_abs_path).transpose()?;
         let parent = endpoint.as_ref().and_then(|path| path.as_path().parent()).unwrap_or(parent);
         // Use tempfile only for random names and collision retries. The
         // no-replace rename itself reserves the name in the pinned directory.

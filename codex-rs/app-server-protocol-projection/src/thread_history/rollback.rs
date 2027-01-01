@@ -41,7 +41,7 @@ impl ImplicitRollbackBoundaries {
         if !ThreadHistoryBuilder::is_raw_instruction(item) || self.removed_owners.contains(owner) {
             return;
         }
-        let input_id = item.id().map(|id| id.to_string());
+        let input_id = item.id().map(ToString::to_string);
         if let Some(id) = &input_id {
             if self.removed_inputs.contains(id) {
                 return;

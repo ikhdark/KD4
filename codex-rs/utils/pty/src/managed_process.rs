@@ -26,7 +26,7 @@ const MANAGED_PROCESS_LOG_TARGET: &str = module_path!();
 
 /// Creation flag used when Job membership must be established before any
 /// child code is allowed to run.
-pub const WINDOWS_CREATE_SUSPENDED: u32 = winapi::um::winbase::CREATE_SUSPENDED;
+pub const WINDOWS_CREATE_SUSPENDED: u32 = windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
 /// Admission and containment owner for one managed root process tree.
 ///
@@ -48,11 +48,12 @@ impl ManagedRootProcess {
         pid: u32,
         extra_access: u32,
     ) -> io::Result<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::AsHandle;
         use std::os::windows::io::FromRawHandle;
         use std::os::windows::io::OwnedHandle;
-        use winapi::um::processthreadsapi::OpenProcess;
-        use winapi::um::winnt::PROCESS_SET_QUOTA;
-        use winapi::um::winnt::PROCESS_TERMINATE;
+        use windows_sys::Win32::System::Threading::OpenProcess;
+        use windows_sys::Win32::System::Threading::PROCESS_SET_QUOTA;
+        use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
 
         self.admission.observe(RootCustody::Attaching);
         // SAFETY: OpenProcess takes only scalar arguments; a successful non-null result is a
@@ -70,8 +71,8 @@ impl ManagedRootProcess {
         }
         // SAFETY: The null failure result was rejected, and this is the sole owner of the
         // handle returned by OpenProcess.
-        let process = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-        self.job.assign_process(raw.cast())?;
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        self.job.assign_process(process.as_handle())?;
         self.admission.observe(RootCustody::Contained);
         Ok(process)
     }
@@ -89,7 +90,7 @@ impl ManagedRootProcess {
         before_resume: impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
         use std::os::windows::io::AsHandle;
-        use winapi::um::winnt::PROCESS_SUSPEND_RESUME;
+        use windows_sys::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
 
         let process = self.attach_with_access(pid, PROCESS_SUSPEND_RESUME)?;
         resume_process(process.as_handle(), pid, nt_resume_process(), before_resume)
@@ -138,9 +139,6 @@ impl ManagedRootProcess {
     }
 
     pub(crate) fn reconcile_unstarted_conpty(self: &Arc<Self>, mut child: crate::win::WinChild) {
-        use portable_pty::Child;
-        use winapi::um::processthreadsapi::TerminateProcess;
-
         self.admission.observe(RootCustody::CleanupWait);
         let owner = Arc::clone(self);
         let mut root_reaped = false;
@@ -151,10 +149,7 @@ impl ManagedRootProcess {
                     match owner.try_terminate() {
                         Ok(empty) => job_empty = empty,
                         Err(_) if !root_reaped => {
-                            if let Some(process) = child.as_raw_handle() {
-                                // SAFETY: the retained WinChild owns this process handle.
-                                unsafe { TerminateProcess(process.cast(), 1) };
-                            }
+                            let _ = child.terminate_root();
                         }
                         Err(_) => {}
                     }

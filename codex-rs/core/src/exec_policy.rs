@@ -13,7 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
@@ -143,7 +143,7 @@ pub enum ExecPolicyUpdateError {
 }
 
 pub(crate) struct ExecPolicyManager {
-    policy: Arc<ArcSwap<Policy>>,
+    policy: Arc<CurrentValue<Arc<Policy>>>,
     update_lock: Arc<Semaphore>,
 }
 
@@ -161,7 +161,7 @@ pub(crate) struct ExecApprovalRequest<'a> {
 impl ExecPolicyManager {
     pub(crate) fn new(policy: Arc<Policy>) -> Self {
         Self {
-            policy: Arc::new(ArcSwap::from(policy)),
+            policy: Arc::new(CurrentValue::new(policy)),
             update_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
         }
     }
@@ -173,7 +173,7 @@ impl ExecPolicyManager {
     }
 
     pub(crate) fn current(&self) -> Arc<Policy> {
-        self.policy.load_full()
+        self.policy.load()
     }
 
     pub(crate) async fn create_exec_approval_requirement_for_command(
@@ -365,7 +365,7 @@ impl ExecPolicyManager {
         // Canceling the waiter cannot leave a persisted rule unpublished.
         spawn_blocking(move || {
             let _update_guard = update_guard;
-            let current_policy = policy.load_full();
+            let current_policy = policy.load();
             let existing_evaluation = current_policy.check(&prefix, &|_| Decision::Forbidden);
             let updated_policy = if existing_evaluation.is_explicitly_allowed() {
                 None
@@ -374,15 +374,12 @@ impl ExecPolicyManager {
                 updated.add_allow_prefix_rule(&prefix)?;
                 Some(updated)
             };
-            let saved = blocking_append_allow_prefix_rule(&policy_path, &prefix);
-            // Directory sync can fail after rename. Reconcile the live policy
-            // with the bytes already published, but still report uncertainty.
-            if saved.as_ref().err().is_none_or(codex_execpolicy::AmendError::publication_may_have_occurred)
-                && let Some(updated_policy) = updated_policy
-            {
+            blocking_append_allow_prefix_rule(&policy_path, &prefix)
+                .map_err(|source| ExecPolicyUpdateError::AppendRule { path: policy_path, source })?;
+            if let Some(updated_policy) = updated_policy {
                 policy.store(Arc::new(updated_policy));
             }
-            saved.map_err(|source| ExecPolicyUpdateError::AppendRule { path: policy_path, source })
+            Ok(())
         })
         .await
         .map_err(|source| ExecPolicyUpdateError::JoinBlockingTask { source })?

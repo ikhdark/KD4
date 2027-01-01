@@ -2,6 +2,7 @@ use super::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 use super::REMOTE_CONTROL_SEGMENT_COUNT_MAX;
 use super::REMOTE_CONTROL_SEGMENT_MAX_BYTES;
 use super::REMOTE_CONTROL_SEGMENT_TARGET_BYTES;
+use crate::outgoing_message::ResponseBody;
 use crate::transport::remote_control::protocol::ClientId;
 use crate::transport::remote_control::protocol::ServerEnvelope;
 use crate::transport::remote_control::protocol::ServerEvent;
@@ -28,7 +29,10 @@ pub(in super::super) struct EncodedServerPayload {
 pub fn remote_control_response_size_error(
     response: &mut crate::outgoing_message::OutgoingResponse,
 ) -> Option<codex_app_server_protocol_types::JSONRPCErrorError> {
-    super::super::preview::response(&mut response.result);
+    // Remote routes always get a parsed body.
+    if let ResponseBody::Parsed(result) = &mut response.result {
+        super::super::preview::response(result);
+    }
     (crate::transport::serialized_request_bytes_up_to(
         response,
         REMOTE_CONTROL_REASSEMBLED_MAX_BYTES,

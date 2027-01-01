@@ -56,8 +56,8 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
                         }
                     }
                 }
-                if !has_capabilities {
-                    receipt.as_object_mut().unwrap().remove("session_capabilities");
+                if !has_capabilities && let Some(receipt) = receipt.as_object_mut() {
+                    receipt.remove("session_capabilities");
                 }
                 let caps = &state["session_capabilities"];
                 if running && caps["polling"] == true && caps["close_stdin"] == true

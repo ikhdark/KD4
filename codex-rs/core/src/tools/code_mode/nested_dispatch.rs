@@ -162,7 +162,7 @@ pub(super) async fn call_nested_tool(
     // Keep result/evidence adapters on the selected original owner too.
     // Malformed groups still enter the normal failure/packet-settlement path.
     let resolved = tool_runtime.resolve_tool_call(call.clone());
-    let owner = resolved.as_ref().map(|resolved| resolved.call()).unwrap_or(&call);
+    let owner = resolved.as_ref().map(crate::tools::router::ResolvedToolCall::call).unwrap_or(&call);
     let tool_name = owner.tool_name.clone();
     let native_name = tool_runtime.native_name(&tool_name);
     let native_read = native_name.is_some_and(codex_code_mode::is_read_name);

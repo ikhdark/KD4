@@ -48,7 +48,7 @@ impl AccountRequestProcessor {
     fn account_token_usage_response(
         profile: TokenUsageProfile,
     ) -> Result<GetAccountTokenUsageResponse, JSONRPCErrorError> {
-        if profile.metadata.as_ref().is_some_and(|metadata| metadata.has_stats_error()) {
+        if profile.metadata.as_ref().is_some_and(codex_backend_client::ProfileMetadata::has_stats_error) {
             return Err(internal_error("token usage profile statistics are unavailable"));
         }
         let stats = profile.stats;

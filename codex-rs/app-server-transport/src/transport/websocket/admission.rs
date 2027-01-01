@@ -4,7 +4,7 @@
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::extract::connect_info::Connected;
-use axum::http::Request;
+use http::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::serve::IncomingStream;
@@ -29,6 +29,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio::time::Sleep;
+use tracing::warn;
 
 const WEBSOCKET_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -49,6 +50,10 @@ impl Listener for AdmittedTcpListener {
             .await
             .unwrap_or_else(|_| unreachable!("TCP admission semaphore is never closed"));
         let (stream, addr) = Listener::accept(&mut self.listener).await;
+        // Nagle would hold a small frame until the client acknowledges the one before it.
+        if let Err(error) = stream.set_nodelay(true) {
+            warn!(target: super::LOG_TARGET, %addr, "failed to set TCP_NODELAY: {error}");
+        }
         (
             AdmittedTcpStream {
                 stream,

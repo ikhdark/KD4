@@ -25,7 +25,6 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use codex_utils_der::trusted_certificate_for_server_auth;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
 use rustls::ClientConfig;
 use rustls_pki_types::CertificateDer;
@@ -37,11 +36,14 @@ use tracing::warn;
 
 mod cache;
 mod pem_sections;
+mod platform_fallback;
+mod trusted_certificate;
 
 use cache::cached_reqwest_certificates;
 use cache::cached_rustls_client_config;
 use pem_sections::CaBundlePem;
 use pem_sections::NormalizedPem;
+use trusted_certificate::trusted_certificate_for_server_auth;
 
 // Keep cache diagnostics on the existing module target.
 const TRACE_TARGET: &str = module_path!();
@@ -157,6 +159,10 @@ pub enum BuildCustomCaTransportError {
         certificate_index: usize,
         source: rustls::Error,
     },
+
+    /// Rustls rejected the protocol versions or the certificate verifier.
+    #[error("Failed to build TLS configuration: {0}")]
+    BuildRustlsConfig(#[source] rustls::Error),
 }
 
 impl From<BuildCustomCaTransportError> for io::Error {
@@ -173,7 +179,8 @@ impl From<BuildCustomCaTransportError> for io::Error {
             BuildCustomCaTransportError::BuildWorker(_)
             | BuildCustomCaTransportError::BuildClientWithCustomCa { .. }
             | BuildCustomCaTransportError::BuildClientWithSystemRoots(_)
-            | BuildCustomCaTransportError::BuildClientWithExplicitRoots(_) => {
+            | BuildCustomCaTransportError::BuildClientWithExplicitRoots(_)
+            | BuildCustomCaTransportError::BuildRustlsConfig(_) => {
                 io::Error::other(error)
             }
         }
@@ -192,23 +199,13 @@ pub fn build_rustls_client_config_with_custom_ca()
     cached_rustls_client_config(bundle.as_ref())
 }
 
-pub(crate) enum ReqwestClientKind {
-    Async,
-    Blocking,
-}
-
 /// Apply the same CA selection, registration and error mapping to validation
-/// and both transports, before converting to a blocking builder if needed.
+/// and the transport.
 pub(crate) fn finish_reqwest_client<T>(
     mut builder: reqwest::ClientBuilder,
     custom_ca_policy: CustomCaPolicy,
-    kind: ReqwestClientKind,
     finish: impl FnOnce(reqwest::ClientBuilder) -> reqwest::Result<T>,
 ) -> Result<T, BuildCustomCaTransportError> {
-    let prefix = match kind {
-        ReqwestClientKind::Async => "",
-        ReqwestClientKind::Blocking => "blocking ",
-    };
     if let Some(bundle) = matches!(custom_ca_policy, CustomCaPolicy::HonorProcessEnvironment)
         .then(|| ProcessEnv.configured_ca_bundle())
         .flatten()
@@ -217,7 +214,7 @@ pub(crate) fn finish_reqwest_client<T>(
         info!(
             source_env = bundle.source_env,
             ca_path = %bundle.path.display(),
-            "building {prefix}HTTP client with rustls backend for custom CA bundle"
+            "building HTTP client with rustls backend for custom CA bundle"
         );
         builder = builder.use_rustls_tls();
 
@@ -232,7 +229,7 @@ pub(crate) fn finish_reqwest_client<T>(
                     source_env = bundle.source_env,
                     ca_path = %bundle.path.display(),
                     error = %source,
-                    "failed to build {prefix}client after loading custom CA bundle"
+                    "failed to build client after loading custom CA bundle"
                 );
                 Err(BuildCustomCaTransportError::BuildClientWithCustomCa {
                     source_env: bundle.source_env,
@@ -260,7 +257,7 @@ pub(crate) fn finish_reqwest_client<T>(
             CustomCaPolicy::HonorProcessEnvironment => {
                 warn!(
                     error = %source,
-                    "failed to build {prefix}client while using system root certificates"
+                    "failed to build client while using system root certificates"
                 );
                 Err(BuildCustomCaTransportError::BuildClientWithSystemRoots(
                     source,
@@ -269,7 +266,7 @@ pub(crate) fn finish_reqwest_client<T>(
             CustomCaPolicy::ExplicitRootSet => {
                 warn!(
                     error = %source,
-                    "failed to build {prefix}client while using the explicit root certificate set"
+                    "failed to build client while using the explicit root certificate set"
                 );
                 Err(BuildCustomCaTransportError::BuildClientWithExplicitRoots(
                     source,

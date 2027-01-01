@@ -461,19 +461,19 @@ return function project(value, original, projected, sourceFragments) {
       return [text, stringify({source_frames, search_records: search ? [search] : []})];
     };
     if (!texts.length) return search ? finish(rendered, []) : rendered;
-    let used = utf8Size(rendered) + 1;
+    let used = utf8Length(rendered) + 1;
     const outputFrames = [], sourceFrames = [];
     for (const [index, body] of texts.entries()) {
       const label = render({body: index + 1, ...body.source, same_as_body: body.same_as_body});
       const raw = body.same_as_body === undefined ? body.text : '';
-      const framingBytes = 10 + utf8Size(label) + (index ? 1 : 0);
+      const framingBytes = 10 + utf8Length(label) + (index ? 1 : 0);
       // A raw body already exists. Check its lower bound before scanning it,
       // and the complete frame before allocating any concatenated copy.
       if (displayLimit !== undefined && used + framingBytes + raw.length > displayLimit)
         throw budgetExceeded;
       const labelStart = used + (index ? 1 : 0);
       const bodyStart = used + framingBytes;
-      used = bodyStart + utf8Size(raw);
+      used = bodyStart + utf8Length(raw);
       if (displayLimit !== undefined && used > displayLimit) throw budgetExceeded;
       if (!attributionQuarantined && trustedBodies?.has(index))
         sourceFrames.push({label_start: labelStart, body_start: bodyStart, body_end: used});

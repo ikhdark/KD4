@@ -71,7 +71,7 @@ impl ToolHistoryState {
                     .entry(revision).or_default().extend_from_slice(ranges);
             }
         };
-        for call in self.operation_attempts.values().flat_map(|calls| calls.iter()) {
+        for call in self.operation_attempts.values().flat_map(crate::operation_history::OperationAttempts::iter) {
             let Some(observation) = call.worker_observation(thread, attempt) else { continue };
             observed = true;
             let Some(read) = &observation.read else { continue };
@@ -115,7 +115,7 @@ impl ToolHistoryState {
             .collect::<BTreeMap<_, _>>();
         // Join both native and carrier IDs, not user-controlled printed
         // output or a candidate from the enclosing script.
-        for attempt in self.operation_attempts.values().flat_map(|calls| calls.iter()) {
+        for attempt in self.operation_attempts.values().flat_map(crate::operation_history::OperationAttempts::iter) {
             if attempt.thread_id != thread_id || attempt.turn_id != turn_id {
                 continue;
             }

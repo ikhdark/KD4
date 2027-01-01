@@ -370,8 +370,5 @@ fn manifest_fingerprint(components: &[StableContextComponent]) -> [u8; 32] {
 }
 
 pub fn short_hash(hash: &[u8; 32]) -> String {
-    hash[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(&hash[..12])
 }

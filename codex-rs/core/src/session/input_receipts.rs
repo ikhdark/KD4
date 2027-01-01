@@ -110,6 +110,10 @@ impl Session {
             .await.map_err(std::io::Error::other)?;
         Ok(())
     }
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Serialize receipt cancellation with admission of new input"
+    )]
     pub(crate) async fn cancel_turn_receipts(&self, turn_id: &str) -> CodexResult<()> {
         let _gate = self.input_receipt_gate.lock().await;
         if let Some(state) = self.input_queue.stop_steering(&self.active_turn, turn_id).await {

@@ -126,23 +126,11 @@ async fn wait_for_directory_refresh(
     (*result).clone()
 }
 
-/// Lists already-decoded directory pages for the authenticated identity in `cache_context`.
-/// Live transports must use [`list_connector_directory_with_budget`] to bound body reads.
-pub async fn list_connector_directory<F, Fut>(
-    cache_context: ConnectorDirectoryCacheContext,
-    mut fetch_page: F,
-) -> anyhow::Result<Vec<AppInfo>>
-where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
-{
-    list_connector_directory_with_budget(cache_context, |path, _| fetch_page(path)).await
-}
 
 /// Lists and caches directory metadata for the scope in `cache_context`.
 /// `fetch_page` must use the backend and authenticated identity represented by its key
 /// and charge each decoded body chunk before buffering it.
-pub async fn list_connector_directory_with_budget<F, Fut>(
+pub async fn list_connector_directory<F, Fut>(
     cache_context: ConnectorDirectoryCacheContext,
     mut fetch_page: F,
 ) -> anyhow::Result<Vec<AppInfo>>

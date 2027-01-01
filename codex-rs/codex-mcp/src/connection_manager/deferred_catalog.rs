@@ -10,7 +10,7 @@ use std::sync::Weak;
 use crate::rmcp_client::CatalogRefresh;
 use crate::rmcp_client::NegotiatedCatalog;
 use crate::runtime::McpRuntimeContext;
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 use codex_config::McpServerConfig;
 use codex_rmcp_client::RmcpClient;
 use rmcp::model::ElicitationCapability;
@@ -33,7 +33,7 @@ pub(crate) struct LiveDeferredCatalog {
     pub(crate) key: DeferredCatalogKey,
     pub(crate) cancel_token: CancellationToken,
     pub(crate) client: Weak<RmcpClient>,
-    pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
+    pub(crate) catalog: Arc<CurrentValue<Arc<NegotiatedCatalog>>>,
     pub(crate) refresh: Arc<CatalogRefresh>,
     pub(crate) transport_closed: OnceLock<()>,
 }

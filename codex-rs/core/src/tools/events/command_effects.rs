@@ -15,7 +15,7 @@ pub(super) async fn account_command_effects(events: &CommandEvents<'_>) {
     if mutation.may_have_mutated() {
         let cwd = events.cwd.to_abs_path().ok();
         crate::tools::source_changes::schedule(
-            ctx.turn, events.command, cwd.as_ref().map(|path| path.as_path()), classified_mutation,
+            ctx.turn, events.command, cwd.as_ref().map(codex_utils_absolute_path::AbsolutePathBuf::as_path), classified_mutation,
         );
     }
     if let Some(tracker) = ctx.turn_diff_tracker {

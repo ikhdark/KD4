@@ -148,7 +148,7 @@ pub(super) fn read_capture_status(
         if claimed_sha256.is_none() { return Err(Error::Corrupt(PIPE_CAPTURE_MISMATCH.into())); }
         crate::command_log::PipeView::open(path, &status, stream, cancellation)
     }).transpose()?;
-    let retained_bytes = pipe.as_ref().map_or(metadata.len(), |pipe| pipe.bytes());
+    let retained_bytes = pipe.as_ref().map_or(metadata.len(), crate::command_log::PipeView::bytes);
     let ceiling = status["ceiling"].as_object().map(|gap| {
         let omitted = pipe.as_ref().map_or_else(
             || gap.get("omitted_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0),

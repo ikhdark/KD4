@@ -5,13 +5,12 @@ use std::num::NonZeroUsize;
 use lru::LruCache;
 use sha1::Digest;
 use sha1::Sha1;
-use tokio::sync::Mutex;
-use tokio::sync::MutexGuard;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
-/// A minimal LRU cache protected by a Tokio mutex.
-/// Operations work with or without a Tokio runtime and never wait for the
-/// mutex. Contended calls bypass the cache: it is best-effort storage, not
-/// authoritative state.
+/// A minimal LRU cache. The lock is held only to clone, insert or evict entries, so callers
+/// wait for it: a skipped lookup would repeat work that costs far more.
 pub struct BlockingLruCache<K, V> {
     inner: Mutex<LruCache<K, V>>,
 }
@@ -35,42 +34,21 @@ where
         Q: Hash + Eq + ?Sized,
         V: Clone,
     {
-        let mut guard = self.try_lock()?;
-        guard.get(key).cloned()
+        self.lock().get(key).cloned()
     }
 
-    /// Inserts `value` for `key` if the lock is available, returning the prior
-    /// entry. Returns `None` on contention or when no entry was replaced.
+    /// Inserts `value` for `key`, returning the entry that it replaced.
     pub fn insert(&self, key: K, value: V) -> Option<V> {
-        let mut guard = self.try_lock()?;
-        guard.put(key, value)
+        self.lock().put(key, value)
     }
 
-    /// Runs `callback` with the locked cache. A contended lock is retried for a
-    /// short, bounded number of thread yields before giving up. For callers whose
-    /// fallback costs far more than waiting out a holder that only reads or
-    /// inserts an entry. Returns `None` if the lock stayed contended.
-    pub fn with_mut_after_contention<R>(
-        &self,
-        callback: impl FnOnce(&mut LruCache<K, V>) -> R,
-    ) -> Option<R> {
-        const CONTENDED_ATTEMPTS: usize = 128;
-        let mut guard = self.try_lock();
-        for _ in 0..CONTENDED_ATTEMPTS {
-            if guard.is_some() {
-                break;
-            }
-            std::thread::yield_now();
-            guard = self.try_lock();
-        }
-        let mut guard = guard?;
-        Some(callback(&mut guard))
+    /// Runs `callback` with the locked cache. Keep it as short as an insert with its evictions.
+    pub fn with_mut<R>(&self, callback: impl FnOnce(&mut LruCache<K, V>) -> R) -> R {
+        callback(&mut self.lock())
     }
 
-    /// Provides direct, nonblocking access to the cache guard.
-    /// Keep the guard in synchronous code and release it before awaiting.
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
-        self.inner.try_lock().ok()
+    fn lock(&self) -> MutexGuard<'_, LruCache<K, V>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

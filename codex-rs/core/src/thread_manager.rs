@@ -162,7 +162,7 @@ pub(crate) struct ThreadManagerState {
     pub(crate) spawn_graph_revision: Arc<std::sync::atomic::AtomicU64>,
     loaded_spawn_graph: std::sync::Mutex<Option<Arc<LoadedSpawnGraph>>>,
     root_service_tiers: std::sync::Mutex<
-        HashMap<codex_protocol::SessionId, std::sync::Weak<arc_swap::ArcSwapOption<String>>>,
+        HashMap<codex_protocol::SessionId, std::sync::Weak<crate::agent::control::RootServiceTier>>,
     >,
     thread_registry_leases: Arc<ThreadRegistryLeases>,
     resume_leases: Arc<ThreadRegistryLeases>,
@@ -410,7 +410,7 @@ impl ThreadManagerState {
     pub(crate) fn root_service_tier_for_session(
         &self,
         session_id: codex_protocol::SessionId,
-    ) -> Arc<arc_swap::ArcSwapOption<String>> {
+    ) -> Arc<crate::agent::control::RootServiceTier> {
         let mut tiers = self
             .root_service_tiers
             .lock()
@@ -423,7 +423,7 @@ impl ThreadManagerState {
         if tiers.len() == tiers.capacity() {
             tiers.retain(|_, tier| tier.strong_count() > 0);
         }
-        let tier = Arc::new(arc_swap::ArcSwapOption::default());
+        let tier = Arc::new(crate::agent::control::RootServiceTier::default());
         tiers.insert(session_id, Arc::downgrade(&tier));
         tier
     }

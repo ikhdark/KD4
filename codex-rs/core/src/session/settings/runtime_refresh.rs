@@ -37,6 +37,10 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Queue the server refresh together with the config that needs it"
+    )]
     async fn refresh_runtime_config_features_inner(
         &self,
         next_config: &Config,

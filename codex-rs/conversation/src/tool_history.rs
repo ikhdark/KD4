@@ -285,7 +285,7 @@ impl ToolHistoryState {
         &self, thread: &str, attempt: codex_agent_task_store::AttemptId,
     ) -> BTreeMap<&str, Vec<&codex_tool_artifacts::source::ranges::LiveLineRead>> {
         let mut reads = BTreeMap::<_, Vec<_>>::new();
-        for call in self.operation_attempts.values().flat_map(|calls| calls.iter()) {
+        for call in self.operation_attempts.values().flat_map(crate::operation_history::OperationAttempts::iter) {
             if let Some(read) = call.worker_observation(thread, attempt)
                 .and_then(|observation| observation.live_lines.as_ref())
             {

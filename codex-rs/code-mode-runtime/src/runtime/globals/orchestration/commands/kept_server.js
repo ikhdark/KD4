@@ -70,7 +70,7 @@
       throw new TypeError("keep_server requires a name of 1–64 letters, digits, dots, dashes or underscores");
     if (args === null || typeof args !== "object" || Array.isArray(args) || args.pipe_stdin === true || args.tty === true)
       throw new TypeError("keep_server requires noninteractive exec_command arguments");
-    if (!texts(ready, 1, 8) || ready.some(text => new TextEncoder().encode(text).length > maxReadyBytes))
+    if (!texts(ready, 1, 8) || ready.some(text => utf8Length(text) > maxReadyBytes))
       throw new TypeError("keep_server requires ready: 1–8 literal texts the server prints when it is up, each at most " + maxReadyBytes + " bytes");
     if (!texts(inputs, 0, 32))
       throw new TypeError("keep_server requires inputs: the files the server reads only at start, or [] if there are none");

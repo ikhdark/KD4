@@ -135,8 +135,6 @@ pub enum IdTokenInfoError {
     InvalidFormat,
     #[error("JWT expiration is outside the supported timestamp range")]
     ExpirationOutOfRange,
-    #[error("JWT expiration has subnanosecond precision")]
-    ExpirationPrecision,
     #[error(transparent)]
     Base64(#[from] base64::DecodeError),
     #[error(transparent)]
@@ -185,67 +183,12 @@ pub fn parse_jwt_expiration(jwt: &str) -> Result<Option<DateTime<Utc>>, IdTokenI
 }
 
 fn parse_numeric_date(exp: &serde_json::Number) -> Result<DateTime<Utc>, IdTokenInfoError> {
-    use IdTokenInfoError::ExpirationOutOfRange;
-    use IdTokenInfoError::ExpirationPrecision;
-
-    if let Some(seconds) = exp.as_i64() {
-        return DateTime::from_timestamp(seconds, 0).ok_or(ExpirationOutOfRange);
-    }
-
-    // serde_json's arbitrary_precision keeps the original decimal; converting through
-    // f64 would round present-day fractional timestamps before we saw their digits.
-    let decimal = exp.to_string();
-    let negative = decimal.starts_with('-');
-    let unsigned = decimal.strip_prefix('-').unwrap_or(&decimal);
-    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
-    let whole_digits = mantissa.find('.').unwrap_or(mantissa.len());
-    let digits: Vec<u8> = mantissa.bytes().filter(|byte| *byte != b'.').collect();
-    let Some(first) = digits.iter().position(|digit| *digit != b'0') else {
-        return DateTime::from_timestamp(0, 0).ok_or(ExpirationOutOfRange);
-    };
-    let exponent: i64 = exponent.parse().map_err(|_| {
-        if exponent.starts_with('-') {
-            ExpirationPrecision
-        } else {
-            ExpirationOutOfRange
-        }
-    })?;
-    let point = (whole_digits as i64 - first as i64).saturating_add(exponent);
-    if point > 19 {
-        return Err(ExpirationOutOfRange);
-    }
-    if point < -8 {
-        return Err(ExpirationPrecision);
-    }
-    let digits = &digits[first..];
-    let digit = |index: i64| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| digits.get(index))
-            .map_or(0, |byte| byte - b'0')
-    };
-    let mut seconds = 0_i64;
-    for index in 0..point {
-        seconds = seconds
-            .checked_mul(10)
-            .and_then(|seconds| seconds.checked_add(i64::from(digit(index))))
-            .ok_or(ExpirationOutOfRange)?;
-    }
-    let mut nanos = 0_u32;
-    for index in point..point + 9 {
-        nanos = nanos * 10 + u32::from(digit(index));
-    }
-    if digits.get((point + 9) as usize..).is_some_and(|tail| tail.iter().any(|d| *d != b'0')) {
-        return Err(ExpirationPrecision);
-    }
-    if negative {
-        seconds = -seconds;
-        if nanos != 0 {
-            seconds -= 1;
-            nanos = 1_000_000_000 - nanos;
-        }
-    }
-    DateTime::from_timestamp(seconds, nanos).ok_or(ExpirationOutOfRange)
+    // Consumers only compare the expiration with the current time, so a fraction rounds down to
+    // the earlier second. The cast saturates, and chrono rejects the saturated bounds.
+    exp.as_i64()
+        .or_else(|| exp.as_f64().map(|seconds| seconds.floor() as i64))
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .ok_or(IdTokenInfoError::ExpirationOutOfRange)
 }
 
 pub fn parse_chatgpt_jwt_claims(jwt: &str) -> Result<IdTokenInfo, IdTokenInfoError> {

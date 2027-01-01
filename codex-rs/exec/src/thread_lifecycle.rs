@@ -125,10 +125,6 @@ pub(super) fn session_configured_from_thread_resume_response(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "session mapping keeps explicit fields"
-)]
 fn session_configured_from_thread_response(
     thread: &AppServerThread,
     model: String,

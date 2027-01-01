@@ -304,7 +304,7 @@ impl LockedAuthFile {
         // Never resolve the alias again for publication. A late retarget may
         // detach this home, but cannot redirect this write to a new account.
         self.check_route()?;
-        codex_file_system::write_bytes_atomically_preserving_permissions(&self.target, &json.bytes)?;
+        codex_file_system::write_bytes_atomically(&self.target, &json.bytes)?;
         // The original target remains the only destination, but a detached
         // home must not report that its current auth file was updated.
         self.check_route()

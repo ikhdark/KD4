@@ -394,7 +394,7 @@ impl Session {
     }
 
     pub(crate) fn hooks(&self) -> Arc<Hooks> {
-        self.services.hooks.load_full()
+        self.services.hooks.load()
     }
 
     /// Session-scoped attachments shared by tools and extensions.

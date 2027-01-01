@@ -75,13 +75,8 @@ fn auth_identity(
     let mut hasher = Sha256::new();
     hasher.update(MODELS_CACHE_AUTH_SCOPE_DOMAIN);
     hasher.update(canonical);
-    let account_scope_digest = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
 
     ProviderCacheAuthIdentity {
-        account_scope_digest,
+        account_scope_digest: hex::encode(hasher.finalize()),
     }
 }

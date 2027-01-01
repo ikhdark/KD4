@@ -15,8 +15,8 @@ use super::protocol::RefreshRemoteServerRequest;
 use super::protocol::RemoteControlTarget;
 use super::protocol::remote_control_app_server_version;
 use super::protocol::remote_control_user_agent;
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
+use http::HeaderMap;
+use http::StatusCode;
 use codex_http_client::RouteAwareClientPool;
 use rand::RngExt;
 use serde::Serialize;
@@ -444,7 +444,7 @@ fn remote_control_server_request_error(
 
 pub(super) fn parse_retry_after(headers: &HeaderMap) -> Option<RemoteControlDeadline> {
     let retry_after = headers
-        .get(axum::http::header::RETRY_AFTER)?
+        .get(http::header::RETRY_AFTER)?
         .to_str()
         .ok()?;
     if !retry_after.is_empty() && retry_after.bytes().all(|b| b.is_ascii_digit()) {

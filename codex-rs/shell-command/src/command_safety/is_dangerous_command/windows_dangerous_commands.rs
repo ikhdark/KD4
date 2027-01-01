@@ -6,6 +6,7 @@ use regex::Regex;
 use shlex::split as shlex_split;
 use url::Url;
 
+use crate::cmd_lexer::{self, Action, Context};
 use crate::command_safety::powershell_parser::PowershellInvocation;
 use crate::command_safety::powershell_parser::parse_powershell_invocation;
 use crate::command_safety::powershell_parser::try_parse_powershell_ast_commands;
@@ -167,7 +168,7 @@ pub(crate) fn is_dangerous_powershell_words(words: &[String]) -> bool {
     {
         return true;
     }
-    is_direct_gui_launch(words)
+    is_dangerous_cmd(words) || is_direct_gui_launch(words)
 }
 
 fn is_explicit_executable_spelling(command: &str) -> bool {
@@ -262,24 +263,20 @@ fn is_dangerous_cmd(command: &[String]) -> bool {
         return false;
     }
 
-    let mut iter = rest.iter();
-    for arg in iter.by_ref() {
-        let lower = arg.to_ascii_lowercase();
-        match lower.as_str() {
-            // `/k` runs the command body like `/c` and then keeps the shell open.
-            "/c" | "/r" | "/k" | "-c" => break,
-            _ if lower.starts_with('/') => continue,
-            // Unknown tokens before the command body => bail.
-            _ => return false,
-        }
-    }
+    // The words after a separate switch are also read as they are: `-c` is none to CMD, but a
+    // script behind it was meant to run, and quotes that CMD drops must not hide a command.
+    let after_switch = rest
+        .iter()
+        .position(|arg| ["/c", "/r", "/k", "-c"].iter().any(|switch| arg.eq_ignore_ascii_case(switch)))
+        .map(|index| rest[index + 1..].join(" "));
+    cmd_lexer::inline_script(rest)
+        .into_iter()
+        .chain(after_switch)
+        .any(|script| is_dangerous_cmd_script(&script))
+}
 
-    let remaining: Vec<String> = iter.cloned().collect();
-    if remaining.is_empty() {
-        return false;
-    }
-
-    let Some(commands) = split_cmd_script(&remaining.join(" ")) else {
+fn is_dangerous_cmd_script(script: &str) -> bool {
+    let Some(commands) = split_cmd_script(script) else {
         return true;
     };
     commands.iter().any(|segment| {
@@ -352,8 +349,6 @@ fn split_cmd_script(script: &str) -> Option<Vec<Vec<String>>> {
     // delimiters, so `rd,/s,/q`, `rd;/s;/q` and `rd=/s=/q` run recursive quiet
     // removal just like the spaced form; split on them so the switches are not
     // hidden inside a single joined token.
-    use crate::cmd_lexer::{self, Action, Context};
-
     cmd_lexer::split(script, |ch, context, _| match (context, ch) {
         (Context::Plain, '(' | ')') => None,
         (Context::Plain, ',' | ';' | '=') => Some(Action::Separator),

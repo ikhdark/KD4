@@ -64,15 +64,18 @@ feature-depth = 1
 #db-path = "$CARGO_HOME/advisory-dbs"
 # The url(s) of the advisory databases to use
 #db-urls = ["https://github.com/rustsec/advisory-db"]
+# The default covers direct dependencies only, which left the exceptions below unused.
+unmaintained = "all"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
-    # Reviewed 2026-09-25. Keep this list in sync with .cargo/audit.toml.
+    # Reviewed 2026-12-31. .cargo/audit.toml has the same list, plus atomic-polyfill, which
+    # only its lockfile-wide scan can see.
     # Each exception must identify the dependency path and removal condition.
-    { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained; pulled in via starlark/starlark_syntax v0.14.2 used by execpolicy/cli/core; no fixed starlark release yet" },
-    { id = "RUSTSEC-2025-0057", reason = "fxhash is unmaintained; pulled in via starlark_map under starlark v0.14.2 used by execpolicy/cli/core and bm25 used by core; remove when upstream dependencies drop fxhash" },
-    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; pulled in via rmcp/starlark/v8 used by rmcp-client/execpolicy/code-mode; no fixed release yet" },
-    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill is unmaintained; Cargo.lock retains it via starlark v0.14.2 -> pagable -> postcard -> heapless, but heapless selects it only for embedded targets, so this Windows graph does not encounter it; kept for cargo audit's lockfile-wide scan until starlark drops pagable/postcard" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained but still patched; direct dependency of 15 crates and sqlx's chrono feature; remove when stored and displayed timestamps have moved to the time crate" },
+    { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained; pulled in via starlark/starlark_syntax used by execpolicy; no starlark release without it yet" },
+    { id = "RUSTSEC-2025-0057", reason = "fxhash is unmaintained; pulled in via starlark_map under starlark used by execpolicy; remove when starlark drops fxhash" },
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; pulled in via starlark used by execpolicy and v8 used by code-mode-runtime; remove when both drop paste" },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
@@ -110,7 +113,7 @@ allow = [
     # Used by: transitive only
     "ISC",
     # MIT - https://opensource.org/license/mit
-    # Used by: anyhow, async-channel, axum, base64, bytes, chardetng, chrono, clap, clap_complete, dirs, dotenvy, encoding_rs, futures, http, ignore, image, indexmap, log, lru, mime_guess, multimap, os_info, owo-colors, portable-pty, pulldown-cmark, rand, regex-lite, reqwest, rmcp, schemars, serde, serde_json, serde_with, sha1, sha2, shlex, strum, strum_macros, sys-locale, tempfile, thiserror, time, tokio, tokio-util, toml, toml_edit, tonic, tracing, tracing-appender, tracing-subscriber, tree-sitter, tree-sitter-bash, ts-rs, uds_windows, unicode-segmentation, url, urlencoding, uuid, walkdir, webbrowser, which, wildmatch
+    # Used by: anyhow, async-channel, axum, base64, bytes, chardetng, chrono, clap, clap_complete, dirs, dotenvy, encoding_rs, futures, http, ignore, image, indexmap, log, lru, mime_guess, multimap, os_info, owo-colors, pulldown-cmark, rand, regex-lite, reqwest, rmcp, schemars, serde, serde_json, serde_with, sha1, sha2, shlex, strum, strum_macros, sys-locale, tempfile, thiserror, time, tokio, tokio-util, toml, toml_edit, tonic, tracing, tracing-appender, tracing-subscriber, tree-sitter, tree-sitter-bash, ts-rs, uds_windows, unicode-segmentation, url, urlencoding, uuid, walkdir, webbrowser, which, wildmatch
     "MIT",
     # MIT-0 - https://opensource.org/license/mit-0
     # Used by: dunce
@@ -211,7 +214,6 @@ deny = [
     { crate = "async-trait", wrappers = [
         "opentelemetry-http",
         "pagable",
-        "rmcp",
         "tonic",
     ], reason = "first-party traits must use native async trait methods with explicit Send bounds" },
     # `codex-http-client` is the only first-party reqwest owner. Third-party wrappers below own
@@ -222,7 +224,6 @@ deny = [
         # Third-party crates that own their reqwest integration.
         "opentelemetry-http",
         "opentelemetry-otlp",
-        "rmcp",
     ], reason = "first-party direct reqwest dependencies must use codex-http-client" },
 ]
 

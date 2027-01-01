@@ -13,7 +13,8 @@ use sha2::Sha256;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
-use tokio::io::BufReader;
+use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::net::windows::named_pipe::PipeEnd;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -32,6 +33,7 @@ use crate::managed_process::WindowsOperation;
 use crate::managed_process::run_windows_process_operation_before;
 
 use std::os::windows::io::BorrowedHandle;
+use std::os::windows::io::IntoRawHandle;
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::io::RawHandle;
 
@@ -74,6 +76,23 @@ fn duplicate_process_handle(process: RawHandle) -> io::Result<OwnedHandle> {
     // SAFETY: The sole caller keeps its Child alive through duplication, so this borrowed
     // process handle remains valid until try_clone_to_owned returns.
     unsafe { BorrowedHandle::borrow_raw(process) }.try_clone_to_owned()
+}
+
+/// Reads a child's output through the runtime's completion port. Tokio's own
+/// `ChildStdout` and `ChildStderr` block one pool thread per pending read, which
+/// aborting the reader cannot interrupt: a descendant that outlives the root and
+/// keeps the write end open would then hold up the shutdown of the runtime.
+fn overlapped_output(pipe: io::Result<OwnedHandle>) -> io::Result<NamedPipeServer> {
+    // SAFETY: into_raw_handle passes on the only ownership. `Stdio::piped` has std
+    // create a named pipe and keep its server end, opened for overlapped I/O and
+    // already connected to the end that the child gets. std does not document
+    // this, so both parts are checked: a handle opened for synchronous I/O cannot
+    // be registered with the completion port, and the end is queried below.
+    let pipe = unsafe { NamedPipeServer::from_raw_handle(pipe?.into_raw_handle()) }?;
+    match pipe.info()?.end {
+        PipeEnd::Server => Ok(pipe),
+        _ => Err(io::Error::other("child output is not the server end of a pipe")),
+    }
 }
 
 /// Raw bytes accepted by the output channel through native pipe EOF.
@@ -231,7 +250,7 @@ fn finish_pipe_process_setup(
         child.id(),
     );
     let programs = managed.watch_programs();
-    let windows_terminator = {
+    let (windows_terminator, stdout, stderr) = {
         // Complete fallible handle setup while the child is still suspended.
         // If cancellation won, transfer the suspended child before returning.
         let setup = launch
@@ -242,14 +261,16 @@ fn finish_pipe_process_setup(
                     .and_then(duplicate_process_handle)
             })
             .and_then(|process| {
+                let stdout = child.stdout.take().map(|pipe| overlapped_output(pipe.into_owned_handle())).transpose()?;
+                let stderr = child.stderr.take().map(|pipe| overlapped_output(pipe.into_owned_handle())).transpose()?;
                 let pid = child.id().ok_or_else(|| io::Error::other("missing child pid"))?;
                 managed.attach_and_resume_checked(pid, || launch.check())?;
-                Ok(process)
+                Ok((process, stdout, stderr))
             });
         match setup {
-            Ok(process) => {
+            Ok((process, stdout, stderr)) => {
                 managed.bind_contained_root(&observation);
-                Arc::new(process)
+                (Arc::new(process), stdout, stderr)
             }
             Err(error) => {
                 // Registration transfers native custody immediately. Do not
@@ -261,8 +282,6 @@ fn finish_pipe_process_setup(
     };
     let managed = Arc::new(managed);
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
 
     let (writer_tx, mut writer_rx) = crate::stdin_channel(128);
     let (stdin_close_tx, mut stdin_close_rx) = tokio::sync::watch::channel(false);
@@ -322,7 +341,7 @@ fn finish_pipe_process_setup(
         let complete = Arc::clone(&capture.stdout);
         let digests = Arc::clone(&digests);
         tokio::spawn(async move {
-            read_output_stream(BufReader::new(stdout), stdout_tx, complete, &digests.stdout).await;
+            read_output_stream(stdout, stdout_tx, complete, &digests.stdout).await;
         })
     });
     let stderr_handle = stderr.map(|stderr| {
@@ -330,7 +349,7 @@ fn finish_pipe_process_setup(
         let complete = Arc::clone(&capture.stderr);
         let digests = Arc::clone(&digests);
         tokio::spawn(async move {
-            read_output_stream(BufReader::new(stderr), stderr_tx, complete, &digests.stderr).await;
+            read_output_stream(stderr, stderr_tx, complete, &digests.stderr).await;
         })
     });
     let mut reader_abort_handles = Vec::new();

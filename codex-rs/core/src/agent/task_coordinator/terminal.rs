@@ -71,10 +71,6 @@ impl AgentTaskCoordinator {
         self.mark_attempt_terminal(receipt.assignment_id, receipt.attempt_id);
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Serialize durable assignment recovery and binding cache invalidation"
-    )]
     pub(crate) async fn recover_unstarted_assignments(&self) -> StoreResult<()> {
         self.reconcile_pending_terminal_outcomes().await?;
         let Some(initialized) = self.store.get() else {

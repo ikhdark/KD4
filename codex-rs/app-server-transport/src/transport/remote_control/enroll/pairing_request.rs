@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::io;
 
-use axum::http::StatusCode;
+use http::StatusCode;
 use codex_app_server_protocol_types::RemoteControlPairingStartResponse;
 use codex_app_server_protocol_types::RemoteControlPairingStatusResponse;
 use codex_http_client::RouteAwareClientPool;

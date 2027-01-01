@@ -20,7 +20,6 @@ pub use directory::cache::ConnectorDirectoryCacheContext;
 pub use directory::cache::cached_directory_connectors_async;
 pub use directory::refresh::DirectoryRefreshError;
 pub use directory::refresh::list_connector_directory;
-pub use directory::refresh::list_connector_directory_with_budget;
 pub use plugin_config::parse_plugin_app_config;
 pub use plugin_config::parse_plugin_app_config_value;
 pub use snapshot::ConnectorSnapshot;

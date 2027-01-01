@@ -7,6 +7,7 @@ pub use client::Client;
 pub use client::RequestError;
 pub use client::backend_request_url;
 pub use client::get_json_with_recovery;
+pub use client::profile::ProfileMetadata;
 pub use client::profile::TokenUsageProfile;
 pub use client::profile::TokenUsageProfileDailyBucket;
 pub use client::profile::TokenUsageProfileStats;

@@ -26,13 +26,6 @@ enum TextKind {
 
 type TextVisitor<'a> = dyn FnMut(&mut String, TextKind) + 'a;
 
-fn utf8_prefix(value: &str, mut end: usize) -> usize {
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
 // Oversized diff previews stop at a complete hunk, including a no-newline
 // marker if present. Omission prose is not unified diff syntax.
 fn complete_diff_prefix(value: &str, limit: usize) -> usize {
@@ -46,7 +39,7 @@ fn complete_diff_prefix(value: &str, limit: usize) -> usize {
     let mut offset = 0;
     let mut safe_end = 0;
     let mut hunk: Option<(usize, usize)> = None;
-    for line in value[..utf8_prefix(value, limit)].split_inclusive('\n') {
+    for line in value[..value.floor_char_boundary(limit)].split_inclusive('\n') {
         if !line.ends_with('\n') {
             break;
         }
@@ -95,7 +88,7 @@ fn field_size(value: &str, remaining: usize, kind: TextKind) -> (usize, usize) {
         return (end, end);
     }
     // Keep the established per-field prefix and count when that preview fits.
-    let end = utf8_prefix(value, limit.saturating_sub(128));
+    let end = value.floor_char_boundary(limit.saturating_sub(128));
     let digits = (value.len() - end).ilog10() as usize + 1;
     (
         end,
@@ -138,10 +131,8 @@ fn preview(limit: usize, mut visit: impl FnMut(&mut TextVisitor<'_>)) {
         } else if let Some(marker) = marker.take() {
             // Use one existing text slot for the container-wide notice rather
             // than adding a marker to every subsequent field or changing shape.
-            let end = utf8_prefix(
-                value,
-                remaining.min(REMOTE_PREVIEW_FIELD_BYTES - marker.len()),
-            );
+            let end = value
+                .floor_char_boundary(remaining.min(REMOTE_PREVIEW_FIELD_BYTES - marker.len()));
             value.truncate(end);
             value.push_str(marker);
             value.shrink_to_fit();

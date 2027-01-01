@@ -50,5 +50,5 @@ pub(crate) fn may_continue_work(turn: &TurnContext) {
 pub(crate) async fn is_beside(session: &Session, turn: &TurnContext) -> bool {
     let Some(start) = turn.extension_data.get::<Untouched>() else { return false };
     let plan = session.services.plan_store.execution_snapshot().await;
-    start.plan_progress == plan.map(|plan| plan.progress_revision.clone())
+    start.plan_progress == plan.map(|plan| plan.progress_revision)
 }

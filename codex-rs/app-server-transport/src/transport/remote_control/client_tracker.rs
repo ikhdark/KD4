@@ -491,11 +491,11 @@ impl ClientTracker {
                     self.close_client(&client_key, RetirementReason::Reinitialized);
                 }
 
-                if let Some((connection_id, writer)) = self.clients.get_mut(&client_key).map(|client| {
+                if let Some(connection_id) = self.clients.get_mut(&client_key).map(|client| {
                     client.last_activity_at = Instant::now();
-                    (client.connection_id, client.writer.clone())
+                    client.connection_id
                 }) {
-                    self.forward_message(&writer, connection_id, message, message_bytes)?;
+                    self.forward_message(connection_id, message, message_bytes)?;
                     self.record_inbound_message_delivery(&client_key, seq_id);
                     return Ok(IngressEffect::Ready);
                 }
@@ -580,7 +580,6 @@ impl ClientTracker {
         } = opening;
         let key = (client_id.clone(), stream_id.clone());
         let connection_id = client.connection_id;
-        let writer = client.writer.clone();
         // ConnectionOpened was enqueued before publishing this route.
         self.join_set.spawn(Self::run_client_outbound(
             client_id.clone(),
@@ -597,7 +596,7 @@ impl ClientTracker {
             self.assigned_stream_ids.insert(client_id, stream_id);
         }
         info!(?connection_id, "remote control client opened");
-        if let Err(err) = self.forward_message(&writer, connection_id, message, message_bytes) {
+        if let Err(err) = self.forward_message(connection_id, message, message_bytes) {
             self.close_client(&key, RetirementReason::InitializeForwardFailed);
             return Err(err);
         }
@@ -661,13 +660,12 @@ impl ClientTracker {
 
     fn forward_message(
         &self,
-        writer: &mpsc::Sender<QueuedOutgoingMessage>,
         connection_id: ConnectionId,
         message: JSONRPCMessage,
         message_bytes: usize,
     ) -> Result<(), Stopped> {
         if crate::transport::enqueue_incoming_message_with_prepared_size(
-            &self.transport_event_tx, writer, connection_id, message, message_bytes,
+            &self.transport_event_tx, connection_id, message, message_bytes,
         ) {
             Ok(())
         } else {

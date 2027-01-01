@@ -187,10 +187,7 @@ fn truncate_with_ellipsis(text: &str) -> String {
         return text.to_string();
     }
 
-    let mut cut = UNEXPECTED_RESPONSE_BODY_MAX_BYTES;
-    while !text.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
+    let cut = text.floor_char_boundary(UNEXPECTED_RESPONSE_BODY_MAX_BYTES);
     let mut truncated = text[..cut].to_string();
     truncated.push_str("...");
     truncated

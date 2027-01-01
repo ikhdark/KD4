@@ -127,7 +127,9 @@ impl EmbeddedRuntime {
                 if let Some(response_tx) = self.pending.settle(&response.id) {
                     // Matching the request route settles publication even
                     // when the caller dropped its waiter after dispatch.
-                    let _ = response_tx.send(Ok(response.result));
+                    let _ = response_tx.send(response.result.into_value().map_err(|error| {
+                        internal_error(format!("failed to decode response: {error}"))
+                    }));
                 } else {
                     delivered = false;
                     warn!(

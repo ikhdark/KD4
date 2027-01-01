@@ -13,7 +13,6 @@ codex-backend-client = { workspace = true }
 codex-connectors = { workspace = true }
 codex-core = { workspace = true }
 codex-core-plugins = { workspace = true }
-codex-http-client = { workspace = true }
 codex-login = { workspace = true }
 codex-plugin = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

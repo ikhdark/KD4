@@ -228,10 +228,7 @@ pub(crate) fn bounded_preflight_diagnostic(value: impl std::fmt::Display) -> Str
                 self.0.push_str(value);
                 return Ok(());
             }
-            let mut end = remaining;
-            while !value.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = value.floor_char_boundary(remaining);
             self.0.push_str(&value[..end]);
             Err(std::fmt::Error)
         }

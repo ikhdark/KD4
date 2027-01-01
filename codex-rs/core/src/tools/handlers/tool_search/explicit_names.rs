@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 
-use bm25::Tokenizer;
 use codex_tools::TOOL_SEARCH_DEFAULT_LIMIT;
 use codex_tools::ToolName;
 

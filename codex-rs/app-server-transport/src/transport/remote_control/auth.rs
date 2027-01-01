@@ -1,5 +1,5 @@
-use axum::http::HeaderMap;
-use axum::http::HeaderValue;
+use http::HeaderMap;
+use http::HeaderValue;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::UnauthorizedRecovery;

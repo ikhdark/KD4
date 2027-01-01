@@ -29,14 +29,15 @@ fn compare_windows_environment_keys(left: &[u16], right: &[u16]) -> std::cmp::Or
 }
 
 /// Windows folds environment names. For ambiguous input, choose the
-/// lexicographically first spelling independent of HashMap iteration order.
+/// lexicographically last spelling, as shell_environment in codex-protocol does,
+/// independent of HashMap iteration order.
 pub fn normalized_windows_environment(env: &HashMap<String, String>) -> Vec<(&str, &str)> {
     let mut entries = env
         .iter()
         .map(|(key, value)| (key.encode_utf16().collect::<Vec<_>>(), key, value))
         .collect::<Vec<_>>();
     entries.sort_unstable_by(|(left, a, _), (right, b, _)| {
-        compare_windows_environment_keys(left, right).then_with(|| a.cmp(b))
+        compare_windows_environment_keys(left, right).then_with(|| b.cmp(a))
     });
     entries.dedup_by(|(left, _, _), (right, _, _)| {
         compare_windows_environment_keys(left, right).is_eq()
@@ -61,6 +62,6 @@ pub fn windows_environment_value<'a>(
                 ).is_eq()
             }
         })
-        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, value)| value.as_str())
 }

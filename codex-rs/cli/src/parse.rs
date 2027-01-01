@@ -4,6 +4,7 @@ use clap::Args;
 use clap::CommandFactory;
 use clap::FromArgMatches;
 use clap::Parser;
+use clap::builder::Resettable;
 use codex_features::feature_for_key;
 use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::SharedCliOptions;
@@ -26,16 +27,23 @@ pub(super) struct FeatureToggles {
 }
 
 impl FeatureToggles {
-    fn scope_to_each_command_level(command: clap::Command) -> clap::Command {
-        let mut command = if command.get_arguments().any(|arg| arg.get_id() == "enable") {
-            command
-        } else {
-            Self::augment_args(command)
+    /// Declares `-c`, `--enable` and `--disable` as non-global arguments on every
+    /// level, so each level's matches keep only that level's values. Plain clap
+    /// globals would keep only the deepest level's. Only the root declares them.
+    fn scope_to_each_command_level(mut command: clap::Command) -> clap::Command {
+        for id in ["raw_overrides", "enable", "disable"] {
+            command = command.mut_arg(id, |arg| arg.global(false));
         }
-        .mut_arg("enable", |arg| arg.global(false))
-        .mut_arg("disable", |arg| arg.global(false));
         for subcommand in command.get_subcommands_mut() {
-            *subcommand = Self::scope_to_each_command_level(std::mem::take(subcommand));
+            // `augment_args` also replaces the description that help shows.
+            let about = Resettable::from(subcommand.get_about().cloned());
+            let long_about = Resettable::from(subcommand.get_long_about().cloned());
+            let with_options = Self::augment_args(CliConfigOverrides::augment_args(
+                std::mem::take(subcommand),
+            ));
+            *subcommand = Self::scope_to_each_command_level(
+                with_options.about(about).long_about(long_about),
+            );
         }
         command
     }
@@ -98,29 +106,10 @@ pub(super) fn parse_multitool_cli(args: impl IntoIterator<Item = std::ffi::OsStr
 fn try_parse_multitool_cli(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<MultitoolCli, clap::Error> {
-    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
-    let command = MultitoolCli::command();
-    let matches = command.clone().try_get_matches_from(&args)?;
-    let has_overrides = matches.get_many::<String>("raw_overrides").is_some()
-        || matches.get_many::<String>("enable").is_some()
-        || matches.get_many::<String>("disable").is_some();
-    let config_overrides = if has_overrides {
-        let scoped_command = FeatureToggles::scope_to_each_command_level(
-            CliConfigOverrides::scope_to_each_command_level(command.clone()),
-        );
-        let scoped_matches = scoped_command.try_get_matches_from(&args)?;
-        FeatureToggles::ordered_config_overrides(&scoped_matches)?
-    } else {
-        CliConfigOverrides::default()
-    };
-    let matches = if has_overrides {
-        let trailing_child_values = trailing_child_value_count(&command, &matches);
-        command.try_get_matches_from(without_config_flags(args, trailing_child_values))?
-    } else {
-        matches
-    };
+    let command = FeatureToggles::scope_to_each_command_level(MultitoolCli::command());
+    let matches = command.try_get_matches_from(args)?;
     let mut cli = MultitoolCli::from_arg_matches(&matches)?;
-    cli.config_overrides = config_overrides;
+    cli.config_overrides = FeatureToggles::ordered_config_overrides(&matches)?;
     reject_unread_root_options(&cli.root, &cli.subcommand).map_err(|message| {
         MultitoolCli::command().error(clap::error::ErrorKind::ArgumentConflict, message)
     })?;
@@ -155,61 +144,4 @@ fn try_parse_multitool_cli(
         &mut cli.root.image_paths,
     );
     Ok(cli)
-}
-
-/// Counts the argv suffix captured by a trailing var-arg positional, such as the
-/// child command of `mcp add`. Clap treats every token after its first value as
-/// a value, never as a Codex flag.
-fn trailing_child_value_count(command: &clap::Command, matches: &clap::ArgMatches) -> usize {
-    let mut command = command;
-    let mut matches = matches;
-    loop {
-        if let Some(count) = command
-            .get_positionals()
-            .filter(|arg| arg.is_trailing_var_arg_set())
-            .find_map(|arg| matches.get_raw(arg.get_id().as_str()))
-            .map(Iterator::count)
-        {
-            return count;
-        }
-        let Some((name, sub_matches)) = matches.subcommand() else {
-            return 0;
-        };
-        let Some(sub_command) = command.find_subcommand(name) else {
-            return 0;
-        };
-        command = sub_command;
-        matches = sub_matches;
-    }
-}
-
-fn without_config_flags(
-    mut args: Vec<std::ffi::OsString>,
-    trailing_child_values: usize,
-) -> Vec<std::ffi::OsString> {
-    // Clap exposes no mutable subcommand matches. Reparse the already-validated
-    // argv without globals after preserving their canonical, ordered values.
-    // Child-command values (for example `mcp add NAME -- bash -c ...`) stay verbatim.
-    let child_args = args.split_off(args.len().saturating_sub(trailing_child_values));
-    let mut args = args.into_iter();
-    let mut filtered: Vec<_> = args.next().into_iter().collect();
-    while let Some(arg) = args.next() {
-        let text = arg.to_str().unwrap_or_default();
-        if text == "--" {
-            filtered.push(arg);
-            filtered.extend(args);
-            break;
-        }
-        if matches!(text, "-c" | "--config" | "--enable" | "--disable") {
-            let _ = args.next();
-        } else if !(text.starts_with("-c")
-            || text.starts_with("--config=")
-            || text.starts_with("--enable=")
-            || text.starts_with("--disable="))
-        {
-            filtered.push(arg);
-        }
-    }
-    filtered.extend(child_args);
-    filtered
 }

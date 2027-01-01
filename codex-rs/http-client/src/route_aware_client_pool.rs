@@ -71,7 +71,7 @@ impl fmt::Debug for RouteAwareClientPool {
 
 impl RouteAwareClientPool {
     pub(crate) fn configured_timeout(&self) -> Option<Duration> {
-        self.client_builder.configured_timeout(None)
+        self.client_builder.configured_timeout()
     }
 
     /// Creates a pool with the shared default HTTP transport settings.
@@ -260,7 +260,7 @@ impl RouteAwareClientPool {
     }
 }
 
-pub(crate) fn into_reqwest_url(url: impl IntoUrl) -> reqwest::Result<reqwest::Url> {
+fn into_reqwest_url(url: impl IntoUrl) -> reqwest::Result<reqwest::Url> {
     url.into_url()
 }
 

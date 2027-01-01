@@ -117,8 +117,7 @@ pub(super) fn build_otlp_metric_exporter(
                 .with_headers(headers);
 
             let client = crate::otlp::build_http_client(
-                tls.as_ref()
-                    .unwrap_or(&crate::config::OtelTlsConfig::default()),
+                tls.as_ref(),
                 OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
             )
             .map_err(|err| MetricsError::InvalidConfig {

@@ -160,8 +160,8 @@ impl RemoteControlEnrollmentState {
 
     pub(super) fn record_retry_after(
         &self,
-        status: axum::http::StatusCode,
-        headers: &axum::http::HeaderMap,
+        status: http::StatusCode,
+        headers: &http::HeaderMap,
     ) -> Option<time::OffsetDateTime> {
         self.record_retry_after_deadline(status, headers)
             .and_then(RemoteControlDeadline::reported_at)
@@ -170,8 +170,8 @@ impl RemoteControlEnrollmentState {
     // Parse relative advice once at headers so diagnostics cannot move its deadline.
     pub(super) fn record_retry_after_deadline(
         &self,
-        status: axum::http::StatusCode,
-        headers: &axum::http::HeaderMap,
+        status: http::StatusCode,
+        headers: &http::HeaderMap,
     ) -> Option<RemoteControlDeadline> {
         let retry_at = server_api::parse_retry_after(headers);
         if server_api::is_retryable_service_status(status)

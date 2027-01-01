@@ -1,26 +1,26 @@
-use filedescriptor::OwnedHandle;
 use std::io;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::BorrowedHandle;
 use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::OwnedHandle;
 use std::os::windows::io::RawHandle;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
-use winapi::um::jobapi2::AssignProcessToJobObject;
-use winapi::um::jobapi2::CreateJobObjectW;
-use winapi::um::jobapi2::QueryInformationJobObject;
-use winapi::um::jobapi2::SetInformationJobObject;
-use winapi::um::jobapi2::TerminateJobObject;
-use winapi::um::winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-use winapi::um::winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-use winapi::um::winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
-use winapi::um::winnt::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
-use winapi::um::winnt::JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION;
-use winapi::um::winnt::JobObjectBasicAccountingInformation;
-use winapi::um::winnt::JobObjectBasicAndIoAccountingInformation;
-use winapi::um::winnt::JobObjectExtendedLimitInformation;
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION;
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+use windows_sys::Win32::System::JobObjects::JobObjectBasicAccountingInformation;
+use windows_sys::Win32::System::JobObjects::JobObjectBasicAndIoAccountingInformation;
+use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
+use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
+use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
 /// Owns a Windows Job Object used to terminate a spawned process tree.
 #[derive(Debug)]
@@ -35,7 +35,7 @@ pub struct JobObject {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobState {
-    Active { allow_breakaway: bool },
+    Active,
     PreserveDescendants,
     TerminationRequested,
     Terminated,
@@ -115,7 +115,7 @@ impl JobObject {
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
         let queried = unsafe {
             QueryInformationJobObject(
-                self.handle.as_raw_handle().cast(),
+                self.handle.as_raw_handle(),
                 JobObjectBasicAccountingInformation,
                 std::ptr::addr_of_mut!(accounting).cast(),
                 std::mem::size_of_val(&accounting) as u32,
@@ -136,7 +136,7 @@ impl JobObject {
         let mut accounting: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
         let queried = unsafe {
             QueryInformationJobObject(
-                self.handle.as_raw_handle().cast(),
+                self.handle.as_raw_handle(),
                 JobObjectBasicAndIoAccountingInformation,
                 std::ptr::addr_of_mut!(accounting).cast(),
                 std::mem::size_of_val(&accounting) as u32,
@@ -164,47 +164,32 @@ impl JobObject {
         })
     }
 
-    /// Creates a Job Object configured to terminate all members when its last handle closes.
-    /// Members may explicitly request breakaway.
-    pub fn create() -> io::Result<Self> {
-        Self::create_with_breakaway(true)
-    }
-
-    /// Creates a kill-on-close Job Object with descendant containment from the start.
+    /// Creates a Job Object that terminates all members when its last handle closes. Descendants
+    /// stay in it even when a launcher requests breakaway.
     pub(crate) fn create_contained() -> io::Result<Self> {
-        let job = Self::create_with_breakaway(false)?;
+        // SAFETY: Both null arguments request the default security descriptor and an unnamed
+        // job; the returned handle is checked before use.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateJobObjectW succeeded and returned this uniquely owned handle;
+        // OwnedHandle closes it once.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Self::set_limit_flags(&handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+
+        let job = Self {
+            handle,
+            state: Mutex::new(JobState::Active),
+            contained_root: OnceLock::new(),
+            preservation_reconciliation: OnceLock::new(),
+        };
         if let Some(diagnostic) =
             job.custody_diagnostic(JobCustodyPhase::Contained, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
         {
             diagnostic.emit();
         }
         Ok(job)
-    }
-
-    fn create_with_breakaway(allow_breakaway: bool) -> io::Result<Self> {
-        // SAFETY: Both null arguments request the default security descriptor and an unnamed
-        // job; the returned handle is checked before use.
-        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: CreateJobObjectW succeeded and returned this uniquely owned handle;
-        // OwnedHandle closes it once.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
-
-        let flags = if allow_breakaway {
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        } else {
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        };
-        Self::set_limit_flags(&handle, flags)?;
-
-        Ok(Self {
-            handle,
-            state: Mutex::new(JobState::Active { allow_breakaway }),
-            contained_root: OnceLock::new(),
-            preservation_reconciliation: OnceLock::new(),
-        })
     }
 
     /// The caller created or attached this root under no-breakaway containment
@@ -222,7 +207,7 @@ impl JobObject {
         // structure size passed to Windows.
         let configured = unsafe {
             SetInformationJobObject(
-                handle.as_raw_handle().cast(),
+                handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::addr_of_mut!(limits).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -239,11 +224,10 @@ impl JobObject {
     ///
     /// Assignment is not retroactive: descendants created before this call
     /// completes are not guaranteed to become members of the job.
-    pub fn assign_process(&self, process_handle: RawHandle) -> io::Result<()> {
-        // SAFETY: The owned job handle remains live for this call. Windows validates the opaque
-        // process handle; it is not dereferenced as a Rust pointer.
+    pub(crate) fn assign_process(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        // SAFETY: The owned job handle and the borrowed process handle remain live for this call.
         let assigned = unsafe {
-            AssignProcessToJobObject(self.handle.as_raw_handle().cast(), process_handle.cast())
+            AssignProcessToJobObject(self.handle.as_raw_handle(), process.as_raw_handle())
         };
         if assigned == 0 {
             Err(io::Error::last_os_error())
@@ -252,45 +236,21 @@ impl JobObject {
         }
     }
 
-    /// Keep descendants in this job even when a launcher requests breakaway.
-    /// Call before assigning the root process.
-    pub fn require_descendant_containment(&self) -> io::Result<()> {
-        let mut state = self.lock_state()?;
-        match *state {
-            JobState::Active { allow_breakaway: false } => return Ok(()),
-            JobState::Active { allow_breakaway: true } => {}
-            _ => return Err(io::Error::other("job containment is no longer active")),
-        }
-        Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
-        *state = JobState::Active { allow_breakaway: false };
-        let diagnostic = self.custody_diagnostic(JobCustodyPhase::Contained, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
-        drop(state);
-        if let Some(diagnostic) = diagnostic {
-            diagnostic.emit();
-        }
-        Ok(())
-    }
-
     /// Allows contained descendants to keep running after the root exits normally.
     ///
-    /// This disables kill-on-close but retains any required descendant containment,
-    /// so a live descendant cannot escape later explicit cancellation. Jobs that
-    /// allowed breakaway at creation retain that behavior. Calls race safely with
+    /// This disables kill-on-close but still forbids breakaway, so a live descendant
+    /// cannot escape later explicit cancellation. Calls race safely with
     /// [`Self::terminate`] under the same state lock; explicit cancellation still
     /// owns and terminates the retained job.
     pub fn preserve_descendants(&self) -> io::Result<()> {
         let mut state = self.lock_state()?;
-        let flags = match *state {
-            JobState::Active { allow_breakaway: true } => JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-            JobState::Active { allow_breakaway: false } => 0,
-            JobState::PreserveDescendants
-            | JobState::TerminationRequested
-            | JobState::Terminated => return Ok(()),
-        };
+        if *state != JobState::Active {
+            return Ok(());
+        }
 
-        Self::set_limit_flags(&self.handle, flags)?;
+        Self::set_limit_flags(&self.handle, 0)?;
         *state = JobState::PreserveDescendants;
-        let diagnostic = self.custody_diagnostic(JobCustodyPhase::Preserved, flags);
+        let diagnostic = self.custody_diagnostic(JobCustodyPhase::Preserved, 0);
         drop(state);
         if let Some(diagnostic) = diagnostic {
             diagnostic.emit();
@@ -383,7 +343,7 @@ impl JobObject {
                 Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
                 *state = JobState::TerminationRequested;
             }
-            JobState::Active { .. } => *state = JobState::TerminationRequested,
+            JobState::Active => *state = JobState::TerminationRequested,
             JobState::TerminationRequested => {}
         }
 
@@ -391,7 +351,7 @@ impl JobObject {
         // SAFETY: self.handle owns the live job throughout the call; the exit code is a scalar
         // and the state mutex serializes transitions.
         let terminated = unsafe {
-            TerminateJobObject(self.handle.as_raw_handle().cast(), /*uExitCode*/ 1)
+            TerminateJobObject(self.handle.as_raw_handle(), /*uExitCode*/ 1)
         };
         let request = if terminated == 0 {
             Err(io::Error::last_os_error())

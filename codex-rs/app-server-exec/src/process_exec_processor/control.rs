@@ -117,7 +117,7 @@ impl ProcessExecRequestProcessor {
         let shutdowns = {
             let mut sessions = self.sessions.lock().await;
             let controls = sessions.detach_controls(connection_id);
-            futures::future::join_all(controls.map(|control| control.disconnect()))
+            futures::future::join_all(controls.map(crate::process_exec_processor::ProcessControls::disconnect))
         };
         shutdowns.await;
     }

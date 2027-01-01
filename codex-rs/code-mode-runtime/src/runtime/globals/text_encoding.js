@@ -1,39 +1,9 @@
 // UTF-8 subset of the WHATWG Encoding API. V8 itself installs no TextEncoder or
 // TextDecoder, yet cells reach for them to count or produce exact UTF-8 bytes.
-// Lone surrogates encode as U+FFFD; decoding follows the standard's
-// maximal-subpart replacement, BOM, fatal and streaming rules.
-(() => {
-  const REPLACEMENT = 0xfffd;
-  // The scalar value at `index`, with a lone surrogate read as U+FFFD
-  // (USVString conversion). Callers advance two units past astral values.
-  const scalarAt = (string, index) => {
-    const unit = string.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < string.length) {
-      const next = string.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff)
-        return ((unit - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
-    }
-    return unit >= 0xd800 && unit <= 0xdfff ? REPLACEMENT : unit;
-  };
-  const width = (cp) =>
-    cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-  const write = (bytes, offset, cp) => {
-    if (cp < 0x80) {
-      bytes[offset] = cp;
-    } else if (cp < 0x800) {
-      bytes[offset] = 0xc0 | (cp >> 6);
-      bytes[offset + 1] = 0x80 | (cp & 0x3f);
-    } else if (cp < 0x10000) {
-      bytes[offset] = 0xe0 | (cp >> 12);
-      bytes[offset + 1] = 0x80 | ((cp >> 6) & 0x3f);
-      bytes[offset + 2] = 0x80 | (cp & 0x3f);
-    } else {
-      bytes[offset] = 0xf0 | (cp >> 18);
-      bytes[offset + 1] = 0x80 | ((cp >> 12) & 0x3f);
-      bytes[offset + 2] = 0x80 | ((cp >> 6) & 0x3f);
-      bytes[offset + 3] = 0x80 | (cp & 0x3f);
-    }
-  };
+// The native callbacks convert; lone surrogates encode as U+FFFD, and decoding
+// follows the standard's maximal-subpart replacement. This file owns arguments,
+// labels, BOM, fatal and streaming rules.
+((encodeUtf8, encodeUtf8Into, decodeUtf8, incompleteTail) => {
   // WebIDL dictionaries accept undefined/null as empty; other primitives fail.
   const dictionary = (value, name) => {
     if (value === undefined || value === null) return {};
@@ -48,21 +18,7 @@
     }
 
     encode(input = "") {
-      const string = `${input}`;
-      let length = 0;
-      for (let i = 0; i < string.length; ) {
-        const cp = scalarAt(string, i);
-        length += width(cp);
-        i += cp > 0xffff ? 2 : 1;
-      }
-      const bytes = new Uint8Array(length);
-      for (let i = 0, offset = 0; i < string.length; ) {
-        const cp = scalarAt(string, i);
-        write(bytes, offset, cp);
-        offset += width(cp);
-        i += cp > 0xffff ? 2 : 1;
-      }
-      return bytes;
+      return encodeUtf8(`${input}`);
     }
 
     // Writes only whole characters; `read` counts UTF-16 units consumed.
@@ -70,17 +26,7 @@
       const string = `${source}`;
       if (!(destination instanceof Uint8Array))
         throw new TypeError("TextEncoder.encodeInto destination must be a Uint8Array");
-      let read = 0,
-        written = 0;
-      while (read < string.length) {
-        const cp = scalarAt(string, read);
-        const size = width(cp);
-        if (written + size > destination.length) break;
-        write(destination, written, cp);
-        written += size;
-        read += cp > 0xffff ? 2 : 1;
-      }
-      return { read, written };
+      return encodeUtf8Into(string, destination);
     }
   }
 
@@ -98,11 +44,7 @@
     #ignoreBOM;
     #doNotFlush = false;
     #bomSeen = false;
-    #needed = 0;
-    #seen = 0;
-    #point = 0;
-    #lower = 0x80;
-    #upper = 0xbf;
+    // The incomplete character that ended the previous streamed chunk.
     #pending = new Uint8Array(0);
 
     constructor(label = "utf-8", options = undefined) {
@@ -131,12 +73,6 @@
       return this.#ignoreBOM;
     }
 
-    #reset() {
-      this.#needed = this.#seen = this.#point = 0;
-      this.#lower = 0x80;
-      this.#upper = 0xbf;
-    }
-
     decode(input = undefined, options = undefined) {
       let bytes;
       if (input === undefined) bytes = new Uint8Array(0);
@@ -150,92 +86,23 @@
       const stream = Boolean(dictionary(options, "decode options").stream);
       // A call after a flushing one starts a new stream.
       if (!this.#doNotFlush) {
-        this.#reset();
         this.#bomSeen = false;
-        this.#pending = new Uint8Array(0);
       } else if (this.#pending.length) {
         const queued = new Uint8Array(this.#pending.length + bytes.length);
         queued.set(this.#pending);
         queued.set(bytes, this.#pending.length);
         bytes = queued;
       }
-      this.#pending = new Uint8Array(0);
-      this.#doNotFlush = stream;
-      const parts = [];
-      let units = [];
-      const emit = (cp) => {
-        if (!this.#ignoreBOM && !this.#bomSeen) {
-          this.#bomSeen = true;
-          if (cp === 0xfeff) return;
-        }
-        if (cp > 0xffff) {
-          const offset = cp - 0x10000;
-          units.push(0xd800 + (offset >> 10), 0xdc00 + (offset & 0x3ff));
-        } else {
-          units.push(cp);
-        }
-        if (units.length >= 0x2000) {
-          parts.push(String.fromCharCode.apply(null, units));
-          units = [];
-        }
-      };
-      let i = 0;
-      const error = () => {
-        if (this.#fatal) {
-          // Fatal decode abandons the old stream and any unread bytes.
-          this.#doNotFlush = false;
-          this.#reset();
-          this.#bomSeen = false;
-          throw new TypeError("TextDecoder: the encoded data is not valid UTF-8");
-        }
-        emit(REPLACEMENT);
-      };
-      for (; i < bytes.length; ) {
-        const byte = bytes[i];
-        if (this.#needed === 0) {
-          ++i;
-          if (byte <= 0x7f) {
-            emit(byte);
-          } else if (byte >= 0xc2 && byte <= 0xdf) {
-            this.#needed = 1;
-            this.#point = byte & 0x1f;
-          } else if (byte >= 0xe0 && byte <= 0xef) {
-            if (byte === 0xe0) this.#lower = 0xa0;
-            if (byte === 0xed) this.#upper = 0x9f;
-            this.#needed = 2;
-            this.#point = byte & 0xf;
-          } else if (byte >= 0xf0 && byte <= 0xf4) {
-            if (byte === 0xf0) this.#lower = 0x90;
-            if (byte === 0xf4) this.#upper = 0x8f;
-            this.#needed = 3;
-            this.#point = byte & 0x7;
-          } else {
-            error();
-          }
-          continue;
-        }
-        if (byte < this.#lower || byte > this.#upper) {
-          // Replace the truncated sequence, then reprocess this byte.
-          this.#reset();
-          error();
-          continue;
-        }
-        ++i;
-        this.#lower = 0x80;
-        this.#upper = 0xbf;
-        this.#point = (this.#point << 6) | (byte & 0x3f);
-        if (++this.#seen === this.#needed) {
-          const cp = this.#point;
-          this.#reset();
-          emit(cp);
-        }
-      }
-      if (!stream && this.#needed !== 0) {
-        this.#reset();
-        error();
-      }
-      if (units.length) parts.push(String.fromCharCode.apply(null, units));
-      return parts.join("");
+      const end = bytes.length - (stream ? incompleteTail(bytes) : 0);
+      this.#pending = bytes.slice(end);
+      const text = decodeUtf8(bytes.subarray(0, end), this.#fatal);
+      // Fatal decode abandons the old stream and any unread bytes.
+      this.#doNotFlush = stream && text !== undefined;
+      if (text === undefined)
+        throw new TypeError("TextDecoder: the encoded data is not valid UTF-8");
+      if (this.#ignoreBOM || this.#bomSeen || text === "") return text;
+      this.#bomSeen = true;
+      return text[0] === "\uFEFF" ? text.slice(1) : text;
     }
   }
 
@@ -253,4 +120,4 @@
       configurable: true,
     });
   }
-})();
+})

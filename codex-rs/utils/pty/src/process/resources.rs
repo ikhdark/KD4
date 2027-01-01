@@ -33,12 +33,12 @@ impl ProcessResources {
         tree: Option<TreeUsage>,
     ) -> Self {
         use std::os::windows::io::AsRawHandle;
-        use winapi::shared::minwindef::FILETIME;
-        use winapi::um::processthreadsapi::GetProcessTimes;
-        use winapi::um::psapi::K32GetProcessMemoryInfo;
-        use winapi::um::psapi::PROCESS_MEMORY_COUNTERS;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::ProcessStatus::K32GetProcessMemoryInfo;
+        use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
 
-        let handle = process.as_raw_handle().cast();
+        let handle = process.as_raw_handle();
         let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut start, mut end, mut kernel, mut user) = (zero, zero, zero, zero);
         // SAFETY: The pipe waiter retains the process handle and owns all output buffers.

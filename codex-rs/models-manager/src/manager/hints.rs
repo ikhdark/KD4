@@ -148,7 +148,7 @@ impl CatalogHintTarget {
             batch.hints.push(hint);
         }
         // A cancelled or unwound task must not permanently suppress future hints.
-        if queue.worker.as_ref().is_none_or(|task| task.is_finished()) {
+        if queue.worker.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
             queue.worker = Some(tokio::spawn(Arc::clone(&self.manager).drain_hints()));
         }
     }

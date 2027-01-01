@@ -27,14 +27,14 @@ use http::header::WWW_AUTHENTICATE;
 
 pub(super) const MAX_REDIRECTS: usize = 10;
 
-pub(super) struct Redirect {
-    pub(super) url: reqwest::Url,
+struct Redirect {
+    url: reqwest::Url,
     /// A replacement method discards the body, even for HEAD on a 303.
-    pub(super) bodyless_method: Option<Method>,
+    bodyless_method: Option<Method>,
 }
 
 impl Redirect {
-    pub(super) fn from_response(
+    fn from_response(
         status: StatusCode,
         headers: &HeaderMap,
         current: &reqwest::Url,
@@ -121,7 +121,7 @@ impl PreparedRedirect {
     }
 }
 
-pub(super) fn remove_body_headers(headers: &mut HeaderMap) {
+fn remove_body_headers(headers: &mut HeaderMap) {
     for header in [
         CONTENT_TYPE,
         CONTENT_LENGTH,

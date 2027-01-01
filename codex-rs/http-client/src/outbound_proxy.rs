@@ -12,7 +12,6 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use tokio::sync::Semaphore;
 
@@ -28,7 +27,7 @@ use cache::system_proxy_cache_key;
 use cache::system_proxy_resolution_gate;
 
 // Bound native jobs from async callers without serializing distinct destinations.
-// The cache's per-key lease suppresses duplicate lookups across sync and async callers.
+// The cache's per-key lease suppresses duplicate lookups.
 static ASYNC_SYSTEM_PROXY_CAPACITY: Semaphore = Semaphore::const_new(8);
 
 mod windows;
@@ -107,39 +106,6 @@ impl fmt::Debug for OutboundProxyRoute {
     }
 }
 
-/// Blocking requests share the resolver, cache, and cancellation budget.
-pub(crate) fn resolve_proxy_route_blocking(
-    request_url: &str,
-    deadline: Option<Instant>,
-) -> io::Result<OutboundProxyRoute> {
-    crate::offline::check_network_allowed()?;
-    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-    if expired() {
-        return Err(proxy_resolution_timeout());
-    }
-    let url = proxy_resolution_url(request_url);
-    let origin = RequestOrigin::parse(&url).ok_or(RouteFailureClass::InvalidDestination)?;
-    if origin.is_loopback() {
-        return Ok(OutboundProxyRoute::Direct);
-    }
-
-    let key = system_proxy_cache_key(&url);
-    let resolved = if let Some(resolved) = cached_system_proxy_decision(&key) {
-        resolved
-    } else {
-        let _lease = system_proxy_resolution_gate(key).acquire_sync(deadline)?;
-        match cached_system_proxy_decision(&key) {
-            Some(resolved) => resolved,
-            None => lookup_system_proxy(key, &url, &origin, &expired)
-                .ok_or_else(proxy_resolution_timeout)?,
-        }
-    };
-    if expired() {
-        return Err(proxy_resolution_timeout());
-    }
-    route_from_system_decision(resolved).map_err(io::Error::from)
-}
-
 /// Resolves one system route within the caller's connection deadline.
 #[doc(hidden)]
 pub async fn resolve_proxy_route_with_deadline(
@@ -159,7 +125,7 @@ pub async fn resolve_proxy_route_with_deadline(
         resolved
     } else {
         let gate = system_proxy_resolution_gate(key);
-        let lease = with_resolution_deadline(deadline, gate.acquire_async()).await?;
+        let lease = with_resolution_deadline(deadline, gate.acquire()).await?;
         check_resolution_deadline(deadline)?;
         if let Some(resolved) = cached_system_proxy_decision(&key) {
             resolved

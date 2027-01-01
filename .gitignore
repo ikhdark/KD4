@@ -6,9 +6,6 @@ node_modules
 # Vendored third-party sources. List a crate here to track every file in it.
 /third_party/*
 !/third_party/transport-forks.txt
-!/third_party/arc-swap/
-!/third_party/async-channel/
-!/third_party/bm25/
 !/third_party/flate2/
 !/third_party/globset/
 !/third_party/h2/
@@ -20,7 +17,6 @@ node_modules
 !/third_party/notify/
 !/third_party/nucleo/
 !/third_party/nucleo-matcher/
-!/third_party/portable-pty/
 !/third_party/referencing/
 !/third_party/reqwest/
 !/third_party/ripgrep/
@@ -43,7 +39,6 @@ node_modules
 !/third_party/v8/rusty_v8_*.sha256
 # Output of standalone builds inside a vendored crate.
 /third_party/*/target/
-/third_party/arc-swap/Cargo.lock
 /third_party/h2/Cargo.lock
 /third_party/referencing/Cargo.lock
 /third_party/sharded-slab/Cargo.lock

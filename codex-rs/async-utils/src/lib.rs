@@ -1,3 +1,6 @@
+mod current_value;
+
+pub use current_value::CurrentValue;
 use std::future::Future;
 use tokio_util::sync::CancellationToken;
 

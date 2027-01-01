@@ -779,27 +779,6 @@ pub(crate) struct ClientRequestMetadata {
     pub client_capabilities: ClientCapabilities,
 }
 
-/// Per-peer totals for nonblocking request cancellation attempts.
-///
-/// These counters are collected even without tracing. They are read independently,
-/// so an attempt concurrent with the snapshot may or may not be included.
-/// A queued notification does not confirm that it was sent or that the peer stopped.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CancellationEnqueueCounts {
-    pub queued: u64,
-    pub control_capacity: u64,
-    pub queue_full: u64,
-    pub transport_closed: u64,
-}
-
-#[derive(Default)]
-struct CancellationEnqueueCounters {
-    queued: AtomicU64,
-    control_capacity: AtomicU64,
-    queue_full: AtomicU64,
-    transport_closed: AtomicU64,
-}
 
 /// An interface to fetch the remote client or server
 ///
@@ -815,7 +794,6 @@ pub struct Peer<R: ServiceRole> {
     response_slots: Arc<Semaphore>,
     send_slots: Arc<Semaphore>,
     control_slots: Arc<Semaphore>,
-    cancellation_enqueue_counts: Arc<CancellationEnqueueCounters>,
     handler_slots: Arc<Semaphore>,
     info: Arc<std::sync::RwLock<Option<Arc<R::PeerInfo>>>>,
     client_request_metadata: Arc<OnceLock<ClientRequestMetadata>>,
@@ -839,7 +817,6 @@ where
             response_slots: self.response_slots.clone(),
             send_slots: self.send_slots.clone(),
             control_slots: self.control_slots.clone(),
-            cancellation_enqueue_counts: self.cancellation_enqueue_counts.clone(),
             handler_slots: self.handler_slots.clone(),
             info: self.info.clone(),
             client_request_metadata: self.client_request_metadata.clone(),
@@ -926,7 +903,6 @@ impl<R: ServiceRole> Peer<R> {
                 response_slots: Arc::new(Semaphore::new(Self::MAX_PENDING_RESPONSES)),
                 send_slots: Arc::new(Semaphore::new(Self::MAX_OUTBOUND_SENDS)),
                 control_slots: Arc::new(Semaphore::new(Self::MAX_CANCELLATION_SENDS)),
-                cancellation_enqueue_counts: Default::default(),
                 handler_slots: Arc::new(Semaphore::new(Self::MAX_HANDLERS)),
                 info: Arc::new(std::sync::RwLock::new(peer_info.map(Arc::new))),
                 client_request_metadata: Default::default(),
@@ -1136,25 +1112,9 @@ impl<R: ServiceRole> Peer<R> {
         }
     }
 
-    /// Snapshot the enqueue outcomes shared by all clones of this peer.
-    pub fn cancellation_enqueue_counts(&self) -> CancellationEnqueueCounts {
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let counters = &self.cancellation_enqueue_counts;
-        CancellationEnqueueCounts {
-            queued: counters.queued.load(Relaxed),
-            control_capacity: counters.control_capacity.load(Relaxed),
-            queue_full: counters.queue_full.load(Relaxed),
-            transport_closed: counters.transport_closed.load(Relaxed),
-        }
-    }
 
     pub(crate) fn try_cancel_request(&self, id: RequestId, reason: Option<String>) {
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let counters = &self.cancellation_enqueue_counts;
         let Ok(send_permit) = self.control_slots.clone().try_acquire_owned() else {
-            counters.control_capacity.fetch_add(1, Relaxed);
             tracing::warn!(%id, disposition = "control_capacity", "MCP cancellation not queued");
             return;
         };
@@ -1174,15 +1134,12 @@ impl<R: ServiceRole> Peer<R> {
             send_permit,
         }) {
             Ok(()) => {
-                counters.queued.fetch_add(1, Relaxed);
                 tracing::debug!(%id, disposition = "queued", "MCP cancellation queued; remote outcome unknown");
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                counters.queue_full.fetch_add(1, Relaxed);
                 tracing::warn!(%id, disposition = "queue_full", "MCP cancellation not queued");
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                counters.transport_closed.fetch_add(1, Relaxed);
                 tracing::warn!(%id, disposition = "transport_closed", "MCP cancellation not queued");
             }
         }

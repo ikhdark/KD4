@@ -167,10 +167,6 @@ pub(super) fn truncate(value: &str) -> String {
     if value.len() <= MAX {
         value.to_string()
     } else {
-        let mut end = MAX;
-        while !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &value[..end])
+        format!("{}...", &value[..value.floor_char_boundary(MAX)])
     }
 }

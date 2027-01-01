@@ -25,7 +25,6 @@ use super::names::Words;
 use super::names::file_key;
 use super::names::keys;
 use super::powershell_module::Module;
-use super::powershell_module::only_defines;
 use super::powershell_module::read as read_script;
 use super::reader::text;
 use super::starts::existing;
@@ -161,8 +160,9 @@ impl Reader<'_> {
     /// The commands of a script file, in the folder that the script was started in.
     fn script(&mut self, argv: &[String], file: &Path, folder: &Path, decides_exit: bool) {
         let source = read_script(file).unwrap_or_default();
-        if only_defines(&source) {
-            return self.modules.push(Module::of(file.to_path_buf(), &source));
+        let module = Module::of(file.to_path_buf(), &source);
+        if module.only_defines() {
+            return self.modules.push(module);
         }
         self.push(argv, folder, decides_exit, only_files(BTreeSet::from([file_key(file)])));
         if self.depth == MAX_DEPTH {

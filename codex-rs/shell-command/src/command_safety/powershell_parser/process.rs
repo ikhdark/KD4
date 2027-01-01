@@ -14,7 +14,7 @@ use super::windows_process;
 use super::windows_process::Child;
 use crate::script_commands::ScriptCommands;
 use crate::script_commands::Statement;
-use crate::shell_detect::resolve_pwsh;
+use crate::shell_detect::installed_pwsh_path;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -99,7 +99,7 @@ pub(super) struct PowershellParserProcess {
 
 impl PowershellParserProcess {
     fn spawn(trusted_executable: PathBuf) -> std::io::Result<Self> {
-        if resolve_pwsh()? != trusted_executable {
+        if installed_pwsh_path()? != trusted_executable {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
                 "PowerShell 7 installation changed before parser startup",

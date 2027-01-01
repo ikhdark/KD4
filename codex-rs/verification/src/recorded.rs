@@ -137,10 +137,7 @@ fn window(value: &Value, selection: &Selection) -> Result<Value, String> {
     if len == 0 || !text.is_char_boundary(selection.offset) {
         return Err("invalid UTF-8 byte offset or zero length".into());
     }
-    let mut end = text.len().min(selection.offset.saturating_add(len));
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(selection.offset.saturating_add(len));
     if end == selection.offset && end != text.len() {
         return Err("length cannot fit the next UTF-8 character".into());
     }

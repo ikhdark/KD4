@@ -1,7 +1,7 @@
 use anyhow::Context;
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
-use axum::http::header::AUTHORIZATION;
+use http::HeaderMap;
+use http::StatusCode;
+use http::header::AUTHORIZATION;
 use clap::Args;
 use clap::ValueEnum;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -458,27 +458,10 @@ const INVALID_TOKEN_SHA256: &str =
     "--ws-token-sha256 must be a 64-character hex SHA-256 digest";
 
 fn sha256_digest_arg(value: &str) -> anyhow::Result<[u8; 32]> {
-    let trimmed = value.trim();
-    if trimmed.len() != 64 {
-        anyhow::bail!(INVALID_TOKEN_SHA256);
-    }
-
     let mut digest = [0u8; 32];
-    for (index, pair) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let high = hex_nibble(pair[0])?;
-        let low = hex_nibble(pair[1])?;
-        digest[index] = (high << 4) | low;
-    }
+    hex::decode_to_slice(value.trim(), &mut digest)
+        .map_err(|_| anyhow::anyhow!(INVALID_TOKEN_SHA256))?;
     Ok(digest)
-}
-
-fn hex_nibble(byte: u8) -> anyhow::Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => anyhow::bail!(INVALID_TOKEN_SHA256),
-    }
 }
 
 fn sha256_digest(input: &[u8]) -> [u8; 32] {

@@ -37,6 +37,7 @@ export type {
   TodoListItem,
   ErrorItem,
 } from "./items";
+export type { McpContentBlock } from "./mcpContent";
 
 export { Thread, TurnRunError } from "./thread";
 export type {

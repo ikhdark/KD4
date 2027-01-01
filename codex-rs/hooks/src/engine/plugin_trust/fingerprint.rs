@@ -146,9 +146,6 @@ fn walk_bundle(
         }
     }
     super::ensure_active(cancelled)?;
-    Ok(hash.map(|hash| format!("sha256:{}", lower_hex(&hash.finalize()))))
+    Ok(hash.map(|hash| format!("sha256:{}", hex::encode(hash.finalize()))))
 }
 
-pub(in crate::engine) fn lower_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}

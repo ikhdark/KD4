@@ -38,7 +38,7 @@ impl DeliveryObservation {
 }
 
 fn digest_key(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// v1 is a digest of the serialized, typed JSON-RPC ID, including string quotes.

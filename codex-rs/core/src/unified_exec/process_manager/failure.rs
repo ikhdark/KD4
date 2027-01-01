@@ -161,7 +161,7 @@ impl UnifiedExecProcessManager {
             buffer.collect_pending_output();
             (output.raw_output, output.output_ranges) =
                 buffer.projected_pending_output(process.output_is_closed());
-            output.collector_complete = buffer.pending_output().map(|report| report.output_is_exact());
+            output.collector_complete = buffer.pending_output().map(crate::unified_exec::head_tail_buffer::HeadTailBuffer::output_is_exact);
             output.stream_ranges = buffer.pending_stream_ranges();
             buffer.acknowledge_pending_output();
             if terminal_completion.is_some()

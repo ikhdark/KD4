@@ -632,7 +632,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 (
                     guard.path.as_path(),
                     guard.expected_sha256.as_ref().map(codex_apply_patch::SourceHashRef::as_str),
-                    guard.endpoint.as_ref().map(|endpoint| endpoint.as_str()),
+                    guard.endpoint.as_ref().map(codex_utils_path_uri::PathUri::as_str),
                     guard.object.as_deref(),
                 )
             }

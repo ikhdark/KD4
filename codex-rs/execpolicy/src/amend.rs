@@ -52,13 +52,6 @@ pub enum AmendError {
     },
 }
 
-impl AmendError {
-    /// True only when the replacement may have been installed already.
-    pub fn publication_may_have_occurred(&self) -> bool {
-        matches!(self, Self::WritePolicyFile { source, .. }
-            if codex_file_system::atomic_write_error_was_published(source))
-    }
-}
 
 /// Note this thread uses advisory file locking and performs blocking I/O, so it should be used with
 /// [`tokio::task::spawn_blocking`] when called from an async context.

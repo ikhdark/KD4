@@ -215,10 +215,7 @@ fn probe_unmatched_paths(
 /// the hex alternative. Hex still handles invalid bytes near the start.
 pub(super) fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, PatchEncoding, usize) {
     let utf8_prefix = |text: &str| {
-        let mut end = text.len().min(max_bytes);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = text.floor_char_boundary(max_bytes);
         (text[..end].to_string(), PatchEncoding::Utf8, end)
     };
     match std::str::from_utf8(patch) {
@@ -234,7 +231,7 @@ pub(super) fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, PatchEnc
             {
                 return utf8_prefix(text);
             }
-            (super::hex(&patch[..hex_bytes]), PatchEncoding::Hex, hex_bytes)
+            (hex::encode(&patch[..hex_bytes]), PatchEncoding::Hex, hex_bytes)
         }
     }
 }

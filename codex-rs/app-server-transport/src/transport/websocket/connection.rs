@@ -322,12 +322,11 @@ static WEBSOCKET_JSON_BYTES: Semaphore = Semaphore::const_new(super::super::INGR
 async fn forward_websocket_rpc(
     text: impl std::ops::Deref<Target = str> + Send + 'static,
     transport_event_tx: &ControlReserveSender<TransportEvent>,
-    writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     disconnect_token: &CancellationToken,
 ) -> bool {
     if text.len() <= WEBSOCKET_INLINE_JSON_BYTES {
-        return forward_prepared_rpc(transport_event_tx, writer, connection_id, prepare_incoming_rpc(&text));
+        return forward_prepared_rpc(transport_event_tx, connection_id, prepare_incoming_rpc(&text));
     }
     let Ok(input_bytes) = u32::try_from(text.len()) else {
         return false;
@@ -358,13 +357,15 @@ async fn forward_websocket_rpc(
             Err(_) => return false,
         },
     };
-    forward_prepared_rpc(transport_event_tx, writer, connection_id, prepared)
+    forward_prepared_rpc(transport_event_tx, connection_id, prepared)
 }
 
 async fn run_websocket_inbound_loop<M, StreamError>(
     websocket_reader: impl futures::stream::Stream<Item = Result<M, StreamError>> + Send + 'static,
     transport_event_tx: ControlReserveSender<TransportEvent>,
-    writer_tx_for_reader: mpsc::Sender<QueuedOutgoingMessage>,
+    // The writer exits when its channel closes, so keep the channel open
+    // until this reader ends.
+    _writer_open: mpsc::Sender<QueuedOutgoingMessage>,
     ping_flush_tx: mpsc::Sender<()>,
     close_tx: oneshot::Sender<()>,
     connection_id: ConnectionId,
@@ -387,7 +388,6 @@ where
                             if !forward_websocket_rpc(
                                 text,
                                 &transport_event_tx,
-                                &writer_tx_for_reader,
                                 connection_id,
                                 &disconnect_token,
                             ).await {

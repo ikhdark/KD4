@@ -142,7 +142,7 @@
             }
             if (fields.length) take(1);
             if (part.field !== undefined) {
-              take(utf8Size(part.field));
+              take(utf8Length(part.field));
               fields.push(part.field);
             } else {
               const marker = omitted(part.reason);
@@ -169,7 +169,7 @@
           const part = node && 'value' in node ? attempt(node.value, id, remaining) :
             {reason: 'unsupported_node'};
           if (part.field !== undefined) {
-            take(utf8Size(part.field));
+            take(utf8Length(part.field));
             rows.push(part.field);
           } else {
             const marker = '{"_codex_evidence":{"complete":false},"value":' +

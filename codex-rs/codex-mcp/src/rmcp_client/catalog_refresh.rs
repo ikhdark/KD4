@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 use async_channel::Receiver;
 use async_channel::Sender;
 use tokio::sync::watch;
@@ -147,8 +147,8 @@ impl CatalogRefresh {
         }
     }
 
-    pub(crate) fn current(&self, catalog: &ArcSwap<NegotiatedCatalog>) -> Option<Arc<NegotiatedCatalog>> {
+    pub(crate) fn current(&self, catalog: &CurrentValue<Arc<NegotiatedCatalog>>) -> Option<Arc<NegotiatedCatalog>> {
         let state = self.generations();
-        state.is_current().then(|| catalog.load_full())
+        state.is_current().then(|| catalog.load())
     }
 }

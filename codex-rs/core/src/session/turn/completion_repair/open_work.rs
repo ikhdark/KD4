@@ -64,6 +64,7 @@ pub(super) async fn notice(session: &Session, plan: &PlanExecutionSnapshot, head
 impl Session {
     /// Shared refusal guidance, including the worker seal. A preview is not
     /// an inventory; only publish recovery after exact thread-owned retention.
+    #[expect(clippy::expect_used, reason = "Both values are built with these shapes, here or by the plan")]
     pub(crate) async fn open_work_repair(&self, plan: &PlanExecutionSnapshot) -> Value {
         let delegations = self
             .observe_plan_delegations(plan.repair_lineage(), &plan.obligations.unresolved)

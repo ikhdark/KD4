@@ -41,7 +41,13 @@ pub fn persist_synced_file(
         )
     };
     if moved == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        // MoveFileExW cannot replace a file that a reader has open, such as a scanner
+        // or a backup. std's rename can. It lacks the write-through of the usual path.
+        std::fs::rename(&cleanup, cache_path)?;
     }
     cleanup.disable_cleanup(true);
     Ok(())

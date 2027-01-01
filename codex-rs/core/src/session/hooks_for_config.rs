@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
+use codex_async_utils::CurrentValue;
 use codex_hooks::HooksConfig;
 
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
@@ -19,7 +19,7 @@ impl DiscoveredHooks {
 
     pub(in crate::session) fn bind_mcp_runtime(
         self,
-        runtime: Arc<ArcSwapOption<McpRuntimeSnapshot>>,
+        runtime: Arc<CurrentValue<Option<Arc<McpRuntimeSnapshot>>>>,
         thread_id: ThreadId,
     ) -> Hooks {
         self.0.with_mcp_executor(Arc::new(CoreHookMcpExecutor { runtime, thread_id }))

@@ -109,10 +109,7 @@ fn bounded_diagnostic_text(value: impl fmt::Display) -> String {
                 self.0.push_str(chunk);
                 return Ok(());
             }
-            let mut boundary = remaining;
-            while !chunk.is_char_boundary(boundary) {
-                boundary -= 1;
-            }
+            let boundary = chunk.floor_char_boundary(remaining);
             self.0.push_str(&chunk[..boundary]);
             Err(fmt::Error)
         }

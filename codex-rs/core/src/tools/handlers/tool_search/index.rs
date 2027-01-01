@@ -5,7 +5,6 @@ use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use bm25::Tokenizer;
 use codex_tools::LoadableToolSpec;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
@@ -17,8 +16,8 @@ use super::normalize_tool_search_query;
 #[derive(Debug, Default)]
 pub(super) struct ToolSearchTokenizer;
 
-impl Tokenizer for ToolSearchTokenizer {
-    fn tokenize(&self, input_text: &str) -> Vec<String> {
+impl ToolSearchTokenizer {
+    pub(super) fn tokenize(&self, input_text: &str) -> Vec<String> {
         input_text.unicode_words().map(str::to_lowercase).collect()
     }
 }

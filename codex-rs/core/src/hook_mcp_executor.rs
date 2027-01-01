@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use arc_swap::ArcSwapOption;
+use codex_async_utils::CurrentValue;
 use codex_hooks::{HookMcpCall, HookMcpExecutor, MAX_MCP_HOOK_OUTPUT_BYTES};
 use codex_protocol::ThreadId;
 use futures::{FutureExt, future::BoxFuture};
@@ -12,7 +12,7 @@ use crate::session::McpRuntimeSnapshot;
 const OUTPUT_COLLECTION_TIMED_OUT: &str = "MCP hook timed out while collecting output";
 
 pub(crate) struct CoreHookMcpExecutor {
-    pub(crate) runtime: Arc<ArcSwapOption<McpRuntimeSnapshot>>,
+    pub(crate) runtime: Arc<CurrentValue<Option<Arc<McpRuntimeSnapshot>>>>,
     pub(crate) thread_id: ThreadId,
 }
 
@@ -21,7 +21,7 @@ impl HookMcpExecutor for CoreHookMcpExecutor {
         async move {
             // Pin one published generation without holding a session/state lock.
             // The manager retains its configured server and per-tool deny filters.
-            let runtime = self.runtime.load_full().context("MCP runtime is unavailable")?;
+            let runtime = self.runtime.load().context("MCP runtime is unavailable")?;
             let result = runtime
                 .manager()
                 .call_tool_with_wall_deadline(

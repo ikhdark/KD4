@@ -144,6 +144,7 @@ pub(super) struct InvocationOccurrence {
 
 impl InvocationOccurrence {
     pub(super) fn new(index: usize, turn: &str, item: &ResponseItem) -> Self {
+        #[expect(clippy::expect_used, reason = "Response items were decoded from JSON")]
         let bytes = serde_json::to_vec(&(index, turn, item)).expect("serializable invocation");
         Self { rollout_item_index: index, sha256: crate::tool_history::sha256(&bytes) }
     }

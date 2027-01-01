@@ -70,6 +70,10 @@ pub(super) fn duration_ms(duration: std::time::Duration) -> u64 {
 }
 
 impl LaunchQueue {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Launches wait in order behind the one that is held back"
+    )]
     pub(super) async fn enter(&self, exec: &ExecContext, cell_id: &CellId) -> tokio::sync::MutexGuard<'_, ()> {
         let head = self.head.lock().await;
         while exec.session.services.code_mode_service.launch_backpressured(cell_id) {

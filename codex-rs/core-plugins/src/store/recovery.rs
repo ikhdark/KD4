@@ -3,7 +3,7 @@ use super::MAX_PLUGIN_INSTALL_METADATA_BYTES;
 use super::PLUGIN_INSTALL_METADATA_FILE;
 use super::PluginInstallMetadata;
 use codex_file_system::resolve_symlink_write_paths;
-use codex_file_system::write_bytes_atomically_with_file_sync;
+use codex_file_system::write_bytes_atomically;
 use codex_plugin::PluginId;
 use codex_plugin::validate_plugin_segment;
 use serde::Deserialize;
@@ -81,7 +81,7 @@ impl TransactionRecovery {
         }
         // Sync the record before any destructive rename. This recovery contract
         // concerns process death, not loss of unsynchronized directory entries.
-        write_bytes_atomically_with_file_sync(&self.path, &bytes)
+        write_bytes_atomically(&self.path, &bytes)
     }
 
     pub(super) fn release(&self, directory: &mut Option<tempfile::TempDir>) {

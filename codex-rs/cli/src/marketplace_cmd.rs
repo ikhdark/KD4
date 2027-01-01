@@ -45,7 +45,7 @@ pub(crate) const CODEX_HOME_UNRESOLVED: &str = "failed to resolve CODEX_HOME";
 #[derive(Debug, Parser)]
 #[command(bin_name = "codex plugin marketplace")]
 pub struct MarketplaceCli {
-    #[clap(flatten)]
+    #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
 
     #[command(subcommand)]

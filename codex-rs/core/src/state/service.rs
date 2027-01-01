@@ -21,8 +21,7 @@ use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::sandboxing::ApprovalStore;
 use crate::unified_exec::UnifiedExecProcessManager;
 use anyhow::Result;
-use arc_swap::ArcSwap;
-use arc_swap::ArcSwapOption;
+use codex_async_utils::CurrentValue;
 use codex_analytics::AnalyticsEventsClient;
 use codex_core_plugins::PluginsManager;
 use codex_extension_api::ExtensionData;
@@ -45,7 +44,7 @@ pub(crate) const MCP_PROJECTION_GATE_OPEN: &str = "MCP projection semaphore is n
 
 pub(crate) struct SessionServices {
     /// The sole atomically published MCP runtime generation.
-    pub(crate) mcp_runtime: Arc<ArcSwapOption<McpRuntimeSnapshot>>,
+    pub(crate) mcp_runtime: Arc<CurrentValue<Option<Arc<McpRuntimeSnapshot>>>>,
     /// Retains unfinished manager cleanup across retired snapshot generations.
     pub(crate) mcp_shutdown_managers: std::sync::Mutex<Vec<Arc<McpConnectionManager>>>,
     /// Aggregate generation for model-visible planning state. Every invalidating
@@ -63,7 +62,7 @@ pub(crate) struct SessionServices {
     pub(crate) plan_store: PlanStore,
     pub(crate) elicitations: ElicitationService,
     pub(crate) analytics_events_client: AnalyticsEventsClient,
-    pub(crate) hooks: ArcSwap<Hooks>,
+    pub(crate) hooks: CurrentValue<Arc<Hooks>>,
     pub(crate) show_raw_agent_reasoning: bool,
     pub(crate) exec_policy: Arc<ExecPolicyManager>,
     pub(crate) auth_manager: Arc<AuthManager>,
@@ -251,7 +250,7 @@ impl SessionServices {
     }
 
     pub(crate) fn latest_mcp_runtime(&self) -> Arc<McpRuntimeSnapshot> {
-        let Some(runtime) = self.mcp_runtime.load_full() else {
+        let Some(runtime) = self.mcp_runtime.load() else {
             unreachable!("MCP runtime must be installed before handling requests");
         };
         runtime
@@ -271,7 +270,7 @@ impl SessionServices {
             .expect(MCP_PROJECTION_GATE_OPEN);
         self.mcp_startup_cancellation_token.lock().await.cancel();
         let mut managers = lock_recovering_poison(&self.mcp_shutdown_managers).clone();
-        if let Some(runtime) = self.mcp_runtime.load_full() {
+        if let Some(runtime) = self.mcp_runtime.load() {
             let latest = runtime.manager_arc();
             if !managers.iter().any(|manager| Arc::ptr_eq(manager, &latest)) {
                 managers.push(latest);

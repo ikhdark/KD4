@@ -6,8 +6,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::io::AsyncBufReadExt;
-
 use crate::history_gap::Failure;
 use crate::history_gap::HistoryGap;
 use crate::history_gap::Reference;
@@ -18,7 +16,8 @@ use crate::wire::is_unwritten_tail;
 
 use super::path;
 
-const COMPRESSED_READER_BATCH_RECORDS: usize = 64;
+const READER_BATCH_RECORDS: usize = 64;
+const READER_BUFFER_BYTES: usize = 64 * 1024;
 const RAW_READER_STEP_BYTES: usize = 256 * 1024;
 const MAX_OPEN_RETRIES: usize = 3;
 const OPEN_ROLLOUT_LINE_READER_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -48,7 +47,7 @@ fn is_retryable_open_error(error: &io::Error) -> bool {
 
 /// Line-oriented rollout reader returned by [`open_rollout_line_reader`].
 pub struct RolloutLineReader {
-    inner: RolloutLineReaderInner,
+    inner: BlockingRolloutLineReader,
     path: PathBuf,
     wire_format: RolloutWireFormat,
     source_revision: Option<crate::diagnostic_revision::Revision>,
@@ -60,15 +59,6 @@ pub struct RolloutLineReader {
     >,
 }
 
-enum RolloutLineReaderInner {
-    Plain {
-        reader: tokio::io::BufReader<tokio::fs::File>,
-        partial: Vec<u8>,
-    },
-    Blocking(BlockingRolloutLineReader),
-}
-
-type RawRecord = (Vec<u8>, bool);
 
 pub(crate) struct Record {
     pub(crate) reference: Option<Reference>,
@@ -90,6 +80,8 @@ struct BlockingRolloutLineReader {
 
 struct BlockingReaderState {
     reader: io::BufReader<Box<dyn io::Read + Send>>,
+    /// Callers that want only the session's header stop within the first, smaller step.
+    step_bytes: usize,
     partial: Vec<u8>,
     ready: VecDeque<(String, bool)>,
     eof: bool,
@@ -100,10 +92,10 @@ impl BlockingReaderState {
     fn read_step(mut self) -> Self {
         use std::io::BufRead;
 
-        let mut budget = RAW_READER_STEP_BYTES;
+        let mut budget = std::mem::replace(&mut self.step_bytes, RAW_READER_STEP_BYTES);
         // Inline records have no format-level size limit. Only one
         // unfinished record can grow across steps; don't prefetch behind it.
-        while budget != 0 && self.ready.len() < COMPRESSED_READER_BATCH_RECORDS {
+        while budget != 0 && self.ready.len() < READER_BATCH_RECORDS {
             let buf = match self.reader.fill_buf() {
                 Ok([]) => {
                     self.eof = true;
@@ -122,7 +114,7 @@ impl BlockingReaderState {
                     break;
                 }
             };
-            let newline = buf.iter().position(|&byte| byte == b'\n');
+            let newline = memchr::memchr(b'\n', buf);
             let count = newline.map_or(buf.len(), |index| index + 1);
             self.partial.extend_from_slice(&buf[..count]);
             self.reader.consume(count);
@@ -183,38 +175,6 @@ impl Drop for BlockingRolloutLineReader {
         if let Some(pending) = &self.pending {
             // A queued step need not run; an active step finishes its byte slice.
             pending.abort();
-        }
-    }
-}
-
-async fn next_plain_raw_record(
-    reader: &mut tokio::io::BufReader<tokio::fs::File>,
-    partial: &mut Vec<u8>,
-) -> io::Result<Option<RawRecord>> {
-    let mut budget = RAW_READER_STEP_BYTES;
-    loop {
-        let buf = match reader.fill_buf().await {
-            Ok(buf) => buf,
-            Err(error) => {
-                *partial = Vec::new();
-                return Err(error);
-            }
-        };
-        if buf.is_empty() {
-            return Ok((!partial.is_empty()).then(|| (std::mem::take(partial), false)));
-        }
-        let buf = &buf[..buf.len().min(budget)];
-        let newline = buf.iter().position(|&byte| byte == b'\n');
-        let count = newline.map_or(buf.len(), |index| index + 1);
-        partial.extend_from_slice(&buf[..count]);
-        reader.consume(count);
-        if newline.is_some() {
-            return Ok(Some((std::mem::take(partial), true)));
-        }
-        budget -= count;
-        if budget == 0 {
-            tokio::task::yield_now().await;
-            budget = RAW_READER_STEP_BYTES;
         }
     }
 }
@@ -285,13 +245,7 @@ impl RolloutLineReader {
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
         ordinal: Option<usize>,
     ) -> io::Result<Option<Record>> {
-        let line = match &mut self.inner {
-            RolloutLineReaderInner::Plain { reader, partial } => next_plain_raw_record(reader, partial)
-                .await
-                .map(|line| line.map(|(line, terminated)| (decode_rollout_line(line), terminated))),
-            RolloutLineReaderInner::Blocking(reader) => reader.next_line().await,
-        }?;
-        let Some((line, terminated)) = line else {
+        let Some((line, terminated)) = self.inner.next_line().await? else {
             return Ok(None);
         };
         if !terminated && is_unwritten_tail(&line) {
@@ -416,31 +370,9 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
         .await?
         .unwrap_or_else(|| path.to_path_buf());
     let source_path = path.clone();
-    let inner = if path::is_compressed_rollout_path(path.as_path()) {
-        let reader = tokio::task::spawn_blocking(move || {
-            let input = File::open(path.as_path())?;
-            let decoder = zstd::stream::read::Decoder::new(input)?;
-            Ok::<_, io::Error>(io::BufReader::new(Box::new(decoder) as Box<dyn Read + Send>))
-        })
+    let input = tokio::task::spawn_blocking(move || scan_input(&path, File::open(&path)?))
         .await
         .map_err(io::Error::other)??;
-        RolloutLineReaderInner::Blocking(BlockingRolloutLineReader {
-            state: std::sync::Mutex::new(Some(BlockingReaderState {
-                reader,
-                partial: Vec::new(),
-                ready: Default::default(),
-                eof: false,
-                error: None,
-            })),
-            pending: None,
-        })
-    } else {
-        let file = tokio::fs::File::open(path).await?;
-        RolloutLineReaderInner::Plain {
-            reader: tokio::io::BufReader::new(file),
-            partial: Vec::new(),
-        }
-    };
     Ok(RolloutLineReader {
         path: source_path,
         wire_format: Default::default(),
@@ -449,6 +381,16 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
         exclude_context_replay: false,
         enroll_payloads: false,
         payload_versions: None,
-        inner,
+        inner: BlockingRolloutLineReader {
+            state: std::sync::Mutex::new(Some(BlockingReaderState {
+                reader: io::BufReader::with_capacity(READER_BUFFER_BYTES, input),
+                step_bytes: READER_BUFFER_BYTES,
+                partial: Vec::new(),
+                ready: Default::default(),
+                eof: false,
+                error: None,
+            })),
+            pending: None,
+        },
     })
 }

@@ -375,6 +375,10 @@ impl InputQueue {
     }
 
     /// Cancellation also owns detached turns. Never use this for input admission.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "The fence must cover the turn, the recovered inputs and its queue at one moment"
+    )]
     pub(super) async fn stop_steering(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
@@ -401,7 +405,7 @@ impl InputQueue {
         })) {
             if let TurnInput::UserInput { identity, start_fence: Some(fence), .. } = item
                 && fence.turn_id == sub_id
-                && identity.accepted_receipt().is_none_or(|receipt| receipt.is_steer())
+                && identity.accepted_receipt().is_none_or(super::input_receipts::AcceptedInputReceipt::is_steer)
             {
                 fence.cancellation.cancel();
             }

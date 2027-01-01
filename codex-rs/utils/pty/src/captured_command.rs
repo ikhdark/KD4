@@ -7,7 +7,7 @@ use std::io;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use winapi::um::winbase::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::WINDOWS_CREATE_SUSPENDED;
 

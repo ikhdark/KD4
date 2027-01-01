@@ -4,7 +4,7 @@ use super::auth::recover_remote_control_auth;
 use super::diagnostic_remote_control_url;
 use super::enroll::format_headers;
 use super::protocol::normalize_remote_control_base_url;
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use codex_app_server_protocol_types::RemoteControlClient;
 use codex_app_server_protocol_types::RemoteControlClientsListOrder;
 use codex_app_server_protocol_types::RemoteControlClientsListParams;
@@ -64,7 +64,7 @@ enum ClientManagementRequest<'a> {
 
 struct ClientManagementResponse {
     account_id: String,
-    status: axum::http::StatusCode,
+    status: http::StatusCode,
     headers: HeaderMap,
     body: Vec<u8>,
     retry_at: Option<OffsetDateTime>,
@@ -293,7 +293,7 @@ async fn send_client_management_request_once(
 }
 
 fn ensure_success_response(
-    status: axum::http::StatusCode,
+    status: http::StatusCode,
     headers: &HeaderMap,
     url: &Url,
     body_len: usize,

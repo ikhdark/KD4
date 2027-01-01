@@ -107,7 +107,7 @@ fn bounded_receipt_projection_with_proof_limit(
         },
         "criterion_source_inspection_references": inspection_refs,
         "evidence_scope": WORKER_REPORTED,
-        "report_reads": receipt.report_reads.as_ref().map(|reads| reads.counts()),
+        "report_reads": receipt.report_reads.as_ref().map(codex_agent_task_store::ReportReads::counts),
         "omitted_item_counts": {
             "changed_paths": omitted_changed_paths,
             "proof_references": omitted_proof_references,
@@ -154,10 +154,7 @@ fn bounded_prose_to(value: Option<&str>, limit: usize) -> Option<String> {
     if value.len() <= limit {
         return Some(value.to_string());
     }
-    let mut end = limit.saturating_sub(3);
-    while !value.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
+    let end = value.floor_char_boundary(limit.saturating_sub(3));
     Some(format!("{}...", &value[..end]))
 }
 

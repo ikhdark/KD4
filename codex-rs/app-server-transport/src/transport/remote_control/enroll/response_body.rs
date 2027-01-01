@@ -3,8 +3,8 @@
 use std::io::ErrorKind;
 use std::io;
 
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
+use http::HeaderMap;
+use http::StatusCode;
 
 const REMOTE_CONTROL_RESPONSE_BODY_MAX_BYTES: usize = 4096;
 

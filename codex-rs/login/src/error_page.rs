@@ -1,13 +1,8 @@
 //! User-facing OAuth callback failures and their escaped HTML representation.
 
 use crate::auth::error::OAuthErrorCode;
-use codex_utils_template::Template;
-use std::sync::LazyLock;
 
-static LOGIN_ERROR_PAGE_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
-    Template::parse(include_str!("assets/error.html"))
-        .unwrap_or_else(|err| panic!("login error page template must parse: {err}"))
-});
+const ERROR_PAGE: &str = include_str!("assets/error.html");
 
 /// Returns true when the OAuth callback represents a missing Codex entitlement.
 fn is_missing_codex_entitlement_error(error_code: &str, error_description: Option<&str>) -> bool {
@@ -67,16 +62,31 @@ pub(crate) fn render_login_error_page(
                     .to_string(),
             )
         };
-    LOGIN_ERROR_PAGE_TEMPLATE
-        .render([
-            ("error_title", html_escape(&title)),
-            ("error_message", html_escape(&display_message)),
-            ("error_code", html_escape(code)),
-            ("error_description", html_escape(&display_description)),
-            ("error_help", html_escape(&help_text)),
-        ])
-        .unwrap_or_else(|err| panic!("login error page template must render: {err}"))
-        .into_bytes()
+    fill_error_page([
+        ("{{error_title}}", &title),
+        ("{{error_message}}", &display_message),
+        ("{{error_code}}", code),
+        ("{{error_description}}", &display_description),
+        ("{{error_help}}", &help_text),
+    ])
+    .into_bytes()
+}
+
+/// Takes the markers in page order and passes over the page once, so a marker inside a
+/// provider's message stays text.
+fn fill_error_page(values: [(&str, &str); 5]) -> String {
+    let mut page = String::with_capacity(ERROR_PAGE.len());
+    let mut rest = ERROR_PAGE;
+    for (marker, value) in values {
+        let Some((before, after)) = rest.split_once(marker) else {
+            unreachable!("the embedded login error page has no {marker}");
+        };
+        page.push_str(before);
+        page.push_str(&html_escape(value));
+        rest = after;
+    }
+    page.push_str(rest);
+    page
 }
 
 /// Escapes error strings before inserting them into HTML.

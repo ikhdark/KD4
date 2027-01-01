@@ -216,7 +216,7 @@ impl UnifiedExecProcessManager {
             {
                 buffer.collect_pending_output();
                 (response.raw_output, response.output_ranges) = buffer.projected_pending_output(true);
-                response.collector_complete = buffer.pending_output().map(|report| report.output_is_exact());
+                response.collector_complete = buffer.pending_output().map(HeadTailBuffer::output_is_exact);
                 response.stream_ranges = buffer.pending_stream_ranges();
                 response.original_token_count =
                     Some(approx_token_count(&String::from_utf8_lossy(&response.raw_output)));
@@ -318,7 +318,7 @@ impl UnifiedExecProcessManager {
             process_output: Some(snapshot), error: process.failure_message(),
             original_token_count: Some(approx_token_count(&String::from_utf8_lossy(&raw_output))),
             raw_output, output_ranges, stream_ranges,
-            collector_complete: buffer.pending_output().map(|report| report.output_is_exact()),
+            collector_complete: buffer.pending_output().map(HeadTailBuffer::output_is_exact),
             session_capabilities: process.shutdown_status().map(|_| process.session_capabilities(entry.tty)),
             search_scope: entry.search_scope.clone(),
             raw_output_artifact: artifact,

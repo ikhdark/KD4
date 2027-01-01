@@ -8,6 +8,7 @@
   const isArray = Array.isArray;
   const charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
   const NativeError = Error;
+  const isNativeError = Error.isError;
   const displayReplacer = (_key, item) =>
     typeof item === 'bigint' ? {$bigint: item.toString()} : item;
   const toBigInt = BigInt;

@@ -42,7 +42,7 @@ pub async fn list_connector_directory(
     let http_clients = create_client_pool();
     let chatgpt_base_url = config.chatgpt_base_url.clone();
     let cache_context = connector_directory_cache_context(config, &auth);
-    let connectors = codex_connectors::list_connector_directory_with_budget(
+    let connectors = codex_connectors::list_connector_directory(
         cache_context,
         move |path, mut budget| {
             let auth = auth.clone();

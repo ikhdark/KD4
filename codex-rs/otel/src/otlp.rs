@@ -4,16 +4,19 @@ mod grpc_channel;
 
 use crate::config::OtelHttpProtocol;
 use crate::config::OtelTlsConfig;
-use codex_http_client::BlockingHttpClient;
-use codex_http_client::BlockingHttpClientBuilder;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::RouteAwareClientPool;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use http::HeaderMap;
 use http::StatusCode;
+use http::Uri;
+use http::header::AUTHORIZATION;
 use http::header::HeaderName;
 use http::header::HeaderValue;
+use opentelemetry::context::FutureExt;
 use opentelemetry_http::Bytes;
 use opentelemetry_http::HttpClient as OtelHttpClient;
 use opentelemetry_http::HttpError as OtelHttpError;
@@ -25,7 +28,6 @@ use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT;
 use opentelemetry_otlp::Protocol;
 use std::env;
 use std::error::Error;
-use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -34,6 +36,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::runtime::Handle;
+use url::Url;
 pub(crate) use grpc_channel::build_grpc_channel;
 
 const INCOMPLETE_CLIENT_IDENTITY: &str = "client_certificate and client_private_key must both be provided for mTLS";
@@ -55,71 +59,13 @@ pub(crate) fn build_header_map(
     Ok(header_map)
 }
 
-/// Build a blocking HTTP client with TLS configuration for OTLP HTTP exporters.
-///
-/// We use the shared blocking facade because OTEL exporters run on dedicated
-/// OS threads that are not necessarily backed by tokio.
+/// Builds the HTTP client that carries every OTLP/HTTP signal on the current Tokio runtime.
 pub(crate) fn build_http_client(
-    tls: &OtelTlsConfig,
-    timeout_var: &str,
-) -> Result<OtlpBlockingHttpClient, Box<dyn Error>> {
-    if current_tokio_runtime_is_multi_thread() {
-        tokio::task::block_in_place(|| build_http_client_inner(tls, timeout_var))
-    } else if tokio::runtime::Handle::try_current().is_ok() {
-        let tls = tls.clone();
-        let timeout_var = timeout_var.to_string();
-        std::thread::spawn(move || {
-            build_http_client_inner(&tls, &timeout_var).map_err(|err| err.to_string())
-        })
-        .join()
-        .map_err(|_| config_error("failed to join OTLP blocking HTTP client builder thread"))?
-        .map_err(config_error)
-    } else {
-        build_http_client_inner(tls, timeout_var)
-    }
-}
-
-pub(crate) fn current_tokio_runtime_is_multi_thread() -> bool {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread,
-        Err(_) => false,
-    }
-}
-
-fn build_http_client_inner(
-    tls: &OtelTlsConfig,
-    timeout_var: &str,
-) -> Result<OtlpBlockingHttpClient, Box<dyn Error>> {
-    let timeout = resolve_otlp_timeout(timeout_var);
-    let mut builder = BlockingHttpClientBuilder::new().timeout(timeout);
-    let HttpTlsMaterial {
-        ca_certificate,
-        client_identity,
-    } = load_http_tls_material(tls)?;
-
-    if let Some(PemMaterial { bytes, location }) = ca_certificate {
-        builder = builder.tls_certs_only_pem(&bytes).map_err(|error| certificate_invalid(&location, error))?;
-    }
-    if let Some(ClientIdentityPem {
-        bytes,
-        certificate_location,
-        key_location,
-    }) = client_identity
-    {
-        builder = builder.identity_pem(&bytes).map_err(|error| client_identity_invalid(&certificate_location, &key_location, error))?;
-        builder = builder.https_only(true);
-    }
-
-    builder
-        .build(ClientRouteClass::Other)
-        .map(|client| OtlpBlockingHttpClient(client, timeout))
-        .map_err(|error| Box::new(error) as Box<dyn Error>)
-}
-
-pub(crate) fn build_async_http_client(
     tls: Option<&OtelTlsConfig>,
     timeout_var: &str,
-) -> Result<OtlpAsyncHttpClient, Box<dyn Error>> {
+) -> Result<OtlpHttpClient, Box<dyn Error>> {
+    let runtime = Handle::try_current()
+        .map_err(|_| config_error("OTLP HTTP exporter requires an active Tokio runtime"))?;
     let mut builder = HttpClientBuilder::new().timeout(resolve_otlp_timeout(timeout_var));
 
     if let Some(tls) = tls {
@@ -142,16 +88,17 @@ pub(crate) fn build_async_http_client(
     }
 
     builder.clone().validate_transport_configuration()?;
-    Ok(OtlpAsyncHttpClient(RouteAwareClientPool::with_builder(
-        ClientRouteClass::Other,
-        builder,
-    )))
+    Ok(OtlpHttpClient {
+        pool: RouteAwareClientPool::with_builder(ClientRouteClass::Other, builder),
+        runtime,
+    })
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OtlpAsyncHttpClient(RouteAwareClientPool);
-
-pub(crate) struct OtlpBlockingHttpClient(BlockingHttpClient, Duration);
+pub(crate) struct OtlpHttpClient {
+    pool: RouteAwareClientPool,
+    runtime: Handle,
+}
 
 const MAX_OTLP_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -224,13 +171,54 @@ fn scope_http_export_headers(mut headers: HeaderMap) -> HeaderMap {
     headers
 }
 
-impl fmt::Debug for OtlpBlockingHttpClient {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("OtlpBlockingHttpClient")
+/// Moves credentials from the endpoint URL into a Basic header, which the HTTP client requires.
+fn split_url_credentials(uri: &Uri) -> Result<(String, Option<HeaderValue>), OtelHttpError> {
+    let mut url = Url::parse(&uri.to_string())?;
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok((uri.to_string(), None));
     }
+    let mut credentials = urlencoding::decode_binary(url.username().as_bytes()).into_owned();
+    credentials.push(b':');
+    credentials.extend_from_slice(&urlencoding::decode_binary(
+        url.password().unwrap_or_default().as_bytes(),
+    ));
+    let authorization = HeaderValue::from_str(&format!("Basic {}", STANDARD.encode(credentials)))?;
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Ok((url.into(), Some(authorization)))
 }
 
-impl OtelHttpClient for OtlpAsyncHttpClient {
+async fn send_request(
+    pool: RouteAwareClientPool,
+    request: Request<Bytes>,
+) -> Result<Response<Bytes>, OtelHttpError> {
+    let (mut parts, body) = request.into_parts();
+    let (url, url_authorization) = split_url_credentials(&parts.uri)?;
+    if let Some(authorization) = url_authorization {
+        // A configured header wins over the URL.
+        parts.headers.entry(AUTHORIZATION).or_insert(authorization);
+    }
+    let mut response = pool
+        .request(parts.method, url)
+        .headers(scope_http_export_headers(parts.headers))
+        .body(body)
+        .send()
+        .await
+        .map_err(codex_http_client::RouteAwareRequestError::without_url)?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| incomplete_http_response_body(status, IncompleteBody::Read, error))?
+    {
+        append_response_chunk(status, &mut body, &chunk)?;
+    }
+    complete_http_response(status, headers, body)
+}
+
+impl OtelHttpClient for OtlpHttpClient {
     fn send_bytes<'life0, 'async_trait>(
         &'life0 self,
         request: Request<Bytes>,
@@ -240,62 +228,10 @@ impl OtelHttpClient for OtlpAsyncHttpClient {
         'life0: 'async_trait,
     {
         Box::pin(async move {
-            let (parts, body) = request.into_parts();
-            let mut response = self
-                .0
-                .request(parts.method, parts.uri.to_string())
-                .headers(scope_http_export_headers(parts.headers))
-                .body(body)
-                .send()
-                .await
-                .map_err(codex_http_client::RouteAwareRequestError::without_url)?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|error| incomplete_http_response_body(status, IncompleteBody::Read, error))?
-            {
-                append_response_chunk(status, &mut body, &chunk)?;
-            }
-            complete_http_response(status, headers, body)
-        })
-    }
-}
-
-impl OtelHttpClient for OtlpBlockingHttpClient {
-    fn send_bytes<'life0, 'async_trait>(
-        &'life0 self,
-        request: Request<Bytes>,
-    ) -> Pin<Box<dyn Future<Output = Result<Response<Bytes>, OtelHttpError>> + Send + 'async_trait>>
-    where
-        Self: 'async_trait,
-        'life0: 'async_trait,
-    {
-        Box::pin(async move {
-            let (parts, body) = request.into_parts();
-            let mut response = self
-                .0
-                .request(parts.method, parts.uri.to_string())
-                // Preserve one async-body deadline across repeated blocking reads.
-                .timeout(self.1)
-                .headers(scope_http_export_headers(parts.headers))
-                .body_bytes(body)
-                .send()?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            let mut body = Vec::new();
-            let mut buffer = [0; 8192];
-            loop {
-                let count = std::io::Read::read(&mut response, &mut buffer)
-                    .map_err(|error| incomplete_http_response_body(status, IncompleteBody::Read, error))?;
-                if count == 0 {
-                    break;
-                }
-                append_response_chunk(status, &mut body, &buffer[..count])?;
-            }
-            complete_http_response(status, headers, body)
+            // The SDK polls exports on its own threads, which have no Tokio reactor. Keep its
+            // context, which suppresses telemetry about the export itself.
+            let request = send_request(self.pool.clone(), request).with_current_context();
+            self.runtime.spawn(request).await?
         })
     }
 }

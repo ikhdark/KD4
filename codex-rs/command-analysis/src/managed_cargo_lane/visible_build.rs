@@ -26,8 +26,8 @@ fn potential_build(argv: &[String]) -> bool {
 
 /// What can be seen of the commands in a shell line whose effective state is not proved, in
 /// that shell's own dialect. `None` if the line cannot be split at all. CMD owns the complete
-/// tail after /c or /k, not each launch argument separately; Cargo's program and subcommand can
-/// span those arguments. The AST of a POSIX script sees through prefix assignments and command
+/// tail after its script switch, not each launch argument separately; Cargo's program and subcommand
+/// can span those arguments. The AST of a POSIX script sees through prefix assignments and command
 /// substitutions, and the word scan covers what it cannot recover.
 pub(super) fn possible_commands(command: &[String], shell: CommandSyntax) -> Option<Vec<Vec<String>>> {
     let args = command.get(1..).unwrap_or(&[]);

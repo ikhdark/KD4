@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used)]
-
 // This file is copied from https://github.com/wezterm/wezterm (MIT license).
 // Copyright (c) 2018-Present Wez Furlong
 // Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -21,45 +19,38 @@
 // Local modifications:
 // - Place spawned processes in a Job Object so kill operations terminate the
 //   full process tree, while normal root exit preserves background descendants.
+// - Hold concrete types instead of portable-pty's traits.
 
 use anyhow::Context as _;
-use filedescriptor::OwnedHandle;
-use portable_pty::Child;
-use portable_pty::ChildKiller;
-use portable_pty::ExitStatus;
 use std::io::Error as IoError;
 use std::io::Result as IoResult;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::OwnedHandle;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
-use winapi::shared::minwindef::BOOL;
-use winapi::shared::minwindef::DWORD;
-use winapi::shared::minwindef::FARPROC;
-use winapi::shared::minwindef::PFILETIME;
-use winapi::um::libloaderapi::GetModuleHandleW;
-use winapi::um::libloaderapi::GetProcAddress;
-use winapi::um::processthreadsapi::*;
-use winapi::um::synchapi::WaitForSingleObject;
-use winapi::um::winbase::INFINITE;
-use winapi::um::winnt::HANDLE;
-use winapi::um::winnt::PTP_CALLBACK_ENVIRON;
-use winapi::um::winnt::PTP_CALLBACK_INSTANCE;
-use winapi::um::winnt::PTP_WAIT;
-use winapi::um::winnt::PTP_WAIT_CALLBACK;
-use winapi::um::winnt::PVOID;
-use winapi::um::winnt::TP_WAIT;
-use winapi::um::winnt::TP_WAIT_RESULT;
+use windows_sys::Win32::Foundation::WAIT_FAILED;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use windows_sys::Win32::System::Threading::CloseThreadpoolWait;
+use windows_sys::Win32::System::Threading::CreateThreadpoolWait;
+use windows_sys::Win32::System::Threading::DisassociateCurrentThreadFromCallback;
+use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+use windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE;
+use windows_sys::Win32::System::Threading::PTP_WAIT;
+use windows_sys::Win32::System::Threading::SetThreadpoolWait;
+use windows_sys::Win32::System::Threading::TerminateProcess;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::WaitForThreadpoolWaitCallbacks;
 
 /// Follows the name of the launcher that refuses a batch file.
 pub(crate) const BATCH_ARGV_REFUSED: &str = "cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script";
 const PROCESS_HANDLE_POISONED: &str = "process handle lock poisoned";
-
-const WAIT_OBJECT_0_RESULT: DWORD = 0;
-const WAIT_FAILED_RESULT: DWORD = u32::MAX;
 
 pub(crate) mod conpty;
 mod job;
@@ -68,7 +59,6 @@ mod process_details;
 mod procthreadattr;
 mod pseudo_console;
 
-pub use conpty::ConPtySystem;
 pub use job::JobCustodyDiagnostic;
 pub use job::JobCustodyPhase;
 pub use job::JobObject;
@@ -76,47 +66,35 @@ pub use job::set_job_custody_sink;
 pub use job_programs::JobPrograms;
 pub use job_programs::StartedProgram;
 pub use process_details::ProcessDetails;
-pub use pseudo_console::PsuedoCon;
+pub(crate) use pseudo_console::PreparedConPtyCommand;
 
 pub(crate) fn is_batch_extension(extension: &std::ffi::OsStr) -> bool {
     extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
 }
 
+/// An export whose real signature only its user knows.
+pub(crate) type NativeExport = unsafe extern "system" fn() -> isize;
+
 // Kernel32 and ntdll are process-lifetime modules. Resolve exports from the
 // loaded system modules without performing a DLL search or loading a library.
-pub(crate) fn system_export(module: &str, name: &'static std::ffi::CStr) -> Option<FARPROC> {
+pub(crate) fn system_export(module: &str, name: &'static std::ffi::CStr) -> Option<NativeExport> {
     let wide: Vec<u16> = module.encode_utf16().chain(Some(0)).collect();
     // SAFETY: wide is NUL-terminated and name is a C string.
     let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
     if module.is_null() {
         return None;
     }
-    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
-    (!address.is_null()).then_some(address)
+    unsafe { GetProcAddress(module, name.as_ptr().cast()) }
 }
 
-// These kernel32 declarations mirror winapi's optional threadpoolapiset
-// module. Unlike a dedicated waiter thread they use the Windows shared pool.
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateThreadpoolWait(
-        callback: PTP_WAIT_CALLBACK,
-        context: PVOID,
-        environment: PTP_CALLBACK_ENVIRON,
-    ) -> PTP_WAIT;
-    fn SetThreadpoolWait(wait: PTP_WAIT, handle: HANDLE, timeout: PFILETIME);
-    fn WaitForThreadpoolWaitCallbacks(wait: PTP_WAIT, cancel_pending: BOOL);
-    fn CloseThreadpoolWait(wait: PTP_WAIT);
-    fn DisassociateCurrentThreadFromCallback(instance: PTP_CALLBACK_INSTANCE);
-}
+type WaitContext = Option<tokio::sync::oneshot::Sender<u32>>;
 
-type WaitContext = Option<tokio::sync::oneshot::Sender<DWORD>>;
-
+/// Uses the shared thread pool of Windows, unlike a dedicated waiter thread.
 #[derive(Debug)]
 struct RegisteredProcessWait {
-    wait: NonNull<TP_WAIT>,
+    wait: PTP_WAIT,
     context: NonNull<WaitContext>,
-    receiver: tokio::sync::oneshot::Receiver<DWORD>,
+    receiver: tokio::sync::oneshot::Receiver<u32>,
     _process: Arc<Mutex<OwnedHandle>>,
 }
 
@@ -140,19 +118,19 @@ impl RegisteredProcessWait {
             CreateThreadpoolWait(
                 Some(process_wait_callback),
                 context.as_ptr().cast(),
-                std::ptr::null_mut(),
+                std::ptr::null(),
             )
         };
-        let Some(wait) = NonNull::new(wait) else {
+        if wait == 0 {
             let error = IoError::last_os_error();
             // SAFETY: Registration failed without arming a callback.
             drop(unsafe { Box::from_raw(context.as_ptr()) });
             return Err(error);
-        };
+        }
         // SAFETY: The process handle cannot be replaced, and the resulting
         // wait keeps it live until cancellation or callback completion.
         // A null timeout waits indefinitely without occupying a dedicated thread.
-        unsafe { SetThreadpoolWait(wait.as_ptr(), handle.cast(), std::ptr::null_mut()) };
+        unsafe { SetThreadpoolWait(wait, handle, std::ptr::null()) };
         Ok(Self {
             wait,
             context,
@@ -168,9 +146,9 @@ impl Drop for RegisteredProcessWait {
         // callbacks and wait for any active callback to stop using its context
         // before closing the registration and freeing the context/process.
         unsafe {
-            SetThreadpoolWait(self.wait.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut());
-            WaitForThreadpoolWaitCallbacks(self.wait.as_ptr(), 1);
-            CloseThreadpoolWait(self.wait.as_ptr());
+            SetThreadpoolWait(self.wait, std::ptr::null_mut(), std::ptr::null());
+            WaitForThreadpoolWaitCallbacks(self.wait, 1);
+            CloseThreadpoolWait(self.wait);
             drop(Box::from_raw(self.context.as_ptr()));
         }
     }
@@ -178,9 +156,9 @@ impl Drop for RegisteredProcessWait {
 
 unsafe extern "system" fn process_wait_callback(
     instance: PTP_CALLBACK_INSTANCE,
-    context: PVOID,
+    context: *mut std::ffi::c_void,
     _wait: PTP_WAIT,
-    result: TP_WAIT_RESULT,
+    result: u32,
 ) {
     // SAFETY: The wait is armed once and remains owned until this callback
     // stops accessing its context. After taking the sender, no borrowed data
@@ -194,17 +172,13 @@ unsafe extern "system" fn process_wait_callback(
 }
 
 #[derive(Debug)]
-pub struct WinChild {
+pub(crate) struct WinChild {
     proc: Arc<Mutex<OwnedHandle>>,
     job: Arc<JobObject>,
     waiter: Option<RegisteredProcessWait>,
 }
 
 impl WinChild {
-    pub(crate) fn job(&self) -> Arc<JobObject> {
-        Arc::clone(&self.job)
-    }
-
     pub(crate) fn new(proc: OwnedHandle, job: Arc<JobObject>) -> Self {
         Self {
             proc: Arc::new(Mutex::new(proc)),
@@ -213,8 +187,8 @@ impl WinChild {
         }
     }
 
-    fn is_complete(&mut self) -> IoResult<Option<ExitStatus>> {
-        let mut status: DWORD = 0;
+    pub(crate) fn try_wait(&mut self) -> IoResult<Option<u32>> {
+        let mut status = 0;
         let proc = self
             .proc
             .lock()
@@ -222,27 +196,35 @@ impl WinChild {
         // A terminating process can publish its exit code before its handle is
         // signaled. Only the native wait proves that the process has exited.
         // SAFETY: the mutex guard keeps the process handle live throughout this zero-duration wait.
-        match unsafe { WaitForSingleObject(proc.as_raw_handle() as _, 0) } {
-            winapi::shared::winerror::WAIT_TIMEOUT => return Ok(None),
-            WAIT_FAILED_RESULT => return Err(IoError::last_os_error()),
-            WAIT_OBJECT_0_RESULT => {}
+        match unsafe { WaitForSingleObject(proc.as_raw_handle(), 0) } {
+            WAIT_TIMEOUT => return Ok(None),
+            WAIT_FAILED => return Err(IoError::last_os_error()),
+            WAIT_OBJECT_0 => {}
             result => {
                 return Err(IoError::other(crate::process_group::unexpected_wait_result(result)));
             }
         }
-        // SAFETY: proc owns a live process handle and status is writable DWORD storage for the
+        // SAFETY: proc owns a live process handle and status is writable u32 storage for the
         // exit-code output.
-        let res = unsafe { GetExitCodeProcess(proc.as_raw_handle() as _, &mut status) };
+        let res = unsafe { GetExitCodeProcess(proc.as_raw_handle(), &mut status) };
         if res == 0 {
             return Err(IoError::last_os_error());
         }
         drop(proc);
         self.preserve_descendants();
-        Ok(Some(ExitStatus::with_exit_code(status)))
+        Ok(Some(status))
     }
 
-    fn do_kill(&mut self) -> IoResult<()> {
-        terminate_job_or_process(&self.job, self.proc.as_ref())
+    pub(crate) fn killer(&self) -> WinChildKiller {
+        WinChildKiller {
+            job: Arc::clone(&self.job),
+            proc: Arc::clone(&self.proc),
+        }
+    }
+
+    /// Ends the root alone. The job may still hold descendants.
+    pub(crate) fn terminate_root(&self) -> IoResult<()> {
+        terminate_locked_process(&self.proc)
     }
 
     fn preserve_descendants(&self) {
@@ -252,34 +234,23 @@ impl WinChild {
     }
 }
 
-impl ChildKiller for WinChild {
-    fn kill(&mut self) -> IoResult<()> {
-        self.do_kill()
-    }
-
-    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(WinChildKiller {
-            job: Arc::clone(&self.job),
-            proc: Arc::clone(&self.proc),
-        })
-    }
-}
-
 #[derive(Debug)]
-pub struct WinChildKiller {
+pub(crate) struct WinChildKiller {
     job: Arc<JobObject>,
     proc: Arc<Mutex<OwnedHandle>>,
 }
 
-impl ChildKiller for WinChildKiller {
-    fn kill(&mut self) -> IoResult<()> {
-        terminate_job_or_process(&self.job, self.proc.as_ref())
+impl WinChildKiller {
+    pub(crate) fn job(&self) -> &Arc<JobObject> {
+        &self.job
     }
 
-    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(WinChildKiller {
-            job: Arc::clone(&self.job),
-            proc: Arc::clone(&self.proc),
+    pub(crate) fn kill(&self) -> IoResult<()> {
+        self.job.terminate().map_err(|job_err| {
+            log::warn!(
+                "ConPTY failed to terminate process tree; terminating root process: {job_err}"
+            );
+            root_fallback_error("ConPTY", job_err, terminate_locked_process(&self.proc))
         })
     }
 }
@@ -287,7 +258,7 @@ impl ChildKiller for WinChildKiller {
 pub(crate) fn terminate_process(process: &impl AsRawHandle) -> IoResult<()> {
     // SAFETY: both callers retain the owned handle (or its mutex guard)
     // until TerminateProcess returns.
-    let terminated = unsafe { TerminateProcess(process.as_raw_handle() as _, 1) };
+    let terminated = unsafe { TerminateProcess(process.as_raw_handle(), 1) };
     if terminated == 0 {
         Err(IoError::last_os_error())
     } else {
@@ -310,76 +281,18 @@ pub(crate) fn root_fallback_error(
     ))
 }
 
-fn terminate_job_or_process(job: &JobObject, process: &Mutex<OwnedHandle>) -> IoResult<()> {
-    match job.terminate() {
-        Ok(()) => Ok(()),
-        Err(job_err) => {
-            log::warn!(
-                "ConPTY failed to terminate process tree; terminating root process: {job_err}"
-            );
-            let fallback = process
-                .lock()
-                .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))
-                .and_then(|handle| terminate_process(&*handle));
-            Err(root_fallback_error("ConPTY", job_err, fallback))
-        }
-    }
-}
-
-impl Child for WinChild {
-    fn try_wait(&mut self) -> IoResult<Option<ExitStatus>> {
-        self.is_complete()
-    }
-
-    fn wait(&mut self) -> IoResult<ExitStatus> {
-        if let Some(status) = self.try_wait()? {
-            return Ok(status);
-        }
-        let process = self
-            .proc
-            .lock()
-            .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))?
-            .as_raw_handle();
-        // SAFETY: self owns the process for this call; other owners can
-        // terminate it but cannot replace or close its handle. Do not hold
-        // the lock across the wait, since a concurrent killer may need it.
-        let wait_result = unsafe { WaitForSingleObject(process.cast(), INFINITE) };
-        if wait_result == WAIT_FAILED_RESULT {
-            return Err(IoError::last_os_error());
-        }
-        if wait_result != WAIT_OBJECT_0_RESULT {
-            return Err(IoError::other(crate::process_group::unexpected_wait_result(wait_result)));
-        }
-        let mut status: DWORD = 0;
-        // SAFETY: self keeps process live, and status is writable DWORD storage.
-        let res = unsafe { GetExitCodeProcess(process.cast(), &mut status) };
-        if res != 0 {
-            self.preserve_descendants();
-            Ok(ExitStatus::with_exit_code(status))
-        } else {
-            Err(IoError::last_os_error())
-        }
-    }
-
-    fn process_id(&self) -> Option<u32> {
-        // SAFETY: The mutex guard keeps the owned process handle live while GetProcessId reads
-        // its process identity.
-        let proc = self.proc.lock().ok()?;
-        let res = unsafe { GetProcessId(proc.as_raw_handle() as _) };
-        if res == 0 { None } else { Some(res) }
-    }
-
-    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
-        let proc = self.proc.lock().ok()?;
-        Some(proc.as_raw_handle())
-    }
+fn terminate_locked_process(process: &Mutex<OwnedHandle>) -> IoResult<()> {
+    process
+        .lock()
+        .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))
+        .and_then(|handle| terminate_process(&*handle))
 }
 
 impl std::future::Future for WinChild {
-    type Output = anyhow::Result<ExitStatus>;
+    type Output = anyhow::Result<u32>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<anyhow::Result<ExitStatus>> {
-        match self.is_complete() {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        match self.try_wait() {
             Ok(Some(status)) => {
                 self.waiter.take();
                 Poll::Ready(Ok(status))
@@ -402,12 +315,12 @@ impl std::future::Future for WinChild {
                     Poll::Ready(result) => {
                         self.waiter.take();
                         let result = result?;
-                        if result != WAIT_OBJECT_0_RESULT {
+                        if result != WAIT_OBJECT_0 {
                             return Poll::Ready(Err(anyhow::anyhow!(
                                 crate::process_group::unexpected_wait_result(result)
                             )));
                         }
-                        Poll::Ready(self.is_complete()?.ok_or_else(|| {
+                        Poll::Ready(self.try_wait()?.ok_or_else(|| {
                             anyhow::anyhow!("process remained active after wait was signaled")
                         }))
                     }

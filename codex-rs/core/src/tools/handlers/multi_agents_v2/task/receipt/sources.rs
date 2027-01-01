@@ -87,6 +87,7 @@ pub(super) fn citations(text: &str) -> impl Iterator<Item = (regex::Match<'_>, L
         )).unwrap_or_else(|error| panic!("fixed source location pattern: {error}"))
     });
     LOCATION.captures_iter(text).map(|hit| {
+        #[expect(clippy::expect_used, reason = "The pattern requires one of the two path groups")]
         let path = hit.get(1).or_else(|| hit.get(2)).expect("one path alternative");
         let number = |s: &str| s.trim_start_matches('L').parse::<usize>().unwrap_or(0);
         let lines = hit[3].split(',').map(|range| {

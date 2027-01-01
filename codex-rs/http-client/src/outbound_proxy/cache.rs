@@ -1,9 +1,7 @@
-//! Shared proxy decisions and per-key lookup leases for blocking and async callers.
+//! Shared proxy decisions and per-key lookup leases.
 
 use std::collections::HashMap;
-use std::io;
 use std::sync::Arc;
-use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
@@ -16,7 +14,6 @@ use tokio::sync::Notify;
 
 use super::RequestOrigin;
 use super::SystemProxyDecision;
-use super::proxy_resolution_timeout;
 use super::resolve_platform_system_proxy;
 
 const SYSTEM_PROXY_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -46,43 +43,14 @@ pub(super) fn lookup_system_proxy(
 #[derive(Default)]
 pub(super) struct ResolutionGate {
     busy: Mutex<bool>,
-    sync_ready: Condvar,
-    async_ready: Notify,
+    ready: Notify,
 }
 
 impl ResolutionGate {
-    pub(super) fn acquire_sync(
-        self: Arc<Self>,
-        deadline: Option<Instant>,
-    ) -> io::Result<ResolutionLease> {
-        let mut busy = self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *busy {
-            busy = if let Some(deadline) = deadline {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(proxy_resolution_timeout());
-                }
-                self.sync_ready.wait_timeout(busy, deadline - now)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner).0
-            } else {
-                self.sync_ready.wait(busy)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            };
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            // A timed-out waiter that was notified must pass the wake-up on.
-            self.sync_ready.notify_one();
-            return Err(proxy_resolution_timeout());
-        }
-        *busy = true;
-        drop(busy);
-        Ok(ResolutionLease(self))
-    }
-
-    pub(super) async fn acquire_async(self: Arc<Self>) -> ResolutionLease {
+    pub(super) async fn acquire(self: Arc<Self>) -> ResolutionLease {
         loop {
             // notify_waiters also marks a Notified future created before the state check.
-            let ready = self.async_ready.notified();
+            let ready = self.ready.notified();
             let acquired = {
                 let mut busy = self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *busy {
@@ -106,8 +74,7 @@ pub(super) struct ResolutionLease(Arc<ResolutionGate>);
 impl Drop for ResolutionLease {
     fn drop(&mut self) {
         *self.0.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        self.0.sync_ready.notify_one();
-        self.0.async_ready.notify_waiters();
+        self.0.ready.notify_waiters();
     }
 }
 

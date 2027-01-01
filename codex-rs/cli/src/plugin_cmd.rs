@@ -34,7 +34,7 @@ const MARKETPLACE_DIAGNOSTICS_FAILED: &str = "configured marketplace diagnostics
 #[derive(Debug, Parser)]
 #[command(bin_name = "codex plugin")]
 pub struct PluginCli {
-    #[clap(flatten)]
+    #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
 
     #[command(subcommand)]

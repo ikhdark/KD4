@@ -105,13 +105,8 @@ pub fn load_for_prompt_bytes(
     let mut landed = flight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The lookup above treats a momentarily held cache lock as a miss; that is
-    // not worth a full decode.
-    if let Some(image) = landed.clone().or_else(|| {
-        IMAGE_CACHE
-            .with_mut_after_contention(|cache| cache.get(&key).cloned())
-            .flatten()
-    }) {
+    // An earlier flight can have landed between the lookup above and this one.
+    if let Some(image) = landed.clone().or_else(|| IMAGE_CACHE.get(&key)) {
         return Ok(image);
     }
 
@@ -171,9 +166,15 @@ pub fn load_for_prompt_bytes(
         let color = decoder.color_type();
         let source_bytes = file_bytes.capacity();
         let compressed_bytes = file_bytes.len() as u64;
-        // The vendored JPEG decoder streams from these borrowed source bytes and
-        // keeps no compressed copy while decoding pixels, so JPEG needs no term
-        // beyond the decoded pixels, source and metadata allowance checked below.
+        // The JPEG decoder keeps its own copy of the compressed bytes until the pixels are
+        // decoded. It is gone before any transform, so it is no part of the estimate below.
+        if guessed_format == ImageFormat::Jpeg {
+            check_working_set(
+                [source_bytes as u64, compressed_bytes, decoded_bytes, IMAGE_METADATA_WORKING_SET_BYTES]
+                    .into_iter()
+                    .fold(0, u64::saturating_add),
+            )?;
+        }
         if preserved_format.is_some() {
             let transfer_bytes = (source_bytes as u64).saturating_add(compressed_bytes);
             check_working_set(transfer_bytes)?;
@@ -307,9 +308,8 @@ pub fn load_for_prompt_bytes(
 }
 
 // Account for simultaneously live named buffers, not just decoded pixels.
-// The vendored resize keeps one RGBA f32 intermediate and picks the smaller of
-// target_width * source_height (horizontal first) and source_width *
-// target_height (vertical first).
+// The resize samples vertically first and keeps that result, source_width *
+// target_height, as RGBA f32.
 // `live_bytes` is the decoded image plus any scratch specific to its resize path.
 fn check_processing_budget(
     live_bytes: u64,
@@ -326,10 +326,9 @@ fn check_processing_budget(
             .checked_add(source_bytes as u64)?
             .checked_add(IMAGE_METADATA_WORKING_SET_BYTES)?;
         if source != target {
-            let horizontal_first = u64::from(target.0).checked_mul(u64::from(source.1))?;
-            let vertical_first = u64::from(source.0).checked_mul(u64::from(target.1))?;
+            let intermediate = u64::from(source.0).checked_mul(u64::from(target.1))?;
             total = total
-                .checked_add(horizontal_first.min(vertical_first).checked_mul(16)?)?
+                .checked_add(intermediate.checked_mul(16)?)?
                 .checked_add(output)?;
         }
         if transform {
@@ -407,9 +406,7 @@ fn cache_image(cache: &ImageCache, key: ImageCacheKey, image: EncodedImage) {
         return;
     }
 
-    // Image caching stays optional, but a skipped insert makes the next request
-    // decode again, so a momentarily held lock is waited out first.
-    let _ = cache.with_mut_after_contention(|cache| {
+    cache.with_mut(|cache| {
         cache.put(key, image);
         let mut cached_bytes = cache
             .iter()

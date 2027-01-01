@@ -99,7 +99,7 @@ impl UnifiedExecProcessManager {
                 // progress once, not on every loop before acknowledgement.
                 let resumed = quiet_period.is_some()
                     && last_output_at.is_none()
-                    && guard.pending_output().is_some_and(|report| report.has_meaningful_output());
+                    && guard.pending_output().is_some_and(crate::unified_exec::head_tail_buffer::HeadTailBuffer::has_meaningful_output);
                 let arrived = resumed || guard.has_uncollected_output();
                 let meaningful = guard.collect_pending_output() || resumed;
                 (arrived, meaningful && quiet_period.is_some(), closed)
@@ -262,7 +262,7 @@ impl UnifiedExecProcessManager {
             bytes: output,
             stream_ranges: guard.pending_stream_ranges(),
             ranges,
-            collector_complete: guard.pending_output().map(|report| report.output_is_exact()),
+            collector_complete: guard.pending_output().map(crate::unified_exec::head_tail_buffer::HeadTailBuffer::output_is_exact),
             wake_reason,
             finalization_deadline,
             observed: true,

@@ -117,10 +117,7 @@ pub(crate) fn bounded_progress_text(mut text: String) -> (String, bool) {
     if text.len() <= MAX_PROGRESS_BYTES {
         return (text, false);
     }
-    let mut end = MAX_PROGRESS_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(MAX_PROGRESS_BYTES);
     text.truncate(end);
     (text, true)
 }

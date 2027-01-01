@@ -14,8 +14,7 @@ async fn patch_cancellation(is_cancelled: &(dyn Fn() -> bool + Sync)) -> ApplyPa
         if let Err(error) = check_patch_cancelled(is_cancelled) {
             return error;
         }
-        // Also works for embedders that don't enable Tokio's time driver.
-        async_io::Timer::after(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 

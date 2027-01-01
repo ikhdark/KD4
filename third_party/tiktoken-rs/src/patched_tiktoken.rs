@@ -208,7 +208,7 @@ impl CoreBPE {
     /// Return the borrowed bytes of a single token. Special aliases decode to the canonical
     /// spelling, as with [`Self::decode_bytes`].
     pub fn decode_token_bytes(&self, token: Rank) -> Result<&[u8], DecodeKeyError> {
-        self.decoder
+        self.decoder()
             .get(&token)
             .or_else(|| self.special_tokens_decoder.get(&token))
             .map(|bytes| bytes.as_ref())

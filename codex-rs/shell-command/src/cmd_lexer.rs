@@ -74,16 +74,12 @@ pub(crate) fn split(
     Some(commands)
 }
 
-/// The script of `cmd /c` or `/k`: all that follows the switch, joined as Windows joins it. CMD
-/// drops the quotes around the whole, unless they only hold the path of a program.
+/// The script of `cmd /c`, `/k` or `/r`, which means `/c`: all that follows the switch, joined as
+/// Windows joins it. CMD drops the quotes around the whole, unless they only hold the path of a
+/// program.
 pub fn inline_script(args: &[String]) -> Option<String> {
-    let (index, first) = args.iter().enumerate().find_map(|(index, arg)| {
-        let arg = arg.trim();
-        ["/c", "/k"].iter().find_map(|switch| {
-            let head = arg.get(..switch.len())?;
-            head.eq_ignore_ascii_case(switch).then(|| (index, arg[switch.len()..].trim_start()))
-        })
-    })?;
+    let (index, first) =
+        args.iter().enumerate().find_map(|(index, arg)| Some((index, after_script_switch(arg)?.trim())))?;
     let words = std::iter::once(first).chain(args[index + 1..].iter().map(String::as_str));
     let script = words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
     if let Some((body, tail)) = script.strip_prefix('"').and_then(|rest| rest.rsplit_once('"'))
@@ -92,6 +88,22 @@ pub fn inline_script(args: &[String]) -> Option<String> {
         return Some(format!("{body}{tail}"));
     }
     (!script.is_empty()).then_some(script)
+}
+
+/// CMD looks for its switches anywhere in the line, also behind other text or another switch
+/// (`/d/c`, `x/c`), and its script can follow without a space (`/cdir`). A slash takes the
+/// character after it along, so `//c` is none.
+fn after_script_switch(arg: &str) -> Option<&str> {
+    let mut rest = arg;
+    while let Some((_, tail)) = rest.split_once('/') {
+        let mut chars = tail.chars();
+        let switch = chars.next()?;
+        rest = chars.as_str();
+        if matches!(switch.to_ascii_lowercase(), 'c' | 'k' | 'r') {
+            return Some(rest);
+        }
+    }
+    None
 }
 
 /// The commands of a line whose text shows everything that runs. Expansion, blocks, redirection

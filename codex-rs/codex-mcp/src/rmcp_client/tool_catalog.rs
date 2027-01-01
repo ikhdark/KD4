@@ -26,7 +26,7 @@ use crate::tools::ToolInfo;
 use crate::tools::filter_tools;
 use anyhow::Result;
 use anyhow::anyhow;
-use arc_swap::ArcSwap;
+use codex_async_utils::CurrentValue;
 use async_channel::Receiver;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::mcp::McpServerInfo;
@@ -486,7 +486,7 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
     client: Weak<RmcpClient>,
     tool_timeout: Duration,
     tool_filter: ToolFilter,
-    catalog: Arc<ArcSwap<NegotiatedCatalog>>,
+    catalog: Arc<CurrentValue<Arc<NegotiatedCatalog>>>,
     tool_catalog_refresh: Weak<CatalogRefresh>,
     notifications: Receiver<()>,
     catalog_refresh_cancel: CancellationToken,
@@ -503,7 +503,7 @@ pub(super) fn spawn_tool_catalog_refresh_worker(
                 };
                 tool_catalog_refresh.set_backing_off(false);
                 let confirms = tool_catalog_refresh.is_doubtful();
-                let previous = catalog.load_full();
+                let previous = catalog.load();
                 let refreshed = if previous.server_supports_tools_capability {
                     let mut remaining = tool_timeout;
                     list_tools_for_session_uncached(

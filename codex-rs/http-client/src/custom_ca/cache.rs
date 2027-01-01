@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
 use rustls::ClientConfig;
 use rustls::RootCertStore;
+use rustls::crypto::CryptoProvider;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use sha2::Digest;
@@ -21,6 +22,7 @@ use super::BuildCustomCaTransportError;
 use super::CaBundlePem;
 use super::ConfiguredCaBundle;
 use super::SSL_CERT_FILE_ENV;
+use super::platform_fallback::server_verifier;
 
 static NATIVE_ROOT_STORE: LazyLock<RootCertStore> = LazyLock::new(load_native_root_store);
 
@@ -153,7 +155,14 @@ pub(super) fn cached_rustls_client_config(
         (None, Some(pem)) => Cow::Owned(load_native_root_store_from_pem(&pem.contents)),
         (None, None) => unreachable!("a shared native bundle requires configured PEM data"),
     };
-    let config = build_rustls_client_config_from_pem_data(bundle, pem.as_ref(), &roots)?;
+    // Roots from the SSL_CERT_* variables replace the Windows store, so Windows must not widen them.
+    let trust = match key.native_roots {
+        NativeRootsCacheKey::Platform => NativeTrust::WindowsStore,
+        NativeRootsCacheKey::ConfiguredBundle | NativeRootsCacheKey::LoadedRoots(_) => {
+            NativeTrust::Exclusive
+        }
+    };
+    let config = build_rustls_client_config_from_pem_data(bundle, pem.as_ref(), &roots, trust)?;
     let mut configs = RUSTLS_CLIENT_CONFIGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -216,18 +225,42 @@ pub(super) fn cached_reqwest_certificates(
     Ok(certificates)
 }
 
+#[derive(Clone, Copy)]
+enum NativeTrust {
+    WindowsStore,
+    Exclusive,
+}
+
+fn rustls_client_config(
+    roots: RootCertStore,
+    extra_roots: Vec<CertificateDer<'static>>,
+    trust: NativeTrust,
+) -> Result<Arc<ClientConfig>, BuildCustomCaTransportError> {
+    ensure_rustls_crypto_provider();
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(BuildCustomCaTransportError::BuildRustlsConfig)?;
+    let builder = match trust {
+        NativeTrust::WindowsStore => builder.dangerous().with_custom_certificate_verifier(
+            server_verifier(roots, extra_roots, provider)
+                .map_err(BuildCustomCaTransportError::BuildRustlsConfig)?,
+        ),
+        NativeTrust::Exclusive => builder.with_root_certificates(roots),
+    };
+    Ok(Arc::new(builder.with_no_client_auth()))
+}
+
 fn build_rustls_client_config_from_pem_data(
     bundle: Option<&ConfiguredCaBundle>,
     pem_data: Option<&CaBundlePem<'_>>,
     roots: &RootCertStore,
+    trust: NativeTrust,
 ) -> Result<Arc<ClientConfig>, BuildCustomCaTransportError> {
-    ensure_rustls_crypto_provider();
     let Some(bundle) = bundle else {
-        return Ok(Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots.clone())
-                .with_no_client_auth(),
-        ));
+        return rustls_client_config(roots.clone(), Vec::new(), trust);
     };
     let Some(pem_data) = pem_data else {
         return Err(BuildCustomCaTransportError::InvalidCaFile {
@@ -243,7 +276,7 @@ fn build_rustls_client_config_from_pem_data(
     let mut root_store = roots.clone();
 
     let certificates = bundle.load_certificates_from_pem_data(pem_data)?;
-    for (idx, cert) in certificates.into_iter().enumerate() {
+    for (idx, cert) in certificates.iter().cloned().enumerate() {
         if let Err(source) = root_store.add(cert) {
             warn!(
                 target: super::TRACE_TARGET,
@@ -262,9 +295,5 @@ fn build_rustls_client_config_from_pem_data(
         }
     }
 
-    Ok(Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-    ))
+    rustls_client_config(root_store, certificates, trust)
 }

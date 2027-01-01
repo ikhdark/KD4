@@ -45,9 +45,9 @@ impl TurnExecutionControl {
             .map(|names| format!("{names} had no result when the turn ended."))
             .collect::<Vec<_>>();
         let capture_incomplete = self.checks.log_incomplete;
-        let validation_uncertainty = (!pending_checks.is_empty() || capture_incomplete).then(|| {
-            codex_protocol::protocol::TurnValidationUncertainty { version: 1, pending_checks, capture_incomplete }
-        });
+        let validation_uncertainty = (!pending_checks.is_empty() || capture_incomplete).then_some(
+            codex_protocol::protocol::TurnValidationUncertainty { version: 1, pending_checks, capture_incomplete },
+        );
         let settlement = if !unmet.is_empty()
             || !failures.sentences.is_empty()
             || validation_uncertainty.is_some()

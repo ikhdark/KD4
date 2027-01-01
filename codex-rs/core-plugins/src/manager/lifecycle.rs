@@ -310,18 +310,8 @@ impl PluginsManager {
         let retired = tokio::task::spawn_blocking(move || -> Result<_, PluginUninstallError> {
             let mut pending_uninstall = store.begin_uninstall(&uninstall_id)?;
             pending_uninstall.prepare_config_clear(codex_home.as_path(), &uninstall_id)?;
-            let clear_result = clear_user_plugin_config_blocking(
-                codex_home.as_path(),
-                &uninstall_id.as_key(),
-            );
-            if let Err(err) = clear_result {
-                if codex_file_system::atomic_write_error_was_published(&err) {
-                    // A late durability error does not undo the config rename.
-                    // Finish retiring the cache rather than revive cleared files.
-                    pending_uninstall.commit()?;
-                }
-                return Err(anyhow::Error::from(err).into());
-            }
+            clear_user_plugin_config_blocking(codex_home.as_path(), &uninstall_id.as_key())
+                .map_err(anyhow::Error::from)?;
             let retired = pending_uninstall.commit_with_retired_root()?;
             if collect_telemetry {
                 Ok(retired)

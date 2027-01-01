@@ -10,7 +10,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
-use async_io::Timer;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
 use sha2::Sha256;
@@ -40,22 +39,30 @@ fn lease_key(identity: &PathUri) -> io::Result<String> {
     Ok(identity.as_str().to_ascii_lowercase())
 }
 
+/// Lock files stay in the user's profile forever, so their number must be bounded. Patches to
+/// unrelated files rarely share a bucket; then one waits, and at worst reports a busy endpoint.
+/// Four digits stay clear of the capture buckets.
+fn lease_bucket(key: &str) -> String {
+    hex::encode(&Sha256::digest(key.as_bytes())[..2])
+}
+
 pub(crate) async fn acquire(
     approved: &MutationEndpoints,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<PatchTransaction> {
     check_cancelled(is_cancelled())?;
 
-    let mut keys = BTreeMap::new();
+    // Merge before locking: a second handle on a bucket would contend with this same patch.
+    let mut buckets = BTreeMap::new();
     for endpoint in approved.resolved.values() {
         check_cancelled(is_cancelled())?;
-        *keys.entry(lease_key(&endpoint.lease)?).or_insert(false) |= endpoint.mutated;
+        *buckets.entry(lease_bucket(&lease_key(&endpoint.lease)?)).or_insert(false) |= endpoint.mutated;
     }
-    let keys = Arc::new(keys);
+    let buckets = Arc::new(buckets);
     let mut deadline = None;
     let mut backoff = CANCELLATION_POLL_INTERVAL;
     let transaction = loop {
-        match lock_attempt(Arc::clone(&keys), is_cancelled, deadline).await? {
+        match lock_attempt(Arc::clone(&buckets), is_cancelled, deadline).await? {
             LockAttempt::Acquired(transaction) => break transaction,
             LockAttempt::Contended => {
                 let end = *deadline.get_or_insert_with(|| Instant::now() + CONTENTION_RETRY_BUDGET);
@@ -91,7 +98,7 @@ impl Drop for AdmissionWorker {
 }
 
 async fn lock_attempt(
-    keys: Arc<BTreeMap<String, bool>>,
+    buckets: Arc<BTreeMap<String, bool>>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     deadline: Option<Instant>,
 ) -> anyhow::Result<LockAttempt> {
@@ -103,7 +110,7 @@ async fn lock_attempt(
     let stopped = Arc::new(AtomicBool::new(false));
     let job = tokio::task::spawn_blocking({
         let stopped = Arc::clone(&stopped);
-        move || try_lock_endpoints(&keys, &stopped)
+        move || try_lock_endpoints(&buckets, &stopped)
     });
     let mut worker = AdmissionWorker { job, stopped };
     tokio::select! {
@@ -135,7 +142,7 @@ async fn wait_to_retry(
         if now >= retry_at {
             return Ok(());
         }
-        Timer::at((now + CANCELLATION_POLL_INTERVAL).min(retry_at)).await;
+        tokio::time::sleep_until((now + CANCELLATION_POLL_INTERVAL).min(retry_at).into()).await;
     }
 }
 
@@ -153,21 +160,19 @@ async fn wait_until_stopped(
             Some(deadline) => (now + CANCELLATION_POLL_INTERVAL).min(deadline),
             None => now + CANCELLATION_POLL_INTERVAL,
         };
-        // The standalone path and library embedders need no Tokio time driver.
-        Timer::at(wake).await;
+        tokio::time::sleep_until(wake.into()).await;
     }
 }
 
 fn try_lock_endpoints(
-    keys: &BTreeMap<String, bool>,
+    buckets: &BTreeMap<String, bool>,
     stopped: &AtomicBool,
 ) -> anyhow::Result<LockAttempt> {
     check_cancelled(stopped.load(Ordering::Relaxed))?;
-    let mut locks = Vec::with_capacity(keys.len());
-    for (key, mutated) in keys {
+    let mut locks = Vec::with_capacity(buckets.len());
+    for (bucket, mutated) in buckets {
         check_cancelled(stopped.load(Ordering::Relaxed))?;
-        let digest = hex::encode(Sha256::digest(key.as_bytes()));
-        let file = codex_file_system::open_patch_lock(&digest)?;
+        let file = codex_file_system::open_patch_lock(bucket)?;
         check_cancelled(stopped.load(Ordering::Relaxed))?;
         // Patches that only guard an endpoint share it; mutation excludes all.
         let locked = if *mutated {

@@ -1,6 +1,5 @@
 //! Bounded hook stream capture and decoding of protocol vs. diagnostic output.
 
-use std::collections::VecDeque;
 use std::process::ExitStatus;
 use std::time::Instant;
 
@@ -18,42 +17,14 @@ const HOOK_STREAM_READ_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(super) struct CapturedOutput {
-    head: Vec<u8>,
-    tail: VecDeque<u8>,
-    total_bytes: u64,
+    /// One byte more than the limit if the stream was longer. Capture stops there.
+    bytes: Vec<u8>,
     eof: bool,
 }
 
 impl CapturedOutput {
-    fn push(&mut self, bytes: &[u8]) {
-        self.total_bytes = self
-            .total_bytes
-            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-
-        let head_limit = HOOK_STREAM_CAPTURE_MAX_BYTES / 2;
-        let head_bytes = bytes.len().min(head_limit.saturating_sub(self.head.len()));
-        self.head.extend_from_slice(&bytes[..head_bytes]);
-
-        let tail_bytes = &bytes[head_bytes..];
-        let tail_limit = HOOK_STREAM_CAPTURE_MAX_BYTES.saturating_sub(head_limit);
-        if tail_bytes.len() >= tail_limit {
-            self.tail.clear();
-            self.tail
-                .extend(&tail_bytes[tail_bytes.len().saturating_sub(tail_limit)..]);
-            return;
-        }
-
-        let overflow = self
-            .tail
-            .len()
-            .saturating_add(tail_bytes.len())
-            .saturating_sub(tail_limit);
-        self.tail.drain(..overflow);
-        self.tail.extend(tail_bytes);
-    }
-
     fn was_truncated(&self) -> bool {
-        self.total_bytes > u64::try_from(HOOK_STREAM_CAPTURE_MAX_BYTES).unwrap_or(u64::MAX)
+        self.bytes.len() > HOOK_STREAM_CAPTURE_MAX_BYTES
     }
 
     fn is_complete(&self) -> bool {
@@ -61,27 +32,15 @@ impl CapturedOutput {
     }
 
     fn into_protocol(self) -> Result<String, std::string::FromUtf8Error> {
-        let mut bytes = self.head;
-        bytes.extend(self.tail);
-        String::from_utf8(bytes)
+        String::from_utf8(self.bytes)
     }
 
-    pub(super) fn into_diagnostic(self) -> String {
-        let retained_bytes = self.head.len().saturating_add(self.tail.len());
-        let was_truncated = self.was_truncated();
-        let omitted_bytes = self
-            .total_bytes
-            .saturating_sub(u64::try_from(retained_bytes).unwrap_or(u64::MAX));
-        let mut bytes = self.head;
-        if was_truncated {
-            let quantity = if self.eof { "" } else { "at least " };
-            bytes.extend_from_slice(
-                format!("\n... {quantity}{omitted_bytes} bytes truncated from hook output ...\n")
-                    .as_bytes(),
-            );
+    pub(super) fn into_diagnostic(mut self) -> String {
+        if self.was_truncated() {
+            self.bytes.truncate(HOOK_STREAM_CAPTURE_MAX_BYTES);
+            self.bytes.extend_from_slice(b"\n... at least 1 byte truncated from hook output ...\n");
         }
-        bytes.extend(self.tail);
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy(&self.bytes).into_owned()
     }
 }
 
@@ -93,10 +52,9 @@ pub(super) async fn capture_output(
     loop {
         // Read at most one byte beyond the retained limit, to distinguish
         // an exact-cap stream followed by EOF from an overflow.
-        let consumed = usize::try_from(captured.total_bytes).unwrap_or(usize::MAX);
         let read_size = buffer
             .len()
-            .min(HOOK_STREAM_CAPTURE_MAX_BYTES.saturating_sub(consumed) + 1);
+            .min(HOOK_STREAM_CAPTURE_MAX_BYTES.saturating_sub(captured.bytes.len()) + 1);
         let bytes_read = output
             .read(&mut buffer[..read_size])
             .await
@@ -105,7 +63,7 @@ pub(super) async fn capture_output(
             captured.eof = true;
             return Ok(());
         }
-        captured.push(&buffer[..bytes_read]);
+        captured.bytes.extend_from_slice(&buffer[..bytes_read]);
         if captured.was_truncated() {
             return Err(CommandRunError::OutputLimit);
         }

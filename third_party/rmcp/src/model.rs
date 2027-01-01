@@ -661,11 +661,19 @@ pub struct JsonRpcNotification<N = Notification> {
 ///
 /// These codes follow the JSON-RPC 2.0 specification and provide
 /// standardized error reporting across all MCP implementations.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 #[serde(transparent)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[expect(clippy::exhaustive_structs, reason = "intentionally exhaustive")]
 pub struct ErrorCode(pub i32);
+
+// An undecodable error reply is an undecodable frame, which ends the whole session.
+impl<'de> Deserialize<'de> for ErrorCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = decimal::deserialize_integer(deserializer)?;
+        i32::try_from(code).map(Self).map_err(serde::de::Error::custom)
+    }
+}
 
 impl ErrorCode {
     /// The request used a protocol version the server does not support.

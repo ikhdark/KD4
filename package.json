@@ -10,7 +10,6 @@
     "lint:markdown": "markdownlint-cli2"
   },
   "devDependencies": {
-    "acorn": "8.19.0",
     "markdownlint-cli2": "0.18.1",
     "prettier": "^3.9.10"
   },

@@ -37,6 +37,7 @@ impl JsonSchema for RolloutLine {
         let mut schema = RolloutLineSchema::json_schema(generator);
         // Only the recorder's completed-command encoding supports this
         // alias. Keep it out of TurnItem's general-purpose representation.
+        #[expect(clippy::expect_used, reason = "The literal below is a valid schema")]
         let alias: schemars::schema::Schema = serde_json::from_value(serde_json::json!({
             "if": {"properties": {"payload": {
                 "type": "object",

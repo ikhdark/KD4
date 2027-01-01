@@ -8,7 +8,6 @@ mod span_attributes;
 
 use crate::config::OtelExporter;
 use crate::config::OtelSettings;
-use crate::config::OtelTlsConfig;
 use crate::metrics::MetricsClient;
 use crate::metrics::MetricsConfig;
 use crate::targets::is_log_export_target;
@@ -30,13 +29,11 @@ use opentelemetry_otlp::WithTonicConfig;
 use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
-use opentelemetry_sdk::runtime;
 use opentelemetry_sdk::trace::BatchSpanProcessor;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::SpanProcessor;
 use opentelemetry_sdk::trace::Tracer;
 use opentelemetry_sdk::trace::TracerProviderBuilder;
-use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor as TokioBatchSpanProcessor;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
@@ -255,7 +252,7 @@ fn build_logger(
                 .with_headers(headers);
 
             let client = crate::otlp::build_http_client(
-                tls.as_ref().unwrap_or(&OtelTlsConfig::default()),
+                tls.as_ref(),
                 OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
             )?;
             exporter_builder = exporter_builder.with_http_client(client);
@@ -323,27 +320,8 @@ fn build_tracer_provider(
                 .with_protocol(crate::otlp::http_protocol(protocol))
                 .with_headers(headers);
 
-            if crate::otlp::current_tokio_runtime_is_multi_thread() {
-                let client = crate::otlp::build_async_http_client(
-                    tls.as_ref(),
-                    OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
-                )?;
-                exporter_builder = exporter_builder.with_http_client(client);
-
-                let processor = TokioBatchSpanProcessor::builder(
-                    TrackedExporter {
-                        inner: exporter_builder.build()?,
-                        failure: failure.clone(),
-                    },
-                    runtime::Tokio,
-                )
-                .build();
-
-                return Ok(tracer_provider_builder(resource, span_attributes, processor).build());
-            }
-
             let client = crate::otlp::build_http_client(
-                tls.as_ref().unwrap_or(&OtelTlsConfig::default()),
+                tls.as_ref(),
                 OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
             )?;
             exporter_builder = exporter_builder.with_http_client(client);

@@ -16,12 +16,6 @@ codex-app-server-exec = { workspace = true }
 codex-app-server-rpc = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
-axum = { workspace = true, default-features = false, features = [
-    "http1",
-    "json",
-    "tokio",
-    "ws",
-] }
 codex-analytics = { workspace = true }
 codex-builtin-extensions = { workspace = true }
 codex-config = { workspace = true }
@@ -36,7 +30,6 @@ codex-features = { workspace = true }
 codex-git-utils = { workspace = true }
 codex-file-watcher = { workspace = true }
 codex-hooks = { workspace = true }
-codex-http-client = { workspace = true }
 codex-otel = { workspace = true }
 codex-plugin = { workspace = true }
 codex-utils-pty = { workspace = true }
@@ -64,6 +57,7 @@ codex-utils-path-uri = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+http = { workspace = true }
 indexmap = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

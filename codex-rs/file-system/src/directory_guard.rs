@@ -387,7 +387,7 @@ pub(crate) fn path_mismatch(kind: io::ErrorKind, message: impl Into<String>) -> 
 }
 
 pub fn is_guarded_path_mismatch(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|cause| cause.is::<GuardedPathMismatch>())
+    error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<GuardedPathMismatch>)
 }
 
 fn directory_pin_error(path: &Path, error: io::Error) -> io::Error {

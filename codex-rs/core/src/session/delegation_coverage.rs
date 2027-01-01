@@ -343,7 +343,7 @@ impl Session {
             }
             let session = Arc::clone(self);
             let staged_dispatch = dispatch.clone();
-            let stop = cancellation.map(|token| token.child_token()).unwrap_or_default();
+            let stop = cancellation.map(CancellationToken::child_token).unwrap_or_default();
             let _stop_on_drop = stop.clone().drop_guard();
             let commit = self.retain_tool_dispatch_commit();
             let writer = self.terminal_tasks.spawn(async move {

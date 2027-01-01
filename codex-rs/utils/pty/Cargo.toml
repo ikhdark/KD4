@@ -9,35 +9,25 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-filedescriptor = { workspace = true }
 log = { workspace = true }
-portable-pty = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
-winapi = { workspace = true, features = [
-    "handleapi",
-    "jobapi2",
-    "libloaderapi",
-    "minwinbase",
-    "namedpipeapi",
-    "processthreadsapi",
-    "psapi",
-    "synchapi",
-    "tlhelp32",
-    "winbase",
-    "wincon",
-    "winerror",
-    "winnt",
-] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }

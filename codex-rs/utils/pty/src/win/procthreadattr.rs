@@ -16,21 +16,23 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use super::pseudo_console::HPCON;
 use anyhow::Error;
 use anyhow::ensure;
 use std::io::Error as IoError;
 use std::mem;
 use std::ptr;
-use winapi::ctypes::c_void;
-use winapi::shared::minwindef::DWORD;
-use winapi::um::processthreadsapi::*;
-use winapi::um::winbase::LocalAlloc;
-use winapi::um::winbase::LocalFree;
-use winapi::um::winnt::HANDLE;
-
-const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002000D;
-const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x00020016;
+use std::ffi::c_void;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::System::Console::HPCON;
+use windows_sys::Win32::System::Memory::LMEM_FIXED;
+use windows_sys::Win32::System::Memory::LocalAlloc;
+use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
+use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
+use windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_JOB_LIST;
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE;
+use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
 
 pub struct ProcThreadAttributeList {
     data: LPPROC_THREAD_ATTRIBUTE_LIST,
@@ -38,7 +40,7 @@ pub struct ProcThreadAttributeList {
 }
 
 impl ProcThreadAttributeList {
-    pub fn with_capacity(num_attributes: DWORD) -> Result<Self, Error> {
+    pub fn with_capacity(num_attributes: u32) -> Result<Self, Error> {
         let mut bytes_required: usize = 0;
         // SAFETY: A null attribute-list pointer requests the required size; bytes_required is
         // writable usize storage for that output.
@@ -56,14 +58,13 @@ impl ProcThreadAttributeList {
 
         // SAFETY: LocalAlloc supplies Windows-native alignment for this opaque
         // object. No Rust reference or slice is formed over that storage.
-        let data = unsafe { LocalAlloc(0 /* LMEM_FIXED */, bytes_required) };
+        let data = unsafe { LocalAlloc(LMEM_FIXED, bytes_required) };
         if data.is_null() {
             return Err(IoError::last_os_error().into());
         }
-        let attr_ptr = data.cast();
-        // SAFETY: attr_ptr is aligned and covers the reported byte count.
+        // SAFETY: data is aligned and covers the reported byte count.
         let res = unsafe {
-            InitializeProcThreadAttributeList(attr_ptr, num_attributes, 0, &mut bytes_required)
+            InitializeProcThreadAttributeList(data, num_attributes, 0, &mut bytes_required)
         };
         if res == 0 {
             let error = IoError::last_os_error();
@@ -72,7 +73,7 @@ impl ProcThreadAttributeList {
             return Err(error.into());
         }
         Ok(Self {
-            data: attr_ptr,
+            data,
             job_list: Vec::new(),
         })
     }
@@ -86,7 +87,7 @@ impl ProcThreadAttributeList {
         unsafe {
             self.update(
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                con,
+                con as *const c_void,
                 mem::size_of::<HPCON>(),
             )
         }
@@ -102,7 +103,7 @@ impl ProcThreadAttributeList {
         // parent job forbids nesting), fail the spawn rather than briefly run
         // an uncontained process tree.
         self.job_list = vec![job];
-        let value = self.job_list.as_mut_ptr().cast();
+        let value = self.job_list.as_ptr().cast();
         let size = std::mem::size_of_val(self.job_list.as_slice());
         // SAFETY: `value` points to `self.job_list`, which remains alive while
         // the attribute list can reference it, and `size` covers that slice.
@@ -111,8 +112,8 @@ impl ProcThreadAttributeList {
 
     unsafe fn update(
         &mut self,
-        attribute: usize,
-        value: *mut c_void,
+        attribute: u32,
+        value: *const c_void,
         size: usize,
     ) -> Result<(), Error> {
         // SAFETY: self owns the initialized attribute list; the caller supplies the attribute-
@@ -121,11 +122,11 @@ impl ProcThreadAttributeList {
             UpdateProcThreadAttribute(
                 self.as_mut_ptr(),
                 0,
-                attribute,
+                attribute as usize,
                 value,
                 size,
                 ptr::null_mut(),
-                ptr::null_mut(),
+                ptr::null(),
             )
         };
         ensure!(
@@ -143,7 +144,7 @@ impl Drop for ProcThreadAttributeList {
         // storage and job-list values remain alive during deletion.
         unsafe {
             DeleteProcThreadAttributeList(self.as_mut_ptr());
-            LocalFree(self.data.cast());
+            LocalFree(self.data);
         }
     }
 }

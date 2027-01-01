@@ -4,7 +4,6 @@ use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_file_system::atomic_write_error_was_published;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::value;
@@ -87,19 +86,7 @@ pub fn enable_user_plugin_blocking(
         previous,
         created_entry,
     };
-    if let Err(error) = restore.file.publish(&updated) {
-        // Rename already installed the value on a late durability error.
-        // Recover before dropping config custody and the caller's file install.
-        if atomic_write_error_was_published(&error)
-            && let Err(restore_error) = restore_plugin_enabled_locked(restore)
-        {
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!("{error}; restoring plugin configuration also failed: {restore_error}"),
-            ));
-        }
-        return Err(error);
-    }
+    restore.file.publish(&updated)?;
     Ok(Some(restore))
 }
 
