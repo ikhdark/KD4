@@ -161,7 +161,7 @@ function installPatchPlans({patchPath, patchHash, fileOptions, exactTextAdd, acq
         let text;
         if (preview) text = previewText(path, hash);
         else {
-          const [row] = await read_files([path], {source_hashes:{[path]:hash}});
+          const [row] = await readFilesQuietly([path], {source_hashes:{[path]:hash}});
           if (row.status === BatchStatus.Rejected) throw row.reason;
           text = full_read_text(row);
         }
@@ -233,7 +233,7 @@ function installPatchPlans({patchPath, patchHash, fileOptions, exactTextAdd, acq
           }
           continue;
         }
-        const [row] = await read_files([path], {source_hashes:{[path]:hash}});
+        const [row] = await readFilesQuietly([path], {source_hashes:{[path]:hash}});
         if (row.status === BatchStatus.Rejected) throw row.reason;
         const byEdit = new Map(removed.map(range => [range.edit, range]));
         rangeChain(path, edits, full_read_text(row), (edit, text) => bindDeletion(byEdit.get(edit), text));

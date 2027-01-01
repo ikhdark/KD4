@@ -54,6 +54,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
 
   Object.defineProperty(globalThis, "review_patch", {
     value: async function review_patch(patch, before = []) {
+      patch = planReceipts.get(patch) ?? patch;
       const evidence = {patch, before};
       const native = registerCommandEvidence.nativeReceipt;
       try {
@@ -141,8 +142,8 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
         const {operation_id, outcome} = patch;
         const live = targets.filter(t => t.kind !== PatchChangeKind.Delete);
         const [reads, removals] = await Promise.allSettled([
-          live.length ? read_files(live.map(t => t.move_path ?? t.path)) : [],
-          absent.length ? verify_paths_absent(absent) : [],
+          live.length ? readFilesQuietly(live.map(t => t.move_path ?? t.path)) : [],
+          absent.length ? provenAbsent(absent) : [],
         ]);
         evidence.observations = {reads, removals};
         if (reads.status !== BatchStatus.Fulfilled) throw reads.reason;
