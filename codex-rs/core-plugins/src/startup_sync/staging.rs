@@ -14,7 +14,7 @@ const CURATED_PLUGINS_STALE_SCAN_LIMIT: usize = 256;
 const CURATED_PLUGINS_STALE_DELETE_LIMIT: usize = 2;
 
 // Keep this comfortably above a normal sync attempt so we do not race another Codex process.
-const CURATED_PLUGINS_STALE_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const CURATED_PLUGINS_STALE_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 pub(super) fn prepare_curated_repo_parent_and_temp_dir(repo_path: &Path) -> Result<TempDir, String> {
     let Some(parent) = repo_path.parent() else {

@@ -18,7 +18,7 @@ use super::recovery::TransactionRecovery;
 use super::recovery::config_plugin_state;
 use super::recovery::plugin_path_exists;
 use super::resolve_install_manifest;
-use super::try_lock_plugin_cache_entry;
+use super::lock_plugin_cache_entry;
 use super::validate_plugin_version_segment;
 use crate::manifest::parse_plugin_manifest;
 use codex_file_system::write_bytes_atomically;
@@ -231,7 +231,7 @@ pub(super) fn replace_plugin_root_atomically<G>(
     // A source inside our own destination still needs exclusive authority
     // during staging: another publisher could otherwise remove it mid-copy.
     let lock_target = || {
-        let lock = try_lock_plugin_cache_entry(target_root)
+        let lock = lock_plugin_cache_entry(target_root)
             .map_err(|err| PluginStoreError::io(super::ENTRY_UNAVAILABLE, err))?;
         store.recover_under_entry_lock(target_root)
             .map_err(|err| PluginStoreError::io(super::TRANSACTION_NOT_RECOVERED, err))?;

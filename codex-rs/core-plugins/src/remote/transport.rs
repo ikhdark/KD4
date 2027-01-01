@@ -13,6 +13,7 @@ use super::RemotePluginInstalledResponse;
 use super::RemotePluginListResponse;
 use super::RemotePluginScope;
 use super::RemotePluginServiceConfig;
+use codex_http_client::RetryAfter;
 use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestBuilder;
 use codex_login::CodexAuth;
@@ -20,6 +21,8 @@ use codex_login::default_client::default_headers;
 use std::collections::HashSet;
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::time::Duration;
+use tokio::time::Instant;
 use url::Url;
 
 const MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES: usize = 100;
@@ -246,13 +249,16 @@ async fn get_remote_plugin_list_page(
     remaining_bytes: usize,
 ) -> Result<(RemotePluginListResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "list"])?;
-    let mut request = authenticated_request(client.get(&url), auth);
-    request = request.query(&[("scope", scope.api_value())]);
-    request = request.query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
-    if let Some(page_token) = page_token {
-        request = request.query(&[("pageToken", page_token)]);
-    }
-    send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
+    let request = || {
+        let request = authenticated_request(client.get(&url), auth)
+            .query(&[("scope", scope.api_value())])
+            .query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
+        match page_token {
+            Some(page_token) => request.query(&[("pageToken", page_token)]),
+            None => request,
+        }
+    };
+    read_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
 async fn get_workspace_plugins_page(
@@ -264,12 +270,15 @@ async fn get_workspace_plugins_page(
     remaining_bytes: usize,
 ) -> Result<(RemotePluginListResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "workspace", listing])?;
-    let mut request = authenticated_request(client.get(&url), auth);
-    request = request.query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
-    if let Some(page_token) = page_token {
-        request = request.query(&[("pageToken", page_token)]);
-    }
-    send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
+    let request = || {
+        let request = authenticated_request(client.get(&url), auth)
+            .query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
+        match page_token {
+            Some(page_token) => request.query(&[("pageToken", page_token)]),
+            None => request,
+        }
+    };
+    read_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
 async fn get_remote_plugin_installed_page(
@@ -282,15 +291,18 @@ async fn get_remote_plugin_installed_page(
     remaining_bytes: usize,
 ) -> Result<(RemotePluginInstalledResponse, usize), RemotePluginCatalogError> {
     let url = remote_plugin_service_url(config, &["ps", "plugins", "installed"])?;
-    let mut request = authenticated_request(client.get(&url), auth);
-    request = request.query(&[("scope", scope.api_value())]);
-    if include_download_urls {
-        request = request.query(&[("includeDownloadUrls", true)]);
-    }
-    if let Some(page_token) = page_token {
-        request = request.query(&[("pageToken", page_token)]);
-    }
-    send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
+    let request = || {
+        let mut request = authenticated_request(client.get(&url), auth)
+            .query(&[("scope", scope.api_value())]);
+        if include_download_urls {
+            request = request.query(&[("includeDownloadUrls", true)]);
+        }
+        if let Some(page_token) = page_token {
+            request = request.query(&[("pageToken", page_token)]);
+        }
+        request
+    };
+    read_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
 pub(super) fn remote_plugin_service_url(
@@ -335,19 +347,69 @@ pub(super) fn authenticated_request(
         .header(OAI_PRODUCT_SKU_HEADER, CODEX_PRODUCT_SKU)
 }
 
+/// Sends a request that may change something, once.
 pub(super) async fn send_and_decode<T: serde::de::DeserializeOwned + Send + 'static>(
     request: RouteAwareRequestBuilder,
     url: &str,
 ) -> Result<T, RemotePluginCatalogError> {
-    send_and_decode_with_limit(request, url, MAX_PLUGIN_JSON_BYTES)
+    send_and_decode_with_limit(request, url, MAX_PLUGIN_JSON_BYTES, &mut None)
         .await
         .map(|(value, _)| value)
+}
+
+/// Sends a request that only reads, and repeats it after a transient failure.
+pub(super) async fn read_and_decode<T: serde::de::DeserializeOwned + Send + 'static>(
+    request: impl Fn() -> RouteAwareRequestBuilder,
+    url: &str,
+) -> Result<T, RemotePluginCatalogError> {
+    read_and_decode_with_limit(request, url, MAX_PLUGIN_JSON_BYTES)
+        .await
+        .map(|(value, _)| value)
+}
+
+const MAX_READ_RETRIES: u64 = 2;
+const READ_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+/// A repetition must start within this time after the first attempt. It stays
+/// well inside the limits of the listings that are read page by page.
+const READ_RETRY_WINDOW: Duration = Duration::from_secs(20);
+
+async fn read_and_decode_with_limit<T: serde::de::DeserializeOwned + Send + 'static>(
+    request: impl Fn() -> RouteAwareRequestBuilder,
+    url: &str,
+    max_bytes: usize,
+) -> Result<(T, usize), RemotePluginCatalogError> {
+    let cutoff = Instant::now() + READ_RETRY_WINDOW;
+    let mut retries = 0;
+    loop {
+        let mut retry_after = None;
+        let error = match send_and_decode_with_limit(request(), url, max_bytes, &mut retry_after).await {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => error,
+        };
+        retries += 1;
+        let retry_at = codex_http_client::paced_retry_deadline(
+            Instant::now(),
+            codex_http_client::capped_backoff(READ_RETRY_BASE_DELAY, retries, READ_RETRY_WINDOW),
+            retry_after.map(RetryAfter::deadline),
+            None,
+        );
+        if retries > MAX_READ_RETRIES
+            || retry_at >= cutoff
+            || retry_after.is_some_and(RetryAfter::is_out_of_range)
+            || !error.error_data().retryable
+        {
+            return Err(error);
+        }
+        tracing::debug!(%error, "repeating a remote plugin read after a transient failure");
+        tokio::time::sleep_until(retry_at).await;
+    }
 }
 
 async fn send_and_decode_with_limit<T: serde::de::DeserializeOwned + Send + 'static>(
     request: RouteAwareRequestBuilder,
     url: &str,
     max_bytes: usize,
+    retry_after: &mut Option<RetryAfter>,
 ) -> Result<(T, usize), RemotePluginCatalogError> {
     let response = request
         .send()
@@ -356,6 +418,7 @@ async fn send_and_decode_with_limit<T: serde::de::DeserializeOwned + Send + 'sta
             url: url.to_string(),
             source,
         })?;
+    *retry_after = RetryAfter::from_headers(response.headers());
     let body = read_plugin_http_response(response, max_bytes)
         .await
         .map_err(|error| match error {
@@ -370,6 +433,9 @@ async fn send_and_decode_with_limit<T: serde::de::DeserializeOwned + Send + 'sta
                 url: url.to_string(),
                 source,
             },
+            PluginHttpResponseError::Stalled => {
+                RemotePluginCatalogError::ListingTimeout { listing: "remote plugin response" }
+            }
             PluginHttpResponseError::TooLarge { max_bytes }
                 if max_bytes < MAX_PLUGIN_JSON_BYTES =>
             {
@@ -426,8 +492,20 @@ pub(crate) enum PluginHttpResponseError {
     },
     #[error("failed to read response body: {0}")]
     Body(#[source] codex_http_client::HttpError),
+    #[error("the server sent nothing for {} seconds", DOWNLOAD_STALL_TIMEOUT.as_secs())]
+    Stalled,
     #[error("response exceeds {max_bytes} bytes")]
     TooLarge { max_bytes: usize },
+}
+
+/// A download is limited by its size and by this time without new data. The total
+/// time only ends one that trickles forever: 100 MB must arrive on a slow line too.
+pub(crate) const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits for a response or for its next part. `None` if the server stalls.
+pub(crate) async fn before_download_stall<T>(part: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, part).await.ok()
 }
 
 pub(crate) async fn read_plugin_http_response(
@@ -440,7 +518,10 @@ pub(crate) async fn read_plugin_http_response(
     let mut body = Vec::new();
     let mut diagnostic = String::new();
     loop {
-        let chunk = match response.chunk().await {
+        let Some(chunk) = before_download_stall(response.chunk()).await else {
+            return Err(PluginHttpResponseError::Stalled);
+        };
+        let chunk = match chunk {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(source) if success => return Err(PluginHttpResponseError::Body(source)),

@@ -38,6 +38,9 @@ pub enum RemotePluginFetchError {
         source: codex_http_client::HttpError,
     },
 
+    #[error("remote featured plugin response from {url} stalled")]
+    Stalled { url: String },
+
     #[error("remote featured plugin response from {url} exceeds {max_bytes} bytes")]
     TooLarge { url: String, max_bytes: usize },
 
@@ -95,6 +98,9 @@ pub async fn fetch_remote_featured_plugin_ids(
                         url: url.clone(),
                         source,
                     }
+                }
+                crate::remote::PluginHttpResponseError::Stalled => {
+                    RemotePluginFetchError::Stalled { url: url.clone() }
                 }
                 crate::remote::PluginHttpResponseError::TooLarge { max_bytes } => {
                     RemotePluginFetchError::TooLarge {

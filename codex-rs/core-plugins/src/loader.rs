@@ -229,7 +229,7 @@ async fn load_plugin(
     }
 
     // Keep this shared lease through manifest, MCP, app and hook parsing.
-    // Publishers fail busy rather than replacing files midway through a read.
+    // Publishers wait for it rather than replacing files midway through a read.
     let installation = match installation {
         Ok(installation) => installation,
         Err(err) => {

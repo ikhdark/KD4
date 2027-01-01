@@ -2,7 +2,6 @@ use super::MarketplaceAddError;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub(super) fn clone_git_source(
     url: &str,
@@ -15,7 +14,6 @@ pub(super) fn clone_git_source(
         ref_name,
         sparse_paths,
         destination,
-        Duration::from_secs(30),
     )
     .map_err(MarketplaceAddError::Internal)
 }

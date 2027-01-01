@@ -59,7 +59,7 @@ fn remove_marketplace_sync(
     let marketplace_name = request.marketplace_name;
     validate_plugin_segment(&marketplace_name, "marketplace name")
         .map_err(MarketplaceRemoveError::InvalidRequest)?;
-    let operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+    let operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
         .map_err(|err| MarketplaceRemoveError::Internal(marketplace_operation_unavailable(err)))?;
 
     let reload_layers = || reload_config().map_err(|err| MarketplaceRemoveError::Internal(

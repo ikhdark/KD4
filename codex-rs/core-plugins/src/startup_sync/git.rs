@@ -7,8 +7,11 @@ use super::curated_plugins_repo_path;
 use super::ensure_marketplace_manifest_exists;
 use super::lock_publication_until;
 use crate::bounded_command::CommandError;
+use crate::bounded_command::GIT_COMMAND_TIMEOUT;
+use crate::bounded_command::GIT_TRANSFER_TIMEOUT;
 use crate::bounded_command::ensure_git_success;
 use crate::bounded_command::git_command;
+use crate::bounded_command::git_transfer_command;
 use crate::bounded_command::run_command;
 use std::path::Path;
 use std::process::Command;
@@ -17,8 +20,6 @@ use std::time::Duration;
 
 const OPENAI_PLUGINS_GIT_URL: &str = "https://github.com/openai/plugins.git";
 const CURATED_PLUGINS_FETCH_REF: &str = "refs/codex/curated-sync";
-
-const CURATED_PLUGINS_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn sync_openai_plugins_repo_via_git(
     refresh: &Refresh<'_>,
@@ -109,14 +110,14 @@ fn fetch_curated_plugins_commit_from(
     deadline: Deadline,
 ) -> Result<(), SyncError> {
     let fetch_refspec = format!("+{source_revision}:{CURATED_PLUGINS_FETCH_REF}");
-    let mut command = git_command(git_binary);
+    let mut command = git_transfer_command(git_binary);
     command
         .arg("-C")
         .arg(repo_path)
         .args(["fetch", "--depth", "1", "--no-tags"])
         .arg(source)
         .arg(fetch_refspec);
-    run_curated_git(&mut command, context, deadline, false).map(|_| ())
+    run_curated_git_within(GIT_TRANSFER_TIMEOUT, &mut command, context, deadline, false).map(|_| ())
 }
 
 fn run_staging_git(
@@ -137,11 +138,21 @@ fn run_curated_git(
     deadline: Deadline,
     local_checkout: bool,
 ) -> Result<Output, SyncError> {
+    run_curated_git_within(GIT_COMMAND_TIMEOUT, command, context, deadline, local_checkout)
+}
+
+fn run_curated_git_within(
+    timeout: Duration,
+    command: &mut Command,
+    context: &str,
+    deadline: Deadline,
+    local_checkout: bool,
+) -> Result<Output, SyncError> {
     deadline.remaining(context)?;
     // Git only exposes a status and diagnostic for a failed fetch, which both
     // uses the network and writes local objects. Recognize explicit local failures.
     command.env("LC_ALL", "C");
-    let output = run_command(command, context, CURATED_PLUGINS_GIT_TIMEOUT, Some(deadline.0))
+    let output = run_command(command, context, timeout, Some(deadline.0))
         .map_err(|err| match err {
             CommandError::Local(detail) => SyncError::Local(detail),
             CommandError::Transport(detail) => SyncError::Transport(detail),

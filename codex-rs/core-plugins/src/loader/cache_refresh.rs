@@ -347,7 +347,7 @@ fn lease_current_marketplace_plugin(
 ) -> Result<fs::File, String> {
     // The selected declaration must still belong to the admitted marketplace
     // and carry the same materialization and fallback inputs.
-    let lease = crate::installed_marketplaces::try_lock_marketplace_operation(
+    let lease = crate::installed_marketplaces::lock_marketplace_operation(
         codex_home,
         plugin_id.marketplace_name(),
     )

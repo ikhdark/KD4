@@ -382,7 +382,8 @@ impl GitPluginCommandError {
 }
 
 fn run_git(args: &[&str], cwd: Option<&Path>) -> Result<std::process::Output, GitPluginCommandError> {
-    run_git_with_timeout(args, cwd, std::time::Duration::from_secs(120))
+    let command = crate::bounded_command::git_transfer_command("git");
+    run_git_command(command, args, cwd, crate::bounded_command::GIT_TRANSFER_TIMEOUT)
 }
 
 fn run_git_with_timeout(
@@ -390,7 +391,15 @@ fn run_git_with_timeout(
     cwd: Option<&Path>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, GitPluginCommandError> {
-    let mut command = crate::bounded_command::git_command("git");
+    run_git_command(crate::bounded_command::git_command("git"), args, cwd, timeout)
+}
+
+fn run_git_command(
+    mut command: std::process::Command,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, GitPluginCommandError> {
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);

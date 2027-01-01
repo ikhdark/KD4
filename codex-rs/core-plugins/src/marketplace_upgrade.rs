@@ -14,7 +14,7 @@ use crate::installed_marketplaces::metadata::write_installed_marketplace_metadat
 use crate::marketplace::git::acquire_git_revision;
 use crate::marketplace::git::resolve_git_revision;
 use crate::installed_marketplaces::marketplace_install_root;
-use crate::installed_marketplaces::try_lock_marketplace_operation;
+use crate::installed_marketplaces::lock_marketplace_operation;
 use crate::marketplace::validate_marketplace_root;
 use crate::marketplace_policy::MarketplacePolicy;
 use codex_config::CONFIG_TOML_FILE;
@@ -26,14 +26,12 @@ use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use std::time::SystemTime;
 use tempfile::TempDir;
 
 /// Reload the initiating operation's layers and overrides, from a blocking worker.
 pub type ConfigLayerReload = Arc<dyn Fn() -> std::io::Result<ConfigLayerStack> + Send + Sync>;
 
-const MARKETPLACE_UPGRADE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MARKETPLACE_UPGRADE_PREPARE_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +244,7 @@ fn prepare_marketplace_upgrade(
     let (source, ref_name) = marketplace.git_source();
     let destination = install_root.join(&marketplace.name);
     let (observed_metadata, existing_root_valid) = {
-        let _operation = try_lock_marketplace_operation(codex_home, &marketplace.name)
+        let _operation = lock_marketplace_operation(codex_home, &marketplace.name)
             .map_err(crate::installed_marketplaces::marketplace_operation_unavailable)?;
         ensure_configured_git_marketplace_unchanged(
             reload_config,
@@ -263,7 +261,7 @@ fn prepare_marketplace_upgrade(
 
     // Network lookup and checkout run against private staging, not the live lease.
     check_git_marketplace_metadata_size(source, ref_name, &marketplace.sparse_paths)?;
-    let (remote_revision, selected_ref) = resolve_git_revision(source, ref_name, MARKETPLACE_UPGRADE_GIT_TIMEOUT)?;
+    let (remote_revision, selected_ref) = resolve_git_revision(source, ref_name)?;
     if existing_root_valid
         && observed_metadata.as_ref().is_some_and(|metadata| metadata.revision == remote_revision)
     {
@@ -297,7 +295,6 @@ fn prepare_marketplace_upgrade(
         &remote_revision,
         &marketplace.sparse_paths,
         staged_dir.path(),
-        MARKETPLACE_UPGRADE_GIT_TIMEOUT,
     )?;
     let marketplace_name = validate_marketplace_root(staged_dir.path())
         .map_err(|err| format!("failed to validate upgraded marketplace root: {err}"))?;
@@ -353,7 +350,7 @@ fn publish_marketplace_upgrade(
     record_in_base_config: bool,
     prepared: PreparedMarketplaceUpgrade,
 ) -> Result<Option<AbsolutePathBuf>, String> {
-    let _operation = try_lock_marketplace_operation(codex_home, &marketplace.name)
+    let _operation = lock_marketplace_operation(codex_home, &marketplace.name)
         .map_err(crate::installed_marketplaces::marketplace_operation_unavailable)?;
     ensure_configured_git_marketplace_unchanged(
         reload_config,

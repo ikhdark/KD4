@@ -49,8 +49,8 @@ const LOG_TARGET: &str = module_path!();
 const CURATED_PLUGINS_BACKUP_ARCHIVE_API_URL: &str =
     "https://chatgpt.com/backend-api/plugins/export/curated";
 const CURATED_PLUGINS_REFRESH_LOCK_FILE: &str = ".tmp/plugins.refresh.lock";
-const CURATED_PLUGINS_REFRESH_BUDGET: Duration = Duration::from_secs(60);
-const CURATED_PLUGINS_BOOTSTRAP_BUDGET: Duration = Duration::from_secs(120);
+/// A download that stalls ends by itself after 30 seconds, and the next transport starts.
+const CURATED_PLUGINS_SYNC_BUDGET: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug)]
 enum SyncError {
@@ -137,19 +137,17 @@ pub fn sync_openai_plugins_repo(
 fn sync_curated_plugins(
     codex_home: &Path,
 ) -> Result<String, SyncError> {
-    let start = Instant::now();
-    let refresh_deadline = Deadline(start + CURATED_PLUGINS_REFRESH_BUDGET);
-    let bootstrap_deadline = Deadline(start + CURATED_PLUGINS_BOOTSTRAP_BUDGET);
+    let deadline = Deadline(Instant::now() + CURATED_PLUGINS_SYNC_BUDGET);
     let gate = open_curated_lock(codex_home, CURATED_PLUGINS_REFRESH_LOCK_FILE, "refresh")
         .map_err(SyncError::Local)?;
     if !try_lock(&gate, true, "refresh")? {
-        return consume_in_flight_refresh(codex_home, &gate, bootstrap_deadline);
+        return consume_in_flight_refresh(codex_home, &gate, deadline);
     }
 
-    let has_snapshot = recover_and_read_committed_revision(codex_home, refresh_deadline)?.is_some();
+    let has_snapshot = recover_and_read_committed_revision(codex_home, deadline)?.is_some();
     let refresh = Refresh {
         home: codex_home,
-        deadline: if has_snapshot { refresh_deadline } else { bootstrap_deadline },
+        deadline,
         has_snapshot,
         swept_stale_dirs: Cell::new(false),
     };

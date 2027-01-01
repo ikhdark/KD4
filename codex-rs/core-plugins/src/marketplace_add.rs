@@ -131,7 +131,7 @@ fn add_marketplace_sync(
         let marketplace_name = existing.name;
         validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
             .map_err(MarketplaceAddError::InvalidRequest)?;
-        let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+        let _operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
             .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
         // The optimistic source lookup is not publication authority. Re-read
         // source, root and revision under the same lease used by remove/upgrade.
@@ -154,7 +154,7 @@ fn add_marketplace_sync(
             let marketplace_name = validate_marketplace_source_root(path)?;
             validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
                 .map_err(MarketplaceAddError::InvalidRequest)?;
-            let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+            let _operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
                 .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
             if validate_marketplace_source_root(path)? != marketplace_name {
                 return Err(MarketplaceAddError::changed_during_add());
@@ -220,7 +220,7 @@ fn add_marketplace_sync(
     ensure_marketplace_destination_is_inside_install_root(&install_root, &destination)?;
     // Downloads remain private and independent. Serialize only this name's
     // final revalidation/publication/config transaction and its rollback.
-    let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+    let _operation = crate::installed_marketplaces::lock_marketplace_operation(codex_home, &marketplace_name)
         .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
     // An identical source may have published while this checkout was being
     // prepared. Reuse the verified winner without changing its revision/config.

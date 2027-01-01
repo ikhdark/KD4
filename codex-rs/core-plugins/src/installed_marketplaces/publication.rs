@@ -13,6 +13,8 @@ use codex_plugin::validate_plugin_segment;
 use super::marketplace_install_root;
 
 const MARKETPLACE_PUBLICATION_READ_TIMEOUT: Duration = Duration::from_millis(250);
+// One plugin that the user opened, not the sum over all roots of a listing.
+const MARKETPLACE_PUBLICATION_DETAIL_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MARKETPLACE_PUBLICATION_READ_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -32,10 +34,10 @@ impl Default for MarketplacePublicationReadBudget {
 
 /// Stable same-marketplace operation lease. Acquire before config locking and
 /// retain through filesystem publication, config update, and any rollback.
-/// Reuse the existing nonblocking entry-lock owner; unrelated names do not wait.
-pub(crate) fn try_lock_marketplace_operation(codex_home: &Path, name: &str) -> std::io::Result<std::fs::File> {
+/// Reuse the entry-lock owner and its bounded wait; unrelated names do not wait.
+pub(crate) fn lock_marketplace_operation(codex_home: &Path, name: &str) -> std::io::Result<std::fs::File> {
     validate_plugin_segment(name, "marketplace name").map_err(std::io::Error::other)?;
-    crate::store::try_lock_plugin_cache_entry(&marketplace_install_root(codex_home).join(name))
+    crate::store::lock_plugin_cache_entry(&marketplace_install_root(codex_home).join(name))
 }
 
 /// Another process holds the operation lease, or its file cannot be opened.
@@ -93,7 +95,9 @@ pub(crate) fn lock_marketplace_publication_for_detail(
             open_or_create_marketplace_publication(&path)
         })
         .map_err(publication_fence_not_opened)?;
-    lock_marketplace_publication_shared(file, &mut MarketplacePublicationReadBudget::default())
+    lock_marketplace_publication_shared(file, &mut MarketplacePublicationReadBudget {
+        remaining: MARKETPLACE_PUBLICATION_DETAIL_TIMEOUT,
+    })
 }
 
 fn read_marketplace_publication(

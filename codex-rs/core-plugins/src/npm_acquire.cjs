@@ -12,7 +12,9 @@ const { pipeline } = require('node:stream/promises');
 const [npmCli, destination, maxBytesText, packageSpec, registry] = process.argv.slice(2);
 const maxBytes = Number(maxBytesText);
 
-async function acquire() {
+const STALL_MS = 60_000;
+
+async function acquire(stop) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new Error('Invalid acquisition byte limit');
   }
@@ -42,6 +44,8 @@ async function acquire() {
   // Registry routing/auth, proxies, TLS, offline mode and release policy are
   // evaluated by the npm installation's own config and fetch libraries.
   const cancel = new AbortController();
+  const stalled = Object.assign(new Error('Package download stalled'), { code: 'CODEX_NPM_STALLED' });
+  const stall = setTimeout(() => { stop(stalled); cancel.abort(); }, STALL_MS);
   const options = {
     ...config.flat, Arborist, preferOnline: true, ignoreScripts: true, signal: cancel.signal,
   };
@@ -54,6 +58,7 @@ async function acquire() {
     }
   }
   const manifest = await pacote.manifest(spec, { ...options, _isRoot: true });
+  stall.refresh();
   if (!manifest._id || !manifest._resolved) {
     throw new Error('Registry did not resolve the package archive');
   }
@@ -74,6 +79,7 @@ async function acquire() {
           return;
         }
         remaining -= chunk.length;
+        stall.refresh();
         done(null, chunk);
       },
     });
@@ -89,12 +95,16 @@ async function acquire() {
       throw oversized ? tooLarge : error;
     }
   }, { ...options, integrity: manifest._integrity });
+  clearTimeout(stall);
 }
 
-acquire().catch((error) => {
+// The stall ends the wait even if npm does not forward the cancellation.
+new Promise((done, stop) => { acquire(stop).then(done, stop); }).catch((error) => {
   // Do not print registry URLs, credentials or server-controlled messages.
   if (error?.code === 'CODEX_NPM_SIZE_LIMIT') {
     console.error(`npm package archive exceeds maximum size of ${maxBytes} bytes`);
+  } else if (error?.code === 'CODEX_NPM_STALLED') {
+    console.error(`npm package download stopped: no data for ${STALL_MS / 1000} seconds`);
   } else if (error?.code === 'MODULE_NOT_FOUND' || error?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
     console.error('The selected npm installation does not provide the npm streaming dependencies');
   } else {
@@ -103,4 +113,6 @@ acquire().catch((error) => {
     console.error(`npm package acquisition failed${code}`);
   }
   process.exitCode = 1;
+  // Leave time to flush the message, but do not wait for a request that hangs.
+  setTimeout(() => process.exit(), 500).unref();
 });

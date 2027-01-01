@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 mod installation_record;
 mod plugin_version;
@@ -158,7 +160,7 @@ impl PluginStore {
 
     fn lock_committed_plugin(&self, base: &AbsolutePathBuf) -> Result<fs::File, PluginStoreError> {
         let busy = |err| PluginStoreError::io(ENTRY_UNAVAILABLE, err);
-        let entry_lock = try_read_plugin_cache_entry(base.as_path()).map_err(busy)?;
+        let entry_lock = read_plugin_cache_entry(base.as_path()).map_err(busy)?;
         let record = transaction_record_path(base.as_path())
             .map_err(|err| PluginStoreError::io("failed to locate plugin transaction", err))?;
         let entry_lock = if plugin_path_exists(&record)
@@ -167,7 +169,7 @@ impl PluginStore {
             // Lock upgrades are not atomic. Reread the record under exclusive
             // ownership, and retain that lease for this first recovered read.
             drop(entry_lock);
-            let exclusive = try_lock_plugin_cache_entry(base.as_path()).map_err(busy)?;
+            let exclusive = lock_plugin_cache_entry(base.as_path()).map_err(busy)?;
             self.recover_under_entry_lock(base.as_path())
                 .map_err(|err| PluginStoreError::io(TRANSACTION_NOT_RECOVERED, err))?;
             exclusive
@@ -379,19 +381,45 @@ pub(crate) fn error_context_sub_error_type(context: &str) -> String {
     context.to_ascii_lowercase().replace(' ', "_")
 }
 
+const ENTRY_OWNER_WAIT: Duration = Duration::from_secs(10);
+const ENTRY_READER_WAIT: Duration = Duration::from_secs(2);
+const ENTRY_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Stable per-entry ownership. Never unlink the lock file: another process may
-/// still have its inode open. Nonblocking acquisition also avoids config/cache
-/// lock-order waits and leaves unrelated plugin keys independent.
+/// still have its inode open. Other owners hold it only for a short copy or swap.
+/// The wait is bounded, and the config lock is always taken after this one.
+pub(crate) fn lock_plugin_cache_entry(target_root: &Path) -> io::Result<fs::File> {
+    let file = open_plugin_cache_entry_lock(target_root)?;
+    wait_for_entry_lock(ENTRY_OWNER_WAIT, || file.try_lock())?;
+    Ok(file)
+}
+
+/// For background work that skips a busy entry instead of waiting for it.
 pub(crate) fn try_lock_plugin_cache_entry(target_root: &Path) -> io::Result<fs::File> {
     let file = open_plugin_cache_entry_lock(target_root)?;
     file.try_lock().map_err(io::Error::from)?;
     Ok(file)
 }
 
-fn try_read_plugin_cache_entry(target_root: &Path) -> io::Result<fs::File> {
+fn read_plugin_cache_entry(target_root: &Path) -> io::Result<fs::File> {
     let file = open_plugin_cache_entry_lock(target_root)?;
-    file.try_lock_shared().map_err(io::Error::from)?;
+    wait_for_entry_lock(ENTRY_READER_WAIT, || file.try_lock_shared())?;
     Ok(file)
+}
+
+fn wait_for_entry_lock(
+    limit: Duration,
+    try_lock: impl Fn() -> Result<(), fs::TryLockError>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match try_lock() {
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(ENTRY_LOCK_POLL_INTERVAL);
+            }
+            result => return result.map_err(io::Error::from),
+        }
+    }
 }
 
 fn open_plugin_cache_entry_lock(target_root: &Path) -> io::Result<fs::File> {

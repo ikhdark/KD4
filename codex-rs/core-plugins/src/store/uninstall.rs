@@ -15,7 +15,7 @@ use crate::store::recovery::TransactionRecovery;
 use crate::store::recovery::UNINSTALL_TRANSACTION_PREFIX;
 use crate::store::recovery::config_plugin_state;
 use crate::store::recovery::plugin_path_exists;
-use crate::store::try_lock_plugin_cache_entry;
+use crate::store::lock_plugin_cache_entry;
 
 #[derive(Debug)]
 pub(crate) struct PendingPluginUninstall {
@@ -97,7 +97,7 @@ impl Drop for PendingPluginUninstall {
 }
 
 pub(in crate::store) fn stage_plugin_uninstall(store: &PluginStore, path: &Path, remote_id: Option<&str>) -> Result<PendingPluginUninstall, PluginStoreError> {
-    let entry_lock = try_lock_plugin_cache_entry(path)
+    let entry_lock = lock_plugin_cache_entry(path)
         .map_err(|err| PluginStoreError::io(super::ENTRY_UNAVAILABLE, err))?;
     store.recover_under_entry_lock(path)
         .map_err(|err| PluginStoreError::io(super::TRANSACTION_NOT_RECOVERED, err))?;
