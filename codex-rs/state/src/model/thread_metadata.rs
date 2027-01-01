@@ -12,6 +12,7 @@ pub use codex_protocol::protocol::SortDirection;
 pub use codex_protocol::protocol::ThreadRelationFilter;
 pub use codex_protocol::protocol::ThreadSortKey as SortKey;
 use codex_protocol::protocol::ThreadSource;
+use codex_protocol::protocol::strip_user_message_prefix;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 use std::collections::HashMap;
@@ -274,8 +275,11 @@ impl ThreadMetadata {
         if self.title_is_explicit {
             return (!title.is_empty()).then_some(title);
         }
-        (!title.is_empty() && self.first_user_message.as_deref().map(str::trim) != Some(title))
-            .then_some(title)
+        // Rows from before the heading was recognized keep it in a derived title, while a reopened
+        // thread has the message without it. Both are still the same first message.
+        let title = strip_user_message_prefix(title);
+        let first = self.first_user_message.as_deref().map(strip_user_message_prefix);
+        (!title.is_empty() && first != Some(title)).then_some(title)
     }
 }
 
