@@ -53,7 +53,7 @@ const COMMAND_LOG_CHANGED: &str =
 const COMMAND_CAPTURE_SCOPE: &str =
     "finalized command capture only; not provider exposure or authentication";
 const COMMAND_RECOVERY_OVER_BUDGET: &str =
-    "Command recovery cannot fit this delivery budget. Call read_tool_output with the same artifact_id and any original source_thread_id, batching the original selectors. For a selector that does not fit alone, recover its required extent with bounded bytes selectors of the same log. A byte read alone does not establish a structured selection.";
+    "These selectors and their records do not fit one delivery. Send fewer of them to the same artifact; for one that does not fit alone, select bytes of the same log.";
 
 // A nested result is serialized into a code-mode cell and then into the outer
 // exec result. Reserve enough space for that outer envelope so a fitting exact
@@ -151,7 +151,14 @@ async fn select_and_deliver(
             "read_tool_output received unsupported payload".to_string(),
         ));
     };
-    let args = parse_read_tool_output_args(arguments)?;
+    let mut args = parse_read_tool_output_args(arguments)?;
+    // A call ID names the one result that the call left in this thread.
+    if args.source_thread_id.is_none()
+        && codex_tool_artifacts::command_log::parse_handle(&args.artifact_id).is_none()
+        && let Some(id) = invocation.session.artifact_of_call(&args.artifact_id).await
+    {
+        args.artifact_id = id;
+    }
     attempt.audit_only = args.audit_only;
     deliver_from_owner(invocation, attempt, args, /*redirected*/ false).await
 }

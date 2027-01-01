@@ -72,7 +72,7 @@ fn stale_revision(
 ) -> String {
     format!(
         "{form} revision guard failed for {path}: expected {expected}, current {current}. \
-        Re-read and reconcile before submitting a fresh patch."
+        No files were changed."
     )
 }
 

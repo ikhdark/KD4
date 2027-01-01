@@ -27,7 +27,7 @@ const MAX_FILES: usize = 256;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROWS: usize = 12;
 
-const NOTE: &str = "These files no longer are what this session left at the end of its last turn. Your earlier reads and edits of them are out of date: read them again before you rely on them, and keep the changes of others.";
+const NOTE: &str = "These files no longer are what this session left at the end of its last turn. Your earlier reads and edits of them are out of date. Keep the changes of others.";
 
 /// What changed the file since.
 #[derive(Clone, Copy, Serialize)]

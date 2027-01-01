@@ -289,6 +289,12 @@ impl UnifiedExecProcess {
             })
     }
 
+    /// The end of everything printed so far. Nothing counts as collected.
+    pub(super) fn latest_output(&self, max_bytes: usize) -> Option<String> {
+        let bytes = self.completion_output_buffer.try_lock().ok()?.latest_bytes(max_bytes);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     pub(super) fn cancellation_token(&self) -> CancellationToken {
         self.cancellation_token.clone()
     }

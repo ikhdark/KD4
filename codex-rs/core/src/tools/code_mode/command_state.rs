@@ -152,6 +152,16 @@ pub(in crate::tools::code_mode) fn nested_command_state(
     let mut state = command_result_state(result)?;
     state["call_id"] = call_id.into();
     state["tool"] = tool_name.name.clone().into();
+    if let Some(output) = result["output"].as_str() {
+        if command_owns_work(&state) {
+            remember_latest_output(&mut state, output);
+        } else if state["output_reduced"] == true && state["exit_code"].as_i64().is_some_and(|code| code != 0) {
+            let lines = critical_lines(output);
+            if !lines.is_empty() {
+                state["failure_lines"] = lines.into();
+            }
+        }
+    }
     if let ToolPayload::Function { arguments } = payload
         && let Ok(arguments) = serde_json::from_str::<JsonValue>(arguments)
     {
@@ -171,6 +181,41 @@ pub(in crate::tools::code_mode) fn nested_command_state(
         }
     }
     Some(state)
+}
+
+/// About the last 20 lines: enough to see how far a command is.
+pub(in crate::tools::code_mode) const LATEST_OUTPUT_BYTES: usize = 1_024;
+const FAILURE_LINES_BYTES: usize = 2_048;
+
+/// Shown with a live handle if the script printed nothing of the command.
+pub(in crate::tools::code_mode) fn remember_latest_output(state: &mut JsonValue, output: &str) {
+    let output = output.trim_end();
+    if output.is_empty() {
+        return;
+    }
+    let start = output.ceil_char_boundary(output.len().saturating_sub(LATEST_OUTPUT_BYTES));
+    // Begin with a whole line where the kept part has one.
+    let tail = match output[start..].split_once('\n') {
+        Some((_, rest)) if start > 0 => rest,
+        _ => &output[start..],
+    };
+    state["latest_output"] = tail.into();
+}
+
+/// The lines that name the failure, from the part that the command returned.
+fn critical_lines(output: &str) -> Vec<&str> {
+    let mut kept = Vec::new();
+    let mut bytes = 0;
+    for line in output.lines().map(str::trim_end) {
+        if codex_command_analysis::shell_output_summary::is_critical_output_line(line) && !kept.contains(&line) {
+            bytes += line.len();
+            if bytes > FAILURE_LINES_BYTES {
+                break;
+            }
+            kept.push(line);
+        }
+    }
+    kept
 }
 
 /// Completed successful commands already have exact packet/history custody.

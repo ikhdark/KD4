@@ -40,7 +40,7 @@ pub(super) async fn subscribe_events(
     filter.validate(limits.max_timeout_ms).map_err(|message| argument_refusal(&message))?;
     let incarnation = args.incarnation.ok_or_else(|| FunctionCallError::structured(ToolFailure::no_effects(
         ToolFailureCode::StaleInput,
-        "event_filter requires the originating process incarnation",
+        "no process with this session_id was started here",
     )))?;
     let mut durable_error = None;
     if session.services.unified_exec_manager.process_incarnation(args.session_id).await.is_none() {

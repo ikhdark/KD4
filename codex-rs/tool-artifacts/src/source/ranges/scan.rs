@@ -138,6 +138,22 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// After a pass that did not go through `read`: whether the file still begins with what it read.
+    pub async fn settle_prefix(&mut self, size: u64, prefix: (u64, [u8; 32])) -> Result<(), String> {
+        let last = size.min(1);
+        self.read(size - last, last as usize).await?;
+        if !self.moved {
+            return Ok(());
+        }
+        let path = self.path.to_abs_path().map_err(|error| error.to_string())?;
+        let again = tokio::task::spawn_blocking(move || {
+            let mut source = Hashed::new(std::io::Read::take(std::fs::File::open(path.as_path())?, prefix.0));
+            std::io::copy(&mut source, &mut std::io::sink())?;
+            std::io::Result::Ok(source.finish())
+        }).await.map_err(|error| error.to_string())?.map_err(|error| format!("unable to read rows: {error}"))?;
+        if again == prefix { Ok(()) } else { Err(self.rewritten(PREFIX_CHANGED)) }
+    }
+
     fn rewritten(&mut self, message: &str) -> String {
         self.change = Some(Change::Rewritten);
         message.into()
@@ -157,6 +173,32 @@ impl<'a> Reader<'a> {
             pos += len as u64;
         }
         Ok(bytes)
+    }
+}
+
+/// A source with the length and the digest of what was read from it.
+pub(super) struct Hashed<R> {
+    source: R,
+    bytes: u64,
+    digest: Sha256,
+}
+
+impl<R: std::io::Read> Hashed<R> {
+    pub fn new(source: R) -> Self {
+        Self { source, bytes: 0, digest: Sha256::new() }
+    }
+
+    pub fn finish(self) -> (u64, [u8; 32]) {
+        (self.bytes, self.digest.finalize().into())
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Hashed<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.source.read(buffer)?;
+        self.digest.update(&buffer[..count]);
+        self.bytes += count as u64;
+        Ok(count)
     }
 }
 

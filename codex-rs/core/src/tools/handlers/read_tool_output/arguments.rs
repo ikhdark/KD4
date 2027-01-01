@@ -67,7 +67,8 @@ pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOut
     if audit_with_content(arguments) {
         return Err(FunctionCallError::RespondToModel(AUDIT_EXCLUDES_CONTENT.into()));
     }
-    parse_arguments(arguments).map_err(|err| match err {
+    let pasted = without_result_fields(arguments);
+    parse_arguments(pasted.as_deref().unwrap_or(arguments)).map_err(|err| match err {
         FunctionCallError::Structured(mut failure) => {
             let detail = failure
                 .message
@@ -79,6 +80,24 @@ pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOut
         }
         err => err,
     })
+}
+
+/// Fields of a result of this tool, when Astra passes a recovery recipe or row back as it came.
+/// A `continuation` is the selector of the next page.
+fn without_result_fields(arguments: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(arguments).ok()?;
+    let fields = value.as_object_mut()?;
+    let count = fields.len();
+    for name in ["note", "notice", "message", "instruction"] {
+        fields.remove(name);
+    }
+    if let Some(next) = fields.remove("continuation")
+        && next.is_object() && fields.get("selectors").is_none_or(Value::is_null)
+    {
+        fields.insert("selectors".into(), Value::Array(vec![next]));
+        return Some(value.to_string());
+    }
+    (fields.len() < count).then(|| value.to_string())
 }
 
 /// The schema otherwise reports only its accepted selector kinds.

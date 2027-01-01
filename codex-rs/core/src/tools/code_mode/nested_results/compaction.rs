@@ -5,9 +5,9 @@ use sha2::Sha256;
 const RESULT_ALREADY_EMITTED: &str =
     "Exact result appears earlier in this cell output and its canonical artifact; do not replay the call.";
 const EMITTED_JSON_STRING_SOURCE: &str =
-    "UTF-8 input_text cell content items joined with LF; omit non-text items, the script wrapper header, and this recovery directory. Slice start_byte..start_byte+encoded_bytes and JSON-decode the string.";
+    "Already printed earlier in this cell output, as a JSON string.";
 const EMITTED_PREFIX_SOURCE: &str =
-    "UTF-8 input_text cell content items joined with LF; omit non-text items, Script failed wrapper header, and this recovery directory. Slice start_byte..start_byte+canonical_bytes, verify SHA-256, then append suffix.";
+    "Already printed earlier in this cell output; suffix follows it.";
 
 
 /// Reference only complete source bodies already present in one admitted item.

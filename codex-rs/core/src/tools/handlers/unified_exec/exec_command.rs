@@ -53,6 +53,7 @@ use launch_analysis::LaunchAnalysis;
 use launch_analysis::LaunchDecision;
 use launch_analysis::analyze_launch;
 use launch_result::LaunchedCommand;
+pub(in crate::tools::handlers::unified_exec) use observed_receipt::note_command_log;
 use launch_result::settle_launch;
 use request::resolve_request;
 
@@ -122,6 +123,7 @@ impl ExecCommandHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let preparation_phase =
             crate::tools::tool_dispatch_trace::begin_tool_phase("exec_handler_preparation");
+        let call = invocation.clone();
         let ToolInvocation {
             session,
             step_context,
@@ -171,9 +173,20 @@ impl ExecCommandHandler {
         drop(preparation_phase);
         let attempt = identify_attempt(&context, &site, &tracker, &analysis, &attempt_context).await;
         if let Some(key) = &attempt.managed_build_wait_key
-            && let Some(refusal) = manager.managed_build_wait_refusal(key).await
+            && let Some((session_id, incarnation)) = manager.equal_managed_build(key).await
         {
-            return Err(FunctionCallError::structured(refusal));
+            return super::WriteStdinHandler::default().join_build(call, session_id, incarnation).await;
+        }
+        // Only a build that stands alone: nothing else of the call is lost with it.
+        if analysis.contents.single_work().is_some_and(|found| found.class.only_compiles())
+            && let Some(missing) = crate::tools::source_graph::before_build(&session, site.native_cwd.as_path()).await
+        {
+            let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
+                codex_protocol::tool_failure::ToolFailureCode::Failed,
+                missing["note"].as_str().unwrap_or_default(),
+            );
+            failure.details = Some(missing);
+            return Err(FunctionCallError::structured(failure));
         }
         let LaunchAnalysis {
             args,

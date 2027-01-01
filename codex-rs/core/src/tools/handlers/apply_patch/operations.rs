@@ -23,6 +23,7 @@ const NATIVE_RECEIPT_BOUNDARY: &str = "native_patch_settlement";
 const RECEIPT_STORAGE: &str = "owned-sha256-v1";
 // Disjoint from the process-scoped "<approval UUID>:<runtime>" owner IDs.
 const LOCAL_RECEIPT_OWNER: &str = "local-filesystem-v1";
+const OWNER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn checkpoint_unconfirmed(e: impl std::fmt::Display) -> String {
     format!("Native patch checkpoint could not be confirmed: {e}. Do not reapply.")
@@ -33,7 +34,7 @@ fn patch_operation_unrecoverable(id: impl std::fmt::Display, e: impl std::fmt::D
 }
 
 fn patch_operation_owned_by_live_task(id: impl std::fmt::Display) -> String {
-    format!("Patch operation {id} is owned by a live mutation task. Recover this identity after its owner settles; do not submit another patch.")
+    format!("Patch operation {id} still runs in another call. Do not submit it again; its own call returns the result.")
 }
 
 fn patch_reservation_incomplete(id: impl std::fmt::Display) -> String {
@@ -275,7 +276,14 @@ pub(in crate::tools::handlers) fn begin(
         }
         Err(error) => return Err(unknown(patch_operation_unrecoverable(id, &error))),
     };
-    file.try_lock().map_err(|_| unknown(patch_operation_owned_by_live_task(id)))?;
+    // The owner holds the lock until its receipt is written: wait for that receipt.
+    let waited = std::time::Instant::now();
+    while file.try_lock().is_err() {
+        if waited.elapsed() >= OWNER_WAIT {
+            return Err(unknown(patch_operation_owned_by_live_task(id)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     // The reservation must be complete. A single interrupted terminal append
     // can use the independently published native checkpoint, never the torn
     // bytes; do not rewrite either historical record during lookup.

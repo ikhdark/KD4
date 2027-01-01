@@ -40,6 +40,62 @@ fn with_brace_expansion_hint(script: &str, diagnostic: String) -> String {
     }
 }
 
+const MAX_BRACE_LISTS: usize = 8;
+
+/// The Bash brace lists that stop the parser, each with the words that Bash would make of it.
+/// `None` if the script without them still has a syntax error.
+pub fn powershell_brace_lists(command: &[String]) -> Option<Vec<(String, String)>> {
+    let (executable, args) = command.split_first()?;
+    let PowershellInvocation::InlineCommand { script, .. } = parse_powershell_invocation(args) else {
+        return None;
+    };
+    let mut script = script.to_owned();
+    let mut lists = Vec::new();
+    for _ in 0..=MAX_BRACE_LISTS {
+        let diagnostic = match parse_with_powershell_ast(executable, &script) {
+            PowershellParseOutcome::SyntaxError(diagnostic) => diagnostic,
+            PowershellParseOutcome::Failed => return None,
+            _ => return (!lists.is_empty()).then_some(lists),
+        };
+        let chars = script.chars().collect::<Vec<_>>();
+        let (start, end) = word_bounds_at(&chars, first_error_offset(&script, &diagnostic)?)?;
+        let word = chars[start..end].iter().collect::<String>();
+        let separator = if runs_cmdlet(&chars[..start]) { "," } else { " " };
+        let words = expand_braces(&word, separator)?;
+        script = chars[..start].iter().chain(words.chars().collect::<Vec<_>>().iter()).chain(&chars[end..]).collect();
+        lists.push((word, words));
+    }
+    None
+}
+
+/// `a/{b,c}.rs` as `a/b.rs a/c.rs`. Only plain words: anything else can mean something in PowerShell.
+fn expand_braces(word: &str, separator: &str) -> Option<String> {
+    let plain = |text: &str| text.chars().all(|c| c.is_alphanumeric() || "_-./\\:=*?,".contains(c));
+    let (before, rest) = word.split_once('{')?;
+    let (list, after) = rest.split_once('}')?;
+    if !list.contains(',') || ![before, list, after].into_iter().all(plain)
+        || before.contains(',') || after.contains(',')
+    {
+        return None;
+    }
+    Some(list.split(',').map(|item| format!("{before}{item}{after}")).collect::<Vec<_>>().join(separator))
+}
+
+/// A cmdlet takes several paths as one list, a program as several words.
+fn runs_cmdlet(before: &[char]) -> bool {
+    const ALIASES: [&str; 14] =
+        ["cat", "cp", "copy", "del", "dir", "gc", "gci", "ls", "move", "mv", "rm", "ri", "sls", "type"];
+    let before = before.iter().collect::<String>();
+    let command = before.rsplit(['\n', ';', '|', '&', '(', '{', '=']).next().unwrap_or_default();
+    let Some(name) = command.split_whitespace().next() else { return false };
+    ALIASES.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+        || name.split_once('-').is_some_and(|(verb, noun)| {
+            [verb, noun].into_iter().all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphabetic()))
+                && !name.contains('.')
+                && verb.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        })
+}
+
 /// Character offset of the first `line L, column C (...)` diagnostic.
 fn first_error_offset(script: &str, diagnostic: &str) -> Option<usize> {
     let position = diagnostic.lines().next()?.strip_prefix("line ")?;

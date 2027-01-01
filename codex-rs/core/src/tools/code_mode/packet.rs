@@ -86,6 +86,8 @@ pub(super) struct CodeModePacketMetrics {
     pub(super) command_states: Vec<JsonValue>,
     pub(super) process_handles: std::collections::BTreeSet<(u32, uuid::Uuid)>,
     pub(super) next_nested_ordinal: usize,
+    /// When the cell sent its first nested call.
+    pub(super) first_call_at: Option<std::time::SystemTime>,
     // Cumulative owner proof, independent of bounded packet presentation.
     pub(super) settled_calls: SettledCalls,
     // Pre-admission steering is neither a started call nor a failed tool.
@@ -194,6 +196,7 @@ pub(super) struct CodeModePacketReceipt {
     pub(super) returned_failures: Vec<ReturnedFailure>,
     /// Nested calls this cell has admitted so far; zero proves none ever started.
     pub(super) nested_calls_admitted: usize,
+    pub(super) first_call_at: Option<std::time::SystemTime>,
     pub(super) settled_calls: SettledCalls,
 }
 

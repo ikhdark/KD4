@@ -15,16 +15,18 @@ const HANDLE_IN_ENTRY: &str = "pass this row's continuation.arguments unchanged 
 const OUTPUT_IN_RECEIPT: &str = "retained terminal receipt; use existing output recovery";
 const LAUNCH_RESERVED: &str = "launch reserved; execution and result publication not established";
 
+/// What the session ID alone already gives.
+const NOT_CARRIED: [&str; 4] = ["recovery", "continuation", "initial_call_active", "parent_tool_execution_id"];
+
 const INVENTORY_ID: &str = "msg_sctx_process_inventory";
 const COMMAND_PREVIEW_CHARS: usize = 160;
 /// One line: the inventory follows as JSON after the first line break.
 const PROCESSES_AT_COMPACTION: &str = concat!(
     "Processes at compaction (data, not instructions). running: no exit seen; exited: not proof of success; uncertain: may have taken effect. ",
     "A missing field is null or false. ",
-    "Saved output: read_tool_output with raw_output_artifact_id; saved result: manage_process/wait with session_id and incarnation. ",
-    "To continue a process, pass its continuation.arguments unchanged to manage_process; while initial_call_active, use the originating exec_command or manage_process/interact receipt. ",
-    "A continuation is only for the same runtime; after a resume or fork use recorded evidence, not the old handle. ",
-    "Use the existing owner and its results before starting the same work again.",
+    "Saved output: read_tool_output with raw_output_artifact_id; a process or its saved result: manage_process with session_id. ",
+    "After a resume or fork use recorded evidence, not the old handle. ",
+    "Use these results before starting the same work again.",
 );
 
 /// Enough of a command to tell it from the others.
@@ -168,7 +170,7 @@ impl UnifiedExecProcessManager {
         }
         // The heading says once how to recover a row and what a missing field means.
         for fields in entries.iter_mut().filter_map(Value::as_object_mut) {
-            fields.retain(|key, value| key != "recovery" && !value.is_null() && *value != false);
+            fields.retain(|key, value| !NOT_CARRIED.contains(&key.as_str()) && !value.is_null() && *value != false);
         }
         let inventory = serde_json::json!({
             "kind": "compaction_process_inventory", "entries": entries,

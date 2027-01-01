@@ -12,6 +12,8 @@ use super::CodeModePacketReceipt;
 use super::ExecContext;
 use super::command_result_state;
 use super::state_process_handle;
+use crate::tools::code_mode::command_state::LATEST_OUTPUT_BYTES;
+use crate::tools::code_mode::command_state::remember_latest_output;
 pub(super) use crate::tools::code_mode::command_state::command_state_proven_success;
 pub(super) use visible_receipts::command_control_receipts;
 
@@ -30,7 +32,14 @@ pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut Code
         let Some(result) = exec.session.services.unified_exec_manager.try_finish_for_packet(
             process_id, incarnation, exec.turn.model_info.truncation_policy.into(),
             Some(codex_code_mode::MAX_NESTED_COMMAND_OUTPUT_TOKENS),
-        ) else { continue; };
+        ) else {
+            if let Some(latest) = exec.session.services.unified_exec_manager
+                .peek_latest_output(process_id, incarnation, LATEST_OUTPUT_BYTES)
+            {
+                remember_latest_output(state, &latest);
+            }
+            continue;
+        };
         let result = result.code_mode_result(&ToolPayload::Function { arguments: "{}".into() });
         let Some(mut refreshed) = command_result_state(&result) else { continue; };
         // Completion proof may be fresh even though the script saw only a live

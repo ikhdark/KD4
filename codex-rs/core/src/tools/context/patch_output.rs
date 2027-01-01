@@ -16,7 +16,7 @@ use added_line_advisories::scan_added_lines;
 
 const PATCH_FAILED: &str = "Patch failed; inspect the retained diagnostic and change receipt.";
 const INSPECT_UNREPORTED_CHANGES: &str =
-    "Inspect the committed receipt and current files; additional changes may be unreported. Do not replay the patch.";
+    "details.files_now is what the files of this patch hold now; other changes may be unreported. Do not replay the patch.";
 const RECONCILE_RETAINED_FILES: &str =
     "Inspect manifest[].cleanup_required and reconcile retained files before writing again.";
 const USE_RETAINED_SUFFIX: &str =
@@ -284,6 +284,28 @@ impl ApplyPatchToolOutput {
         }
     }
 
+    /// The patch does not know what it left behind, so look.
+    fn files_now(&self) -> JsonValue {
+        const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        self.manifest.iter().take(32).map(|entry| {
+            use sha2::Digest;
+            let path = std::path::Path::new(&entry.path);
+            let bytes = match path.metadata() {
+                Ok(file) if file.len() <= MAX_FILE_BYTES => std::fs::read(path).map_err(|error| error.kind()),
+                Ok(file) => return serde_json::json!({"path": entry.path, "bytes": file.len()}),
+                Err(error) => Err(error.kind()),
+            };
+            match bytes {
+                Ok(bytes) => serde_json::json!({
+                    "path": entry.path, "bytes": bytes.len(),
+                    "sha256": hex::encode(sha2::Sha256::digest(&bytes)),
+                }),
+                Err(std::io::ErrorKind::NotFound) => serde_json::json!({"path": entry.path, "exists": false}),
+                Err(error) => serde_json::json!({"path": entry.path, "unreadable": error.to_string()}),
+            }
+        }).collect()
+    }
+
     pub(crate) fn failure(&self) -> Option<codex_protocol::tool_failure::ToolFailure> {
         use codex_protocol::tool_failure::{ToolEffectsState, ToolFailure, ToolFailureCode};
         if self.success && self.changes_exact { return None; }
@@ -297,7 +319,9 @@ impl ApplyPatchToolOutput {
             // over an otherwise correctable input classification.
             let cause_code = failure.code;
             failure.code = ToolFailureCode::UncertainEffects;
-            failure.details.get_or_insert_with(|| serde_json::json!({}))["cause_code"] = serde_json::json!(cause_code);
+            let details = failure.details.get_or_insert_with(|| serde_json::json!({}));
+            details["cause_code"] = serde_json::json!(cause_code);
+            details["files_now"] = self.files_now();
             failure.safe_next_actions.insert(0, INSPECT_UNREPORTED_CHANGES.into());
             ToolEffectsState::Unknown
         } else if cleanup {

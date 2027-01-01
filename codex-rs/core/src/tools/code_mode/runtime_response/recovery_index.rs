@@ -4,9 +4,7 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const NOTICE_DECODER: &str =
-    "await recovery_directory(notice) returns historical rows, not fresh execution";
-const DIRECTORY_DECODER: &str = "await recovery_directory(directory)";
+const READ_A_ROW: &str = "read_tool_output takes a row's call_id or artifact_id as artifact_id";
 
 const DIRECTORY_VERSION: u8 = 1;
 
@@ -42,7 +40,6 @@ impl DirectoryIdentity {
         Some(json!({
             "version": DIRECTORY_VERSION,
             "selector": selector,
-            "decoder": NOTICE_DECODER,
         }))
     }
 }
@@ -92,7 +89,7 @@ pub(super) fn compact(directory: &mut Value) -> bool {
     }
     let header = json!({
         "version": DIRECTORY_VERSION,
-        "decoder": DIRECTORY_DECODER,
+        "note": READ_A_ROW,
         "call_id_prefix":prefix,
         "columns":["call_id_suffix","tool_name","artifact_id","canonical_bytes","canonical_sha256","summary_or_null"],
         "failed":false,

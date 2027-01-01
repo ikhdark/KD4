@@ -49,16 +49,14 @@ const COVERAGE_NOT_PERSISTED: &str = "managed-patch coverage could not be persis
 const EVIDENCE_NOT_SETTLED: &str = "managed-patch evidence could not be settled durably";
 const CONSUMERS_NOT_CERTIFIED: &str = "External and dynamic consumers are not certified.";
 const READBACK_HEADING: &str =
-    "Dependency reconciliation: readback diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):";
+    "Readback of the static references of this checkout:";
 const REFERENCES_VERIFIED: &str =
-    "Dependency reconciliation: verified within the supported checkout-local static reference scope; external and dynamic consumers are not certified.";
-const POSTIMAGES_VERIFIED: &str =
-    "Dependency reconciliation: verified exact postimages; no supported reference transition detected. Semantic consumers are not certified.";
+    "The static references of this checkout to what was moved are verified.";
 const UNRELATED_DEPENDENCIES_HEADING: &str =
     "\nPre-existing unrelated dependencies (not changed):\n- ";
 
-const FILE_LIMIT: usize = 64;
-const REPLACEMENT_LIMIT: usize = 256;
+const FILE_LIMIT: usize = 256;
+const REPLACEMENT_LIMIT: usize = 2048;
 pub(crate) const COVERAGE_INCOMPLETE: &str = "dependency_coverage_incomplete";
 const RECONCILIATION_CANCELLED: &str = "turn cancelled before reconciliation";
 
@@ -218,8 +216,11 @@ impl Reconciliation {
             )
         } else if self.reference_inventory {
             REFERENCES_VERIFIED.into()
+        } else if self.unrelated.is_empty() {
+            // Nothing moved and every written file reads back as planned: the result says so.
+            return None;
         } else {
-            POSTIMAGES_VERIFIED.into()
+            String::new()
         };
         if !self.unrelated.is_empty() {
             note.push_str(UNRELATED_DEPENDENCIES_HEADING);

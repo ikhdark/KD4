@@ -38,6 +38,7 @@ use event_subscription::SubscriptionLimits;
 use event_subscription::subscribe_events;
 use handle_authority::HandleAuthority;
 use handle_authority::authorize_handle;
+use handle_authority::fill_incarnation;
 use outcome::DispatchedInteraction;
 use outcome::InteractionOutcome;
 use outcome::settle_outcome;
@@ -57,6 +58,8 @@ const WAIT_FOR_OUTPUT_WITH_INPUT: &str =
 const RECOVER_STREAMS_CONFLICT: &str =
     "recover_streams is for ordinary polling without input, shutdown or observation-only options";
 
+const JOINED_BUILD: &str =
+    "No second build was started: this is the equal build that this request already runs, on the same sources.";
 const SHUTDOWN_OWNER_UNAVAILABLE: &str =
     "No shutdown was dispatched: this incarnation no longer has a live owner.";
 
@@ -147,7 +150,7 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let result = self.handle_call(invocation).await;
+            let result = self.handle_call(invocation, None).await;
             tracing::info!(event.name = "codex.unified_exec.handler_elapsed", tool = "write_stdin",
                 end_to_end_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 transport_success = result.is_ok(), endpoint = "handler_return",
@@ -164,9 +167,22 @@ fn argument_refusal(message: &str) -> FunctionCallError {
 }
 
 impl WriteStdinHandler {
+    /// Answers a build call with the equal build that this request already started.
+    pub(super) async fn join_build(
+        &self,
+        mut call: ToolInvocation,
+        session_id: u32,
+        incarnation: uuid::Uuid,
+    ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
+        let handle = codex_protocol::tool_failure::ToolOperationHandle::process_collection(session_id, incarnation);
+        call.payload = ToolPayload::Function { arguments: handle.arguments["arguments"].to_string() };
+        self.handle_call(call, Some(JOINED_BUILD)).await
+    }
+
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
+        notice: Option<&str>,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let ToolInvocation {
             session,
@@ -187,7 +203,8 @@ impl WriteStdinHandler {
             }
         };
 
-        let args: WriteStdinArgs = parse_arguments(&arguments)?;
+        let mut args: WriteStdinArgs = parse_arguments(&arguments)?;
+        fill_incarnation(&session, &mut args).await;
         if args.recover_streams
             && (!args.intent().passive
                 || args.acknowledge_only || args.status_only || args.event_filter.is_some()
@@ -346,7 +363,12 @@ impl WriteStdinHandler {
             failure_bound,
         };
         match settle_outcome(&interaction, response).await? {
-            InteractionOutcome::Response(response) => Ok(finish_receipt(&interaction, *response).await),
+            InteractionOutcome::Response(mut response) => {
+                if let Some(notice) = notice {
+                    super::append_notice(&mut response.repair_notice, "\n", notice);
+                }
+                Ok(finish_receipt(&interaction, *response).await)
+            }
             InteractionOutcome::Finished(receipt) => Ok(receipt),
         }
     }

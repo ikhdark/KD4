@@ -22,6 +22,7 @@ use crate::shell_detect::installed_pwsh_path;
 use crate::shell_detect::is_pwsh_executable;
 use process::PowershellParserProcess;
 use process::with_cached_process;
+pub use syntax_error::powershell_brace_lists;
 pub use syntax_error::powershell_command_syntax_error;
 pub(crate) use trusted_host::is_trusted_powershell_host;
 pub(crate) use trusted_host::trusted_powershell_host_path;

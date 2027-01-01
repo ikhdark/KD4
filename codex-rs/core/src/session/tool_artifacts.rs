@@ -8,6 +8,34 @@ use super::tool_history_evidence::RECONCILIATION_GATE_OPEN;
 
 const HISTORY_NOT_DURABLE: &str = "completed-tool history is not durable";
 
+/// The saved output of finished commands by call. The history records other results only.
+#[derive(Default)]
+struct CommandLogs(std::sync::Mutex<HashMap<String, String>>);
+
+const MAX_COMMAND_LOGS: usize = 1024;
+
+impl Session {
+    pub(crate) fn note_command_log(&self, call_id: &str, artifact_id: String) {
+        let logs = self.session_extension_data().get_or_init(CommandLogs::default);
+        let mut logs = logs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if logs.len() >= MAX_COMMAND_LOGS {
+            logs.clear();
+        }
+        logs.insert(call_id.to_owned(), artifact_id);
+    }
+
+    /// The one saved result that a call of this thread left.
+    pub(crate) async fn artifact_of_call(&self, call_id: &str) -> Option<String> {
+        let log = self.session_extension_data().get::<CommandLogs>().and_then(|logs| {
+            logs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(call_id).cloned()
+        });
+        match log {
+            Some(id) => Some(id),
+            None => self.state.lock().await.history.tool_history_state_ref().artifact_of_call(call_id),
+        }
+    }
+}
+
 /// Why `Session::retain_exact_source` kept nothing. Callers own the error text.
 pub(crate) enum ExactSourceError {
     /// The bytes are not durable in full.

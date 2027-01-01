@@ -274,12 +274,21 @@ impl ReadFileArgs {
             && self.selectors.as_deref().is_some_and(|selectors| selects_live_ranges(selectors, false))
     }
 
+    /// Whether the only file with the name of a missing one can answer: nothing in the read
+    /// counts positions in the missing file or proves an edit of it.
+    pub(super) fn follows_moved_file(&self) -> bool {
+        self.browses_source(/*whole*/ true)
+    }
+
     pub(super) fn browses_rust_module(&self) -> bool {
-        self.path.ends_with(".rs")
-            && self.intent.is_none()
+        self.path.ends_with(".rs") && self.browses_source(/*whole*/ false)
+    }
+
+    fn browses_source(&self, whole: bool) -> bool {
+        self.intent.is_none()
             && self.revision.is_none() && self.if_source_hash.is_none()
             && self.encoding.is_none() && self.if_file_revision.is_none()
-            && self.selectors.as_ref().is_some_and(|selectors| {
+            && self.selectors.as_ref().map_or(whole, |selectors| {
                 !selectors.is_empty() && selectors.iter().all(|selector| match selector {
                     FileSelector::Structure(structure::StructureSelector::Symbol { .. })
                     | FileSelector::Exact(ToolOutputSelector::Search { start_byte: 0, .. }) => true,

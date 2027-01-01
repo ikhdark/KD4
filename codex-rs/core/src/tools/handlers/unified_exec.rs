@@ -9,6 +9,7 @@ mod post_hook;
 mod repair_notice;
 mod resolved_command;
 mod search_diagnostics;
+pub(in crate::tools::handlers) mod search_follow_up;
 mod write_stdin;
 
 pub use exec_command::ExecCommandHandler;

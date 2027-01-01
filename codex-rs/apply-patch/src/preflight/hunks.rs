@@ -268,7 +268,11 @@ pub(crate) async fn preflight_hunks_interruptible(
                     }
                     Ok(_) => {
                         failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
-                        let message = format!("{}. No files were changed.", occupied_addition(&path));
+                        let present = fs.read_file(&path).await.ok();
+                        let message = format!(
+                            "{}{} No files were changed.",
+                            occupied_addition(&path), present_content(hunk.path(), contents, present.as_deref()),
+                        );
                         let error = if endpoint.is_some() {
                             ApplyPatchError::RevisionGuardMismatch(message)
                         } else {
@@ -342,6 +346,21 @@ pub(crate) fn occupied_addition(path: &codex_utils_path_uri::PathUri) -> String 
         "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash",
         path.inferred_native_path_string(),
     )
+}
+
+/// What an occupied addition needs next: nothing, or the header that replaces the file.
+fn present_content(path: &std::path::Path, wanted: &str, present: Option<&[u8]>) -> String {
+    use sha2::Digest;
+    match present {
+        Some(present) if present == wanted.as_bytes() => {
+            ". It already has exactly this content: leave this file out of the patch.".into()
+        }
+        Some(present) => format!(
+            " {}. `*** Update File: {}` changes it.",
+            hex::encode(sha2::Sha256::digest(present)), path.display(),
+        ),
+        None => ".".into(),
+    }
 }
 
 fn edits_result_of_hunk_note(previous_hunk: usize) -> String {

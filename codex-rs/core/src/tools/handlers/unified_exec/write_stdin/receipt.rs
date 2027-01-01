@@ -78,5 +78,6 @@ pub(super) async fn finish_receipt(
             &session.thread_id.to_string(),
         )
         .await;
+    crate::tools::handlers::unified_exec::exec_command::note_command_log(session, &response);
     boxed_tool_output(response)
 }

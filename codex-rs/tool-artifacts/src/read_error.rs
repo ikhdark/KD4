@@ -22,6 +22,8 @@ pub const PRIOR_OUTPUT: &str = "Output already in context remains usable.";
 pub enum ReadToolOutputError {
     InvalidArtifactId,
     InvalidRange(String),
+    /// Fewer selectors in one call can fit.
+    SelectorsOverBudget,
     Expired,
     StillWriting,
     Io(String),
@@ -35,6 +37,9 @@ pub enum ReadToolOutputError {
         known_descendant: bool,
     },
 }
+
+const SELECTORS_OVER_BUDGET: &str =
+    "the selector and its recovery record do not fit the output budget; select a smaller part of the same artifact and do not rerun the producer";
 
 impl ReadToolOutputError {
     pub(super) fn read_failed(err: impl fmt::Display) -> Self {
@@ -52,6 +57,7 @@ impl ReadToolOutputError {
     pub fn for_model(&self) -> String {
         match self {
             Self::InvalidArtifactId => "artifact_id must be a UUID".to_string(),
+            Self::SelectorsOverBudget => SELECTORS_OVER_BUDGET.into(),
             Self::InvalidRange(message) | Self::Io(message) | Self::Corrupt(message) => message.clone(),
             Self::Expired => ARTIFACT_EXPIRED_MESSAGE.to_string(),
             Self::StillWriting => ARTIFACT_WRITING_MESSAGE.to_string(),

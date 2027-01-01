@@ -11,7 +11,7 @@ use super::recipient_state::ATTEMPT_ENDED_NOTE;
 use super::super::*;
 
 const BATCH_RETRY: &str =
-    "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.";
+    "Do not resend to accepted or uncertain recipients; retry only refusals without effects.";
 const BATCH_UNACKNOWLEDGED: &str =
     "One or more recipients were not acknowledged; inspect per-recipient admissions.";
 
@@ -75,7 +75,6 @@ pub(super) fn batch_message_output(
         "status": status,
         "accepted_targets": accepted, "failed_targets": failed,
         "uncertain_targets": uncertain, "recipients": outcomes,
-        "retry": BATCH_RETRY,
     });
     if !ended.is_empty() {
         value["ended_targets"] = serde_json::json!(ended);
@@ -83,6 +82,7 @@ pub(super) fn batch_message_output(
     }
     let success = matches!(status, BatchStatus::Success);
     if !success {
+        value["retry"] = BATCH_RETRY.into();
         let mut failure = ToolFailure::new(
             ToolFailureCode::Failed,
             BATCH_UNACKNOWLEDGED,

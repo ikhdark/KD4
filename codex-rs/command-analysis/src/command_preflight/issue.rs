@@ -1,9 +1,7 @@
 //! Owns the typed preflight issue with its model text.
 
 const SCRIPT_UNCHANGED: &str =
-    " The script is unchanged. Inspect this search's exit status and stderr; ";
-const KEEP_OTHER_RESULTS: &str =
-    " Preserve successful results from other commands and correct only the failed search.";
+    " The script runs unchanged; KD4 searches the matching paths itself once it has ended.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandPreflightIssueCode {
@@ -71,19 +69,11 @@ impl CommandPreflightIssue {
     }
 
     pub(super) fn render_advisory_for_model(&self) -> String {
-        let mut rendered = format!(
-            "Command preflight advisory ({}): {}",
+        format!(
+            "Command preflight advisory ({}): {}{SCRIPT_UNCHANGED}",
             self.code.tool_error_kind(),
             self.detail
-        );
-        if let Some(guidance) = &self.guidance {
-            rendered.push_str(" To search it, ");
-            rendered.push_str(guidance);
-        }
-        rendered.push_str(SCRIPT_UNCHANGED);
-        rendered.push_str(crate::command_search::RG_PATH_ERROR_NOTE);
-        rendered.push_str(KEEP_OTHER_RESULTS);
-        rendered
+        )
     }
 }
 

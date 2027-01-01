@@ -26,7 +26,7 @@ use crate::tools::command_output_artifact::byte_recovery_recipe;
 
 const RETENTION_FAILED: &str = "Canonical retention failed; do not replay effects.";
 const RESULT_RETAINED: &str =
-    "The raw result is retained, not inline. Recover it with bounded read_tool_output selections; do not replay the tool.";
+    "The raw result is retained, not inline; await select_output(this result) reads it. Do not replay the tool.";
 
 pub(super) const INLINE_RECOVERY_BYTES: u64 = 2 * 1024;
 

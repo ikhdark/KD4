@@ -8,11 +8,8 @@ use serde_json::Value as JsonValue;
 use super::super::command_owns_work;
 
 pub(crate) const RUNNING_COMMAND_SESSION_ID: &str = "Running command session_id: ";
-const CLOSED_INPUT_COMPLETION: &str = concat!(
-    "Continue other work; the result normally arrives by itself with a later tool result. Do not poll, start it again or edit files it reads. ",
-    "When nothing else can proceed without it, pass this receipt to await_command. ",
-    "For one look at its output so far, pass continuation.arguments to tools.manage_process.",
-);
+const CLOSED_INPUT_COMPLETION: &str =
+    "Continue other work; the result normally arrives by itself with a later tool result. Do not poll, start it again or edit files it reads.";
 const OPEN_INPUT_COMPLETION: &str =
     "Input is open. Supply any required input or EOF through this owner before waiting for exit.";
 
@@ -28,6 +25,7 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
     let parsed = visible.lines()
         .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
         .collect::<Vec<_>>();
+    let text = visible;
     let visible = VisibleCommandControls::new(&parsed);
     // A zero text budget must not erase the only handle for still-owned work.
     for state in states {
@@ -49,6 +47,12 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
                     "continuation": state["continuation"],
                 });
                 receipt["execution_state"] = state["execution_state"].clone();
+                // One look at a running command, without a poll that would collect it.
+                if let Some(latest) = state["latest_output"].as_str()
+                    && !latest.lines().all(|line| shows_line(text, line))
+                {
+                    receipt["latest_output"] = latest.into();
+                }
                 if state["process_exited"] == true {
                     for key in ["process_exited", "exit_code", "output_drained"] {
                         if let Some(value) = state.get(key) {
@@ -98,12 +102,38 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
         if state["output_reduced"] == true
             && !(completed_cleanly && state["display_suppressed"] == true)
         {
+            // Most readers of a successful command never open its log: name it, no more.
+            if state["exit_code"] == 0 && state["success"] != false && !command_owns_work(state)
+                && state["raw_output_artifact_error"].is_null()
+                && state["raw_output_artifact_retention_limit_hit"] != true
+                && let Some(id) = state["raw_output_artifact_id"].as_str()
+            {
+                if !visible.artifacts.contains_key(id) {
+                    items.push(FunctionCallOutputContentItem::InputText {
+                        text: serde_json::json!({
+                            "nested_command_display_reduced": true,
+                            "call_id": state["call_id"],
+                            "raw_output_artifact_id": id,
+                        }).to_string(),
+                    });
+                }
+                continue;
+            }
             let mut receipt = serde_json::json!({
                 "nested_command_display_reduced": true,
                 "call_id": state["call_id"],
                 "cumulative_streams_complete": state["streams_complete"],
                 "exit_code": state["exit_code"],
             });
+            // What made the command fail, if the script did not print it.
+            if let Some(lines) = state["failure_lines"].as_array() {
+                let unseen = lines.iter()
+                    .filter(|line| line.as_str().is_some_and(|line| !shows_line(text, line)))
+                    .collect::<Vec<_>>();
+                if !unseen.is_empty() {
+                    receipt["failure_lines"] = serde_json::json!(unseen);
+                }
+            }
             if state["streams_complete"] == true {
                 receipt["separate_streams"] = serde_json::json!(["stdout", "stderr"]);
             }
@@ -277,6 +307,12 @@ impl<'a> VisibleCommandControls<'a> {
             candidates.is_some_and(|values| values.iter().any(|value| scope_matches(value)))
         }
     }
+}
+
+/// Printed as plain text or inside a JSON string.
+fn shows_line(visible: &str, line: &str) -> bool {
+    let line = line.trim();
+    visible.contains(line) || serde_json::to_string(line).is_ok_and(|json| visible.contains(json.trim_matches('"')))
 }
 
 fn recovery_artifact(recovery: &JsonValue) -> Option<&str> {

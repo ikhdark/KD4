@@ -8,7 +8,7 @@ pub(super) const MISSING_ENVIRONMENT: &str = "missing environment";
 const ENVIRONMENT_WAIT_CANCELLED: &str =
     "Cancelled while waiting for execution environment startup; no operation was started.";
 const ENVIRONMENT_READY_AFTER_SAMPLING: &str =
-    "The local execution environment became ready after this action was sampled. No operation was started. Its applicable AGENTS.md instructions were not observed for that sampling step. Reconsider the action after the next instruction refresh; do not replay it automatically.";
+    "The local execution environment became ready only after this call was written, so its AGENTS.md instructions had not been seen. Nothing was started. They come with the next request; call again then if it is still right.";
 
 pub(crate) fn resolve_tool_environment(
     environments: &TurnEnvironmentSnapshot,

@@ -27,13 +27,13 @@ const CELL_CLOSED: &str =
     "Code Mode cell is closed; recover earlier operations through their owners. Do not replay the cell.";
 const TURN_RECOVERY_CAPACITY: &str = "Code Mode turn recovery capacity reached.";
 const RECOVER_TURN_EVIDENCE: &str =
-    "Pass tool_failure.details.recovery to await select_output(entry); check selection_complete before continuing unexecuted work.";
+    "Call await select_output(details.recovery) and use what it returns, then send this call again.";
 const SETTLE_TURN_INFLIGHT: &str =
     "No artifact recovery is pending. Let already admitted calls settle before continuing unexecuted work.";
 const CONTINUATION_CAPACITY: &str =
-    "Code Mode continuation capacity reached; await started work and use yield_control() to deliver receipts before continuing unexecuted work.";
+    "This cell holds as many read receipts as it can. Do only the unexecuted work in a new cell.";
 const RECOVERY_METADATA_CAPACITY: &str =
-    "Code Mode recovery metadata capacity reached; await started work and use yield_control() to deliver retained receipts before continuing only unexecuted work; do not replay the cell.";
+    "This cell holds as many result records as it can. Do only the unexecuted work in a new cell.";
 
 const MAX_RETAINED_NESTED_RESULTS: usize = 2;
 
@@ -47,6 +47,7 @@ const MAX_INLINE_PACKET_RECOVERY_BYTES: usize = 1024 * 1024;
 // their recovery descriptors too, before dispatch can create another effect.
 const MAX_PACKET_RECOVERY_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const PACKET_RECOVERY_METADATA_BASE_BYTES: usize = 8 * 1024;
+const LARGEST_USUAL_CALL_RECORD_BYTES: usize = 2 * PACKET_RECOVERY_METADATA_BASE_BYTES;
 // Each unfinished nested call is charged for both an originating artifact
 // and a selector-scoped projection until the owner knows its outcome.
 const MAX_TURN_DELIVERY_OBLIGATIONS: usize = 1024;
@@ -146,16 +147,22 @@ impl CodeModeService {
     fn continuation_saturation(&self, cell_id: &CellId, metrics: &CodeModePacketMetrics) -> Option<(usize, usize)> {
         let retained = self.dispatch_broker.pending_continuation_count(cell_id);
         let reserved = metrics.pending_calls.values().filter(|call| call.continuation_reserved).count();
-        let used = reserved.saturating_add(retained);
-        (used >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL).then_some((used, retained))
+        (reserved >= delegate::MAX_RUNNING_CALLS_PER_CELL
+            || reserved.saturating_add(retained) >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL)
+            .then_some((reserved.saturating_add(retained), retained))
     }
 
     /// Only wait when settling already dispatched work can release room.
-    /// Held receipts need an explicit yield/ack; let normal admission refuse.
+    /// Held receipts leave with the cell's next packet; let normal admission refuse.
     pub(super) fn launch_backpressured(&self, cell_id: &CellId) -> bool {
-        self.lock_packets().cells.get(cell_id.as_str())
-            .and_then(|metrics| self.continuation_saturation(cell_id, metrics))
-            .is_some_and(|(_, retained)| retained < delegate::MAX_PENDING_CONTINUATIONS_PER_CELL)
+        let admission = self.lock_packets();
+        let Some(metrics) = admission.cells.get(cell_id.as_str()) else { return false };
+        let receipts = self.continuation_saturation(cell_id, metrics)
+            .is_some_and(|(_, retained)| retained < delegate::MAX_PENDING_CONTINUATIONS_PER_CELL);
+        // A running call is charged its worst case, which settling reduces to what it takes.
+        let metadata = metrics.recovery_metadata_bytes.saturating_add(LARGEST_USUAL_CALL_RECORD_BYTES)
+            > MAX_PACKET_RECOVERY_METADATA_BYTES;
+        receipts || (metadata && !metrics.pending_calls.is_empty())
     }
 
     pub(super) fn admit_packet_call(
@@ -242,6 +249,7 @@ impl CodeModeService {
         }
         let ordinal = metrics.next_nested_ordinal;
         metrics.next_nested_ordinal = metrics.next_nested_ordinal.saturating_add(1);
+        metrics.first_call_at.get_or_insert_with(std::time::SystemTime::now);
         metrics.recovery_metadata_bytes = total;
         metrics.pending_calls.insert(
             ordinal,

@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::MAX_SUGGESTION_ENTRIES;
 use super::RG_PATH_ERROR_NOTE;
+use super::follow_up::LeftOut;
 use super::SearchDiagnosticBudget;
 use super::reexports;
 use super::rust_module_path;
@@ -20,20 +21,61 @@ const MAX_PATH_SUGGESTIONS: usize = 3;
 const MAX_SUGGESTION_DEPTH: usize = 3;
 const MAX_SUGGESTION_CLIMBS: usize = 2;
 
-pub fn missing_rg_path_advisory_with_cancellation(
-    output: &str,
-    cwd: &Path,
-    cancellation: CancellationToken,
-) -> Option<String> {
-    let mut budget = suggestion_budget(cancellation);
-    missing_rg_path_advisory_with_budget(output, cwd, &mut budget)
+/// The paths that rg said it could not open.
+#[derive(Default)]
+pub struct RgPathErrors {
+    /// Each with the existing paths like it.
+    missing: Vec<(String, Vec<String>)>,
+    wildcards: Vec<String>,
 }
 
-fn missing_rg_path_advisory_with_budget(
-    output: &str,
-    cwd: &Path,
-    budget: &mut SearchDiagnosticBudget,
-) -> Option<String> {
+impl RgPathErrors {
+    pub(super) fn only_suggestion(&self, requested: &str) -> Option<&str> {
+        let (_, found) = self.missing.iter().find(|(path, _)| path == requested)?;
+        match found.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The paths of this search have been searched, so that no advice is needed for them.
+    pub fn settle(&mut self, left_out: &LeftOut) {
+        match left_out {
+            LeftOut::Moved { requested, .. } => self.missing.retain(|(path, _)| path != requested),
+            LeftOut::Wildcard(wildcard) => self.wildcards.retain(|path| path != wildcard),
+            LeftOut::Hidden(_) => {}
+        }
+    }
+
+    pub fn advisory(&self) -> Option<String> {
+        let path_hint = |detail: std::fmt::Arguments<'_>| {
+            format!("Hint: {detail} The other paths still ran, and {RG_PATH_ERROR_NOTE}")
+        };
+        let missing_hint = (!self.missing.is_empty()).then(|| {
+            let notes = self.missing.iter().map(|(requested, found)| {
+                let found = found.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ");
+                format!("`{requested}` -> {found}")
+            }).collect::<Vec<_>>();
+            path_hint(format_args!(
+                "`rg` could not open these search paths; possible existing paths (not verified replacements) are {}.",
+                notes.join("; ")
+            ))
+        });
+        let wildcard_hint = (!self.wildcards.is_empty()).then(|| {
+            path_hint(format_args!(
+                "`rg` does not expand wildcard path operands, so {} reached it as a literal path (os error 123). Search the parent directory and pass the wildcard through `--glob`, for example `rg PATTERN src --glob \"gate*\"`.",
+                self.wildcards.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ")
+            ))
+        });
+        match (missing_hint, wildcard_hint) {
+            (Some(missing), Some(wildcard)) => Some(format!("{missing}\n{wildcard}")),
+            (missing, wildcard) => missing.or(wildcard),
+        }
+    }
+}
+
+pub fn rg_path_errors(output: &str, cwd: &Path, cancellation: CancellationToken) -> RgPathErrors {
+    let budget = &mut suggestion_budget(cancellation);
     #[expect(
         clippy::expect_used,
         reason = "the fixed regex recognizes rg missing-path and Windows invalid-name errors"
@@ -86,35 +128,13 @@ fn missing_rg_path_advisory_with_budget(
         if suggestions.is_empty() {
             continue;
         }
-        let suggestions = suggestions
-            .iter()
-            .map(|path| format!("`{}`", display_suggestion(path, cwd)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        notes.push(format!("`{reported}` -> {suggestions}"));
+        let suggestions = suggestions.iter().map(|path| display_suggestion(path, cwd)).collect::<Vec<_>>();
+        notes.push((reported.to_owned(), suggestions));
         if notes.len() == MAX_MISSING_PATH_NOTES {
             break;
         }
     }
-    let path_hint = |detail: std::fmt::Arguments<'_>| {
-        format!("Hint: {detail} The other paths still ran, and {RG_PATH_ERROR_NOTE}")
-    };
-    let missing_hint = (!notes.is_empty()).then(|| {
-        path_hint(format_args!(
-            "`rg` could not open these search paths; possible existing paths (not verified replacements) are {}.",
-            notes.join("; ")
-        ))
-    });
-    let wildcard_hint = (!wildcards.is_empty()).then(|| {
-        path_hint(format_args!(
-            "`rg` does not expand wildcard path operands, and PowerShell or cmd leave them literal for a native command, so {} reached it as a literal path (os error 123). Search the parent directory and pass the wildcard through `--glob`, for example `rg PATTERN src --glob \"gate*\"`.",
-            wildcards.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ")
-        ))
-    });
-    match (missing_hint, wildcard_hint) {
-        (Some(missing), Some(wildcard)) => Some(format!("{missing}\n{wildcard}")),
-        (missing, wildcard) => missing.or(wildcard),
-    }
+    RgPathErrors { missing: notes, wildcards: wildcards.into_iter().map(str::to_owned).collect() }
 }
 
 /// Search below the deepest existing ancestor, climbing at most two levels and

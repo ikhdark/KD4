@@ -10,6 +10,8 @@ use super::Fields;
 use super::Result;
 
 const MAX_SCALAR_BYTES: usize = 8192;
+/// A longer value is shown by its start.
+const PREVIEW_BYTES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -46,37 +48,42 @@ fn project(expr: &Expression, row: &Value) -> Value {
     }
 }
 
-fn alias_returned_container(alias: &str, first: impl std::fmt::Display) -> String {
+/// Groups and scores compare values, so that a preview would change the result.
+fn needs_exact_scalar(alias: &str, first: impl std::fmt::Display) -> String {
     format!(
-        "select alias {alias} at line {first} returned a container. \
-         Use a scalar pointer only when that scalar is the required result. \
-         For the complete container recover the exact original record and apply the original selection."
+        "select alias {alias} at line {first} is a container or longer than {MAX_SCALAR_BYTES} bytes. \
+         group_by and top_k.field take shorter scalars, for example {{op:'prefix',pointer,n:160}} or {{op:'byte_len',pointer}}."
     )
 }
 
-fn alias_too_large(alias: &str, first: impl std::fmt::Display, bytes: usize) -> String {
-    format!(
-        "select alias {alias} at line {first} returned {bytes} UTF-8 bytes (maximum {MAX_SCALAR_BYTES}). \
-         For a requested preview use {{op:'prefix',pointer,n:160}}; for a requested size use {{op:'byte_len',pointer}}. \
-         For the full value recover the exact original record and apply the original expression."
-    )
+fn preview(text: &str) -> Value {
+    json!({"preview": text[..text.floor_char_boundary(PREVIEW_BYTES)], "bytes": text.len(), "truncated": true})
 }
 
+/// `exact` names the aliases whose values are compared.
 pub(super) fn project_fields(
     select: &BTreeMap<String, Expression>,
     row: &Value,
     first: usize,
+    exact: &[&str],
 ) -> Result<Fields> {
     let mut fields = Fields::new();
     for (alias, expr) in select {
-        let v = project(expr, row);
-        if v.is_object() || v.is_array() {
-            return Err(alias_returned_container(alias, first));
+        let mut v = project(expr, row);
+        let container = v.is_object() || v.is_array();
+        let long = match &v {
+            Value::String(text) => (text.len() > MAX_SCALAR_BYTES).then(|| preview(text)),
+            _ if container => {
+                let text = v.to_string();
+                (text.len() > MAX_SCALAR_BYTES).then(|| preview(&text))
+            }
+            _ => None,
+        };
+        if (container || long.is_some()) && exact.contains(&alias.as_str()) {
+            return Err(needs_exact_scalar(alias, first));
         }
-        if let Some(s) = v.as_str()
-            && s.len() > MAX_SCALAR_BYTES
-        {
-            return Err(alias_too_large(alias, first, s.len()));
+        if let Some(preview) = long {
+            v = preview;
         }
         fields.insert(alias.clone(), v);
     }

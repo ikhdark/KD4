@@ -11,26 +11,19 @@ use super::native_read::native_read_measurement;
 use super::packet::ReadPacket;
 use super::selection::SourceRead;
 
-pub(super) struct DeliverySignal {
-    pub(super) signal: Option<serde_json::Value>,
-    /// The whole named file reached the model exactly.
-    pub(super) complete_read: bool,
-}
-
 pub(super) fn delivery_signal(
     invocation: &ToolInvocation,
     args: &ReadFileArgs,
     source: &SourceRead,
     packet: &mut ReadPacket,
     ordinary_snapshot: bool,
-) -> DeliverySignal {
+) -> Option<serde_json::Value> {
     let ReadPacket { output, projected, successful, delivered_identity, retained, .. } = packet;
     let successful = *successful;
     let delivered_identity = delivered_identity.take();
     let artifact_id = retained.artifact_id.as_ref();
     let origin = &source.origin;
     let mut sampling_signal = None;
-    let mut complete_read = false;
     let terminal_read_eligible = ordinary_snapshot && !successful && artifact_id.is_some()
         && matches!(&invocation.source, ToolCallSource::Direct)
         && crate::session::turn::terminal_read_delivery::is_clipped_selection(projected);
@@ -72,13 +65,6 @@ pub(super) fn delivery_signal(
             if let Some(decoded) = &origin.decoded_source {
                 receipt["sourceSha256"] = json!(decoded.sha256);
             }
-            complete_read = ordinary_snapshot && successful
-                // Search hydration is measurable, not an exact whole-file read obligation.
-                && delivered["results"].as_array().is_some_and(|rows| {
-                    rows.iter().all(|row| row["selector"]["kind"] != "search")
-                })
-                && delivered["file_complete"] == true
-                && receipt["ranges"] == json!([[0, receipt["contentBytes"]]]);
             signal["native_read"] = receipt;
         }
         // Recovery handles bind coverage but are not semantic evidence:
@@ -88,5 +74,5 @@ pub(super) fn delivery_signal(
         }
         sampling_signal = Some(signal);
     }
-    DeliverySignal { signal: sampling_signal, complete_read }
+    sampling_signal
 }

@@ -175,9 +175,9 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 apply_gitignore: !args.include_ignored.unwrap_or(false),
                 filters,
             };
-            // The walk refuses a root behind a directory link. A link that stays
-            // in the workspace names an ordinary directory of it, so list that
-            // directory by its real path, under the same no-follow walk.
+            // The walk refuses a root behind a directory link. List the directory
+            // by its real path, as if the caller had named that, under the same
+            // no-follow walk; `linked_root` says where it is.
             let mut linked_root = None;
             let walk = async {
                 let refused = match filesystem.walk(&path, options.clone()).await {
@@ -186,10 +186,10 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 };
                 linked_root = LinkedRoot::resolve(filesystem.as_ref(), &path, cwd_uri).await;
                 match &linked_root {
-                    Some(linked) if linked.inside_workspace => {
+                    Some(linked) => {
                         filesystem.walk(&linked.target, options.clone()).await
                     }
-                    _ => Err(refused),
+                    None => Err(refused),
                 }
             };
             let outcome = tokio::select! {
@@ -199,12 +199,8 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 }
                 result = walk => result,
             };
-            match &linked_root {
-                Some(linked) if linked.inside_workspace => path = linked.target.clone(),
-                Some(linked) => {
-                    return Ok(boxed_tool_output(JsonToolOutput::new(linked.not_followed())));
-                }
-                None => {}
+            if let Some(linked) = &linked_root {
+                path = linked.target.clone();
             }
             let outcome = match outcome {
                 Ok(outcome) => outcome,

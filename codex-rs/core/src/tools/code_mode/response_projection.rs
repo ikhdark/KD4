@@ -127,6 +127,7 @@ pub(super) fn format_runtime_response(
         preserve_emitted_prefix_offsets,
         finished_before_check,
         operations,
+        effects_found,
         ..
     } = retained;
     let continuation_owner_key = response.cell_id().to_string();
@@ -186,6 +187,9 @@ pub(super) fn format_runtime_response(
         display["script_error"] = serde_json::json!(script_error);
         script_error = Some(display.to_string());
     }
+    let (helper_failure, helper_evidence) = helper_failure::show_fitting_evidence(
+        &mut content_items, &mut attribution, helper_failure, helper_evidence, script_error.as_deref(), requested_tokens.min(hard_limit),
+    );
     let canonical_nested = nested_results
         .iter()
         .map(|result| FunctionCallOutputContentItem::InputText {
@@ -213,6 +217,7 @@ pub(super) fn format_runtime_response(
             script_failed: script_error.is_some(),
             store_commit: store_commit_failure.as_ref().map(store_commit::status),
             operations,
+            effects_found,
             no_nested_calls,
             all_nested_calls_without_effects,
             finished_before_check,

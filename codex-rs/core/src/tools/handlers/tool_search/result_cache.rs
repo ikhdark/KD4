@@ -19,6 +19,9 @@ use super::ToolSearchResult;
 use super::query::ToolSearchQueryKey;
 use super::result_budget::tool_search_cache_entry_fits_budget;
 
+/// Servers announce their lists in bursts, and a search takes a few milliseconds.
+const ATTEMPTS: usize = 6;
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 pub(super) const MAX_TOOL_SEARCH_RESULT_CACHE: usize = 32;
 
 pub(super) const MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES: usize = 256 * 1024;
@@ -27,7 +30,7 @@ pub(super) const MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES: usize = 256 * 1024;
 // this immutable handler can be used by the current router.
 pub(super) type ToolSearchReuseKey = ExactReuseKey<ToolSearchQueryKey, [u8; 32], &'static str, [u8; 32]>;
 
-const CATALOG_CHANGED: &str = "MCP discovery changed during search. Retry against the current inventory.";
+const CATALOG_CHANGED: &str = "MCP servers kept changing their tools during the search, so nothing was searched.";
 
 impl ToolSearchHandler {
     /// A list change can arrive after sampling, even between two calls in a
@@ -40,7 +43,10 @@ impl ToolSearchHandler {
     ) -> Result<(Arc<Self>, Arc<ToolSearchResult>), FunctionCallError> {
         let sampled = step.mcp_tool_snapshot().await;
         let manager = step.mcp.manager();
-        for _ in 0..2 {
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(SETTLE_WAIT).await;
+            }
             let live = manager.tool_catalog_snapshot().await;
             let Some(revision) = live.revision else { continue };
             // Only the sampled inventory is callable. Recompute its gaps

@@ -40,7 +40,7 @@ use crate::unified_exec::process_inventory::ProcessWaitStatus;
 const WAIT_PROCESSES_SESSION_ID_DESCRIPTION: &str =
     "Originating exec_command session_id, not an OS PID.";
 const WAIT_PROCESSES_INCARNATION_DESCRIPTION: &str =
-    "Creation identity from the originating session_capabilities.";
+    "Creation identity from session_capabilities; filled in when omitted.";
 const WAIT_PROCESSES_DESCRIPTION: &str =
     "Observe process exit/failure for 1–64 distinct existing exec_command handles. mode any returns after the first settled outcome (including unavailable handles); all (default) waits for every outcome. Nonzero exits and stale/missing handles are independent outcomes, never fail-fast errors that erase siblings. timeout_ms is one total monotonic observation budget for the group, not per process; nested caller deadlines can shorten it. A synchronous history lookup already in progress may overrun the deadline, but late results are not accepted. After a timely any result, ready siblings are included only within the same deadline; unobserved siblings remain pending. Returns status completed, timed_out, deadline_exceeded or cancelled and ordered per-process outcomes (exited, failed, unavailable, pending, timed_out or cancelled). completed describes the wait, not command success; inspect each exit_code/succeeded. This tool never writes input, terminates processes, acknowledges/consumes output, or retires handles. Cancelling or dropping the wait closes only its subscriptions. Collect unread output afterward with ordinary manage_process/interact using each original handle.";
 const WAIT_PROCESSES_PROCESSES_DESCRIPTION: &str =
@@ -54,11 +54,17 @@ fn wait_processes_timeout_description() -> String {
     format!("Total wait budget; default {DEFAULT_TIMEOUT_MS}, for checkout_edits {CHECKOUT_EDITS_TIMEOUT_MS}, maximum {MAX_BACKGROUND_TERMINAL_TIMEOUT_MS} milliseconds.")
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Serialize)]
 struct ProcessHandle {
     session_id: u32,
     incarnation: uuid::Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestedProcess {
+    session_id: u32,
+    incarnation: Option<uuid::Uuid>,
 }
 
 fn unresolved(status: WaitStatus) -> ProcessWaitStatus {
@@ -72,7 +78,7 @@ fn unresolved(status: WaitStatus) -> ProcessWaitStatus {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
-    processes: Option<Vec<ProcessHandle>>,
+    processes: Option<Vec<RequestedProcess>>,
     mode: Option<Mode>,
     checkout_build: Option<checkout_build::Request>,
     checkout_edits: Option<checkout_edits::Request>,
@@ -139,7 +145,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     JsonSchema::string(Some(WAIT_PROCESSES_INCARNATION_DESCRIPTION.into())),
                 ),
             ]),
-            Some(vec!["session_id".into(), "incarnation".into()]),
+            Some(vec!["session_id".into()]),
             Some(false.into()),
         );
         let timeout = JsonSchema {
@@ -246,21 +252,32 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     &invocation, request, args.paths.unwrap_or_default(), started, deadline, timeout_status,
                 ).await.map_err(refuse);
             }
-            let processes = args.processes.unwrap_or_default();
+            let requested = args.processes.unwrap_or_default();
             let mode = args.mode.unwrap_or_default();
-            if processes.is_empty() || processes.len() > MAX_UNIFIED_EXEC_PROCESSES {
+            if requested.is_empty() || requested.len() > MAX_UNIFIED_EXEC_PROCESSES {
                 return Err(refuse(format!(
                     "manage_process/wait requires 1–{MAX_UNIFIED_EXEC_PROCESSES} handles, checkout_build or checkout_edits"
                 )));
             }
             let mut ids = HashSet::new();
-            if processes.iter().any(|handle| !ids.insert(handle.session_id)) {
+            if requested.iter().any(|handle| !ids.insert(handle.session_id)) {
                 return Err(refuse(
                     "manage_process/wait requires distinct session_id values; nothing was waited for".into(),
                 ));
             }
             let manager = &invocation.session.services.unified_exec_manager;
             let session = &invocation.session;
+            let mut processes = Vec::with_capacity(requested.len());
+            for RequestedProcess { session_id, incarnation } in requested {
+                let incarnation = match incarnation {
+                    Some(incarnation) => Some(incarnation),
+                    None => manager.receipt_incarnation(session_id).await,
+                };
+                let Some(incarnation) = incarnation else {
+                    return Err(refuse(format!("no process with session_id {session_id} was started here; nothing was waited for")));
+                };
+                processes.push(ProcessHandle { session_id, incarnation });
+            }
             let handles = processes.iter()
                 .map(|handle| (handle.session_id, handle.incarnation))
                 .collect();

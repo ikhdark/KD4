@@ -8,7 +8,6 @@ pub(super) fn record_delivered_read(
     invocation: &ToolInvocation,
     source: &SourceRead,
     uri: &str,
-    complete_read: bool,
 ) {
     let turn = &invocation.step_context.turn;
     let SourceRead { origin, canonical, .. } = source;
@@ -16,7 +15,7 @@ pub(super) fn record_delivered_read(
         && !invocation.cancellation_token.is_cancelled()
     {
         crate::tools::source_changes::remember(
-            turn, &origin.resolved_path, uri, canonical, complete_read,
+            turn, &origin.resolved_path, uri, canonical,
         );
         // A selection carries the hash of the whole file, and a patch can name that.
         if canonical.complete

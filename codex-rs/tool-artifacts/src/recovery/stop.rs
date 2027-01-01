@@ -20,6 +20,31 @@ pub struct RecoveryContinuationStopV1 {
     remaining_selectors: Vec<ToolOutputSelector>,
 }
 
+impl super::DrainedRecoveryTransaction {
+    /// These selectors did not fit beside the delivered ones. They stay part of the read.
+    pub fn leave_out(&mut self, selectors: Vec<ToolOutputSelector>) {
+        self.output.complete = false;
+        match &mut self.continuation_stop {
+            Some(stop) => {
+                stop.resumable |= stop.remaining_selectors.is_empty();
+                stop.remaining_selectors.extend(selectors);
+            }
+            None => self.continuation_stop = Some(RecoveryContinuationStopV1 {
+                version: 1,
+                reason: ContinuationStopReason::Budget,
+                selector: selectors.first().cloned(),
+                resumable: true,
+                message: Some(format!("{BUDGET_REACHED}{READ_THE_REST}")),
+                page_selectors: Vec::new(),
+                remaining_selectors: selectors,
+            }),
+        }
+    }
+}
+
+const BUDGET_REACHED: &str = "Recovery reached its output budget.";
+const READ_THE_REST: &str = " read_tool_output: same artifact/owner, selectors=remaining_selectors.";
+
 impl RecoveryContinuationState {
     pub(super) fn record_stop(
         &mut self,
@@ -27,7 +52,7 @@ impl RecoveryContinuationState {
         selector: Option<ToolOutputSelector>,
     ) {
         let message = match reason {
-            ContinuationStopReason::Budget => "Recovery reached its output budget.",
+            ContinuationStopReason::Budget => BUDGET_REACHED,
             ContinuationStopReason::PageLimit => "Recovery reached its automatic page limit.",
             ContinuationStopReason::Cancelled => "Recovery was cancelled. Already recovered pages are retained.",
             ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. \
@@ -88,7 +113,7 @@ impl RecoveryContinuationState {
         let resumable = may_resume && !remaining_selectors.is_empty();
         if can_continue_selection {
             message.push_str(if resumable {
-                " read_tool_output: same artifact/owner, selectors=remaining_selectors."
+                READ_THE_REST
             } else {
                 " No resumable selector was issued; report any outstanding scope."
             });

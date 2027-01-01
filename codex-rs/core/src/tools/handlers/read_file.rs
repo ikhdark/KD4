@@ -22,7 +22,6 @@ use acquisition::acquire_source;
 use admission::admit_request;
 use budget::choose_budget;
 use delivered_read::record_delivered_read;
-use delivery_signal::DeliverySignal;
 use delivery_signal::delivery_signal;
 use packet::build_packet;
 use projection::fit_projection;
@@ -183,7 +182,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 && origin.decoded_source.is_none()
                 && origin.owner == SourceOwner::Workspace;
             record_source_inspection(&mut packet, &source, source_inspection, &invocation).await;
-            let DeliverySignal { signal, complete_read } =
+            let signal =
                 delivery_signal(&invocation, &args, &source, &mut packet, ordinary_snapshot);
             let successful = packet.successful;
             let mut output = JsonToolOutput::with_success(packet.output, Some(successful))
@@ -199,7 +198,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if ordinary_snapshot && successful
                 && let Some(uri) = output.value()["canonical_uri"].as_str()
             {
-                record_delivered_read(&invocation, &source, uri, complete_read);
+                record_delivered_read(&invocation, &source, uri);
             }
             Ok(boxed_tool_output(output))
         };

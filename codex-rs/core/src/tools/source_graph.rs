@@ -36,7 +36,7 @@ const AFTER_BUILD: &str = concat!(
     "The build failed. In the sources as they are now, these names are used without a declaration or left out where all are required, including in packages that this build did not reach. ",
     "Settle all of them before you build again. To settle one can reveal others that depended on it. Another session may still be adding one that you did not remove: do not add it a second time. ",
     "Errors in types, borrows, traits, method calls and macro output are not part of this list. ",
-    "tools.inspect_files({operation:\"rust_graph\",arguments:{}}) checks again without a build.",
+    "KD4 checks again before the next build.",
 );
 
 const PATCH_BUDGET: Duration = Duration::from_secs(3);
@@ -163,6 +163,8 @@ struct Builds(Mutex<State>);
 
 #[derive(Default)]
 struct State {
+    /// The list for which a build was held once. The same build may then start.
+    held: Option<Value>,
     failed: Option<Failed>,
     /// The causes that the last patch or notice listed in full. The same list again would add nothing.
     reported: Option<Value>,
@@ -177,6 +179,35 @@ impl Builds {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+const BEFORE_BUILD: &str =
+    "Not started: these names are still used without a declaration or left out where all are required, so this build would fail. Settle them first. If another session is adding them, send the same build again and it starts.";
+
+/// Why a build of this folder would certainly fail, once for each list of names. Asks only after
+/// a patch or a build has left such names.
+pub(crate) async fn before_build(session: &Session, directory: &Path) -> Option<Value> {
+    let builds = session.session_extension_data().get::<Builds>()?;
+    {
+        let state = builds.lock();
+        let open = state.reported.as_ref()?;
+        if open.as_array().is_none_or(Vec::is_empty) || state.held.as_ref() == Some(open) {
+            return None;
+        }
+    }
+    let missing = missing(directory.to_path_buf(), PATCH_BUDGET).await?;
+    let causes = json!(missing.causes);
+    let mut state = builds.lock();
+    state.reported = Some(causes.clone());
+    if missing.causes.is_empty() || state.held.as_ref() == Some(&causes) {
+        return None;
+    }
+    state.held = Some(causes);
+    let shown = missing.causes.iter().take(MAX_BUILD_CAUSES).collect::<Vec<_>>();
+    Some(json!({
+        "kind": UNRESOLVED_NAMES, "workspace": missing.workspace, "missing": shown,
+        "omitted": missing.causes.len() - shown.len(), "note": BEFORE_BUILD,
+    }))
 }
 
 /// Remember a command that failed because Rust code did not compile.

@@ -24,6 +24,7 @@ mod lints;
 mod local_read;
 mod rg_leaf_glob;
 mod sqlite;
+mod word_repair;
 
 use lints::preflight_command_issue;
 use lints::preflight_command_issues;
@@ -40,9 +41,6 @@ use rg_leaf_glob::local_search_path;
 use rg_leaf_glob::powershell_invocation;
 use rg_leaf_glob::repair_powershell_rg_leaf_glob;
 use rg_leaf_glob::resolve_rg_leaf_glob;
-
-const CORRECT_FLAG_IN_PLACE: &str =
-    "Correct the flag in the original invocation, preserving its shell and all stages.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPreflightOutcome {
@@ -140,10 +138,7 @@ pub async fn preflight_invocation_in_environment(
                     }).await {
                         Ok(Some(LeafResolution::Repair(outcome))) => Some(outcome),
                         Ok(Some(LeafResolution::Advice(note))) => {
-                            // Keep the entire resolution or only the original guidance.
-                            if error.message.len() + note.len() <= 4096 {
-                                error.message.push_str(&note);
-                            }
+                            error.message.push_str(&note);
                             None
                         }
                         _ => None,
@@ -237,6 +232,10 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         }
         Err(issue) => issue,
     };
+    // The command never started, so a corrected one repeats nothing.
+    if let Some(corrected) = word_repair::corrected(&issue, invocation, command) {
+        return Ok(corrected);
+    }
 
     // A repair is execution-safe only for direct argv. Rewriting a script could
     // discard pipelines, redirection, variable expansion, or a later mutating
@@ -249,12 +248,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         // The leaf is not a retry for its wrapper, streams or other stages.
         // Issues without a leaf retry (script syntax, glob paths) keep their
         // own remediation.
-        if issue.retry.take().is_some() {
-            issue.guidance = Some(
-                CORRECT_FLAG_IN_PLACE
-                    .into(),
-            );
-        }
+        issue.retry = None;
         return Err(issue);
     }
 
