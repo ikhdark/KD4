@@ -63,6 +63,7 @@ pub(super) fn show_fitting_evidence(
     attribution: &mut Vec<Option<codex_code_mode::OutputAttribution>>,
     helper_failure: Option<JsonValue>,
     helper_evidence: Option<FunctionCallOutputContentItem>,
+    script_error: Option<&str>,
     packet_tokens: usize,
 ) -> (Option<JsonValue>, Option<FunctionCallOutputContentItem>) {
     let Some(FunctionCallOutputContentItem::InputText { text }) = &helper_evidence else {
@@ -78,7 +79,15 @@ pub(super) fn show_fitting_evidence(
     if attribution.len() == content_items.len() {
         attribution.push(None);
     }
-    content_items.extend(helper_evidence);
+    // The evidence starts with the error, which stands above it already.
+    let repeated = text.split_once('\n').and_then(|(_, text)| text.split_once(codex_code_mode::HELPER_EVIDENCE_HEADER))
+        .filter(|(error, _)| script_error == Some(*error)).map(|(_, evidence)| evidence.to_owned());
+    content_items.extend(match repeated {
+        Some(evidence) => Some(FunctionCallOutputContentItem::InputText {
+            text: format!("{}{evidence}", codex_code_mode::HELPER_EVIDENCE_HEADER.trim_start()),
+        }),
+        None => helper_evidence,
+    });
     (None, None)
 }
 

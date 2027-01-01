@@ -188,7 +188,7 @@ pub(super) fn format_runtime_response(
         script_error = Some(display.to_string());
     }
     let (helper_failure, helper_evidence) = helper_failure::show_fitting_evidence(
-        &mut content_items, &mut attribution, helper_failure, helper_evidence, requested_tokens.min(hard_limit),
+        &mut content_items, &mut attribution, helper_failure, helper_evidence, script_error.as_deref(), requested_tokens.min(hard_limit),
     );
     let canonical_nested = nested_results
         .iter()

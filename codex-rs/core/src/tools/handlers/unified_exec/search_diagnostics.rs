@@ -83,7 +83,7 @@ async fn attach_missing_rg_path_advisory(response: &mut ExecCommandToolOutput, c
         }
     }
     if wildcards_answered && advised && let Some(notice) = &mut response.repair_notice {
-        *notice = notice.lines().filter(|line| !line.contains(RG_LITERAL_GLOB_PATH)).collect::<Vec<_>>().join("\n");
+        *notice = notice.lines().filter(|line| !line.contains(RG_LITERAL_GLOB_PATH)).collect::<Vec<_>>().join("\n").trim_start().to_owned();
     }
     if let Some(advisory) = errors.advisory() {
         super::append_notice(&mut response.repair_notice, "\n\n", advisory);

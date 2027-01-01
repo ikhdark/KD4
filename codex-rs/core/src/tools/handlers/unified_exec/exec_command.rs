@@ -53,6 +53,7 @@ use launch_analysis::LaunchAnalysis;
 use launch_analysis::LaunchDecision;
 use launch_analysis::analyze_launch;
 use launch_result::LaunchedCommand;
+pub(in crate::tools::handlers::unified_exec) use observed_receipt::note_command_log;
 use launch_result::settle_launch;
 use request::resolve_request;
 

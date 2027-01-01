@@ -31,7 +31,7 @@ pub struct FollowUp {
 pub fn for_path_errors(commands: &[Vec<String>], errors: &RgPathErrors, cwd: &Path) -> Vec<FollowUp> {
     let mut found = Vec::new();
     for argv in commands.iter().filter(|argv| argv.first().is_some_and(|program| is_rg_program(program))) {
-        let roles = RgArgumentRoles::parse(argv);
+        let roles = RgArgumentRoles::parse_with_input(argv, /*stdin_may_be_readable*/ false);
         if !roles.searches {
             continue;
         }
@@ -70,7 +70,7 @@ pub fn for_path_errors(commands: &[Vec<String>], errors: &RgPathErrors, cwd: &Pa
 
 /// The same search in the hidden directories that it skipped.
 pub fn for_hidden_directories(argv: &[String], directories: &[PathBuf], cwd: &Path) -> Option<FollowUp> {
-    let roles = RgArgumentRoles::parse(argv);
+    let roles = RgArgumentRoles::parse_with_input(argv, /*stdin_may_be_readable*/ false);
     let roots = directories.iter()
         .map(|path| path.strip_prefix(cwd).unwrap_or(path).to_str().map(|path| path.replace('\\', "/")))
         .collect::<Option<Vec<_>>>()?;

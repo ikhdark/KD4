@@ -25,6 +25,16 @@ fn search_collection_incomplete() -> String {
     )
 }
 
+/// So that the call ID alone finds the log later.
+pub(in crate::tools::handlers::unified_exec) fn note_command_log(
+    session: &crate::session::session::Session,
+    response: &crate::tools::context::ExecCommandToolOutput,
+) {
+    if let Some(id) = response.raw_output_artifact.as_ref().and_then(|artifact| artifact.model_projection().0) {
+        session.note_command_log(&response.event_call_id, id.to_string());
+    }
+}
+
 pub(super) async fn observed_receipt(
     launched: LaunchedCommand<'_>,
     mut response: ExecCommandToolOutput,
@@ -68,6 +78,7 @@ pub(super) async fn observed_receipt(
             &session.thread_id.to_string(),
         )
         .await;
+    note_command_log(session, &response);
     if let Some(probe) = layout_probe {
         probe.settle(turn, &response);
     }
