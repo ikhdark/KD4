@@ -3,7 +3,7 @@
 pub(super) const PATHS: &str = r#"- Paths resolve against the session cwd: use relative paths and omit workdir when working there. Use a native absolute path for an explicitly authorized file in another checkout; this does not expand permissions or worker write scope."#;
 
 pub(super) const READS: &str = concat!(
-    "- Acquire whole files with `const rows = await read_files(paths)` (up to 256 paths, 8 MiB). ",
+    "- Acquire whole files with `const rows = await read_files(paths)` (up to 256 paths, 32 MiB). ",
     "Check settled {path,status,file_complete,value|reason} rows before full_read_text(row); missing paths reject with unverified candidates. ",
     "row.value.source_sha256 identifies the original. For Git use revision with a full commit OID and repository-relative paths.\n",
     "- When a full read finds a live file changed since this session last read it in full, it prints the changed lines by itself, apart from your own guarded edits. No such note does not prove that a file is unchanged.\n",
@@ -47,7 +47,7 @@ const IMPACT: &str = concat!(
     "Use one unqualified name (up to 256 UTF-16 units). ",
     "files includes scanned paths even on misses, identities, lines_scanned and roles keyed by definition, import, consumer (call-like) or reference (other). ",
     "Each present role has sites:[{line,column}] (one-based, UTF-16 columns) and omitted beyond perRole (1–32) per file. ",
-    "Check unexamined for rejected, partial, clipped, over-budget or non-original snapshots; scan budget 8 MiB. ",
+    "Check unexamined for rejected, partial, clipped, over-budget or non-original snapshots; scan budget 32 MiB. ",
     "lexical_only: line-local hints can include comments and strings, miss aliases or multiline syntax and conflate scopes. ",
     "Inspect the source before following an edge; no resolved relationships, freshness or workspace coverage.",
 );
@@ -55,14 +55,9 @@ pub(super) fn source_evidence() -> serde_json::Value {
     serde_json::json!({
         "reads": concat!(
             "await read_files(paths, {line_ranges?, revision?, source_hashes?}) reads up to 256 whole files, or only their line_ranges; an empty list returns [] without a tool call. ",
-            "Whole-file reads share an 8 MiB canonical byte limit per batch. For Git reads, supply repository-relative paths and a full 40- or 64-hex commit OID as revision, not a ref. ",
+            "Whole-file reads share a 32 MiB canonical byte limit per batch; files beyond it are rejected by name, the others stay complete. For Git reads, supply repository-relative paths and a full 40- or 64-hex commit OID as revision, not a ref. ",
             "source_hashes requires a 12–64 hex SHA-256 prefix for every requested path and rejects a file that differs. ",
             "Rows are settled {path,status,file_complete,value|reason}: check status before accessing value; reason contains a rejected read's evidence. Missing paths stay rejected with missing:true and unverified candidates. ",
-            "For aggregate full-read budget rejections read_files.remainder(rows) lists distinct pending {path,source_sha256,canonical_bytes,revision?,artifact_id?}. ",
-            "Pass the intact original rows to const next = await read_files.resume(rows) for one additional batch of up to 8 MiB in order. ",
-            "Only those rejected paths are checked against their full original identities; complete receipts and retained snapshots are reused when available. ",
-            "It returns a new array with prior siblings untouched (not refreshed). Inspect each status and read_files.remainder(next) again. ",
-            "No continuation for stale, individually oversized or other failed reads. An empty remainder is not proof of success. ",
             "Resolved Rust modules name the actual source in path and keep requested_path; see value.initial.module_resolution. ",
             "file_complete:true means whole-file coverage. Exact text is in value.initial.results or value.pages[].results; use full_read_text for a whole file. value.total_lines is the line count when available. ",
             "line_ranges maps each requested path to inclusive [start,end] pairs (64 per path, 256 total) and gives ordered value.line_windows. ",
@@ -70,7 +65,7 @@ pub(super) fn source_evidence() -> serde_json::Value {
             "row.criterion_evidence is a non-enumerable source-inspection reference when the native receipt issued one; the native owner still validates its scope and freshness. ",
             "For symbols, an outline or structured records of one file use the selectors of tools.read_file.",
         ),
-        "helpers": ["read_files", "read_files.remainder", "read_files.resume", "show_source", "source_batch", "full_read_text",
+        "helpers": ["read_files", "show_source", "source_batch", "full_read_text",
             "bindSourceLines", "read_source_lines", "read_context", "search_files"],
         "native": {"read_file": ["raw_byte_ranges", "structured", "json_pointer"],
             "inspect_files": ["search"]},
