@@ -1,4 +1,4 @@
-//! Owns what this session's reliefs were expected to cost, and what was billed and returned.
+//! Owns what this session's reliefs were expected to cost and what was billed.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -9,9 +9,7 @@ use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::TokenUsage;
 
 use crate::client::CACHE_COLD_AFTER_SECS;
-use crate::context_manager::ContextManager;
 use crate::session::session::Session;
-use crate::tool_history::ReturnedOutput;
 use crate::turn_timing::now_unix_timestamp_ms;
 
 /// Recorded rewrites kept more than the fixed prefix cached only within about
@@ -37,8 +35,7 @@ pub(in crate::session::turn) struct ReliefPrediction {
     pub(super) prefix_credit: f64,
 }
 
-/// The reliefs of this process. A resumed session starts without bills. What its trims
-/// saw return is measured from its history.
+/// The reliefs of this process. A resumed session starts without measurements.
 #[derive(Default)]
 pub(crate) struct ReliefLedger(Mutex<Entries>);
 
@@ -52,20 +49,6 @@ struct Entries {
     /// Input of the first and the latest request since the last relief, and
     /// how many requests lie between them.
     window: Option<(i64, i64, i64)>,
-    /// The trims of this thread, oldest first.
-    trims: Vec<Trim>,
-    /// The turn that looked up the trims of other threads, and their mean share.
-    returned_to_others: Option<(String, f64)>,
-}
-
-struct Trim {
-    event_id: String,
-    /// Otherwise an earlier process or the parent of a fork published it, and
-    /// that one stores what it saw.
-    published_here: bool,
-    /// Share of the retired text that was shown again, as last measured and stored.
-    returned: Option<f64>,
-    stored: Option<f64>,
 }
 
 impl ReliefLedger {
@@ -96,60 +79,7 @@ impl ReliefLedger {
     pub(super) fn expect(&self, prediction: ReliefPrediction) {
         let mut entries = self.entries();
         entries.window = None;
-        if let Some(event_id) = &prediction.event_id {
-            entries.trims.push(Trim {
-                event_id: event_id.clone(), published_here: true, returned: None, stored: None,
-            });
-        }
         entries.awaiting_bill = Some(prediction);
-    }
-
-    /// Measure the trims whose checkpoints are in this history. The others keep what
-    /// they saw before a summary or rollback.
-    pub(super) fn measure_returned(&self, history: &ContextManager) {
-        let measured = history.returned_outputs();
-        let trims = &mut self.entries().trims;
-        for ReturnedOutput { event_id, share } in measured {
-            match trims.iter_mut().find(|trim| trim.event_id == event_id) {
-                Some(trim) => trim.returned = Some(share),
-                None => trims.push(Trim {
-                    event_id, published_here: false, returned: Some(share), stored: None,
-                }),
-            }
-        }
-    }
-
-    pub(super) fn has_trimmed(&self) -> bool {
-        self.entries().trims.iter().any(|trim| trim.published_here)
-    }
-
-    /// What this session's trims saw return and the store does not say yet.
-    pub(super) fn unstored_shares(&self) -> Vec<(String, f64)> {
-        self.entries().trims.iter()
-            .filter(|trim| trim.published_here && trim.returned != trim.stored)
-            .filter_map(|trim| Some((trim.event_id.clone(), trim.returned?)))
-            .collect()
-    }
-
-    pub(super) fn note_stored(&self, event_id: &str, share: f64) {
-        if let Some(trim) = self.entries().trims.iter_mut().find(|trim| trim.event_id == event_id) {
-            trim.stored = Some(share);
-        }
-    }
-
-    /// What each measured trim of this thread saw return.
-    pub(super) fn returned_here(&self) -> Vec<f64> {
-        self.entries().trims.iter().filter_map(|trim| trim.returned).collect()
-    }
-
-    pub(super) fn returned_to_others(&self, turn_id: &str) -> Option<f64> {
-        self.entries().returned_to_others.as_ref()
-            .filter(|(turn, _)| turn == turn_id)
-            .map(|(_, share)| *share)
-    }
-
-    pub(super) fn note_returned_to_others(&self, turn_id: &str, share: f64) {
-        self.entries().returned_to_others = Some((turn_id.to_owned(), share));
     }
 
     /// A summary went in, automatic or requested.

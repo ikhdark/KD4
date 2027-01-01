@@ -356,7 +356,8 @@ impl DeflateDecompress {
             let written = (self.decompressor.total_out() - before_out) as usize;
             input = &input[read..];
 
-            if trailer && (written != 0 || status == Status::StreamEnd) {
+            // The trailer may complete an empty stored block that has BFINAL set.
+            if trailer && (written != 0 || (status == Status::StreamEnd && !input.is_empty())) {
                 return Err(io::Error::other("invalid permessage-deflate message boundary").into());
             }
             if written > remaining {

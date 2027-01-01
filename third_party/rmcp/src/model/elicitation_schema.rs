@@ -225,11 +225,19 @@ pub struct StringSchema {
     pub description: Option<Cow<'static, str>>,
 
     /// Minimum string length
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::decimal::deserialize_optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_length: Option<u32>,
 
     /// Maximum string length
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::decimal::deserialize_optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_length: Option<u32>,
 
     /// String format - limited to: "email", "uri", "date", "date-time"
@@ -908,9 +916,17 @@ pub struct UntitledMultiSelectEnumSchema {
     pub title: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::decimal::deserialize_optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_items: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::decimal::deserialize_optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_items: Option<u64>,
     pub items: UntitledItems,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -929,9 +945,17 @@ pub struct TitledMultiSelectEnumSchema {
     pub title: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::decimal::deserialize_optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_items: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::decimal::deserialize_optional_integer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_items: Option<u64>,
     pub items: TitledItems,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1490,6 +1514,38 @@ impl<'de> Deserialize<'de> for ElicitationSchema {
     }
 }
 
+/// Schemars describes an `Option` with null. MCP forms have no null: a field
+/// missing from `required` is optional.
+#[cfg(feature = "schemars")]
+fn strip_nullable_properties(schema: &mut crate::model::JsonObject) {
+    use serde_json::Value;
+
+    let Some(Value::Object(properties)) = schema.get_mut("properties") else {
+        return;
+    };
+    for property in properties.values_mut().filter_map(Value::as_object_mut) {
+        if let Some(Value::Array(choices)) = property.get_mut("enum")
+            && !choices.is_empty()
+        {
+            choices.retain(|choice| !choice.is_null());
+            if choices.is_empty() {
+                property.remove("enum");
+            }
+        }
+        if let Some(kind) = property.get_mut("type")
+            && let Value::Array(types) = kind
+        {
+            let mut non_null = types.iter().filter(|value| value.as_str() != Some("null"));
+            if let (Some(single), None) = (non_null.next(), non_null.next())
+                && single.is_string()
+            {
+                *kind = single.clone();
+            }
+        }
+        property.remove("nullable");
+    }
+}
+
 impl ElicitationSchema {
     /// Create a new elicitation schema with the given properties
     pub fn new(properties: BTreeMap<String, PrimitiveSchemaDefinition>) -> Self {
@@ -1565,7 +1621,10 @@ impl ElicitationSchema {
         let schema = generator.into_root_schema_for::<T>();
         let object = serde_json::to_value(schema).expect("failed to serialize schema");
         match object {
-            serde_json::Value::Object(object) => Self::from_json_schema(object),
+            serde_json::Value::Object(mut object) => {
+                strip_nullable_properties(&mut object);
+                Self::from_json_schema(object)
+            }
             _ => panic!(
                 "Schema serialization produced non-object value: expected JSON object but got {:?}",
                 object

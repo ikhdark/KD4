@@ -95,6 +95,7 @@ fn home_database_kind(name: &str) -> Option<HomeDatabase> {
         (name, HomeDatabase::Main)
     };
     let stem = name.strip_suffix(".sqlite")?;
+    // No build writes trim-experience-v1 any more. Trial builds left it in some homes.
     if matches!(stem, "workspace-ledger-v1" | "thread-queues" | "trim-experience-v1") {
         return Some(kind);
     }

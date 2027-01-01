@@ -35,9 +35,7 @@ mod relief_economics;
 mod relief_ledger;
 mod retirement_observation;
 mod retirement_pricing;
-mod returned_share;
 mod soft_limit_deferral;
-mod trim_experience;
 
 pub(super) use model_transition::run_history_pre_sampling_compact;
 use pressure_retirement::PressureTrim;
@@ -50,7 +48,6 @@ pub(super) use soft_limit_deferral::SoftLimitWaiver;
 pub(super) use soft_limit_deferral::can_defer_compaction_once;
 pub(crate) use relief_ledger::ReliefLedger;
 pub(super) use relief_ledger::ReliefPrediction;
-pub(crate) use returned_share::remember_returned_shares;
 use relief_economics::SummaryProspect;
 use retirement_observation::RetirementAttemptObservation;
 use retirement_observation::RetirementOutcome;
@@ -154,8 +151,6 @@ pub(super) fn run_auto_compact<'a>(
             return Err(CodexErr::TurnAborted);
         }
         let turn_context = &step_context.turn;
-        // A summary takes the checkpoints that trims are measured by.
-        remember_returned_shares(sess, turn_context).await;
         // One diagnostic row per relief this boundary delivered, so a rollout
         // shows how often the window was relieved, by which means and how long
         // the turn waited for it. A failed or cancelled attempt writes none.

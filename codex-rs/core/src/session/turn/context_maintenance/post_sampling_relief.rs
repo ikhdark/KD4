@@ -78,8 +78,9 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     has_pending_input: bool,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<PostSamplingRelief> {
-    // Retire consumed, exactly recoverable evidence once re-sending
-    // it has cost more than retiring it will, rather than only at the
+    // Retire consumed, exactly recoverable evidence above the
+    // steady-state ceiling once re-sending it has cost more than
+    // the cache miss retiring it causes, rather than only at the
     // compaction limit. A tool-free terminal continuation has no
     // further tool loop to amortize a proactive prefix rewrite.
     // Mandatory pressure relief and prepared-prompt admission
@@ -102,15 +103,8 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     } else {
         None
     };
-    // The next request probably writes the final answer, which
-    // should still see all that the window holds.
-    let final_answer_next =
-        !has_pending_input && (turn_execution.plan_completed() || terminal_request_next);
     if needs_follow_up
         && !next_request_is_tool_free
-        // Neither has the further requests that would pay for a rewrite.
-        && !final_answer_next
-        && next_delivery_proof.is_none()
         // A prepared summary gets the first opportunity below. Don't
         // proactively rewrite its snapshot while waiting for it.
         && !ahead.is_running()
@@ -193,6 +187,10 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
         );
     }
 
+    // The next request probably writes the final answer, which
+    // should still see all that the window holds.
+    let final_answer_next =
+        !has_pending_input && (turn_execution.plan_completed() || terminal_request_next);
     let defer_compaction = needs_follow_up
         && !has_pending_input
         && token_limit_reached

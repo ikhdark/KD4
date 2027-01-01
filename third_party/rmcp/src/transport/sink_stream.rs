@@ -72,12 +72,19 @@ impl Drop for SendTurn {
 pub enum SinkStreamError<E> {
     #[error("Transport is closed")]
     Closed,
+    #[error("Transport did not close in time")]
+    CloseTimeout,
     #[error(transparent)]
     Sink(#[from] E),
 }
 
+/// How long `close` waits for a peer that stopped reading.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct SinkStreamTransport<Si, St> {
     stream: St,
+    /// Taken by `close`, and on a sink error: a sink may panic when it is
+    /// polled after a failure.
     sink: Arc<Mutex<Option<Si>>>,
     order: SendOrder,
 }
@@ -115,7 +122,11 @@ where
                     turn.wait().await;
                     let mut write = lock.lock().await;
                     let sink = write.as_mut().ok_or(SinkStreamError::Closed)?;
-                    sink.send(item).await.map_err(SinkStreamError::Sink)
+                    let result = sink.send(item).await;
+                    if result.is_err() {
+                        write.take();
+                    }
+                    result.map_err(SinkStreamError::Sink)
                 } => result,
             }
         }
@@ -132,9 +143,12 @@ where
         let Some(sink) = write.as_mut() else {
             return Ok(());
         };
-        let result = sink.close().await;
+        let result = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
         write.take();
-        result.map_err(SinkStreamError::Sink)
+        match result {
+            Ok(result) => result.map_err(SinkStreamError::Sink),
+            Err(_) => Err(SinkStreamError::CloseTimeout),
+        }
     }
 }
 

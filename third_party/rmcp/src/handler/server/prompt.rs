@@ -11,11 +11,17 @@ use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 
 use super::common::{AsRequestContext, FromContextPart};
-pub use super::common::{Extension, RequestId};
+pub use super::{
+    common::{Extension, RequestId},
+    tool::{InputResponses, RequestState},
+};
 use crate::{
     RoleServer,
     handler::server::wrapper::Parameters,
-    model::{GetPromptResponse, GetPromptResult, InputRequiredResult, PromptMessage},
+    model::{
+        GetPromptRequestParams, GetPromptResponse, GetPromptResult, InputRequiredResult,
+        PromptMessage,
+    },
     service::{MaybeBoxFuture, MaybeSend, MaybeSendFuture, RequestContext},
 };
 
@@ -26,9 +32,15 @@ pub struct PromptContext<'a, S> {
     pub name: String,
     pub arguments: Option<serde_json::Map<String, serde_json::Value>>,
     pub context: RequestContext<RoleServer>,
+    /// Client responses to input requests from the previous MRTR round.
+    pub input_responses: Option<crate::model::InputResponses>,
+    /// Opaque state returned by the server during the previous MRTR round.
+    pub request_state: Option<String>,
 }
 
 impl<'a, S> PromptContext<'a, S> {
+    /// Creates a context without the MRTR retry fields. Use
+    /// [`Self::from_request`] to keep them.
     pub fn new(
         server: &'a S,
         name: String,
@@ -40,6 +52,32 @@ impl<'a, S> PromptContext<'a, S> {
             name,
             arguments,
             context,
+            input_responses: None,
+            request_state: None,
+        }
+    }
+
+    /// Creates a context from a whole `prompts/get` request.
+    pub fn from_request(
+        server: &'a S,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Self {
+        // No `..` here: a field added to the request later has to be handled, not dropped.
+        let GetPromptRequestParams {
+            meta: _,
+            name,
+            arguments,
+            input_responses,
+            request_state,
+        } = request;
+        Self {
+            server,
+            name,
+            arguments,
+            context,
+            input_responses,
+            request_state,
         }
     }
 }
@@ -106,6 +144,12 @@ impl IntoGetPromptResult for InputRequiredResult {
     }
 }
 
+impl IntoGetPromptResult for GetPromptResponse {
+    fn into_get_prompt_result(self) -> Result<GetPromptResponse, crate::ErrorData> {
+        Ok(self)
+    }
+}
+
 impl IntoGetPromptResult for Vec<PromptMessage> {
     fn into_get_prompt_result(self) -> Result<GetPromptResponse, crate::ErrorData> {
         Ok(GetPromptResult::new(self).into())
@@ -162,6 +206,19 @@ pub struct PromptName(pub String);
 impl<S> FromContextPart<PromptContext<'_, S>> for PromptName {
     fn from_context_part(context: &mut PromptContext<S>) -> Result<Self, crate::ErrorData> {
         Ok(Self(context.name.clone()))
+    }
+}
+
+// MRTR extractors, shared with tool handlers
+impl<S> FromContextPart<PromptContext<'_, S>> for RequestState {
+    fn from_context_part(context: &mut PromptContext<S>) -> Result<Self, crate::ErrorData> {
+        Ok(Self(context.request_state.take()))
+    }
+}
+
+impl<S> FromContextPart<PromptContext<'_, S>> for InputResponses {
+    fn from_context_part(context: &mut PromptContext<S>) -> Result<Self, crate::ErrorData> {
+        Ok(Self(context.input_responses.take()))
     }
 }
 

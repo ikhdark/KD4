@@ -521,10 +521,12 @@ where
     }
 }
 
+/// The params to send. Explicit null, like absence, means none.
 fn checked_custom_params<E: serde::ser::Error>(
     params: Option<&serde_json::Value>,
 ) -> Result<Option<&JsonObject>, E> {
     params
+        .filter(|value| !value.is_null())
         .map(|value| {
             let object = value
                 .as_object()

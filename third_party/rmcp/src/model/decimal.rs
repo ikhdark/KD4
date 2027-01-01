@@ -86,21 +86,35 @@ pub(crate) fn safe_integer(text: &str) -> Option<i64> {
 }
 
 /// JSON has one number type, so a peer may write an integer as `1.0` or `1e2`.
-pub(super) fn deserialize_integer<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+pub(super) fn deserialize_integer<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: TryFrom<u64> + TryFrom<i64>,
+{
     integer(&serde_json::Number::deserialize(deserializer)?)
 }
 
-pub(super) fn deserialize_optional_integer<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<i64>, D::Error> {
+pub(super) fn deserialize_optional_integer<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: TryFrom<u64> + TryFrom<i64>,
+{
     Option::<serde_json::Number>::deserialize(deserializer)?.as_ref().map(integer).transpose()
 }
 
-fn integer<E: serde::de::Error>(number: &serde_json::Number) -> Result<i64, E> {
-    number
-        .as_i64()
-        .or_else(|| safe_integer(&number.to_string()))
-        .ok_or_else(|| E::custom(format_args!("expected an integer, found {number}")))
+fn integer<T, E>(number: &serde_json::Number) -> Result<T, E>
+where
+    T: TryFrom<u64> + TryFrom<i64>,
+    E: serde::de::Error,
+{
+    match number.as_u64() {
+        Some(value) => T::try_from(value).ok(),
+        None => number
+            .as_i64()
+            .or_else(|| safe_integer(&number.to_string()))
+            .and_then(|value| T::try_from(value).ok()),
+    }
+    .ok_or_else(|| E::custom(format_args!("expected an integer in range, found {number}")))
 }
 
 pub(super) fn in_unit_interval(number: &serde_json::Number) -> bool {

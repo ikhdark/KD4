@@ -70,6 +70,8 @@ mod server;
 pub use server::*;
 #[cfg(feature = "tower")]
 mod tower;
+mod inbound_progress;
+use inbound_progress::InboundProgress;
 use tokio_util::sync::{CancellationToken, DropGuard};
 #[cfg(feature = "tower")]
 pub use tower::*;
@@ -97,6 +99,11 @@ pub enum ServiceError {
     /// A `list_all_*` walk kept returning a cursor beyond the configured page cap.
     #[error("listing did not finish within {max_pages} pages")]
     ListPaginationExceeded { max_pages: usize },
+    /// An incoming response exceeded the transport's line length limit.
+    #[error(
+        "incoming response exceeded the maximum line length ({max_line_length} bytes); raise it with AsyncRwTransport::with_max_line_length"
+    )]
+    ResponseTooLarge { max_line_length: usize },
 }
 
 impl ServiceError {
@@ -183,6 +190,12 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
     fn cancelled_params(_notification: &Self::Not) -> Option<&CancelledNotificationParam> {
         None
     }
+    /// The progress token of an outbound progress notification, including one
+    /// built as a custom notification.
+    #[doc(hidden)]
+    fn outbound_progress_token(_notification: &Self::Not) -> Option<ProgressToken> {
+        None
+    }
     #[doc(hidden)]
     fn peer_cancels_subscriptions(_peer: &Peer<Self>) -> bool {
         false
@@ -212,37 +225,33 @@ pub trait ServiceRole: std::fmt::Debug + Send + Sync + 'static + Copy + Clone {
         Ok(())
     }
 
-    /// SEP-2260 says clients receiving a server-to-client request with no
-    /// associated outbound request should reject it with invalid params. An
-    /// error return is sent back to the peer instead of dispatching to the
-    /// handler.
     #[doc(hidden)]
-    fn enforce_peer_request_association(
+    fn peer_request_method(_peer_request: &Self::PeerReq) -> Option<&str> {
+        None
+    }
+
+    /// Rejects inbound peer requests that are malformed or that the negotiated
+    /// protocol does not define. An error return is sent back to the peer
+    /// instead of dispatching to the handler.
+    #[doc(hidden)]
+    fn enforce_peer_request(
         _peer_request: &Self::PeerReq,
         _peer_info: Option<&Self::PeerInfo>,
-        _association: PeerRequestAssociation,
     ) -> Result<(), McpError> {
         Ok(())
     }
 }
 
-/// How an inbound peer request relates to this side's in-flight outbound
-/// requests (SEP-2260).
-///
-/// SEP-2260 defines no wire field for association, so only stream-separating
-/// transports (streamable HTTP) can observe it; other transports yield
-/// [`Self::Unknown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
-pub enum PeerRequestAssociation {
-    /// Arrived on the response stream of an in-flight outbound request.
-    Associated,
-    /// Arrived on a stream tied to no in-flight outbound request (e.g. the
-    /// streamable HTTP standalone GET stream).
-    Unassociated,
-    /// The transport cannot distinguish streams; only the coarse in-flight
-    /// signal is available.
-    Unknown { has_pending_outbound_request: bool },
+/// The progress token of a custom notification that is, on the wire, a
+/// `notifications/progress`.
+fn custom_progress_token(notification: &crate::model::CustomNotification) -> Option<ProgressToken> {
+    use crate::model::{ConstString, ProgressNotificationMethod};
+
+    if notification.method != ProgressNotificationMethod::VALUE {
+        return None;
+    }
+    let token = notification.params.as_ref()?.get("progressToken")?;
+    serde::Deserialize::deserialize(token).ok()
 }
 
 pub(crate) fn uses_legacy_lifecycle(
@@ -250,25 +259,6 @@ pub(crate) fn uses_legacy_lifecycle(
     uses_discover_lifecycle: bool,
 ) -> bool {
     !uses_discover_lifecycle && protocol_version.is_none_or(ProtocolVersion::has_initialize)
-}
-
-pub(crate) fn peer_request_association<Req: crate::model::GetExtensions, V>(
-    request: &Req,
-    local_responder_pool: &std::collections::HashMap<RequestId, V>,
-) -> PeerRequestAssociation {
-    match request.extensions().get::<InboundStreamOrigin>() {
-        None => PeerRequestAssociation::Unknown {
-            has_pending_outbound_request: !local_responder_pool.is_empty(),
-        },
-        Some(InboundStreamOrigin::Unassociated) => PeerRequestAssociation::Unassociated,
-        Some(InboundStreamOrigin::OutboundRequest(id)) => {
-            if local_responder_pool.contains_key(id) {
-                PeerRequestAssociation::Associated
-            } else {
-                PeerRequestAssociation::Unassociated
-            }
-        }
-    }
 }
 
 tokio::task_local! {
@@ -305,7 +295,7 @@ pub struct OriginatingRequestId(pub RequestId);
 /// Marker in an inbound request's non-serialized [`Extensions`] recording
 /// which HTTP response stream it arrived on: the receive-side mirror of
 /// [`OriginatingRequestId`]. Never on the wire (SEP-2260 defines no wire
-/// field); when absent, the coarse in-flight check applies.
+/// field).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::exhaustive_enums, reason = "intentionally exhaustive")]
 pub enum InboundStreamOrigin {
@@ -533,7 +523,12 @@ pub(crate) fn remove_pending_request<T>(
     pending_requests: &mut HashMap<RequestId, T>,
     response_id: &RequestId,
 ) -> Option<T> {
-    pending_requests.remove(response_id)
+    // Some peers echo a numeric request ID as a string.
+    pending_requests.remove(response_id).or_else(|| {
+        response_id
+            .numeric_string_value()
+            .and_then(|id| pending_requests.remove(&RequestId::Number(id)))
+    })
 }
 
 #[derive(Debug, Default)]
@@ -767,6 +762,8 @@ pub(crate) enum PeerSinkMessage<R: ServiceRole> {
     },
     Notification {
         notification: R::Not,
+        /// The peer request whose handler sent it, if any.
+        origin: Option<RequestId>,
         responder: Responder<Result<(), ServiceError>>,
         send_permit: OwnedSemaphorePermit,
     },
@@ -888,6 +885,11 @@ impl<R: ServiceRole> Peer<R> {
     const MAX_OUTBOUND_SENDS: usize = 64;
     const MAX_CANCELLATION_SENDS: usize = 16;
     const MAX_HANDLERS: usize = 128;
+    /// How long a request waits for a handler slot before it is rejected, and
+    /// a notification before the session ends. A burst can outrun handlers
+    /// that only need to be scheduled. No input is read during the wait.
+    const REQUEST_SLOT_WAIT: Duration = Duration::from_millis(100);
+    const NOTIFICATION_SLOT_WAIT: Duration = Duration::from_secs(5);
     pub(crate) fn new(
         request_id_provider: Arc<dyn RequestIdProvider>,
         peer_info: Option<R::PeerInfo>,
@@ -928,6 +930,11 @@ impl<R: ServiceRole> Peer<R> {
         }
     }
 
+    /// Send a notification to the peer and wait until the transport has sent it.
+    ///
+    /// Progress for a request the peer has cancelled is not written and returns
+    /// [`ServiceError::Cancelled`]. Progress sent from a request handler follows
+    /// that request; otherwise it follows the newest request that named its token.
     pub async fn send_notification(&self, notification: R::Not) -> Result<(), ServiceError> {
         let slots = if R::cancelled_params(&notification).is_some() {
             &self.control_slots
@@ -939,6 +946,7 @@ impl<R: ServiceRole> Peer<R> {
         self.tx
             .send(PeerSinkMessage::Notification {
                 notification,
+                origin: ORIGINATING_REQUEST.try_with(Clone::clone).ok(),
                 responder,
                 send_permit,
             })
@@ -1130,6 +1138,7 @@ impl<R: ServiceRole> Peer<R> {
         let (responder, _receiver) = tokio::sync::oneshot::channel();
         match self.tx.try_send(PeerSinkMessage::Notification {
             notification: notification.into(),
+            origin: None,
             responder,
             send_permit,
         }) {
@@ -1349,7 +1358,7 @@ pub enum QuitReason {
     JoinError(tokio::task::JoinError),
     /// A response write or transport close failed.
     TransportError(DynamicTransportError),
-    /// The peer exceeded a hard service resource limit while writes were stalled.
+    /// The peer exceeded a hard service resource limit while handlers or writes were stalled.
     Overloaded,
 }
 
@@ -1461,6 +1470,7 @@ where
         peer,
         peer_rx,
         VecDeque::new(),
+        false,
         ct,
     )
 }
@@ -1493,6 +1503,7 @@ where
 /// (e.g. the first request of an `initialize`-less session). They are
 /// dispatched by the loop, in order, before anything else is read from the
 /// transport, so that their handlers run with the loop draining `peer_rx`.
+/// `input_ended` says that the caller already read the end of the input.
 #[instrument(skip_all)]
 fn serve_inner<R, S, T>(
     service: S,
@@ -1500,6 +1511,7 @@ fn serve_inner<R, S, T>(
     peer: Peer<R>,
     mut peer_rx: tokio::sync::mpsc::Receiver<PeerSinkMessage<R>>,
     initial_messages: VecDeque<RxJsonRpcMessage<R>>,
+    input_ended: bool,
     ct: CancellationToken,
 ) -> RunningService<R, S>
 where
@@ -1543,6 +1555,20 @@ where
         let mut response_send_tasks = tokio::task::JoinSet::<Result<(), DynamicTransportError>>::new();
         type HandlerResponse<R> = (Arc<CancellationToken>, RequestId, TxJsonRpcMessage<R>);
         let mut handler_tasks = tokio::task::JoinSet::<Option<HandlerResponse<R>>>::new();
+        let mut inbound_progress = InboundProgress::default();
+        // Progress for the peer's requests is polled by this loop, not spawned,
+        // so that none of it reaches the transport between the read of a
+        // cancellation and its handling below.
+        let mut progress_sends =
+            futures::stream::FuturesUnordered::<futures::future::BoxFuture<'static, SendTaskResult>>::new();
+        /// An admitted message waiting for a handler slot.
+        #[derive(Debug)]
+        enum AwaitingSlot<R: ServiceRole> {
+            Request { id: RequestId, request: R::PeerReq },
+            Notification(R::PeerNot),
+        }
+        // While one waits, the loop reads no further input.
+        let mut awaiting_slot: Option<(AwaitingSlot<R>, tokio::time::Instant)> = None;
         #[derive(Debug)]
         enum SendTaskResult {
             Request {
@@ -1556,36 +1582,156 @@ where
                 result: Result<(), DynamicTransportError>,
                 _permit: OwnedSemaphorePermit,
             },
+            /// Progress for a request the peer cancelled; it was not written.
+            ProgressDropped {
+                responder: Responder<Result<(), ServiceError>>,
+                error: ServiceError,
+            },
         }
         #[derive(Debug)]
         enum Event<R: ServiceRole> {
             ProxyMessage(PeerSinkMessage<R>),
             PeerMessage(RxJsonRpcMessage<R>),
+            /// The end of the wait for a handler slot, without one on timeout.
+            SlotWaitEnded(AwaitingSlot<R>, Option<OwnedSemaphorePermit>),
             HandlerResult(Result<Option<HandlerResponse<R>>, tokio::task::JoinError>),
             SendTaskResult(SendTaskResult),
             ResponseSendTaskResult(Result<Result<(), DynamicTransportError>, tokio::task::JoinError>),
             Quit(QuitReason, Duration),
         }
 
+        // Finished handlers count until they are reaped, which bounds their results.
+        let admit = |handler_tasks: &tokio::task::JoinSet<Option<HandlerResponse<R>>>| {
+            (handler_tasks.len() < Peer::<R>::MAX_HANDLERS)
+                .then(|| peer.handler_slots.clone().try_acquire_owned().ok())
+                .flatten()
+        };
+        let spawn_request = |handler_tasks: &mut tokio::task::JoinSet<Option<HandlerResponse<R>>>,
+                             local_ct_pool: &mut HashMap<RequestId, Arc<CancellationToken>>,
+                             inbound_progress: &mut InboundProgress,
+                             id: RequestId,
+                             mut request: R::PeerReq,
+                             handler_permit: OwnedSemaphorePermit| {
+            let service = shared_service.clone();
+            let request_ct = Arc::new(serve_loop_ct.child_token());
+            let context_ct = request_ct.child_token();
+            if let Some(previous) = local_ct_pool.insert(id.clone(), request_ct.clone()) {
+                previous.cancel();
+            }
+            if let Some(token) = request.get_meta().get_progress_token() {
+                inbound_progress.insert(id.clone(), token);
+            }
+            let mut extensions = Extensions::new();
+            let mut meta = RequestMetaObject::new();
+            // avoid clone
+            // swap meta firstly, otherwise progress token will be lost
+            std::mem::swap(&mut meta, request.get_meta_mut());
+            std::mem::swap(&mut extensions, request.extensions_mut());
+            let context = RequestContext {
+                ct: context_ct,
+                id: id.clone(),
+                peer: peer.clone(),
+                meta,
+                extensions,
+            };
+            let current_span = tracing::Span::current();
+            let handler_id = id.clone();
+            let handler_version = context.meta.protocol_version();
+            let task = async move {
+                let _handler_permit = handler_permit;
+                let handled = std::panic::AssertUnwindSafe(async move {
+                    ORIGINATING_REQUEST.scope(
+                        handler_id,
+                        ORIGINATING_PROTOCOL_VERSION.scope(
+                            handler_version,
+                            service.handle_request(request, context),
+                        ),
+                    ).await
+                }).catch_unwind().await;
+                let result = handled.unwrap_or_else(|_| {
+                    tracing::error!(%id, "request handler panicked");
+                    Err(McpError::internal_error("MCP request handler panicked", None))
+                });
+                let response = match result {
+                    Ok(result) => JsonRpcMessage::response(result, id.clone()),
+                    Err(error) => JsonRpcMessage::error(error, Some(id.clone())),
+                };
+                Some((request_ct, id, response))
+            }.instrument(current_span);
+            #[cfg(not(feature = "local"))]
+            handler_tasks.spawn(task);
+            #[cfg(feature = "local")]
+            handler_tasks.spawn_local(task);
+        };
+        let spawn_notification = |handler_tasks: &mut tokio::task::JoinSet<Option<HandlerResponse<R>>>,
+                                  mut notification: R::PeerNot,
+                                  handler_permit: OwnedSemaphorePermit| {
+            let service = shared_service.clone();
+            let mut extensions = Extensions::new();
+            let mut meta = NotificationMetaObject::new();
+            // avoid clone
+            std::mem::swap(&mut extensions, notification.extensions_mut());
+            std::mem::swap(&mut meta, notification.get_meta_mut());
+            let context = NotificationContext {
+                peer: peer.clone(),
+                meta,
+                extensions,
+            };
+            let current_span = tracing::Span::current();
+            let task = async move {
+                let _handler_permit = handler_permit;
+                match std::panic::AssertUnwindSafe(async move {
+                    service.handle_notification(notification, context).await
+                }).catch_unwind().await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "Error handling notification"),
+                    Err(_) => tracing::error!("notification handler panicked"),
+                }
+                None
+            }.instrument(current_span);
+            #[cfg(not(feature = "local"))]
+            handler_tasks.spawn(task);
+            #[cfg(feature = "local")]
+            handler_tasks.spawn_local(task);
+        };
+
         let mut draining: Option<(QuitReason, tokio::time::Instant)> = None;
         let quit_reason = loop {
             if draining.is_some()
                 && handler_tasks.is_empty()
                 && send_task_set.is_empty()
+                && progress_sends.is_empty()
                 && response_send_tasks.is_empty()
             {
                 break draining.take().expect("draining").0;
             }
-            let evt = if let Some(m) = batch_messages.pop_front() {
+            let evt = if awaiting_slot.is_none() && let Some(m) = batch_messages.pop_front() {
                 Event::PeerMessage(m)
+            } else if input_ended && awaiting_slot.is_none() && draining.is_none() {
+                tracing::info!("input stream terminated");
+                Event::Quit(QuitReason::Closed, Duration::from_secs(5))
             } else {
+                let unreaped_handlers = handler_tasks.len();
                 tokio::select! {
                     result = handler_tasks.join_next(),
                         if !handler_tasks.is_empty() && response_send_tasks.len() < MAX_RESPONSE_SENDS =>
                     {
                         Event::HandlerResult(result.expect("non-empty handler task set"))
                     }
-                    m = transport.receive(), if draining.is_none() => {
+                    permit = async {
+                        let (_, deadline) = awaiting_slot.as_ref().expect("awaiting a slot");
+                        tokio::time::timeout_at(*deadline, async {
+                            if unreaped_handlers >= Peer::<R>::MAX_HANDLERS {
+                                // Reaping one restarts this wait.
+                                std::future::pending::<()>().await;
+                            }
+                            peer.handler_slots.clone().acquire_owned().await
+                        }).await
+                    }, if awaiting_slot.is_some() => {
+                        let (message, _) = awaiting_slot.take().expect("awaiting a slot");
+                        Event::SlotWaitEnded(message, permit.ok().and_then(Result::ok))
+                    }
+                    m = transport.receive(), if draining.is_none() && awaiting_slot.is_none() => {
                         if let Some(m) = m {
                             Event::PeerMessage(m)
                         } else {
@@ -1619,6 +1765,9 @@ where
                             }
                         }
                     }
+                    Some(result) = futures::StreamExt::next(&mut progress_sends), if !progress_sends.is_empty() => {
+                        Event::SendTaskResult(result)
+                    }
                     result = response_send_tasks.join_next(), if !response_send_tasks.is_empty() => {
                         Event::ResponseSendTaskResult(
                             result.expect("non-empty response send task set")
@@ -1642,6 +1791,7 @@ where
             match evt {
                 Event::Quit(reason, timeout) => {
                     draining = Some((reason, tokio::time::Instant::now() + timeout));
+                    awaiting_slot = None;
                     // No further input will be read, so peer requests cannot finish.
                     // Notifications and response sends still run through this loop.
                     peer.pending_responses().clear();
@@ -1673,12 +1823,19 @@ where
                                 }));
                             }
                 }
+                Event::SendTaskResult(SendTaskResult::ProgressDropped { responder, error }) => {
+                    let _ = responder.send(Err(error));
+                }
                 Event::ResponseSendTaskResult(Ok(Ok(()))) => {}
                 Event::ResponseSendTaskResult(Ok(Err(error))) => break QuitReason::TransportError(error),
                 Event::ResponseSendTaskResult(Err(error)) => break QuitReason::JoinError(error),
                 Event::HandlerResult(Ok(Some((token, id, message)))) => {
                     // An id can be cancelled and reused before its old handler exits.
-                    if local_ct_pool.get(&id).is_some_and(|current| Arc::ptr_eq(current, &token)) {
+                    let current = local_ct_pool.get(&id).map(|current| Arc::ptr_eq(current, &token));
+                    if current != Some(false) {
+                        inbound_progress.finish(&id);
+                    }
+                    if current == Some(true) {
                         local_ct_pool.remove(&id);
                         token.cancel();
                         response_send_tasks.spawn(
@@ -1717,7 +1874,41 @@ where
                         }
                     }.in_current_span());
                 }
-                Event::ProxyMessage(PeerSinkMessage::Notification { notification, responder, send_permit }) => {
+                Event::ProxyMessage(PeerSinkMessage::Notification { notification, origin, responder, send_permit }) => {
+                    if let Some(gate) = R::outbound_progress_token(&notification)
+                        .and_then(|token| inbound_progress.gate(origin.as_ref(), &token).cloned())
+                    {
+                        if gate.closed.is_cancelled() {
+                            let _ = responder.send(Err(gate.cancelled_error()));
+                            continue;
+                        }
+                        // A spawned send reports a panic as a join error; this
+                        // one must not unwind the loop.
+                        let send = std::panic::AssertUnwindSafe(
+                            transport.send(JsonRpcMessage::notification(notification)),
+                        ).catch_unwind();
+                        progress_sends.push(async move {
+                            let result = tokio::select! {
+                                biased;
+                                _ = gate.closed.cancelled() => None,
+                                result = send => Some(result),
+                            };
+                            match result {
+                                Some(Ok(result)) => SendTaskResult::Notification {
+                                    responder,
+                                    cancellation_param: None,
+                                    result: result.map_err(DynamicTransportError::new::<T, R>),
+                                    _permit: send_permit,
+                                },
+                                Some(Err(_)) => {
+                                    tracing::error!("progress send panicked");
+                                    SendTaskResult::ProgressDropped { responder, error: ServiceError::TransportClosed }
+                                }
+                                None => SendTaskResult::ProgressDropped { responder, error: gate.cancelled_error() },
+                            }
+                        }.in_current_span().boxed());
+                        continue;
+                    }
                     let cancellation_param = R::cancelled_params(&notification).cloned();
                     let send = transport.send(JsonRpcMessage::notification(notification));
                     send_task_set.spawn(async move {
@@ -1731,88 +1922,62 @@ where
                 }
                 Event::PeerMessage(JsonRpcMessage::Request(JsonRpcRequest {
                     id,
-                    mut request,
+                    request,
                     ..
                 })) => {
-                    tracing::debug!(%id, ?request, "received request");
-                    let association = peer_request_association(&request, &peer.pending_responses());
-                    let handler_permit = peer.handler_slots.clone().try_acquire_owned().ok();
-                    let rejection = if handler_tasks.len() >= Peer::<R>::MAX_HANDLERS || handler_permit.is_none() {
-                        Some(McpError::internal_error("Too many active MCP handlers", None))
-                    } else {
-                        R::enforce_peer_request_association(
-                            &request, peer.peer_info().as_deref(), association,
-                        ).err()
+                    tracing::debug!(%id, method = R::peer_request_method(&request), "received request");
+                    tracing::trace!(%id, ?request, "received request payload");
+                    let handler_permit = match R::enforce_peer_request(&request, peer.peer_info().as_deref()) {
+                        Ok(()) => admit(&handler_tasks),
+                        Err(error) => {
+                            tracing::warn!(%id, message = %error.message, "rejected peer request");
+                            if response_send_tasks.len() >= MAX_RESPONSE_SENDS {
+                                break QuitReason::Overloaded;
+                            }
+                            response_send_tasks.spawn(
+                                transport.send(JsonRpcMessage::error(error, Some(id)))
+                                    .map(|result| result.map_err(DynamicTransportError::new::<T, R>))
+                                    .in_current_span(),
+                            );
+                            continue;
+                        }
                     };
-                    if let Some(error) = rejection {
-                        tracing::warn!(%id, message = %error.message, "rejected peer request");
-                        if response_send_tasks.len() >= MAX_RESPONSE_SENDS {
-                            break QuitReason::Overloaded;
-                        }
-                        response_send_tasks.spawn(
-                            transport.send(JsonRpcMessage::error(error, Some(id)))
-                                .map(|result| result.map_err(DynamicTransportError::new::<T, R>))
-                                .in_current_span(),
-                        );
-                        continue;
-                    }
-                    {
-                        let service = shared_service.clone();
-                        let request_ct = Arc::new(serve_loop_ct.child_token());
-                        let context_ct = request_ct.child_token();
-                        if let Some(previous) = local_ct_pool.insert(id.clone(), request_ct.clone()) {
-                            previous.cancel();
-                        }
-                        let mut extensions = Extensions::new();
-                        let mut meta = RequestMetaObject::new();
-                        // avoid clone
-                        // swap meta firstly, otherwise progress token will be lost
-                        std::mem::swap(&mut meta, request.get_meta_mut());
-                        std::mem::swap(&mut extensions, request.extensions_mut());
-                        let context = RequestContext {
-                            ct: context_ct,
-                            id: id.clone(),
-                            peer: peer.clone(),
-                            meta,
-                            extensions,
-                        };
-                        let current_span = tracing::Span::current();
-                        let handler_id = id.clone();
-                        let handler_version = context.meta.protocol_version();
-                        let task = async move {
-                            let _handler_permit = handler_permit;
-                            let handled = std::panic::AssertUnwindSafe(async move {
-                                ORIGINATING_REQUEST.scope(
-                                    handler_id,
-                                    ORIGINATING_PROTOCOL_VERSION.scope(
-                                        handler_version,
-                                        service.handle_request(request, context),
-                                    ),
-                                ).await
-                            }).catch_unwind().await;
-                            let result = handled.unwrap_or_else(|_| {
-                                tracing::error!(%id, "request handler panicked");
-                                Err(McpError::internal_error("MCP request handler panicked", None))
-                            });
-                            let response = match result {
-                                Ok(result) => JsonRpcMessage::response(result, id.clone()),
-                                Err(error) => JsonRpcMessage::error(error, Some(id.clone())),
-                            };
-                            Some((request_ct, id, response))
-                        }.instrument(current_span);
-                        #[cfg(not(feature = "local"))]
-                        handler_tasks.spawn(task);
-                        #[cfg(feature = "local")]
-                        handler_tasks.spawn_local(task);
+                    match handler_permit {
+                        Some(permit) => spawn_request(
+                            &mut handler_tasks, &mut local_ct_pool, &mut inbound_progress, id, request, permit,
+                        ),
+                        None => awaiting_slot = Some((
+                            AwaitingSlot::Request { id, request },
+                            tokio::time::Instant::now() + Peer::<R>::REQUEST_SLOT_WAIT,
+                        )),
                     }
                 }
+                Event::SlotWaitEnded(AwaitingSlot::Request { id, request }, Some(permit)) => spawn_request(
+                    &mut handler_tasks, &mut local_ct_pool, &mut inbound_progress, id, request, permit,
+                ),
+                Event::SlotWaitEnded(AwaitingSlot::Request { id, .. }, None) => {
+                    tracing::warn!(%id, "rejected peer request at MCP handler capacity");
+                    if response_send_tasks.len() >= MAX_RESPONSE_SENDS {
+                        break QuitReason::Overloaded;
+                    }
+                    let error = McpError::internal_error("Too many active MCP handlers", None);
+                    response_send_tasks.spawn(
+                        transport.send(JsonRpcMessage::error(error, Some(id)))
+                            .map(|result| result.map_err(DynamicTransportError::new::<T, R>))
+                            .in_current_span(),
+                    );
+                }
+                Event::SlotWaitEnded(AwaitingSlot::Notification(notification), Some(permit)) => {
+                    spawn_notification(&mut handler_tasks, notification, permit);
+                }
+                Event::SlotWaitEnded(AwaitingSlot::Notification(_), None) => break QuitReason::Overloaded,
                 Event::PeerMessage(JsonRpcMessage::Notification(JsonRpcNotification {
                     notification,
                     ..
                 })) => {
                     tracing::trace!(?notification, "received notification");
                     R::invalidate_response_cache(&peer, &notification).await;
-                    let subscription_id =
+                    let (subscription_id, peer_cancelled_subscription) =
                         if let Some(cancelled) = R::peer_cancelled_params(&notification) {
                             let request_id = cancelled.request_id.clone();
                             // Modern servers cancel listen requests; legacy peers cancel
@@ -1831,18 +1996,19 @@ where
                                         continue;
                                     }
                                 }
-                                request_id
+                                (request_id, true)
                             } else {
                                 if let Some(request_id) = request_id.as_ref()
                                     && let Some(ct) = local_ct_pool.remove(request_id)
                                 {
                                     tracing::info!(id = %request_id, reason = cancelled.reason, "cancelled");
+                                    inbound_progress.cancel(request_id, cancelled.reason.clone());
                                     ct.cancel();
                                 }
-                                None
+                                (None, false)
                             }
                         } else {
-                            notification.get_meta().subscription_id()
+                            (notification.get_meta().subscription_id(), false)
                         };
                     if let Some(subscription_id) = subscription_id
                         && let Some((sender, capacity)) =
@@ -1850,6 +2016,10 @@ where
                     {
                         match sender.try_send(notification) {
                             Ok(()) => {}
+                            // The responder already carries the peer's cancellation.
+                            Err(_) if peer_cancelled_subscription => {
+                                peer.unregister_subscription(&subscription_id);
+                            }
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 tracing::warn!(
                                     id = %subscription_id,
@@ -1879,47 +2049,21 @@ where
                         }
                         continue;
                     }
-                    let mut notification = notification;
                     if let Some(progress_token) = notification.progress_token() {
                         peer.notify_progress_timeout_watcher(progress_token);
                     }
-                    let handler_permit = peer.handler_slots.clone().try_acquire_owned().ok();
-                    if handler_tasks.len() >= Peer::<R>::MAX_HANDLERS || handler_permit.is_none() {
-                        // The internal control state above still progresses.
-                        if notification.progress_token().is_some() || R::peer_cancelled_params(&notification).is_some() {
-                            tracing::debug!("skipping control callback at MCP handler capacity");
-                            continue;
-                        }
-                        break QuitReason::Overloaded;
-                    }
+                    if let Some(permit) = admit(&handler_tasks) {
+                        spawn_notification(&mut handler_tasks, notification, permit);
+                    } else if notification.progress_token().is_some()
+                        || R::peer_cancelled_params(&notification).is_some()
                     {
-                        let service = shared_service.clone();
-                        let mut extensions = Extensions::new();
-                        let mut meta = NotificationMetaObject::new();
-                        // avoid clone
-                        std::mem::swap(&mut extensions, notification.extensions_mut());
-                        std::mem::swap(&mut meta, notification.get_meta_mut());
-                        let context = NotificationContext {
-                            peer: peer.clone(),
-                            meta,
-                            extensions,
-                        };
-                        let current_span = tracing::Span::current();
-                        let task = async move {
-                            let _handler_permit = handler_permit;
-                            match std::panic::AssertUnwindSafe(async move {
-                                service.handle_notification(notification, context).await
-                            }).catch_unwind().await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(error)) => tracing::warn!(%error, "Error handling notification"),
-                                Err(_) => tracing::error!("notification handler panicked"),
-                            }
-                            None
-                        }.instrument(current_span);
-                        #[cfg(not(feature = "local"))]
-                        handler_tasks.spawn(task);
-                        #[cfg(feature = "local")]
-                        handler_tasks.spawn_local(task);
+                        // The internal control state above still progresses.
+                        tracing::debug!("skipping control callback at MCP handler capacity");
+                    } else {
+                        awaiting_slot = Some((
+                            AwaitingSlot::Notification(notification),
+                            tokio::time::Instant::now() + Peer::<R>::NOTIFICATION_SLOT_WAIT,
+                        ));
                     }
                 }
                 Event::PeerMessage(JsonRpcMessage::Response(JsonRpcResponse {
@@ -1948,6 +2092,8 @@ where
                     {
                         let service_error = if error.is_transport_closed() {
                             ServiceError::TransportClosed
+                        } else if let Some(max_line_length) = error.oversized_message_limit() {
+                            ServiceError::ResponseTooLarge { max_line_length }
                         } else {
                             ServiceError::McpError(error)
                         };
@@ -1966,6 +2112,7 @@ where
         drop(peer_rx);
         peer.pending_responses().clear();
         handler_tasks.shutdown().await;
+        drop(progress_sends);
         // A pending send may hold the transport's writer lock. Abort and join
         // those tasks before closing, especially when the drain timed out.
         send_task_set.shutdown().await;

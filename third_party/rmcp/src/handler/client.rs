@@ -19,19 +19,51 @@ impl<H: ClientHandler> Service<RoleClient> for H {
     ) -> Result<<RoleClient as ServiceRole>::Resp, McpError> {
         match request {
             ServerRequest::PingRequest(_) => self.ping(context).await.map(ClientResult::empty),
-            ServerRequest::CreateMessageRequest(request) => self
-                .create_message(request.params, context)
-                .await
-                .map(Box::new)
-                .map(ClientResult::CreateMessageResult),
+            ServerRequest::CreateMessageRequest(request) => {
+                // Spec 2025-11-25: `tools`/`toolChoice` without `sampling.tools` gets an error.
+                if (request.params.tools.is_some() || request.params.tool_choice.is_some())
+                    && self
+                        .get_info()
+                        .capabilities
+                        .sampling
+                        .and_then(|sampling| sampling.tools)
+                        .is_none()
+                {
+                    return Err(McpError::invalid_params(
+                        "client does not support sampling tools capability",
+                        None,
+                    ));
+                }
+                self.create_message(request.params, context)
+                    .await
+                    .map(Box::new)
+                    .map(ClientResult::CreateMessageResult)
+            }
             ServerRequest::ListRootsRequest(_) => self
                 .list_roots(context)
                 .await
                 .map(ClientResult::ListRootsResult),
-            ServerRequest::ElicitRequest(request) => self
-                .create_elicitation(request.params, context)
-                .await
-                .map(ClientResult::ElicitResult),
+            ServerRequest::ElicitRequest(request) => {
+                // Spec 2025-11-25: a mode the client did not declare gets -32602.
+                let declared = self.get_info().capabilities.elicitation;
+                let (supported, mode) = match &request.params {
+                    ElicitRequestParams::FormElicitationParams { .. } => {
+                        (declared.is_some_and(|c| c.supports_form()), "form")
+                    }
+                    ElicitRequestParams::UrlElicitationParams { .. } => {
+                        (declared.is_some_and(|c| c.supports_url()), "url")
+                    }
+                };
+                if !supported {
+                    return Err(McpError::invalid_params(
+                        format!("client does not support elicitation mode \"{mode}\""),
+                        None,
+                    ));
+                }
+                self.create_elicitation(request.params, context)
+                    .await
+                    .map(ClientResult::ElicitResult)
+            }
             ServerRequest::CustomRequest(request) => self
                 .on_custom_request(request, context)
                 .await
@@ -124,8 +156,11 @@ macro_rules! client_handler_methods {
         /// # Returns
         /// The user's response including action (accept/decline/cancel) and optional data
         ///
+        /// Requests for a mode not declared in [`ClientCapabilities::elicitation`]
+        /// (from `get_info()`) are rejected with `-32602` before this method is called.
+        ///
         /// # Default Behavior
-        /// The default implementation automatically declines all elicitation requests.
+        /// The default implementation declines all elicitation requests in a declared mode.
         /// Real clients should override this to provide user interaction.
         ///
         /// # Example
